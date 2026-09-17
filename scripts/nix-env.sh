@@ -5,13 +5,41 @@
 set -euo pipefail
 
 # Make every recipe (and the scripts it invokes) point the `platform` flake
-# input at the on-disk checked-out submodule for nix build/bundle. M0d's
+# input at the exact checked-out Git revision/NAR for nix build/bundle/eval/
+# derivation show. M0d's
 # ah-rest-server -> ah-platform-api path dep lives in the platform submodule,
 # which the flake source excludes; see scripts/nix-override-shim.sh. BASH_ENV is
 # sourced by every non-interactive bash, so the `nix` wrapper applies to recipes
 # and the scripts they call without per-site edits.
-_nix_env_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-_nix_env_repo_root="$(cd "${_nix_env_script_dir}/.." && pwd)"
+_nix_env_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+_nix_env_repo_root="$(cd "${_nix_env_script_dir}/.." && pwd -P)"
+
+# A shared CARGO_TARGET_DIR is valid for dependency artifacts, but Cargo can
+# otherwise consider a workspace test binary fresh after moving to another
+# checkout. Such binaries retain compile-time absolute data including
+# CARGO_MANIFEST_DIR and include_* fixture paths. On Unix, Cargo hashes the
+# absolute RUSTC_WORKSPACE_WRAPPER path for workspace members only, so this
+# checkout-local no-op wrapper isolates that unsafe boundary without
+# discarding shared dependency compilation. This intentionally replaces an
+# inherited workspace wrapper; user compiler caches belong in RUSTC_WRAPPER,
+# which Cargo nests outside this repository-safety wrapper.
+#
+# Native Windows recipes enter through the Reprobuild dev env (`repro exec`)
+# instead of this script and use
+# Cargo's checkout-local target/ by default. Do not give native Cargo a Bash
+# compiler wrapper when this script is invoked from MSYS manually.
+case "$(uname -s 2>/dev/null || echo unknown)" in
+MINGW* | MSYS* | CYGWIN* | Windows_NT) ;;
+*)
+  _nix_env_workspace_wrapper="${_nix_env_script_dir}/rustc-workspace-wrapper.sh"
+  if [[ ! -x "${_nix_env_workspace_wrapper}" ]]; then
+    echo "ERROR: missing executable workspace compiler wrapper: ${_nix_env_workspace_wrapper}" >&2
+    exit 1
+  fi
+  export RUSTC_WORKSPACE_WRAPPER="${_nix_env_workspace_wrapper}"
+  ;;
+esac
+
 if [ -d "${_nix_env_repo_root}/platform/crates" ]; then
   export AH_PLATFORM_DIR="${_nix_env_repo_root}/platform"
   export BASH_ENV="${_nix_env_script_dir}/nix-override-shim.sh"

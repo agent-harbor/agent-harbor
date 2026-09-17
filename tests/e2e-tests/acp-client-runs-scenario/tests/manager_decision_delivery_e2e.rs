@@ -56,7 +56,7 @@ use ah_rest_server::{
     session_delivery::deliver_manager_decision,
 };
 
-/// A `TaskController` double that records the messages pushed to a live
+/// A `TaskController` double that records structured prompts pushed to a live
 /// session. Only the runtime backend is mocked; the Manager decision path is
 /// entirely real.
 #[derive(Default)]
@@ -72,7 +72,14 @@ impl TaskController for RecordingController {
     async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected.lock().await.push((session_id.to_string(), message.to_string()));
         Ok(())
     }
@@ -289,6 +296,17 @@ async fn e2e_manager_decision_delivered_live_and_dormant() {
         })
         .expect("SessionResumed recorded on dormant resume");
     assert_eq!(deliverer, SessionDeliverer::Manager);
+    let injected = controller.injected().await;
+    let dormant_msgs: Vec<_> = injected.iter().filter(|(sid, _)| sid == &dormant_id).collect();
+    assert_eq!(
+        dormant_msgs.len(),
+        1,
+        "the resumed controller consumed one queued Manager answer"
+    );
+    assert_eq!(
+        dormant_msgs[0].1,
+        "[from: Manager]\nUse SQLite for the store."
+    );
     // The originating feedback request reached Answered.
     let tenant = TenantContext::default();
     let answered = FeedbackRequestStore::new(db.pool(), &tenant)

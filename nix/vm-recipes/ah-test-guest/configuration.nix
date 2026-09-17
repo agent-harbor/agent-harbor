@@ -12,7 +12,7 @@
 # exercise the Agent Harbor (AH) test suite from `just test-all`:
 #
 #   - Rust toolchain (rustc/cargo/clippy/rustfmt + nextest).
-#   - Nim 2.x for the agentfs Nim FFI bindings + vm-harness library.
+#   - Nim 2.x for the agentharborfs Nim FFI bindings + vm-harness library.
 #   - pixi for the AH/Windows-style toolchain pin manifest.
 #   - just for the AH Justfile.
 #   - Nix (multi-user) for the AH devshell.
@@ -99,7 +99,7 @@ in
     "ahci"
   ];
 
-  # FUSE is mandatory for the AgentFS test crates that mount via libfuse3.
+  # FUSE is mandatory for the AgentHarborFS test crates that mount via libfuse3.
   boot.kernelModules = [
     "fuse"
     "kvm"
@@ -234,7 +234,7 @@ in
     rust-analyzer
     cargo-nextest
 
-    nim2 # Nim 2.x — agentfs Nim bindings + vm-harness library
+    nim2 # Nim 2.x — agentharborfs Nim bindings + vm-harness library
     nimble
 
     pixi # AH pixi.toml workspace manager
@@ -254,7 +254,7 @@ in
     binutils
     libseccomp # AH sandbox tests on Linux
     libcap
-    fuse3 # AgentFS FUSE host
+    fuse3 # AgentHarborFS FUSE host
     fuse3.dev
     libuv # ah-background-proc
 

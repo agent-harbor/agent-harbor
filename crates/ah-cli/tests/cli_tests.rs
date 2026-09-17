@@ -1,7 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::fs::AgentFsCommands, vm::VmCommands};
+use ah_cli::{
+    AgentCommands, Cli, Commands, Parser, agent::fs::AgentHarborFsCommands, vm::VmCommands,
+};
 use ah_domain_types::starting_point::{StartingPointId, StartingPointMode};
 use clap::CommandFactory;
 
@@ -87,7 +89,7 @@ fn test_cli_parsing_init_session() {
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
-                    subcommand: AgentFsCommands::InitSession(_)
+                    subcommand: AgentHarborFsCommands::InitSession(_)
                 }
             )
     ));
@@ -105,7 +107,7 @@ fn test_cli_parsing_snapshots() {
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
-                    subcommand: AgentFsCommands::Snapshots(_)
+                    subcommand: AgentHarborFsCommands::Snapshots(_)
                 }
             )
     ));
@@ -132,7 +134,7 @@ fn test_cli_parsing_branch_create() {
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
-                    subcommand: AgentFsCommands::Branch { .. }
+                    subcommand: AgentHarborFsCommands::Branch { .. }
                 }
             )
     ));
@@ -150,7 +152,7 @@ fn test_cli_parsing_branch_list() {
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
-                    subcommand: AgentFsCommands::Branch { .. }
+                    subcommand: AgentHarborFsCommands::Branch { .. }
                 }
             )
     ));
@@ -178,7 +180,7 @@ fn test_cli_parsing_branch_enter() {
             if matches!(
                 subcommand.as_ref(),
                 AgentCommands::Fs {
-                    subcommand: AgentFsCommands::Branch { .. }
+                    subcommand: AgentHarborFsCommands::Branch { .. }
                 }
             )
     ));

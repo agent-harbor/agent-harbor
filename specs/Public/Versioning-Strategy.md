@@ -88,6 +88,34 @@ The version is maintained in multiple locations that must be kept in sync:
 | `apps/macos/.../Info.plist`               | `CFBundleVersion`            | Build num |
 | `adapters/macos/.../Info.plist`           | `CFBundleShortVersionString` | `X.Y`     |
 | `adapters/macos/.../Info.plist`           | `CFBundleVersion`            | Build num |
+| `Cargo.lock`                              | root workspace crate pins    | `X.Y.Z`   |
+| `platform/Cargo.lock`                     | root workspace crate pins    | `X.Y.Z`   |
+
+#### Both lockfiles, always together
+
+`platform/` is a git submodule holding a **separate Cargo workspace** with its
+own `Cargo.lock`. It is invisible to the root workspace's `--workspace`, yet its
+crates depend on root crates by relative path (`ah-analytics =
+{ path = "../../../crates/ah-analytics" }`), and Cargo locks a path dependency
+together with its version. The `[workspace.package] version` is therefore
+recorded in **both** lockfiles, and `cargo update -w` at the root refreshes only
+one of them.
+
+`scripts/bump-version.sh` (and so every `just bump-*` / `just set-version`
+command) refreshes both by calling `scripts/refresh-cargo-locks.py`. After any
+other change that moves a version or a cross-workspace path dependency, run it
+yourself:
+
+```bash
+just refresh-cargo-locks
+```
+
+It uses `cargo metadata --offline`, so it re-pins only what the manifests
+invalidated and cannot bump third-party crates; it is a no-op when the locks
+already agree, and it fails (rather than skipping the platform leg) when the
+submodule is not checked out. `just check-cargo-lock` — the
+`cargo-lock-is-locked` prek hook — is the gate that refuses a commit where the
+two have drifted apart.
 
 ### Derived Versions
 
@@ -131,21 +159,29 @@ just create-version-tag
    just bump-minor  # or bump-major, bump-patch
    ```
 
-3. **Review the changes**:
+3. **Review the changes** — in the parent repository _and_ in the submodule,
+   since the bump rewrites `platform/Cargo.lock` too:
 
    ```bash
-   git diff
-   git status
+   git diff && git status
+   git -C platform diff && git -C platform status
    ```
 
-4. **Commit the version bump**:
+4. **Commit the refreshed platform lock inside the submodule**, so the gitlink
+   bump in step 5 points at a commit whose lock matches this version:
+
+   ```bash
+   git -C platform commit -m "chore(release): refresh Cargo.lock for X.Y.Z" Cargo.lock
+   ```
+
+5. **Commit the version bump** (including the updated `platform` gitlink):
 
    ```bash
    git add -A
    git commit -m "chore(release): Bump version to X.Y.Z"
    ```
 
-5. **Create and push the tag** (triggers release workflow):
+6. **Create and push the tag** (triggers release workflow):
    ```bash
    just create-version-tag
    ```

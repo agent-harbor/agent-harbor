@@ -56,12 +56,12 @@ readonly DEFAULT_BI4_GUARD_BIN="${BI4_GUARD_BIN:-${CARGO_TARGET_DIR:-target}/rel
 readonly DEFAULT_TRACE_SHIM="${TRACE_SHIM_PATH:-${CARGO_TARGET_DIR:-target}/release/libah_command_trace_shim.dylib}"
 readonly DEFAULT_MITM_CA_CERT="${MITM_CA_CERT_PATH:-}"
 
-# SC31: optional pre-built `agentfs-daemon` binary baked at
-# /usr/local/bin/agentfs-daemon. When present, the Tart base ships
-# the same in-VM AgentFS control-plane the Linux SC27/SC28 bases
+# SC31: optional pre-built `agentharborfs-daemon` binary baked at
+# /usr/local/bin/agentharborfs-daemon. When present, the Tart base ships
+# the same in-VM AgentHarborFS control-plane the Linux SC27/SC28 bases
 # install so a macOS guest running `ah server enrollment-agent` can
-# back its sessions with copy-on-write AgentFS branches.
-readonly DEFAULT_AGENTFS_DAEMON="${AGENTFS_DAEMON_PATH:-${CARGO_TARGET_DIR:-target}/release/agentfs-daemon}"
+# back its sessions with copy-on-write AgentHarborFS branches.
+readonly DEFAULT_AGENTHARBORFS_DAEMON="${AGENTHARBORFS_DAEMON_PATH:-${CARGO_TARGET_DIR:-target}/release/agentharborfs-daemon}"
 
 DRY_RUN=0
 BASE_IMAGE="${DEFAULT_BASE_IMAGE}"
@@ -72,7 +72,7 @@ ENROLLMENT_PLIST="${DEFAULT_ENROLLMENT_PLIST_NEW}"
 BI4_GUARD="${DEFAULT_BI4_GUARD_BIN}"
 TRACE_SHIM="${DEFAULT_TRACE_SHIM}"
 MITM_CA_CERT="${DEFAULT_MITM_CA_CERT}"
-AGENTFS_DAEMON="${DEFAULT_AGENTFS_DAEMON}"
+AGENTHARBORFS_DAEMON="${DEFAULT_AGENTHARBORFS_DAEMON}"
 
 usage() {
   cat <<EOF
@@ -102,12 +102,12 @@ Options:
                                 guest trust store. When omitted, the
                                 script generates a placeholder CA on the
                                 host (private key discarded).
-  --agentfs-daemon PATH         SC31: agentfs-daemon binary to bake at
-                                /usr/local/bin/agentfs-daemon. When
+  --agentharborfs-daemon PATH         SC31: agentharborfs-daemon binary to bake at
+                                /usr/local/bin/agentharborfs-daemon. When
                                 omitted (or missing) the in-VM
                                 InVmLocalServices falls back to the
                                 git-backed branch path.
-                                (default: ${DEFAULT_AGENTFS_DAEMON})
+                                (default: ${DEFAULT_AGENTHARBORFS_DAEMON})
   -h, --help                    Show this message.
 EOF
 }
@@ -150,8 +150,8 @@ while [[ $# -gt 0 ]]; do
     MITM_CA_CERT="$2"
     shift 2
     ;;
-  --agentfs-daemon)
-    AGENTFS_DAEMON="$2"
+  --agentharborfs-daemon)
+    AGENTHARBORFS_DAEMON="$2"
     shift 2
     ;;
   -h | --help)
@@ -388,41 +388,41 @@ EOF
     '"
   fi
 
-  # ─── SC31: bake the in-VM AgentFS control-plane daemon ────────────────────
-  # When present, install agentfs-daemon at /usr/local/bin/agentfs-daemon
+  # ─── SC31: bake the in-VM AgentHarborFS control-plane daemon ────────────────────
+  # When present, install agentharborfs-daemon at /usr/local/bin/agentharborfs-daemon
   # and install a LaunchDaemon plist that binds it at boot on
-  # /var/lib/agentfs-daemon/agentfs.sock. Matching the Linux bases'
+  # /var/lib/agentharborfs-daemon/agentharborfs.sock. Matching the Linux bases'
   # systemd unit so the in-VM `InVmLocalServices::execute_agent` finds
-  # the socket via $AGENTFS_INTERPOSE_SOCKET without out-of-band config.
+  # the socket via $AGENTHARBORFS_INTERPOSE_SOCKET without out-of-band config.
   # The Tart base already has the FSKit extension installed for host-side
-  # AgentFS use; this step adds the in-VM daemon binary so an in-VM
+  # AgentHarborFS use; this step adds the in-VM daemon binary so an in-VM
   # session can run under a CoW branch.
-  if [[ -f "${AGENTFS_DAEMON}" ]]; then
-    log_step "SC31: installing agentfs-daemon from ${AGENTFS_DAEMON} → /usr/local/bin/agentfs-daemon"
-    sshpass -p admin scp "${SSH_OPTS[@]}" "${AGENTFS_DAEMON}" "admin@${ip}:/tmp/agentfs-daemon"
+  if [[ -f "${AGENTHARBORFS_DAEMON}" ]]; then
+    log_step "SC31: installing agentharborfs-daemon from ${AGENTHARBORFS_DAEMON} → /usr/local/bin/agentharborfs-daemon"
+    sshpass -p admin scp "${SSH_OPTS[@]}" "${AGENTHARBORFS_DAEMON}" "admin@${ip}:/tmp/agentharborfs-daemon"
     sshpass -p admin ssh "${SSH_OPTS[@]}" "admin@${ip}" "echo admin | sudo -S sh -c '
       set -e
-      install -m 0755 /tmp/agentfs-daemon /usr/local/bin/agentfs-daemon
-      mkdir -p /var/lib/agentfs-daemon/backstore
-      cat > /Library/LaunchDaemons/com.agent-harbor.agentfs-daemon.plist <<PLIST
+      install -m 0755 /tmp/agentharborfs-daemon /usr/local/bin/agentharborfs-daemon
+      mkdir -p /var/lib/agentharborfs-daemon/backstore
+      cat > /Library/LaunchDaemons/com.agent-harbor.agentharborfs-daemon.plist <<PLIST
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
 <dict>
-  <key>Label</key><string>com.agent-harbor.agentfs-daemon</string>
+  <key>Label</key><string>com.agent-harbor.agentharborfs-daemon</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/agentfs-daemon</string>
-    <string>/var/lib/agentfs-daemon/agentfs.sock</string>
+    <string>/usr/local/bin/agentharborfs-daemon</string>
+    <string>/var/lib/agentharborfs-daemon/agentharborfs.sock</string>
     <string>--backstore-mode</string>
     <string>HostFs</string>
     <string>--backstore-root</string>
-    <string>/var/lib/agentfs-daemon/backstore</string>
+    <string>/var/lib/agentharborfs-daemon/backstore</string>
   </array>
-  <key>StandardOutPath</key><string>/var/log/agentfs-daemon.log</string>
-  <key>StandardErrorPath</key><string>/var/log/agentfs-daemon.log</string>
+  <key>StandardOutPath</key><string>/var/log/agentharborfs-daemon.log</string>
+  <key>StandardErrorPath</key><string>/var/log/agentharborfs-daemon.log</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>RUST_LOG</key><string>info</string>
@@ -430,10 +430,10 @@ EOF
 </dict>
 </plist>
 PLIST
-      launchctl load -w /Library/LaunchDaemons/com.agent-harbor.agentfs-daemon.plist || true
+      launchctl load -w /Library/LaunchDaemons/com.agent-harbor.agentharborfs-daemon.plist || true
     '"
   else
-    log_step "SC31: agentfs-daemon not built at ${AGENTFS_DAEMON}; in-VM AgentFS path will fall back to git-backed branches"
+    log_step "SC31: agentharborfs-daemon not built at ${AGENTHARBORFS_DAEMON}; in-VM AgentHarborFS path will fall back to git-backed branches"
   fi
 
   log_step "create ah-enroll system user + M11 groups via dscl (idempotent)"

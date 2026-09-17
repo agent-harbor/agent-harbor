@@ -140,14 +140,14 @@ Per-(flake.lock + deploy recipes) setup that's stable for weeks:
   dev-shell closure — codex from source if the cachix doesn't have it
   for this nixpkgs pin).
 - `just deploy-fskit-extension-dev` with the codesign-shim on PATH and
-  the cert env vars wired up. Builds + signs the AgentFSKit Swift
+  the cert env vars wired up. Builds + signs the AgentHarborFSKit Swift
   extension, copies to `/Applications/Agent Harbor.app`.
 - `lsregister -f /Applications/Agent\ Harbor.app` + `open` to trigger
   pluginkit registration. Polls `pluginkit -m -p com.apple.fskit.fsmodule`
   until the extension is listed.
 - `scripts/create-test-filesystems.sh` (Btrfs loop / FUSE / etc.).
 - `scripts/start-ah-fs-snapshots-daemon.sh` to start `ah-fs-snapshots-daemon`.
-- `just build-rust-test-binaries` (agentfs-e2e-test-helper,
+- `just build-rust-test-binaries` (agentharborfs-e2e-test-helper,
   mock-tui-dashboard, all the shims, etc. — without these many tests panic
   with "binary not found" instead of running).
 

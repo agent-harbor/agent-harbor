@@ -9,9 +9,9 @@ name: Nix CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
   pull_request:
-    branches: [main]
+    branches: [dev]
   workflow_dispatch:
     inputs:
       distros:
@@ -41,40 +41,110 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin, aarch64-darwin]
             system: aarch64-darwin
 
     name: Build devshell | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: List Installed Xcodes
+      # Persistent macOS workspaces can retain read-only generated Nix output
+      # directories. Checkout's clean runs after this bootstrap, so remove only
+      # the verified generated path before minting a private-source token.
+      - name: Verify macOS toolchain
         if: runner.os == 'macOS'
-        run: xcodes installed
-      - name: Select Xcode 26.3
-        if: runner.os == 'macOS'
-        run: sudo xcodes select 26.3
+        shell: /bin/bash -e {0}
+        run: |
+          /usr/bin/xcode-select -p
+          /usr/bin/xcrun --find swift
 
-      - uses: actions/checkout@v5
+      - name: Clean stale macOS Nix outputs before checkout
+        if: runner.os == 'macOS'
+        shell: /bin/bash -e {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_WORKSPACE:-}" || "$GITHUB_WORKSPACE" != /* || ! -d "$GITHUB_WORKSPACE" || -L "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Invalid macOS checkout workspace" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            */../*|*/..|*/./*|*/.|*//*)
+              echo "::error::macOS checkout workspace contains path traversal" >&2
+              exit 1
+              ;;
+          esac
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          if [[ "$workspace" == / ]]; then
+            echo "::error::macOS checkout workspace resolves to root" >&2
+            exit 1
+          fi
+          output="$workspace/nix-out"
+          if [[ -L "$output" ]]; then
+            echo "::error::Generated Nix output path is a symlink" >&2
+            exit 1
+          fi
+          if [[ -e "$output" ]]; then
+            if [[ ! -d "$output" ]]; then
+              echo "::error::Generated Nix output path is not a directory" >&2
+              exit 1
+            fi
+            /usr/bin/find -P "$output" -type d -exec /bin/chmod u+w {} +
+            /bin/rm -r "$output"
+          fi
+
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
-
-      - name: Build and push devshell to Cachix
+        # print-dev-env resolves the private lock before the local Git-source
+        # publisher shim runs. Keep this App token only in this setup step.
         env:
-          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Verify ephemeral Nix fetch token confinement
+        run: |
+          if [[ -n "${NIX_CONFIG:-}" ]]; then
+            echo "Private-source Nix token escaped setup" >&2
+            exit 1
+          fi
+
+      # Force Nix to use the authenticated checkout. The locked platform
+      # archive is private and cannot be fetched by credential-free Nix.
+      - name: Build and push devshell to Attic
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
+          ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
+          ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
         run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"
 
   # ============================================================================
   # Job 2: Build Nix packages for supported platforms
-  # Builds, pushes to Cachix, and collects metadata (store path, stats) in one step
+  # Builds, pushes to Attic, and collects metadata (store path, stats) in one step
   # ============================================================================
   build-package:
     strategy:
@@ -85,44 +155,128 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3, bare-metal]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin, aarch64-darwin]
             system: aarch64-darwin
 
     name: Build package | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - name: List Installed Xcodes
+      # Persistent macOS workspaces can retain read-only generated Nix output
+      # directories. Checkout's clean runs after this bootstrap, so remove only
+      # the verified generated path before minting a private-source token.
+      - name: Verify macOS toolchain
         if: runner.os == 'macOS'
-        run: xcodes installed
-      - name: Select Xcode 26.3
-        if: runner.os == 'macOS'
-        run: sudo xcodes select 26.3
+        shell: /bin/bash -e {0}
+        run: |
+          /usr/bin/xcode-select -p
+          /usr/bin/xcrun --find swift
 
-      - uses: actions/checkout@v5
+      - name: Clean stale macOS Nix outputs before checkout
+        if: runner.os == 'macOS'
+        shell: /bin/bash -e {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_WORKSPACE:-}" || "$GITHUB_WORKSPACE" != /* || ! -d "$GITHUB_WORKSPACE" || -L "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Invalid macOS checkout workspace" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            */../*|*/..|*/./*|*/.|*//*)
+              echo "::error::macOS checkout workspace contains path traversal" >&2
+              exit 1
+              ;;
+          esac
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          if [[ "$workspace" == / ]]; then
+            echo "::error::macOS checkout workspace resolves to root" >&2
+            exit 1
+          fi
+          output="$workspace/nix-out"
+          if [[ -L "$output" ]]; then
+            echo "::error::Generated Nix output path is a symlink" >&2
+            exit 1
+          fi
+          if [[ -e "$output" ]]; then
+            if [[ ! -d "$output" ]]; then
+              echo "::error::Generated Nix output path is not a directory" >&2
+              exit 1
+            fi
+            /usr/bin/find -P "$output" -type d -exec /bin/chmod u+w {} +
+            /bin/rm -r "$output"
+          fi
+
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
-
-      - name: Build, push to Cachix, and collect metadata
+        # print-dev-env resolves the private lock before the local Git-source
+        # publisher shim runs. Keep this App token only in this setup step.
         env:
-          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
-          CACHIX_URL: https://${{ vars.CACHIX_CACHE }}.cachix.org
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Verify ephemeral Nix fetch token confinement
+        run: |
+          if [[ -n "${NIX_CONFIG:-}" ]]; then
+            echo "Private-source Nix token escaped setup" >&2
+            exit 1
+          fi
+
+      - name: Verify ah-migrate reproducibility
+        if: matrix.system == 'x86_64-linux'
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+        run: just test-ah-migrate-reproducibility
+
+      - name: Upload ah-migrate reproducibility log
+        if: always() && matrix.system == 'x86_64-linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ah-migrate-reproducibility-${{ matrix.system }}
+          path: test-logs/ah-migrate-reproducibility/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      # Force Nix to use the authenticated checkout. The locked platform
+      # archive is private and cannot be fetched by credential-free Nix.
+      - name: Build, push to Attic, and collect metadata
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
+          ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
+          ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
         run: |
           mkdir -p /tmp/build-metadata
           # Build install-script payload package.
-          # Linux must use agent-harbor-cli so installers include
-          # ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
+          # Linux uses the unified agent-harbor package so installers include
+          # ah and ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
           MAIN_PKG=".#packages.${{ matrix.system }}.default"
           if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then
-            MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"
+            MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor"
           fi
 
           ./scripts/nix-pkg-build.sh metadata \
@@ -171,12 +325,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Download all build metadata
@@ -368,11 +520,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Download all build metadata

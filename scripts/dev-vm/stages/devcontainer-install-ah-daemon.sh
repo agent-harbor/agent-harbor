@@ -134,7 +134,7 @@ exec sudo -n -u ah-enroll -- env \
   NIX_CONFIG="${NIX_CONFIG:-}" \
   AH_NIX_DEVSHELL="${AH_NIX_DEVSHELL:-}" \
   AH_AGENT_NIX_DEVELOP="${AH_AGENT_NIX_DEVELOP:-}" \
-  AGENTFS_INTERPOSE_SOCKET="${AGENTFS_INTERPOSE_SOCKET:-}" \
+  AGENTHARBORFS_INTERPOSE_SOCKET="${AGENTHARBORFS_INTERPOSE_SOCKET:-}" \
   AH_EXTRAS_BUNDLE_BASE64="${AH_EXTRAS_BUNDLE_BASE64:-}" \
   /usr/local/bin/ah server enrollment-agent \
   --state-dir /var/lib/ah/enrollment-daemon \

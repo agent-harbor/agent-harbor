@@ -16,7 +16,7 @@ use ah_rest_api_contract::{
     RuntimeConfig, RuntimeType,
 };
 use ah_rest_server::dependencies::TaskController;
-use ah_rest_server::models::{InMemorySessionStore, SessionStore};
+use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use ah_rest_server::{
     Server, ServerConfig, config::AcpConfig, fleet_assignment::DynamicHostRegistry, state::AppState,
 };
@@ -24,12 +24,12 @@ use tokio::task::JoinHandle;
 
 pub struct RestHarness {
     pub rest_url: String,
-    pub session_store: Arc<InMemorySessionStore>,
+    pub session_store: Arc<DatabaseSessionStore>,
     server_handle: JoinHandle<()>,
 }
 
 impl RestHarness {
-    /// Start a real REST server backed by `controller` and an in-memory store.
+    /// Start a real REST server backed by `controller` and the local durable DB.
     pub async fn start(controller: Arc<dyn TaskController>) -> Self {
         let acp_cfg = AcpConfig {
             enabled: false,
@@ -51,13 +51,13 @@ impl RestHarness {
     ///
     /// The bind address is still expected to use an ephemeral loopback port;
     /// callers use this entrypoint to exercise config-dependent handler paths
-    /// while retaining the same in-memory session handoff as [`Self::start`].
+    /// while retaining the same local durable session handoff as [`Self::start`].
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
     ) -> Self {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
-        let session_store = Arc::new(InMemorySessionStore::new());
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
             Arc::clone(&db),
@@ -77,8 +77,8 @@ impl RestHarness {
             config: config.clone(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
-            agentfs_snapshots: Arc::new(
-                ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
+            agentharborfs_snapshots: Arc::new(
+                ah_rest_server::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
             ),
             task_controller: Some(controller),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),

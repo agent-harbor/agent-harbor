@@ -27,9 +27,17 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# `MigrationError` is deliberately cause-free so process-level reporting cannot
+# print a credential-bearing DSN. Causes are therefore recoverable only from the
+# log, which makes `tracing` part of this crate's diagnostic contract rather
+# than an optional convenience. See specs/Public/Logging-Guidelines.md.
+tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
 ah-bot-manager = { workspace = true }
 tempfile = { workspace = true }
+# Captures the redacted warnings the migrator emits, so the logging contract
+# (cause in the log, never in the returned error) is itself regression-tested.
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }

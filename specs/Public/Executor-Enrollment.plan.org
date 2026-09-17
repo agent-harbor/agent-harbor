@@ -538,18 +538,18 @@ References (specs + key source files):
     unrelated failures: acp-client-runs-scenario sandboxed_matrix_fs_isolation
     test_full_matrix_fs_and_sandbox_via_rest_api, test_write_isolation_via_rest_api;
     ah-rest-server auto_snapshot::tests::diff_emitted_after_second_file_edit;
-    ah-tui snapshot render tests; cargo-test-catalog agentfs external harness tests;
-    fs-snapshots-test-harness agentfs_provider_matrix_linux; sandbox-core::acceptance_e2e
+    ah-tui snapshot render tests; cargo-test-catalog agentharborfs external harness tests;
+    fs-snapshots-test-harness agentharborfs_provider_matrix_linux; sandbox-core::acceptance_e2e
     test_concurrent_sandboxes). just lint-rust passed; prek run unavailable
     (command not found).
     2026-02-15: Added exec identity example scripts for OpenSSL, step-ca, and cfssl
     under examples/exec-identity. Ran just test-rust-single test_exec_provider_runs_command
     (pass). Ran just test-rust (timed out after 600s; failures include
     acp-client-runs-scenario::sandboxed_matrix_fs_isolation test_full_matrix_fs_and_sandbox_via_rest_api,
-    cargo-test-catalog::external_harness ext::agentfs_orphan_cleanup_on_restart,
-    ext::agentfs_process_isolation, ext::agentfs_provider_telemetry,
-    ext::agentfs_single_test_flag, ext::agentfs_writable_carveouts,
-    fs-snapshots-test-harness::smoke agentfs_provider_matrix_linux, and
+    cargo-test-catalog::external_harness ext::agentharborfs_orphan_cleanup_on_restart,
+    ext::agentharborfs_process_isolation, ext::agentharborfs_provider_telemetry,
+    ext::agentharborfs_single_test_flag, ext::agentharborfs_writable_carveouts,
+    fs-snapshots-test-harness::smoke agentharborfs_provider_matrix_linux, and
     sandbox-core::acceptance_e2e test_concurrent_sandboxes timeout; run was still
     executing acp-client-runs-scenario::matrix_native_tui test_native_tui_multi_agent
     when terminated). Ran just lint-rust (pass). prek run unavailable (command not found).
@@ -879,6 +879,23 @@ References (specs + key source files):
    Tests run via =scripts/run-test-suite.sh cargo nextest run=. The
    sqlite per-test-file pattern is the convention (NOT =:memory:=).
 
+*** Deliverables
+    - [X] M8.a — =FeatureDescriptor= types + canonical feature catalog
+    - [X] M8.b — executor-side feature probe library
+    - [X] M8.c — executor-side YAML manifest reader + merge
+    - [X] M8.d — Hello extension transmits features + DB persistence
+    - [X] M8.e — feature health diff on heartbeat + =FeaturesReannounce= RPC
+    - [X] M8.f — placement matcher consumes =required_features=
+    - [X] M8.g — REST inventory endpoints + manager-agent tools
+
+*** Verification
+    - test_name: just test-rust-package ah-domain-types
+      description: The canonical feature catalog and =FeatureDescriptor= model that every M8 sub-milestone builds on still pass their unit suite
+      status: passing
+    - test_name: just test-rust-package ah-rest-server
+      description: The capability-advertisement REST surface (inventory endpoints, hello/heartbeat persistence, placement matching) still passes end-to-end
+      status: passing
+
 ** M8.a: FeatureDescriptor types + canonical catalog
    :PROPERTIES:
    :status: completed
@@ -920,14 +937,17 @@ References (specs + key source files):
     - test_name: feature_descriptor_serde_json_round_trip
       description: Serialize/deserialize FeatureDescriptor (every variant of scope and health) via JSON and assert byte-identity.
       status: passing
+      file: crates/ah-domain-types/tests/executor_features_round_trip.rs
 
     - test_name: feature_descriptor_serde_postcard_round_trip
       description: Same as above for postcard (binary).
       status: passing
+      file: crates/ah-domain-types/tests/executor_features_round_trip.rs
 
     - test_name: feature_set_hash_deterministic
       description: Build the same feature set in two different orders; hash is identical. Build with attribute keys in two orders; hash is identical.
       status: passing
+      file: crates/ah-domain-types/tests/executor_features_round_trip.rs
 
     - test_name: feature_name_validation
       description: empty / whitespace / no-group names reject; =browser.automation= accepts.
@@ -936,6 +956,7 @@ References (specs + key source files):
     - test_name: required_feature_matches
       description: RequiredFeature with attribute Contains constraint matches when the descriptor's attribute array contains the value; rejects when absent.
       status: passing
+      file: crates/ah-domain-types/tests/executor_features_round_trip.rs
 
 ** M8.b: Executor-side feature probe library
    :PROPERTIES:
@@ -971,10 +992,12 @@ References (specs + key source files):
     - test_name: probe_runner_parallel_execution
       description: Inject N probe stubs with controlled delays; runner returns within max(individual delays) + small overhead.
       status: passing
+      file: crates/ah-executor-features/src/runner.rs
 
     - test_name: probe_runner_bounded_timeout
       description: Inject a probe that never returns; runner times it out; feature omitted; other probes succeed.
       status: passing
+      file: crates/ah-executor-features/src/runner.rs
 
     - test_name: probe_chromium_detected_on_ci
       description: Per-OS test runs the browser-engines probe on CI runners with chromium; result includes browser.automation with engines containing chromium.
@@ -1085,6 +1108,7 @@ References (specs + key source files):
     - test_name: hello_features_replace_prior
       description: Executor connects with A,B; disconnects; reconnects with B,C; old A removed, B updated, C added.
       status: passing
+      file: crates/ah-local-db/tests/executor_features_persistence.rs
 
 ** M8.e: Feature health diff on heartbeat + FeaturesReannounce RPC
    :PROPERTIES:
@@ -1396,7 +1420,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: ah_enroll_install_writes_toml_entry
-      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs (NEW)
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
       description: |
         UNIT TEST. Run =ah enroll install --remote-server https://x.example --name x=
         with a tempdir as =$XDG_STATE_HOME=. Assert =enrollments.toml= is created
@@ -1406,7 +1430,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: ah_enroll_uninstall_wipes_identity_materials
-      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs (NEW)
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
       description: |
         UNIT TEST. After =install --name x=, write a sentinel file to
         =$STATE/agent-harbor/enrollment-daemon/x/identity.crt=. Run
@@ -1416,7 +1440,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: control_socket_reload_picks_up_new_entries
-      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs
       description: |
         INTEGRATION TEST. Start =ah server enrollment-agent --state-dir=
         with an initially empty =enrollments.toml=. Connect to the control
@@ -1430,7 +1454,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: control_socket_rejects_unauthenticated_pokes
-      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs
       description: |
         INTEGRATION TEST (M9 scope). Asserts the control socket is
         kernel-protected: mode =0600= and owned by the daemon's UID, so
@@ -1442,7 +1466,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: legacy_ah_executor_enroll_forwards_with_warning
-      file: crates/ah-cli/tests/agent_enroll_tests.rs (EXTEND)
+      file: crates/ah-cli/tests/agent_enroll_tests.rs
       description: |
         UNIT TEST. Existing parsing tests in this file continue to assert
         the legacy flag layout works. Added: running =ah executor enroll
@@ -1538,7 +1562,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: pool_spins_up_one_connection_per_enrollment
-      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs
       description: |
         INTEGRATION TEST. Start two mock QUIC access-point servers on
         different ports. Configure =enrollments.toml= with two entries
@@ -1550,7 +1574,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: pool_isolates_disconnect_to_one_enrollment
-      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs
       description: |
         INTEGRATION TEST. Same two-enrollment setup as above. Kill
         server A. Assert: enrollment =alpha= enters Degraded then Lost
@@ -1560,7 +1584,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: routing_directs_records_to_named_enrollment
-      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs
       description: |
         INTEGRATION TEST. Two enrollments running. Local test client
         sends an AHR frame batch over =task_manager.sock= with header
@@ -1580,7 +1604,7 @@ References (specs + key source files):
         and via direct calls into the =IpcRouter= type.
 
     - test_name: pool_hot_reload_diff_minimizes_churn
-      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_pool_multiplexer.rs
       description: |
         INTEGRATION TEST. Three enrollments running (alpha/beta/gamma).
         Edit =enrollments.toml= to remove =beta=, add =delta=, leave
@@ -1640,7 +1664,7 @@ References (specs + key source files):
 
 ** M11: Group-based access control on IPC sockets and state dir
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :spec_anchor: Executor-Enrollment.md §2.3.1
    :next_steps: M11 lands the §2.3.1 group-ownership model on Linux. The daemon resolves =ah-enroll= / =ah-enroll-admin= / =ah-enroll-client= GIDs at startup and refuses to boot if any are missing (with a clear pointer to =packaging/linux/postinstall.sh=). Sockets are chmod=0660 + chgrp'd; =enrollments.toml= is chgrp'd to =ah-enroll-admin=; per-enrollment subdirs (and any =identity.{crt,key}= inside them) are =0700= / =0600= owned by =ah-enroll=. macOS launchd plist + Windows SAM equivalents are deferred (see Outstanding Tasks). Test discipline: the four hard integration tests live in =crates/ah-cli/tests/enrollment_daemon_perms.rs= behind a per-test =#[cfg(target_os = "linux")]= gate; a fifth unit-style test (recording-backend, no privilege required) runs on every Unix host so macOS dev boxes get local confidence that the call sequence is right.
    :note: M10 wired =enrollment-router.sock= as a sibling of the control socket (the spec's =task_manager.sock= / =notification.sock= belong to a separate daemon path that isn't under M11 scope yet); M11 applies the §2.3.1 client-group permissions to the router socket. Documented in Outstanding Tasks.
@@ -1721,7 +1745,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: control_socket_perms_match_spec
-      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs
       description: |
         INTEGRATION TEST (Linux only via per-test cfg gate). Start
         the daemon as the =ah-enroll= UID with both groups present
@@ -1731,20 +1755,20 @@ References (specs + key source files):
         socket and ah-enroll-client for the router socket. Skips
         with a documented "SKIP" message when the runner is not
         root (cannot create groups, cannot setresuid).
-      status: passes-on-linux-when-root; macOS skips via per-test cfg
+      status: passing on Linux when root; macOS skips via per-test cfg
 
     - test_name: admin_group_member_can_poke_control_socket
-      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs
       description: |
         INTEGRATION TEST (Linux). Forks a child, setresuid's to a
         spare UID with =ah-enroll-admin= as the only supplementary
         group, then connects to =enrollment-daemon.ctl.sock=
         successfully (round-trips =status=). Same UID's =connect=
         on the router socket returns =PermissionDenied=.
-      status: passes-on-linux-when-root; macOS skips via per-test cfg
+      status: passing on Linux when root; macOS skips via per-test cfg
 
     - test_name: client_group_member_can_post_ahr_records
-      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs
       description: |
         INTEGRATION TEST (Linux). UID in =ah-enroll-client= only.
         Posts a =RoutedRequest= to =enrollment-router.sock=; the
@@ -1755,10 +1779,10 @@ References (specs + key source files):
         Note: the spec calls this socket =task_manager.sock= in
         §2.3.1, but M10 binds the equivalent as
         =enrollment-router.sock=; see Outstanding Tasks.
-      status: passes-on-linux-when-root; macOS skips via per-test cfg
+      status: passing on Linux when root; macOS skips via per-test cfg
 
     - test_name: daemon_user_only_can_read_identity_materials
-      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs
       description: |
         INTEGRATION TEST (Linux). Creates
         =$STATE/agent-harbor/enrollment-daemon/prod/identity.key=,
@@ -1768,10 +1792,10 @@ References (specs + key source files):
         a UID in =ah-enroll-admin= only. Asserts =open(O_RDONLY)=
         returns =EACCES=. A second child running as the daemon UID
         reads the same file successfully.
-      status: passes-on-linux-when-root; macOS skips via per-test cfg
+      status: passing on Linux when root; macOS skips via per-test cfg
 
     - test_name: apply_state_dir_perms_records_each_target_path
-      file: crates/ah-cli/tests/enrollment_daemon_perms.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_perms.rs
       description: |
         UNIT TEST (every Unix host, no privilege required). Builds
         a registry with two enrollments, calls
@@ -1782,7 +1806,7 @@ References (specs + key source files):
         enrollment. This is the M11 invariant the macOS dev box
         verifies locally; the four integration tests above are the
         hard CI-Linux requirement.
-      status: passes on macOS dev (1 passed / 0 skipped)
+      status: passing on macOS dev (1 passed / 0 skipped)
 
     - test_name: perm_setup unit tests (resolve_with_finds_all_three_groups,
         resolve_with_reports_first_missing_group,
@@ -1793,7 +1817,7 @@ References (specs + key source files):
         UNIT TESTS that pin the §2.3.1 mode/gid mapping and the
         "first-missing-group" error message. Run on every host as
         part of =cargo nextest run -p ah-cli --lib=.
-      status: 4/4 passing on macOS dev
+      status: passing 4/4 on macOS dev
 
 *** Key Source Files
     - crates/ah-cli/src/server/perm_setup.rs (NEW; group lookup +
@@ -1815,7 +1839,7 @@ References (specs + key source files):
 
 ** M12: NixOS dormant-package module
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :spec_anchor: Executor-Enrollment.md §2.3.2
    :next_steps: M12 lands the =services.agent-harbor.enrollment-daemon= NixOS module at =nix/nixos-modules/ah-enrollment-daemon.nix=. The module always provisions the =ah-enroll= service user + the three §2.3.1 groups (=ah-enroll=, =ah-enroll-admin=, =ah-enroll-client=) and installs the systemd unit at the deterministic path =/etc/systemd/system/ah-enrollment-daemon.service= with =wantedBy = []= so it stays dormant; setting =services.agent-harbor.enrollment-daemon.enable = true= flips =wantedBy= to =[ "multi-user.target" ]= for operators who want NixOS-side opt-in, but the spec contract is that =ah enroll daemon enable= activates the unit at runtime without any =nixos-rebuild switch=. The module is wired into both the top-level =nixosModules.agent-harbor= attrset and the per-module =nixosModules.ah-enrollment-daemon= export. The =nix-shell-tests/enrollment-daemon-module.nix= eval test is the authoritative automated gate; the matching NixOS-VM integration test is parked behind =#[ignore]= with a documented manual procedure since the workspace does not yet ship a "NixOS-from-this-flake" recipe under =nix/vm-recipes/= — see Outstanding Tasks.
 
@@ -1849,7 +1873,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: nixos_module_evaluates_with_default_options
-      file: nix-shell-tests/enrollment-daemon-module.nix (NEW)
+      file: nix-shell-tests/enrollment-daemon-module.nix
       description: |
         NIX EVAL TEST. =nix eval -f= imports the module via
         =nixos/lib/eval-config.nix= with
@@ -1867,7 +1891,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: nixos_vm_install_then_enable_then_enroll
-      file: crates/ah-harness-vm/tests/nixos_enrollment_activation.rs (NEW)
+      file: crates/ah-harness-vm/tests/nixos_enrollment_activation.rs
       description: |
         INTEGRATION TEST (NixOS VM via nixos-rebuild + Lima or QEMU).
         Build a NixOS image with =services.agent-harbor.enrollment-daemon = {};=
@@ -1878,7 +1902,7 @@ References (specs + key source files):
         systemd unit is now active, (2) the daemon's logs show one
         enrollment attempt to the stub server, (3) no
         =nixos-rebuild switch= was needed between install and enroll.
-      status: ignored
+      status: pending (test is #[ignore]d)
       notes: |
         The full automated flow requires a NixOS-from-this-flake VM
         recipe that the workspace's =crates/ah-harness-vm/=
@@ -1925,7 +1949,7 @@ References (specs + key source files):
 
 ** M13: Cloud-VM JWT-token enrollment + bootstrap-pickup endpoints (server side)
    :PROPERTIES:
-   :status: implemented
+   :status: completed
    :spec_anchor: Executor-Enrollment.md §3.7 + Cloud-VM-Bootstrap-Wire.md §§2,5
    :END:
 
@@ -1976,7 +2000,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: enroll_jwt_happy_path_issues_svid
-      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_enrollment.rs
       description: |
         INTEGRATION TEST. Mint a bootstrap-token JWT scoped to
         (vm_id=foo, tenant=bar). POST to =/api/v1/executors/enroll=
@@ -1986,7 +2010,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: enroll_jwt_replay_rejected
-      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_enrollment.rs
       description: |
         INTEGRATION TEST. Redeem a token once (assert 200). Redeem the
         exact same token again; assert =409 token_already_used= and no
@@ -1994,14 +2018,14 @@ References (specs + key source files):
       status: passing
 
     - test_name: enroll_jwt_expired_rejected
-      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_enrollment.rs
       description: |
         INTEGRATION TEST. Mint a token with =exp= in the past. POST to
         =/enroll=; assert =401 token_expired=.
       status: passing
 
     - test_name: enroll_aws_iid_validates_against_signing_keys
-      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_enrollment.rs
       description: |
         INTEGRATION TEST. Use a *test* AWS IID signed by a fixture CA the
         server is configured to trust. POST to =/enroll= with
@@ -2017,7 +2041,7 @@ References (specs + key source files):
         swap in real AWS-region PKCS7 signing-cert validation.
 
     - test_name: bootstrap_pickup_token_single_use
-      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_enrollment.rs
       description: |
         INTEGRATION TEST. Mint a pickup token for a known =vm_id=,
         populate the full bootstrap payload in the server's pickup
@@ -2027,14 +2051,14 @@ References (specs + key source files):
       status: passing
 
     - test_name: bootstrap_pickup_unknown_vm_rejected
-      file: crates/ah-rest-server/tests/executor_enrollment.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_enrollment.rs
       description: |
         INTEGRATION TEST. POST =/api/v1/executors/bootstrap-pickup/<random>=
         with any token; assert =404 vm_unknown=.
       status: passing
 
     - test_name: access_point_handshake_accepts_bootstrap_jwt
-      file: crates/ah-cli/tests/access_point_spiffe_tests.rs (EXTEND)
+      file: crates/ah-cli/tests/access_point_spiffe_tests.rs
       description: |
         Existing tests verify the QUIC handshake with a pre-issued
         SPIFFE SVID. Add a sibling test that exercises the full
@@ -2182,7 +2206,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: presence_transitions_through_degraded_to_lost
-      file: crates/ah-rest-server/tests/executor_presence_state_machine.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_presence_state_machine.rs
       description: |
         INTEGRATION TEST. Establish a mock executor's QUIC connection.
         Stop sending heartbeats. Assert the server transitions
@@ -2199,7 +2223,7 @@ References (specs + key source files):
         but would not run inside a unit-style suite.
 
     - test_name: reaped_executor_triggers_restart_policy
-      file: crates/ah-rest-server/tests/executor_presence_state_machine.rs (NEW)
+      file: crates/ah-rest-server/tests/executor_presence_state_machine.rs
       description: |
         INTEGRATION TEST. Same setup, but disconnect entirely. Wait
         past the =reattach_window= (use a short test-only override).
@@ -2212,7 +2236,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: executor_reconnects_with_same_svid_within_reattach_window
-      file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs
       description: |
         INTEGRATION TEST. Drive the M10 enrollment pool against a mock
         QUIC access-point. Mid-session, close every in-flight QUIC
@@ -2224,7 +2248,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: revoked_svid_causes_graceful_shutdown
-      file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs (NEW)
+      file: crates/ah-cli/tests/enrollment_daemon_reconnect.rs
       description: |
         INTEGRATION TEST. Same harness. Mid-session, flip the test
         connector into "revoked" mode so its next connect attempt
@@ -2300,7 +2324,7 @@ References (specs + key source files):
      =503 + executor_unreachable= response. The in-daemon dispatcher
      ([`crate::server::pull_rpc_dispatcher`] in =ah-cli=) decodes
      inbound bidi streams and routes them to a `LocalServices` trait
-     (production wires AgentFS branch service + recorder; tests inject
+     (production wires AgentHarborFS branch service + recorder; tests inject
      `MockBranchService`). The presence registry is now wired into
      [`AppState`] alongside the heartbeat ingest endpoint
      (=POST /api/v1/executors/{id}/heartbeat=). The on-wire
@@ -2318,7 +2342,7 @@ References (specs + key source files):
        plan's scope-cut note).
      - The dispatcher's `LocalServices` trait is currently exercised
        only by `MockBranchService`. Real wiring to a live in-VM
-       AgentFS instance + the recorder needs the
+       AgentHarborFS instance + the recorder needs the
        executor-side daemon to actually own those services — that
        work is part of the follow-up to land alongside the persistent
        `sessions.executor_id` column.
@@ -2338,7 +2362,7 @@ References (specs + key source files):
    =ExecutorControl= service so server-side REST handlers like
    =/sessions/{id}/diff= can forward to the enrollment-agent daemon
    over QUIC and the daemon can dispatch to the right local service
-   (AgentFS branch service, recorder, session process).
+   (AgentHarborFS branch service, recorder, session process).
 
    Required for any session whose live workspace lives on a remote
    executor; without this, those endpoints can only ever return
@@ -2355,7 +2379,7 @@ References (specs + key source files):
       =crates/ah-executor-control-proto=.
     - [X] Server-side REST handler routing: each REST handler
       consults [`crate::executor_routing::ExecutorSessionRouter`]
-      and falls through to the local AgentFS path when the router
+      and falls through to the local AgentHarborFS path when the router
       returns =None= or =ExecutorRoute::Local=. Currently wired for
       =GET /sessions/{id}/diff=,
       =GET /branches/{id}/files/{path}=, and
@@ -2363,6 +2387,19 @@ References (specs + key source files):
       endpoints listed in §M15 Deliverables follow the same
       pattern and land alongside the persistent
       `sessions.executor_id` column refactor.
+    - [X] Terminal VM/devcontainer inspection capture: before managed
+      executor teardown, the server validates and durably stores the final
+      session diff, changed-file metadata and bodies, and per-file diffs under
+      tenant + canonical-child/parent-alias keys. The standard session REST
+      handlers and production =ah session diff/files/file= clients read this
+      state after route removal and server restart. Executor RPCs are bounded
+      and malformed data cannot publish a partially validated bundle; teardown
+      still runs after malformed, unavailable, or timed-out executor responses,
+      and only exact owned child/parent bindings are removed.
+      The shared stop/delete teardown path captures through the same boundary;
+      superseded aliases are invalidated, storage and durable response work run
+      on the blocking pool, symlinked store paths fail closed, and the next
+      mutation reconciles crash-left temporary/unreferenced files.
     - [X] =503 + executor_unreachable= error body, complete with
       =executor= and =presence= fields, surfaced when the
       [`ExecutorPresenceRegistry`] reports =Lost= / =Reaped=. The
@@ -2389,7 +2426,7 @@ References (specs + key source files):
 
 *** Verification
     - test_name: session_diff_routes_to_executor_when_executor_resident
-      file: crates/ah-rest-server/tests/session_diff_executor_routing.rs (NEW)
+      file: crates/ah-rest-server/tests/session_diff_executor_routing.rs
       description: |
         INTEGRATION TEST. Boots a fresh REST server with an
         [`ExecutorPresenceRegistry`] + [`StaticExecutorRouter`]
@@ -2409,7 +2446,7 @@ References (specs + key source files):
         `pull_rpc_dispatcher`'s unit tests.
 
     - test_name: session_diff_returns_503_when_executor_lost
-      file: crates/ah-rest-server/tests/session_diff_executor_routing.rs (NEW)
+      file: crates/ah-rest-server/tests/session_diff_executor_routing.rs
       description: |
         INTEGRATION TEST. Same setup, but ticks the presence
         registry past the M14 tight-for-tests
@@ -2419,8 +2456,85 @@ References (specs + key source files):
         and that NO pull-RPCs were issued for the Lost path.
       status: passing
 
+    - test_name: terminal_executor_inspection_survives_teardown_restart_and_cli_access
+      file: crates/ah-cli/tests/durable_session_inspection.rs
+      description: |
+        PRODUCTION-PATH INTEGRATION TEST. Boots the real REST server with a
+        mock terminal provider and a framed loopback-QUIC mock executor retained
+        in the real presence registry. Production dispatch therefore registers
+        child/parent routes and durable reservations before ExecuteAgent can
+        return. The test captures one child session plus its parent recording
+        alias, tears down the runtime and routes, and checks exact diff/list/
+        metadata/per-file diff/file bytes, content headers, and byte ranges.
+        It reopens the server on the same SQLite database and recordings root,
+        repeats REST inspection, invokes the real =ah session diff/files/file=
+        CLI, and proves a privilege-equivalent second tenant receives only 404
+        responses. An explicit mismatched snapshot also fails closed instead of
+        reaching host-local inspection. This is not a real guest E2E.
+      status: passing
+      evidence: Focused exact-name run passed 1/1 with no ignored or runtime-skipped test; the grouped required selector passed 35/35, the final-code =ah-rest-server= and =ah-cli= package runs passed 1,867/1,867 and 3,148/3,148 selected tests, and the CLI JUnit records both durable-session integration tests as passed. The no-argument workspace run completed both legs: root reported 22,744 passed, five failed, one timed out, and 93 static skips; platform passed 505/505. All six root failures passed exact serial reruns: the dependency-warmup, repository-init, AGY, Grok, and Codex cases passed without contention, and the shipped NixOS Layer-2 OCI archive case passed after the two intended new Rust sources were indexed because Git flakes omit untracked files. Final =fmt-rust-check= and =lint-rust= passed. =check-cargo-lock= passed all 18 root/platform and supported-target metadata checks with Cargo's resolved lock; the pinned =detours-rs= manifest declares only =windows 0.48=, so the stale =detours-rs -> cc= edge is correctly absent. The final bounded commit-verifier pass on =79bab9ceb1= reran the durable, binding, teardown, SingleUser, and production REST/CLI groups at 21/21, 17/17, 11/11, 1/1, and 2/2; =ah-rest-server= passed 1,867/1,867. The =ah-cli= package invocation passed 3,147/3,148 and hit one unrelated SSH ControlMaster startup timeout; that exact test passed 1/1 in 4.36 seconds on an immediate serial rerun. Locked workspace check, all 18 lock checks, formatting, lint, diff check, and the exact 12-path =prek= gate passed. Per the bounded-delta policy, this pass relies on the prior full root/platform baseline above because all intervening changes were independently audited and orthogonal except the Cargo-resolved dependency-list additions.
+
+    - test_name: malformed_terminal_capture_fails_atomically_but_still_tears_down
+      file: crates/ah-cli/tests/durable_session_inspection.rs
+      description: |
+        PRODUCTION-PATH INTEGRATION TEST. The framed loopback-QUIC mock executor
+        blocks ExecuteAgent while the test proves production dispatch has
+        registered exact child/parent routes and unreadable durable reservations.
+        It then returns a terminal result and malformed capture base64, proving
+        no readable canonical or parent snapshot is published while exact route
+        removal and mock-provider teardown still complete. A previously
+        published parent alias bound to a different canonical child is tested
+        separately and remains readable. This is not a real guest E2E.
+      status: passing
+      evidence: Focused exact-name run passed 1/1 with no ignored or runtime-skipped test; the final-code =ah-cli= package run passed 3,148/3,148 selected tests.
+
+    - test_name: teardown_active_vm_session_launch_captures_before_stop_or_delete_cleanup
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+      description: |
+        LOW-LAYER LIFECYCLE TEST. Exercises the teardown helper shared by stop
+        and delete, proving exact child/parent capture precedes route and
+        provider cleanup and remains readable afterward.
+      status: passing
+
+    - test_name: single_user_stop_capture_uses_default_tenant_storage_scope
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+      description: |
+        LOW-LAYER TENANT-SCOPE REGRESSION. Exercises the real stop teardown in
+        single-user mode with legacy organization metadata and proves both the
+        canonical child and parent alias are persisted under the middleware's
+        default tenant, never under the stale metadata tenant. Provider cleanup
+        runs once and both exact routes are removed after capture.
+      status: passing
+      evidence: Focused exact-name run passed 1/1 with no ignored or runtime-skipped test; the final-code =ah-rest-server= package run passed 1,867/1,867 selected tests.
+
+    - test_name: durable_inspection_async_load_does_not_block_runtime_worker
+      file: crates/ah-rest-server/src/durable_session_inspection.rs
+      description: |
+        LOW-LAYER CONCURRENCY TEST. Holds the store lock from another thread
+        and proves an async durable load leaves a single-thread Tokio runtime
+        responsive while lock, filesystem, digest, and JSON work execute on
+        the blocking pool.
+      status: passing
+
+    - test_name: durable_inspection_sweeps_crash_orphans_before_next_capture
+      file: crates/ah-rest-server/src/durable_session_inspection.rs
+      description: |
+        LOW-LAYER RETENTION TEST. Models a crash-left bundle and temporary
+        file, then proves the next capture reclaims both before publishing its
+        bounded replacement.
+      status: passing
+
+    - test_name: timed_out_terminal_inspection_still_tears_down_runtime
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+      description: |
+        LOW-LAYER FAILURE TEST. A pull client that never answers reaches the
+        bounded terminal-capture deadline, leaves fail-closed child/parent
+        reservations, and still proceeds through exact route and provider
+        teardown.
+      status: passing
+
     - test_name: branch_file_read_write_routes_to_executor
-      file: crates/ah-rest-server/tests/branch_file_executor_routing.rs (NEW)
+      file: crates/ah-rest-server/tests/branch_file_executor_routing.rs
       description: |
         INTEGRATION TEST. Same harness; GET
         =/api/v1/branches/{id}/files/<path>=, then PUT a new
@@ -2433,7 +2547,7 @@ References (specs + key source files):
       status: passing
 
     - test_name: ahr_recording_append_over_quic_stream
-      file: crates/ah-rest-server/tests/recording_append_m4.rs (EXTEND)
+      file: crates/ah-rest-server/tests/recording_append_m4.rs
       description: |
         INTEGRATION TEST. Drives the same batch through both the
         HTTP =/recording/append= path and the M15

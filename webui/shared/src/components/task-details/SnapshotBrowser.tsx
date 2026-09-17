@@ -4,7 +4,7 @@
  *
  * SnapshotBrowser component.
  *
- * Displays AgentFS snapshot timeline with provider status, branching
+ * Displays AgentHarborFS snapshot timeline with provider status, branching
  * visualization, and branch management panel. Shows chronological
  * snapshot history with connecting lines and branch point indicators.
  *

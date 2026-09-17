@@ -531,7 +531,7 @@ authorization checks before use.
 
 When using sub-agents or reviewers, keep edit ownership explicit. Discovery
 reviewers can run concurrently only when each reviewer has an isolated workspace
-such as a git worktree, AgentFS branch, filesystem snapshot, or equivalent
+such as a git worktree, AgentHarborFS branch, filesystem snapshot, or equivalent
 backend. Without workspace isolation, run reviewers sequentially by default.
 
 Only one agent should modify a given working tree at a time. If multiple
@@ -574,10 +574,10 @@ Example body:
 ```text
 Summary:
 - Add a regression test for a cross-tenant branch metadata poisoning attack.
-- Recheck AgentFS branch ownership before reading session file content.
+- Recheck AgentHarborFS branch ownership before reading session file content.
 
 Verification:
-- just test-rust-single test_agentfs_rest_resources_are_isolated_by_authenticated_tenant
+- just test-rust-single test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant
 - just test-rust
 - just lint-rust
 - prek run

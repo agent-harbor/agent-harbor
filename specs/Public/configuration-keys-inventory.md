@@ -84,13 +84,13 @@ Configuration keys:
 
 **Subsystem Config Type**: `BrowserAutomationConfig`
 
-### 4. Filesystem/Sandbox Configuration (agentfs-_, sandbox-_ crates)
+### 4. Filesystem/Sandbox Configuration (agentharborfs-_, sandbox-_ crates)
 
-**Primary Crates**: `agentfs-core`, `sandbox-core`
+**Primary Crates**: `agentharborfs-core`, `sandbox-core`
 
 Configuration keys:
 
-- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentfs"|"git"|"disable") - Filesystem snapshot provider
+- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentharborfs"|"git"|"disable") - Filesystem snapshot provider
   - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
 - `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
   - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)

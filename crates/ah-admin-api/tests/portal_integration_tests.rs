@@ -84,7 +84,7 @@ const SESSION_B: &str = "portal-session-token-b";
 impl PortalFixture {
     async fn new() -> Self {
         let db = Database::open_in_memory().await.unwrap();
-        let state = Arc::new(AdminApiState::new(db.clone()));
+        let state = Arc::new(AdminApiState::new(db.clone()).expect("SQLite local portal state"));
 
         let org_a = seed_org(&db, "portal-org-a").await;
         let org_b = seed_org(&db, "portal-org-b").await;
@@ -321,7 +321,7 @@ async fn test_portal_routes_require_valid_credentials() {
 #[tokio::test]
 async fn test_portal_deny_all_config_rejects_every_credential() {
     let db = Database::open_in_memory().await.unwrap();
-    let state = Arc::new(AdminApiState::new(db.clone()));
+    let state = Arc::new(AdminApiState::new(db.clone()).expect("SQLite local portal state"));
     let org_id = seed_org(&db, "deny-all-org").await;
     let app = create_portal_router_with_auth(state, PortalAuthConfig::deny_all());
 
@@ -1373,4 +1373,121 @@ async fn test_portal_ignores_client_supplied_tenant_identifiers() {
             .await
             .unwrap();
     assert_eq!(owned, 1);
+}
+
+/// A portal request must survive an unrelated concurrent SQLite writer.
+///
+/// `validate_and_stamp_api_key` runs on every portal request and both reads
+/// `api_keys`/`orgs` lifecycle state and writes `api_keys.last_used_at`. When
+/// it read first and wrote afterwards inside a DEFERRED WAL transaction,
+/// SQLite refused to promote the stale read snapshot and reported it
+/// immediately as SQLITE_BUSY_SNAPSHOT (517) -- or plain SQLITE_BUSY (5) while
+/// another connection held the write lock -- *without* invoking the busy
+/// handler, so `PRAGMA busy_timeout` never applied and the portal answered
+/// 500. The portal dashboard issues four requests concurrently against one
+/// credential, so this was reached on ordinary page loads rather than only
+/// under stress.
+///
+/// See https://www.sqlite.org/isolation.html#isolation_and_concurrency and the
+/// same lock-first treatment in `ah_local_db`
+/// (`task_store_update_does_not_promote_a_stale_sqlite_read_snapshot`).
+#[tokio::test]
+async fn portal_authentication_does_not_promote_a_stale_sqlite_read_snapshot() {
+    let mut log = TestLog::new("portal-auth-sqlite-writer-race");
+    let temp = tempfile::tempdir().expect("create SQLite test directory");
+    let database_url = format!("sqlite:{}", temp.path().join("portal.db").display());
+    // A file-backed database with room for a second connection: the in-memory
+    // fixture is capped at one connection and therefore cannot express writer
+    // contention at all.
+    let db = ah_local_db::Database::open(
+        &database_url,
+        &ah_local_db::PoolConfig {
+            min_connections: 1,
+            max_connections: 4,
+            ..ah_local_db::PoolConfig::default()
+        },
+    )
+    .await
+    .expect("open file-backed SQLite database");
+
+    let state = Arc::new(AdminApiState::new(db.clone()).expect("SQLite local portal state"));
+    let org = seed_org(&db, "portal-writer-race").await;
+    let admin = create_admin_router_with_auth(
+        state.clone(),
+        AdminAuthConfig::new([TEST_ADMIN_TOKEN]).unwrap(),
+    );
+    let portal = create_portal_router_with_auth(
+        state,
+        PortalAuthConfig::new([(SESSION_A.to_string(), org.clone())])
+            .unwrap()
+            .with_api_keys(),
+    );
+    let app: Router = admin.merge(portal);
+
+    // Mint the credential through the admin route, as the other tests do.
+    let mint = admin_request()
+        .method("POST")
+        .uri(format!("/admin/tenants/{org}/api-keys"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "description": "writer race" }).to_string(),
+        ))
+        .unwrap();
+    let minted = app.clone().oneshot(mint).await.unwrap();
+    assert_eq!(minted.status(), StatusCode::CREATED);
+    let bytes = minted.into_body().collect().await.unwrap().to_bytes();
+    let minted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let key = minted["key"].as_str().expect("minted key").to_string();
+
+    // Hold the SQLite write lock on another connection, exactly as a
+    // concurrent portal or admin request would, and release it shortly after
+    // the portal request starts. The read-then-write ordering failed here
+    // instead of waiting for the lock.
+    let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("acquire SQLite writer lock");
+    sqlx::query("UPDATE orgs SET name = ? WHERE CAST(id AS TEXT) = ?")
+        .bind("concurrent writer committed")
+        .bind(&org)
+        .execute(&mut *blocker)
+        .await
+        .expect("stage a concurrent write");
+    log.record("held a WAL writer transaction while portal authentication started");
+
+    let request = portal_request(&key).uri("/portal/tenant").body(Body::empty()).unwrap();
+    let portal_call = app.clone().oneshot(request);
+    let release_writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("COMMIT")
+            .execute(&mut *blocker)
+            .await
+            .expect("commit concurrent writer");
+    };
+    let (response, ()) = tokio::join!(portal_call, release_writer);
+    let response = response.expect("portal response");
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body).to_string();
+    log.record(format!("portal status={status} body={body}"));
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a concurrent SQLite writer must not fail portal authentication: {body}"
+    );
+
+    // The stamp is still applied, so the lock-first ordering did not silently
+    // skip the write it exists to protect.
+    let stamped: Option<String> =
+        sqlx::query_scalar("SELECT CAST(last_used_at AS TEXT) FROM api_keys WHERE id = ?")
+            .bind(minted["id"].as_str().expect("minted id"))
+            .fetch_one(db.pool())
+            .await
+            .expect("read last_used_at");
+    assert!(
+        stamped.is_some(),
+        "portal authentication must still stamp last_used_at"
+    );
 }

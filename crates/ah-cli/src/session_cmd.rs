@@ -425,6 +425,9 @@ pub struct SessionPromptArgs {
     pub message: Option<String>,
     #[arg(long = "message-file", conflicts_with = "message")]
     pub message_file: Option<PathBuf>,
+    /// Stable delivery id for safely retrying the exact same prompt request.
+    #[arg(long = "operation-id")]
+    pub operation_id: Option<String>,
     /// Attribute this delivery to a participant kind
     /// (`owner | collaborator | manager | channel | agent`). Subject to
     /// server-side authorization against the caller's credential
@@ -671,16 +674,26 @@ pub async fn handle_session_command(
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
             let response = target
                 .rest_client()
-                .prompt_session(&args.session_id, &SessionPromptRequest { prompt, from })
+                .prompt_session(
+                    &args.session_id,
+                    &SessionPromptRequest {
+                        prompt,
+                        from,
+                        operation_id: args.operation_id,
+                    },
+                )
                 .await?;
             if json {
                 print_json(&response)
             } else {
-                write_stdout_line(if response.accepted {
-                    "accepted"
+                let summary = if response.accepted {
+                    "accepted".to_string()
+                } else if let Some(reason) = response.stop_reason.as_deref() {
+                    format!("rejected: {reason}")
                 } else {
-                    "rejected"
-                })
+                    "rejected".to_string()
+                };
+                write_stdout_line(summary)
             }
         }
         SessionCommands::Participants(args) => {
@@ -733,6 +746,7 @@ pub async fn handle_session_command(
                         &SessionPromptRequest {
                             prompt: message.clone(),
                             from: None,
+                            operation_id: None,
                         },
                     )
                     .await?;
@@ -2084,7 +2098,14 @@ async fn run_session_feature(
                     };
                     let response = target
                         .rest_client()
-                        .prompt_session(session_id, &SessionPromptRequest { prompt, from: None })
+                        .prompt_session(
+                            session_id,
+                            &SessionPromptRequest {
+                                prompt,
+                                from: None,
+                                operation_id: None,
+                            },
+                        )
                         .await?;
                     if json {
                         print_json(&response)
@@ -2595,8 +2616,8 @@ fn format_session_detail(session: &Session) -> String {
     if let Some(continues) = &session.continues_from {
         out.push_str(&format!("Continues: {}\n", continues));
     }
-    if let Some(agentfs) = &session.agentfs_branch_id {
-        out.push_str(&format!("AgentFS:   branch {}\n", agentfs));
+    if let Some(agentharborfs) = &session.agentharborfs_branch_id {
+        out.push_str(&format!("AgentHarborFS:   branch {}\n", agentharborfs));
     }
     if let Some(base) = &session.base_snapshot {
         out.push_str(&format!("Base snap: {}\n", base.id));
@@ -2781,7 +2802,7 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
-                snapshot_provider: "agentfs".to_string(),
+                snapshot_provider: "agentharborfs".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
@@ -2802,7 +2823,7 @@ mod tests {
             parent_session_ids: vec![],
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: Some("branch-42".to_string()),
+            agentharborfs_branch_id: Some("branch-42".to_string()),
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -2833,14 +2854,14 @@ mod tests {
 
         // Workspace, vcs, and links must all be present.
         assert!(rendered.contains("/var/ah/workspaces/demo"));
-        assert!(rendered.contains("agentfs"));
+        assert!(rendered.contains("agentharborfs"));
         assert!(rendered.contains("feature/parser"));
         assert!(rendered.contains("deadbeef"));
         assert!(rendered.contains("https://github.com/demo/repo"));
         assert!(rendered.contains("/api/v1/sessions/demo-repo/feature/events"));
         assert!(rendered.contains("/api/v1/sessions/demo-repo/feature/logs"));
 
-        // Tenant/project/host/agentfs branch — all metadata the REST payload
+        // Tenant/project/host/agentharborfs branch — all metadata the REST payload
         // already carries.
         assert!(rendered.contains("tenant-alpha"));
         assert!(rendered.contains("proj-1"));
@@ -2988,7 +3009,7 @@ mod tests {
                 id: "snap-1".to_string(),
                 ts: 6.5,
                 label: "auto".to_string(),
-                provider: "agentfs".to_string(),
+                provider: "agentharborfs".to_string(),
                 snapshot: SessionFsSnapshotRef {
                     id: "snap-1".to_string(),
                     content_id: "ah1s:abc".to_string(),
@@ -3031,7 +3052,7 @@ mod tests {
 
         // Snapshot label, provider, size and branchability surface.
         assert!(rendered.contains("auto"));
-        assert!(rendered.contains("agentfs"));
+        assert!(rendered.contains("agentharborfs"));
         assert!(rendered.contains("4096"));
         assert!(rendered.contains("branchable=true"));
 

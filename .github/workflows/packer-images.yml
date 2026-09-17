@@ -19,9 +19,6 @@
 #   - VHD   (Hyper-V, Azure)
 #   - VMDK  (VMware, VirtualBox)
 #
-# Prerequisites (GitHub Secrets):
-#   CACHIX_AUTH_TOKEN - Nix binary cache authentication (for self-hosted runners)
-#
 # See infra/packer/README.md for local build instructions.
 
 name: Packer ZFS Images
@@ -72,12 +69,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Verify prerequisites
@@ -152,12 +147,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Verify prerequisites

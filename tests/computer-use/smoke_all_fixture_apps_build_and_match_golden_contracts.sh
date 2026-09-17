@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Smoke test: verify that all computer-use fixture applications have the
-# expected source files and that every golden contract is well-formed JSON
-# that conforms to the golden-contract schema.
+# expected source files, that their sources actually build (compiled for the
+# AppKit fixture, syntax-checked for the interpreted Electron and GTK
+# fixtures), and that every golden contract is well-formed JSON that conforms
+# to the golden-contract schema.
 #
 # Run inside the Nix dev shell (just computer-use-fixtures-smoke).
 
@@ -136,10 +138,80 @@ echo ""
 
 # --- AppKit fixture (macOS) ---
 echo "-- AppKit fixture --"
-check_file_exists "appkit/fixture.swift" "$FIXTURES/appkit/fixture.swift"
+check_file_exists "appkit/fixture.m" "$FIXTURES/appkit/fixture.m"
+check_file_exists "appkit/Info.plist" "$FIXTURES/appkit/Info.plist"
 check_file_exists "appkit/golden-contract.json" "$FIXTURES/appkit/golden-contract.json"
 check_valid_json "appkit/golden-contract.json valid JSON" "$FIXTURES/appkit/golden-contract.json"
 check_golden_contract "appkit/golden-contract.json schema" "$FIXTURES/appkit/golden-contract.json"
+
+# The AppKit fixture's root accessibility node is named by LaunchServices from
+# CFBundleName, so Info.plist's CFBundleName must equal the golden contract's
+# top-level tree name.  This check is platform-independent (plutil is macOS
+# only, so parse the plist with grep/sed rather than a plist tool).
+appkit_plist_name="$(tr -d '\n' <"$FIXTURES/appkit/Info.plist" |
+  sed -n 's/.*<key>CFBundleName<\/key>[[:space:]]*<string>\([^<]*\)<\/string>.*/\1/p')"
+appkit_contract_name="$(jq -r '.tree.name' "$FIXTURES/appkit/golden-contract.json")"
+if [[ -n "$appkit_plist_name" && "$appkit_plist_name" == "$appkit_contract_name" ]]; then
+  echo "  PASS  appkit/Info.plist CFBundleName matches golden contract tree name"
+  pass=$((pass + 1))
+else
+  echo "  FAIL  appkit/Info.plist CFBundleName matches golden contract tree name"
+  echo "    Info.plist CFBundleName: '${appkit_plist_name}'"
+  echo "    golden contract .tree.name: '${appkit_contract_name}'"
+  fail=$((fail + 1))
+fi
+
+# Actually build the AppKit fixture on macOS, exactly the way it is meant to be
+# built: as a minimal `.app` bundle.  Two guarantees ride on this.
+#
+# 1. The fixture is deliberately Objective-C rather than Swift so that it builds
+#    with the dev shell's clang against the Nix-pinned macOS SDK, with no Xcode
+#    toolchain involved.  A real compile is the only check that keeps that
+#    honest.
+# 2. The bundle layout is what makes LaunchServices report the application as
+#    "Agent Harbor Test Fixture" instead of "fixture"; a bare executable (even
+#    one carrying the same plist in a `-sectcreate __TEXT __info_plist`
+#    section) does not satisfy the golden contract's root node.  Building the
+#    bundle here keeps the tested artifact identical to the working one.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  appkit_build_dir="$(mktemp -d)"
+  appkit_app="$appkit_build_dir/Fixture.app"
+  appkit_build_log="$appkit_build_dir/build.log"
+  mkdir -p "$appkit_app/Contents/MacOS"
+  cp "$FIXTURES/appkit/Info.plist" "$appkit_app/Contents/Info.plist"
+  if clang -Wall -o "$appkit_app/Contents/MacOS/fixture" "$FIXTURES/appkit/fixture.m" \
+    -framework Cocoa -fobjc-arc >"$appkit_build_log" 2>&1 &&
+    [[ -x "$appkit_app/Contents/MacOS/fixture" ]]; then
+    echo "  PASS  appkit fixture builds as Fixture.app"
+    pass=$((pass + 1))
+  else
+    echo "  FAIL  appkit fixture builds as Fixture.app"
+    sed 's/^/    /' "$appkit_build_log"
+    fail=$((fail + 1))
+  fi
+
+  # The built bundle must link only against system frameworks: no Xcode paths
+  # and no /nix/store paths may leak into the artifact.
+  if [[ -x "$appkit_app/Contents/MacOS/fixture" ]]; then
+    appkit_bad_libs="$(otool -L "$appkit_app/Contents/MacOS/fixture" |
+      tail -n +2 | awk '{print $1}' | grep -E '^(/nix/store|/Applications/Xcode|.*/Xcode\.app)' || true)"
+    if [[ -z "$appkit_bad_libs" ]]; then
+      echo "  PASS  appkit fixture links only system libraries"
+      pass=$((pass + 1))
+    else
+      echo "  FAIL  appkit fixture links only system libraries"
+      printf '    %s\n' $appkit_bad_libs
+      fail=$((fail + 1))
+    fi
+  fi
+
+  rm -rf "$appkit_build_dir"
+else
+  echo "  SKIP  appkit fixture builds as Fixture.app  (not macOS)"
+  skip=$((skip + 1))
+  echo "  SKIP  appkit fixture links only system libraries  (not macOS)"
+  skip=$((skip + 1))
+fi
 echo ""
 
 # --- WPF fixture (Windows) ---

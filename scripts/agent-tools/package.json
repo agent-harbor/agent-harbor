@@ -1,0 +1,13 @@
+{
+  "name": "agent-harbor-agent-tools",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Pinned npm-distributed coding agents. Materialized by `repro run setup-agent-tools`; see repro.nim.",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "@google/gemini-cli": "0.59.0",
+    "@qwen-code/qwen-code": "0.23.4",
+    "@zed-industries/claude-code-acp": "0.16.2",
+    "@ampcode/cli": "0.0.1782120930-g64087b"
+  }
+}

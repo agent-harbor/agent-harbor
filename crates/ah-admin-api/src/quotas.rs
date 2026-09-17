@@ -6,9 +6,9 @@
 //! This module provides endpoints for managing tenant resource quotas.
 //! Quotas control limits like max requests per day, storage, concurrent sessions, etc.
 
-use crate::tenants::{AdminApiError, AdminApiState};
+use crate::tenants::{AdminApiError, AdminApiState, org_exists_on};
 use crate::{
-    audit::record_admin_audit_event,
+    audit::record_admin_audit_event_on,
     auth::AdminActor,
     models::{QuotasRequest, QuotasResponse},
 };
@@ -49,17 +49,14 @@ pub async fn get_quotas(
 
     info!("Getting quotas for tenant: {}", id);
 
-    // Check if tenant exists
-    let sql = state
-        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
-        .await?;
-    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
-
-    if tenant.is_none() {
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    if !org_exists_on(&state, tx.as_mut(), &id).await? {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    Ok(Json(read_quotas(&state, &id).await?))
+    let quotas = read_quotas_on(&state, tx.as_mut(), &id).await?;
+    tx.commit().await?;
+    Ok(Json(quotas))
 }
 
 /// Read the quota block out of one org's `settings` JSON.
@@ -74,13 +71,23 @@ pub(crate) async fn read_quotas(
     state: &Arc<AdminApiState>,
     org_id: &str,
 ) -> Result<QuotasResponse, AdminApiError> {
-    let sql = state
-        .portable_sql(
-            "SELECT CAST(settings AS TEXT) AS settings FROM orgs \
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let quotas = read_quotas_on(state, tx.as_mut(), org_id).await?;
+    tx.commit().await?;
+    Ok(quotas)
+}
+
+pub(crate) async fn read_quotas_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+) -> Result<QuotasResponse, AdminApiError> {
+    let sql = state.portable_sql_conn(
+        conn,
+        "SELECT CAST(settings AS TEXT) AS settings FROM orgs \
              WHERE CAST(id AS TEXT) = ?",
-        )
-        .await?;
-    let row = sqlx::query(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
+    );
+    let row = sqlx::query(&sql).bind(org_id).fetch_one(&mut *conn).await?;
 
     let settings_str: Option<String> = row.try_get("settings").ok().flatten();
     let settings: serde_json::Value = settings_str
@@ -137,14 +144,13 @@ pub async fn update_quotas(
 
     info!("Updating quotas for tenant: {}", id);
 
-    // Check if tenant exists
-    let sql = state
-        .portable_sql(
-            "SELECT CAST(settings AS TEXT) AS settings FROM orgs \
+    let mut tx = state.begin_tenant_operation(&id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT CAST(settings AS TEXT) AS settings FROM orgs \
              WHERE CAST(id AS TEXT) = ?",
-        )
-        .await?;
-    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
+    );
+    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(tx.as_mut()).await?;
 
     let tenant = tenant.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
@@ -191,23 +197,23 @@ pub async fn update_quotas(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Update tenant settings
-    let sql = state
-        .portable_sql(
-            "UPDATE orgs SET settings = @JSON@, updated_at = @TIMESTAMP@ \
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "UPDATE orgs SET settings = @JSON@, updated_at = @TIMESTAMP@ \
              WHERE CAST(id AS TEXT) = ?",
-        )
-        .await?;
+    );
     sqlx::query(&sql)
         .bind(&settings_json)
         .bind(&now)
         .bind(&id)
-        .execute(state.db.pool())
+        .execute(tx.as_mut())
         .await?;
 
     info!("Updated quotas for tenant {}", id);
 
-    record_admin_audit_event(
+    record_admin_audit_event_on(
         &state,
+        tx.as_mut(),
         &id,
         &actor,
         "update_quotas",
@@ -215,6 +221,7 @@ pub async fn update_quotas(
         serde_json::json!({ "updated_fields": audit_fields }),
     )
     .await?;
+    tx.commit().await?;
 
     // Return updated quotas
     let quotas = QuotasResponse {

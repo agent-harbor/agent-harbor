@@ -1,4 +1,4 @@
-2914
+2920
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -733,8 +733,8 @@ affordances
 agenix
 agentapi
 agentclientprotocol
-agentfs
-agentfsd
+agentharborfs
+agentharborfsd
 agentharbor
 agentharborbot
 agentic
@@ -1420,6 +1420,7 @@ gophercloud
 govcr
 gpgconf
 gpts
+gradlew
 grantpt
 granularities
 grayscale
@@ -1497,6 +1498,7 @@ infobars
 init
 initdb
 initialise
+initialised
 initialprompt
 inlines
 inlining
@@ -1610,7 +1612,7 @@ learnprompting
 lgetxattr
 lgwin
 libadwaita
-libagentfs
+libagentharborfs
 libah
 libasound
 libattr
@@ -2637,6 +2639,7 @@ ttyrec
 tuirs
 tunables
 tungstenite
+tvos
 twimg
 typecheck
 typenum
@@ -2774,6 +2777,7 @@ virtualmachineinstances
 virtualmachinerestores
 virtualmachines
 virtualmachinesnapshots
+visionos
 vite
 vitest
 vkms
@@ -2807,6 +2811,7 @@ waitpid
 wakeup
 wakeups
 wasmtime
+watchos
 wayvnc
 wcap
 wchan
@@ -2852,6 +2857,7 @@ wmctrl
 wmedia
 wmkdir
 wopen
+worklist
 worktree
 worktrees
 wrename

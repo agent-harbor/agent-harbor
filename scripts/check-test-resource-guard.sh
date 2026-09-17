@@ -10,7 +10,7 @@ if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
   # Enable verbose logging in interpose shims so test failures capture
   # full traces. Write to $NEXTEST_ENV so nextest passes them to test binaries.
   if [[ -n "${NEXTEST_ENV:-}" ]]; then
-    echo "AGENTFS_INTERPOSE_LOG=1" >>"$NEXTEST_ENV"
+    echo "AGENTHARBORFS_INTERPOSE_LOG=1" >>"$NEXTEST_ENV"
     echo "STACKABLE_HOOKS_LOG=1" >>"$NEXTEST_ENV"
   fi
   exit 0

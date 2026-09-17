@@ -23,23 +23,23 @@ ah_project_can_sudo() {
   command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1
 }
 
-ah_project_find_agentfs_interpose_shim() {
+ah_project_find_agentharborfs_interpose_shim() {
   local source_root="${1:-}"
   local target_root="${CARGO_TARGET_DIR:-$source_root/target}"
   local candidate
 
-  if [[ -n "${AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH:-}" && -f "$AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH" ]]; then
-    printf '%s\n' "$AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH"
+  if [[ -n "${AH_HOST_AGENTHARBORFS_INTERPOSE_SHIM_PATH:-}" && -f "$AH_HOST_AGENTHARBORFS_INTERPOSE_SHIM_PATH" ]]; then
+    printf '%s\n' "$AH_HOST_AGENTHARBORFS_INTERPOSE_SHIM_PATH"
     return 0
   fi
 
   for candidate in \
-    "$target_root"/debug/libagentfs_interpose_shim.so \
-    "$target_root"/debug/deps/libagentfs_interpose_shim*.so \
-    "$target_root"/release/libagentfs_interpose_shim.so \
-    "$target_root"/release/deps/libagentfs_interpose_shim*.so \
-    /tmp/ah-vm-build/libagentfs_interpose_shim.so \
-    /tmp/ah-vm-build/libagentfs_interpose_shim*.so; do
+    "$target_root"/debug/libagentharborfs_interpose_shim.so \
+    "$target_root"/debug/deps/libagentharborfs_interpose_shim*.so \
+    "$target_root"/release/libagentharborfs_interpose_shim.so \
+    "$target_root"/release/deps/libagentharborfs_interpose_shim*.so \
+    /tmp/ah-vm-build/libagentharborfs_interpose_shim.so \
+    /tmp/ah-vm-build/libagentharborfs_interpose_shim*.so; do
     if [[ -f "$candidate" ]]; then
       printf '%s\n' "$candidate"
       return 0
@@ -49,23 +49,23 @@ ah_project_find_agentfs_interpose_shim() {
   return 1
 }
 
-ah_project_install_agentfs_interpose_shim() {
+ah_project_install_agentharborfs_interpose_shim() {
   local source_root="${1:-}"
   local shim
 
-  if ! shim="$(ah_project_find_agentfs_interpose_shim "$source_root")"; then
-    echo "WARN: host-built AgentFS interpose shim missing; keeping base-image shim state" >&2
+  if ! shim="$(ah_project_find_agentharborfs_interpose_shim "$source_root")"; then
+    echo "WARN: host-built AgentHarborFS interpose shim missing; keeping base-image shim state" >&2
     return 0
   fi
   if ! ah_project_can_sudo; then
-    echo "WARN: passwordless sudo unavailable; cannot install AgentFS interpose shim from $shim" >&2
+    echo "WARN: passwordless sudo unavailable; cannot install AgentHarborFS interpose shim from $shim" >&2
     return 0
   fi
 
-  echo ">>> installing AgentFS interpose shim from $shim" >&2
+  echo ">>> installing AgentHarborFS interpose shim from $shim" >&2
   sudo -n install -d -m 0755 /usr/local/lib
-  sudo -n install -m 0644 "$shim" /usr/local/lib/libagentfs_interpose_shim.so
-  echo "    agentfs shim: /usr/local/lib/libagentfs_interpose_shim.so" >&2
+  sudo -n install -m 0644 "$shim" /usr/local/lib/libagentharborfs_interpose_shim.so
+  echo "    agentharborfs shim: /usr/local/lib/libagentharborfs_interpose_shim.so" >&2
 }
 
 ah_project_effective_uid() {

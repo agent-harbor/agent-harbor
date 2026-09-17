@@ -30,7 +30,7 @@
 #   -h, --help          Show this help message
 #
 # Package Variants:
-#   agent-harbor-fs      FUSE filesystem (agentfs-fuse binary)
+#   agent-harbor-fs      FUSE filesystem (agentharborfs-fuse binary)
 #   agent-harbor-cli     CLI tools (ah, ah-fs-snapshots-daemon)
 #   agent-harbor         Full suite (includes fs, cli, and ai-tools)
 #   agent-harbor-gui     Desktop application (Electron)
@@ -902,11 +902,11 @@ verify_installation() {
   log_step "Verifying installation"
 
   # Determine which command to check based on package variant
-  # - agent-harbor-fs: only has agentfs-fuse
+  # - agent-harbor-fs: only has agentharborfs-fuse
   # - agent-harbor-cli: has ah command
   # - agent-harbor: has ah command (full suite)
   if [ "${PACKAGE_VARIANT}" = "agent-harbor-fs" ]; then
-    VERIFY_CMD="agentfs-fuse"
+    VERIFY_CMD="agentharborfs-fuse"
     VERIFY_FLAG="--help"
   else
     VERIFY_CMD="ah"
@@ -936,7 +936,7 @@ verify_installation() {
   }
 
   if [ "${PACKAGE_VARIANT}" = "agent-harbor-fs" ]; then
-    log_info "Installation verified: agentfs-fuse is available"
+    log_info "Installation verified: agentharborfs-fuse is available"
   else
     log_info "Installation verified: ${VERSION_OUTPUT}"
   fi
@@ -1011,14 +1011,14 @@ print_success() {
   printf "Installed package: %s\n" "${PACKAGE_VARIANT}"
   case "${PACKAGE_VARIANT}" in
   agent-harbor)
-    printf "  Contents: Full suite (ah CLI, ah-fs-snapshots-daemon, agentfs-fuse)\n"
+    printf "  Contents: Full suite (ah CLI, ah-fs-snapshots-daemon, agentharborfs-fuse)\n"
     printf "  + AI tools: codex, codex-acp, claude-code-acp (via dependency)\n"
     ;;
   agent-harbor-cli)
     printf "  Contents: CLI tools (ah, ah-fs-snapshots-daemon)\n"
     ;;
   agent-harbor-fs)
-    printf "  Contents: FUSE filesystem (agentfs-fuse)\n"
+    printf "  Contents: FUSE filesystem (agentharborfs-fuse)\n"
     ;;
   esac
   # M24: Show AI tools when installed separately
@@ -1039,7 +1039,7 @@ print_success() {
     printf "  ah webui               Start the web interface\n"
     ;;
   agent-harbor-fs)
-    printf "  agentfs-fuse --help    Show FUSE filesystem options\n"
+    printf "  agentharborfs-fuse --help    Show FUSE filesystem options\n"
     ;;
   esac
   # M24: Show AI tools commands when installed
@@ -1166,7 +1166,7 @@ Package Variants:
                          closure. No external dependencies required.
 
 Package Contents:
-  agent-harbor-fs       FUSE filesystem (agentfs-fuse binary)
+  agent-harbor-fs       FUSE filesystem (agentharborfs-fuse binary)
   agent-harbor-cli      CLI tools (ah, ah-fs-snapshots-daemon)
   agent-harbor          Full suite (includes fs, cli, and ai-tools)
   agent-harbor-gui      Desktop application (Electron)

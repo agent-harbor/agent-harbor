@@ -337,6 +337,20 @@ to drive iteration. Same endpoint as the full API
 (`GET /api/v1/sessions/{id}/events`); the SDK provides an iterator
 abstraction in the language wrappers.
 
+#### `readSession`
+
+Reads the durable session resource after an event stream closes. A final
+turn notification is not sufficient evidence that the session's recorder and
+lifecycle status have been persisted; this call returns the authoritative
+`status` from `GET /api/v1/sessions/{id}`. The session must belong to the task
+scoped by the SDK token. The task binding is established before a spawned
+sub-session becomes executable and is immutable through ordinary lifecycle
+updates; status, recorder, or executor updates must not detach the session from
+that task. The server may use its own pre-persistence admission record to
+preserve the binding during cache-before-database creation, but client-provided
+lineage is never authorization evidence. A token for another task remains
+forbidden even when sessions share a workspace or parent relationship.
+
 ### Task state
 
 #### `readTask` / `readTaskSessions` / `readMilestones`
@@ -605,9 +619,9 @@ refuses a sub-session that carries a budget label; and `budget` sits
 beside `agent`, `model` and `executor` in the graph's forbidden node
 fields. The second matters as much as the first, because the daemon
 stamps the validated ceiling onto the task's own session labels — that
-is how it survives a restart without a second store, and it is why an
-unrefused spawn label would genuinely raise the budget rather than
-merely being ignored.
+is how it survives a restart without a second store, and it is why a
+spawn label that escaped refusal would genuinely raise the budget
+rather than merely being ignored.
 
 **Admission is checked before work starts, not after.** `spawnSession`
 and `ask` both consult `remaining - reserved` and return `429` with
@@ -621,7 +635,7 @@ is worse than no session, because someone has to work out which half.
 session ends. The scheduler reserves a per-role estimate on admission
 and settles the difference on completion.
 
-Admission is serialised per task, so two concurrent `spawnSession` calls
+Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
 the `429`. The lock is in-process: two daemons serving the same task can
 each admit against the same snapshot, over-admitting by at most one
@@ -751,7 +765,7 @@ narrower per-sub-session **tokens** remain a later refinement, but the
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 
-**What the gate is today: defence in depth, not a live boundary.** The
+**What the gate is today: defense in depth, not a live boundary.** The
 rule above is implemented and asserted at both layers, and it is
 currently unreachable in production, because **no production path mints
 a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
@@ -1347,6 +1361,7 @@ debugging any REST client.
 | `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                                                           |
 | `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                                                             |
 | `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                                                           |
+| `readSession`                      | `GET  /api/v1/sessions/{id}`                                 | —                                                                                                           |
 | `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                                                           |
 | `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                                                           |
 | `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                                                           |
@@ -1459,11 +1474,11 @@ answer.
   for the editor extension PRDs and
   [Editor-Support/Editor-Support.milestones.org](Editor-Support/Editor-Support.milestones.org)
   for the parallel implementation plan.
-- **Cross-machine branch sync.** The `/api/v1/agentfs/*` endpoint family
+- **Cross-machine branch sync.** The `/api/v1/agentharborfs/*` endpoint family
   (CAS blobs, branch manifests, prefetch, import lifecycle, share URLs)
   is _not_ exposed through the TaskOrchestrationSDK — managers don't
   share branches across machines; users do, via the editor extensions
-  and the WebUI. See [AgentFS/Cross-Machine-Branch-Sharing.md](AgentFS/Cross-Machine-Branch-Sharing.md).
+  and the WebUI. See [AgentHarborFS/Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md).
 
 ## Cross-references
 
@@ -1479,7 +1494,7 @@ answer.
   routing for the `channels.notify` capability.
 - [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
   — sibling extension surface (daemon REST/SSE clients, not SDK consumers).
-- [AgentFS/Cross-Machine-Branch-Sharing.md](AgentFS/Cross-Machine-Branch-Sharing.md)
+- [AgentHarborFS/Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md)
   — content-addressed identifier scheme that flows into responses from
   this SDK's snapshot/branch capabilities.
 - [Complete-REST-API.milestones.org](Complete-REST-API.milestones.org)

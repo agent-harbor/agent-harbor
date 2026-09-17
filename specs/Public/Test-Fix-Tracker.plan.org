@@ -25,50 +25,50 @@
   - Defer full test suite execution until the end of the initiative after milestone fixes are complete.
   - After the final full-suite run, update this status file to reflect pass/fail outcomes and any follow-up work.
 
-** M001: agentfs-concurrency-stress-tests::generators::tests::test_arb_path_validity
+** M001: agentharborfs-concurrency-stress-tests::generators::tests::test_arb_path_validity
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `agentfs-concurrency-stress-tests::generators::tests::test_arb_path_validity`
+    - [X] Investigate and fix `agentharborfs-concurrency-stress-tests::generators::tests::test_arb_path_validity`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: agentfs-concurrency-stress-tests::generators::tests::test_arb_path_validity
-      file: crates/agentfs-concurrency-stress-tests/src/generators.rs
+    - test_name: agentharborfs-concurrency-stress-tests::generators::tests::test_arb_path_validity
+      file: crates/agentharborfs-concurrency-stress-tests/src/generators.rs
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:AgentFS/AgentFS-Core-Testing.md][AgentFS-Core-Testing.md]], [[file:AgentFS/AgentFS.md][AgentFS.md]]
-    - Targeted verification passed with `just test-rust-single -p agentfs-concurrency-stress-tests test_arb_path_validity` (1 passed).
+    Related docs: [[file:AgentHarborFS/AgentHarborFS-Core-Testing.md][AgentHarborFS-Core-Testing.md]], [[file:AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]]
+    - Targeted verification passed with `just test-rust-single -p agentharborfs-concurrency-stress-tests test_arb_path_validity` (1 passed).
     - No code changes were required in this iteration; the milestone test currently passes on Windows in this environment.
     - Full gate was executed per iteration requirements with `just test-rust`; it still reports many known failures across later milestones (for example M002 and numerous higher-level integration tests), so no additional M001-coupled fix was warranted in this loop.
     - Lint gate command `just lint-rust` could not run because the current toolchain is missing Clippy (`cargo-clippy.exe` not installed).
     - `prek run` completed successfully (all hooks skipped because no staged file set was present).
 
-** M002: agentfs-concurrency-stress-tests::smoke::test_arb_path_generator
+** M002: agentharborfs-concurrency-stress-tests::smoke::test_arb_path_generator
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `agentfs-concurrency-stress-tests::smoke::test_arb_path_generator`
+    - [X] Investigate and fix `agentharborfs-concurrency-stress-tests::smoke::test_arb_path_generator`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: agentfs-concurrency-stress-tests::smoke::test_arb_path_generator
-      file: crates/agentfs-concurrency-stress-tests/tests/smoke.rs
+    - test_name: agentharborfs-concurrency-stress-tests::smoke::test_arb_path_generator
+      file: crates/agentharborfs-concurrency-stress-tests/tests/smoke.rs
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:AgentFS/AgentFS-Core-Testing.md][AgentFS-Core-Testing.md]], [[file:AgentFS/AgentFS.md][AgentFS.md]]
-    - Reproduced the Windows failure using `just test-rust-single -p agentfs-concurrency-stress-tests test_arb_path_generator`; proptest minimized to `path = "/a"` and failed the smoke assertion that required `is_absolute()`.
-    - Updated `crates/agentfs-concurrency-stress-tests/tests/smoke.rs` to validate `path.has_root()` instead of `path.is_absolute()` for this generator, matching the rooted-path contract used by the crate's unit tests on all platforms.
-    - Targeted verification passed with `just test-rust-single -p agentfs-concurrency-stress-tests test_arb_path_generator` (1 passed).
-    - Full gate was executed with `just test-rust`; it still fails due to many known downstream milestones (JUnit summary: 6142 tests, 191 failures), and `agentfs-concurrency-stress-tests::smoke::test_arb_path_generator` is passing in that full run.
+    Related docs: [[file:AgentHarborFS/AgentHarborFS-Core-Testing.md][AgentHarborFS-Core-Testing.md]], [[file:AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]]
+    - Reproduced the Windows failure using `just test-rust-single -p agentharborfs-concurrency-stress-tests test_arb_path_generator`; proptest minimized to `path = "/a"` and failed the smoke assertion that required `is_absolute()`.
+    - Updated `crates/agentharborfs-concurrency-stress-tests/tests/smoke.rs` to validate `path.has_root()` instead of `path.is_absolute()` for this generator, matching the rooted-path contract used by the crate's unit tests on all platforms.
+    - Targeted verification passed with `just test-rust-single -p agentharborfs-concurrency-stress-tests test_arb_path_generator` (1 passed).
+    - Full gate was executed with `just test-rust`; it still fails due to many known downstream milestones (JUnit summary: 6142 tests, 191 failures), and `agentharborfs-concurrency-stress-tests::smoke::test_arb_path_generator` is passing in that full run.
     - Lint gate command `just lint-rust` could not run because the current toolchain is missing Clippy (`cargo-clippy.exe` not installed).
     - `prek run` completed successfully (hooks skipped because no staged file set was present).
 
@@ -245,493 +245,493 @@
 
 *** Verification
     - test_name: cargo-test-catalog::execution_tests::test_execute_with_special_chars_in_args
-      file: crates/cargo-test-catalog/src/bin/print-args.rs
+      file: crates/cargo-test-catalog/tests/execution_tests.rs
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M013: cargo-test-catalog::external_harness::ext::agentfs_basic_execution
+** M013: cargo-test-catalog::external_harness::ext::agentharborfs_basic_execution
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_basic_execution`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_basic_execution`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_basic_execution
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_basic_execution
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M014: cargo-test-catalog::external_harness::ext::agentfs_branch_binding
+** M014: cargo-test-catalog::external_harness::ext::agentharborfs_branch_binding
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_branch_binding`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_branch_binding`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_branch_binding
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_branch_binding
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M015: cargo-test-catalog::external_harness::ext::agentfs_child_process_fork
+** M015: cargo-test-catalog::external_harness::ext::agentharborfs_child_process_fork
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_child_process_fork`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_child_process_fork`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_child_process_fork
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_child_process_fork
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M016: cargo-test-catalog::external_harness::ext::agentfs_child_process_pipeline
+** M016: cargo-test-catalog::external_harness::ext::agentharborfs_child_process_pipeline
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_child_process_pipeline`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_child_process_pipeline`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_child_process_pipeline
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_child_process_pipeline
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M017: cargo-test-catalog::external_harness::ext::agentfs_child_process_subshell
+** M017: cargo-test-catalog::external_harness::ext::agentharborfs_child_process_subshell
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_child_process_subshell`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_child_process_subshell`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_child_process_subshell
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_child_process_subshell
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M018: cargo-test-catalog::external_harness::ext::agentfs_cleanup_on_exit
+** M018: cargo-test-catalog::external_harness::ext::agentharborfs_cleanup_on_exit
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_cleanup_on_exit`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_cleanup_on_exit`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_cleanup_on_exit
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_cleanup_on_exit
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M019: cargo-test-catalog::external_harness::ext::agentfs_crash_cleanup
+** M019: cargo-test-catalog::external_harness::ext::agentharborfs_crash_cleanup
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_crash_cleanup`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_crash_cleanup`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_crash_cleanup
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_crash_cleanup
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M020: cargo-test-catalog::external_harness::ext::agentfs_filesystem_isolation
+** M020: cargo-test-catalog::external_harness::ext::agentharborfs_filesystem_isolation
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_filesystem_isolation`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_filesystem_isolation`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_filesystem_isolation
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_filesystem_isolation
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M021: cargo-test-catalog::external_harness::ext::agentfs_interpose_handshake
+** M021: cargo-test-catalog::external_harness::ext::agentharborfs_interpose_handshake
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_interpose_handshake`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_interpose_handshake`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_interpose_handshake
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_interpose_handshake
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M022: cargo-test-catalog::external_harness::ext::agentfs_interrupt_cleanup
+** M022: cargo-test-catalog::external_harness::ext::agentharborfs_interrupt_cleanup
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_interrupt_cleanup`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_interrupt_cleanup`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_interrupt_cleanup
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_interrupt_cleanup
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M023: cargo-test-catalog::external_harness::ext::agentfs_isolation_from_outside
+** M023: cargo-test-catalog::external_harness::ext::agentharborfs_isolation_from_outside
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_isolation_from_outside`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_isolation_from_outside`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_isolation_from_outside
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_isolation_from_outside
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M024: cargo-test-catalog::external_harness::ext::agentfs_isolation_git_provider
+** M024: cargo-test-catalog::external_harness::ext::agentharborfs_isolation_git_provider
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_isolation_git_provider`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_isolation_git_provider`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_isolation_git_provider
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_isolation_git_provider
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M025: cargo-test-catalog::external_harness::ext::agentfs_isolation_zfs_provider
+** M025: cargo-test-catalog::external_harness::ext::agentharborfs_isolation_zfs_provider
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_isolation_zfs_provider`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_isolation_zfs_provider`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_isolation_zfs_provider
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_isolation_zfs_provider
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M026: cargo-test-catalog::external_harness::ext::agentfs_modify_isolation_via_bind
+** M026: cargo-test-catalog::external_harness::ext::agentharborfs_modify_isolation_via_bind
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_modify_isolation_via_bind`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_modify_isolation_via_bind`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_modify_isolation_via_bind
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_modify_isolation_via_bind
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M027: cargo-test-catalog::external_harness::ext::agentfs_network_egress_enabled
+** M027: cargo-test-catalog::external_harness::ext::agentharborfs_network_egress_enabled
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_network_egress_enabled`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_network_egress_enabled`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_network_egress_enabled
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_network_egress_enabled
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M028: cargo-test-catalog::external_harness::ext::agentfs_network_isolation
+** M028: cargo-test-catalog::external_harness::ext::agentharborfs_network_isolation
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_network_isolation`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_network_isolation`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_network_isolation
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_network_isolation
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M029: cargo-test-catalog::external_harness::ext::agentfs_orphan_cleanup_on_restart
+** M029: cargo-test-catalog::external_harness::ext::agentharborfs_orphan_cleanup_on_restart
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_orphan_cleanup_on_restart`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_orphan_cleanup_on_restart`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_orphan_cleanup_on_restart
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_orphan_cleanup_on_restart
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M030: cargo-test-catalog::external_harness::ext::agentfs_overlay_persistence
+** M030: cargo-test-catalog::external_harness::ext::agentharborfs_overlay_persistence
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_overlay_persistence`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_overlay_persistence`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_overlay_persistence
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_overlay_persistence
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M031: cargo-test-catalog::external_harness::ext::agentfs_process_isolation
+** M031: cargo-test-catalog::external_harness::ext::agentharborfs_process_isolation
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_process_isolation`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_process_isolation`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_process_isolation
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_process_isolation
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M032: cargo-test-catalog::external_harness::ext::agentfs_provider_telemetry
+** M032: cargo-test-catalog::external_harness::ext::agentharborfs_provider_telemetry
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_provider_telemetry`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_provider_telemetry`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_provider_telemetry
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_provider_telemetry
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M033: cargo-test-catalog::external_harness::ext::agentfs_read_through_bind
+** M033: cargo-test-catalog::external_harness::ext::agentharborfs_read_through_bind
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_read_through_bind`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_read_through_bind`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_read_through_bind
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_read_through_bind
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M034: cargo-test-catalog::external_harness::ext::agentfs_readonly_baseline
+** M034: cargo-test-catalog::external_harness::ext::agentharborfs_readonly_baseline
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_readonly_baseline`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_readonly_baseline`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_readonly_baseline
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_readonly_baseline
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M035: cargo-test-catalog::external_harness::ext::agentfs_sandbox_tools_resolution
+** M035: cargo-test-catalog::external_harness::ext::agentharborfs_sandbox_tools_resolution
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_sandbox_tools_resolution`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_sandbox_tools_resolution`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_sandbox_tools_resolution
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_sandbox_tools_resolution
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M036: cargo-test-catalog::external_harness::ext::agentfs_secrets_protection
+** M036: cargo-test-catalog::external_harness::ext::agentharborfs_secrets_protection
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_secrets_protection`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_secrets_protection`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_secrets_protection
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_secrets_protection
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M037: cargo-test-catalog::external_harness::ext::agentfs_single_test_flag
+** M037: cargo-test-catalog::external_harness::ext::agentharborfs_single_test_flag
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_single_test_flag`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_single_test_flag`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_single_test_flag
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_single_test_flag
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M038: cargo-test-catalog::external_harness::ext::agentfs_transport_no_seatbelt
+** M038: cargo-test-catalog::external_harness::ext::agentharborfs_transport_no_seatbelt
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_transport_no_seatbelt`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_transport_no_seatbelt`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_transport_no_seatbelt
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_transport_no_seatbelt
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
 *** Implementation Details
     Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
 
-** M039: cargo-test-catalog::external_harness::ext::agentfs_writable_carveouts
+** M039: cargo-test-catalog::external_harness::ext::agentharborfs_writable_carveouts
    :PROPERTIES:
    :status: completed
    :END:
 
 *** Deliverables
-    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_writable_carveouts`
+    - [X] Investigate and fix `cargo-test-catalog::external_harness::ext::agentharborfs_writable_carveouts`
     - [X] Record concise notes and update date after verification
 
 *** Verification
-    - test_name: cargo-test-catalog::external_harness::ext::agentfs_writable_carveouts
-      file: tests/catalog/agentfs-sandbox.yml
+    - test_name: cargo-test-catalog::external_harness::ext::agentharborfs_writable_carveouts
+      file: tests/catalog/agentharborfs-sandbox.yml
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 
@@ -2512,7 +2512,7 @@
 
 *** Verification
     - test_name: ah-tui::scenario_tests::scenarios::user_input::test_user_input
-      file: crates/ah-tui/src/view/card_rendering.rs
+      file: crates/ah-tui/tests/scenarios/user_input.rs
       description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
       status: passing
 

@@ -539,7 +539,8 @@ in
       description = ''
         Serving-only systemd EnvironmentFile for real-hosted deployments. It
         must contain distinct `AH_SERVING_DATABASE_URL`,
-        `AH_WORKER_DATABASE_URL`, and `AH_MAINTENANCE_DATABASE_URL` identities
+        `AH_WORKER_DATABASE_URL` (authenticated directly as the product-owned
+        `ah_session_delivery_worker`), and `AH_MAINTENANCE_DATABASE_URL` identities
         plus the exact same `AH_ORG_CONTEXT_HMAC_KEY` used by the one-shot and
         the hosted runtime secrets, and must not contain a migration/owner
         variable. Runtime keys such as SSO_SECRETS_KEK, AH_JWT_SECRET, executor

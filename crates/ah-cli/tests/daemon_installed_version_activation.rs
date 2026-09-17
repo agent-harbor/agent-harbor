@@ -1113,6 +1113,9 @@ fn nix_wrapper_creates_runner_runtime_pin() {
         &[
             "export AH_RUNTIME_ROOT=",
             "export AH_RUNTIME_ROOT_CHANNEL=",
+            "export AH_LIB_DIR=",
+            "AH_LIB_DIR_PACKAGE_DEFAULT",
+            "\\$AH_RUNTIME_ROOT/share/agent-harbor/ah-lib",
             "export AH_BIN=",
             "export AH_NIX_STORE_BIN=",
             "export PATH=\"$out/bin:",
@@ -1939,6 +1942,7 @@ impl TestLog {
     }
 
     fn failure_hint(&self) -> String {
-        format!("full test log: {}", self.path.display())
+        let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        format!("full test log: {} ({size} bytes)", self.path.display())
     }
 }

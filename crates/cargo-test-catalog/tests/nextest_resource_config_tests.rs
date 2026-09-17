@@ -8,11 +8,12 @@
 //! scheduling pressure: otherwise-correct PTY, editor, and rendered-TUI tests
 //! ran concurrently until host capacity was exhausted or watchdogs expired.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 
 // Only the Unix cleanup-script probes below sleep, so the import is gated the
 // same way its uses are — otherwise it is dead on Windows and trips
@@ -34,7 +35,7 @@ const PTY_GROUP: &str = HOST_INTERACTIVE_GROUP;
 const NESTED_CARGO_GROUP: &str = "nested-cargo";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const DELEGATED_AGENT_LIFECYCLE_GROUP: &str = "delegated-agent-lifecycle";
-const AGENTFS_INTERPOSE_GROUP: &str = "agentfs-interpose-singleton";
+const AGENTHARBORFS_INTERPOSE_GROUP: &str = "agentharborfs-interpose-singleton";
 const BROWSER_PROFILE_COOKIE_GROUP: &str = "browser-profile-cookie-checks";
 const SCHEDULED_TASKS_TOOLS_GROUP: &str = "scheduled-tasks-tools";
 const IDE_EDITOR_E2E_GROUP: &str = HOST_INTERACTIVE_GROUP;
@@ -45,18 +46,51 @@ const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
+const PRODUCTION_LAYER4_BUDGET_TEST: &str =
+    "vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget";
+const PRODUCTION_LAYER4_BUDGET_SELECTOR: &str = "package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)";
+const PRODUCTION_LAYER2_BUDGET_SELECTOR: &str = "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)";
+/// Slowest recorded wall time of the production Layer-4 evaluation, rounded UP
+/// to whole seconds from the 1105.76s observation documented beside the override
+/// in `.config/nextest.toml` (`cargo test -- --exact` outside nextest on a
+/// loaded macOS/aarch64 host, 1-minute load average 8.99 falling to 5.95).
+/// Rounding up keeps the derived floor from ever being laxer than the
+/// observation it came from.
+const PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS: u64 = 1_106;
+/// The literal the seconds figure above was transcribed from. It is asserted
+/// against the raw text of `.config/nextest.toml` so a re-measurement cannot
+/// update the documented figure and silently leave this file's copy behind --
+/// the config and this guard drifting apart is precisely how the Layer-4 budget
+/// check broke before (see `PRODUCTION_LAYER4_MIN_BUDGET_MARGIN`).
+const PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER: &str = "1105.76s";
+/// Minimum ratio of termination budget to slowest observation, as
+/// (numerator, denominator) so the comparison stays in integer arithmetic.
+///
+/// The three recorded measurements span 4.5x (247.42s / 320.69s / 1105.76s),
+/// because the subject is `nix eval --impure` over the whole flake plus
+/// thousands of `git cat-file` spawns: its wall time tracks how warm the Nix
+/// eval cache and the git object store are, and what else the schedule is
+/// running. A budget that merely matches the slowest observation is a flake
+/// waiting to happen, so require a quarter again on top of it.
+const PRODUCTION_LAYER4_MIN_BUDGET_MARGIN: (u64, u64) = (5, 4);
+/// Bounds on the Layer-4 termination grace period, in seconds. The lower bound
+/// leaves a terminated evaluation time to flush its log; the upper bound keeps
+/// "grace" from becoming a second, undeclared timeout.
+const PRODUCTION_LAYER4_GRACE_PERIOD_BOUNDS_SECS: std::ops::RangeInclusive<u64> = 10..=60;
 const LOOP_MODES_SELECTOR: &str = "package(loop-modes-e2e)";
 const LOOP_MODES_DESIGN_FANOUT_SELECTOR: &str = "package(loop-modes-e2e) & test(/design_fanout/)";
+const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
+    "package(ah-admin-api) & binary(hosted_portal_pg)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-migrate) & binary(migration_pg)",
-    "package(ah-rest-server) & binary(/^(hosted_boot_pg|hosted_rls_boot)$/)",
+    "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
-    "(package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))",
+    "(package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     "legacy_signed_context_pg",
@@ -78,6 +112,7 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     "pm1_extra_entitlement_pg",
     "sso_secrets_pg",
     "team_integration",
+    "tpwi_m2_security_scoped_tables",
     "ws15_share_backends_pg",
 ];
 const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
@@ -86,6 +121,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-admin-api",
         cargo_target_args: &["--lib"],
         nextest_target: "ah-admin-api",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-admin-api/tests/hosted_portal_pg.rs",
+        package: "ah-admin-api",
+        cargo_target_args: &["--test", "hosted_portal_pg"],
+        nextest_target: "ah-admin-api::hosted_portal_pg",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-m16-redteam-check/tests/m16_redteam.rs",
@@ -98,6 +139,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-migrate",
         cargo_target_args: &["--test", "migration_pg"],
         nextest_target: "ah-migrate::migration_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/draft_store_request_role_pg.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "draft_store_request_role_pg"],
+        nextest_target: "ah-rest-server::draft_store_request_role_pg",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/hosted_boot_pg.rs",
@@ -125,10 +172,15 @@ const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
     "package(ah-delegated-agent-session) & binary(lifecycle_integration)";
-const AGENTFS_INTERPOSE_CASE_SELECTOR: &str = "package(agentfs) & test(/case_1_interpose/)";
-const AGENTFS_CORE_FD_SELECTOR: &str = "package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
-const AGENTFS_SHARED_MOUNT_SELECTOR: &str = "package(agentfs) & test(/case_[2345]_/)";
-const REST_AGENTFS_SHARED_MOUNT_SELECTORS: &[&str] = &[
+const AGENTHARBORFS_INTERPOSE_CASE_SELECTOR: &str =
+    "package(agentharborfs) & test(/case_1_interpose/)";
+const AGENTHARBORFS_CORE_FD_SELECTOR: &str = "package(agentharborfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
+const AGENTHARBORFS_SHARED_MOUNT_SELECTOR: &str = "package(agentharborfs) & test(/case_[2345]_/)";
+const REST_CONFIGURATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)";
+const REST_OVERLAY_ISOLATION_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)";
+const REST_CONFIGURATION_MATRIX_SOURCE: &str =
+    "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs";
+const REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS: &[&str] = &[
     "binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)",
     "binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)",
 ];
@@ -159,6 +211,7 @@ const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scen
 const GROK_FS_ISOLATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
     "package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)";
+const BROAD_REST_MATRIX_SELECTOR_FRAGMENT: &str = "test(/rest_api_.*matrix/)";
 const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
 const REPO_INIT_MOCK_PROVIDER_SELECTOR: &str =
     "package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)";
@@ -1112,17 +1165,415 @@ fn the_known_contention_flakes_are_marked_with_retries() {
         .expect("the flake override must carry a filter");
     // Each name is listed individually rather than matched by a wildcard, so a
     // newly flaky sibling cannot join the quarantine without someone saying so.
+    //
+    // `cold_spawns_daemon_and_returns_stream` used to be on this list and is
+    // deliberately gone. `2cff4b8c0` ("test(daemon): isolate discovery protocol
+    // timing") replaced full daemon startup in the discovery suite with a real
+    // IPC listener and an atomic PID-file peer, so the strict readiness
+    // deadline now measures discovery rather than unrelated database
+    // migrations. That removed the contention the retry marking existed to
+    // absorb, and the same commit dropped both the filter clause and its
+    // comment-block entry. This list is what asserts the quarantine's contents,
+    // so it has to follow -- exactly what the panic message below prescribes
+    // for a flake whose root cause was fixed.
     for expected in [
         "loop_mode_",
         "design_fanout_(amp|gemini)",
         "spec_refine_rigid_amp",
-        "cold_spawns_daemon_and_returns_stream",
     ] {
         assert!(
             filter.contains(expected),
             "the known-contention-flake filter no longer covers {expected:?}. \
              If its root cause was fixed, remove it from the comment block too; \
              if it was dropped by accident, restore it.\nfilter was:\n{filter}"
+        );
+    }
+}
+
+#[test]
+fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+    let layer4_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_LAYER4_BUDGET_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let webui_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_WEBUI_CSR_BUILD_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let layer2_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_LAYER2_BUDGET_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let design_fanout_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_DESIGN_FANOUT_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let loop_modes_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str) == Some(LOOP_MODES_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let pgcrypto_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("test-group").and_then(toml::Value::as_str)
+                == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+        })
+        .collect::<Vec<_>>();
+    let default_timeout = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("slow-timeout"));
+    let list_result = run_nextest_list_for_layer4_budget_test(&root);
+    let mut evidence = format!(
+        "selector={PRODUCTION_LAYER4_BUDGET_SELECTOR}\n\
+         layer4 selector indexes={:?}\n\
+         production WebUI selector indexes={:?}\n\
+         production Layer-2 selector indexes={:?}\n\
+         shared pgcrypto authority indexes={:?}\n\
+         design_fanout selector indexes={:?}\n\
+         loop-modes selector indexes={:?}\n\
+         profile.default.slow-timeout={default_timeout:#?}\n",
+        layer4_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        webui_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        layer2_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        pgcrypto_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        design_fanout_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        loop_modes_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+    )
+    .into_bytes();
+    match &list_result {
+        Ok(output) => {
+            evidence.extend_from_slice(
+                format!("nextest-list-status={}\n--- stdout ---\n", output.status).as_bytes(),
+            );
+            evidence.extend_from_slice(&output.stdout);
+            evidence.extend_from_slice(b"\n--- stderr ---\n");
+            evidence.extend_from_slice(&output.stderr);
+        }
+        Err(error) => {
+            evidence.extend_from_slice(format!("nextest-list-error={error}\n").as_bytes());
+        }
+    }
+    let log = write_resource_config_log(&root, "production-layer4-budget-reservation", evidence);
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        layer4_matches.len(),
+        1,
+        "profile.default must define exactly one production Layer-4 budget reservation; {context}"
+    );
+    let (layer4_index, layer4_override) = layer4_matches[0];
+    assert_eq!(
+        layer4_override.get("threads-required").and_then(toml::Value::as_str),
+        Some("num-test-threads"),
+        "the production Layer-4 Nix evaluation must reserve every nextest worker; {context}"
+    );
+    assert_eq!(
+        layer4_override.len(),
+        3,
+        "the Layer-4 reservation must contain only its exact filter, all-worker reservation, and bounded timeout; {context}"
+    );
+    let layer4_timeout = layer4_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!("the Layer-4 reservation must define a bounded timeout; {context}")
+        });
+    assert_eq!(
+        layer4_timeout.len(),
+        3,
+        "the Layer-4 timeout must contain only period, termination count, and grace period; {context}"
+    );
+    // The budget below is checked as a PROPERTY of the recorded measurements
+    // rather than pinned to one magic `(period, budget)` pair, and that is a
+    // deliberate reaction to how this guard broke. `b4f6be4b5` introduced the
+    // override and this assertion together at 60s x 5 = 300s, in sync.
+    // `eb2a0355f` then re-measured the subject and raised the override to
+    // 600s x 3 = 1800s, touching only `.config/nextest.toml` -- so the pinned
+    // pair here started failing against a config that was now the CORRECT one.
+    // A guard that has to be hand-edited whenever the value it guards
+    // legitimately moves will be out of date the first time someone forgets.
+    // Encoding *why* a budget is acceptable means a future re-measurement only
+    // has to update the measurement.
+    let (layer4_period, layer4_budget) = nextest_slow_timeout_budget(layer4_timeout)
+        .unwrap_or_else(|| {
+            panic!(
+                "the Layer-4 timeout must state a parseable `period` and an integer \
+                 `terminate-after`; {context}"
+            )
+        });
+    let (margin_numerator, margin_denominator) = PRODUCTION_LAYER4_MIN_BUDGET_MARGIN;
+    let minimum_layer4_budget =
+        (PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS * margin_numerator).div_ceil(margin_denominator);
+    assert!(
+        layer4_budget >= minimum_layer4_budget,
+        "the Layer-4 termination budget is {layer4_budget}s, but the slowest recorded \
+         production evaluation is {PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS}s and the budget \
+         must clear it by at least {margin_numerator}/{margin_denominator}, i.e. \
+         {minimum_layer4_budget}s. Either raise `slow-timeout` on the Layer-4 override in \
+         `.config/nextest.toml`, or -- if the evaluation genuinely got faster -- re-measure \
+         it, record the new figure WITH its host conditions in that file's comment block, and \
+         update PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS and \
+         PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER here to match; {context}"
+    );
+    // Keeping the guard honest about its own input: the seconds constant above
+    // is a transcription of a figure that lives in the config's comment block,
+    // and a transcription with no check is a copy waiting to go stale.
+    let config_text = fs::read_to_string(root.join(".config/nextest.toml")).unwrap_or_else(|err| {
+        panic_with_log(
+            &format!("failed to re-read .config/nextest.toml: {err}"),
+            &log,
+        )
+    });
+    assert!(
+        config_text.contains(PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER),
+        "the slowest Layer-4 measurement this guard derives its floor from \
+         ({PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER}) is no longer recorded in \
+         `.config/nextest.toml`. If the test was re-measured, update \
+         PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS and PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER \
+         to the new slowest observation so the floor tracks it; do not simply delete the \
+         measurement, because the budget has no justification without one; {context}"
+    );
+    // Presence alone is only half a transcription check: it catches the config
+    // moving out from under this file, but not this file's seconds constant
+    // being edited down while the marker stays put -- and down is the direction
+    // that silently loosens the floor. Tie the two together so neither can move
+    // without the other.
+    let marker_secs = PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER
+        .trim_end_matches('s')
+        .parse::<f64>()
+        .unwrap_or_else(|err| {
+            panic_with_log(
+                &format!(
+                    "PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER \
+                     ({PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER:?}) must be a duration literal \
+                     in whole or fractional seconds: {err}"
+                ),
+                &log,
+            )
+        });
+    assert_eq!(
+        PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS,
+        marker_secs.ceil() as u64,
+        "PRODUCTION_LAYER4_SLOWEST_OBSERVED_SECS must be \
+         {PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER} rounded UP to whole seconds. Rounding up \
+         is deliberate: it keeps the derived floor from ever being laxer than the measurement \
+         it came from; {context}"
+    );
+    let layer4_terminate_after = layer4_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| {
+            panic!("the Layer-4 timeout must set `terminate-after` to an integer; {context}")
+        });
+    assert!(
+        layer4_terminate_after >= 2,
+        "the Layer-4 timeout terminates after {layer4_terminate_after} period(s) of \
+         {layer4_period}s. nextest emits a SLOW notice once per period and kills the test on \
+         the last one, so a count below 2 kills it without ever marking it slow -- the run log \
+         then cannot distinguish an evaluation that was merely slow from one that was \
+         terminated. See https://nexte.st/docs/configuration/#slow-tests-and-timeouts; {context}"
+    );
+    let layer4_grace = layer4_timeout
+        .get("grace-period")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("the Layer-4 timeout must retain a bounded termination grace period; {context}")
+        });
+    let layer4_grace_secs = parse_timeout_duration(layer4_grace)
+        .unwrap_or_else(|err| {
+            panic_with_log(
+                &format!("the Layer-4 grace period {layer4_grace:?} must parse: {err}"),
+                &log,
+            )
+        })
+        .as_secs();
+    assert!(
+        PRODUCTION_LAYER4_GRACE_PERIOD_BOUNDS_SECS.contains(&layer4_grace_secs),
+        "the Layer-4 grace period is {layer4_grace_secs}s; it must fall within \
+         {:?}s -- long enough for a terminated evaluation to flush its log, short enough that \
+         `grace-period` does not become a second undeclared timeout; {context}",
+        PRODUCTION_LAYER4_GRACE_PERIOD_BOUNDS_SECS
+    );
+
+    assert_eq!(
+        webui_matches.len(),
+        1,
+        "the protected production WebUI reservation must remain unique; {context}"
+    );
+    assert_eq!(
+        webui_matches[0].0, 0,
+        "the protected production WebUI reservation must remain first; {context}"
+    );
+    assert_eq!(
+        pgcrypto_matches.len(),
+        1,
+        "the protected shared pgcrypto authority override must remain unique; {context}"
+    );
+    let pgcrypto_index = pgcrypto_matches[0].0;
+    assert!(
+        preceding_test_group_overrides(&overrides, pgcrypto_index).is_empty(),
+        "the shared pgcrypto authority must remain the first test-group override; {context}"
+    );
+
+    assert_eq!(
+        layer2_matches.len(),
+        1,
+        "the protected production Layer-2 reservation must remain unique; {context}"
+    );
+    let (layer2_index, layer2_override) = layer2_matches[0];
+    assert_eq!(
+        layer2_override.len(),
+        3,
+        "the production Layer-2 reservation must retain only its filter, all-worker reservation, and timeout; {context}"
+    );
+    assert_eq!(
+        layer2_override.get("threads-required").and_then(toml::Value::as_str),
+        Some("num-test-threads"),
+        "the production Layer-2 archive build must retain its all-worker reservation; {context}"
+    );
+    let layer2_timeout = layer2_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!(
+                "the production Layer-2 archive build must retain its bounded timeout; {context}"
+            )
+        });
+    assert_eq!(
+        layer2_timeout.len(),
+        3,
+        "the production Layer-2 timeout must contain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        nextest_slow_timeout_budget(layer2_timeout),
+        Some((300, 1_800)),
+        "the production Layer-2 archive build must retain its 30-minute budget; {context}"
+    );
+    // The Layer-4 ceiling is derived here rather than pinned beside the floor
+    // above, because the Layer-2 archive build is what the Layer-4 evaluation
+    // feeds: letting a stalled evaluation outlive the build it produces inputs
+    // for would turn a bounded window into an effectively unbounded one. Reading
+    // the ceiling off the already-asserted Layer-2 budget also avoids minting a
+    // second constant that would have to be edited in lockstep with it.
+    let layer2_budget = nextest_slow_timeout_budget(layer2_timeout)
+        .map(|(_, budget)| budget)
+        .unwrap_or_else(|| {
+            panic!("the production Layer-2 budget must be parseable to bound Layer-4; {context}")
+        });
+    assert!(
+        layer4_budget <= layer2_budget,
+        "the Layer-4 termination budget is {layer4_budget}s, which exceeds the {layer2_budget}s \
+         Layer-2 archive build budget it feeds. A Layer-4 evaluation allowed to outlive that \
+         build is not meaningfully bounded. Lower the Layer-4 `slow-timeout` in \
+         `.config/nextest.toml`, or -- if the evaluation really is this slow -- say so by \
+         raising the Layer-2 budget first and recording why; {context}"
+    );
+    assert_eq!(
+        layer2_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("30s"),
+        "the production Layer-2 archive build must retain its 30-second termination grace; {context}"
+    );
+
+    assert_eq!(
+        design_fanout_matches.len(),
+        1,
+        "the protected design_fanout override must remain unique; {context}"
+    );
+    assert_eq!(
+        loop_modes_matches.len(),
+        1,
+        "the protected package-wide loop-modes override must remain unique; {context}"
+    );
+    assert!(
+        layer2_index > webui_matches[0].0
+            && layer2_index > pgcrypto_index
+            && layer2_index < layer4_index
+            && layer4_index < design_fanout_matches[0].0
+            && design_fanout_matches[0].0 < loop_modes_matches[0].0,
+        "the production reservations and loop-mode overrides must retain their relative first-match order; {context}"
+    );
+
+    let default_timeout = default_timeout
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("profile.default slow-timeout must be configured; {context}"));
+    assert_eq!(
+        default_timeout.len(),
+        3,
+        "profile.default slow-timeout must retain only period, termination count, and grace period; {context}"
+    );
+    assert_eq!(
+        nextest_slow_timeout_budget(default_timeout),
+        Some((30, 60)),
+        "the Layer-4-specific budget must not weaken the default timeout for any other test; {context}"
+    );
+    assert_eq!(
+        default_timeout.get("grace-period").and_then(toml::Value::as_str),
+        Some("10s"),
+        "profile.default must retain its 10-second termination grace period; {context}"
+    );
+
+    let list_output = list_result.unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to list the production Layer-4 nextest selector: {error}"),
+            &log,
+        )
+    });
+    assert!(
+        list_output.status.success(),
+        "cargo nextest list must accept the exact Layer-4 selector; {context}"
+    );
+    let listed_tests = String::from_utf8_lossy(&list_output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    // Everything above is a property of `.config/nextest.toml` and is asserted on
+    // every platform. THIS check additionally requires the selector's SUBJECT to
+    // be compiled, and it is not on Windows: `vm::recipe::tests` is declared
+    // `#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]`
+    // (`crates/ah-cli/src/vm/recipe.rs`), so `cargo nextest list` correctly
+    // returns an empty set there and the comparison could only ever fail.
+    //
+    // Scoped to the subject's own platforms rather than gating the whole test,
+    // so the reservation and timeout invariants keep their Windows coverage --
+    // those are the parts a Windows regression could actually break.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert_eq!(
+            listed_tests,
+            [format!("ah-cli {PRODUCTION_LAYER4_BUDGET_TEST}")],
+            "the exact Layer-4 selector must match only its intended production test; {context}"
+        );
+    } else {
+        assert!(
+            listed_tests.is_empty(),
+            "the Layer-4 subject test is compiled only on linux/macOS, so the selector              must match nothing elsewhere; a match here means the subject's cfg gate              changed and this platform split is now stale; {context}"
         );
     }
 }
@@ -1317,6 +1768,47 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
          package-wide loop-modes override (index {package_wide_loop_modes_index}); nextest \
          applies the first matching override, so reversing them silently disables the \
          design_fanout budget instead of failing; {context}"
+    );
+
+    // The `_amp` column carries the same rule for the same reason, and it needs
+    // asserting for the same reason design_fanout does: reversing it with the
+    // package-wide override does NOT error, it silently drops the amp budget
+    // back to 480s. That is not a hypothetical — `loop_mode_implement_rigid_amp`
+    // is a MEASURED 900s+ wedge without the amp-session fix and a measured 469.8s
+    // pass with it, so a silently-disabled budget puts the whole amp column back
+    // under a cap it does not fit.
+    let amp_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(LOOP_MODES_AMP_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        amp_matches.len(),
+        1,
+        "profile.default must retain exactly one narrow `_amp` loop-modes override; {context}"
+    );
+    let amp_index = amp_matches[0].0;
+    assert!(
+        amp_index < package_wide_loop_modes_index,
+        "the narrow `_amp` override (index {amp_index}) must precede the package-wide \
+         loop-modes override (index {package_wide_loop_modes_index}); nextest applies the \
+         first matching override, so reversing them silently disables the amp budget \
+         instead of failing; {context}"
+    );
+    let amp_timeout = amp_matches[0]
+        .1
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("the `_amp` override must define a bounded timeout; {context}"));
+    assert_eq!(
+        nextest_slow_timeout_budget(amp_timeout),
+        Some((60, 900)),
+        "the amp column's budget must stay at the measured 900s: enough for a 469.8s \
+         uncontended case plus contention headroom, and still short enough to fail a \
+         genuinely wedged loop; {context}"
     );
     let loop_modes_override = loop_modes_matches[0].1;
     assert_eq!(
@@ -1594,37 +2086,28 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
             actual, expected,
             "profile.{profile} shared authority selector must be the exact reviewed binary/test allowlist; {context}"
         );
+        // ONE resolution covers every mutation target for this profile; see
+        // `pgcrypto_resolution_metadata` for why this is a single call rather
+        // than one per target.
+        let resolution = pgcrypto_authority_resolution(&root, profile, filter);
+        let resolution_context = test_log_context(&resolution.log);
+        assert!(
+            resolution.success,
+            "cargo nextest show-config must resolve profile.{profile}; {resolution_context}"
+        );
+        assert!(
+            resolution.stdout.contains(&format!(
+                "group: {SHARED_PGCRYPTO_AUTHORITY_GROUP} (max threads = 1)"
+            )),
+            "profile.{profile} did not resolve to the singleton authority group; {resolution_context}"
+        );
+        assert!(
+            resolution.stdout.contains(&format!("override for {profile} profile")),
+            "profile.{profile} did not resolve from that profile's authority override; {resolution_context}"
+        );
         for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
-            let output_result =
-                run_pgcrypto_nextest_group_resolution(&root, profile, target, filter);
-            let resolution_log =
-                write_pgcrypto_nextest_resolution_log(&root, profile, target, &output_result);
-            let resolution_context = test_log_context(&resolution_log);
-            let output = output_result.unwrap_or_else(|error| {
-                panic_with_log(
-                    &format!(
-                        "failed to execute cargo nextest show-config for profile {profile} and target {target:?}: {error}"
-                    ),
-                    &resolution_log,
-                )
-            });
             assert!(
-                output.status.success(),
-                "cargo nextest show-config must resolve profile.{profile} target {target:?}; {resolution_context}"
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                stdout.contains(&format!(
-                    "group: {SHARED_PGCRYPTO_AUTHORITY_GROUP} (max threads = 1)"
-                )),
-                "profile.{profile} target {target:?} did not resolve to the singleton authority group; {resolution_context}"
-            );
-            assert!(
-                stdout.contains(&format!("override for {profile} profile")),
-                "profile.{profile} target {target:?} did not resolve from that profile's authority override; {resolution_context}"
-            );
-            assert!(
-                stdout.contains(&format!("      {}:", target.nextest_target)),
+                resolution.stdout.contains(&format!("      {}:", target.nextest_target)),
                 "profile.{profile} authority output did not enumerate target {target:?}; {resolution_context}"
             );
         }
@@ -2232,29 +2715,34 @@ fn editor_e2e_has_first_match_timeout_budget_before_broad_pty() {
 }
 
 #[test]
-fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() {
+fn agentharborfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
 
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
-        .and_then(|groups| groups.get(AGENTFS_INTERPOSE_GROUP))
+        .and_then(|groups| groups.get(AGENTHARBORFS_INTERPOSE_GROUP))
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
-        .unwrap_or_else(|| panic!("{AGENTFS_INTERPOSE_GROUP} group must declare max-threads"));
+        .unwrap_or_else(|| {
+            panic!("{AGENTHARBORFS_INTERPOSE_GROUP} group must declare max-threads")
+        });
     assert_eq!(
         max_threads, 1,
-        "AgentFS interpose and passthrough-FD tests share singleton host resources"
+        "AgentHarborFS interpose and passthrough-FD tests share singleton host resources"
     );
 
     for profile in ["default", "single"] {
-        let filter = filter_for_group(&config, profile, AGENTFS_INTERPOSE_GROUP);
-        for selector in [AGENTFS_INTERPOSE_CASE_SELECTOR, AGENTFS_CORE_FD_SELECTOR] {
+        let filter = filter_for_group(&config, profile, AGENTHARBORFS_INTERPOSE_GROUP);
+        for selector in [
+            AGENTHARBORFS_INTERPOSE_CASE_SELECTOR,
+            AGENTHARBORFS_CORE_FD_SELECTOR,
+        ] {
             assert!(
                 filter.contains(selector),
-                "profile.{profile} {AGENTFS_INTERPOSE_GROUP} filter is missing \
+                "profile.{profile} {AGENTHARBORFS_INTERPOSE_GROUP} filter is missing \
                  {selector}; filter:\n{filter}"
             );
         }
@@ -2262,27 +2750,134 @@ fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() 
 }
 
 #[test]
-fn agentfs_shared_mount_tests_are_queued_before_process_start() {
+fn agentharborfs_shared_mount_tests_are_queued_before_process_start() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
+    let source_path = root.join(REST_CONFIGURATION_MATRIX_SOURCE);
     let log = write_resource_config_log(
         &root,
-        "agentfs-shared-mount",
+        "agentharborfs-shared-mount",
         format!(
-            "group=agentfs-shared-mount\nprofiles=default,single\nselectors={:#?}\n",
-            REST_AGENTFS_SHARED_MOUNT_SELECTORS
+            "group=agentharborfs-shared-mount\nprofiles=default,single\nselectors={:#?}\nsource={}\n",
+            REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS,
+            source_path.display(),
         ),
     );
+    let context = || test_log_context(&log);
+    let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to read {}: {error}", source_path.display()),
+            &log,
+        )
+    });
+    let syntax = syn::parse_file(&source).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to parse {} as Rust: {error}", source_path.display()),
+            &log,
+        )
+    });
+
+    let max_cells = rust_usize_constant(&syntax, "REST_CONFIGURATION_MATRIX_MAX_CELLS")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST_CONFIGURATION_MATRIX_MAX_CELLS must be a literal usize",
+                &log,
+            )
+        });
+    let cell_timeout =
+        rust_duration_secs_constant(&syntax, "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT")
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT must be a literal Duration::from_secs",
+                    &log,
+                )
+            });
+    let timeout_headroom = rust_duration_secs_constant(
+        &syntax,
+        "REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM",
+    )
+    .unwrap_or_else(|| {
+        panic_with_log(
+            "REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM must be a literal Duration::from_secs",
+            &log,
+        )
+    });
+    let profile_timeout = rust_duration_secs_constant(
+        &syntax,
+        "REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT",
+    )
+    .unwrap_or_else(|| {
+        panic_with_log(
+            "REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT must be a literal Duration::from_secs",
+            &log,
+        )
+    });
+    let derived_timeout =
+        cell_timeout.saturating_mul(max_cells as u64).saturating_add(timeout_headroom);
+    let matrix_function = rust_function(&syntax, "test_rest_api_configuration_matrix")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST configuration matrix source must define test_rest_api_configuration_matrix",
+                &log,
+            )
+        });
+    let matrix_loop = rust_for_loop_over_path(matrix_function, "configs").unwrap_or_else(|| {
+        panic_with_log(
+            "REST configuration matrix must execute every selected config through one loop",
+            &log,
+        )
+    });
+    let result_initializer = rust_local_initializer_in_block(&matrix_loop.body, "result")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST configuration matrix loop must retain its per-cell result block",
+                &log,
+            )
+        });
+    let syn::Expr::Await(awaited_result) = result_initializer else {
+        panic_with_log(
+            "REST configuration matrix per-cell result block must be awaited",
+            &log,
+        );
+    };
+    let syn::Expr::Async(cell_execution) = awaited_result.base.as_ref() else {
+        panic_with_log(
+            "REST configuration matrix per-cell result must remain an async block",
+            &log,
+        );
+    };
+    let builder_initializer = rust_local_initializer_in_block(&cell_execution.block, "builder")
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "REST configuration matrix cell must construct a RestTaskHarnessBuilder",
+                &log,
+            )
+        });
+    let harness_timeout = rust_method_call_in_chain(builder_initializer, "timeout")
+        .filter(|call| {
+            call.args.len() == 1
+                && rust_path_is(&call.args[0], "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT")
+        })
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "every selected REST configuration matrix cell must pass the contract-checked \
+                 timeout to RestTaskHarnessBuilder",
+                &log,
+            )
+        });
 
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
-        .and_then(|groups| groups.get("agentfs-shared-mount"))
+        .and_then(|groups| groups.get("agentharborfs-shared-mount"))
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
         .unwrap_or_else(|| {
-            panic_with_log("agentfs-shared-mount group must declare max-threads", &log)
+            panic_with_log(
+                "agentharborfs-shared-mount group must declare max-threads",
+                &log,
+            )
         });
     if max_threads != 1 {
         panic_with_log(
@@ -2294,15 +2889,17 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
         );
     }
 
+    let mut profile_timeouts = Vec::new();
+    let mut profile_retries = Vec::new();
     for profile in ["default", "single"] {
-        let filter = filter_for_group(&config, profile, "agentfs-shared-mount");
-        for selector in std::iter::once(AGENTFS_SHARED_MOUNT_SELECTOR)
-            .chain(REST_AGENTFS_SHARED_MOUNT_SELECTORS.iter().copied())
+        let filter = filter_for_group(&config, profile, "agentharborfs-shared-mount");
+        for selector in std::iter::once(AGENTHARBORFS_SHARED_MOUNT_SELECTOR)
+            .chain(REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS.iter().copied())
         {
             if !filter.contains(selector) {
                 panic_with_log(
                     &format!(
-                        "profile.{profile} agentfs-shared-mount filter is missing \
+                        "profile.{profile} agentharborfs-shared-mount filter is missing \
                          {selector}; filter:\n{filter}"
                     ),
                     &log,
@@ -2311,43 +2908,141 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
         }
 
         let overrides = profile_overrides(&config, profile);
-        let rest_override_index = overrides
+        let overlay_matches = overrides
             .iter()
-            .position(|override_table| {
-                override_table.get("test-group").and_then(toml::Value::as_str)
-                    == Some("agentfs-shared-mount")
-                    && override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
-                        |filter| {
-                            REST_AGENTFS_SHARED_MOUNT_SELECTORS
-                                .iter()
-                                .all(|selector| filter.contains(selector))
-                        },
-                    )
+            .enumerate()
+            .filter(|(_, override_table)| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(REST_OVERLAY_ISOLATION_SELECTOR)
             })
+            .collect::<Vec<_>>();
+        if overlay_matches.len() != 1
+            || overlay_matches[0].1.get("test-group").and_then(toml::Value::as_str)
+                != Some("agentharborfs-shared-mount")
+        {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} must define exactly one narrow, serialized REST overlay \
+                     isolation override"
+                ),
+                &log,
+            );
+        }
+        let overlay_override_index = overlay_matches[0].0;
+        let matrix_matches = overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, override_table)| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(REST_CONFIGURATION_MATRIX_SELECTOR)
+            })
+            .collect::<Vec<_>>();
+        if matrix_matches.len() != 1 {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} must define exactly one narrow REST configuration matrix \
+                     override, found {}",
+                    matrix_matches.len()
+                ),
+                &log,
+            );
+        }
+        let (matrix_override_index, matrix_override) = matrix_matches[0];
+        if matrix_override.get("test-group").and_then(toml::Value::as_str)
+            != Some("agentharborfs-shared-mount")
+        {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix must retain \
+                     agentharborfs-shared-mount serialization"
+                ),
+                &log,
+            );
+        }
+        if matrix_override.contains_key("retries") {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix override must not retry cells"
+                ),
+                &log,
+            );
+        }
+        let slow_timeout = matrix_override
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
             .unwrap_or_else(|| {
                 panic_with_log(
                     &format!(
-                        "profile.{profile} must assign both REST AgentFS mount \
-                         scenarios to agentfs-shared-mount in one narrow override"
+                        "profile.{profile} REST configuration matrix override must set a \
+                         bounded slow-timeout"
                     ),
                     &log,
                 )
             });
+        let timeout_keys = slow_timeout.keys().map(String::as_str).collect::<BTreeSet<_>>();
+        let expected_timeout_keys = ["grace-period", "period", "terminate-after"]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if timeout_keys != expected_timeout_keys {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix slow-timeout must contain \
+                     exactly period, terminate-after, and grace-period; found {timeout_keys:?}"
+                ),
+                &log,
+            );
+        }
+        let (period, budget) = nextest_slow_timeout_budget(slow_timeout).unwrap_or_else(|| {
+            panic_with_log(
+                &format!("profile.{profile} REST configuration matrix slow-timeout must be valid"),
+                &log,
+            )
+        });
+        let grace_period = slow_timeout
+            .get("grace-period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} REST configuration matrix slow-timeout needs a valid \
+                         grace-period"
+                    ),
+                    &log,
+                )
+            });
+        profile_timeouts.push((profile, period, budget, grace_period.as_secs()));
+        let profile_retry_count = config
+            .get("profile")
+            .and_then(toml::Value::as_table)
+            .and_then(|profiles| profiles.get(profile))
+            .and_then(toml::Value::as_table)
+            .and_then(|profile| profile.get("retries"))
+            .map(|retries| {
+                retries.as_integer().unwrap_or_else(|| {
+                    panic_with_log(
+                        &format!("profile.{profile}.retries must be an integer"),
+                        &log,
+                    )
+                })
+            })
+            .unwrap_or(0);
+        if profile_retry_count != 0 {
+            panic_with_log(
+                &format!(
+                    "profile.{profile} REST configuration matrix must not inherit retries; \
+                     profile retries={profile_retry_count}"
+                ),
+                &log,
+            );
+        }
+        profile_retries.push((profile, profile_retry_count));
 
         if profile == "default" {
-            // Both broad selectors also match one of these tests. The narrow
-            // resource override must precede them because nextest applies the
+            // Broad selectors also match this test. The exact resource and
+            // timeout override must precede them because nextest applies the
             // first matching override.
             for (description, broad_index) in [
-                (
-                    "sandboxed matrix",
-                    overrides.iter().position(|override_table| {
-                        override_table
-                            .get("filter")
-                            .and_then(toml::Value::as_str)
-                            .is_some_and(|filter| filter.contains(BROAD_SANDBOXED_MATRIX_SELECTOR))
-                    }),
-                ),
                 (
                     "ACP spawn-heavy",
                     overrides.iter().position(|override_table| {
@@ -2359,6 +3054,14 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
                         )
                     }),
                 ),
+                (
+                    "REST matrix timeout",
+                    overrides.iter().position(|override_table| {
+                        override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
+                            |filter| filter.contains(BROAD_REST_MATRIX_SELECTOR_FRAGMENT),
+                        )
+                    }),
+                ),
             ] {
                 let broad_index = broad_index.unwrap_or_else(|| {
                     panic_with_log(
@@ -2366,17 +3069,122 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
                         &log,
                     )
                 });
-                if rest_override_index >= broad_index {
+                if matrix_override_index >= broad_index {
                     panic_with_log(
                         &format!(
-                            "default REST AgentFS override index {rest_override_index} must \
+                            "default REST matrix override index {matrix_override_index} must \
                              precede {description} override index {broad_index}"
                         ),
                         &log,
                     );
                 }
             }
+
+            let broad_sandboxed_matrix_index = overrides
+                .iter()
+                .position(|override_table| {
+                    override_table
+                        .get("filter")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|filter| filter.contains(BROAD_SANDBOXED_MATRIX_SELECTOR))
+                })
+                .unwrap_or_else(|| {
+                    panic_with_log(
+                        "default profile is missing the broad sandboxed-matrix override",
+                        &log,
+                    )
+                });
+            if overlay_override_index >= broad_sandboxed_matrix_index {
+                panic_with_log(
+                    &format!(
+                        "default REST overlay isolation override index {overlay_override_index} \
+                         must precede sandboxed-matrix override index \
+                         {broad_sandboxed_matrix_index}"
+                    ),
+                    &log,
+                );
+            }
         }
+    }
+
+    let evidence = format!(
+        "group=agentharborfs-shared-mount\nmax_threads={max_threads}\nprofiles=default,single\n\
+         selectors={REST_AGENTHARBORFS_SHARED_MOUNT_SELECTORS:#?}\nsource={}\nmax_cells={max_cells}\n\
+         cell_timeout_secs={cell_timeout}\ntimeout_headroom_secs={timeout_headroom}\n\
+         derived_timeout_secs={derived_timeout}\nprofile_timeout_secs={profile_timeout}\n\
+         profile_timeouts={profile_timeouts:#?}\nprofile_retries={profile_retries:#?}\n\
+         harness_timeout_argument={}\n",
+        source_path.display(),
+        harness_timeout
+            .args
+            .first()
+            .map(|_| "REST_CONFIGURATION_MATRIX_CELL_TIMEOUT")
+            .unwrap_or("missing"),
+    );
+    fs::write(&log, evidence)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+
+    assert_eq!(
+        max_cells,
+        8,
+        "the dynamic matrix maximum is four supported working-copy modes times two sandbox \
+         states; {}",
+        context()
+    );
+    assert_eq!(
+        cell_timeout,
+        60,
+        "each REST configuration matrix cell must retain its strict 60s harness timeout; {}",
+        context()
+    );
+    assert_eq!(
+        timeout_headroom,
+        120,
+        "the bounded outer budget must reserve two 60s periods for setup, cleanup, and fixture \
+         removal outside the per-cell event timeout; {}",
+        context()
+    );
+    assert_eq!(
+        profile_timeout,
+        derived_timeout,
+        "the Rust profile timeout must equal max cells * strict cell timeout + bounded \
+         infrastructure headroom; {}",
+        context()
+    );
+    assert_eq!(
+        (
+            profile_timeouts[0].1,
+            profile_timeouts[0].2,
+            profile_timeouts[0].3,
+        ),
+        (
+            profile_timeouts[1].1,
+            profile_timeouts[1].2,
+            profile_timeouts[1].3,
+        ),
+        "default and single REST configuration matrix timeouts must remain identical; {}",
+        context()
+    );
+    for (profile, period, budget, grace_period) in profile_timeouts {
+        assert_eq!(
+            period,
+            cell_timeout,
+            "profile.{profile} nextest periods must stay tied to the strict cell timeout; {}",
+            context()
+        );
+        assert_eq!(
+            budget,
+            profile_timeout,
+            "profile.{profile} timeout must be sufficient for every dynamic cell and bounded at \
+             the derived profile timeout; {}",
+            context()
+        );
+        assert_eq!(
+            grace_period,
+            10,
+            "profile.{profile} must retain a finite 10s process-termination grace period; {}",
+            context()
+        );
     }
 }
 
@@ -3055,7 +3863,7 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
     fs::write(recording.join("ah-recording-test.ahr"), "recording")
         .expect("write recording marker");
 
-    let fuse = temp.path().join("agentfs-fuse-stale");
+    let fuse = temp.path().join("agentharborfs-fuse-stale");
     fs::create_dir_all(&fuse).expect("create stale fuse temp dir");
 
     let unrelated = temp.path().join(".tmp-unrelated");
@@ -3083,7 +3891,10 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
         !recording.exists(),
         "Agent Harbor recording temp dir should be removed"
     );
-    assert!(!fuse.exists(), "AgentFS FUSE temp dir should be removed");
+    assert!(
+        !fuse.exists(),
+        "AgentHarborFS FUSE temp dir should be removed"
+    );
     assert!(
         unrelated.exists(),
         "unrelated .tmp directory must not be removed"
@@ -3107,7 +3918,7 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 666 1 {root}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
 777 1 /home/test/other-worktree/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpF/native_tui_question.ahr --headless -- qwen --yolo
 888 1 {root}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
-990 1 {root}/target/release/ah-fs-snapshots-daemon --socket-path /run/user/1000/agentfsd/agent-harbor-{hash}/ah-fs-snapshots-daemon --log-dir /run/user/1000/agentfsd/agent-harbor-{hash}/logs
+990 1 {root}/target/release/ah-fs-snapshots-daemon --socket-path /run/user/1000/agentharborfsd/agent-harbor-{hash}/ah-fs-snapshots-daemon --log-dir /run/user/1000/agentharborfsd/agent-harbor-{hash}/logs
 999 1 {root}/target/debug/ah-fs-snapshots-daemon --socket-path /tmp/test-daemon.sock --log-dir target/test-logs/ah-cli-task/daemon
 1010 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-{hash}/run-123/.tmpG/workspace
 1011 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-deadbeef/run-123/.tmpH/workspace
@@ -5167,6 +5978,638 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     );
 }
 
+/// Builds a `run-test-suite.sh` invocation over a throwaway git checkout that
+/// does nothing but print its environment, so the wrapper's pre-flight
+/// behaviour can be observed without compiling or running any test.
+///
+/// Returns the command plus the tempdir, whose lifetime the caller must keep:
+/// dropping it removes the fake worktree the wrapper is standing in.
+#[cfg(unix)]
+fn run_test_suite_env_probe(root: &Path) -> (Command, tempfile::TempDir) {
+    let temp = tempfile::tempdir().expect("create disk pre-flight fixture root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&fake_repo).expect("create fake worktree");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run git init");
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stdout={} stderr={}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stdout),
+        String::from_utf8_lossy(&git_init.stderr)
+    );
+
+    let mut command = Command::new(root.join("scripts/run-test-suite.sh"));
+    command
+        .arg("env")
+        .current_dir(&fake_repo)
+        .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env_remove("AH_TEST_TMPDIR")
+        .env_remove("AH_HOME");
+    (command, temp)
+}
+
+/// The disk-space pre-flight must refuse to start the suite, and say WHY.
+///
+/// The threshold is driven from the environment rather than by filling a
+/// volume, so the check is exercised on any host: an unreachable requirement
+/// puts the wrapper in exactly the state a full disk would.
+///
+/// What is asserted is the diagnostic, not just the exit status. The whole
+/// point of this guard is that ENOSPC does not announce itself — it surfaced
+/// once as `LLVM ERROR: IO failure on output stream` and downstream as a bogus
+/// `Permission denied`. A guard that exits quietly would have saved nobody.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_refuses_to_start_when_free_disk_is_below_threshold() {
+    let root = workspace_root();
+    let (mut command, _temp) = run_test_suite_env_probe(&root);
+    // Larger than any volume this will ever run on, so the branch is taken
+    // deterministically without touching the host's actual free space.
+    let output = command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "99999999")
+        .output()
+        .expect("run test suite wrapper under an unreachable disk requirement");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-disk-preflight-blocks",
+        format!(
+            "status={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        output.status.code(),
+        Some(78),
+        "the disk pre-flight must exit 78 (EX_CONFIG), the status this repo already uses for \
+         'the host cannot supply a resource this run needs'; {context}"
+    );
+    // The command must not have run: a wrapper that prints a warning and then
+    // starts the suite anyway reproduces the failure it was added to prevent.
+    assert!(
+        !stdout.contains("AH_TEST_RESOURCE_GUARD="),
+        "the wrapper must not exec its command after refusing on disk space; {context}"
+    );
+    for expected in [
+        "not enough free disk space",
+        "AH_TEST_MIN_FREE_DISK_GB",
+        "just sweep-cargo-target",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "the disk pre-flight refusal must mention {expected:?} so the reader can act on it \
+             without reading this script; {context}"
+        );
+    }
+    // Without the measured numbers the message cannot be distinguished from a
+    // misconfigured threshold, which is the other reason this branch is taken.
+    assert!(
+        stderr.contains("free:") && stderr.contains("required:"),
+        "the disk pre-flight refusal must report both the observed free space and the \
+         requirement; {context}"
+    );
+}
+
+/// The complement: the guard must be driven by the threshold, not by anything
+/// incidental. Without this, the test above would still pass if the pre-flight
+/// refused unconditionally.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_reports_free_disk_and_proceeds_when_threshold_is_met() {
+    let root = workspace_root();
+
+    let (mut command, _temp) = run_test_suite_env_probe(&root);
+    let output = command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "1")
+        .output()
+        .expect("run test suite wrapper under a satisfiable disk requirement");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let (mut disabled_command, _disabled_temp) = run_test_suite_env_probe(&root);
+    let disabled = disabled_command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "none")
+        .output()
+        .expect("run test suite wrapper with the disk pre-flight disabled");
+    let disabled_stdout = String::from_utf8_lossy(&disabled.stdout).into_owned();
+
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-disk-preflight-allows",
+        format!(
+            "satisfiable: status={}\nstdout:\n{stdout}\nstderr:\n{stderr}\n\
+             disabled: status={}\nstdout:\n{disabled_stdout}\n",
+            output.status, disabled.status
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(
+        output.status.success(),
+        "a 1 GiB requirement must not block the suite; {context}"
+    );
+    // Reported unconditionally, so a run that later dies on ENOSPC still has
+    // its starting free space in the log rather than requiring a re-run.
+    assert!(
+        stdout.contains("disk-preflight:") && stdout.contains("free="),
+        "the wrapper must record the observed free space on every run; {context}"
+    );
+    assert!(
+        stdout.contains("AH_TEST_RESOURCE_GUARD=1"),
+        "the wrapper must still exec its command when the threshold is met; {context}"
+    );
+
+    assert!(
+        disabled.status.success(),
+        "AH_TEST_MIN_FREE_DISK_GB=none must disable the check, not fail the run; {context}"
+    );
+    assert!(
+        disabled_stdout.contains("disk-preflight: disabled"),
+        "an opted-out run must say so, so a later ENOSPC is not a mystery; {context}"
+    );
+}
+
+/// A threshold that is neither a number nor an explicit opt-out is a typo, and
+/// silently treating it as "no limit" would restore the exact failure mode this
+/// guard exists to prevent — quietly.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_rejects_a_malformed_disk_threshold() {
+    let root = workspace_root();
+    let (mut command, _temp) = run_test_suite_env_probe(&root);
+    let output = command
+        .env("AH_TEST_MIN_FREE_DISK_GB", "20G")
+        .output()
+        .expect("run test suite wrapper with a malformed disk requirement");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-disk-preflight-malformed",
+        format!(
+            "status={}\nstdout:\n{}\nstderr:\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        ),
+    );
+    let context = test_log_context(&log);
+    assert_eq!(
+        output.status.code(),
+        Some(78),
+        "a malformed AH_TEST_MIN_FREE_DISK_GB must fail loudly rather than disable the check; \
+         {context}"
+    );
+    assert!(
+        stderr.contains("AH_TEST_MIN_FREE_DISK_GB") && stderr.contains("20G"),
+        "the rejection must quote the offending value; {context}"
+    );
+}
+
+/// Backdates `path`'s mtime far past any cutoff the sweep could be given.
+/// `touch -t` is used rather than a crate dependency because these tests are
+/// already Unix-only and the subject is a shell script.
+#[cfg(unix)]
+fn backdate(path: &Path) {
+    let touch = Command::new("touch")
+        .arg("-t")
+        .arg("202001010000")
+        .arg(path)
+        .output()
+        .expect("run touch to backdate a fixture path");
+    assert!(
+        touch.status.success(),
+        "touch failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&touch.stderr)
+    );
+}
+
+/// Paths of interest inside a synthetic Cargo target root laid out exactly the
+/// way Cargo lays out a real one.
+#[cfg(unix)]
+struct SweepFixture {
+    _temp: tempfile::TempDir,
+    target_root: PathBuf,
+    /// Crate dir holding an in-progress session. BACKDATED, so only the
+    /// `-working` check can save it.
+    live_crate: PathBuf,
+    live_session: PathBuf,
+    live_lock: PathBuf,
+    /// Crate dir whose last compilation is long past.
+    stale_crate: PathBuf,
+    /// Recently compiled crate dir holding one old and one new session.
+    recent_crate: PathBuf,
+    recent_old_session: PathBuf,
+    recent_new_session: PathBuf,
+    artifact: PathBuf,
+}
+
+/// Builds a target root in Cargo's REAL incremental layout.
+///
+/// Getting this shape right is the whole point of the fixture. Cargo's
+/// incremental cache is two levels deep:
+///
+/// ```text
+/// debug/incremental/<crate>-<hash>/          <- crate directory
+///     s-<time>-<rand>-working/               <- session rustc is writing NOW
+///     s-<time>-<rand>-<svh>/                 <- finalized session
+///     s-<time>-<rand>.lock
+/// ```
+///
+/// An earlier version of this fixture put `s-*` directories directly under
+/// `incremental/`, a shape Cargo never produces. Against that flat fixture the
+/// sweep's `-working` guard appeared to work while in reality it was testing
+/// crate-directory names — which are always `<crate>-<hash>` and can never end
+/// in `-working` — so it could not fire, and the sweep deleted live sessions.
+#[cfg(unix)]
+fn sweep_fixture() -> SweepFixture {
+    let temp = tempfile::tempdir().expect("create sweep fixture root");
+    let target_root = temp.path().join("cargo-target");
+    let workspace = target_root.join("0123456789abcdef");
+    let incremental = workspace.join("debug/incremental");
+    let deps = workspace.join("debug/deps");
+    fs::create_dir_all(&deps).expect("create fixture deps dir");
+
+    let live_crate = incremental.join("livecrate-1a2b3c4d5e6f7g8h");
+    let live_session = live_crate.join("s-hm8ijof8t0-0ndoweu-working");
+    let live_lock = live_crate.join("s-hm8ijof8t0-0ndoweu.lock");
+    let stale_crate = incremental.join("stalecrate-9i8h7g6f5e4d3c2b");
+    let stale_session = stale_crate.join("s-hm77say5fj-0w9nllv-52e5ht1877951yivqhvhyk9gr");
+    let recent_crate = incremental.join("recentcrate-abcdef0123456789");
+    let recent_old_session = recent_crate.join("s-hm8hetrgn3-1ug61fq-9w5sybv4h4h4ab0i1oyy1fiz4");
+    let recent_new_session = recent_crate.join("s-hm8ihq96cn-11kr5b1-dccojrik9lxcj5pmixlwibzxv");
+    let artifact = deps.join("libfixture.rlib");
+
+    for dir in [
+        &live_session,
+        &stale_session,
+        &recent_old_session,
+        &recent_new_session,
+    ] {
+        fs::create_dir_all(dir).expect("create fixture session dir");
+        fs::write(dir.join("dep-graph.bin"), b"fixture").expect("write fixture session payload");
+    }
+    fs::write(&live_lock, b"fixture").expect("write fixture session lock");
+    fs::write(&artifact, b"fixture").expect("write fixture build artifact");
+
+    // Backdate AFTER creating children: adding an entry to a directory bumps
+    // that directory's mtime, so the stamps have to be applied last.
+    //
+    // `live_crate` is backdated deliberately. It makes the in-progress session
+    // the ONLY thing standing between a live build and deletion, which is what
+    // the assertions below need in order to mean anything.
+    backdate(&live_crate);
+    backdate(&stale_crate);
+    backdate(&recent_old_session);
+
+    SweepFixture {
+        _temp: temp,
+        target_root,
+        live_crate,
+        live_session,
+        live_lock,
+        stale_crate,
+        recent_crate,
+        recent_old_session,
+        recent_new_session,
+        artifact,
+    }
+}
+
+/// `scripts/sweep-cargo-target.sh` exists so that reclaiming the relocated
+/// Cargo target root is a bounded operation instead of an improvised
+/// `rm -rf`. What makes it safe to run at all — including while other builds
+/// are in flight — are invariants that are all SILENT when broken: the sweep
+/// simply deletes more than it said it would, and the damage surfaces later as
+/// a corrupt build rather than as a sweep failure.
+///
+/// This case pins the default 24h cutoff:
+///
+///   * a crate dir not compiled since the cutoff IS removed;
+///   * a recently compiled crate dir is NOT, but its superseded sessions are;
+///   * an in-progress `-working` session survives even though its crate dir is
+///     backdated past the cutoff;
+///   * build outputs under `deps/` are never touched.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_prunes_stale_sessions_and_spares_live_artifacts() {
+    let root = workspace_root();
+    let fixture = sweep_fixture();
+    let script = root.join("scripts/sweep-cargo-target.sh");
+    let root_arg = format!("--root={}", fixture.target_root.display());
+
+    let dry_run = Command::new(&script)
+        .arg(&root_arg)
+        .arg("--dry-run")
+        .output()
+        .expect("run sweep-cargo-target.sh --dry-run");
+    // Sampled BEFORE the destructive run, because that is the only moment at
+    // which "--dry-run deleted something" is still observable. A dry run that
+    // deletes is worse than no dry run at all: it is the step a reader takes
+    // specifically to avoid committing to the deletion.
+    let survived_dry_run = [
+        &fixture.live_session,
+        &fixture.stale_crate,
+        &fixture.recent_crate,
+        &fixture.recent_old_session,
+        &fixture.recent_new_session,
+        &fixture.artifact,
+    ]
+    .iter()
+    .all(|path| path.exists());
+
+    let sweep = Command::new(&script)
+        .arg(&root_arg)
+        .output()
+        .expect("run sweep-cargo-target.sh");
+
+    let dry_stdout = String::from_utf8_lossy(&dry_run.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-invariants",
+        format!(
+            "dry-run: status={}\nstdout:\n{dry_stdout}\nstderr:\n{}\n\
+             sweep: status={}\nstdout:\n{stdout}\nstderr:\n{}\n",
+            dry_run.status,
+            String::from_utf8_lossy(&dry_run.stderr),
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stderr)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(
+        dry_run.status.success(),
+        "--dry-run must succeed; {context}"
+    );
+    assert!(sweep.status.success(), "the sweep must succeed; {context}");
+    assert!(
+        dry_stdout.contains("would remove"),
+        "--dry-run must report what it would reclaim; {context}"
+    );
+    assert!(
+        survived_dry_run,
+        "--dry-run must not delete anything; {context}"
+    );
+
+    assert!(
+        !fixture.stale_crate.exists(),
+        "a crate directory not compiled since the cutoff must be pruned, otherwise the sweep \
+         reclaims nothing and callers go back to `rm -rf`; {context}"
+    );
+    assert!(
+        fixture.recent_crate.exists(),
+        "a crate directory compiled inside the cutoff must survive: pruning it would cold-start \
+         a build that is about to reuse it; {context}"
+    );
+    assert!(
+        !fixture.recent_old_session.exists(),
+        "a superseded session inside a recently compiled crate directory must still be pruned — \
+         these accumulate one per distinct compilation and are the bulk of the reclaimable \
+         space; {context}"
+    );
+    assert!(
+        fixture.recent_new_session.exists(),
+        "the current session of a recently compiled crate must survive; {context}"
+    );
+    assert!(
+        fixture.live_session.exists(),
+        "an in-progress `-working` session must survive even though its crate directory is \
+         backdated far past the cutoff — rustc is writing into it right now, and removing it \
+         corrupts a running build, which is the failure this script exists to prevent; {context}"
+    );
+    assert!(
+        fixture.live_crate.exists() && fixture.live_lock.exists(),
+        "the crate directory and lock file around a live session must survive with it; rustc \
+         holds that lock; {context}"
+    );
+    assert!(
+        fixture.artifact.exists(),
+        "the sweep must never touch build outputs under `deps/`; discarding those is what \
+         `cargo clean` is for and costs a full rebuild; {context}"
+    );
+}
+
+/// `--max-age-hours=0` is the setting this repo's own disk pre-flight message
+/// tells a blocked developer to run, so it is the setting most likely to be
+/// typed while a build is in flight — and the one under which a level-confused
+/// `-working` guard did real damage. Everything finalized goes; the live
+/// session still must not.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_spares_in_progress_sessions_at_a_zero_cutoff() {
+    let root = workspace_root();
+    let fixture = sweep_fixture();
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", fixture.target_root.display()))
+        .arg("--max-age-hours=0")
+        .output()
+        .expect("run sweep-cargo-target.sh --max-age-hours=0");
+
+    let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-zero-cutoff",
+        format!(
+            "status={}\nstdout:\n{stdout}\nstderr:\n{}\n",
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stderr)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(sweep.status.success(), "the sweep must succeed; {context}");
+    assert!(
+        fixture.live_session.exists(),
+        "`--max-age-hours=0` must still spare an in-progress `-working` session. This is the \
+         exact case that regressed: the guard tested crate-directory names, where `-working` can \
+         never appear, so a zero cutoff removed the crate directory and the live session with \
+         it; {context}"
+    );
+    assert!(
+        !fixture.stale_crate.exists() && !fixture.recent_crate.exists(),
+        "`--max-age-hours=0` must prune every finalized session, as documented; {context}"
+    );
+    assert!(
+        fixture.artifact.exists(),
+        "no cutoff may reach build outputs under `deps/`; {context}"
+    );
+}
+
+/// The `--orphans` safety story rests on two legs, and BOTH were load-bearing
+/// fictions when first written:
+///
+///   * ownership — `git worktree list` only sees the current repository, so an
+///     unrelated checkout is invisible and looks unowned;
+///   * idle age — which was measured against the target dir's OWN mtime.
+///
+/// That mtime does not track builds. A directory's mtime only moves when an
+/// entry is added or removed directly inside it, and a target dir's top-level
+/// entries stop changing after the first few builds. Measured on the host this
+/// was written for: an actively built target dir whose `debug/deps` had been
+/// written eight minutes earlier carried a two-day-old mtime of its own. Left
+/// as it was, `--orphans` would eventually delete every target dir on the host
+/// that belongs to a sibling clone, however heavily it is used.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_orphan_age_is_measured_from_real_build_activity() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create orphan fixture root");
+    let target_root = temp.path().join("cargo-target");
+    let active = target_root.join("aaaaaaaaaaaaaaaa");
+    let abandoned = target_root.join("bbbbbbbbbbbbbbbb");
+    for workspace in [&active, &abandoned] {
+        fs::create_dir_all(workspace.join("debug/deps")).expect("create fixture deps dir");
+        fs::write(workspace.join("debug/deps/lib.rlib"), b"fixture").expect("write fixture rlib");
+    }
+    // Both target dirs have a frozen top-level mtime — the normal steady state
+    // of any target dir more than a few builds old.
+    backdate(&active);
+    backdate(&abandoned);
+    // ...but only one of them has recent activity underneath.
+    backdate(&abandoned.join("debug"));
+    backdate(&abandoned.join("debug/deps"));
+    backdate(&abandoned.join("debug/deps/lib.rlib"));
+
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", target_root.display()))
+        .arg("--orphans")
+        .arg("--orphan-age-days=14")
+        // Run inside the real checkout so worktree enumeration succeeds; neither
+        // fixture id can match a real workspace id, so both are unowned and only
+        // the age test separates them.
+        .current_dir(&root)
+        .output()
+        .expect("run sweep-cargo-target.sh --orphans");
+
+    let stdout = String::from_utf8_lossy(&sweep.stdout).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-orphan-age",
+        format!(
+            "status={}\nstdout:\n{stdout}\nstderr:\n{}\n",
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stderr)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert!(sweep.status.success(), "the sweep must succeed; {context}");
+    assert!(
+        active.exists(),
+        "a target dir with a frozen top-level mtime but recent build activity underneath must \
+         NOT be treated as an orphan — that shape is what every actively used target dir looks \
+         like, and deleting it costs a full rebuild of a checkout someone is working in; \
+         {context}"
+    );
+    assert!(
+        !abandoned.exists(),
+        "a target dir with no activity anywhere near it must still be reclaimable, or --orphans \
+         reclaims nothing; {context}"
+    );
+}
+
+/// Enumerating zero owning checkouts means the ownership test did not run —
+/// not that every target dir on the host is an orphan. Before this was
+/// guarded, invoking the sweep from outside a checkout proposed deleting the
+/// live 300 GiB target root of the machine it was run on.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_refuses_orphan_pruning_without_an_ownership_set() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create orphan refusal fixture root");
+    let target_root = temp.path().join("cargo-target");
+    fs::create_dir_all(target_root.join("aaaaaaaaaaaaaaaa/debug/deps"))
+        .expect("create fixture deps dir");
+
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", target_root.display()))
+        .arg("--orphans")
+        .arg("--dry-run")
+        // A temp dir is not inside any git repository, so `git worktree list`
+        // yields nothing — the same state as running the script from `/`.
+        .current_dir(temp.path())
+        .output()
+        .expect("run sweep-cargo-target.sh --orphans outside a checkout");
+
+    let stderr = String::from_utf8_lossy(&sweep.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-orphan-refusal",
+        format!(
+            "status={}\nstdout:\n{}\nstderr:\n{stderr}\n",
+            sweep.status,
+            String::from_utf8_lossy(&sweep.stdout)
+        ),
+    );
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        sweep.status.code(),
+        Some(2),
+        "--orphans with no enumerable owning checkout must refuse rather than treat every \
+         target dir as unowned; {context}"
+    );
+    assert!(
+        stderr.contains("--orphans refused"),
+        "the refusal must say which option it refused and why; {context}"
+    );
+}
+
+/// `--root` exists so tests can aim the sweep at a fixture. It must not double
+/// as a way to aim a recursive delete at an arbitrary directory: a fixture can
+/// be named `cargo-target` just as easily as anything else, so the shape check
+/// costs nothing and removes a one-typo catastrophe.
+#[cfg(unix)]
+#[test]
+fn sweep_cargo_target_refuses_a_root_that_is_not_a_cargo_target_root() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create shape-check fixture root");
+    let not_a_target_root = temp.path().join("home");
+    fs::create_dir_all(not_a_target_root.join("Documents")).expect("create fixture dir");
+
+    let sweep = Command::new(root.join("scripts/sweep-cargo-target.sh"))
+        .arg(format!("--root={}", not_a_target_root.display()))
+        .arg("--dry-run")
+        .current_dir(&root)
+        .output()
+        .expect("run sweep-cargo-target.sh against a non-target root");
+
+    let stderr = String::from_utf8_lossy(&sweep.stderr).into_owned();
+    let log = write_resource_config_log(
+        &root,
+        "sweep-cargo-target-root-shape",
+        format!("status={}\nstderr:\n{stderr}\n", sweep.status),
+    );
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        sweep.status.code(),
+        Some(2),
+        "--root pointing outside a cargo-target root must be refused; {context}"
+    );
+    assert!(
+        stderr.contains("not a cargo-target root"),
+        "the refusal must name the reason; {context}"
+    );
+    assert!(
+        not_a_target_root.join("Documents").exists(),
+        "the refused root must be left untouched; {context}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
@@ -5765,7 +7208,11 @@ fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
 
-    for group in ["agentfs-daemon", "agentfs-fskit", "access-point-daemons"] {
+    for group in [
+        "agentharborfs-daemon",
+        "agentharborfs-fskit",
+        "access-point-daemons",
+    ] {
         let max_threads = config
             .get("test-groups")
             .and_then(toml::Value::as_table)
@@ -5790,10 +7237,10 @@ fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
 }
 
 #[test]
-fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
+fn agentharborfs_starting_point_fuse_tests_have_extended_timeout() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
-    let override_table = overrides_for_group(&config, "default", "agentfs-shared-mount")
+    let override_table = overrides_for_group(&config, "default", "agentharborfs-shared-mount")
         .into_iter()
         .find(|override_table| {
             override_table
@@ -5801,29 +7248,29 @@ fn agentfs_starting_point_fuse_tests_have_extended_timeout() {
                 .and_then(toml::Value::as_str)
                 .is_some_and(|filter| {
                     filter.contains("package(ah-starting-point)")
-                        && filter.contains("binary(host_fs_agentfs)")
+                        && filter.contains("binary(host_fs_agentharborfs)")
                 })
         })
-        .expect("ah-starting-point host_fs_agentfs must use agentfs-shared-mount");
+        .expect("ah-starting-point host_fs_agentharborfs must use agentharborfs-shared-mount");
 
     let slow_timeout = override_table
         .get("slow-timeout")
         .and_then(toml::Value::as_table)
-        .expect("host_fs_agentfs override must set slow-timeout");
+        .expect("host_fs_agentharborfs override must set slow-timeout");
     let period = slow_timeout
         .get("period")
         .and_then(toml::Value::as_str)
         .and_then(|value| parse_timeout_duration(value).ok())
-        .expect("host_fs_agentfs slow-timeout period must parse");
+        .expect("host_fs_agentharborfs slow-timeout period must parse");
     let terminate_after = slow_timeout
         .get("terminate-after")
         .and_then(toml::Value::as_integer)
-        .expect("host_fs_agentfs slow-timeout terminate-after missing");
+        .expect("host_fs_agentharborfs slow-timeout terminate-after missing");
 
     assert!(
         period.as_secs().saturating_mul(terminate_after as u64) >= 180,
-        "host_fs_agentfs needs at least a 180s slow-timeout budget under \
-         full-workspace AgentFS/FUSE contention"
+        "host_fs_agentharborfs needs at least a 180s slow-timeout budget under \
+         full-workspace AgentHarborFS/FUSE contention"
     );
 }
 
@@ -6383,7 +7830,16 @@ fn rust_constant<'a>(syntax: &'a syn::File, name: &str) -> Option<&'a syn::ItemC
 }
 
 fn rust_usize_constant(syntax: &syn::File, name: &str) -> Option<usize> {
-    let syn::Expr::Lit(expression) = rust_constant(syntax, name)?.expr.as_ref() else {
+    let constant = rust_constant(syntax, name)?;
+    let syn::Type::Path(constant_type) = constant.ty.as_ref() else {
+        return None;
+    };
+    if constant_type.path.segments.len() != 1
+        || constant_type.path.segments.first()?.ident != "usize"
+    {
+        return None;
+    }
+    let syn::Expr::Lit(expression) = constant.expr.as_ref() else {
         return None;
     };
     let syn::Lit::Int(value) = &expression.lit else {
@@ -6393,14 +7849,26 @@ fn rust_usize_constant(syntax: &syn::File, name: &str) -> Option<usize> {
 }
 
 fn rust_duration_secs_constant(syntax: &syn::File, name: &str) -> Option<u64> {
-    let syn::Expr::Call(call) = rust_constant(syntax, name)?.expr.as_ref() else {
+    let constant = rust_constant(syntax, name)?;
+    let syn::Type::Path(constant_type) = constant.ty.as_ref() else {
+        return None;
+    };
+    if constant_type.path.segments.len() != 1
+        || constant_type.path.segments.first()?.ident != "Duration"
+    {
+        return None;
+    }
+    let syn::Expr::Call(call) = constant.expr.as_ref() else {
         return None;
     };
     let syn::Expr::Path(function) = call.func.as_ref() else {
         return None;
     };
-    let mut segments = function.path.segments.iter().rev();
-    if segments.next()?.ident != "from_secs" || segments.next()?.ident != "Duration" {
+    if function.path.segments.len() != 2 {
+        return None;
+    }
+    let mut segments = function.path.segments.iter();
+    if segments.next()?.ident != "Duration" || segments.next()?.ident != "from_secs" {
         return None;
     }
     let mut arguments = call.args.iter();
@@ -6417,7 +7885,11 @@ fn rust_duration_secs_constant(syntax: &syn::File, name: &str) -> Option<u64> {
 }
 
 fn rust_local_initializer<'a>(function: &'a syn::ItemFn, name: &str) -> Option<&'a syn::Expr> {
-    function.block.stmts.iter().find_map(|statement| {
+    rust_local_initializer_in_block(&function.block, name)
+}
+
+fn rust_local_initializer_in_block<'a>(block: &'a syn::Block, name: &str) -> Option<&'a syn::Expr> {
+    block.stmts.iter().find_map(|statement| {
         let syn::Stmt::Local(local) = statement else {
             return None;
         };
@@ -6425,6 +7897,18 @@ fn rust_local_initializer<'a>(function: &'a syn::ItemFn, name: &str) -> Option<&
             return None;
         };
         (pattern.ident == name).then(|| local.init.as_ref().map(|init| init.expr.as_ref()))?
+    })
+}
+
+fn rust_for_loop_over_path<'a>(
+    function: &'a syn::ItemFn,
+    iterator_name: &str,
+) -> Option<&'a syn::ExprForLoop> {
+    function.block.stmts.iter().find_map(|statement| {
+        let syn::Stmt::Expr(syn::Expr::ForLoop(for_loop), _) = statement else {
+            return None;
+        };
+        rust_path_is(for_loop.expr.as_ref(), iterator_name).then_some(for_loop)
     })
 }
 
@@ -6578,9 +8062,12 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
         collect_rust_files(&root.join(directory), &mut files);
     }
     let mutation_markers = [
+        "crypto_executor: \"ah_crypto_executor\"",
+        "PgNames::with_suffix(",
         "HostedCellUnderTest::boot(",
         "boot_hosted_cell(",
         "boot_hosted_cell_in(",
+        "cleanup_isolated_pg_names(",
         "migrate_hosted_database(",
         "run_migration(",
         "run_postgres_crypto_bootstrap_in(",
@@ -6589,9 +8076,12 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
         "upgrade_legacy_signed_org_context_",
     ];
 
-    // Integration targets map one source file to one nextest binary. The only
-    // unit-test target is kept in its dedicated `request_role_pg_tests.rs`
-    // module, so test-named source files cover both target shapes.
+    // Integration targets map one source file to one nextest binary. Unit-test
+    // modules can live in ordinary production source files, so search the
+    // cfg(test) portion as well as conventionally test-named source files. The
+    // shared-role construction and guarded teardown are conservative mutation
+    // evidence: they catch a fixture that reaches migration through a newly
+    // named wrapper before this catalog learns that wrapper's spelling.
     files
         .into_iter()
         .filter_map(|path| {
@@ -6599,15 +8089,41 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
             if relative == "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs" {
                 return None;
             }
-            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-            if !relative.contains("/tests/") && !file_name.contains("test") {
-                return None;
-            }
             let source = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            // Cheap pre-filter on the RAW bytes, before any copy is made.
+            //
+            // `searchable_test_source` only ever SUBTRACTS text (it drops whole
+            // `//` lines and may take a suffix from `#[cfg(test)]`), so a file
+            // whose raw source contains no marker cannot contain one after that
+            // transformation. Skipping such files therefore cannot change which
+            // files are discovered — the exact-set assertions below are what
+            // prove that — it only keeps the allocating comment-strip off the
+            // hot path for the ~3,400 of 3,490 scanned files that match nothing.
+            // `cb72d87d3` widened the scan from 1,305 files / 29.6 MB to 3,490
+            // files / 95.8 MB by removing an earlier name-based short-circuit.
+            //
+            // HONEST SCOPE: this is a redundant-work removal, NOT the fix for
+            // this test's 2026-09-14 timeout. Measured on Windows: 42.4s fully
+            // warm and undisturbed, versus 407s-457s when another build had
+            // recently touched the shared target directory, versus >600s (the
+            // wall) inside a full `just test-rust`. The dominant cost was the 14
+            // nested `cargo nextest show-config` calls, each of which spawned a
+            // real `cargo test --no-run` for a heavy integration target (the
+            // process tree confirmed it), so the walk sat far inside that
+            // variance. That cost is now gone: `pgcrypto_resolution_metadata`
+            // generates `--cargo-metadata` / `--binaries-metadata` once and the
+            // per-profile resolutions replay them, so exactly one cargo build
+            // invocation remains.
+            if !mutation_markers.iter().any(|marker| source.contains(marker)) {
+                return None;
+            }
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let searchable = searchable_test_source(&relative, &source)
+                .or_else(|| file_name.contains("test").then(|| source.clone()))?;
             mutation_markers
                 .iter()
-                .any(|marker| source.contains(marker))
+                .any(|marker| searchable.contains(marker))
                 .then_some(relative)
         })
         .collect()
@@ -6617,7 +8133,10 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
     let tests = root.join("platform/crates/ah-platform-api/tests");
     let mut discovered = BTreeSet::new();
     let direct_mutation_markers = [
+        "crypto_executor: \"ah_crypto_executor\"",
+        "PgNames::with_suffix(",
         "boot_hosted_cell",
+        "cleanup_isolated_pg_names(",
         "migrate_hosted_database",
         "run_postgres_crypto_bootstrap_in",
         "run_postgres_migrations_in",
@@ -6634,13 +8153,17 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         }
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
+        let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+        let searchable = searchable_test_source(&relative, &source)
+            .expect("platform integration source must be searchable");
+        let directly_mutates =
+            direct_mutation_markers.iter().any(|marker| searchable.contains(marker));
         // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
         // unless the target proves it only constructs SQLite URLs; this makes a
         // newly added database target fail closed even if it uses a novel
         // PostgreSQL environment-variable or helper name.
         let generic_postgres_migration =
-            source.contains("run_migrations(") && !source.contains("\"sqlite:");
+            searchable.contains("run_migrations(") && !searchable.contains("\"sqlite:");
         if directly_mutates || generic_postgres_migration {
             let binary = path
                 .file_stem()
@@ -6652,42 +8175,253 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
     discovered
 }
 
-fn run_pgcrypto_nextest_group_resolution(
+/// The cargo/binaries metadata the shared-authority resolutions are replayed
+/// against, produced once per test process.
+struct PgcryptoResolutionMetadata {
+    cargo_metadata: PathBuf,
+    binaries_metadata: PathBuf,
+}
+
+/// One `cargo nextest show-config test-groups` resolution, memoized per profile.
+struct PgcryptoAuthorityResolution {
+    stdout: String,
+    success: bool,
+    log: PathBuf,
+}
+
+/// The cargo target selection that covers EVERY root mutation target at once.
+///
+/// Derived from [`ROOT_PGCRYPTO_MUTATION_TARGETS`] rather than written out, so a
+/// target added to that catalog is automatically part of the single build below
+/// instead of silently missing from the resolution.
+fn union_pgcrypto_cargo_args() -> Vec<&'static str> {
+    let mut args: Vec<&'static str> = Vec::new();
+    let mut packages: BTreeSet<&'static str> = BTreeSet::new();
+    for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+        if packages.insert(target.package) {
+            args.push("-p");
+            args.push(target.package);
+        }
+    }
+    // `--lib` / `--test NAME` are workspace-global in cargo, so they are emitted
+    // once each across all selected packages. Deduplicating keeps a repeated
+    // `--lib` (two unit-test targets in different packages) from being passed
+    // twice, which cargo rejects.
+    let mut emitted: Vec<&'static [&'static str]> = Vec::new();
+    for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+        if emitted.contains(&target.cargo_target_args) {
+            continue;
+        }
+        emitted.push(target.cargo_target_args);
+        args.extend_from_slice(target.cargo_target_args);
+    }
+    args
+}
+
+/// Write a memoized metadata document next to this test's evidence logs.
+fn write_resolution_metadata(root: &Path, name: &str, body: &[u8]) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", dir.display()));
+    let path = dir.join(format!("{name}-{}.json", std::process::id()));
+    fs::write(&path, body)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", path.display()));
+    path
+}
+
+/// Produce — ONCE per test process — the cargo metadata and the test-binary
+/// metadata that every shared-authority resolution below is replayed against.
+///
+/// This is the fix for the 2026-09-14 timeout on
+/// `e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group`.
+/// The test used to issue one `cargo nextest show-config` per mutation target per
+/// profile — 14 calls, each of which re-ran `cargo test --no-run` for a heavy
+/// integration target, re-parsed the 1,250-line nextest config, and queued for
+/// cargo's package-cache lock behind whatever else the suite was building. That
+/// put the test at 733s against a 600s `nested-cargo` budget: it passed alone and
+/// was killed under load.
+///
+/// `show-config` resolves a group from `.config/nextest.toml` plus the LIST of
+/// test binaries; it does not need to rebuild them per call. nextest's documented
+/// reuse-build inputs (`--cargo-metadata` / `--binaries-metadata`, see
+/// <https://nexte.st/docs/ci-features/archiving/>) let that list be produced once
+/// and replayed, so the cargo work collapses from 14 build invocations to one and
+/// the per-profile resolutions become pure config evaluation. Raising the budget
+/// was the alternative; it would have left the cost — and the lock contention the
+/// rest of the suite feels — exactly where it was.
+fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetadata {
+    static METADATA: OnceLock<PgcryptoResolutionMetadata> = OnceLock::new();
+    METADATA.get_or_init(|| {
+        let manifest = root.join("Cargo.toml");
+
+        // `cargo metadata` performs no build; `--offline` keeps it from probing
+        // the network for a registry it does not need.
+        let metadata_output = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to execute cargo metadata: {error}"));
+        if !metadata_output.status.success() {
+            let log = write_resource_config_log(
+                root,
+                "shared-pgcrypto-authority-cargo-metadata",
+                metadata_output.stderr.clone(),
+            );
+            panic_with_log(
+                &format!(
+                    "cargo metadata must succeed for the shared authority resolution; status={}",
+                    metadata_output.status
+                ),
+                &log,
+            );
+        }
+        let cargo_metadata = write_resolution_metadata(
+            root,
+            "shared-pgcrypto-authority-cargo-metadata",
+            &metadata_output.stdout,
+        );
+
+        // The ONE build in this test: every mutation target's binary, listed in a
+        // single cargo invocation, so the package-cache lock is taken once.
+        // Deliberately NO `CARGO_INCREMENTAL` override: changing it changes the
+        // rustc fingerprint, so a value that differs from the ambient build would
+        // force a full recompile of these targets instead of reusing the
+        // artifacts the surrounding suite has already produced — the opposite of
+        // what this memoization is for.
+        let list_output = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "nextest",
+                "list",
+                "--list-type",
+                "binaries-only",
+                "--message-format",
+                "json",
+                "--cargo-quiet",
+                "--offline",
+                "--cargo-metadata",
+            ])
+            // No `--manifest-path`: nextest rejects it alongside
+            // `--cargo-metadata`, and the command already runs in the workspace
+            // root, so the manifest resolves from the working directory.
+            .arg(&cargo_metadata)
+            .args(union_pgcrypto_cargo_args())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("failed to execute cargo nextest list for the shared authority: {error}")
+            });
+        if !list_output.status.success() {
+            let mut evidence = format!(
+                "args={:?}\nstatus={}\n--- stderr ---\n",
+                union_pgcrypto_cargo_args(),
+                list_output.status
+            )
+            .into_bytes();
+            evidence.extend_from_slice(&list_output.stderr);
+            let log = write_resource_config_log(
+                root,
+                "shared-pgcrypto-authority-binaries-metadata",
+                evidence,
+            );
+            panic_with_log(
+                "cargo nextest list must enumerate every shared-authority mutation target",
+                &log,
+            );
+        }
+        let binaries_metadata = write_resolution_metadata(
+            root,
+            "shared-pgcrypto-authority-binaries-metadata",
+            &list_output.stdout,
+        );
+
+        PgcryptoResolutionMetadata {
+            cargo_metadata,
+            binaries_metadata,
+        }
+    })
+}
+
+/// Resolve the shared-authority group for one profile, memoized.
+///
+/// One call now covers every mutation target: the binaries metadata already names
+/// all of them, so `show-config` enumerates the whole allowlist in a single
+/// output and each target is asserted against it. The resolution is cached by
+/// profile because the answer depends only on `(profile, selector)` — the config
+/// is identical across the targets that used to each ask for it separately.
+fn pgcrypto_authority_resolution(
     root: &Path,
     profile: &str,
-    target: &PgcryptoMutationTarget,
     selector: &str,
-) -> io::Result<Output> {
-    let mut command = Command::new("cargo");
-    command
+) -> &'static PgcryptoAuthorityResolution {
+    static RESOLUTIONS: OnceLock<Mutex<BTreeMap<String, &'static PgcryptoAuthorityResolution>>> =
+        OnceLock::new();
+    let cache = RESOLUTIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = format!("{profile}\u{1f}{selector}");
+    if let Some(cached) = cache.lock().expect("authority resolution cache").get(&key).copied() {
+        return cached;
+    }
+
+    let metadata = pgcrypto_resolution_metadata(root);
+    // No cargo options at all — not even `--cargo-quiet` or `--offline`, which
+    // nextest REJECTS alongside `--binaries-metadata`, because with both metadata
+    // documents supplied it runs no cargo command to configure. That rejection is
+    // the contract confirming the build has been elided.
+    let output = Command::new("cargo")
         .current_dir(root)
         .args([
             "nextest",
             "show-config",
             "test-groups",
-            "--cargo-quiet",
             "--no-pager",
-            "--offline",
             "--groups",
             SHARED_PGCRYPTO_AUTHORITY_GROUP,
-            "--manifest-path",
+            "--cargo-metadata",
         ])
-        .arg(root.join("Cargo.toml"))
-        .args(["-P", profile, "-p", target.package])
-        .args(target.cargo_target_args)
-        .args(["-E", selector]);
-    command.output()
+        .arg(&metadata.cargo_metadata)
+        .arg("--binaries-metadata")
+        .arg(&metadata.binaries_metadata)
+        .args(["-P", profile, "-E", selector])
+        .output();
+
+    let log = write_pgcrypto_nextest_resolution_log(root, profile, &output);
+    let resolution = match output {
+        Ok(output) => PgcryptoAuthorityResolution {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            success: output.status.success(),
+            log,
+        },
+        Err(error) => panic_with_log(
+            &format!("failed to execute cargo nextest show-config for profile {profile}: {error}"),
+            &log,
+        ),
+    };
+    // Leaked deliberately: the resolution lives for the rest of the process and
+    // handing out `&'static` keeps the call sites free of clones. A test process
+    // resolves at most one entry per profile.
+    let resolution: &'static PgcryptoAuthorityResolution = Box::leak(Box::new(resolution));
+    cache.lock().expect("authority resolution cache").insert(key, resolution);
+    resolution
 }
 
 fn write_pgcrypto_nextest_resolution_log(
     root: &Path,
     profile: &str,
-    target: &PgcryptoMutationTarget,
     output: &io::Result<Output>,
 ) -> PathBuf {
     let mut evidence = format!(
-        "profile={profile}\npackage={}\ntarget_args={:?}\nnextest_target={}\n",
-        target.package, target.cargo_target_args, target.nextest_target
+        "profile={profile}\nmutation_targets={:?}\ncargo_args={:?}\n",
+        ROOT_PGCRYPTO_MUTATION_TARGETS
+            .iter()
+            .map(|target| target.nextest_target)
+            .collect::<Vec<_>>(),
+        union_pgcrypto_cargo_args(),
     )
     .into_bytes();
     match output {
@@ -6705,12 +8439,30 @@ fn write_pgcrypto_nextest_resolution_log(
     }
     write_resource_config_log(
         root,
-        &format!(
-            "shared-pgcrypto-authority-{profile}-{}",
-            target.nextest_target.replace("::", "-")
-        ),
+        &format!("shared-pgcrypto-authority-{profile}"),
         evidence,
     )
+}
+
+fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
+    Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "nextest",
+            "list",
+            "--cargo-quiet",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .args([
+            "-p",
+            "ah-cli",
+            "--lib",
+            "-E",
+            PRODUCTION_LAYER4_BUDGET_SELECTOR,
+        ])
+        .output()
 }
 
 fn run_nextest_test_group_semantics_check(

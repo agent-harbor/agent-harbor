@@ -24,8 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ah_migrate::{
     LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME, MIGRATION_DATABASE_URL_ENV, MigrationConfig,
     MigrationError, MigrationPhase, ORG_CONTEXT_HMAC_KEY_ENV, PLATFORM_MIGRATION_APPLICATION_NAME,
-    PRODUCT_MIGRATION_APPLICATION_NAME, ROLLOUT_AUTHORIZATION_FILE_ENV, ROLLOUT_EVIDENCE_FILE_ENV,
-    run_migration,
+    PRODUCT_MIGRATION_APPLICATION_NAME, PRODUCT_POLICY_APPLICATION_NAME,
+    ROLLOUT_AUTHORIZATION_FILE_ENV, ROLLOUT_EVIDENCE_FILE_ENV, run_migration,
 };
 use ah_platform_api::schema::PgNames;
 use serde_json::Value;
@@ -65,6 +65,7 @@ const HOSTED_CURRENT_ADDITIVE_TABLES: &[&str] = &[
     "scheduled_task_runs",
     "scheduled_tasks",
     "scheduled_tasks_wakeup_signals",
+    "session_delivery_operations",
     "start_token_uses",
     "support_tickets",
     "tenant_data_keys",
@@ -213,6 +214,12 @@ async fn drop_bridge_roles(admin_url: &str, names: &PgNames) {
         "bridge test role names must be safe derived identifiers"
     );
     let admin = admin_pool(admin_url).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive delivery worker cleanup role");
+    sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {delivery_worker}"))
+        .execute(&admin)
+        .await
+        .expect("drop product delivery worker role");
     sqlx::raw_sql(&format!(
         "DO $$
          DECLARE granted_role TEXT; membership_grantor TEXT;
@@ -271,6 +278,7 @@ async fn assert_no_migrator_sessions(url: &str) {
     .bind(vec![
         PRODUCT_MIGRATION_APPLICATION_NAME,
         PLATFORM_MIGRATION_APPLICATION_NAME,
+        PRODUCT_POLICY_APPLICATION_NAME,
         LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME,
     ])
     .fetch_one(&observer)
@@ -1492,6 +1500,818 @@ async fn migrator_full_current_is_explicit_and_records_rename() {
     log.record("full-current recorded rename and later manifest");
     drop_database(&admin_url, &database).await;
     drop_bridge_roles(&admin_url, &names).await;
+}
+
+#[tokio::test]
+async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() {
+    let mut log =
+        TestLog::new("migrator_reconciles_delivery_role_as_restricted_createrole_principal");
+    let admin_url = required_postgres_url(&log);
+    let suffix = uniq();
+    let database = format!("ahmigrate_restricted_role_{suffix}");
+    let migration_role = format!("ahmigrate_owner_{suffix}");
+    let names = platform_names_in_product_schema(&suffix);
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {migration_role} LOGIN PASSWORD 'migrationpw' \
+           CREATEROLE NOSUPERUSER NOCREATEDB NOREPLICATION NOBYPASSRLS"
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("create production-shaped migration principal");
+    sqlx::raw_sql(&format!(
+        "CREATE DATABASE {database} OWNER {migration_role}"
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("create migration-owned database");
+    cluster_admin.close().await;
+
+    let url = url_with_database(&admin_url, &database);
+    let bootstrap = admin_pool(&url).await;
+    sqlx::raw_sql(&format!(
+        "DO $bootstrap$ \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{}') THEN \
+             CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+           END IF; \
+         END $bootstrap$; \
+         CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         CREATE ROLE {} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {migration_role} WITH ADMIN TRUE, SET TRUE, INHERIT FALSE; \
+         GRANT {} TO {} WITH ADMIN FALSE, SET TRUE, INHERIT TRUE; \
+         CREATE SCHEMA IF NOT EXISTS {}; \
+         CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA {}; \
+         REVOKE ALL ON SCHEMA {} FROM PUBLIC; \
+         GRANT USAGE ON SCHEMA {} TO {}; \
+         REVOKE ALL ON FUNCTION {}.hmac(BYTEA, BYTEA, TEXT) FROM PUBLIC; \
+         GRANT EXECUTE ON FUNCTION {}.hmac(BYTEA, BYTEA, TEXT) TO {}",
+        names.crypto_executor,
+        names.crypto_executor,
+        names.owner,
+        names.request,
+        names.worker,
+        names.maintenance,
+        names.owner,
+        names.request,
+        names.worker,
+        names.maintenance,
+        names.crypto_executor,
+        names.owner,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_executor,
+        names.crypto_schema,
+        names.crypto_schema,
+        names.crypto_executor,
+    ))
+    .execute(&bootstrap)
+    .await
+    .expect("bootstrap externally owned production role and crypto foundation");
+
+    let mut restricted_url = url::Url::parse(&url).expect("parse migration database URL");
+    restricted_url.set_username(&migration_role).expect("set migration principal");
+    restricted_url
+        .set_password(Some("migrationpw"))
+        .expect("set migration password");
+    let restricted_url = restricted_url.to_string();
+    let config = || MigrationConfig {
+        migration_database_url: restricted_url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(config())
+        .await
+        .expect("restricted CREATEROLE migration principal must converge the delivery role");
+    log.record("restricted migration created and converged the safe delivery role");
+
+    let creator_edge_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_auth_members membership \
+         JOIN pg_roles granted ON granted.oid = membership.roleid \
+         JOIN pg_roles member ON member.oid = membership.member \
+         JOIN pg_roles grantor ON grantor.oid = membership.grantor \
+         WHERE granted.rolname = $1 AND member.rolname = $2 \
+           AND membership.admin_option \
+           AND NOT membership.inherit_option AND NOT membership.set_option \
+           AND grantor.rolsuper",
+    )
+    .bind(&delivery_worker)
+    .bind(&migration_role)
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect PostgreSQL 16 implicit creator membership");
+    assert_eq!(
+        creator_edge_count, 1,
+        "restricted creator must retain one exact inert administrator edge"
+    );
+
+    let drift_role = format!("delivery_drift_{suffix}");
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN NOSUPERUSER NOBYPASSRLS \
+           NOCREATEDB NOCREATEROLE NOREPLICATION; \
+         ALTER ROLE {delivery_worker} BYPASSRLS"
+    ))
+    .execute(&bootstrap)
+    .await
+    .expect("inject unsafe delivery-role posture");
+    let restricted = admin_pool(&restricted_url).await;
+    sqlx::raw_sql(&format!(
+        "GRANT {delivery_worker} TO {drift_role} \
+           WITH ADMIN FALSE, SET TRUE, INHERIT TRUE"
+    ))
+    .execute(&restricted)
+    .await
+    .expect("inject creator-revocable delivery member drift");
+    restricted.close().await;
+    assert_eq!(
+        run_migration(config()).await,
+        Err(MigrationError::PlatformMigration),
+        "an elevated existing delivery role must fail closed"
+    );
+    let hostile_posture: (bool, i64) = sqlx::query_as(
+        "SELECT role.rolbypassrls, \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 JOIN pg_roles member ON member.oid = membership.member \
+                 WHERE membership.roleid = role.oid AND member.rolname = $2) \
+         FROM pg_roles role WHERE role.rolname = $1",
+    )
+    .bind(&delivery_worker)
+    .bind(&drift_role)
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect rejected unsafe delivery role");
+    assert_eq!(
+        hostile_posture,
+        (true, 1),
+        "rejected unsafe posture must not be partially reconciled"
+    );
+
+    sqlx::raw_sql(&format!("ALTER ROLE {delivery_worker} NOBYPASSRLS"))
+        .execute(&bootstrap)
+        .await
+        .expect("repair hostile privileged bit as administrator");
+    run_migration(config())
+        .await
+        .expect("restricted migration must resume after external privilege repair");
+    let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
+        "SELECT role.rolcanlogin AND role.rolinherit \
+                  AND NOT role.rolsuper AND NOT role.rolcreatedb \
+                  AND NOT role.rolcreaterole AND NOT role.rolreplication \
+                  AND NOT role.rolbypassrls, \
+                migration.rolcreaterole AND NOT migration.rolsuper \
+                  AND NOT migration.rolbypassrls AND NOT migration.rolreplication, \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 JOIN pg_roles parent ON parent.oid = membership.roleid \
+                 WHERE membership.member = role.oid AND parent.rolname = $3 \
+                   AND NOT membership.admin_option \
+                   AND membership.inherit_option AND membership.set_option), \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 WHERE membership.member = role.oid OR membership.roleid = role.oid), \
+                (SELECT COUNT(*) FROM pg_auth_members membership \
+                 JOIN pg_roles member ON member.oid = membership.member \
+                 JOIN pg_roles grantor ON grantor.oid = membership.grantor \
+                 WHERE membership.roleid = role.oid AND member.rolname = $2 \
+                   AND membership.admin_option \
+                   AND NOT membership.inherit_option AND NOT membership.set_option \
+                   AND grantor.rolsuper) \
+         FROM pg_roles role CROSS JOIN pg_roles migration \
+         WHERE role.rolname = $1 AND migration.rolname = $2",
+    )
+    .bind(&delivery_worker)
+    .bind(&migration_role)
+    .bind(&names.worker)
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect exact restricted migration result");
+    assert_eq!(exact_posture, (true, true, 1, 2, 1));
+    bootstrap.close().await;
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!("DROP ROLE {drift_role}, {migration_role}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop restricted migration principal");
+    cluster_admin.close().await;
+}
+
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations() {
+    let mut log =
+        TestLog::new("migrator_forces_tenant_isolation_on_durable_session_delivery_operations");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_delivery_rls_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("migrate durable delivery table with hosted policy convergence");
+    assert_no_migrator_sessions(&url).await;
+
+    let drift = admin_pool(&url).await;
+    sqlx::raw_sql(
+        "CREATE POLICY stale_permissive_delivery_policy \
+         ON session_delivery_operations USING (true) WITH CHECK (true); \
+         CREATE POLICY stale_permissive_audit_policy \
+         ON audit_events USING (true) WITH CHECK (true)",
+    )
+    .execute(&drift)
+    .await
+    .expect("seed stale permissive product policy");
+    drift.close().await;
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("re-converge complete durable delivery policy set");
+    assert_no_migrator_sessions(&url).await;
+
+    let inspect = admin_pool(&url).await;
+    let posture: (bool, bool, i64, i64) = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+                (SELECT COUNT(*) FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname IN ('ah_tenant_isolation', \
+                                          'ah_maintenance_read', \
+                                          'ah_worker_cross_org')), \
+                (SELECT COUNT(*) FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         WHERE namespace.nspname = 'public' \
+           AND relation.relname = 'session_delivery_operations'",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect durable delivery RLS posture");
+    let audit_posture: (bool, bool, i64, i64) = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+                (SELECT COUNT(*) FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname IN ('ah_tenant_isolation', \
+                                          'ah_maintenance_read', \
+                                          'ah_session_delivery_worker')), \
+                (SELECT COUNT(*) FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         WHERE namespace.nspname = 'public' AND relation.relname = 'audit_events'",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect durable approval-audit RLS posture");
+    let worker_role_posture: (bool, bool, i64, bool) = sqlx::query_as(
+        "SELECT delivery.rolcanlogin, \
+                NOT delivery.rolsuper AND NOT delivery.rolbypassrls \
+                  AND NOT delivery.rolcreatedb AND NOT delivery.rolcreaterole \
+                  AND delivery.rolinherit AND NOT delivery.rolreplication, \
+                (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                 JOIN pg_catalog.pg_roles parent ON parent.oid = membership.roleid \
+                 WHERE membership.member = delivery.oid AND parent.rolname = $2 \
+                   AND NOT membership.admin_option \
+                   AND membership.inherit_option AND membership.set_option), \
+                (NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                             WHERE membership.roleid = delivery.oid) \
+                 OR ( \
+                   (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                    WHERE membership.roleid = delivery.oid) = 1 \
+                   AND EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                     JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                     WHERE membership.roleid = delivery.oid \
+                       AND membership.admin_option \
+                       AND NOT membership.inherit_option \
+                       AND NOT membership.set_option \
+                       AND grantor.rolsuper))) \
+         FROM pg_catalog.pg_roles delivery WHERE delivery.rolname = $1",
+    )
+    .bind(&delivery_worker)
+    .bind(&names.worker)
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect delivery worker login and membership direction");
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, slug) in [(&org_a, "delivery-org-a"), (&org_b, "delivery-org-b")] {
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) \
+             VALUES ($1::uuid, $2, $2, 'active')",
+        )
+        .bind(org_id)
+        .bind(format!("{slug}-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .expect("seed durable-delivery organization");
+    }
+    for (session_id, org_id) in [
+        ("session-a", &org_a),
+        ("session-b", &org_b),
+        ("session-cross-org", &org_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (id, status, started_at, org_id) \
+             VALUES ($1, 'running', NOW(), $2::uuid)",
+        )
+        .bind(session_id)
+        .bind(org_id)
+        .execute(&inspect)
+        .await
+        .expect("seed durable-delivery session");
+    }
+    for (path, session_id, org_id) in [
+        ("seed-audit-a", "session-a", &org_a),
+        ("seed-audit-b", "session-b", &org_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_events \
+             (org_id, session_id, timestamp, event_type, path, operation, pid, allowed, details) \
+             VALUES ($1::uuid, $2, 1, 'api_access', $3, 'seed', 0, TRUE, '{}'::jsonb)",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(path)
+        .execute(&inspect)
+        .await
+        .expect("seed cross-org approval-audit records");
+    }
+    for (operation_id, session_id, org_id) in [
+        ("delivery-a", "session-a", &org_a),
+        ("delivery-b", "session-b", &org_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO session_delivery_operations (\
+                 operation_id, session_id, org_id, delivery_sequence, source_kind, \
+                 message, idempotency_key, events_json, completion_json, state, created_at, updated_at) \
+             VALUES ($1, $2, $3, 1, 'direct', 'prompt', 'direct:prompt', '[]', \
+                     '{\"kind\":\"direct\"}', 'pending', '0', '0')",
+        )
+        .bind(operation_id)
+        .bind(session_id)
+        .bind(org_id)
+        .execute(&inspect)
+        .await
+        .expect("seed cross-org durable operations as migration principal");
+    }
+
+    let mut request = inspect.begin().await.expect("begin request-role RLS probe");
+    let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+        .bind(&org_a)
+        .fetch_one(&mut *request)
+        .await
+        .expect("derive signed org proof");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+        .execute(&mut *request)
+        .await
+        .expect("assume request role");
+    sqlx::query(&format!(
+        "SELECT {}.set_org_context($1, $2)",
+        names.sec_schema
+    ))
+    .bind(&org_a)
+    .bind(mac)
+    .execute(&mut *request)
+    .await
+    .expect("install signed request org context");
+    let visible: Vec<String> =
+        sqlx::query_scalar("SELECT operation_id FROM session_delivery_operations ORDER BY 1")
+            .fetch_all(&mut *request)
+            .await
+            .expect("query durable operations through request role");
+    let request_audit_visible: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM audit_events ORDER BY path")
+            .fetch_all(&mut *request)
+            .await
+            .expect("query approval audit through signed request role");
+    let request_audit_insert = sqlx::query(
+        "INSERT INTO audit_events \
+         (org_id, session_id, timestamp, event_type, path, operation, pid, allowed, details) \
+         VALUES ($1::uuid, 'session-a', 2, 'api_access', \
+                 'request-audit-a', 'suggest:approve', 0, TRUE, '{}'::jsonb)",
+    )
+    .bind(&org_a)
+    .execute(&mut *request)
+    .await;
+    let cross_org_insert = sqlx::query(
+        "INSERT INTO session_delivery_operations (\
+             operation_id, session_id, org_id, delivery_sequence, source_kind, \
+             message, idempotency_key, events_json, completion_json, state, created_at, updated_at) \
+         VALUES ('delivery-cross-org', 'session-b', $1, 2, 'direct', \
+                 'prompt', 'direct:prompt', '[]', '{\"kind\":\"direct\"}', 'pending', '0', '0')",
+    )
+    .bind(&org_b)
+    .execute(&mut *request)
+    .await;
+    request.rollback().await.expect("rollback durable-operation RLS probe");
+
+    let mut request = inspect.begin().await.expect("begin request-role cross-org audit probe");
+    let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+        .bind(&org_a)
+        .fetch_one(&mut *request)
+        .await
+        .expect("derive signed org proof for cross-org audit probe");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+        .execute(&mut *request)
+        .await
+        .expect("assume request role for cross-org audit probe");
+    sqlx::query(&format!(
+        "SELECT {}.set_org_context($1, $2)",
+        names.sec_schema
+    ))
+    .bind(&org_a)
+    .bind(mac)
+    .execute(&mut *request)
+    .await
+    .expect("set signed request context for cross-org audit probe");
+    let request_cross_org_audit_insert = sqlx::query(
+        "INSERT INTO audit_events \
+         (org_id, session_id, timestamp, event_type, path, operation, pid, allowed, details) \
+         VALUES ($1::uuid, 'session-b', 2, 'api_access', \
+                 'request-audit-b', 'suggest:approve', 0, TRUE, '{}'::jsonb)",
+    )
+    .bind(&org_b)
+    .execute(&mut *request)
+    .await;
+    assert_eq!(posture, (true, true, 3, 3));
+    assert_eq!(audit_posture, (true, true, 3, 3));
+    assert_eq!(
+        worker_role_posture,
+        (true, true, 1, true),
+        "the direct delivery login must inherit exactly the platform worker and have at most one inert bootstrap-superuser-granted creator member"
+    );
+    assert_eq!(visible, vec!["delivery-a".to_string()]);
+    assert_eq!(request_audit_visible, vec!["seed-audit-a".to_string()]);
+    assert!(
+        request_audit_insert.is_ok(),
+        "signed request role could not append its tenant audit: {request_audit_insert:?}"
+    );
+    assert!(
+        request_cross_org_audit_insert.is_err(),
+        "signed request role appended another tenant's audit"
+    );
+    assert!(
+        cross_org_insert.is_err(),
+        "request role wrote a durable operation for another org"
+    );
+    request.rollback().await.expect("rollback cross-org audit RLS probe");
+
+    let mut worker = inspect.begin().await.expect("begin worker-role RLS probe");
+    sqlx::query(&format!("SET LOCAL ROLE {delivery_worker}"))
+        .execute(&mut *worker)
+        .await
+        .expect("assume worker role");
+    let worker_visible: Vec<String> =
+        sqlx::query_scalar("SELECT operation_id FROM session_delivery_operations ORDER BY 1")
+            .fetch_all(&mut *worker)
+            .await
+            .expect("query durable operations through worker role");
+    sqlx::query(
+        "UPDATE session_delivery_operations SET last_error = 'worker-probe' \
+         WHERE operation_id = 'delivery-b'",
+    )
+    .execute(&mut *worker)
+    .await
+    .expect("worker updates a durable operation");
+    worker.rollback().await.expect("rollback worker RLS probe");
+
+    let mut worker_insert = inspect.begin().await.expect("begin worker insert-denial probe");
+    sqlx::query(&format!("SET LOCAL ROLE {delivery_worker}"))
+        .execute(&mut *worker_insert)
+        .await
+        .expect("assume worker role for insert-denial probe");
+    let worker_insert_result = sqlx::query(
+        "INSERT INTO session_delivery_operations (\
+             operation_id, session_id, org_id, delivery_sequence, source_kind, \
+             message, idempotency_key, events_json, completion_json, state, created_at, updated_at) \
+         VALUES ('delivery-worker', 'session-cross-org', $1, 1, 'direct', \
+                 'prompt', 'direct:prompt', '[]', '{\"kind\":\"direct\"}', 'pending', '0', '0')",
+    )
+    .bind(&org_b)
+    .execute(&mut *worker_insert)
+    .await;
+    worker_insert.rollback().await.expect("rollback worker insert-denial probe");
+
+    let mut worker_delete = inspect.begin().await.expect("begin worker delete-denial probe");
+    sqlx::query(&format!("SET LOCAL ROLE {delivery_worker}"))
+        .execute(&mut *worker_delete)
+        .await
+        .expect("assume worker role for delete-denial probe");
+    let worker_delete_result =
+        sqlx::query("DELETE FROM session_delivery_operations WHERE operation_id = 'delivery-b'")
+            .execute(&mut *worker_delete)
+            .await;
+    worker_delete.rollback().await.expect("rollback worker delete-denial probe");
+
+    let mut worker_audit_insert =
+        inspect.begin().await.expect("begin worker approval-audit insert probe");
+    sqlx::query(&format!("SET LOCAL ROLE {delivery_worker}"))
+        .execute(&mut *worker_audit_insert)
+        .await
+        .expect("assume worker role for approval-audit insert probe");
+    let worker_audit_insert_result = sqlx::query(
+        "INSERT INTO audit_events \
+         (org_id, session_id, timestamp, event_type, path, operation, pid, allowed, details) \
+         VALUES ($1::uuid, 'session-b', 1, 'api_access', \
+                 'suggest:approve:test', 'suggest:approve', 0, TRUE, '{}'::jsonb)",
+    )
+    .bind(&org_b)
+    .execute(&mut *worker_audit_insert)
+    .await;
+    worker_audit_insert
+        .rollback()
+        .await
+        .expect("rollback worker approval-audit insert probe");
+
+    let mut worker_audit_read =
+        inspect.begin().await.expect("begin worker approval-audit read-denial probe");
+    sqlx::query(&format!("SET LOCAL ROLE {delivery_worker}"))
+        .execute(&mut *worker_audit_read)
+        .await
+        .expect("assume worker role for approval-audit read-denial probe");
+    let worker_audit_read_result =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_events")
+            .fetch_one(&mut *worker_audit_read)
+            .await;
+    worker_audit_read
+        .rollback()
+        .await
+        .expect("rollback worker approval-audit read-denial probe");
+
+    let mut platform_worker_audit_insert = inspect
+        .begin()
+        .await
+        .expect("begin platform worker approval-audit denial probe");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.worker))
+        .execute(&mut *platform_worker_audit_insert)
+        .await
+        .expect("assume platform worker role for approval-audit denial probe");
+    let platform_worker_audit_insert_result = sqlx::query(
+        "INSERT INTO audit_events \
+         (org_id, session_id, timestamp, event_type, path, operation, pid, allowed, details) \
+         VALUES ($1::uuid, 'session-b', 1, 'api_access', \
+                 'suggest:approve:test', 'suggest:approve', 0, TRUE, '{}'::jsonb)",
+    )
+    .bind(&org_b)
+    .execute(&mut *platform_worker_audit_insert)
+    .await;
+    platform_worker_audit_insert
+        .rollback()
+        .await
+        .expect("rollback platform worker approval-audit denial probe");
+
+    let mut maintenance = inspect.begin().await.expect("begin maintenance-role RLS probe");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.maintenance))
+        .execute(&mut *maintenance)
+        .await
+        .expect("assume maintenance role");
+    let maintenance_without_context: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_delivery_operations")
+            .fetch_one(&mut *maintenance)
+            .await
+            .expect("maintenance policy defaults closed");
+    let maintenance_audits_without_context: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+            .fetch_one(&mut *maintenance)
+            .await
+            .expect("maintenance approval-audit policy defaults closed");
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let maintenance_visible: Vec<String> =
+        sqlx::query_scalar("SELECT operation_id FROM session_delivery_operations ORDER BY 1")
+            .fetch_all(&mut *maintenance)
+            .await
+            .expect("query cross-org durable operations through maintenance role");
+    let maintenance_audits: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM audit_events ORDER BY path")
+            .fetch_all(&mut *maintenance)
+            .await
+            .expect("query cross-org audits through gated maintenance role");
+    let maintenance_insert = sqlx::query(
+        "INSERT INTO session_delivery_operations (\
+             operation_id, session_id, org_id, delivery_sequence, source_kind, \
+             message, idempotency_key, events_json, completion_json, state, created_at, updated_at) \
+         VALUES ('delivery-maintenance', 'session-cross-org', $1, 1, 'direct', \
+                 'prompt', 'direct:prompt', '[]', '{\"kind\":\"direct\"}', 'pending', '0', '0')",
+    )
+    .bind(&org_b)
+    .execute(&mut *maintenance)
+    .await;
+    maintenance.rollback().await.expect("rollback maintenance RLS probe");
+
+    let mut maintenance_audit_write = inspect
+        .begin()
+        .await
+        .expect("begin maintenance approval-audit write-denial probe");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.maintenance))
+        .execute(&mut *maintenance_audit_write)
+        .await
+        .expect("assume maintenance role for approval-audit write-denial probe");
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance_audit_write)
+        .await
+        .expect("enable audited maintenance context for write-denial probe");
+    let maintenance_audit_insert = sqlx::query(
+        "INSERT INTO audit_events \
+         (org_id, session_id, timestamp, event_type, path, operation, pid, allowed, details) \
+         VALUES ($1::uuid, 'session-b', 2, 'api_access', \
+                 'maintenance-audit-b', 'suggest:approve', 0, TRUE, '{}'::jsonb)",
+    )
+    .bind(&org_b)
+    .execute(&mut *maintenance_audit_write)
+    .await;
+    maintenance_audit_write
+        .rollback()
+        .await
+        .expect("rollback maintenance approval-audit write-denial probe");
+
+    log.record(format!(
+        "posture={posture:?}\naudit_posture={audit_posture:?}\n\
+         worker_role_posture={worker_role_posture:?}\n\
+         org_a={org_a}\norg_b={org_b}\nvisible={visible:?}\n\
+         request_audit_visible={request_audit_visible:?}\n\
+         request_audit_insert={request_audit_insert:?}\n\
+         request_cross_org_audit_insert={request_cross_org_audit_insert:?}\n\
+         cross_org_insert={cross_org_insert:?}\nworker_visible={worker_visible:?}\n\
+         worker_insert_result={worker_insert_result:?}\n\
+         worker_delete_result={worker_delete_result:?}\n\
+         worker_audit_insert_result={worker_audit_insert_result:?}\n\
+         worker_audit_read_result={worker_audit_read_result:?}\n\
+         platform_worker_audit_insert_result={platform_worker_audit_insert_result:?}\n\
+         maintenance_without_context={maintenance_without_context}\n\
+         maintenance_audits_without_context={maintenance_audits_without_context}\n\
+         maintenance_visible={maintenance_visible:?}\n\
+         maintenance_audits={maintenance_audits:?}\n\
+         maintenance_insert={maintenance_insert:?}\n\
+         maintenance_audit_insert={maintenance_audit_insert:?}"
+    ));
+    assert_eq!(
+        worker_visible,
+        vec!["delivery-a".to_string(), "delivery-b".to_string()]
+    );
+    assert!(
+        worker_insert_result.is_err(),
+        "background worker must not be able to invent journal operations"
+    );
+    assert!(
+        worker_delete_result.is_err(),
+        "background worker must not be able to erase journal evidence"
+    );
+    assert!(
+        worker_audit_insert_result.is_ok(),
+        "direct delivery worker must append approval audit: {worker_audit_insert_result:?}"
+    );
+    assert!(
+        worker_audit_read_result.is_err(),
+        "direct delivery worker audit authority must remain write-only"
+    );
+    assert!(
+        platform_worker_audit_insert_result.is_err(),
+        "platform worker must not inherit product approval-audit authority"
+    );
+    assert_eq!(maintenance_without_context, 0);
+    assert_eq!(maintenance_audits_without_context, 0);
+    assert_eq!(
+        maintenance_visible,
+        vec!["delivery-a".to_string(), "delivery-b".to_string()]
+    );
+    assert_eq!(
+        maintenance_audits,
+        vec!["seed-audit-a".to_string(), "seed-audit-b".to_string()]
+    );
+    assert!(
+        maintenance_insert.is_err(),
+        "maintenance role must remain SELECT-only even with audited context"
+    );
+    assert!(
+        maintenance_audit_insert.is_err(),
+        "maintenance role must not append approval audit even with audited context"
+    );
+    inspect.close().await;
+
+    log.record("durable delivery operations enforce signed tenant isolation");
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+}
+
+#[tokio::test]
+async fn durable_session_delivery_product_migration_reverts_its_schema() {
+    const PRE_DELIVERY_VERSION: i64 = 20260813000001;
+
+    let mut log = TestLog::new("durable-session-delivery-product-migration-down");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_delivery_down_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let pool = admin_pool(&url).await;
+
+    migrator_through(PRE_DELIVERY_VERSION)
+        .run(&pool)
+        .await
+        .expect("prepare schema immediately before durable delivery migration");
+    POSTGRES_MIGRATOR.run(&pool).await.expect("apply durable delivery migration");
+    let table_after_up: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name = 'session_delivery_operations'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect durable delivery table after up");
+    assert_eq!(table_after_up, 1);
+
+    POSTGRES_MIGRATOR
+        .undo(&pool, PRE_DELIVERY_VERSION)
+        .await
+        .expect("revert durable delivery migration");
+    let table_after_down: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name = 'session_delivery_operations'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect durable delivery table after down");
+    let delivery_columns_after_down: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' \
+           AND ((table_name = 'session_events' \
+                 AND column_name IN ('delivery_operation_id', 'delivery_event_index')) \
+             OR (table_name IN ('session_suggestions', 'feedback_requests') \
+                 AND column_name = 'delivery_operation_id'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect durable delivery columns after down");
+    let feedback_columns_after_down: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'feedback_requests' \
+           AND column_name IN ('attachments', 'context', 'session_id', 'timeout', \
+                               'response_comment')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect rich feedback columns after down");
+    let delivery_indexes_after_down: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_catalog.pg_indexes \
+         WHERE schemaname = 'public' \
+           AND indexname IN ('idx_sessions_id_org_delivery', \
+                             'idx_session_delivery_source', \
+                             'idx_session_delivery_queue', \
+                             'idx_session_delivery_claim_deadline', \
+                             'idx_session_suggestions_delivery_operation', \
+                             'idx_feedback_delivery_operation', \
+                             'idx_session_events_delivery_operation')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect durable delivery indexes after down");
+    let metadata_after_down: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 20260909000001")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect durable delivery migration metadata after down");
+    log.record(format!(
+        "table_after_up={table_after_up}\ntable_after_down={table_after_down}\n\
+         delivery_columns_after_down={delivery_columns_after_down}\n\
+         feedback_columns_after_down={feedback_columns_after_down}\n\
+         delivery_indexes_after_down={delivery_indexes_after_down}\n\
+         metadata_after_down={metadata_after_down}"
+    ));
+
+    assert_eq!(table_after_down, 0);
+    assert_eq!(delivery_columns_after_down, 0);
+    assert_eq!(feedback_columns_after_down, 0);
+    assert_eq!(delivery_indexes_after_down, 0);
+    assert_eq!(metadata_after_down, 0);
+
+    pool.close().await;
+    drop_database(&admin_url, &database).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

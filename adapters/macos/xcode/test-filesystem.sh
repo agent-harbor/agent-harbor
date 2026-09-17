@@ -2,7 +2,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Comprehensive filesystem integration test for AgentFS
+# Comprehensive filesystem integration test for AgentHarborFS
 # Tests real filesystem operations including mount/unmount, file operations, and control plane
 
 set -e
@@ -70,7 +70,7 @@ test_mount_cycle() {
   create_mount_point mount_point
 
   # Test mount
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     echo "Mount failed, but this may be expected if extension is not installed"
     return 0 # Don't fail the test for missing extension
   fi
@@ -96,7 +96,7 @@ test_file_operations() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -147,7 +147,7 @@ test_directory_operations() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -198,7 +198,7 @@ test_control_plane() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -251,7 +251,7 @@ test_extended_attributes() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -287,7 +287,7 @@ test_large_files() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -328,7 +328,7 @@ test_concurrent_operations() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -363,7 +363,7 @@ test_error_conditions() {
   create_device "$DEVICE_SIZE_MB" device_id
   create_mount_point mount_point
 
-  if ! mount_agentfs "$device_id" "$mount_point"; then
+  if ! mount_agentharborfs "$device_id" "$mount_point"; then
     return 0 # Skip if mount fails
   fi
 
@@ -406,7 +406,7 @@ test_error_conditions() {
 
 # Main test execution
 main() {
-  echo -e "${BLUE}Starting comprehensive AgentFS integration tests...${NC}"
+  echo -e "${BLUE}Starting comprehensive AgentHarborFS integration tests...${NC}"
   echo -e "${YELLOW}Note: Some tests may be skipped if FSKit extension is not installed${NC}"
 
   # Set timeout for the entire test suite

@@ -57,9 +57,9 @@ ALWAYS use the `just test-*` targets which are configured to run the tests in th
 
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 
-### AgentFS POSIX Conformance Testing (pjdfstest)
+### AgentHarborFS POSIX Conformance Testing (pjdfstest)
 
-When modifying the AgentFS FUSE implementation, consider running the pjdfstest suite for
+When modifying the AgentHarborFS FUSE implementation, consider running the pjdfstest suite for
 comprehensive POSIX filesystem conformance testing. This third-party test suite requires
 sudo and is not part of the regular `just test-rust` run:
 

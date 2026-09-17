@@ -109,9 +109,9 @@ After enabling the extension via plist hack, attempted to verify with an actual 
 ### Mount attempt: `mount -F -t AgentHarborFS`
 
 ```bash
-mkfile -n 50m /tmp/agentfs.dmg
-DISK=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount /tmp/agentfs.dmg | awk '{print $1}')
-mount -F -t AgentHarborFS $DISK /tmp/agentfs_mount
+mkfile -n 50m /tmp/agentharborfs.dmg
+DISK=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount /tmp/agentharborfs.dmg | awk '{print $1}')
+mount -F -t AgentHarborFS $DISK /tmp/agentharborfs_mount
 # Error: "Filesystem AgentHarborFS does not support operation mount"
 ```
 

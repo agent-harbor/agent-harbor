@@ -11,7 +11,7 @@
 //! # Dev Mode vs Production
 //!
 //! In **production**, a single daemon instance handles all workspaces on the machine,
-//! using well-known system paths (e.g., `/run/user/{uid}/agentfsd/ah-fs-snapshots-daemon`).
+//! using well-known system paths (e.g., `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`).
 //!
 //! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), paths are
 //! isolated per git worktree. This is necessary because different worktrees may
@@ -24,12 +24,14 @@
 //! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation (automatically set
 //!   by the nix dev shell)
 //! - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override the daemon socket path directly
-//! - `AGENTFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
+//! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 /// Check if development mode is enabled.
 ///
@@ -68,6 +70,26 @@ pub fn path_hash(path: &Path) -> String {
     format!("{:08x}", hash as u32)
 }
 
+/// Build the stable directory component used for daemon-owned ZFS clone mounts.
+///
+/// The readable prefix is not an identity boundary: it is truncated and
+/// sanitized. The full SHA-256 digest binds the component to the complete ZFS
+/// dataset name and keeps independently built daemon and provider binaries in
+/// agreement without changing the legacy [`path_hash`] format.
+pub fn zfs_clone_mount_component(dataset: &str) -> String {
+    let mut prefix = String::with_capacity(dataset.len());
+    for character in dataset.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            prefix.push(character);
+        } else {
+            prefix.push('_');
+        }
+    }
+    prefix.truncate(96);
+    let digest = Sha256::digest(dataset.as_bytes());
+    format!("{prefix}-{digest:x}")
+}
+
 /// Generate a workspace identifier from a path.
 ///
 /// The format is `{innermost_directory}-{hash}`, for example:
@@ -102,7 +124,7 @@ pub fn get_worktree_suffix() -> Option<String> {
 /// Configuration for daemon path resolution.
 #[derive(Debug, Clone)]
 pub struct DaemonPaths {
-    /// Base directory for daemon sockets (e.g., `/run/user/1000/agentfsd`)
+    /// Base directory for daemon sockets (e.g., `/run/user/1000/agentharborfsd`)
     pub socket_base: PathBuf,
     /// Socket filename
     pub socket_name: String,
@@ -128,10 +150,10 @@ impl DaemonPaths {
                 std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", uid));
 
             Self {
-                socket_base: PathBuf::from(&runtime_dir).join("agentfsd"),
+                socket_base: PathBuf::from(&runtime_dir).join("agentharborfsd"),
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from(&runtime_dir),
-                mount_prefix: "agentfs".to_string(),
+                mount_prefix: "agentharborfs".to_string(),
             }
         }
 
@@ -151,7 +173,7 @@ impl DaemonPaths {
                 socket_base,
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from("/tmp"),
-                mount_prefix: "agentfs-fuse".to_string(),
+                mount_prefix: "agentharborfs-fuse".to_string(),
             }
         }
 
@@ -164,7 +186,7 @@ impl DaemonPaths {
                 socket_base: PathBuf::from(&local_app_data).join("AgentHarbor\\run"),
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from(&local_app_data).join("AgentHarbor"),
-                mount_prefix: "agentfs".to_string(),
+                mount_prefix: "agentharborfs".to_string(),
             }
         }
 
@@ -174,7 +196,7 @@ impl DaemonPaths {
                 socket_base: PathBuf::from("/tmp/agent-harbor"),
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from("/tmp"),
-                mount_prefix: "agentfs".to_string(),
+                mount_prefix: "agentharborfs".to_string(),
             }
         }
     }
@@ -201,10 +223,10 @@ impl DaemonPaths {
 
     /// Get the full mount point path, applying worktree isolation if in dev mode.
     ///
-    /// The path can be overridden via `AGENTFS_FUSE_MOUNT_POINT` env var.
+    /// The path can be overridden via `AGENTHARBORFS_FUSE_MOUNT_POINT` env var.
     pub fn mount_point(&self) -> PathBuf {
         // Check for explicit override first (ignore empty values)
-        if let Ok(mount_point) = std::env::var("AGENTFS_FUSE_MOUNT_POINT") {
+        if let Ok(mount_point) = std::env::var("AGENTHARBORFS_FUSE_MOUNT_POINT") {
             if !mount_point.is_empty() {
                 return PathBuf::from(mount_point);
             }
@@ -222,10 +244,10 @@ impl DaemonPaths {
     /// The FUSE runtime directory stores daemon state files (config, logs, pid, status)
     /// and must be separate from the FUSE mount point to avoid being shadowed.
     ///
-    /// The path can be overridden via `AGENTFS_FUSE_RUNTIME_DIR` env var.
+    /// The path can be overridden via `AGENTHARBORFS_FUSE_RUNTIME_DIR` env var.
     pub fn fuse_runtime_dir(&self) -> PathBuf {
         // Check for explicit override first (ignore empty values)
-        if let Ok(runtime_dir) = std::env::var("AGENTFS_FUSE_RUNTIME_DIR") {
+        if let Ok(runtime_dir) = std::env::var("AGENTHARBORFS_FUSE_RUNTIME_DIR") {
             if !runtime_dir.is_empty() {
                 return PathBuf::from(runtime_dir);
             }
@@ -244,12 +266,12 @@ impl DaemonPaths {
 
     /// Get the log directory path, applying worktree isolation if in dev mode.
     ///
-    /// Log files for the daemon and its sub-processes (agentfs-fuse-host, agentfs-daemon)
+    /// Log files for the daemon and its sub-processes (agentharborfs-fuse-host, agentharborfs-daemon)
     /// are stored here. Worktree isolation prevents concurrent worktree daemons from
     /// overwriting each other's logs.
     ///
     /// Platform defaults:
-    /// - **Linux**: `$XDG_RUNTIME_DIR/agentfsd[/{worktree-suffix}]/logs`
+    /// - **Linux**: `$XDG_RUNTIME_DIR/agentharborfsd[/{worktree-suffix}]/logs`
     /// - **macOS**: `$HOME/Library/Logs/agent-harbor[/{worktree-suffix}]`
     ///
     /// The path can be overridden via `AH_FS_SNAPSHOTS_LOG_DIR` env var.
@@ -333,6 +355,24 @@ mod tests {
         let path1 = Path::new("/home/user/project-a");
         let path2 = Path::new("/home/user/project-b");
         assert_ne!(path_hash(path1), path_hash(path2));
+    }
+
+    #[test]
+    fn zfs_clone_mount_component_separates_a_legacy_hash_collision() {
+        let prefix = format!("pool/{}", "x".repeat(140));
+        let first = format!("{prefix}-50007");
+        let second = format!("{prefix}-55626");
+
+        assert_eq!(
+            path_hash(Path::new(&first)),
+            path_hash(Path::new(&second)),
+            "fixtures must remain in the legacy 32-bit collision domain"
+        );
+        assert_ne!(
+            zfs_clone_mount_component(&first),
+            zfs_clone_mount_component(&second)
+        );
+        assert_eq!(zfs_clone_mount_component(&first).len(), 96 + 1 + 64);
     }
 
     #[test]

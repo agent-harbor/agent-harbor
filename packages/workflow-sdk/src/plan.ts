@@ -119,6 +119,9 @@ const MILESTONE_STATUSES = [
   'partially_completed',
   'completed',
   'blocked',
+  // Terminal: the milestone's product path was retired and will never be
+  // implemented. See `ah-lib/specs/Milestones-Files.md` §"Terminal statuses".
+  'superseded',
   'done',
 ];
 
@@ -136,9 +139,9 @@ const MILESTONE_STATUSES = [
  */
 export function validateMilestonesOutput(content: string): string[] {
   const body = stripCodeFences(content);
-  const issues: string[] = REQUIRED_SECTIONS.filter(
-    section => !body.includes(section.probe),
-  ).map(section => section.issue);
+  const issues: string[] = REQUIRED_SECTIONS.filter(section => !body.includes(section.probe)).map(
+    section => section.issue,
+  );
 
   for (const { section, property } of REQUIRED_DRAWER_PROPERTIES) {
     if (!body.includes(`* ${section}`)) continue; // already reported above
@@ -206,11 +209,7 @@ function sectionDrawerHas(body: string, section: string, property: string): bool
   return sectionDrawer(body, section).some(line => line.startsWith(`:${property}:`));
 }
 
-function sectionDrawerValue(
-  body: string,
-  section: string,
-  property: string,
-): string | undefined {
+function sectionDrawerValue(body: string, section: string, property: string): string | undefined {
   const line = sectionDrawer(body, section).find(entry => entry.startsWith(`:${property}:`));
   return line === undefined ? undefined : line.slice(property.length + 2).trim();
 }

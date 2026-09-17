@@ -497,7 +497,7 @@ impl<'a> TaskStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
@@ -590,7 +590,7 @@ impl<'a> TaskStore<'a> {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -704,7 +704,7 @@ pub struct SessionRecord {
     pub forked_from_session_id: Option<String>,
     pub forked_from_moment_id: Option<String>,
     pub forked_from_snapshot_id: Option<String>,
-    pub agentfs_branch_id: Option<String>,
+    pub agentharborfs_branch_id: Option<String>,
     pub base_snapshot_id: Option<String>,
     pub head_snapshot_id: Option<String>,
     pub starting_point_selection_kind: Option<String>,
@@ -775,9 +775,14 @@ pub struct DraftRecord {
 /// Database operations for repositories.
 pub struct RepoStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
     tenant: &'a crate::tenant::TenantContext,
     /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
     team: Option<crate::tenant::TeamId>,
+    /// Whether explicitly organization-level rows may accompany an active
+    /// team's rows. Request handlers derive this from authenticated org
+    /// authority; local callers retain the historical permissive default.
+    include_org_level: bool,
 }
 
 impl<'a> RepoStore<'a> {
@@ -787,8 +792,29 @@ impl<'a> RepoStore<'a> {
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
         Self {
             pool,
+            database: None,
             tenant,
             team: None,
+            include_org_level: true,
+        }
+    }
+
+    /// Construct a request-scoped repository store from a typed database.
+    ///
+    /// Hosted PostgreSQL callers must use this constructor so every logical
+    /// operation establishes the authenticated, signed organization context on
+    /// the same transaction that executes the repository SQL. [`Self::new`]
+    /// remains the explicit SQLite/local constructor and refuses PostgreSQL.
+    pub fn for_database(
+        database: &'a crate::Database,
+        tenant: &'a crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            tenant,
+            team: None,
+            include_org_level: true,
         }
     }
 
@@ -798,18 +824,92 @@ impl<'a> RepoStore<'a> {
         self
     }
 
+    /// Control visibility of explicitly organization-level repository rows.
+    ///
+    /// An ordinary team member may read only the selected team's rows. Owners,
+    /// operators, and explicit local/non-commercial callers may additionally
+    /// read `team_id IS NULL` rows. With no selected team, denying org-level
+    /// access produces an empty scope rather than widening to the whole org.
+    pub fn with_org_level_access(mut self, include_org_level: bool) -> Self {
+        self.include_org_level = include_org_level;
+        self
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            return database.begin_tenant_tx(self.tenant.org_id().as_str()).await;
+        }
+
+        let mut tx = self.pool.begin().await?;
+        if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            return Err(crate::Error::generic(
+                "PostgreSQL RepoStore refused: use RepoStore::for_database with an explicit org-context provider",
+            ));
+        }
+        Ok(tx)
+    }
+
+    fn team_clause(&self) -> &'static str {
+        match (self.team.is_some(), self.include_org_level) {
+            (true, true) => " AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)",
+            (true, false) => " AND CAST(team_id AS TEXT) = ?",
+            // A typed request with no selected team is an organization-level
+            // view, not authority to enumerate every team's rows. Keep the
+            // historical whole-org behavior only for the explicit SQLite/local
+            // constructor, where there is no commercial team selector.
+            (false, true) if self.database.is_none() => "",
+            (false, true) => " AND team_id IS NULL",
+            (false, false) => " AND 1 = 0",
+        }
+    }
+
+    fn select_projection(conn: &mut sqlx::AnyConnection) -> &'static str {
+        if crate::db_time::conn_is_postgres(conn) {
+            r#"CAST(id AS BIGINT), vcs, root_path, remote_url, default_branch,
+               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#
+        } else {
+            "id, vcs, root_path, remote_url, default_branch, created_at"
+        }
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<RepoRecord> {
+        Ok(RepoRecord {
+            id: row.try_get(0)?,
+            vcs: row.try_get(1)?,
+            root_path: row.try_get(2)?,
+            remote_url: row.try_get(3)?,
+            default_branch: row.try_get(4)?,
+            created_at: row.try_get(5)?,
+        })
+    }
+
     /// Insert a new repository record.
     ///
     /// The repository is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
-        let sql = portable(
-            self.pool,
-            r#"
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let id_projection = if is_postgres {
+            "CAST(id AS BIGINT)"
+        } else {
+            "id"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             INSERT INTO repos (org_id, team_id, vcs, root_path, remote_url, default_branch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
-            "#,
-        )
-        .await?;
+            VALUES ({org_expression}, ?, ?, ?, ?, ?, {timestamp_expression})
+            RETURNING {id_projection}
+            "#
+            ),
+        );
         let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
             .bind(self.team.as_ref().map(|t| t.as_str()))
@@ -818,9 +918,10 @@ impl<'a> RepoStore<'a> {
             .bind(&record.remote_url)
             .bind(&record.default_branch)
             .bind(&record.created_at)
-            .fetch_one(self.pool)
+            .fetch_one(tx.as_mut())
             .await?;
         let id: i64 = row.try_get(0)?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -828,31 +929,28 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE root_path = ? AND org_id = ?
-            "#,
-        )
-        .await?;
-        let row = sqlx::query(&sql)
-            .bind(root_path)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(self.pool)
-            .await?;
-
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
-            None => Ok(None),
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos \
+                 WHERE root_path = ? AND CAST(org_id AS TEXT) = ?{}",
+                self.team_clause()
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(root_path).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
         }
+        let record = query
+            .fetch_optional(tx.as_mut())
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List all repositories for the current tenant.
@@ -860,32 +958,23 @@ impl<'a> RepoStore<'a> {
     /// When an active team is set (Org-Team OT4), this narrows to the team's
     /// rows plus org-level (`team_id IS NULL`) rows.
     pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
-        let mut sql = String::from(
-            "SELECT id, vcs, root_path, remote_url, default_branch, created_at \
-             FROM repos WHERE org_id = ?",
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos WHERE CAST(org_id AS TEXT) = ?{} \
+                 ORDER BY created_at DESC",
+                self.team_clause()
+            ),
         );
-        if self.team.is_some() {
-            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
-        }
-        sql.push_str(" ORDER BY created_at DESC");
-        let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
         if let Some(team) = self.team.as_ref() {
-            query = query.bind(team.as_str().to_string());
+            query = query.bind(team.as_str());
         }
-        let rows = query.fetch_all(self.pool).await?;
-
-        let mut repos = Vec::new();
-        for row in rows {
-            repos.push(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            });
-        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
+        let repos = rows.iter().map(Self::map_row).collect::<crate::Result<Vec<_>>>()?;
+        tx.commit().await?;
         Ok(repos)
     }
 
@@ -893,28 +982,28 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
-            None => Ok(None),
+        let mut tx = self.begin_operation().await?;
+        let projection = Self::select_projection(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} FROM repos \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?{}",
+                self.team_clause()
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(id).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
         }
+        let record = query
+            .fetch_optional(tx.as_mut())
+            .await?
+            .as_ref()
+            .map(Self::map_row)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(record)
     }
 }
 
@@ -1243,7 +1332,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -1309,7 +1398,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE
@@ -1485,7 +1574,7 @@ impl SessionStore {
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                 starting_point_selection_kind, starting_point_artifact_identity,
                 starting_point_fallback_reason
             )
@@ -1518,7 +1607,7 @@ impl SessionStore {
                 forked_from_session_id = excluded.forked_from_session_id,
                 forked_from_moment_id = excluded.forked_from_moment_id,
                 forked_from_snapshot_id = excluded.forked_from_snapshot_id,
-                agentfs_branch_id = excluded.agentfs_branch_id,
+                agentharborfs_branch_id = excluded.agentharborfs_branch_id,
                 base_snapshot_id = excluded.base_snapshot_id,
                 head_snapshot_id = excluded.head_snapshot_id,
                 starting_point_selection_kind = excluded.starting_point_selection_kind,
@@ -1557,7 +1646,7 @@ impl SessionStore {
             .bind(&record.forked_from_session_id)
             .bind(&record.forked_from_moment_id)
             .bind(&record.forked_from_snapshot_id)
-            .bind(&record.agentfs_branch_id)
+            .bind(&record.agentharborfs_branch_id)
             .bind(&record.base_snapshot_id)
             .bind(&record.head_snapshot_id)
             .bind(&record.starting_point_selection_kind)
@@ -1586,7 +1675,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
@@ -1614,7 +1703,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
@@ -1664,7 +1753,7 @@ impl SessionStore {
             forked_from_session_id: row.try_get("forked_from_session_id")?,
             forked_from_moment_id: row.try_get("forked_from_moment_id")?,
             forked_from_snapshot_id: row.try_get("forked_from_snapshot_id")?,
-            agentfs_branch_id: row.try_get("agentfs_branch_id")?,
+            agentharborfs_branch_id: row.try_get("agentharborfs_branch_id")?,
             base_snapshot_id: row.try_get("base_snapshot_id")?,
             head_snapshot_id: row.try_get("head_snapshot_id")?,
             starting_point_selection_kind: row.try_get("starting_point_selection_kind")?,
@@ -1771,7 +1860,7 @@ impl SessionStore {
                 pane_right = ?, pid_agent = ?, status = ?, log_path = ?, workspace_path = ?,
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?,
                 parent_session_ids = ?, continues_from = ?, forked_from_session_id = ?,
-                forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentfs_branch_id = ?,
+                forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentharborfs_branch_id = ?,
                 base_snapshot_id = ?, head_snapshot_id = ?,
                 starting_point_selection_kind = ?,
                 starting_point_artifact_identity = ?,
@@ -1805,7 +1894,7 @@ impl SessionStore {
             .bind(&record.forked_from_session_id)
             .bind(&record.forked_from_moment_id)
             .bind(&record.forked_from_snapshot_id)
-            .bind(&record.agentfs_branch_id)
+            .bind(&record.agentharborfs_branch_id)
             .bind(&record.base_snapshot_id)
             .bind(&record.head_snapshot_id)
             .bind(&record.starting_point_selection_kind)
@@ -1857,7 +1946,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -1901,7 +1990,7 @@ impl SessionStore {
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
@@ -2928,6 +3017,12 @@ pub struct FeedbackRequestRecord {
     pub timeout: Option<String>,
     /// Current status of this feedback request
     pub status: FeedbackStatus,
+    /// Durable Manager-answer delivery operation, while one exists. The
+    /// request remains Pending until that operation is acknowledged and
+    /// finalized atomically.
+    pub delivery_operation_id: Option<String>,
+    /// Current state of the durable Manager-answer delivery operation.
+    pub delivery_operation_state: Option<String>,
     /// User's response (JSON value)
     pub response: Option<serde_json::Value>,
     /// Optional user comment submitted with the response.
@@ -3027,15 +3122,114 @@ pub struct FeedbackRequestFilter {
 /// Feedback requests are used for asynchronous human feedback during loop execution.
 pub struct FeedbackRequestStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
     tenant: &'a crate::tenant::TenantContext,
 }
 
 impl<'a> FeedbackRequestStore<'a> {
+    /// Apply expired durable-delivery lease transitions before exposing an
+    /// operation state through feedback projections.
+    ///
+    /// This makes read-only post-crash polling sufficient to expose a
+    /// pre-send claim as retryable and a post-send claim as uncertain.  The
+    /// latter must remain quarantined until explicit reconciliation.
+    async fn recover_expired_delivery_leases(&self) -> crate::Result<()> {
+        let store = match self.database {
+            Some(database) => {
+                crate::session_delivery_operations::SessionDeliveryStore::for_database(
+                    database,
+                    self.tenant.org_id().as_str(),
+                )
+            }
+            None => crate::session_delivery_operations::SessionDeliveryStore::new(self.pool),
+        };
+        store.recover_stale_claims().await.map(|_| ()).map_err(|error| {
+            crate::Error::generic(format!(
+                "failed to recover expired feedback delivery leases: {error}"
+            ))
+        })
+    }
+
+    /// Keep `AnyRow` decoding backend-neutral. PostgreSQL exposes JSONB and
+    /// TIMESTAMPTZ with backend-specific type metadata that sqlx's `Any`
+    /// driver cannot decode into the strings used by the public record model.
+    /// Casting at the projection boundary also keeps JSON parsing centralized
+    /// in [`Self::map_row`].
+    fn row_projection(is_postgres: bool) -> &'static str {
+        if is_postgres {
+            "CAST(id AS BIGINT) AS id, task_id, feedback_type, question, \
+             CAST(options AS TEXT) AS options, \
+             CAST(attachments AS TEXT) AS attachments, \
+             CAST(context AS TEXT) AS context, \
+             session_id, content_dir, timeout, status, \
+             CAST(response AS TEXT) AS response, response_comment, \
+             CAST(created_at AS TEXT) AS created_at, \
+             CAST(updated_at AS TEXT) AS updated_at, \
+             CAST(expires_at AS TEXT) AS expires_at, \
+             responder_user_id, delivery_operation_id"
+        } else {
+            "id, task_id, feedback_type, question, options, attachments, context, \
+             session_id, content_dir, timeout, status, response, response_comment, \
+             created_at, updated_at, expires_at, responder_user_id, delivery_operation_id"
+        }
+    }
+
     /// Create a new FeedbackRequestStore with the given database pool and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            database: None,
+            tenant,
+        }
+    }
+
+    /// Construct a request-scoped store whose PostgreSQL operations establish
+    /// the signed transaction-local tenant context required by forced RLS.
+    pub fn for_database(
+        database: &'a crate::Database,
+        tenant: &'a crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            tenant,
+        }
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            database.begin_tenant_tx(self.tenant.org_id().as_str()).await
+        } else {
+            Ok(self.pool.begin().await?)
+        }
+    }
+
+    async fn get_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        id: FeedbackRequestId,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let is_postgres = crate::db_time::conn_is_postgres(conn);
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {projection}, \
+                   (SELECT state FROM session_delivery_operations delivery \
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id) \
+                     AS delivery_operation_state \
+                 FROM feedback_requests WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        row.as_ref().map(Self::map_row).transpose()
     }
 
     /// Create a new feedback request and return the created record.
@@ -3051,36 +3245,49 @@ impl<'a> FeedbackRequestStore<'a> {
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
 
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query(
-            r#"
+        let mut transaction = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let projection = Self::row_projection(is_postgres);
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
             INSERT INTO feedback_requests (
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-            RETURNING id, task_id, feedback_type, question, options,
-                      attachments, context, session_id, content_dir, timeout,
-                      status, response, response_comment, created_at, updated_at, expires_at,
-                      responder_user_id
+            VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
+                    {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
+                    {timestamp_expression}, {timestamp_expression})
+            RETURNING {projection},
+                      NULL AS delivery_operation_state
             "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&params.task_id)
-        .bind(params.feedback_type.to_string())
-        .bind(&params.question)
-        .bind(&options_json)
-        .bind(&attachments_json)
-        .bind(&context_json)
-        .bind(&params.session_id)
-        .bind(&params.content_dir)
-        .bind(&params.timeout)
-        .bind(&now)
-        .bind(&now)
-        .bind(&params.expires_at)
-        .fetch_one(&mut *transaction)
-        .await?;
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&params.task_id)
+            .bind(params.feedback_type.to_string())
+            .bind(&params.question)
+            .bind(&options_json)
+            .bind(&attachments_json)
+            .bind(&context_json)
+            .bind(&params.session_id)
+            .bind(&params.content_dir)
+            .bind(&params.timeout)
+            .bind(&now)
+            .bind(&now)
+            .bind(&params.expires_at)
+            .fetch_one(&mut *transaction)
+            .await?;
 
         let record = Self::map_row(&row)?;
         // SQLite's SQLx executor returns from `fetch_one` after receiving the
@@ -3096,24 +3303,11 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only returns the feedback request if it belongs to the current tenant.
     pub async fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, task_id, feedback_type, question, options,
-                   attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at,
-                   responder_user_id
-            FROM feedback_requests WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
-            None => Ok(None),
-        }
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let record = self.get_on(tx.as_mut(), id).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Update a feedback request with the given parameters.
@@ -3126,9 +3320,10 @@ impl<'a> FeedbackRequestStore<'a> {
         id: FeedbackRequestId,
         params: &UpdateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        // First, fetch the current record to merge with updates
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
         let current = self
-            .get(id)
+            .get_on(tx.as_mut(), id)
             .await?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
@@ -3146,52 +3341,85 @@ impl<'a> FeedbackRequestStore<'a> {
         // a previously stamped human responder.
         let responder_user_id = params.responder_user_id.clone().or(current.responder_user_id);
 
-        sqlx::query(
-            r#"
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             UPDATE feedback_requests
-            SET status = ?, response = ?, response_comment = ?, updated_at = ?, responder_user_id = ?
-            WHERE id = ? AND org_id = ?
+            SET status = ?, response = {json_expression}, response_comment = ?,
+                updated_at = {timestamp_expression}, responder_user_id = ?
+            WHERE id = ? AND org_id = {org_expression}
+              AND delivery_operation_id IS NULL
             "#,
-        )
-        .bind(status.to_string())
-        .bind(&response_json)
-        .bind(&response_comment)
-        .bind(&now)
-        .bind(&responder_user_id)
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .execute(self.pool)
-        .await?;
-
-        self.get(id)
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(status.to_string())
+            .bind(&response_json)
+            .bind(&response_comment)
+            .bind(&now)
+            .bind(&responder_user_id)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
             .await?
-            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot update feedback request {id}: a durable delivery operation owns finalization"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// List feedback requests for a task.
     ///
     /// Only returns feedback requests that belong to the current tenant.
     pub async fn list_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, task_id, feedback_type, question, options,
-                   attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at,
-                   responder_user_id
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection},
+                   (SELECT state FROM session_delivery_operations delivery
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id)
+                     AS delivery_operation_state
             FROM feedback_requests
-            WHERE task_id = ? AND org_id = ?
+            WHERE task_id = ? AND org_id = {org_expression}
             ORDER BY created_at DESC
             "#,
-        )
-        .bind(task_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(task_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
 
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
         }
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -3202,14 +3430,19 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
         // Build the query dynamically based on filter options
         // Always include org_id filter for security
-        let mut sql = String::from(
-            "SELECT id, task_id, feedback_type, question, options, \
-             attachments, context, session_id, content_dir, timeout, \
-             status, response, response_comment, created_at, updated_at, expires_at, \
-             responder_user_id \
-             FROM feedback_requests WHERE org_id = ?",
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let mut sql = format!(
+            "SELECT {projection}, \
+             (SELECT state FROM session_delivery_operations delivery \
+               WHERE delivery.operation_id = feedback_requests.delivery_operation_id) \
+               AS delivery_operation_state \
+             FROM feedback_requests WHERE org_id = {org_expression}",
         );
 
         if filter.task_id.is_some() {
@@ -3246,6 +3479,7 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
+        let sql = portable_conn(tx.as_mut(), &sql);
         let mut query = sqlx::query(&sql);
 
         // Bind org_id first
@@ -3267,12 +3501,13 @@ impl<'a> FeedbackRequestStore<'a> {
             query = query.bind(session_id);
         }
 
-        let rows = query.fetch_all(self.pool).await?;
+        let rows = query.fetch_all(tx.as_mut()).await?;
 
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
         }
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -3283,26 +3518,36 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         task_id: &str,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, task_id, feedback_type, question, options,
-                   attachments, context, session_id, content_dir, timeout,
-                   status, response, response_comment, created_at, updated_at, expires_at,
-                   responder_user_id
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection},
+                   (SELECT state FROM session_delivery_operations delivery
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id)
+                     AS delivery_operation_state
             FROM feedback_requests
-            WHERE task_id = ? AND status = 'pending' AND org_id = ?
+            WHERE task_id = ? AND status = 'pending' AND org_id = {org_expression}
             ORDER BY created_at ASC
             "#,
-        )
-        .bind(task_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(task_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(tx.as_mut())
+            .await?;
 
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
         }
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -3310,24 +3555,74 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only deletes the feedback request if it belongs to the current tenant.
     pub async fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
-        sqlx::query("DELETE FROM feedback_requests WHERE id = ? AND org_id = ?")
+        let mut tx = self.begin_operation().await?;
+        let org_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "DELETE FROM feedback_requests WHERE id = ? AND org_id = {org_expression} \
+                 AND delivery_operation_id IS NULL"
+            ),
+        );
+        let affected = sqlx::query(&sql)
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
-            .execute(self.pool)
-            .await?;
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot delete feedback request {id}: it is absent or has a durable delivery reservation"
+            )));
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     /// Withdraw a feedback request (set status to withdrawn).
     pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
-        self.update(
-            id,
-            &UpdateFeedbackRequestParams {
-                status: Some(FeedbackStatus::Withdrawn),
-                ..Default::default()
-            },
-        )
-        .await
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET status = 'withdrawn', \
+                 updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
+                   AND delivery_operation_id IS NULL"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot withdraw feedback request {id}: it is not pending or has a durable delivery reservation"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Withdrawn feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Submit a response to a feedback request.
@@ -3343,29 +3638,49 @@ impl<'a> FeedbackRequestStore<'a> {
         response_comment: Option<String>,
         responder_user_id: Option<String>,
     ) -> crate::Result<FeedbackRequestRecord> {
-        // Verify the request is pending
-        let request = self
-            .get(id)
+        let response_json = serde_json::to_string(&response)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET status = 'answered', \
+                 response = {json_expression}, response_comment = ?, responder_user_id = ?, \
+                 updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
+                   AND delivery_operation_id IS NULL"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(response_json)
+            .bind(response_comment)
+            .bind(responder_user_id)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
             .await?
-            .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
-
-        if !request.is_pending() {
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
             return Err(crate::Error::generic(format!(
-                "Cannot respond to feedback request in '{}' status",
-                request.status
+                "Cannot respond to feedback request {id}: it is not pending or has a durable delivery reservation"
             )));
         }
-
-        self.update(
-            id,
-            &UpdateFeedbackRequestParams {
-                status: Some(FeedbackStatus::Answered),
-                response: Some(response),
-                response_comment,
-                responder_user_id,
-            },
-        )
-        .await
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Answered feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Expire feedback requests that have passed their expiration time.
@@ -3374,20 +3689,33 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Returns the number of requests that were expired.
     pub async fn expire_overdue(&self) -> crate::Result<usize> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-        let result = sqlx::query(
-            r#"
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
             UPDATE feedback_requests
-            SET status = 'expired', updated_at = ?
-            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND org_id = ?
+            SET status = 'expired', updated_at = {timestamp_expression}
+            WHERE status = 'pending' AND expires_at IS NOT NULL
+              AND expires_at < {timestamp_expression} AND org_id = {org_expression}
+              AND delivery_operation_id IS NULL
             "#,
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(self.tenant.org_id().as_str())
-        .execute(self.pool)
-        .await?;
-
+            ),
+        );
+        let result = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() as usize)
     }
 
@@ -3396,7 +3724,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Expected column order:
     /// id, task_id, feedback_type, question, options, attachments, context,
     /// session_id, content_dir, timeout, status, response, response_comment,
-    /// created_at, updated_at, expires_at, responder_user_id
+    /// created_at, updated_at, expires_at, responder_user_id,
+    /// delivery_operation_id, delivery_operation_state
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -3424,6 +3753,8 @@ impl<'a> FeedbackRequestStore<'a> {
             updated_at: row.try_get(14)?,
             expires_at: row.try_get(15)?,
             responder_user_id: row.try_get(16)?,
+            delivery_operation_id: row.try_get(17)?,
+            delivery_operation_state: row.try_get(18)?,
         })
     }
 }
@@ -4555,6 +4886,10 @@ mod tests {
         fn record(&mut self, message: impl AsRef<str>) {
             writeln!(self.file, "{}", message.as_ref()).expect("write test log");
         }
+
+        fn display(&self) -> std::path::Display<'_> {
+            self.path.display()
+        }
     }
 
     impl Drop for TestLog {
@@ -4574,6 +4909,189 @@ mod tests {
     /// Helper to create an in-memory database for testing.
     async fn setup_test_db() -> Database {
         Database::open_in_memory().await.expect("Failed to create in-memory database")
+    }
+
+    fn projection_test_layer4_params(
+        suffix: &str,
+        mode: &str,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: "https://example.invalid/provenance-projection.git".to_string(),
+            resolved_source_commit: format!("commit-{suffix}"),
+            source_ref: Some("refs/heads/dev".to_string()),
+            recipe_cache_key: format!("recipe-{suffix}"),
+            recipe_name: "projection-test".to_string(),
+            mode: mode.to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "qemu".to_string(),
+            provider_reference: format!("ah-projection-{suffix}"),
+            provider_metadata: std::collections::BTreeMap::from([(
+                "targetWorkspaceIdentity".to_string(),
+                "/workspace".to_string(),
+            )]),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 30_000,
+            actual_size_bytes: Some(18_000),
+            logical_size_bytes: Some(30_000),
+            build_duration: std::time::Duration::from_millis(2_500),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-08-31T12:00:00Z")
+                .expect("valid timestamp")
+                .with_timezone(&chrono::Utc),
+        }
+    }
+
+    #[tokio::test]
+    async fn layer4_provenance_projection_is_narrow_idempotent_and_fails_closed_on_tampering() {
+        let mut log = TestLog::new("layer4-provenance-projection-boundary");
+        let source_db = setup_test_db().await;
+        let target_db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let source_store = StartingPointStore::for_database(&source_db, &tenant);
+        let target_store = StartingPointStore::for_database(&target_db, &tenant);
+
+        let selected = source_store
+            .record_layer4_branch_starting_point_artifact(&projection_test_layer4_params(
+                "selected", "clean",
+            ))
+            .await
+            .expect("record selected canonical Layer-4 artifact");
+        let unrelated = source_store
+            .record_layer4_branch_starting_point_artifact(&projection_test_layer4_params(
+                "unrelated",
+                "clean",
+            ))
+            .await
+            .expect("record unrelated canonical Layer-4 artifact");
+        source_store
+            .record_usage(&selected.id)
+            .await
+            .expect("record mutable source usage");
+        let mut selected = source_store
+            .get(&selected.id)
+            .await
+            .expect("read selected source record")
+            .expect("selected source record exists");
+        selected.working_copy_patch = Some(b"private dirty workspace bytes".to_vec());
+
+        let projected = target_store
+            .project_layer4_image_provenance(&selected)
+            .await
+            .expect("project validated provenance");
+        let repeated = target_store
+            .project_layer4_image_provenance(&selected)
+            .await
+            .expect("repeat projection idempotently");
+        log.record(format!(
+            "selected={} identity={:?} unrelated={} projected={}",
+            selected.id, selected.artifact_identity, unrelated.id, projected.id
+        ));
+
+        assert_eq!(projected.id, selected.id, "log={}", log.display());
+        assert_eq!(repeated.id, selected.id, "log={}", log.display());
+        assert_eq!(projected.use_count, 0, "log={}", log.display());
+        assert_eq!(
+            projected.artifact_use_count,
+            Some(0),
+            "log={}",
+            log.display()
+        );
+        assert!(projected.last_used_at.is_none(), "log={}", log.display());
+        assert!(
+            projected.artifact_last_used_at.is_none(),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            projected.working_copy_patch.is_none(),
+            "log={}",
+            log.display()
+        );
+        projected.parse_persisted_backing().unwrap_or_else(|error| {
+            panic!(
+                "projected record must remain canonical: {error}; log={}",
+                log.display()
+            )
+        });
+
+        let target_records = target_store
+            .list_by_repo(&selected.repo_url)
+            .await
+            .expect("list private target records");
+        assert_eq!(
+            target_records.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec![selected.id.as_str()],
+            "projection must not copy unrelated parent-store rows; log={}",
+            log.display()
+        );
+
+        let mut tampered = selected.clone();
+        tampered.artifact_identity = Some("sp-artifact-sha256-forged".to_string());
+        let tamper_error = target_store
+            .project_layer4_image_provenance(&tampered)
+            .await
+            .expect_err("tampered indexed identity must fail closed");
+        log.record(format!("tamper rejected: {tamper_error}"));
+        assert!(
+            tamper_error.to_string().contains("inconsistent image artifact identity"),
+            "unexpected tamper error: {tamper_error}; log={}",
+            log.display()
+        );
+
+        let mut tampered_id = selected.clone();
+        tampered_id.id = "sp-artifact-sha256-forged-record-id".to_string();
+        let tampered_id_error = target_store
+            .project_layer4_image_provenance(&tampered_id)
+            .await
+            .expect_err("tampered record ID must fail closed");
+        log.record(format!("record ID tamper rejected: {tampered_id_error}"));
+        assert!(
+            tampered_id_error
+                .to_string()
+                .contains("record ID does not match canonical artifact"),
+            "unexpected record-ID tamper error: {tampered_id_error}; log={}",
+            log.display()
+        );
+
+        let mut tampered_commit = selected.clone();
+        tampered_commit.base_commit = "forged-source-commit".to_string();
+        let tampered_commit_error = target_store
+            .project_layer4_image_provenance(&tampered_commit)
+            .await
+            .expect_err("tampered base commit must fail closed");
+        log.record(format!(
+            "base commit tamper rejected: {tampered_commit_error}"
+        ));
+        assert!(
+            tampered_commit_error
+                .to_string()
+                .contains("base commit does not match canonical artifact provenance"),
+            "unexpected base-commit tamper error: {tampered_commit_error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            target_store
+                .list_by_repo(&selected.repo_url)
+                .await
+                .expect("re-list private target records")
+                .len(),
+            1,
+            "failed projection must not mutate the private store; log={}",
+            log.display()
+        );
     }
 
     /// Helper to create and insert a minimal TaskRecord for testing.
@@ -6039,6 +6557,8 @@ mod tests {
             updated_at: "2025-01-01".to_string(),
             expires_at: None,
             responder_user_id: None,
+            delivery_operation_id: None,
+            delivery_operation_state: None,
         };
 
         assert!(!record.is_terminal());
@@ -8237,6 +8757,67 @@ impl StartingPointRecord {
             )));
         }
 
+        if self.recipe_cache_key != artifact.recipe_cache_key {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed recipe cache key",
+                self.id
+            )));
+        }
+        if self.resolved_source_commit.as_deref() != Some(artifact.resolved_source_commit.as_str())
+        {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed resolved source commit",
+                self.id
+            )));
+        }
+        if self.source_ref != artifact.source_ref {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed source ref",
+                self.id
+            )));
+        }
+
+        let execution_environment_json =
+            self.execution_environment_json.as_deref().ok_or_else(|| {
+                crate::Error::generic(format!(
+                    "starting point {} is image-backed but has no indexed execution environment",
+                    self.id
+                ))
+            })?;
+        let indexed_execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment =
+            serde_json::from_str(execution_environment_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed execution environment for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_execution_environment != artifact.execution_environment {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed execution environment",
+                self.id
+            )));
+        }
+
+        let architecture_json = self.architecture_json.as_deref().ok_or_else(|| {
+            crate::Error::generic(format!(
+                "starting point {} is image-backed but has no indexed architecture",
+                self.id
+            ))
+        })?;
+        let indexed_architecture: ah_domain_types::starting_point::StartingPointArchitecture =
+            serde_json::from_str(architecture_json).map_err(|error| {
+                crate::Error::generic(format!(
+                    "parse indexed architecture for starting point {}: {error}",
+                    self.id
+                ))
+            })?;
+        if indexed_architecture != artifact.architecture {
+            return Err(crate::Error::generic(format!(
+                "starting point {} has inconsistent indexed architecture",
+                self.id
+            )));
+        }
+
         let artifact_parent = artifact.parent_layer.as_ref().map(|id| id.as_str());
         if self.parent_artifact_identity.as_deref() != artifact_parent {
             return Err(crate::Error::generic(format!(
@@ -8314,7 +8895,8 @@ pub struct CreateStartingPointArtifactParams {
 pub struct RecordLayer3ProjectImageArtifactParams {
     /// Repository URL or local repository identifier.
     pub repo_url: String,
-    /// Resolved source commit used to build the project image.
+    /// Resolved Git commit materialized in the project image, or the commit
+    /// from which declared inputs were captured for dependency-only Layer 3.
     pub resolved_source_commit: String,
     /// Source ref requested before resolution, when known.
     pub source_ref: Option<String>,
@@ -8322,6 +8904,14 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub recipe_cache_key: String,
     /// Recipe name from `[recipe].name`.
     pub recipe_name: String,
+    /// Verbatim validated recipe TOML used to produce the image.
+    ///
+    /// AH secret entries contain source names, and host values resolved during
+    /// the build are never added to these bytes. Other user-authored literals
+    /// are retained verbatim and therefore must not contain secrets.
+    pub recipe_toml: String,
+    /// Source boundary represented by the Layer-3 image.
+    pub source_materialization: ah_domain_types::starting_point::StartingPointSourceMaterialization,
     /// Parent Layer-2/base image reference.
     pub parent_base_image: String,
     /// Parent Layer-2/base digest or alias fallback used in the cache key.
@@ -8346,6 +8936,24 @@ pub struct RecordLayer3ProjectImageArtifactParams {
     pub build_duration: std::time::Duration,
     /// Artifact creation time.
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Maximum validated recipe source retained in immutable artifact metadata.
+///
+/// Recipe source is duplicated into both the full artifact JSON and the indexed
+/// provider reference. Bounding it prevents a valid but oversized recipe from
+/// causing disproportionate local-catalog growth.
+pub const MAX_PERSISTED_RECIPE_TOML_BYTES: usize = 1024 * 1024;
+
+fn validate_persisted_recipe_toml_size(recipe_toml: &str) -> crate::Result<()> {
+    if recipe_toml.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+        return Err(crate::Error::generic(format!(
+            "validated recipe TOML is {} bytes; immutable artifact provenance is limited to {} bytes",
+            recipe_toml.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        )));
+    }
+    Ok(())
 }
 
 /// Parameters for recording a successful Layer-4 branch starting-point image.
@@ -8559,6 +9167,143 @@ impl StartingPointStore {
         }
     }
 
+    /// Project one active Layer-4 image record into this store's tenant.
+    ///
+    /// This is the narrow provenance handoff for an isolated execution owner
+    /// that must validate a caller-selected image without sharing the caller's
+    /// mutable database. The source row is fully validated before insertion,
+    /// including recomputing the artifact identity and checking every indexed
+    /// selector against the canonical artifact document. Only the image's
+    /// immutable launch provenance is copied: working-copy bytes, usage
+    /// counters, last-used timestamps, sessions, and all unrelated rows stay in
+    /// the source store.
+    ///
+    /// Repeating the same projection is idempotent. A destination row that
+    /// claims the same artifact identity under a different record ID fails
+    /// closed, because launch requests name the record ID as well as the
+    /// immutable artifact identity.
+    pub async fn project_layer4_image_provenance(
+        &self,
+        source: &StartingPointRecord,
+    ) -> crate::Result<StartingPointRecord> {
+        if source.status != "active" {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because its status is {:?}",
+                source.id, source.status
+            )));
+        }
+        if is_blank_or_padded(&source.id) {
+            return Err(crate::Error::generic(
+                "cannot project a starting point with a blank or padded ID",
+            ));
+        }
+
+        let PersistedStartingPointBacking::ImageArtifact { artifact } =
+            source.parse_persisted_backing()?
+        else {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because it is not image-backed",
+                source.id
+            )));
+        };
+        if source.id != artifact.id.as_str() {
+            return Err(crate::Error::generic(format!(
+                "cannot project Layer-4 starting point {} because its record ID does not match canonical artifact {}",
+                source.id, artifact.id
+            )));
+        }
+        if source.base_commit != artifact.resolved_source_commit {
+            return Err(crate::Error::generic(format!(
+                "cannot project Layer-4 starting point {} because its base commit does not match canonical artifact provenance",
+                source.id
+            )));
+        }
+        let storage: serde_json::Value = serde_json::from_str(&source.storage_json)?;
+        if storage.get("layer").and_then(serde_json::Value::as_u64) != Some(4) {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because it is not a Layer-4 image",
+                source.id
+            )));
+        }
+
+        let mode = match source.kind.as_str() {
+            "clean-build" => "clean",
+            "dirty" => "dirty",
+            other => {
+                return Err(crate::Error::generic(format!(
+                    "cannot project Layer-4 starting point {} with kind {other:?}",
+                    source.id
+                )));
+            }
+        };
+
+        let mut artifact = *artifact;
+        artifact.last_used_at = None;
+        artifact.use_count = 0;
+        let artifact_identity = artifact.id.as_str().to_string();
+        let parent_artifact_identity =
+            artifact.parent_layer.as_ref().map(|identity| identity.as_str().to_string());
+        let storage_json = serde_json::json!({
+            "type": "image-artifact",
+            "layer": 4,
+            "mode": mode,
+            "artifact_identity": artifact_identity,
+            "parent_artifact_identity": parent_artifact_identity,
+            "provider": artifact.provider_native_artifact_ref.provider.clone(),
+            "reference": artifact.provider_native_artifact_ref.reference.clone(),
+        })
+        .to_string();
+        let artifact_params = CreateStartingPointArtifactParams {
+            artifact_json: serde_json::to_string(&artifact)?,
+            artifact_kind: artifact.kind.as_str().to_string(),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: artifact
+                .parent_layer
+                .as_ref()
+                .map(|identity| identity.as_str().to_string()),
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            source_ref: artifact.source_ref.clone(),
+            execution_environment_json: serde_json::to_string(&artifact.execution_environment)?,
+            architecture_json: serde_json::to_string(&artifact.architecture)?,
+            provider_artifact_ref_json: serde_json::to_string(
+                &artifact.provider_native_artifact_ref,
+            )?,
+            artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact_created_at: artifact.created_at.to_rfc3339(),
+            artifact_last_used_at: None,
+            artifact_use_count: 0,
+            retention_class: artifact.retention_class.as_str().to_string(),
+        };
+        let projected = self
+            .insert_or_get_existing_artifact(
+                &CreateStartingPointParams {
+                    id: Some(source.id.clone()),
+                    kind: source.kind.clone(),
+                    repo_url: source.repo_url.clone(),
+                    base_commit: source.base_commit.clone(),
+                    working_copy_patch: None,
+                    storage_json,
+                    disk_usage_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+                    creation_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                        .unwrap_or(i64::MAX),
+                    artifact: Some(artifact_params),
+                },
+                artifact.id.as_str(),
+            )
+            .await?;
+        if projected.id != source.id {
+            return Err(crate::Error::generic(format!(
+                "cannot project starting point {} because destination artifact {} is already bound to record {}",
+                source.id, artifact.id, projected.id
+            )));
+        }
+        projected.parse_persisted_backing()?;
+        Ok(projected)
+    }
+
     async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'_, Any>> {
         if let Some(database) = &self.database {
             database.begin_tenant_tx(self.tenant.org_id().as_str()).await
@@ -8589,7 +9334,34 @@ impl StartingPointStore {
         use ah_domain_types::starting_point::{
             ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactIdentityInput,
             StartingPointArtifactInit, StartingPointRetentionClass,
+            StartingPointSourceMaterialization,
         };
+
+        validate_persisted_recipe_toml_size(&params.recipe_toml)?;
+        if params.source_materialization == StartingPointSourceMaterialization::DependencyInputsOnly
+        {
+            let valid_cache_key = params.recipe_cache_key.len() == 64
+                && params.recipe_cache_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && params.recipe_cache_key.bytes().all(|byte| !byte.is_ascii_uppercase());
+            let valid_commit = matches!(params.resolved_source_commit.len(), 40 | 64)
+                && params
+                    .resolved_source_commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            if !valid_cache_key || !valid_commit {
+                return Err(crate::Error::generic(
+                    "dependency-only Layer-3 artifacts require a lowercase SHA-256 cache key and a resolved SHA-1 or SHA-256 Git OID",
+                ));
+            }
+            if !params
+                .provider_reference
+                .ends_with(&format!("layer3-{}", params.recipe_cache_key))
+            {
+                return Err(crate::Error::generic(
+                    "dependency-only Layer-3 provider reference is not content-addressed by the complete cache key",
+                ));
+            }
+        }
 
         let mut parent_metadata = BTreeMap::new();
         parent_metadata.insert(
@@ -8607,6 +9379,7 @@ impl StartingPointStore {
                 kind: params.artifact_kind,
                 parent_layer: None,
                 recipe_cache_key: None,
+                source_materialization: StartingPointSourceMaterialization::FullCheckout,
                 resolved_source_commit: &params.parent_base_image_digest,
                 source_ref: None,
                 execution_environment: &params.execution_environment,
@@ -8617,6 +9390,7 @@ impl StartingPointStore {
         let mut provider_metadata = BTreeMap::new();
         provider_metadata.insert("layer".to_string(), "3".to_string());
         provider_metadata.insert("recipe_name".to_string(), params.recipe_name.clone());
+        provider_metadata.insert("recipe_toml".to_string(), params.recipe_toml.clone());
         provider_metadata.insert(
             "parent_base_image".to_string(),
             params.parent_base_image.clone(),
@@ -8625,6 +9399,21 @@ impl StartingPointStore {
             "parent_base_image_digest".to_string(),
             params.parent_base_image_digest.clone(),
         );
+        if params.source_materialization == StartingPointSourceMaterialization::DependencyInputsOnly
+        {
+            provider_metadata.insert(
+                "source_materialization".to_string(),
+                "dependency-inputs-only".to_string(),
+            );
+            provider_metadata.insert(
+                "dependency_cache_key".to_string(),
+                params.recipe_cache_key.clone(),
+            );
+            provider_metadata.insert(
+                "immutable_reference".to_string(),
+                "content-addressed-v1".to_string(),
+            );
+        }
         let provider_native_artifact_ref = ProviderNativeArtifactRef {
             provider: params.provider.clone(),
             reference: params.provider_reference.clone(),
@@ -8634,6 +9423,7 @@ impl StartingPointStore {
             kind: params.artifact_kind,
             parent_layer: Some(parent_layer),
             recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            source_materialization: params.source_materialization,
             resolved_source_commit: params.resolved_source_commit.clone(),
             source_ref: params.source_ref.clone(),
             execution_environment: params.execution_environment.clone(),
@@ -8715,6 +9505,10 @@ impl StartingPointStore {
             StartingPointArtifactInit, StartingPointRetentionClass,
         };
 
+        if let Some(recipe_toml) = params.provider_metadata.get("recipe_toml") {
+            validate_persisted_recipe_toml_size(recipe_toml)?;
+        }
+
         let parent_layer = StartingPointArtifactId::new(params.parent_artifact_identity.clone());
         let mut provider_metadata = BTreeMap::new();
         provider_metadata.insert("layer".to_string(), "4".to_string());
@@ -8740,6 +9534,8 @@ impl StartingPointStore {
             kind: params.artifact_kind,
             parent_layer: Some(parent_layer),
             recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            source_materialization:
+                ah_domain_types::starting_point::StartingPointSourceMaterialization::FullCheckout,
             resolved_source_commit: params.resolved_source_commit.clone(),
             source_ref: params.source_ref.clone(),
             execution_environment: params.execution_environment.clone(),
@@ -9739,6 +10535,52 @@ impl StartingPointStore {
         Ok(result)
     }
 
+    /// Find a bounded set of active artifacts by repository and recipe key.
+    ///
+    /// Dependency-only Layer-3 selection uses this indexed lookup instead of
+    /// scanning every historical starting point for a repository.
+    pub async fn find_by_recipe_cache_key(
+        &self,
+        repo_url: &str,
+        recipe_cache_key: &str,
+        limit: u32,
+    ) -> crate::Result<Vec<StartingPointRecord>> {
+        if !(1..=100).contains(&limit) {
+            return Err(crate::Error::generic(
+                "Layer-3 recipe-cache lookup limit must be between 1 and 100",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let template = format!(
+            "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
+                    created_at, disk_usage_bytes, creation_duration_ms, \
+                    status, tombstoned_at, updated_at, last_used_at, use_count, \
+                    artifact_json, artifact_kind, artifact_identity, \
+                    parent_artifact_identity, recipe_cache_key, resolved_source_commit, \
+                    source_ref, execution_environment_json, architecture_json, \
+                    provider_artifact_ref_json, artifact_size_bytes, \
+                    artifact_build_duration_ms, artifact_created_at, \
+                    artifact_last_used_at, artifact_use_count, retention_class \
+             FROM starting_points \
+             WHERE CAST(org_id AS TEXT) = ? AND repo_url = ? \
+               AND recipe_cache_key = ? AND status = 'active' \
+             ORDER BY created_at DESC LIMIT {limit}",
+        );
+        let sql = portable_conn(tx.as_mut(), &template);
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(repo_url)
+            .bind(recipe_cache_key)
+            .fetch_all(tx.as_mut())
+            .await?;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+
     /// List active starting points for a given repository URL.
     ///
     /// Only returns records with `status = 'active'`, ordered by creation time descending.
@@ -9901,10 +10743,16 @@ impl StartingPointStore {
     ///
     /// The transition is refused when an active or resumable session in the
     /// same tenant references either this record ID or its immutable artifact
-    /// identity. GC must perform this transition before deleting provider
-    /// state: it serializes a concurrent launch's durable session insert
-    /// against artifact deletion, so exactly one side can proceed.
-    pub async fn claim_for_gc_if_not_in_use(&self, id: &str) -> crate::Result<Option<String>> {
+    /// identity, or when the persisted artifact identity no longer matches the
+    /// caller's inspected value. GC must perform this transition before
+    /// deleting provider state: it serializes a concurrent launch's durable
+    /// session insert against artifact deletion, so exactly one side can
+    /// proceed without acting on stale ownership metadata.
+    pub async fn claim_for_gc_if_not_in_use(
+        &self,
+        id: &str,
+        expected_artifact_identity: Option<&str>,
+    ) -> crate::Result<Option<String>> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
@@ -9915,6 +10763,7 @@ impl StartingPointStore {
             WHERE id = ?
               AND CAST(org_id AS TEXT) = ?
               AND status = 'active'
+              AND COALESCE(artifact_identity, '') = COALESCE(?, '')
               AND NOT EXISTS (
                   SELECT 1
                   FROM sessions
@@ -9939,6 +10788,7 @@ impl StartingPointStore {
             .bind(&now)
             .bind(id)
             .bind(self.tenant.org_id().as_str())
+            .bind(expected_artifact_identity)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
@@ -9968,6 +10818,35 @@ impl StartingPointStore {
         );
         let result = sqlx::query(&sql)
             .bind(&now)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(claim_token)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Hard-delete a starting point only while the caller still owns the exact
+    /// garbage-collection claim returned by [`Self::claim_for_gc_if_not_in_use`].
+    ///
+    /// Provider cleanup must use this compare-and-delete operation instead of
+    /// [`Self::delete`]. A record can change after provider state is inspected;
+    /// matching the tombstone token prevents a stale collector from deleting a
+    /// row whose ownership has since changed.
+    pub async fn delete_gc_claim(&self, id: &str, claim_token: &str) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            DELETE FROM starting_points
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'tombstone'
+              AND tombstoned_at = ?
+            "#,
+        );
+        let result = sqlx::query(&sql)
             .bind(id)
             .bind(self.tenant.org_id().as_str())
             .bind(claim_token)
@@ -11640,12 +12519,9 @@ mod starting_point_store_tests {
 
     #[tokio::test]
     async fn image_usage_compare_and_update_rejects_stale_identity_and_tombstone() {
-        let log_path = std::env::temp_dir().join(format!(
-            "ah-local-db-image-usage-compare-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(&log_path, "starting image usage compare-and-update test\n")
-            .expect("create unique test log");
+        let mut log = zfs_publication_log("image-usage-compare-and-update");
+        log.record("starting image usage compare-and-update test");
+        let log_path = &log.path;
         let db = Database::open_in_memory().await.unwrap();
         let tenant_ctx = TenantContext::default();
         let store = StartingPointStore::new(db.pool(), &tenant_ctx);
@@ -11742,7 +12618,16 @@ mod starting_point_store_tests {
         sessions.update(&session).await.unwrap();
 
         assert!(
-            store.claim_for_gc_if_not_in_use(id).await.unwrap().is_none(),
+            store
+                .claim_for_gc_if_not_in_use(id, Some("stale-artifact-identity"))
+                .await
+                .unwrap()
+                .is_none(),
+            "a collector must not claim ownership that changed after inspection; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.claim_for_gc_if_not_in_use(id, Some(identity)).await.unwrap().is_none(),
             "an active session must win the atomic GC claim race; log={}",
             log_path.display()
         );
@@ -11756,7 +12641,7 @@ mod starting_point_store_tests {
         session.status = "completed".to_string();
         sessions.update(&session).await.unwrap();
         let claim = store
-            .claim_for_gc_if_not_in_use(id)
+            .claim_for_gc_if_not_in_use(id, Some(identity))
             .await
             .unwrap()
             .expect("GC must claim the record after its session becomes terminal");
@@ -11776,7 +12661,7 @@ mod starting_point_store_tests {
             log_path.display()
         );
         let final_claim = store
-            .claim_for_gc_if_not_in_use(id)
+            .claim_for_gc_if_not_in_use(id, Some(identity))
             .await
             .unwrap()
             .expect("restored active record must be claimable again");
@@ -11789,6 +12674,26 @@ mod starting_point_store_tests {
         assert!(
             !store.record_image_usage_if_matches(id, identity).await.unwrap(),
             "tombstoned artifacts must not be launch-accounted; log={}",
+            log_path.display()
+        );
+        assert!(
+            !store.delete_gc_claim(id, "stale-gc-claim-token").await.unwrap(),
+            "a stale collector must not finalize another GC claim; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get_including_tombstoned(id).await.unwrap().is_some(),
+            "a rejected finalization must preserve the claimed row; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.delete_gc_claim(id, &final_claim).await.unwrap(),
+            "the exact collector must be able to finalize its claim; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get_including_tombstoned(id).await.unwrap().is_none(),
+            "exact claim finalization must remove the row; log={}",
             log_path.display()
         );
     }

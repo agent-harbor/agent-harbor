@@ -478,7 +478,9 @@ Examples:
 - `browser-profile`: string — preferred agent browser profile name.
 - `chatgpt-username`: string — optional default ChatGPT username used for profile discovery.
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
-- `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state.
+- `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state. Also names the **central control plane** this machine connects to: when a platform session exists for it (`ah login`), the per-user daemon automatically enrolls this host as an executor of that server for as long as the daemon runs (see [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)). Onboarding and `ah login` set this key only when it is unset; neither silently overwrites an existing value.
+- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah daemon autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
+- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah daemon remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `editor`: string — editor command.
@@ -855,7 +857,7 @@ Starting-point selection and warm-cache policy
 | Key                                      | Type                              | Purpose                                                                                                      | Default                                |
 | ---------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
 | `starting-point.mode`                    | string (`auto`\|`clean`\|`dirty`) | Selection mode                                                                                               | `auto`                                 |
-| `starting-point.build-command`           | string                            | Clean-build command string, run by the interpreter from [Command execution shell](#command-execution-shell) | auto-detect (platform-aware)           |
+| `starting-point.build-command`           | string                            | Clean-build command string, run by the interpreter from [Command execution shell](#command-execution-shell)  | auto-detect (platform-aware)           |
 | `starting-point.max-age`                 | string (duration)                 | Stale threshold                                                                                              | `30d`                                  |
 | `starting-point.include-untracked`       | boolean                           | Include untracked in dirty captures                                                                          | false                                  |
 | `starting-point.exclude`                 | array (globs)                     | Exclude patterns                                                                                             | `.git,node_modules,target,__pycache__` |
@@ -947,7 +949,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
-- Operating-system-specific key variants are **not** a general facility. A `<key>-<os>` spelling is meaningful only where a key's own section documents it — currently only [Command execution shell](#command-execution-shell). Making the suffix universal would require every layer of the merge, the [admin-enforced values](#admin-enforced-values), the [monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor), and the [non-overridable pins](#non-overridable-pins-generalized) to treat `<key>` and `<key>-<os>` as one pinnable unit — otherwise an admin pin on `<key>` would be trivially bypassed by setting `<key>-<os>` in a lower-trust scope. Any key adopting the suffix must state so explicitly, so an unrecognised `<key>-<os>` remains an error rather than a key that silently does nothing.
+- Operating-system-specific key variants are **not** a general facility. A `<key>-<os>` spelling is meaningful only where a key's own section documents it — currently only [Command execution shell](#command-execution-shell). Making the suffix universal would require every layer of the merge, the [admin-enforced values](#admin-enforced-values), the [monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor), and the [non-overridable pins](#non-overridable-pins-generalized) to treat `<key>` and `<key>-<os>` as one pinnable unit — otherwise an admin pin on `<key>` would be trivially bypassed by setting `<key>-<os>` in a lower-trust scope. Any key adopting the suffix must state so explicitly, so an unrecognized `<key>-<os>` remains an error rather than a key that silently does nothing.
 
 ### Validation
 
@@ -1176,7 +1178,7 @@ Control snapshotting and working‑copy strategy. Defaults are `auto`.
 TOML keys (top‑level):
 
 ```toml
-fs-snapshots = "auto"        # auto|zfs|btrfs|agentfs|git|disable
+fs-snapshots = "auto"        # auto|zfs|btrfs|agentharborfs|git|disable
 working-copy = "auto"        # auto|cow-overlay|worktree|in-place
 
 # Provider‑specific (optional; may be organized under a [snapshots] section in the future)
@@ -1193,7 +1195,7 @@ Flag and ENV mapping:
 Behavior:
 
 - `auto` selects the highest‑score provider for the repo and platform. Users can pin to `git` (or any provider) even if CoW is available.
-- `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentFS). When impossible, the system falls back to `worktree` with a diagnostic.
+- `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
 - `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be available when the chosen provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
 
 ### Static syscall interception
@@ -1279,7 +1281,7 @@ This composes with — it does not replace — the ordinary scope chain in [Conf
 
 A value is an **invocation prefix**: the interpreter program followed by the argument(s) that introduce an inline script. It is not itself a shell command and is never interpreted.
 
-- **String** — split on ASCII whitespace: `"sh -c"`, `"pwsh -NoProfile -Command"`. Nothing else is processed — no quoting, no backslash escaping — so a Windows path survives intact but a program path *containing a space* cannot be expressed this way.
+- **String** — split on ASCII whitespace: `"sh -c"`, `"pwsh -NoProfile -Command"`. Nothing else is processed — no quoting, no backslash escaping — so a Windows path survives intact but a program path _containing a space_ cannot be expressed this way.
 - **Array** — taken verbatim, one element per argument: `['C:\Program Files\Git\bin\sh.exe', '-c']`. This is the form for any program path with spaces. Prefer TOML literal strings (`'...'`) so backslashes are not escape sequences.
 
 Both the program and its flag are explicit, because the flag cannot be inferred from the program: `sh`/`bash`/`zsh`/`dash` take `-c`, `cmd.exe` takes `/C`, and `pwsh` takes `-Command` (usually preceded by `-NoProfile`). Inferring from the program name would silently produce a wrong command line for any interpreter not on the guess list.
@@ -1526,7 +1528,7 @@ Behavior:
 - `static` mode makes the filesystem read-only with blacklists, no interactive gating
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
-- `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentFS branch. Every VFS access consults this policy per [`AgentFS-Per-process-FS-mounts.md`](AgentFS/AgentFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
+- `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
 
 ### `[sudo]` Section

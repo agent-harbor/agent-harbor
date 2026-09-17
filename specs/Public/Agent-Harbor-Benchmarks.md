@@ -17,9 +17,9 @@ request log reveals exactly where time is spent.
 
 ## Goals
 
-1. **Quantify end-to-end overhead** of Agent Harbor (sandbox, AgentFS,
+1. **Quantify end-to-end overhead** of Agent Harbor (sandbox, AgentHarborFS,
    session recording, command tracing) vs vanilla agent execution.
-2. **Compare snapshot engines** (ZFS, Btrfs, AgentFS FUSE, AgentFS
+2. **Compare snapshot engines** (ZFS, Btrfs, AgentHarborFS FUSE, AgentHarborFS
    interpose, git shadow-commits) on time and disk usage.
 3. **Demonstrate CoW advantage** — show that copy-on-write overlays
    eliminate the dependency-installation tax and share build caches.
@@ -140,13 +140,13 @@ are excluded from aggregates and flagged in the report.
 
 ### Snapshot engine comparison (which engine is fastest?)
 
-| Config                 | Engine             | Type                      |
-| ---------------------- | ------------------ | ------------------------- |
-| `ah-git`               | Git shadow commits | Worktree (not CoW)        |
-| `ah-zfs`               | ZFS                | CoW snapshot + clone      |
-| `ah-btrfs`             | Btrfs              | CoW subvolume snapshot    |
-| `ah-agentfs-fuse`      | AgentFS FUSE       | CoW user-space overlay    |
-| `ah-agentfs-interpose` | AgentFS interpose  | CoW library interposition |
+| Config                       | Engine                  | Type                      |
+| ---------------------------- | ----------------------- | ------------------------- |
+| `ah-git`                     | Git shadow commits      | Worktree (not CoW)        |
+| `ah-zfs`                     | ZFS                     | CoW snapshot + clone      |
+| `ah-btrfs`                   | Btrfs                   | CoW subvolume snapshot    |
+| `ah-agentharborfs-fuse`      | AgentHarborFS FUSE      | CoW user-space overlay    |
+| `ah-agentharborfs-interpose` | AgentHarborFS interpose | CoW library interposition |
 
 ## Pre-Warming Levels
 
@@ -183,7 +183,7 @@ session targeting 30-60 seconds of wall-clock time with 8-15 tool
 calls. The scenario must exercise:
 
 1. **File reads** — read several source files (tests read throughput)
-2. **Grep/search** — search for patterns across files (tests AgentFS
+2. **Grep/search** — search for patterns across files (tests AgentHarborFS
    read performance and metadata operations)
 3. **File writes** — modify existing files, create new files (tests
    CoW write behavior)
@@ -235,7 +235,7 @@ By default, projects are cloned into the test filesystem created by
 
 - ZFS: `/AH_test_zfs/test_dataset`
 - Btrfs: `~/.cache/agent-harbor/btrfs_mount/test_subvol`
-- AgentFS FUSE: worktree-specific mount from `daemonctl print-mount-point`
+- AgentHarborFS FUSE: worktree-specific mount from `daemonctl print-mount-point`
 
 The `ah-fs-snapshots-daemon` (started via
 `just start-ah-fs-snapshots-daemon`) manages snapshot operations.
@@ -310,11 +310,11 @@ particular:
 1. **Per-phase CoW overlay overhead.** A multi-step build (clone → configure
    → compile → link → test-tools) produces an ever-growing working set;
    measuring the same phases under vanilla, AH-sandbox-only, and AH-sandbox
-   - AgentFS makes the CoW write-amplification (or savings) explicit.
-2. **AgentFS snapshot overhead.** Each script takes an optional AgentFS
+   - AgentHarborFS makes the CoW write-amplification (or savings) explicit.
+2. **AgentHarborFS snapshot overhead.** Each script takes an optional AgentHarborFS
    snapshot after every phase. Running the matrix with
    `--snapshot-modes none,taken` measures the per-phase snapshot cost
-   against an otherwise-identical AgentFS-without-snapshots baseline.
+   against an otherwise-identical AgentHarborFS-without-snapshots baseline.
 
 ### Scripts
 
@@ -340,27 +340,27 @@ Each recipe drives `python3 bench/ah_bench.py --run-script` over:
 
 ```
 sandbox ∈ {no, yes}                            (≡ {vanilla worktree, AH sandbox})
-fs ∈ {disable, agentfs, agentfs-interpose}     (sandbox-only baseline vs AgentFS
-                                                in FUSE/WinFsp mode vs AgentFS
+fs ∈ {disable, agentharborfs, agentharborfs-interpose}     (sandbox-only baseline vs AgentHarborFS
+                                                in FUSE/WinFsp mode vs AgentHarborFS
                                                 in interpose/Detours mode)
-snapshot-modes ∈ {none, taken}                 (only meaningful when fs=agentfs* )
+snapshot-modes ∈ {none, taken}                 (only meaningful when fs=agentharborfs* )
 ```
 
 The `--snapshot-modes` flag is the new axis added for these benchmarks
 (see `bench/ah_bench.py` argparse). It injects `AH_BENCH_TAKE_SNAPSHOTS`
 into the child environment for every cell. For `vanilla`, `in-place`, and
 `sandbox-only` (snapshots disabled) the `taken` arm is skipped because
-those configs have no AgentFS mount to snapshot.
+those configs have no AgentHarborFS mount to snapshot.
 
-The `agentfs-interpose` arm uses the Detours-based interpose shim on
-Windows (`agentfs-interpose-shim` — injected into child processes via
+The `agentharborfs-interpose` arm uses the Detours-based interpose shim on
+Windows (`agentharborfs-interpose-shim` — injected into child processes via
 `DetourCreateProcessWithDllsW`) and `LD_PRELOAD` on Linux. Workspace
 provisioning for this arm should be ≈0 because the shim hooks the
-running process's filesystem syscalls and forwards them to the AgentFS
+running process's filesystem syscalls and forwards them to the AgentHarborFS
 daemon over the named pipe / Unix socket — no FUSE mount or kernel-side
 filesystem registration is performed at provisioning time. Eager
 upperization runs lazily on first write (see
-`agentfs-core/src/vfs.rs::eager_upperize_for_write`).
+`agentharborfs-core/src/vfs.rs::eager_upperize_for_write`).
 
 ### Required toolchain
 

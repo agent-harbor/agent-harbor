@@ -613,6 +613,190 @@ async fn list_and_detail_reconcile_lifecycle_from_ahr_only_history() {
     server.stop().await;
 }
 
+/// A corrupt recording belongs to one session and must not take down the
+/// task-list projection for every task. Valid recordings remain authoritative,
+/// while the corrupt session falls back to its persisted lifecycle state.
+///
+/// @tag rest
+/// @tag task-lifecycle
+/// @tag recording
+/// @tag tenant-isolation
+/// @spec specs/Public/REST-Service/API.md#list-tasks
+#[tokio::test]
+async fn task_list_isolates_corrupt_ahr_recordings_per_session() {
+    let mut log = TestLog::new("corrupt-ahr-recording-isolation");
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "987fcdeb-51a2-3b4c-d5e6-789012345678";
+    let valid_task_id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaad10";
+    let corrupt_task_id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaad20";
+    let foreign_task_id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbd30";
+    let valid_session_id = "session-valid-ahr-completed";
+    let corrupt_session_id = "session-corrupt-ahr-running";
+    let foreign_session_id = "session-foreign-ahr-failed";
+    let recordings = tempfile::TempDir::new().expect("recordings directory");
+    let recordings_dir = recordings.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("create recordings directory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        recordings_dir: Some(recordings_dir.clone()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    // Keep the event store independent from the fixture writer so the valid
+    // lifecycle projection proves that the handler replayed events.ahr.
+    state.session_store = std::sync::Arc::new(DatabaseSessionStore::new(state.db.clone()));
+
+    for (tenant, task_id, prompt, session_id) in [
+        (tenant_a, valid_task_id, "Valid AHR task", valid_session_id),
+        (
+            tenant_a,
+            corrupt_task_id,
+            "Corrupt AHR task",
+            corrupt_session_id,
+        ),
+        (
+            tenant_b,
+            foreign_task_id,
+            "Foreign AHR task",
+            foreign_session_id,
+        ),
+    ] {
+        seed_task(&state, tenant, task_id, prompt, "running", None).await;
+        seed_task_session(
+            &state,
+            tenant,
+            task_id,
+            session_id,
+            "2026-08-09T10:00:00.000Z",
+        )
+        .await;
+    }
+
+    let valid_terminal_timestamp = chrono::Utc::now().timestamp_millis() as u64 + 60_000;
+    let writer =
+        AhrEventWriterRegistry::new(recordings_dir.clone(), ah_core::EventStoragePolicy::AhrOnly);
+    for (session_id, terminal_status, timestamp) in [
+        (
+            valid_session_id,
+            SessionStatus::Completed,
+            valid_terminal_timestamp,
+        ),
+        (
+            foreign_session_id,
+            SessionStatus::Failed,
+            valid_terminal_timestamp + 1,
+        ),
+    ] {
+        writer
+            .write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Running, timestamp - 1_000),
+                0,
+            )
+            .expect("write running AHR event");
+        writer
+            .write_event(
+                session_id,
+                &SessionEvent::status(terminal_status, timestamp),
+                1,
+            )
+            .expect("write terminal AHR event");
+        writer.flush_session(session_id);
+    }
+
+    let corrupt_path =
+        ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, corrupt_session_id);
+    std::fs::create_dir_all(corrupt_path.parent().expect("corrupt recording parent"))
+        .expect("create corrupt recording directory");
+    std::fs::write(&corrupt_path, [0_u8; 16]).expect("write invalid AHR magic fixture");
+
+    let server = start_server(&mut state).await;
+    let client = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    let token = create_jwt_token(tenant_a);
+    let response = client
+        .get(format!("{}/api/v1/tasks", server.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("list tasks with corrupt recording");
+    let status = response.status();
+    let body = response.text().await.expect("task list response body");
+    log.record(format!("GET /api/v1/tasks returned {status}: {body}"));
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {body}");
+    let listed: Value = serde_json::from_str(&body).expect("task list JSON");
+
+    assert_eq!(listed["total"].as_i64(), Some(2));
+    assert_eq!(
+        task_ids(&listed).into_iter().collect::<std::collections::BTreeSet<_>>(),
+        [valid_task_id.to_string(), corrupt_task_id.to_string()].into_iter().collect(),
+        "the foreign task must remain tenant-isolated: {listed}"
+    );
+    let valid_task = task_by_id(&listed, valid_task_id);
+    let corrupt_task = task_by_id(&listed, corrupt_task_id);
+    assert_eq!(valid_task["status"].as_str(), Some("completed"));
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(
+            valid_task["updated_at"].as_str().expect("valid task updated_at")
+        )
+        .expect("valid task RFC 3339 updated_at")
+        .timestamp_millis(),
+        valid_terminal_timestamp as i64,
+        "the readable recording must remain authoritative"
+    );
+    assert_eq!(
+        loop_session_ids(valid_task),
+        vec![valid_session_id.to_string()]
+    );
+    assert!(valid_task["loop_state"]["activeSessionId"].is_null());
+
+    assert_eq!(
+        corrupt_task["status"].as_str(),
+        Some("running"),
+        "an unreadable AHR must not borrow another session's terminal state"
+    );
+    assert_eq!(
+        loop_session_ids(corrupt_task),
+        vec![corrupt_session_id.to_string()],
+        "session topology must remain task-local"
+    );
+    assert_eq!(
+        corrupt_task["loop_state"]["activeSessionId"].as_str(),
+        Some(corrupt_session_id)
+    );
+
+    // Detail projection shares the same reconstruction boundary and should
+    // isolate the same corrupt recording rather than retaining an adjacent 500.
+    let corrupt_detail_response = client
+        .get(format!(
+            "{}/api/v1/tasks/{corrupt_task_id}",
+            server.base_url
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("get corrupt-recording task detail");
+    let detail_status = corrupt_detail_response.status();
+    let detail_body =
+        corrupt_detail_response.text().await.expect("corrupt task detail response body");
+    log.record(format!(
+        "GET /api/v1/tasks/{corrupt_task_id} returned {detail_status}: {detail_body}"
+    ));
+    assert_eq!(
+        detail_status,
+        reqwest::StatusCode::OK,
+        "body: {detail_body}"
+    );
+    let corrupt_detail: Value =
+        serde_json::from_str(&detail_body).expect("corrupt task detail JSON");
+    assert_eq!(corrupt_detail["status"], corrupt_task["status"]);
+    assert_eq!(corrupt_detail["loop_state"], corrupt_task["loop_state"]);
+
+    server.stop().await;
+}
+
 /// Workspace loop state is topology input, not an authorization source. Only
 /// sessions independently bound to this task and visible in the active scope
 /// may affect lifecycle state or appear in the projected topology.
@@ -1032,7 +1216,7 @@ async fn seed_event_backed_session(
         parent_session_ids: Vec::new(),
         continues_from: None,
         forked_from: None,
-        agentfs_branch_id: None,
+        agentharborfs_branch_id: None,
         base_snapshot: None,
         starting_point_selection: None,
         starting_point_fallback_reason: None,

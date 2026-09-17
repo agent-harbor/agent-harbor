@@ -105,12 +105,12 @@ collect_portable_binaries() {
     printf 'building portable Nix outputs once for both Pacman versions\n'
     ah_portable=$(nix build "$REPO_ROOT#ah-portable" --print-out-paths --no-link)
     daemon_portable=$(nix build "$REPO_ROOT#ah-fs-snapshots-daemon-portable" --print-out-paths --no-link)
-    agentfs_portable=$(nix build "$REPO_ROOT#agentfs-fuse-portable" --print-out-paths --no-link)
+    agentharborfs_portable=$(nix build "$REPO_ROOT#agentharborfs-fuse-portable" --print-out-paths --no-link)
     llm_api_proxy_portable=$(nix build "$REPO_ROOT#llm-api-proxy-portable" --print-out-paths --no-link)
 
     cp "$ah_portable/bin/ah" "$staging_dir/bin/"
     cp "$daemon_portable/bin/ah-fs-snapshots-daemon" "$staging_dir/bin/"
-    cp "$agentfs_portable/bin/agentfs-fuse" "$staging_dir/bin/"
+    cp "$agentharborfs_portable/bin/agentharborfs-fuse" "$staging_dir/bin/"
     cp "$llm_api_proxy_portable/bin/llm-api-proxy" "$staging_dir/bin/"
     ls -lh "$staging_dir/bin"
   } >"$PORTABLE_LOG" 2>&1

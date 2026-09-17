@@ -35,11 +35,40 @@
 //! - **Process Group Only**: Processes can escape via `setsid()`. Used as
 //!   a fallback when cgroups/Job Objects are unavailable.
 //!
-//! # Usage
+//! # Platform Implementations
 //!
-//! This crate defines traits and types only. Platform-specific implementations
-//! will be provided in separate modules or crates that implement the
-//! [`ProcessContainer`] trait.
+//! This crate defines traits and types; the implementations live with the
+//! platform primitive they wrap:
+//!
+//! - **Linux**: `linux::CgroupContainer`, in this crate (cgroup v2). The module
+//!   is compiled only under `#[cfg(target_os = "linux")]`, so it is absent from
+//!   this documentation unless you are reading a Linux build.
+//! - **Windows**: `ah_sandbox_windows::job_object::JobObjectContainer`, in the
+//!   `ah-sandbox-windows` crate (Job Objects).
+//! - **macOS**: `macos::ProcessTreeContainer`, in this crate. The module is
+//!   compiled only under `#[cfg(target_os = "macos")]`, so it is absent from
+//!   this documentation unless you are reading a macOS build.
+//!
+//! macOS has no cgroup equivalent, no `pidfd` and no Job Object, so there is no
+//! containment *boundary* for the trait to describe. What there is, and what
+//! the macOS implementation is built on, is the PPID link: it survives
+//! `setsid()`, which is exactly the evasion that defeats `killpg`. The
+//! container therefore spawns children into their own process group (free, and
+//! it keeps a stray `kill(-pgid, …)` off the invoking shell) but **terminates
+//! by walking PPID links**, deepest-first, with every process identified by PID
+//! *and* start time so a recycled PID cannot receive a signal meant for its
+//! predecessor. `ah_mux_ah::AhPane::kill` implements the same algorithm against
+//! its own PTY-owning state.
+//!
+//! Consequently [`ContainmentTier::ProcessGroupOnly`], the tier macOS reports,
+//! names the containment *primitive* the platform makes available — and bounds
+//! its capabilities correctly: no atomic freeze, not escape-proof, requires PID
+//! enumeration. It is not a description of the mechanism the macOS kill path
+//! uses, which is strictly stronger than `killpg`. See the `macos` module for the full
+//! tier-vocabulary argument, and `specs/Public/Agent-Anti-Halting.md`,
+//! "macOS: Process-Tree Snapshot Termination", for the normative description.
+//!
+//! # Usage
 //!
 //! ```
 //! use ah_proc_contain::{ContainmentTier, ContainerId, Deadline};
@@ -86,9 +115,16 @@ pub mod traits;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 // Re-export Linux cgroup container for convenience
 #[cfg(target_os = "linux")]
 pub use linux::CgroupContainer;
+
+// Re-export the macOS process-tree container for convenience
+#[cfg(target_os = "macos")]
+pub use macos::{ProcessTreeContainedProcess, ProcessTreeContainer};
 
 // Re-export commonly used types for convenience
 pub use error::ContainError;

@@ -4,8 +4,9 @@
  */
 
 import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/router';
-import { createEffect, For, Show } from 'solid-js';
+import { createEffect, For, Show, onCleanup } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { createRepositoryCatalog } from '~/state/repository-catalog';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import { apiClient } from '~/lib/api.js';
@@ -92,7 +93,14 @@ export default function Dashboard() {
 
   const draftsData = createAsync(async () => {
     logger.log('[Dashboard CSR] Fetching drafts from API...');
-    const result = await apiClient.listDrafts();
+    // Scope the read like `sessionsData` above: an unscoped list returns the
+    // default tenant's drafts rather than the caller's.
+    const params: Parameters<typeof apiClient.listDrafts>[0] = {};
+    const currentTenantId = tenantId();
+    const currentProjectId = projectId();
+    if (currentTenantId) params.tenantId = currentTenantId;
+    if (currentProjectId) params.projectId = currentProjectId;
+    const result = await apiClient.listDrafts(params);
     logger.log(`[Dashboard CSR] Fetched ${result.items.length} drafts`);
     return result.items;
   });
@@ -101,6 +109,28 @@ export default function Dashboard() {
     logger.log('[Dashboard CSR] Fetching agent capabilities from API...');
     return apiClient.listAgents();
   });
+
+  // Repository / branch catalog for the draft cards' TOM Select selectors,
+  // scoped exactly like the listings above. Mirrors `index.tsx`; this variant is
+  // the one `scripts/build-csr.sh` promotes for the Electron bundle. Guarded on
+  // `window` for parity — in a pure CSR bundle it is always defined.
+  const repositoryCatalog =
+    typeof window === 'undefined'
+      ? undefined
+      : createRepositoryCatalog({
+          client: apiClient,
+          scope: () => {
+            const currentTenantId = tenantId();
+            const currentProjectId = projectId();
+            return {
+              ...(currentTenantId ? { tenantId: currentTenantId } : {}),
+              ...(currentProjectId ? { projectId: currentProjectId } : {}),
+            };
+          },
+        });
+  if (repositoryCatalog) {
+    onCleanup(() => repositoryCatalog.dispose());
+  }
 
   const availableModels = () =>
     agentsData()?.items?.flatMap(agent =>
@@ -143,6 +173,7 @@ export default function Dashboard() {
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
           availableModels={availableModels()}
+          {...(repositoryCatalog ? { repositoryCatalog } : {})}
           onDraftTaskCreated={taskId => {
             console.log(`Task created: ${taskId}`);
             // Could add announcement here if needed

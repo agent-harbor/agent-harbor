@@ -144,7 +144,7 @@ done
 # `just deploy-fskit-extension-dev` ends with `ah system enable-extensions`
 # which does this. We repeat it here as a hook-belt because (a) the just
 # recipe is `|| true`d above and may fail silently in headless SSH, and
-# (b) the smoke test `agentfs_fskit_provider_matrix_runs_successfully`
+# (b) the smoke test `agentharborfs_fskit_provider_matrix_runs_successfully`
 # fails with "Module is disabled" if the plist isn't populated even when
 # pluginkit registration succeeded.
 echo ">>> Activating FSKit extension (writing enabledModules.plist + SIGHUP fskit_agent)..." >&2
@@ -168,7 +168,7 @@ if [[ -n "$PID" ]]; then
 fi
 sleep 1'
 
-# ── 2.6 Test filesystems + agentfs-daemon ───────────────────────────────
+# ── 2.6 Test filesystems + agentharborfs-daemon ───────────────────────────────
 vm_ssh "$IP" 'if ! grep -q "^user_allow_other" /etc/fuse.conf 2>/dev/null; then
     echo "user_allow_other" | sudo tee -a /etc/fuse.conf >/dev/null
   fi' || true
@@ -217,7 +217,7 @@ plutil -convert json -o - "$HOME/Library/Group Containers/group.com.apple.fskit.
 # 4. yarn install populated node_modules
 test -f ~/agent-harbor/node_modules/.yarn-state.yml || { echo "FAIL: yarn install did not populate node_modules"; exit 1; }
 # 5. Helper binaries built
-test -x "$TARGET_ROOT/debug/agentfs-e2e-test-helper" || { echo "FAIL: no agentfs-e2e-test-helper"; exit 1; }
+test -x "$TARGET_ROOT/debug/agentharborfs-e2e-test-helper" || { echo "FAIL: no agentharborfs-e2e-test-helper"; exit 1; }
 test -x "$TARGET_ROOT/debug/mock-tui-dashboard" || { echo "FAIL: no mock-tui-dashboard"; exit 1; }
 # 6. ah-fs-snapshots-daemon is running
 # ah-fs-snapshots-daemon is launched via sudo (not as a launchctl service),

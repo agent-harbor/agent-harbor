@@ -26,6 +26,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setMilestoneStatusInFile } from '@agent-harbor/milestones-file';
+import { readCompletedSession } from './session-double.js';
 
 /** Every `ah` invocation the loop made. */
 const ahCalls: string[][] = [];
@@ -61,6 +62,12 @@ vi.mock('../loops/ask.js', () => ({
 
 vi.mock('@agent-harbor/sdk', () => ({
   sdk: {
+    // The durable session read `waitForSession` performs on every exit;
+    // `tests/session-double.ts` explains why it must report completion.
+    // Called through a wrapper, not passed by reference: `vi.mock` is hoisted
+    // above the imports, so touching the binding while the factory object is
+    // being built can hit its temporal dead zone.
+    readSession: () => readCompletedSession(),
     appendMilestoneEntry: async (request: { type: string; milestoneId: string }) => {
       entries.push({ type: request.type, milestoneId: request.milestoneId });
       return {};
@@ -70,17 +77,16 @@ vi.mock('@agent-harbor/sdk', () => ({
       onSession(request.role, request.prompt);
       return { id: `session-${sessions.length}` };
     },
-    // The loop waits on the event stream; a single terminal event is what a
-    // completed session looks like from here.
+    // The loop waits on the event stream; this terminal status is the
+    // durable lifecycle event, rather than a final-turn notification.
     subscribeEvents: async function* () {
-      yield { type: 'turn_complete', final: true };
+      yield { type: 'status', status: 'completed' };
     },
   },
 }));
 
-const { implementContextFromArgs, runFixedLoop, runMilestone } = await import(
-  '../loops/milestone-execution.js'
-);
+const { implementContextFromArgs, rejectAgenticSessionTimeout, runFixedLoop, runMilestone } =
+  await import('../loops/milestone-execution.js');
 const { applyHeartbeatDecision, readHeartbeatDecision, readOutstandingWork, WIDEN_REVIEW_CEILING } =
   await import('../loops/smart/implement-decision.js');
 const {
@@ -314,6 +320,31 @@ describe('the milestone selector', () => {
     expect(
       (await implementContextFromArgs(args())).selected.map(milestone => milestone.id),
     ).toEqual(['M1']);
+  });
+});
+
+describe('session deadline configuration', () => {
+  it('is unbounded by default and preserves an explicit operator deadline', async () => {
+    expect((await implementContextFromArgs(args())).sessionTimeoutMs).toBeUndefined();
+    expect((await implementContextFromArgs(args({ timeout: '600001' }))).sessionTimeoutMs).toBe(
+      600_001,
+    );
+  });
+
+  it('rejects deadlines that cannot be represented by the platform timer', async () => {
+    await expect(implementContextFromArgs(args({ timeout: '0' }))).rejects.toThrow(
+      /positive integer/,
+    );
+    await expect(implementContextFromArgs(args({ timeout: '2147483648' }))).rejects.toThrow(
+      /positive integer/,
+    );
+  });
+
+  it('rejects an explicit deadline in agentic mode instead of ignoring it', () => {
+    expect(() => rejectAgenticSessionTimeout(args({ timeout: '600000' }))).toThrow(
+      /not supported by `--loop agentic`/,
+    );
+    expect(() => rejectAgenticSessionTimeout(args())).not.toThrow();
   });
 });
 

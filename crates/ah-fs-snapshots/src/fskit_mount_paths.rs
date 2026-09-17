@@ -4,7 +4,7 @@
 //! Pure path-resolution + discovery for the reusable test/dev FSKit mount points.
 //!
 //! The `livefsd` registry is keyed by the `mountedOn` _path_
-//! (see `specs/Public/AgentFS/FsKit-Resource-Management.md` §3.2). A phantom
+//! (see `specs/Public/AgentHarborFS/FsKit-Resource-Management.md` §3.2). A phantom
 //! registration (F1/F3) left at a **fixed** path blocks any future mount there —
 //! `fskitd` fails the remount with `NSCocoaErrorDomain Code=516` ("LiveFS 516").
 //! The reusable test/dev mounts historically lived at fixed paths
@@ -129,7 +129,7 @@ pub fn resolve_current_mount_point(
 
 /// Upper bound on a single `stat(2)`-class probe of an FSKit mount root.
 ///
-/// `Path::is_dir()` on a mount served by a wedged AgentFS FSKit extension never
+/// `Path::is_dir()` on a mount served by a wedged AgentHarborFS FSKit extension never
 /// returns *and cannot be interrupted*: SIGKILL does not reap a thread parked
 /// inside an FSKit vnode operation, so the whole process becomes unkillable.
 /// This is the same hazard `FSKitControlClient::send_request` already bounds for
@@ -172,9 +172,9 @@ where
     match rx.recv_timeout(timeout) {
         Ok(value) => Ok(value),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "{what} did not complete within {}s; the AgentFS FSKit extension is \
-             likely wedged. Recover with `ah system recover-agentfs-wedge` (or \
-             `kill -9` each AgentFSKitExtension pid). Adjust the bound via \
+            "{what} did not complete within {}s; the AgentHarborFS FSKit extension is \
+             likely wedged. Recover with `ah system recover-agentharborfs-wedge` (or \
+             `kill -9` each AgentHarborFSKitExtension pid). Adjust the bound via \
              AH_FSKIT_MOUNT_PROBE_TIMEOUT_MS.",
             timeout.as_secs()
         )),
@@ -205,7 +205,7 @@ mod tests {
 
     /// Regression guard for the `test_report_matrix_capabilities` 480s hang: a
     /// probe that never answers must surface as a bounded error rather than block
-    /// the caller. Models a `stat` into a wedged AgentFS FSKit extension, where
+    /// the caller. Models a `stat` into a wedged AgentHarborFS FSKit extension, where
     /// the thread cannot even be killed.
     #[test]
     fn bounded_probe_reports_timeout_instead_of_hanging() {

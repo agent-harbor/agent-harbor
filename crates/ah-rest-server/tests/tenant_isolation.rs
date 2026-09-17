@@ -39,7 +39,7 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
-    agentfs_snapshots::CreateAgentFsBranch,
+    agentharborfs_snapshots::CreateAgentHarborFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
     config::PlatformConfig,
     fleet_assignment::AvailableHost,
@@ -541,10 +541,25 @@ fn task_list_ids(body: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-fn agentfs_workspace(root: &std::path::Path, name: &str, secret: &str) -> PathBuf {
+fn session_list_ids(body: &serde_json::Value) -> Vec<String> {
+    body.get("items")
+        .and_then(|value| value.as_array())
+        .expect("session list array")
+        .iter()
+        .map(|session| {
+            session
+                .get("id")
+                .and_then(|value| value.as_str())
+                .expect("session id")
+                .to_string()
+        })
+        .collect()
+}
+
+fn agentharborfs_workspace(root: &std::path::Path, name: &str, secret: &str) -> PathBuf {
     let workspace = root.join(name);
-    fs::create_dir_all(&workspace).expect("create AgentFS tenant workspace");
-    fs::write(workspace.join("secret.txt"), secret).expect("write AgentFS tenant secret");
+    fs::create_dir_all(&workspace).expect("create AgentHarborFS tenant workspace");
+    fs::write(workspace.join("secret.txt"), secret).expect("write AgentHarborFS tenant secret");
     workspace
 }
 
@@ -639,7 +654,7 @@ async fn insert_poisoned_task_session_with_branch(
     state: &AppState,
     org_id: &str,
     task_id: &str,
-    agentfs_branch_id: Option<String>,
+    agentharborfs_branch_id: Option<String>,
 ) -> String {
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -691,7 +706,7 @@ async fn insert_poisoned_task_session_with_branch(
         parent_session_ids: Vec::new(),
         continues_from: None,
         forked_from: None,
-        agentfs_branch_id,
+        agentharborfs_branch_id,
         base_snapshot: None,
         starting_point_selection: None,
         starting_point_fallback_reason: None,
@@ -1062,7 +1077,7 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_server_local_r
     // Defense-in-depth: in multi-tenant mode the starting-points endpoint
     // accepts an opaque `repo_url` string and hands it straight to the
     // configured `StartingPointProvider`. A `HostFsStartingPointProvider`
-    // backed by any host-side `FsSnapshotProvider` (Git/Btrfs/ZFS/AgentFS)
+    // backed by any host-side `FsSnapshotProvider` (Git/Btrfs/ZFS/AgentHarborFS)
     // will then `git worktree add` / `cp` against that path with the REST
     // daemon's authority. A tenant that knows or guesses the on-disk path
     // of another tenant's repository (or any host-readable directory) could
@@ -1835,6 +1850,95 @@ async fn test_single_user_mode_uses_default_tenant() {
     assert!(
         body.get("items").is_some() || body.is_array(),
         "Response should be a valid session list"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_single_user_mock_namespaces_partition_created_sessions() {
+    let mut log = TestLog::new("single-user-mock-namespace-partitioning");
+    let namespace_a = "123e4567-e89b-12d3-a456-426614174000";
+    let namespace_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        enable_cors: true,
+        ..Default::default()
+    };
+
+    let (base_url, handle) = spawn_server_with_config(config).await;
+    let client = Client::new();
+    let create_a = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .json(&sample_task_request(namespace_a, "single-user namespace A"))
+        .send();
+    let create_b = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .json(&sample_task_request(namespace_b, "single-user namespace B"))
+        .send();
+    let (create_a, create_b) = tokio::join!(create_a, create_b);
+    let create_a = create_a.expect("create namespace A task");
+    let create_b = create_b.expect("create namespace B task");
+    let create_a_status = create_a.status();
+    let create_b_status = create_b.status();
+    let create_a_text = create_a.text().await.expect("namespace A create body");
+    let create_b_text = create_b.text().await.expect("namespace B create body");
+    log.record(format!(
+        "create_a_status={create_a_status} body={create_a_text} create_b_status={create_b_status} body={create_b_text}"
+    ));
+    assert_eq!(create_a_status.as_u16(), 201);
+    assert_eq!(create_b_status.as_u16(), 201);
+    let create_a: serde_json::Value =
+        serde_json::from_str(&create_a_text).expect("namespace A create JSON");
+    let create_b: serde_json::Value =
+        serde_json::from_str(&create_b_text).expect("namespace B create JSON");
+    let created_session_id = |body: &serde_json::Value| {
+        body.get("session_ids")
+            .or_else(|| body.get("sessionIds"))
+            .and_then(|value| value.as_array())
+            .and_then(|items| items.first())
+            .and_then(|value| value.as_str())
+            .expect("created session id")
+            .to_string()
+    };
+    let session_a = created_session_id(&create_a);
+    let session_b = created_session_id(&create_b);
+    assert_ne!(
+        session_a, session_b,
+        "concurrent namespace creations must produce distinct sessions"
+    );
+
+    let list_a = client.get(format!("{}/api/v1/sessions?org_id={namespace_a}", base_url)).send();
+    let list_b = client.get(format!("{}/api/v1/sessions?org_id={namespace_b}", base_url)).send();
+    let list_default = client.get(format!("{}/api/v1/sessions", base_url)).send();
+    let (list_a, list_b, list_default) = tokio::join!(list_a, list_b, list_default);
+    let list_a = list_a.expect("list namespace A sessions");
+    let list_b = list_b.expect("list namespace B sessions");
+    let list_default = list_default.expect("list default sessions");
+    let list_a_status = list_a.status();
+    let list_b_status = list_b.status();
+    let list_default_status = list_default.status();
+    let list_a_text = list_a.text().await.expect("namespace A list body");
+    let list_b_text = list_b.text().await.expect("namespace B list body");
+    let list_default_text = list_default.text().await.expect("default namespace list body");
+    log.record(format!(
+        "list_a_status={list_a_status} body={list_a_text} list_b_status={list_b_status} body={list_b_text} list_default_status={list_default_status} body={list_default_text}"
+    ));
+    assert_eq!(list_a_status.as_u16(), 200);
+    assert_eq!(list_b_status.as_u16(), 200);
+    assert_eq!(list_default_status.as_u16(), 200);
+    let list_a: serde_json::Value =
+        serde_json::from_str(&list_a_text).expect("namespace A list JSON");
+    let list_b: serde_json::Value =
+        serde_json::from_str(&list_b_text).expect("namespace B list JSON");
+    let list_default: serde_json::Value =
+        serde_json::from_str(&list_default_text).expect("default namespace list JSON");
+
+    assert_eq!(session_list_ids(&list_a), vec![session_a]);
+    assert_eq!(session_list_ids(&list_b), vec![session_b]);
+    assert!(
+        session_list_ids(&list_default).is_empty(),
+        "client-selected SingleUser mock namespaces must not collapse into tenant zero"
     );
 
     handle.abort();
@@ -3558,8 +3662,8 @@ async fn test_manager_context_snapshot_does_not_leak_cross_tenant_task_context_f
 }
 
 #[tokio::test]
-async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
-    let mut log = TestLog::new("agentfs-rest-isolation");
+async fn test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant() {
+    let mut log = TestLog::new("agentharborfs-rest-isolation");
     let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
     let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
     let config = ServerConfig {
@@ -3569,8 +3673,9 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         ..Default::default()
     };
 
-    let temp = tempfile::tempdir().expect("tenant AgentFS tempdir");
-    let workspace = agentfs_workspace(temp.path(), "tenant-a-workspace", "tenant A initial\n");
+    let temp = tempfile::tempdir().expect("tenant AgentHarborFS tempdir");
+    let workspace =
+        agentharborfs_workspace(temp.path(), "tenant-a-workspace", "tenant A initial\n");
     let (base_url, handle, state) = spawn_server_with_state(config).await;
     let client = Client::new();
     let token_a = create_jwt_token(Some(tenant_a));
@@ -3579,7 +3684,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         &client,
         &base_url,
         tenant_a,
-        "tenant A owns AgentFS workspace",
+        "tenant A owns AgentHarborFS workspace",
         &workspace,
     )
     .await;
@@ -3617,7 +3722,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         }))
         .send()
         .await
-        .expect("tenant A create AgentFS snapshot");
+        .expect("tenant A create AgentHarborFS snapshot");
     assert_eq!(snapshot_response.status().as_u16(), 201);
     let snapshot: serde_json::Value = snapshot_response.json().await.expect("snapshot json");
     let base_snapshot_id = snapshot
@@ -3635,7 +3740,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         }))
         .send()
         .await
-        .expect("tenant A create AgentFS branch");
+        .expect("tenant A create AgentHarborFS branch");
     assert_eq!(branch_response.status().as_u16(), 201);
     let branch: serde_json::Value = branch_response.json().await.expect("branch json");
     let branch_id = branch
@@ -3656,7 +3761,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         }))
         .send()
         .await
-        .expect("tenant A create AgentFS branch head snapshot");
+        .expect("tenant A create AgentHarborFS branch head snapshot");
     assert_eq!(head_response.status().as_u16(), 201);
     let head: serde_json::Value = head_response.json().await.expect("head snapshot json");
     let head_snapshot_id = head
@@ -3687,7 +3792,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
             let id = snapshot.get("id").and_then(|value| value.as_str());
             id == Some(base_snapshot_id.as_str()) || id == Some(head_snapshot_id.as_str())
         }),
-        "tenant B must not list tenant A AgentFS snapshots"
+        "tenant B must not list tenant A AgentHarborFS snapshots"
     );
 
     let tenant_b_branch_list = client
@@ -3708,7 +3813,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         !tenant_b_branches.iter().any(|branch| {
             branch.get("id").and_then(|value| value.as_str()) == Some(branch_id.as_str())
         }),
-        "tenant B must not list tenant A AgentFS branches"
+        "tenant B must not list tenant A AgentHarborFS branches"
     );
 
     let denied = [
@@ -3757,7 +3862,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         (
             reqwest::Method::GET,
             format!(
-                "{}/api/v1/agentfs/branches/{}/manifest",
+                "{}/api/v1/agentharborfs/branches/{}/manifest",
                 base_url, branch_id
             ),
             None,
@@ -3765,20 +3870,26 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         ),
         (
             reqwest::Method::GET,
-            format!("{}/api/v1/agentfs/branches/{}/status", base_url, branch_id),
+            format!(
+                "{}/api/v1/agentharborfs/branches/{}/status",
+                base_url, branch_id
+            ),
             None,
             "branch-status",
         ),
         (
             reqwest::Method::GET,
-            format!("{}/api/v1/agentfs/branches/{}/ahr", base_url, branch_id),
+            format!(
+                "{}/api/v1/agentharborfs/branches/{}/ahr",
+                base_url, branch_id
+            ),
             None,
             "branch-ahr",
         ),
         (
             reqwest::Method::GET,
             format!(
-                "{}/api/v1/agentfs/snapshots/{}/manifest",
+                "{}/api/v1/agentharborfs/snapshots/{}/manifest",
                 base_url, head_snapshot_id
             ),
             None,
@@ -3787,7 +3898,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         (
             reqwest::Method::GET,
             format!(
-                "{}/api/v1/agentfs/snapshots/{}/ahr",
+                "{}/api/v1/agentharborfs/snapshots/{}/ahr",
                 base_url, head_snapshot_id
             ),
             None,
@@ -3814,17 +3925,17 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         assert_eq!(
             status.as_u16(),
             404,
-            "{label} should not reveal or allow tenant A AgentFS state to tenant B"
+            "{label} should not reveal or allow tenant A AgentHarborFS state to tenant B"
         );
     }
 
     let tenant_b_workspace =
-        agentfs_workspace(temp.path(), "tenant-b-workspace", "tenant B workspace\n");
+        agentharborfs_workspace(temp.path(), "tenant-b-workspace", "tenant B workspace\n");
     let (tenant_b_task_id, tenant_b_session_id) = create_tenant_session_with_workspace(
         &client,
         &base_url,
         tenant_b,
-        "tenant B task with poisoned AgentFS branch metadata",
+        "tenant B task with poisoned AgentHarborFS branch metadata",
         &tenant_b_workspace,
     )
     .await;
@@ -3843,7 +3954,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
-        .expect("tenant B task diff with poisoned AgentFS branch metadata");
+        .expect("tenant B task diff with poisoned AgentHarborFS branch metadata");
     let tenant_b_task_diff_status = tenant_b_task_diff.status().as_u16();
     let tenant_b_task_diff_body = tenant_b_task_diff.text().await.unwrap_or_default();
     log.record(format!(
@@ -3857,12 +3968,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         !tenant_b_task_diff_body.contains("tenant A initial")
             && !tenant_b_task_diff_body.contains("tenant A updated")
             && !tenant_b_task_diff_body.contains("secret.txt"),
-        "tenant B task diff must not aggregate tenant A AgentFS branch data from poisoned session metadata: {tenant_b_task_diff_body}"
+        "tenant B task diff must not aggregate tenant A AgentHarborFS branch data from poisoned session metadata: {tenant_b_task_diff_body}"
     );
 
     let poisoned_branch = state
-        .agentfs_snapshots
-        .create_branch(CreateAgentFsBranch {
+        .agentharborfs_snapshots
+        .create_branch(CreateAgentHarborFsBranch {
             from_snapshot: head_snapshot_id.clone(),
             session_id: Some(tenant_b_session_id.clone()),
             name: Some("tenant-a-branch-poisoned-onto-tenant-b-session".to_string()),
@@ -3897,7 +4008,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let owner_manifest = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/manifest",
+            "{}/api/v1/agentharborfs/branches/{}/manifest",
             base_url, branch_id
         ))
         .header("Authorization", format!("Bearer {}", token_a))
@@ -3923,7 +4034,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let tenant_b_blob = client
         .get(format!(
-            "{}/api/v1/agentfs/blobs/b3/{}",
+            "{}/api/v1/agentharborfs/blobs/b3/{}",
             base_url, secret_hash
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -3933,11 +4044,11 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_b_blob.status().as_u16(),
         404,
-        "tenant B must not read tenant A AgentFS blob by learned hash"
+        "tenant B must not read tenant A AgentHarborFS blob by learned hash"
     );
 
     let share_response = client
-        .post(format!("{}/api/v1/agentfs/share", base_url))
+        .post(format!("{}/api/v1/agentharborfs/share", base_url))
         .header("Authorization", format!("Bearer {}", token_a))
         .json(&serde_json::json!({
             "scope": "branch",
@@ -3958,12 +4069,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     let share_url = share.get("url").and_then(|value| value.as_str()).expect("share url");
     assert!(
         !share_url.contains("token=") && !share_url.contains(share_token),
-        "multi-tenant AgentFS share URLs must not expose the bearer token in the URL: {share_url}"
+        "multi-tenant AgentHarborFS share URLs must not expose the bearer token in the URL: {share_url}"
     );
 
     let tenant_b_revoke_share = client
         .delete(format!(
-            "{}/api/v1/agentfs/share/{}",
+            "{}/api/v1/agentharborfs/share/{}",
             base_url, share_token_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -3973,12 +4084,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_b_revoke_share.status().as_u16(),
         404,
-        "tenant B must not revoke tenant A AgentFS share token by id"
+        "tenant B must not revoke tenant A AgentHarborFS share token by id"
     );
 
     let query_token_manifest = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/manifest?token={}",
+            "{}/api/v1/agentharborfs/branches/{}/manifest?token={}",
             base_url, branch_id, share_token
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -3988,12 +4099,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         query_token_manifest.status().as_u16(),
         404,
-        "multi-tenant AgentFS share tokens in query strings must not authorize cross-tenant manifest access"
+        "multi-tenant AgentHarborFS share tokens in query strings must not authorize cross-tenant manifest access"
     );
 
     let shared_manifest = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/manifest",
+            "{}/api/v1/agentharborfs/branches/{}/manifest",
             base_url, branch_id
         ))
         .header("Authorization", format!("Bearer {}", share_token))
@@ -4008,7 +4119,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let query_token_blob = client
         .get(format!(
-            "{}/api/v1/agentfs/blobs/b3/{}?token={}",
+            "{}/api/v1/agentharborfs/blobs/b3/{}?token={}",
             base_url, secret_hash, share_token
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -4018,12 +4129,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         query_token_blob.status().as_u16(),
         404,
-        "multi-tenant AgentFS share tokens in query strings must not authorize cross-tenant blob access"
+        "multi-tenant AgentHarborFS share tokens in query strings must not authorize cross-tenant blob access"
     );
 
     let shared_blob = client
         .get(format!(
-            "{}/api/v1/agentfs/blobs/b3/{}",
+            "{}/api/v1/agentharborfs/blobs/b3/{}",
             base_url, secret_hash
         ))
         .header("Authorization", format!("Bearer {}", share_token))
@@ -4053,7 +4164,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let ahr_export = client
         .get(format!(
-            "{}/api/v1/agentfs/snapshots/{}/ahr",
+            "{}/api/v1/agentharborfs/snapshots/{}/ahr",
             base_url, head_snapshot_id
         ))
         .header("Authorization", format!("Bearer {}", token_a))
@@ -4063,11 +4174,11 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         ahr_export.status().as_u16(),
         200,
-        "tenant A should export its own AgentFS snapshot AHR"
+        "tenant A should export its own AgentHarborFS snapshot AHR"
     );
     let ahr_bytes = ahr_export.bytes().await.expect("AHR export bytes");
     let import_response = client
-        .post(format!("{}/api/v1/agentfs/imports/ahr", base_url))
+        .post(format!("{}/api/v1/agentharborfs/imports/ahr", base_url))
         .header("Authorization", format!("Bearer {}", token_a))
         .header(reqwest::header::CONTENT_TYPE, "application/vnd.ah.ahr")
         .body(ahr_bytes.clone())
@@ -4078,7 +4189,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         assert_eq!(
             import_response.status().as_u16(),
             501,
-            "AgentFS import filesystem mounts are not implemented on this platform"
+            "AgentHarborFS import filesystem mounts are not implemented on this platform"
         );
         handle.abort();
         return;
@@ -4086,7 +4197,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         import_response.status().as_u16(),
         200,
-        "tenant A should create an owned AgentFS import"
+        "tenant A should create an owned AgentHarborFS import"
     );
     let import: serde_json::Value = import_response.json().await.expect("import json");
     let import_id = import
@@ -4101,7 +4212,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
         .to_string();
 
     let tenant_b_import_response = client
-        .post(format!("{}/api/v1/agentfs/imports/ahr", base_url))
+        .post(format!("{}/api/v1/agentharborfs/imports/ahr", base_url))
         .header("Authorization", format!("Bearer {}", token_b))
         .header(reqwest::header::CONTENT_TYPE, "application/vnd.ah.ahr")
         .body(ahr_bytes.clone())
@@ -4132,7 +4243,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
 
     let tenant_b_import_status = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/status",
+            "{}/api/v1/agentharborfs/branches/{}/status",
             base_url, import_branch_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -4142,12 +4253,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_b_import_status.status().as_u16(),
         404,
-        "tenant B must not access tenant A AgentFS import status"
+        "tenant B must not access tenant A AgentHarborFS import status"
     );
 
     let tenant_a_import_b_status = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/status",
+            "{}/api/v1/agentharborfs/branches/{}/status",
             base_url, tenant_b_import_branch_id
         ))
         .header("Authorization", format!("Bearer {}", token_a))
@@ -4157,11 +4268,14 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_a_import_b_status.status().as_u16(),
         404,
-        "tenant A must not access tenant B AgentFS import status"
+        "tenant A must not access tenant B AgentHarborFS import status"
     );
 
     let tenant_b_delete_import = client
-        .delete(format!("{}/api/v1/agentfs/imports/{}", base_url, import_id))
+        .delete(format!(
+            "{}/api/v1/agentharborfs/imports/{}",
+            base_url, import_id
+        ))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
@@ -4169,12 +4283,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_b_delete_import.status().as_u16(),
         404,
-        "tenant B must not delete tenant A AgentFS import by id"
+        "tenant B must not delete tenant A AgentHarborFS import by id"
     );
 
     let owner_import_status = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/status",
+            "{}/api/v1/agentharborfs/branches/{}/status",
             base_url, import_branch_id
         ))
         .header("Authorization", format!("Bearer {}", token_a))
@@ -4188,7 +4302,10 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     );
 
     let owner_delete_import = client
-        .delete(format!("{}/api/v1/agentfs/imports/{}", base_url, import_id))
+        .delete(format!(
+            "{}/api/v1/agentharborfs/imports/{}",
+            base_url, import_id
+        ))
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
@@ -4196,12 +4313,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         owner_delete_import.status().as_u16(),
         200,
-        "tenant A should delete its own AgentFS import"
+        "tenant A should delete its own AgentHarborFS import"
     );
 
     let tenant_b_delete_own_import = client
         .delete(format!(
-            "{}/api/v1/agentfs/imports/{}",
+            "{}/api/v1/agentharborfs/imports/{}",
             base_url, tenant_b_import_id
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -4211,12 +4328,12 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_b_delete_own_import.status().as_u16(),
         200,
-        "tenant B should delete its own AgentFS import"
+        "tenant B should delete its own AgentHarborFS import"
     );
 
     let owner_revoke_share = client
         .delete(format!(
-            "{}/api/v1/agentfs/share/{}",
+            "{}/api/v1/agentharborfs/share/{}",
             base_url, share_token_id
         ))
         .header("Authorization", format!("Bearer {}", token_a))
@@ -4226,11 +4343,11 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         owner_revoke_share.status().as_u16(),
         200,
-        "tenant A should revoke its own AgentFS share"
+        "tenant A should revoke its own AgentHarborFS share"
     );
     let revoked_manifest = client
         .get(format!(
-            "{}/api/v1/agentfs/branches/{}/manifest",
+            "{}/api/v1/agentharborfs/branches/{}/manifest",
             base_url, branch_id
         ))
         .header("Authorization", format!("Bearer {}", share_token))
@@ -4240,7 +4357,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         revoked_manifest.status().as_u16(),
         403,
-        "revoked AgentFS share token must no longer authorize manifest access"
+        "revoked AgentHarborFS share token must no longer authorize manifest access"
     );
 
     handle.abort();
@@ -4391,8 +4508,8 @@ async fn test_invalid_api_key_returns_401() {
 }
 
 #[tokio::test]
-async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
-    let mut log = TestLog::new("agentfs-routes");
+async fn test_agentharborfs_routes_are_isolated_by_authenticated_tenant() {
+    let mut log = TestLog::new("agentharborfs-routes");
     let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
     let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
     let config = ServerConfig {
@@ -4402,10 +4519,10 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
         ..Default::default()
     };
 
-    let workspace = tempfile::tempdir().expect("agentfs tenant workspace");
+    let workspace = tempfile::tempdir().expect("agentharborfs tenant workspace");
     fs::write(
         workspace.path().join("secret.txt"),
-        "tenant A AgentFS secret\n",
+        "tenant A AgentHarborFS secret\n",
     )
     .expect("write tenant secret");
     let workspace_path = workspace.path().to_str().expect("workspace path utf-8").to_string();
@@ -4418,7 +4535,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
         &client,
         &base_url,
         tenant_a,
-        "tenant A owns AgentFS route workspace",
+        "tenant A owns AgentHarborFS route workspace",
         workspace.path(),
     )
     .await;
@@ -4453,7 +4570,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
 
     fs::write(
         workspace.path().join("secret.txt"),
-        "tenant A AgentFS secret updated\n",
+        "tenant A AgentHarborFS secret updated\n",
     )
     .expect("write tenant updated secret");
     let updated_snapshot = client
@@ -4493,7 +4610,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
     let (tenant_b_task_id, _) =
         create_tenant_session(&client, &base_url, tenant_b, "tenant B sandbox diff task").await;
 
-    let blob_hash = blake3::hash("tenant A AgentFS secret\n".as_bytes()).to_hex().to_string();
+    let blob_hash = blake3::hash("tenant A AgentHarborFS secret\n".as_bytes()).to_hex().to_string();
     log.record(format!(
         "tenant_a_snapshot={snapshot_id} tenant_a_branch={branch_id} tenant_a_updated_snapshot={updated_snapshot_id} tenant_a_updated_branch={updated_branch_id} tenant_a_blob={blob_hash}"
     ));
@@ -4545,7 +4662,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
             "get-snapshot-manifest",
             reqwest::Method::GET,
             format!(
-                "{}/api/v1/agentfs/snapshots/{}/manifest",
+                "{}/api/v1/agentharborfs/snapshots/{}/manifest",
                 base_url, snapshot_id
             ),
             None,
@@ -4560,7 +4677,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
             "get-branch-manifest",
             reqwest::Method::GET,
             format!(
-                "{}/api/v1/agentfs/branches/{}/manifest",
+                "{}/api/v1/agentharborfs/branches/{}/manifest",
                 base_url, branch_id
             ),
             None,
@@ -4583,7 +4700,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
         (
             "read-blob",
             reqwest::Method::GET,
-            format!("{}/api/v1/agentfs/blobs/b3/{}", base_url, blob_hash),
+            format!("{}/api/v1/agentharborfs/blobs/b3/{}", base_url, blob_hash),
             None,
         ),
     ] {
@@ -4593,13 +4710,13 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
         if let Some(body) = body {
             request = request.body(body);
         }
-        let response = request.send().await.expect("tenant B AgentFS request");
+        let response = request.send().await.expect("tenant B AgentHarborFS request");
         let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
         log.record(format!("tenant_b_{label}_status={status} body={body}"));
         assert_eq!(
             status, 404,
-            "tenant B {label} must not access tenant A AgentFS resource, got {status}: {body}"
+            "tenant B {label} must not access tenant A AgentHarborFS resource, got {status}: {body}"
         );
     }
 
@@ -4619,7 +4736,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
     ));
     assert_eq!(
         tenant_b_sandbox_diff_status, 404,
-        "tenant B must not diff tenant A AgentFS branches through sandbox-diff, got {tenant_b_sandbox_diff_status}: {tenant_b_sandbox_diff_body}"
+        "tenant B must not diff tenant A AgentHarborFS branches through sandbox-diff, got {tenant_b_sandbox_diff_status}: {tenant_b_sandbox_diff_body}"
     );
 
     let tenant_a_sandbox_diff = client
@@ -4634,7 +4751,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
     assert_eq!(
         tenant_a_sandbox_diff.status().as_u16(),
         200,
-        "tenant A should diff its own AgentFS branches"
+        "tenant A should diff its own AgentHarborFS branches"
     );
     let tenant_a_sandbox_diff: serde_json::Value =
         tenant_a_sandbox_diff.json().await.expect("tenant A sandbox diff json");
@@ -4671,7 +4788,7 @@ async fn test_agentfs_routes_are_isolated_by_authenticated_tenant() {
     assert_eq!(tenant_a_file.status().as_u16(), 200);
     assert_eq!(
         tenant_a_file.text().await.expect("tenant A file body"),
-        "tenant A AgentFS secret\n"
+        "tenant A AgentHarborFS secret\n"
     );
 
     handle.abort();
@@ -4765,24 +4882,48 @@ async fn test_api_list_only_shows_tenant_tasks() {
     let token_a = create_jwt_token(Some(tenant_a));
     let token_b = create_jwt_token(Some(tenant_b));
 
-    let (task_a, _session_a) =
-        create_tenant_session(&client, &base_url, tenant_a, "tenant A visible task").await;
-
     let mut spoofed_request = sample_task_request(tenant_a, "tenant B spoofed tenant task");
     spoofed_request.org_id = Some(tenant_a.to_string());
-    let spoofed_response = client
+    let tenant_a_create = client
+        .post(format!("{}/api/v1/tasks", base_url))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .json(&sample_task_request(tenant_a, "tenant A visible task"))
+        .send();
+    let tenant_b_spoof_create = client
         .post(format!("{}/api/v1/tasks", base_url))
         .header("Authorization", format!("Bearer {}", token_b))
         .json(&spoofed_request)
-        .send()
-        .await
-        .expect("tenant B create spoofed task");
+        .send();
+    let (tenant_a_response, spoofed_response) =
+        tokio::join!(tenant_a_create, tenant_b_spoof_create);
+    let tenant_a_response = tenant_a_response.expect("tenant A create task");
+    let spoofed_response = spoofed_response.expect("tenant B create spoofed task");
+    let tenant_a_status = tenant_a_response.status();
     let spoofed_status = spoofed_response.status();
-    let spoofed_body: serde_json::Value = spoofed_response.json().await.expect("spoofed task json");
+    let tenant_a_text = tenant_a_response.text().await.expect("tenant A task body");
+    let spoofed_text = spoofed_response.text().await.expect("spoofed task body");
     log.record(format!(
-        "tenant_b_spoof_create_status={spoofed_status} body={spoofed_body}"
+        "tenant_a_create_status={tenant_a_status} body={tenant_a_text} tenant_b_spoof_create_status={spoofed_status} body={spoofed_text}"
     ));
+    assert_eq!(tenant_a_status.as_u16(), 201);
     assert_eq!(spoofed_status.as_u16(), 201);
+    let tenant_a_body: serde_json::Value =
+        serde_json::from_str(&tenant_a_text).expect("tenant A task json");
+    let spoofed_body: serde_json::Value =
+        serde_json::from_str(&spoofed_text).expect("spoofed task json");
+    let task_a = tenant_a_body
+        .get("task_id")
+        .and_then(|value| value.as_str())
+        .expect("tenant A task id")
+        .to_string();
+    let session_a = tenant_a_body
+        .get("session_ids")
+        .or_else(|| tenant_a_body.get("sessionIds"))
+        .and_then(|value| value.as_array())
+        .and_then(|items| items.first())
+        .and_then(|value| value.as_str())
+        .expect("tenant A session id")
+        .to_string();
     let task_b = spoofed_body
         .get("task_id")
         .and_then(|value| value.as_str())
@@ -4796,6 +4937,10 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .and_then(|value| value.as_str())
         .expect("tenant B spoofed session id")
         .to_string();
+    assert_ne!(
+        session_a, session_b_spoofed,
+        "simultaneous tenant creations must produce distinct sessions"
+    );
 
     let list_a = client
         .get(format!("{}/api/v1/tasks", base_url))
@@ -4847,14 +4992,29 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .send()
         .await
         .expect("tenant A list sessions after org_id spoof");
-    assert_eq!(tenant_a_sessions.status().as_u16(), 200);
+    let tenant_a_sessions_status = tenant_a_sessions.status();
+    let tenant_a_sessions_text = tenant_a_sessions.text().await.expect("tenant A sessions body");
+    log.record(format!(
+        "tenant_a_sessions_status={tenant_a_sessions_status} body={tenant_a_sessions_text}"
+    ));
+    assert_eq!(tenant_a_sessions_status.as_u16(), 200);
     let tenant_a_sessions: serde_json::Value =
-        tenant_a_sessions.json().await.expect("tenant A sessions json");
-    log.record(format!("tenant_a_sessions={tenant_a_sessions}"));
+        serde_json::from_str(&tenant_a_sessions_text).expect("tenant A sessions json");
     let tenant_a_session_items = tenant_a_sessions
         .get("items")
         .and_then(|value| value.as_array())
         .expect("tenant A session list items");
+    assert_eq!(
+        tenant_a_session_items.len(),
+        1,
+        "tenant A must see exactly its own cached session"
+    );
+    assert!(
+        tenant_a_session_items.iter().any(|item| {
+            item.get("id").and_then(|value| value.as_str()) == Some(session_a.as_str())
+        }),
+        "tenant A should list its own concurrently created cached session"
+    );
     assert!(
         !tenant_a_session_items.iter().any(|item| {
             item.get("id").and_then(|value| value.as_str()) == Some(session_b_spoofed.as_str())
@@ -4863,24 +5023,39 @@ async fn test_api_list_only_shows_tenant_tasks() {
     );
 
     let tenant_b_sessions = client
-        .get(format!("{}/api/v1/sessions", base_url))
+        .get(format!("{}/api/v1/sessions?org_id={tenant_a}", base_url))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
-        .expect("tenant B list sessions after org_id spoof");
-    assert_eq!(tenant_b_sessions.status().as_u16(), 200);
+        .expect("tenant B list sessions with spoofed org_id query");
+    let tenant_b_sessions_status = tenant_b_sessions.status();
+    let tenant_b_sessions_text = tenant_b_sessions.text().await.expect("tenant B sessions body");
+    log.record(format!(
+        "tenant_b_spoofed_query_sessions_status={tenant_b_sessions_status} body={tenant_b_sessions_text}"
+    ));
+    assert_eq!(tenant_b_sessions_status.as_u16(), 200);
     let tenant_b_sessions: serde_json::Value =
-        tenant_b_sessions.json().await.expect("tenant B sessions json");
-    log.record(format!("tenant_b_sessions={tenant_b_sessions}"));
+        serde_json::from_str(&tenant_b_sessions_text).expect("tenant B sessions json");
     let tenant_b_session_items = tenant_b_sessions
         .get("items")
         .and_then(|value| value.as_array())
         .expect("tenant B session list items");
+    assert_eq!(
+        tenant_b_session_items.len(),
+        1,
+        "tenant B must see exactly its own cached session despite spoofing tenant A in the query"
+    );
     assert!(
         tenant_b_session_items.iter().any(|item| {
             item.get("id").and_then(|value| value.as_str()) == Some(session_b_spoofed.as_str())
         }),
         "tenant B should list the spoof-attempt session as its own authenticated tenant"
+    );
+    assert!(
+        !tenant_b_session_items.iter().any(|item| {
+            item.get("id").and_then(|value| value.as_str()) == Some(session_a.as_str())
+        }),
+        "tenant B must not list tenant A's concurrently created cached session"
     );
 
     for (label, url) in [
@@ -4924,9 +5099,14 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .send()
         .await
         .expect("tenant B get own spoof-attempt session");
-    assert_eq!(tenant_b_session.status().as_u16(), 200);
+    let tenant_b_session_status = tenant_b_session.status();
+    let tenant_b_session_text = tenant_b_session.text().await.expect("tenant B session body");
+    log.record(format!(
+        "tenant_b_get_own_status={tenant_b_session_status} body={tenant_b_session_text}"
+    ));
+    assert_eq!(tenant_b_session_status.as_u16(), 200);
     let tenant_b_session: serde_json::Value =
-        tenant_b_session.json().await.expect("tenant B session json");
+        serde_json::from_str(&tenant_b_session_text).expect("tenant B session json");
     assert_eq!(
         tenant_b_session.get("org_id").and_then(|value| value.as_str()),
         Some(tenant_b),

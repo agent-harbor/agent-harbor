@@ -21,7 +21,7 @@ original workspace cache to cover:
   managed workspace backend; generic SSH/WinRM administration is out of scope
 
 In long-lived execution environments, starting points are **filesystem
-snapshots** (ZFS, Btrfs, AgentFS, or Git-based) created inside the execution
+snapshots** (ZFS, Btrfs, AgentHarborFS, or Git-based) created inside the execution
 environment. Image-backed starting points use the same semantic lifecycle but
 store the prepared state in reusable container, VM, or cloud image artifacts.
 The low-level `FsSnapshotProvider` trait
@@ -178,7 +178,7 @@ A single environment stays alive during development:
 
 In this model, starting points are **filesystem snapshots inside the environment**:
 
-- The VM/container has ZFS, Btrfs, or AgentFS configured on its filesystem
+- The VM/container has ZFS, Btrfs, or AgentHarborFS configured on its filesystem
 - A REST access point runs inside the environment, using `StartingPointProvider` and `FsSnapshotProvider` internally — the same stack as on a bare-metal host
 - The host interacts with the environment's REST API to create tasks; all snapshot operations happen locally inside the environment
 - Environment lifecycle (boot/pause/resume) is managed separately by VM orchestrators or container runtimes (CRIU for container checkpoint/restore)
@@ -201,12 +201,12 @@ point semantics from managed VM/container execution:
   command operations directly to that real filesystem. This is not a managed
   starting point. It should not be treated as clean, dirty, restorable,
   branchable, or eligible for automatic rollback.
-- **AgentFS mode** (`--agentfs`) runs the remote daemon with an AgentFS overlay.
+- **AgentHarborFS mode** (`--agentharborfs`) runs the remote daemon with an AgentHarborFS overlay.
   This mode can support snapshot-backed starting points on the remote host once
   the remote daemon exposes the same starting-point lifecycle or a compatible
   provider bridge.
-- **Sandbox mode** (`--sandbox`) builds on the AgentFS mode with an additional
-  sandbox profile. Its starting-point semantics should match AgentFS mode after
+- **Sandbox mode** (`--sandbox`) builds on the AgentHarborFS mode with an additional
+  sandbox profile. Its starting-point semantics should match AgentHarborFS mode after
   remote sandbox-profile enforcement is implemented.
 
 Remote project sessions MUST NOT silently reinterpret an unsupported
@@ -230,12 +230,12 @@ Per-task ephemeral environments may be supported as an opt-in mode for CI/CD sce
 
 With the long-lived environment model, starting points are always filesystem snapshots. The storage backend depends on what's available in the execution environment:
 
-| Execution Host          | Storage Backend                        | Snapshot Mechanism         | CoW Support |
-| ----------------------- | -------------------------------------- | -------------------------- | ----------- |
-| Local (macOS/Linux)     | ZFS/Btrfs/AgentFS/Git                  | See FS-Snapshots-Overview  | Yes         |
-| REST Server             | Same as local + LRU cache              | Delegated to provider      | Yes         |
-| Long-lived devcontainer | ZFS/Btrfs/AgentFS/Git inside container | Container must have CoW FS | Yes         |
-| Long-lived VM (Lima)    | ZFS/Btrfs/AgentFS/Git inside VM        | VM image includes CoW FS   | Yes         |
+| Execution Host          | Storage Backend                              | Snapshot Mechanism         | CoW Support |
+| ----------------------- | -------------------------------------------- | -------------------------- | ----------- |
+| Local (macOS/Linux)     | ZFS/Btrfs/AgentHarborFS/Git                  | See FS-Snapshots-Overview  | Yes         |
+| REST Server             | Same as local + LRU cache                    | Delegated to provider      | Yes         |
+| Long-lived devcontainer | ZFS/Btrfs/AgentHarborFS/Git inside container | Container must have CoW FS | Yes         |
+| Long-lived VM (Lima)    | ZFS/Btrfs/AgentHarborFS/Git inside VM        | VM image includes CoW FS   | Yes         |
 
 ### Host Filesystem Providers
 
@@ -253,13 +253,13 @@ Higher-level operations are free functions over the trait, not trait methods:
 - `prepare_writable_workspace(provider, repo, mode)`: Composes `snapshot_from_path()` + `branch_from_snapshot()` for creating a workspace from a live repo path.
 - GC/eviction algorithms (LRU, age-based, disk-pressure): Compose `list_snapshots()` + `delete_snapshot()`/`delete_workspace()` with policy logic. Defined in `ah-starting-point`.
 
-Concrete implementations: `ZfsProvider`, `BtrfsProvider`, `GitProvider`, `AgentFsProvider` (all in `crates/ah-fs-snapshots/src/`).
+Concrete implementations: `ZfsProvider`, `BtrfsProvider`, `GitProvider`, `AgentHarborFsProvider` (all in `crates/ah-fs-snapshots/src/`).
 
 ### Devcontainer Filesystem Requirements
 
 For starting points to work inside devcontainers, the container must support CoW snapshots:
 
-1. **AgentFS inside container**: Preferred option — pure userspace FUSE filesystem, no kernel modules or special privileges needed
+1. **AgentHarborFS inside container**: Preferred option — pure userspace FUSE filesystem, no kernel modules or special privileges needed
 2. **ZFS inside container**: Container runs with `--privileged` or appropriate capabilities, ZFS pool created on container volume
 3. **Btrfs inside container**: Container volume formatted as Btrfs subvolume
 4. **Git fallback**: Always available, but no true CoW - uses worktrees
@@ -270,12 +270,12 @@ The devcontainer image build process should configure the appropriate filesystem
 
 VM images must include CoW filesystem support:
 
-1. **AgentFS inside VM**: Preferred option — pure userspace FUSE filesystem, no kernel modules beyond FUSE
+1. **AgentHarborFS inside VM**: Preferred option — pure userspace FUSE filesystem, no kernel modules beyond FUSE
 2. **ZFS**: VM image includes ZFS kernel modules and userspace tools
 3. **Btrfs**: VM root or data partition formatted as Btrfs
 4. **Git fallback**: Always available, but no true CoW - uses worktrees
 
-See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning. VMs are provisioned with standard Agent Harbor installation, and ZFS/Btrfs/AgentFS can be optionally configured for optimal snapshot performance.
+See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning. VMs are provisioned with standard Agent Harbor installation, and ZFS/Btrfs/AgentHarborFS can be optionally configured for optimal snapshot performance.
 
 ### Ephemeral Environment Backends (Future/Opt-in)
 
@@ -302,7 +302,7 @@ The image-backed model has three reusable layers above the upstream OS image:
 | Layer                                | Cadence                               | Contents                                                                                                                         | Examples                                                                     |
 | ------------------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Layer 2: AH base image               | AH release                            | `ah` binary, agent user, enrollment stack, agent CLIs, snapshot tooling, sudo policy needed by AH services                       | OCI base image, QCOW2 base image, cloud AMI/GCE image/ACG image              |
-| Layer 3: project dependency image    | Project recipe or dependency change   | Project checkout seed, Nix/devshell or language dependencies, package caches, toolchain caches, optional test harness setup      | `ah vm build` project image, devcontainer project image                      |
+| Layer 3: project dependency image    | Project recipe or dependency change   | Declared dependency inputs, Nix/devshell or language dependencies, package caches, toolchain caches, optional test harness setup | `ah vm build` project image, devcontainer project image                      |
 | Layer 4: branch starting-point image | Tracked branch tip or explicit commit | Latest selected commit/ref materialized on top of Layer 3, configured build command already run, incremental build caches warmed | `ah vm starting-point`, OCI `startingpoint-*` tag, cloud reusable task image |
 
 Layer 4 is the artifact that per-task agents should normally start from when
@@ -333,12 +333,17 @@ Each artifact stores:
 - size, build duration, created timestamp, last-used timestamp, use count, and
   retention class
 
-Artifact identity is deterministic over the immutable selector fields: artifact
-kind, parent layer, recipe cache key, resolved source commit, source ref,
-execution environment, architecture, and provider-native artifact reference.
-Changing any of those fields produces a different artifact identity. Mutable
-lifecycle fields (`size_bytes`, `build_duration`, `created_at`, `last_used_at`,
-`use_count`, and `retention_class`) are excluded from identity so usage tracking,
+Artifact identity is deterministic over the immutable selector fields. Legacy
+full-checkout artifacts use the v1 identity over artifact kind, parent layer,
+recipe cache key, resolved source commit, source ref, execution environment,
+architecture, and provider-native artifact reference. Dependency-only Layer-3
+artifacts use the v2 identity over artifact kind, parent layer, recipe cache
+key, source-materialization kind, execution environment, architecture,
+provider, and content-addressed provider reference. Their source commit and ref
+remain provenance but are excluded from identity so an unchanged dependency
+artifact is reused across ordinary source changes. Mutable lifecycle fields
+(`size_bytes`, `build_duration`, `created_at`, `last_used_at`, `use_count`, and
+`retention_class`) are excluded from both identity versions so usage tracking,
 size reconciliation, and retention policy changes do not rewrite artifact
 identity.
 
@@ -431,9 +436,13 @@ implementation convenience. The dependency-warmup intermediate identity is the
 base identity plus recipe and bounded dependency-input identity. The finalized
 project/starting-point artifact additionally includes the frozen superproject
 commit, direct-submodule manifest, tracked dirty patch identity when applicable,
-final-stage scripts, and post-warmup carriers. Current production recipes still
-express both warmup and final bootstrap as legacy Layer-3 stages; making that
-artifact split a first-class Layer-3/Layer-4 recipe boundary is outstanding.
+final-stage scripts, and post-warmup carriers. Production Linux VM and
+devcontainer recipes express the warmup as an explicit dependency-only Layer 3
+and checkout/bootstrap/build/verification as Layer 4. A Layer-3 build publishes
+a content-addressed provider reference and immutable artifact record that are
+independent of ordinary tracked-source commits; Layer 4 records the frozen
+source identity and its Layer-3 parent. Legacy recipes may retain an in-Layer-3
+checkout boundary by declaring post-warmup Layer-3 stages.
 Conditional dependency-warmup stages MUST fail closed unless every enabled
 provider evaluates the condition with identical inputs and places the source
 boundary at the same point; the current dependency-first lowering therefore
@@ -697,7 +706,7 @@ max-age = "7d"
 include-untracked = false
 # Paths to exclude from dirty snapshots (reduce bloat).
 # Only relevant for providers that copy files (e.g. Git worktrees);
-# CoW providers (ZFS, Btrfs, AgentFS) snapshot the entire filesystem
+# CoW providers (ZFS, Btrfs, AgentHarborFS) snapshot the entire filesystem
 # instantly and ignore this setting.
 exclude = [
     "**/node_modules/.cache",
@@ -756,7 +765,7 @@ The design separates concerns into two layers that must not be conflated:
 **Layer 1 — Low-level filesystem snapshots** (`FsSnapshotProvider`):
 
 - **Existing trait**: `crates/ah-fs-snapshots-traits/src/lib.rs`
-- **Existing implementations**: `crates/ah-fs-snapshots/src/` (ZFS, Btrfs, Git, AgentFS)
+- **Existing implementations**: `crates/ah-fs-snapshots/src/` (ZFS, Btrfs, Git, AgentHarborFS)
 - **Scope**: Pure filesystem operations — import paths as snapshots, take snapshots, branch from snapshots, delete snapshots/workspaces, list. No knowledge of repositories, commits, builds, or tasks.
 - **Trait methods** (low-level primitives): `snapshot_from_path()`, `snapshot_now()`, `branch_from_snapshot()`, `delete_snapshot()`, `delete_workspace()`, `list_snapshots()`
 - **Free functions** (algorithms over the trait): `prepare_writable_workspace()` (snapshot + branch), GC/eviction (list + delete with policy)
@@ -840,7 +849,7 @@ pub enum StartingPointKind {
 }
 
 pub enum StorageBackend {
-    /// Filesystem snapshot (ZFS, Btrfs, AgentFS, Git).
+    /// Filesystem snapshot (ZFS, Btrfs, AgentHarborFS, Git).
     /// The same backend is used in every execution context (local host,
     /// long-lived containers, long-lived VMs) because each environment
     /// runs its own StartingPointProvider + FsSnapshotProvider stack.
@@ -986,7 +995,7 @@ Starting points are evicted using LRU (Least Recently Used) when cache limits ar
 
 ### Database Self-Healing
 
-The local database stores metadata about starting points as a secondary index over the filesystem provider (ZFS/Btrfs/AgentFS/Git), which is the source of truth. Backing snapshots may disappear at any time — manual deletion, crash recovery, external `zfs destroy`, disk failure, etc.
+The local database stores metadata about starting points as a secondary index over the filesystem provider (ZFS/Btrfs/AgentHarborFS/Git), which is the source of truth. Backing snapshots may disappear at any time — manual deletion, crash recovery, external `zfs destroy`, disk failure, etc.
 
 **Tombstone protocol**: All code paths that read starting point records must verify the backing snapshot still exists via `FsSnapshotProvider`. If the snapshot is missing, the record is tombstoned (status set to `tombstone`, `tombstoned_at` set to now). Tombstoned records are excluded from normal queries (list, find, auto-select) but retained for diagnostics. After a configurable retention period (default: 30 days), tombstoned records are purged.
 
@@ -1141,14 +1150,14 @@ Current implementation notes:
   for the supported cloud orchestrator ids, but implementation still needs to
   bridge concrete cloud VM adapters' native image launch operations with
   provider-native task handoff, size/cost reporting, and crash-safe cleanup.
-- The recipe driver already supports local VM and devcontainer project images,
-  but the shared idempotent recipe IR described above has not yet been fully
-  lowered across Dockerfile/BuildKit, local VM builders, and cloud image
-  builders.
+- The shared idempotent recipe action contract is lowered by the current
+  Dockerfile/BuildKit and local VM recipe builders. Cloud build planning retains
+  the same action contract, but no in-repository production consumer currently
+  executes that plan and no concrete live cloud adapter proof is claimed.
 - `ah ssh` / `ah task --remote` project-bound remote development sessions exist
   in the current codebase. Their default in-place mode uses the remote real
   filesystem directly and does not restore managed starting points.
-  AgentFS/sandbox remote modes need explicit starting-point semantics and
+  AgentHarborFS/sandbox remote modes need explicit starting-point semantics and
   launch-time validation so unsupported selectors fail clearly. Generic
   SSH/WinRM administration remains outside this spec.
 

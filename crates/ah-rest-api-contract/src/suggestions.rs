@@ -28,6 +28,7 @@ use crate::sharing::ApprovalPolicy;
 
 /// Lifecycle status of a proposal in the approval queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SuggestionStatus {
     /// Awaiting an approval decision. Never in the agent's context.
@@ -65,6 +66,7 @@ impl SuggestionStatus {
 
 /// A proposal in the approval queue, as returned to approvers / suggesters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Suggestion {
     /// Unique proposal id.
@@ -73,7 +75,7 @@ pub struct Suggestion {
     pub session_id: String,
     /// The suggester's roster participant id.
     pub suggester_id: String,
-    /// The suggester's participant kind wire tag (`collaborator` | `agent` | …).
+    /// The suggester's participant kind wire tag (`collaborator` | `agent` | etc.).
     pub suggester_kind: String,
     /// The suggester's display name (for the nested attribution header).
     pub suggester_display: String,
@@ -84,6 +86,12 @@ pub struct Suggestion {
     pub category: Option<String>,
     /// Current lifecycle status.
     pub status: SuggestionStatus,
+    /// Stable durable delivery operation reserved for an approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_operation_id: Option<String>,
+    /// Honest delivery progress (`pending`, `in_flight`, `uncertain`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_operation_state: Option<String>,
     /// The edited body an `edit_and_approve` delivered instead of `body`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_body: Option<String>,
@@ -101,6 +109,7 @@ pub struct Suggestion {
 /// proposal). The suggester identity is resolved server-side (from the share
 /// token or the caller credential); the body carries only the content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitSuggestionRequest {
     /// The proposed message (aliased `body` for callers that use that name).
@@ -116,20 +125,24 @@ pub struct SubmitSuggestionRequest {
 
 /// Response body for a submitted proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitSuggestionResponse {
     /// The persisted proposal.
     pub suggestion: Suggestion,
-    /// `true` when the approval policy auto-approved the proposal on submit (it
-    /// was delivered immediately); `false` when it is pending a decision.
+    /// `true` when the approval policy automatically initiated approval on
+    /// submit. The proposal and delivery-operation fields distinguish immediate
+    /// delivery from durable queuing during provisioning/resume.
     pub auto_approved: bool,
-    /// The host-generated attribution the agent saw, when auto-approved.
+    /// The host-generated attribution the agent saw, when delivery is already
+    /// acknowledged and finalized. Omitted while the operation is queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<String>,
 }
 
 /// Response body for `GET /api/v1/sessions/{id}/suggestions` (list pending).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListSuggestionsResponse {
     /// The proposals matching the query (pending unless `?status=` overrides).
@@ -139,6 +152,7 @@ pub struct ListSuggestionsResponse {
 /// Request body for `POST /suggestions/{sid}/approve`. An `editedBody` turns the
 /// approve into **edit-and-approve** (deliver the edited text).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ApproveSuggestionRequest {
     /// The edited message to deliver instead of the original proposal.
@@ -153,6 +167,7 @@ pub struct ApproveSuggestionRequest {
 
 /// Request body for `POST /suggestions/{sid}/dismiss`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DismissSuggestionRequest {
     /// Optional reason returned to the suggester.
@@ -162,12 +177,13 @@ pub struct DismissSuggestionRequest {
 
 /// Response body for a resolved proposal (approve / edit-and-approve / dismiss).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveSuggestionResponse {
     /// The updated proposal.
     pub suggestion: Suggestion,
-    /// `true` when the resolution delivered a message to the agent (approve /
-    /// edit-and-approve); `false` for a dismiss.
+    /// `true` only when the operation has been acknowledged and finalized into
+    /// delivered history; `false` for a dismiss or a durably queued approval.
     pub delivered: bool,
     /// The host-generated nested attribution the agent saw, when delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +192,7 @@ pub struct ResolveSuggestionResponse {
 
 /// Request body for the batch approve / dismiss endpoints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResolveRequest {
     /// The proposal ids to resolve.
@@ -187,6 +204,7 @@ pub struct BatchResolveRequest {
 
 /// Response body for a batch approve / dismiss.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResolveResponse {
     /// The proposals successfully resolved.
@@ -199,6 +217,7 @@ pub struct BatchResolveResponse {
 
 /// One failed entry in a batch resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BatchFailure {
     /// The proposal id that failed.

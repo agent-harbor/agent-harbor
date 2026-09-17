@@ -497,9 +497,34 @@
             # `xcrun` to resolve `--sdk macosx`.  cc-rs uses this on
             # every build to embed an SDK version into the linked
             # binary; without it cargo prints "unable to find sdk:
-            # 'macosx'" on every compile and silently falls back to
-            # the unwrapped /Applications/Xcode.app/Contents/Developer
-            # which defeats reproducibility.
+            # 'macosx'" on every compile.
+            #
+            # DEVELOPER_DIR is load-bearing for far more than `xcrun`,
+            # and SDKROOT cannot stand in for it.  The Nix cc-wrapper's
+            # nix-support/darwin-sdk-setup.bash *derives* SDKROOT from
+            # DEVELOPER_DIR on every `cc`/`clang` invocation
+            # (SDKROOT="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+            # overwriting whatever the caller set.  So this variable —
+            # not SDKROOT — decides the sysroot of every compile and
+            # link in the workspace.  Measured with cc-rs 1.2.63,
+            # reading the SDK the linker stamps into the Mach-O
+            # (LC_BUILD_VERSION sdk):
+            #
+            #   DEVELOPER_DIR=<nix>,  SDKROOT=<nix>    -> 15.5  (this)
+            #   DEVELOPER_DIR=<Xcode>,SDKROOT=<nix>    -> 26.2
+            #   DEVELOPER_DIR unset,  SDKROOT=<nix>    -> 14.4
+            #   both unset                             -> 14.4 + the
+            #                                             "unable to
+            #                                             find sdk"
+            #                                             message
+            #
+            # 14.4 is the wrapper's own hardcoded default, so dropping
+            # DEVELOPER_DIR loses the pin just as surely as repointing
+            # it at Xcode does.  It therefore stays on the Nix SDK, and
+            # Xcode tooling is given the real toolchain per-invocation
+            # instead (below).  nixpkgs' own apple-sdk_15 setup hook
+            # already exports the same two values; these lines keep the
+            # intent explicit.
             export DEVELOPER_DIR="${pkgs.apple-sdk_15}"
             export SDKROOT="${pkgs.apple-sdk_15}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX${pkgs.apple-sdk_15.version}.sdk"
 
@@ -511,6 +536,32 @@
             # the daemon user has a minimal PATH.
             if [[ ":$PATH:" != *":/usr/bin:"* ]]; then
               export PATH="$PATH:/usr/bin"
+            fi
+
+            # Xcode-driven tooling needs a DEVELOPER_DIR that holds a
+            # *toolchain*, which the SDK-only apple-sdk_15 does not.
+            # /usr/bin/xcodebuild is just an `xcode-select` shim, so
+            # with the Nix SDK selected it reports "tool 'xcodebuild'
+            # not found" and every Xcode recipe — plus Appium's Mac2
+            # driver, which builds and runs the WebDriverAgentMac
+            # XCTest bundle through `xcodebuild` — is unusable.
+            #
+            # Resolve the system Xcode once here and publish it as
+            # AH_XCODE_DEVELOPER_DIR, the same shell-entry-cached
+            # pattern as AH_TEST_FUSE_UNAVAILABLE.  dev-bin/xcodebuild
+            # and nix/package-sets/appium-launcher.sh consume it and
+            # apply it to their own process only, so the ambient
+            # DEVELOPER_DIR/SDKROOT above keep cargo on the Nix SDK.
+            # Note `xcode-select -p` echoes $DEVELOPER_DIR, so the
+            # probe must run with it unset — see
+            # scripts/lib/system-xcode.sh.
+            if [ -f "$_ah_repo_root/scripts/lib/system-xcode.sh" ]; then
+              . "$_ah_repo_root/scripts/lib/system-xcode.sh"
+              if ! ah_detect_system_xcode; then
+                echo "ℹ️  No Xcode toolchain found (Command Line Tools ship no xcodebuild)."
+                echo "    Xcode recipes and Appium Mac2 sessions will fail; install Xcode or set"
+                echo "    AH_XCODE_DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer."
+              fi
             fi
             ${detectChromiumRevision}
 
@@ -562,17 +613,39 @@
         # A 186 GB in-tree target/ (plus a 55k-file .cargo-home) makes
         # file-scanning agents (e.g. `agy`) choke on startup and makes
         # concurrent worktrees fight over one target/. So:
-        #   * CARGO_TARGET_DIR is per-worktree, keyed by the same scheme as
-        #     ah's workspace_id (first 16 hex of sha256 of the canonical path).
+        #   * CARGO_TARGET_DIR defaults to per-worktree, keyed by the same
+        #     scheme as ah's workspace_id (first 16 hex of sha256 of the
+        #     canonical path).
         #   * CARGO_HOME is a single shared cache (cargo file-locks it safely),
         #     which also saves disk and avoids re-downloading crates per tree.
         # Both honor a pre-set value (e.g. from .env) so contributors can opt out.
-        _ah_ws_id="$(printf '%s' "$(cd "$PWD" && pwd -P)" | sha256sum | cut -c1-16)"
+        # Walk upward instead of treating $PWD as the root: `nix develop` may be
+        # entered from a nested directory, including inside the platform
+        # submodule. Canonicalization also gives one salt for symlinked paths.
+        _ah_repo_root="$(pwd -P)"
+        while [[ "$_ah_repo_root" != / && ! -x "$_ah_repo_root/scripts/rustc-workspace-wrapper.sh" ]]; do
+          _ah_repo_root="$(dirname "$_ah_repo_root")"
+        done
+        if [[ ! -x "$_ah_repo_root/scripts/rustc-workspace-wrapper.sh" ]]; then
+          echo "ERROR: enter the Agent Harbor dev shell from inside its checkout; workspace compiler wrapper not found from $PWD" >&2
+          exit 1
+        fi
+
+        _ah_ws_id="$(printf '%s' "$_ah_repo_root" | sha256sum | cut -c1-16)"
         export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
         mkdir -p "$CARGO_TARGET_DIR" "$CARGO_HOME"
 
-        export PATH="$PWD/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
+        # A caller may deliberately point several worktrees at one target
+        # directory. Isolate workspace-member artifacts because they can embed
+        # checkout-absolute CARGO_MANIFEST_DIR/include_* data. Cargo includes
+        # this checkout-local wrapper path in member artifact hashes, but does
+        # not apply RUSTC_WORKSPACE_WRAPPER to shareable dependencies. This
+        # intentionally replaces inherited workspace wrappers; put user tools
+        # such as sccache in RUSTC_WRAPPER, which Cargo nests outside this one.
+        export RUSTC_WORKSPACE_WRAPPER="$_ah_repo_root/scripts/rustc-workspace-wrapper.sh"
+
+        export PATH="$_ah_repo_root/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"

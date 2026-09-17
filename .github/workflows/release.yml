@@ -5,7 +5,7 @@
 #
 # Triggered on version tags (v*). Builds and publishes:
 # - Linux: .deb, .rpm, AppImage packages via Nix bundlers
-# - Linux: Portable binaries tarball (ah, agentfs-fuse, ah-fs-snapshots-daemon)
+# - Linux: Portable binaries tarball (ah, agentharborfs-fuse, ah-fs-snapshots-daemon)
 # - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
 #
@@ -13,9 +13,6 @@
 # tarballs are staged into the public agent-harbor/homebrew-tap repository,
 # whose own workflow publishes them as public release assets for installers and
 # Homebrew.
-#
-# Prerequisites (GitHub Secrets):
-#   CACHIX_AUTH_TOKEN              - Nix binary cache authentication
 #
 # macOS Code Signing Secrets:
 #   PROD_MACOS_CERTIFICATE         - Base64-encoded Developer ID Application .p12 file
@@ -57,8 +54,8 @@
 #                                   Required for uploading release artifacts to the public repo
 #
 # Optional Repository Variables:
-#   ENABLE_PUBLIC_RELEASE         - Set to 'true' to enable uploading artifacts to the public
-#                                   agent-harbor/agent-harbor repository (M5)
+#   ENABLE_PUBLIC_RELEASE         - Defaults to true (set to 'false' to disable uploading
+#                                   artifacts to the public repo)
 #   PUBLIC_RELEASE_REPO           - Public repo for release artifacts (default: agent-harbor/agent-harbor-public)
 #   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
 #   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
@@ -130,12 +127,10 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Build + git-add the WebUI CSR bundle BEFORE any package build. Every `ah`
@@ -249,8 +244,8 @@ jobs:
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
       # statically linked — no external dependencies required.
-      - name: Build portable agentfs-fuse binary
-        run: just build-portable-agentfs-fuse
+      - name: Build portable agentharborfs-fuse binary
+        run: just build-portable-agentharborfs-fuse
 
       - name: Build portable ah CLI binary
         run: just build-portable-ah
@@ -258,15 +253,15 @@ jobs:
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
-      - name: Build portable agentfs-daemon binary
-        run: just build-portable-agentfs-daemon
+      - name: Build portable agentharborfs-daemon binary
+        run: just build-portable-agentharborfs-daemon
 
-      - name: Build portable AgentFS interpose shim
-        run: just build-portable-agentfs-interpose-shim
+      - name: Build portable AgentHarborFS interpose shim
+        run: just build-portable-agentharborfs-interpose-shim
 
       - name: Verify portable binaries
         run: |
-          just verify-portable-agentfs-fuse
+          just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
 
@@ -292,7 +287,7 @@ jobs:
       # The binaries are fully static musl builds — no lib/ directory needed.
       #   agent-harbor-portable-x86_64-linux/
       #     bin/ah
-      #     bin/agentfs-fuse
+      #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
       # Run tarball creation inside nix develop to ensure tools like `file`
@@ -338,6 +333,19 @@ jobs:
           path: dist/*
           retention-days: 7
 
+      # Upload lightweight repo packages specifically for APT/YUM/APK/Arch repo generation
+      # to avoid downloading 7+ GB of offline closures / portable bundles in build-and-upload-repos.
+      - name: Upload Linux repository packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-repo-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
+            dist/*.pkg.tar.zst
+          retention-days: 7
+
       # Upload portable binaries as a separate artifact to keep them distinct
       # from the distribution packages (.deb, .rpm, AppImage).
       - name: Upload portable binaries
@@ -373,12 +381,10 @@ jobs:
           submodules: false
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
@@ -390,8 +396,8 @@ jobs:
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
-      - name: Build portable agentfs-fuse binary
-        run: just build-portable-agentfs-fuse
+      - name: Build portable agentharborfs-fuse binary
+        run: just build-portable-agentharborfs-fuse
 
       - name: Build portable ah CLI binary
         run: just build-portable-ah
@@ -399,15 +405,15 @@ jobs:
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
-      - name: Build portable agentfs-daemon binary
-        run: just build-portable-agentfs-daemon
+      - name: Build portable agentharborfs-daemon binary
+        run: just build-portable-agentharborfs-daemon
 
-      - name: Build portable AgentFS interpose shim
-        run: just build-portable-agentfs-interpose-shim
+      - name: Build portable AgentHarborFS interpose shim
+        run: just build-portable-agentharborfs-interpose-shim
 
       - name: Verify portable binaries
         run: |
-          just verify-portable-agentfs-fuse
+          just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
 
@@ -458,12 +464,10 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install dependencies
@@ -504,12 +508,10 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install dependencies
@@ -595,12 +597,10 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Build the webui CSR static assets AND the Docker image as one ordered
@@ -663,12 +663,10 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Build the webui CSR static assets + Docker image as one ordered step so
@@ -783,12 +781,10 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Prepare the Developer ID Application certificate in two forms:
@@ -1016,7 +1012,7 @@ jobs:
       #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
       #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
       #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
-      #   - FSKit extension (AgentFSKitExtension.appex, universal)
+      #   - FSKit extension (AgentHarborFSKitExtension.appex, universal)
       # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).
       # The --dir flag creates the .app without packaging into DMG/PKG.
       - name: Build Electron App
@@ -1061,8 +1057,8 @@ jobs:
           find_extension_bundle() {
             local app_bundle="$1"
             local candidates=(
-              "$app_bundle/Contents/Extensions/AgentFSKitExtension.appex"
-              "$app_bundle/Contents/PlugIns/AgentFSKitExtension.appex"
+              "$app_bundle/Contents/Extensions/AgentHarborFSKitExtension.appex"
+              "$app_bundle/Contents/PlugIns/AgentHarborFSKitExtension.appex"
             )
 
             local candidate
@@ -1073,14 +1069,14 @@ jobs:
               fi
             done
 
-            echo "::error::AgentFSKitExtension.appex not found in $app_bundle"
-            /usr/bin/find "$app_bundle/Contents" -maxdepth 3 -name 'AgentFSKitExtension.appex' -print || true
+            echo "::error::AgentHarborFSKitExtension.appex not found in $app_bundle"
+            /usr/bin/find "$app_bundle/Contents" -maxdepth 3 -name 'AgentHarborFSKitExtension.appex' -print || true
             return 1
           }
 
           EXTENSION_BUNDLE="$(find_extension_bundle "$APP")"
           # Bundle-relative path to the .appex for rcodesign's scoped settings,
-          # e.g. "Contents/Extensions/AgentFSKitExtension.appex".
+          # e.g. "Contents/Extensions/AgentHarborFSKitExtension.appex".
           EXTENSION_REL="${EXTENSION_BUNDLE#"$APP"/}"
 
           # Sign the whole app with rcodesign (keychain-free, --pem-source). The
@@ -1101,7 +1097,7 @@ jobs:
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
-              --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+              --entitlements-xml-file "${EXTENSION_REL}:adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements" \
               "$APP"
 
       # Build the standalone CLI tarball (Homebrew, direct downloads). The CLI is
@@ -1120,7 +1116,10 @@ jobs:
       # Electron build above runs the CSR build before compiling `ah`, but
       # nothing else asserted the embed reached the shipped binary.
       - name: Verify macOS ah serves the embedded WebUI
-        run: ./scripts/assert-ah-webui-embedded.sh target/aarch64-apple-darwin/release/ah
+        run: |
+          AH_BIN="ah-macos-arm64/ah"
+          [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
+          ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4
@@ -1263,7 +1262,7 @@ jobs:
   #
   # Builds the Windows desktop app via the DIY toolchain (no Nix), producing
   # the NSIS one-click-disabled installer and the MSI. The bundled CLI
-  # payload (ah.exe, llm-api-proxy.exe, agentfs-winfsp-host.exe,
+  # payload (ah.exe, llm-api-proxy.exe, agentharborfs-winfsp-host.exe,
   # ah_sandbox_interpose_shim.dll) is built by `just build-cli-windows-x64`,
   # which `build-electron-windows-x64` depends on.
   #
@@ -1300,33 +1299,40 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
+      - name: Free up disk space on Windows runner
+        shell: pwsh
+        run: |
+          Write-Host "Free disk space before cleanup:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
+          $pathsToRemove = @(
+            "C:\Program Files\Android",
+            "C:\Program Files\dotnet\sdk",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk"
+          )
+          foreach ($path in $pathsToRemove) {
+            if (Test-Path $path) {
+              Write-Host "Removing $path..."
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $path
+            }
+          }
+          Write-Host "Free disk space after cleanup:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
+
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
-
-      - name: Install required Visual Studio components
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-devenv\install-vs-components.ps1
-
-      - name: Bootstrap Windows DIY environment
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
+        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
 
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
@@ -1358,8 +1364,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "bash scripts/sign-windows-local.sh"
+        run: dev-exec bash -euo pipefail -c 'bash scripts/sign-windows-local.sh'
 
       - name: Collect Windows artifacts
         run: |
@@ -1414,9 +1419,9 @@ jobs:
           # against the exact `ah` that ships in the cli/portable artifacts.
           # If verify-{deb,rpm}-install.sh is ever pointed at an ah-bearing
           # package, it now strictly fails on a missing embed.
-          DEB_FILE=$(find dist/ -name 'agent-harbor-fs-*.deb' -type f | sort | head -1)
-          RPM_FILE=$(find dist/ -name 'agent-harbor-fs-*.rpm' -type f | sort | head -1)
-          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | sort | head -1)
+          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -type f | sort | head -1)
+          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -type f | sort | head -1)
+          APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
@@ -1427,16 +1432,26 @@ jobs:
           echo "  RPM: ${RPM_FILE:-not found}"
           echo "  AppImage: ${APPIMAGE_FILE:-not found}"
 
+          if [[ -z "${DEB_FILE}" ]]; then
+            echo "Error: agent-harbor-fs .deb package not found in dist/" >&2
+            exit 1
+          fi
+          if [[ -z "${RPM_FILE}" ]]; then
+            echo "Error: agent-harbor-fs .rpm package not found in dist/" >&2
+            exit 1
+          fi
+          if [[ -z "${APPIMAGE_FILE}" ]]; then
+            echo "Error: AppImage not found in dist/" >&2
+            exit 1
+          fi
+
       - name: Verify .deb package (Ubuntu 24.04)
-        if: steps.find-packages.outputs.deb_file != ''
         run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
 
       - name: Verify .rpm package (Fedora 40)
-        if: steps.find-packages.outputs.rpm_file != ''
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
 
       - name: Verify AppImage (Ubuntu 24.04)
-        if: steps.find-packages.outputs.appimage_file != ''
         run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------
@@ -1462,18 +1477,16 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
         with:
-          name: linux-packages
+          name: linux-repo-packages
           path: dist/packages/
 
       - name: Download Electron Linux x64 packages
@@ -1657,18 +1670,20 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Generate install script with embedded store paths
         run: |
           mkdir -p dist
           just generate-install-script dist
+          # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
+          # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
+          cp dist/install.sh dist/index.html
+          printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' > dist/_headers
 
       - name: Upload install script
         uses: actions/upload-artifact@v4
@@ -1676,6 +1691,30 @@ jobs:
           name: install-script
           path: dist/install.sh
           retention-days: 7
+
+      - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
+        if: ${{ !inputs.dry_run }}
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=install-agent-harbor-com --branch=main --commit-hash=${{ github.sha }}
+
+      - name: Purge Cloudflare cache for install.agent-harbor.com
+        if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "Skipping cache purge: CLOUDFLARE_API_TOKEN not configured"
+            exit 0
+          fi
+          echo "Purging Cloudflare cache for install.agent-harbor.com..."
+          curl -s -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"hosts":["install.agent-harbor.com"]}' || true
 
   # --------------------------------------------------------------------------
   # Publish GitHub Release
@@ -1831,14 +1870,14 @@ jobs:
       # the same tag and artifacts. Guarded by ENABLE_PUBLIC_RELEASE variable.
       - name: Generate cross-repo token
         id: app-token
-        if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        if: ${{ vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
       - name: Upload release to public repository
-        if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        if: ${{ vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -1921,7 +1960,7 @@ jobs:
           echo "## Dry-Run Release Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Tag:** \`${GITHUB_REF_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Public release enabled:** ${ENABLE_PUBLIC:-false}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Public release enabled:** ${ENABLE_PUBLIC:-true}" >> "$GITHUB_STEP_SUMMARY"
           echo "**Public repo:** \`${PUBLIC_REPO}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
 

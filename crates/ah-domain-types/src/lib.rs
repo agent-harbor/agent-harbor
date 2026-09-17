@@ -45,9 +45,9 @@ pub use agent::{
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
-    MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_SURVIVED_RE_REVIEWS, ReviewerVerdict,
-    count_clean_reviewers, meets_reviewer_floor, meets_survived_re_review_floor,
-    round_counts_as_survived_re_review,
+    MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS,
+    ReviewerVerdict, count_clean_reviewers, meets_findings_history_floor, meets_reviewer_floor,
+    meets_survived_re_review_floor, round_counts_as_survived_re_review, round_recorded_a_finding,
 };
 pub use executor_features::{
     AttributeConstraint, FeatureDescriptor, FeatureHealth, FeatureName, FeatureNameError,
@@ -77,5 +77,5 @@ pub use task::{
 pub use workspace::{
     DaemonPaths, detect_workspace_root, get_default_fuse_runtime_dir, get_default_log_dir,
     get_default_mount_point, get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash,
-    workspace_identifier,
+    workspace_identifier, zfs_clone_mount_component,
 };

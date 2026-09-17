@@ -5,13 +5,14 @@ name: Benchmarks
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
     paths:
       - 'crates/ah-cli/**'
       - 'crates/ah-fs-snapshots/**'
       - 'crates/ah-fs-snapshots-traits/**'
       - 'crates/sandbox-core/**'
       - 'bench/**'
+      - 'scripts/run-ci-benchmarks.sh'
       - '.github/workflows/benchmarks.yml'
   workflow_dispatch:
     inputs:
@@ -39,36 +40,45 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
 
       - name: Build release binaries
-        run: |
-          cargo build --release -p ah-cli --features "agentfs zfs git btrfs"
-          cargo build --release -p llm-api-proxy
+        run: just ci-benchmark-build
 
       - name: Run Rust throughput contracts
-        run: |
-          cargo test --release -p ah-cli --lib cloud_coding::performance_tests -- \
-            --test-threads=1 --nocapture
+        run: just test-benchmark-throughput-contracts
 
       - name: Run benchmarks
-        run: |
-          ARGS="--tier ci --mode sandbox"
-          ARGS="$ARGS --runs ${{ inputs.runs || '5' }} --warmup 1"
-          ARGS="$ARGS --ah-binary target/release/ah"
-          ARGS="$ARGS --proxy-binary target/release/llm-api-proxy"
-          ARGS="$ARGS --output bench-results.json"
-          ARGS="$ARGS --detailed-output bench-results-detailed.json"
-          ARGS="$ARGS --html bench-results.html"
-
-          if [ -n "${{ inputs.projects }}" ]; then
-            ARGS="$ARGS --projects ${{ inputs.projects }}"
-          fi
-          if [ -n "${{ inputs.configs }}" ]; then
-            ARGS="$ARGS --configs ${{ inputs.configs }}"
-          fi
-
-          python3 bench/ah_bench.py $ARGS
+        env:
+          AH_BENCHMARK_RUNS: ${{ inputs.runs || '5' }}
+          AH_BENCHMARK_PROJECTS: ${{ inputs.projects || '' }}
+          AH_BENCHMARK_CONFIGS: ${{ inputs.configs || '' }}
+        run: just ci-benchmark-run
 
       - name: Upload benchmark artifacts
         uses: actions/upload-artifact@v4
@@ -83,7 +93,7 @@ jobs:
 
       - name: Store benchmark results
         # Only track on main where gh-pages branch exists for benchmark storage
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/dev'
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Agent Harbor Performance'

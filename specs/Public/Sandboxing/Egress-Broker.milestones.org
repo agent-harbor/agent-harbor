@@ -85,23 +85,23 @@
       description: The `add-host <fqdn>` control line encodes/decodes round-trip and fails closed (None) on empty or unrecognized control lines.
       status: passing
     - test_name: pending_registry_request_resolve_grants
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: Focused broker + approval-bus + grant-application proof — a request parks on the PendingRegistry; resolving it Allow drives the grant sink with the requested host.
       status: passing
     - test_name: approved_request_applies_grant
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: An approved request applies the grant with the NORMALIZED host; the grant sink records exactly that host.
       status: passing
     - test_name: unverified_peer_denied
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: A request from a peer whose credentials cannot be verified is denied with no grant applied (fail-closed).
       status: passing
     - test_name: failing_decider_fails_closed
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: A decider error denies the request and applies no grant.
       status: passing
     - test_name: grant_failure_fails_closed
-      file: crates/ah-egress-broker/src/server.rs
+      file: crates/ah-sudo-broker/src/server.rs
       description: An approved request whose grant application fails is reported as not-granted rather than falsely claiming egress is open.
       status: passing
     - test_name: control_socket_sink_writes_add_host_line
@@ -226,13 +226,29 @@
       file: crates/ah-rest-server/src/domain_approvals.rs
       description: The DomainApprovalBridge lists a request parked on a real PendingRegistry and resolves it, unblocking the decider — proving the bridge drives the EG0 seam end-to-end.
       status: passing
-    - test_name: EG1 WebUI Vitest (domain-approval-vm + DomainApprovalCard + useDomainApprovals + rest-client)
-      file: webui/shared/src/viewmodel/domain-approval-vm.test.ts, webui/app/src/components/task-details/cards/__tests__/DomainApprovalCard.test.tsx, webui/app/src/hooks/__tests__/useDomainApprovals.test.tsx, js-libs/rest-client/tests/domain-approvals.test.ts
-      description: The pure DomainApprovalVM, the SolidJS card (approve/approve-session/deny post the right decision with no credential), the auto-mount host hook, and the rest-client wrappers (fetch-mock URL/method/body) all pass.
+    - test_name: domain-approval-vm pure helpers
+      file: webui/shared/src/viewmodel/domain-approval-vm.test.ts
+      description: The pure VM helpers map each UI action to its broker decision, classify approval actions, and build a resolve body carrying ONLY the decision (no credential — a domain grant never takes one).
       status: passing
-    - test_name: verify_agent_domain_request_grants_egress (EG0, still green)
+    - test_name: DomainApprovalVM
+      file: webui/shared/src/viewmodel/domain-approval-vm.test.ts
+      description: The DomainApprovalVM surfaces host + reason, allows submission when idle, resolves/dismisses on approve, posts approve-for-session and deny, preserves the request and reports the error when the resolver throws, and refreshes the pending list while dropping stale transient state.
+      status: passing
+    - test_name: EG1: WebUI domain approval dialog
+      file: webui/app/src/components/task-details/cards/__tests__/DomainApprovalCard.test.tsx
+      description: The SolidJS card posts Allow / Deny / AllowPersist{session} with no credential and dismisses the request, and a resolver failure is surfaced while the request stays pending for retry.
+      status: passing
+    - test_name: EG1: WebUI domain approval auto-mount host
+      file: webui/app/src/hooks/__tests__/useDomainApprovals.test.tsx
+      description: The host hook auto-mounts the card when a request is pending, removes it after resolve, and mounts nothing when there are no pending requests.
+      status: passing
+    - test_name: test_rest_client_domain_approval_wrappers
+      file: js-libs/rest-client/tests/domain-approvals.test.ts
+      description: The rest-client wrappers list pending domain approvals and post allow-persist / deny decisions with the right fetch-mock URL, method and body (and no credential field).
+      status: passing
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
       file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
-      description: The EG0 end-to-end deny→approve→grant→live-egress proof (and the EX8/EX8b tests in the same file) remain green under the EG1 resolver-control changes.
+      description: Re-runs EG0's end-to-end deny→approve→grant→live-egress proof to confirm it — and the EX8/EX8b tests in the same file — remain green under the EG1 resolver-control changes. EG0 owns the test pointer for this test (see its Verification section); EG1 only re-runs it, so this is a command pointer, the one form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several milestones repeat.
       status: passing
 
 *** Implementation Details
@@ -317,25 +333,62 @@
       that it was removed remain).
 
 *** Verification
-    - test_name: domain_tests (evaluate_domain over the one socket)
+    - test_name: denied_request_applies_no_grant
       file: crates/ah-sudo-broker/src/server.rs
-      description: The consolidated broker's domain path — unverified-peer deny, approve→grant, deny→no-grant, failing-decider fail-closed, grant-failure fail-closed, bogus-host deny, no-decider fail-closed, and the PendingRegistry request→resolve→grant proof — all pass against the sudo broker's own socket surface.
+      description: A denied domain request applies NO grant on the consolidated broker's socket — the deny path cannot widen the resolver allowlist.
       status: passing
-    - test_name: sudo broker tests unchanged (RequestKind is transparent to sudo)
+    - test_name: bogus_host_denied
       file: crates/ah-sudo-broker/src/server.rs
-      description: The existing sudo `evaluate_and_run` tests (unverified peer, missing stdio, deny 126, escalate deny, failing decider fail-closed, deny-persist auto-deny) pass unchanged — a Sudo request behaves exactly as before, FD passing intact.
+      description: A request naming a host that fails `normalize_host` is denied with no grant, so a malformed host string can never reach the grant sink.
+      status: passing
+    - test_name: no_decider_fails_closed
+      file: crates/ah-sudo-broker/src/server.rs
+      description: With no domain decider registered the consolidated broker denies rather than defaulting open — the domain vertical fails closed when unconfigured.
+      status: passing
+    - test_name: just test-rust-single domain_tests
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Re-runs the whole `server::domain_tests` module against the consolidated broker, including the five cells EG0 owns the test pointers for (unverified-peer deny, approve→grant, failing-decider fail-closed, grant-failure fail-closed, PendingRegistry request→resolve→grant). EG0 owns those pointers; EG2a only re-runs them, so this is a command pointer — the one form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several milestones repeat.
+      status: passing
+    - test_name: test_broker_rejects_unverified_peer
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Sudo path unchanged under `RequestKind`: a sudo request from a peer whose credentials cannot be verified is still rejected.
+      status: passing
+    - test_name: test_missing_stdio_is_broker_error
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Sudo path unchanged under `RequestKind`: a sudo request arriving without passed stdio FDs is still a broker error, so FD passing stays intact after consolidation.
+      status: passing
+    - test_name: test_unlisted_denied_with_126_when_no_dynamic
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Sudo path unchanged under `RequestKind`: an unlisted command with no dynamic approval is still denied with exit 126.
+      status: passing
+    - test_name: test_escalate_deny_refuses
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Sudo path unchanged under `RequestKind`: an escalation the policy denies is still refused.
+      status: passing
+    - test_name: test_failing_decider_fails_closed
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Sudo path unchanged under `RequestKind`: a sudo decider error still fails closed (deny), independently of the domain decider.
+      status: passing
+    - test_name: test_deny_persist_session_auto_denies
+      file: crates/ah-sudo-broker/src/server.rs
+      description: Sudo path unchanged under `RequestKind`: a session-persisted deny still auto-denies subsequent matching sudo requests.
       status: passing
     - test_name: arm_domain_only_serves_on_one_socket_without_sudo
       file: crates/ah-cli/src/agent/sudo.rs
       description: The domain knob arms the ONE broker with sudo off — it binds/serves the socket without a sudo credential, exports AH_SUDO_SOCKET but NOT the sudo session marker, exposes the domain registry, and does not shadow sudo on PATH.
       status: passing
-    - test_name: verify_agent_domain_request_grants_egress (EG0, updated to the one socket)
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
       file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
-      description: The deny→approve→grant→live-egress e2e now drives request-domain over the ONE broker (`Broker::bind_with_domain`, `arm_sudo = false`) via `AH_SUDO_SOCKET`; guest-can't-self-grant + H2-stays-blocked still hold.
+      description: Re-runs EG0's deny→approve→grant→live-egress e2e, which now drives request-domain over the ONE broker (`Broker::bind_with_domain`, `arm_sudo = false`) via `AH_SUDO_SOCKET`; guest-can't-self-grant + H2-stays-blocked still hold. EG0 owns the test pointer for this test (see its Verification section); EG2a only re-runs it, so this is a command pointer — the one form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several milestones repeat.
       status: passing
-    - test_name: EG1 TUI/REST/WebUI surfaces (registry from the unified broker)
-      file: crates/ah-tui/*, crates/ah-rest-server/*
-      description: The per-type approval surfaces consume `PendingRegistry<DomainApprovalRequest>` (re-exported from ah-sudo-broker) unchanged; the OpenAPI golden is unchanged (the socket is internal).
+    - test_name: just test-rust-package ah-tui
+      description: Re-runs the ah-tui suite so EG1's domain approval surfaces (`verify_domain_approval_tui_renders_and_decides`, `auto_raises_dialog_for_pending_domain_request`, `sudo_and_domain_requests_surface_one_at_a_time` — EG1 owns those test pointers) stay green while consuming `PendingRegistry<DomainApprovalRequest>` re-exported from ah-sudo-broker. Command pointer, since EG2a only re-runs EG1's tests.
+      status: passing
+    - test_name: just test-rust-package ah-rest-server
+      description: Re-runs the ah-rest-server suite so EG1's domain-approvals REST surface (`verify_domain_approvals_rest_list_and_resolve`, `bridge_lists_and_resolves_through_real_registry` — EG1 owns those test pointers) stays green against the unified broker's registry. Command pointer, since EG2a only re-runs tests owned elsewhere.
+      status: passing
+    - test_name: just test-rust-package ah-rest-api-contract
+      description: The claim "the consolidation adds no REST surface, so the generated OpenAPI document is unchanged" is carried by `test_generated_openapi_output_validates_current_contract_types` in `crates/ah-rest-api-contract/tests/public_contract_tests.rs`, which diffs `ah_rest_api_contract::openapi_schema()` against the committed golden `public-repo/api/openapi.json` — a real unchanged-document proof. Note it lives in ah-rest-api-contract, NOT ah-rest-server: `crates/ah-rest-server/tests/openapi_spec_test.rs` only asserts the spec *includes* a security scheme / error schemas / tenant docs / JWT requirements / tags, so it could not detect an added path or schema and must not be cited for this claim. Command pointer, since EG2a only re-runs a test owned elsewhere.
       status: passing
 
 *** Key Source Files
@@ -435,13 +488,17 @@
       file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
       description: With a REAL agent + `--no-sandbox` the network is open, so the domain-access feature is inert — the scripted probe reaches the host with NO `request-domain` call and no grant.
       status: passing
-    - test_name: headless_auto_approver_resolves_pending_domain_request + auto_approve_domains_gate_defaults_off
+    - test_name: headless_auto_approver_resolves_pending_domain_request
       file: crates/ah-cli/src/agent/sudo.rs
-      description: The gated auto-approver resolves a pending `DomainApprovalRequest` via the real `PendingRegistry::resolve` seam (not a bypass), and the gate is off by default (fail-closed).
+      description: The gated headless auto-approver resolves a pending `DomainApprovalRequest` via the real `PendingRegistry::resolve` seam — the same path a human decision takes, not a bypass.
       status: passing
-    - test_name: verify_agent_domain_request_grants_egress (EG0, still green)
+    - test_name: auto_approve_domains_gate_defaults_off
+      file: crates/ah-cli/src/agent/sudo.rs
+      description: The headless auto-approve-domains gate is off by default, so an unconfigured session fails closed rather than silently granting egress.
+      status: passing
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
       file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
-      description: The lowest-layer deny→approve→grant→live-egress proof remains green as the crate-integration companion to the EG2b real-agent layer.
+      description: Re-runs EG0's lowest-layer deny→approve→grant→live-egress proof, which stays green as the crate-integration companion to the EG2b real-agent layer. EG0 owns the test pointer for this test; EG2b only re-runs it, so this is a command pointer, the one form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several milestones repeat.
       status: passing
 
 *** Implementation Details
@@ -563,21 +620,53 @@
       the firewall now installs under the production non-root uid_map too.
 
 *** Verification
-    - test_name: eg3_llm_host_from_explicit_api_server / eg3_llm_host_from_base_url_env / eg3_llm_host_falls_back_to_agent_default_provider
+    - test_name: eg3_llm_host_from_explicit_api_server
       file: crates/ah-cli/src/agent/start.rs
-      description: The agent's LLM endpoint host is resolved from an explicit `--llm-api`/proxy URL (authoritative), else a launcher-injected base-URL env, else the agent's default provider endpoint. Returns bare hosts (no scheme/port/path).
+      description: An explicit `--llm-api`/proxy URL is authoritative for the agent's LLM endpoint host, and the resolved value is a bare host (no scheme/port/path).
       status: passing
-    - test_name: eg3_base_allowlist_includes_llm_host_when_firewall_active / eg3_base_allowlist_stays_empty_when_firewall_inactive / eg3_dynamic_domains_only_still_admits_llm_host
+    - test_name: eg3_llm_host_from_base_url_env
       file: crates/ah-cli/src/agent/start.rs
-      description: The base allowlist admits the LLM host alongside Extra-declared hosts (case-insensitive dedupe) ONLY when the egress firewall is active; a plain open-network launch is never forced onto the deny-by-default dynamic path; `--allow-dynamic-domains` with no Extra hosts still admits the LLM host.
+      description: With no explicit `--llm-api`, the LLM endpoint host falls back to a launcher-injected base-URL env var (`LLM_BASE_URL_ENV_NAMES`), again reduced to a bare host.
+      status: passing
+    - test_name: eg3_llm_host_falls_back_to_agent_default_provider
+      file: crates/ah-cli/src/agent/start.rs
+      description: With neither an explicit URL nor a base-URL env, the LLM endpoint host falls back to the agent's default provider endpoint — the allowlist is never left without the host the agent must reach.
+      status: passing
+    - test_name: eg3_base_allowlist_includes_llm_host_when_firewall_active
+      file: crates/ah-cli/src/agent/start.rs
+      description: The base allowlist admits the LLM host alongside Extra-declared hosts, with case-insensitive dedupe, when the egress firewall is active.
+      status: passing
+    - test_name: eg3_base_allowlist_stays_empty_when_firewall_inactive
+      file: crates/ah-cli/src/agent/start.rs
+      description: A plain open-network launch keeps the base allowlist empty — seeding the LLM host must never force an unfirewalled session onto the deny-by-default dynamic path.
+      status: passing
+    - test_name: eg3_dynamic_domains_only_still_admits_llm_host
+      file: crates/ah-cli/src/agent/start.rs
+      description: `--allow-dynamic-domains` with no Extra-declared hosts still admits the LLM host, so a dynamic-only session can reach its model without a grant round-trip.
       status: passing
     - test_name: e2e_domain_request_grants_egress_via_real_llm_agent
       file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
       description: Inside a real userns+slirp4netns+nftables deny-by-default egress sandbox whose base allowlist is seeded with the agent's LLM endpoint host (as `agent::start` now does), the LLM host is reachable UP-FRONT with no grant (the agent can reach its model), a different host is blocked before approval, a real in-sandbox `ah agent request-domain` grants it via a real broker + headless approver, it becomes reachable, and a never-requested host stays blocked. Self-gates on userns/slirp/nft/curl + real outbound reachability.
       status: passing
-    - test_name: EG2b's three tests + EG0 verify_agent_domain_request_grants_egress (still green)
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs, crates/sandbox-core/tests/egress_allowlist_e2e.rs
-      description: The EG2b real-agent E2E trio and the lowest-layer EG0 deny→approve→grant→live-egress proof remain green under the EG3 base-allowlist change.
+    ;; The four entries below are re-runs of tests OWNED by EG0 and EG2b, so they are
+    ;; command pointers — the one form specs/Public/Milestones-Files.md §"Verification
+    ;; Pointer Forms" lets several milestones repeat. Together they assert that the EG3
+    ;; base-allowlist change left every earlier cell green.
+    - test_name: just test-rust-single e2e_domain_request_grants_egress_via_real_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG2b's real-agent in-sandbox request-domain → grant → reachable proof (EG2b owns this test pointer) under the EG3 base-allowlist change.
+      status: passing
+    - test_name: just test-rust-single e2e_domain_request_preamble_absent_when_disabled
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG2b's preamble-gating proof (EG2b owns this test pointer): seeding the LLM host into the base allowlist does not leak the domain-access preamble into model requests when the knob is off.
+      status: passing
+    - test_name: just test-rust-single e2e_domain_feature_inert_without_sandbox
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG2b's `--no-sandbox` inertness proof (EG2b owns this test pointer): with no sandbox there is no firewall, so the base allowlist is not assembled and the feature stays inert.
+      status: passing
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: Re-runs EG0's lowest-layer deny→approve→grant→live-egress proof (EG0 owns this test pointer), confirming the base-allowlist seeding did not disturb the crate-level grant path.
       status: passing
 
 *** Key Source Files
@@ -666,9 +755,39 @@
       file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
       description: The EX8b DNS-informed dynamic egress allow+deny proof under the production non-root `uid_map`, exercising the in-netns resolver's `nft add element` grant path (`populate_nft_sets`). Allowlisted host resolves and its dynamically-admitted IP is reachable; a non-allowlisted host NXDOMAINs and a non-allowlisted IP is dropped. RUNS and PASSES.
       status: passing
-    - test_name: EX8/EX8b/EG0 (uid_map:None) + EG2b trio + EG3 real-agent E2E (still green)
-      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs, tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
-      description: The pre-existing cells remain green — the ambient raise is a no-op-equivalent under ns-root (caps already retained on execve), so EG0-EG3 behavior is unchanged.
+    ;; The regression sweep that shows the ambient CAP_NET_ADMIN raise is a no-op-equivalent
+    ;; under ns-root (`uid_map: None`), where execve already retains caps. EX8 and EX8b are
+    ;; unclaimed elsewhere in this document, so EG4 owns their test pointers; the EG0/EG2b/EG3
+    ;; cells are owned by those milestones, so they appear here as command pointers — the one
+    ;; form specs/Public/Milestones-Files.md §"Verification Pointer Forms" lets several
+    ;; milestones repeat.
+    - test_name: verify_third_party_extra_egress_allowlist_enforced
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The EX8 static deny-by-default two-directional egress proof under `uid_map: None` is unchanged by the ambient raise — allowlisted host reachable, non-allowlisted host blocked.
+      status: passing
+    - test_name: verify_third_party_extra_dns_egress_allowlist_enforced
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The EX8b DNS-informed dynamic allow+deny proof under `uid_map: None` is unchanged by the ambient raise — the resolver's `nft add element` grant path still admits only the resolved allowlisted IP.
+      status: passing
+    - test_name: just test-rust-single verify_agent_domain_request_grants_egress
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: Re-runs EG0's deny→approve→grant→live-egress proof under `uid_map: None` (EG0 owns this test pointer); the ambient raise leaves ns-root behavior identical.
+      status: passing
+    - test_name: just test-rust-single e2e_domain_request_grants_egress_via_real_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG2b's real-agent request-domain → grant → reachable proof (EG2b owns this test pointer) after the ambient-capability change.
+      status: passing
+    - test_name: just test-rust-single e2e_domain_request_preamble_absent_when_disabled
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG2b's preamble-gating proof (EG2b owns this test pointer) after the ambient-capability change.
+      status: passing
+    - test_name: just test-rust-single e2e_domain_feature_inert_without_sandbox
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG2b's `--no-sandbox` inertness proof (EG2b owns this test pointer) after the ambient-capability change.
+      status: passing
+    - test_name: just test-rust-single e2e_domain_request_grants_egress_via_real_llm_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Re-runs EG3's real-agent E2E with the LLM host seeded into the base allowlist (EG3 owns this test pointer) after the ambient-capability change.
       status: passing
 
 *** Key Source Files

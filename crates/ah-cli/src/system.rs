@@ -12,10 +12,10 @@ use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
-const ENV_AGENTFS_BUMP_BACKING_DIR: &str = "AGENTFS_BUMP_BACKING_DIR";
+const ENV_AGENTHARBORFS_BUMP_BACKING_DIR: &str = "AGENTHARBORFS_BUMP_BACKING_DIR";
 
 /// Backstore selection for `create-fskit-image`. Mirrors
-/// [`agentfs::hdiutil::FskitBackstore`] for clap's value-enum derivation.
+/// [`agentharborfs::hdiutil::FskitBackstore`] for clap's value-enum derivation.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FskitBackstoreArg {
     /// Default kernel-offloaded path (used by the production FSKit mount).
@@ -37,7 +37,7 @@ pub enum SystemCommands {
     ///
     /// Equivalent to `mkfile -n <SIZE> <PATH>` plus, when `--backstore
     /// in-memory`, writing the magic marker that
-    /// [`agentfs::modes::FSKIT_INMEMORY_BACKSTORE_MARKER`] declares. Used by
+    /// [`agentharborfs::modes::FSKIT_INMEMORY_BACKSTORE_MARKER`] declares. Used by
     /// `scripts/create-test-filesystems.sh` to provision the persistent
     /// FSKit test mounts; safe for any caller that needs the same shape.
     CreateFskitImage {
@@ -111,13 +111,13 @@ pub enum SystemCommands {
         #[arg(long, default_value_t = 4096)]
         block_size: u64,
     },
-    /// Check whether this host can run AgentFS-FUSE in passthrough mode.
+    /// Check whether this host can run AgentHarborFS-FUSE in passthrough mode.
     ///
     /// FUSE passthrough lets the kernel route `read(2)`/`write(2)` for a
     /// FUSE-served file descriptor directly to a backing file, bypassing
     /// the userspace FUSE daemon for the hot I/O path.  It's the
     /// canonical fix for the cross-process read-after-write race that
-    /// has shown up as flaky `E0463: can't find crate` on the AgentFS
+    /// has shown up as flaky `E0463: can't find crate` on the AgentHarborFS
     /// bench.
     ///
     /// Prerequisites (Linux):
@@ -148,12 +148,12 @@ pub enum SystemCommands {
         #[arg(long)]
         force: bool,
     },
-    /// macOS-only: recover a WEDGED AgentFS FSKit stack via the privileged
+    /// macOS-only: recover a WEDGED AgentHarborFS FSKit stack via the privileged
     /// daemon — the escalation for the case `reset-fskitd` refuses (a live, but
     /// actually deadlocked/unkillable, `AgentHarborFS` mount). Kills the hung
-    /// `AgentFSKitExtension`, force-unmounts live mounts + detaches devices,
+    /// `AgentHarborFSKitExtension`, force-unmounts live mounts + detaches devices,
     /// then resets `fskitd`. No `sudo` needed (the daemon runs as root).
-    RecoverAgentfsWedge,
+    RecoverAgentHarborFsWedge,
 }
 
 impl SystemCommands {
@@ -182,7 +182,7 @@ impl SystemCommands {
             } => configure_fskit_backstore(mount_point, capacity_mb, block_size).await,
             SystemCommands::CheckFusePassthrough => check_fuse_passthrough().await,
             SystemCommands::ResetFskitd { force } => reset_fskitd(force).await,
-            SystemCommands::RecoverAgentfsWedge => recover_agentfs_wedge().await,
+            SystemCommands::RecoverAgentHarborFsWedge => recover_agentharborfs_wedge().await,
         }
     }
 }
@@ -218,18 +218,18 @@ async fn reset_fskitd(_force: bool) -> Result<()> {
     anyhow::bail!("ah system reset-fskitd is only supported on macOS");
 }
 
-/// Ask the privileged daemon to recover a wedged AgentFS FSKit stack (kill the
+/// Ask the privileged daemon to recover a wedged AgentHarborFS FSKit stack (kill the
 /// hung extension, force-unmount live mounts, reset fskitd). Prints the daemon's
 /// step summary. macOS-only.
 #[cfg(target_os = "macos")]
-async fn recover_agentfs_wedge() -> Result<()> {
+async fn recover_agentharborfs_wedge() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
 
     let client = DaemonClient::new();
     let outcome: std::result::Result<String, ah_fs_snapshots_daemon::client::DaemonError> =
-        tokio::task::spawn_blocking(move || client.recover_agentfs_wedge())
+        tokio::task::spawn_blocking(move || client.recover_agentharborfs_wedge())
             .await
-            .map_err(|e| anyhow::anyhow!("recover-agentfs-wedge task failed to join: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("recover-agentharborfs-wedge task failed to join: {e}"))?;
 
     match outcome {
         Ok(message) => {
@@ -237,14 +237,14 @@ async fn recover_agentfs_wedge() -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            anyhow::bail!("AgentFS wedge recovery failed: {err}");
+            anyhow::bail!("AgentHarborFS wedge recovery failed: {err}");
         }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn recover_agentfs_wedge() -> Result<()> {
-    anyhow::bail!("ah system recover-agentfs-wedge is only supported on macOS");
+async fn recover_agentharborfs_wedge() -> Result<()> {
+    anyhow::bail!("ah system recover-agentharborfs-wedge is only supported on macOS");
 }
 
 /// Result of one prerequisite check.  `ok` is true when the check passed
@@ -290,9 +290,11 @@ async fn check_fuse_passthrough() -> Result<()> {
              `Passthrough capability negotiated with kernel`:"
         );
         println!(
-            "    cat \"$(target/release/ah-fs-snapshots-daemonctl print-log-dir)/../fuse-runtime/agentfs-fuse-host.log\""
+            "    cat \"$(target/release/ah-fs-snapshots-daemonctl print-log-dir)/../fuse-runtime/agentharborfs-fuse-host.log\""
         );
-        println!("(Set `AGENTFS_FUSE_PASSTHROUGH=0` to disable as a kill switch for ad-hoc runs.)");
+        println!(
+            "(Set `AGENTHARBORFS_FUSE_PASSTHROUGH=0` to disable as a kill switch for ad-hoc runs.)"
+        );
         Ok(())
     } else {
         println!();
@@ -307,7 +309,7 @@ async fn check_fuse_passthrough() -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 async fn check_fuse_passthrough() -> Result<()> {
     println!("FUSE passthrough is a Linux-only kernel feature (≥ 6.9).");
-    println!("On macOS, AgentFS uses FSKit instead; on Windows, WinFsp.");
+    println!("On macOS, AgentHarborFS uses FSKit instead; on Windows, WinFsp.");
     Ok(())
 }
 
@@ -462,17 +464,17 @@ fn check_cap_sys_admin_hint() -> CheckResult {
 async fn enable_extensions() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        if !agentfs::modes::is_macos_15_4_or_later() {
+        if !agentharborfs::modes::is_macos_15_4_or_later() {
             println!("FSKit extensions require macOS 15.4 or later. Skipping.");
             return Ok(());
         }
 
-        match agentfs::modes::enable_fskit_extension() {
+        match agentharborfs::modes::enable_fskit_extension() {
             Ok(true) => {
                 println!("FSKit extension enabled successfully.");
                 // Give fskit_agent a moment to process the SIGHUP
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if agentfs::modes::is_fskit_extension_active() {
+                if agentharborfs::modes::is_fskit_extension_active() {
                     println!("Extension is now active.");
                 } else {
                     println!(
@@ -482,7 +484,7 @@ async fn enable_extensions() -> Result<()> {
             }
             Ok(false) => {
                 println!("FSKit extension was already enabled.");
-                if agentfs::modes::is_fskit_extension_active() {
+                if agentharborfs::modes::is_fskit_extension_active() {
                     println!("Extension is active.");
                 } else {
                     println!(
@@ -511,7 +513,7 @@ async fn create_fskit_image(
     capacity_mb: u32,
     backstore: FskitBackstoreArg,
 ) -> Result<()> {
-    use agentfs::hdiutil::{
+    use agentharborfs::hdiutil::{
         FskitBackstore, create_backing_image_for_backstore, write_fskit_inmemory_marker,
     };
 
@@ -570,7 +572,7 @@ async fn create_fskit_image(
 }
 
 /// Filesystem type expected by `mount -F`. Mirrors `FSKIT_FS_TYPE` in
-/// `crates/agentfs/src/modes/fskit.rs` and `FSShortName` in the extension
+/// `crates/agentharborfs/src/modes/fskit.rs` and `FSShortName` in the extension
 /// `Info.plist`.
 #[cfg(target_os = "macos")]
 const FSKIT_FS_TYPE: &str = "AgentHarborFS";
@@ -581,7 +583,7 @@ async fn mount_fskit_image(
     mount_point: PathBuf,
     device_file: Option<PathBuf>,
 ) -> Result<()> {
-    use agentfs::hdiutil::{attach_raw_device, detach_device};
+    use agentharborfs::hdiutil::{attach_raw_device, detach_device};
 
     if !image.exists() {
         anyhow::bail!("FSKit backing image not found: {}", image.display());
@@ -643,7 +645,7 @@ async fn unmount_fskit(
     device_file: Option<PathBuf>,
     remove_image: Option<PathBuf>,
 ) -> Result<()> {
-    use agentfs::hdiutil::detach_device;
+    use agentharborfs::hdiutil::detach_device;
 
     // 1. Unmount CLEANLY if mounted. Never force-unmount an FSKit mount: a
     //    forced unmount (`umount -f` / `diskutil unmount force`) does not tear
@@ -725,7 +727,7 @@ async fn configure_fskit_backstore(
         "capacity": capacity_bytes,
         "block_size": block_size,
     });
-    if let Ok(backing_dir) = std::env::var(ENV_AGENTFS_BUMP_BACKING_DIR) {
+    if let Ok(backing_dir) = std::env::var(ENV_AGENTHARBORFS_BUMP_BACKING_DIR) {
         if !backing_dir.is_empty() {
             payload["backing_dir"] = serde_json::Value::String(backing_dir);
         }

@@ -45,7 +45,7 @@ impl TestLog {
 #[tokio::test]
 async fn fixture_asr_contract_returns_structured_transcript() {
     let mut log = TestLog::new("fixture_asr_contract_returns_structured_transcript");
-    let backend = FixtureAsrBackend::with_default_text("Run AgentFS tests")
+    let backend = FixtureAsrBackend::with_default_text("Run AgentHarborFS tests")
         .with_fixture_transcript("task-memo", "Create an ACP bridge task");
     assert_asr_contract(&backend, &mut log).await;
     assert_streaming_asr_contract(&backend, &mut log).await;
@@ -248,11 +248,11 @@ async fn assert_tts_contract(backend: &dyn TtsBackend, log: &mut TestLog) {
     assert!(!capabilities.requires_model);
 
     let first = backend
-        .synthesize("Create an AgentFS task", TtsOptions::default())
+        .synthesize("Create an AgentHarborFS task", TtsOptions::default())
         .await
         .expect("fixture TTS synthesizes text");
     let second = backend
-        .synthesize("Create an AgentFS task", TtsOptions::default())
+        .synthesize("Create an AgentHarborFS task", TtsOptions::default())
         .await
         .expect("fixture TTS synthesizes deterministically");
     let (samples, sample_rate) =

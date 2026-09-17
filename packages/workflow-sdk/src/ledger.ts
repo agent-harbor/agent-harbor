@@ -22,11 +22,14 @@
 
 import {
   MIN_CLEAN_INDEPENDENT_REVIEWERS,
+  MIN_ROUNDS_WITH_FINDINGS,
   MIN_SURVIVED_RE_REVIEWS,
+  meetsFindingsHistoryFloor,
   roundCountsAsSurvivedReReview,
+  roundRecordedAFinding,
 } from './generated/convergence.js';
 
-export { MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_SURVIVED_RE_REVIEWS };
+export { MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS };
 
 /** The three refinement domains that share this ledger machinery. */
 export type RefinementDomain = 'spec' | 'research' | 'plan';
@@ -131,12 +134,22 @@ export interface RefinementLedger {
   subsystems: LedgerSubsystem[];
 }
 
-/** The four signals the normative convergence gate is evaluated against. */
+/** The signals the normative convergence gate is evaluated against. */
 export interface ConvergenceSignals {
   cleanIndependentReviewers: number;
   contradictionsIntroduced: number;
   frameChallengeOpenCount: number;
   survivedReReviews: number;
+  /**
+   * How many rounds in the subsystem's WHOLE history recorded a new must-fix
+   * finding.
+   *
+   * The only signal here that is not a property of the latest round or of the
+   * streak behind it, and the only one an INERT campaign cannot manufacture:
+   * every other number above is at its most convergent when nothing was found.
+   * See `Spec-Writing.md` §"Convergence, defined" clause 5.
+   */
+  roundsWithFindings: number;
 }
 
 function orgProperty(section: string, key: string): string | undefined {
@@ -252,6 +265,11 @@ export function parseRefinementLedger(content: string): RefinementLedger {
  * A round that surfaced new must-fix findings resets both reviewer-cleanliness
  * and the survived-re-review streak to zero: "the reviewer had less to say" is
  * not progress, a clean round is.
+ *
+ * `roundsWithFindings` runs the other way, and deliberately: it is the only
+ * signal a dirty round INCREASES, and it is counted over the whole history
+ * rather than the tail, because clause 5 asks whether this pipeline has ever
+ * produced a finding — not whether it produced one recently.
  */
 export function convergenceSignals(subsystem: LedgerSubsystem): ConvergenceSignals | undefined {
   const latest = subsystem.rounds.at(-1);
@@ -271,6 +289,9 @@ export function convergenceSignals(subsystem: LedgerSubsystem): ConvergenceSigna
     contradictionsIntroduced: latest.contradictionsIntroduced,
     frameChallengeOpenCount: latest.frameChallengeOpenCount,
     survivedReReviews: survived,
+    roundsWithFindings: subsystem.rounds.filter(round =>
+      roundRecordedAFinding(round.newMustFixCount),
+    ).length,
   };
 }
 
@@ -299,8 +320,19 @@ function countsAsSurvivedReReview(round: LedgerRound): boolean {
 /**
  * The normative convergence gate (`Spec-Writing.md` §"Convergence gate"):
  * ≥2 independent reviewers found no new must-fix gap, the latest round
- * introduced no contradictions, the frame-challenge lens is empty, and the
- * subsystem has survived ≥2 independent re-reviews.
+ * introduced no contradictions, the frame-challenge lens is empty, the
+ * subsystem has survived ≥2 independent re-reviews, and at least one round in
+ * its history recorded a finding.
+ *
+ * The last condition is the INERTNESS floor, and it is the only one of the five
+ * that a campaign which reviewed diligently and found nothing does not already
+ * satisfy. The other four all read the clean end of a round, so a pipeline whose
+ * triage accepts nothing — and whose apply step, guarded by "are there
+ * findings?", therefore never runs — walks straight through them: no findings,
+ * no contradictions, no open challenges, a full clean streak, `:status:
+ * completed`, and not one document changed. Convergence is "the reviewers find
+ * nothing new AFTER rounds that found things"; without this floor the "after"
+ * is unenforced and the gate certifies silence it never interpreted.
  */
 export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
   const signals = convergenceSignals(subsystem);
@@ -309,7 +341,8 @@ export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
     signals.cleanIndependentReviewers >= MIN_CLEAN_INDEPENDENT_REVIEWERS &&
     signals.contradictionsIntroduced === 0 &&
     signals.frameChallengeOpenCount === 0 &&
-    signals.survivedReReviews >= MIN_SURVIVED_RE_REVIEWS
+    signals.survivedReReviews >= MIN_SURVIVED_RE_REVIEWS &&
+    meetsFindingsHistoryFloor(signals.roundsWithFindings)
   );
 }
 
@@ -342,6 +375,20 @@ export function convergenceShortfall(signals: ConvergenceSignals): string[] {
   }
   if (signals.survivedReReviews < MIN_SURVIVED_RE_REVIEWS) {
     lines.push(`survived re-reviews: ${signals.survivedReReviews}/${MIN_SURVIVED_RE_REVIEWS}`);
+  }
+  if (!meetsFindingsHistoryFloor(signals.roundsWithFindings)) {
+    // Phrased as the DIAGNOSIS rather than as a counter, because this shortfall
+    // is the only one an operator cannot act on by running more rounds. Every
+    // other line above says "not yet"; this one says "something upstream is not
+    // working", and an operator who reads it as "keep going" will keep going
+    // forever. The reviewers, the triage and the apply step are named because
+    // they are the three places the finding can be lost.
+    lines.push(
+      `rounds that found anything: ${signals.roundsWithFindings}/${MIN_ROUNDS_WITH_FINDINGS} — ` +
+        'no round has ever recorded a must-fix finding, so this campaign has not shown ' +
+        'that its reviewers, its triage or its apply step work at all. More rounds will ' +
+        'not clear this; check the review output and the triage verdicts for this bundle.',
+    );
   }
   return lines;
 }

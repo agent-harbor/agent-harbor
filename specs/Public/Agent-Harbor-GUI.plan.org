@@ -31,17 +31,17 @@
     - [X] Maximum 3 restart attempts before showing persistent error
 
 *** Verification
-    - test_name: should not restart if crash occurs within stability threshold
+    - test_name: Early crash behavior (within stability threshold)
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies early crash (within 10s) does not trigger auto-restart
       status: passing
 
-    - test_name: should restart with backoff if crash occurs after stability threshold
+    - test_name: Stable operation crash behavior (after stability threshold)
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies stable crash (after 10s) triggers restart with backoff
       status: passing
 
-    - test_name: should stop restarting after max attempts
+    - test_name: should stop restarting after 3 attempts
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies restart stops after 3 attempts
       status: passing
@@ -65,12 +65,12 @@
     - [X] Renderer to Main: webui-status-request handler
 
 *** Verification
-    - test_name: should return ready status when process running with port
+    - test_name: should return ready when process is running with port
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies getWebuiStatus returns correct status
       status: passing
 
-    - test_name: should return restarting status when restart is scheduled
+    - test_name: should return restarting when restart is scheduled
       file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
       description: Verifies restart state is reflected in status
       status: passing
@@ -92,25 +92,34 @@
 
 *** Deliverables
     - [X] webui.autoStart (boolean, default: true)
-    - [X] webui.port (number or null, default: null)
+    - [X] webui.port (number or null, default: null) — RETIRED/SUPERSEDED: the key was
+      removed. Port discovery is handled entirely by ~ah webui~, which writes the chosen
+      port to a PID file that the Electron main process reads. Evidence: =WebuiConfig= in
+      =electron-app/src/main/config.ts= has no =port= member, the module header there
+      states the supersession, and the =webui.*= settings table in
+      [[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] (§Configuration) no longer lists a
+      port key.
     - [X] webui.startupTimeout (number, default: 10000)
     - [X] webui.restartOnCrash (boolean, default: true)
     - [X] webui.maxRestartAttempts (number, default: 3)
 
 *** Verification
-    - test_name: should return default config when store is empty
+    - test_name: Default values
       file: electron-app/src/main/__tests__/config.test.ts
       description: Verifies default values match spec
       status: passing
 
-    - test_name: should use configured port if set
-      file: electron-app/src/main/__tests__/config.test.ts
-      description: Verifies fixed port configuration is used
-      status: passing
+    NOTE: the former entry "should use configured port if set" is RETIRED along with the
+    ~webui.port~ deliverable above. No such test exists any more; the header of
+    =electron-app/src/main/__tests__/config.test.ts= records why verbatim — "Port
+    configuration has been removed. Port discovery is now handled entirely by `ah webui`
+    which writes the chosen port to a PID file." Port selection is therefore verified on
+    the ~ah webui~ side (PID-file discovery), not by the Electron config module.
 
 *** Implementation Details
     Created config.ts module using electron-store with typed schema. Subprocess
-    management reads config values for timeouts, restart behavior, and port selection.
+    management reads config values for timeouts and restart behavior. Port selection is
+    NOT configured here — ~ah webui~ picks the port and publishes it via the PID file.
 
 *** Key Source Files
     - electron-app/src/main/config.ts - Configuration management
@@ -128,12 +137,12 @@
     - [X] Route URLs to appropriate WebUI pages via navigation
 
 *** Verification
-    - test_name: should parse valid task URL
+    - test_name: parseAgentHarborUrl - valid URLs
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
       description: Verifies agent-harbor://task/id URLs are parsed correctly
       status: passing
 
-    - test_name: should reject invalid task IDs
+    - test_name: invalid task IDs
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
       description: Verifies task ID validation (6-128 chars, alphanumeric/dash/underscore)
       status: passing
@@ -164,12 +173,12 @@
     - [X] Click to show/focus main window
 
 *** Verification
-    - test_name: should create tray with default ready status
+    - test_name: should create tray with default status (stopped)
       file: electron-app/src/main/__tests__/tray.test.ts
       description: Verifies tray creation and initial state
       status: passing
 
-    - test_name: should update icon when status changes
+    - test_name: Status Updates
       file: electron-app/src/main/__tests__/tray.test.ts
       description: Verifies status icon updates
       status: passing
@@ -194,12 +203,12 @@
     - [X] Notify on task completion via IPC from WebUI
 
 *** Verification
-    - test_name: should create notification with correct options
+    - test_name: Basic Notification Creation
       file: electron-app/src/main/__tests__/notifications.test.ts
       description: Verifies notification creation
       status: passing
 
-    - test_name: should show crash notification with restart info
+    - test_name: WebUI Crash Notification
       file: electron-app/src/main/__tests__/notifications.test.ts
       description: Verifies crash notification content
       status: passing
@@ -224,12 +233,12 @@
     - [X] Handle conflicts gracefully (warn if shortcut already registered)
 
 *** Verification
-    - test_name: should register shortcuts with default config
+    - test_name: should register all shortcuts successfully with default config
       file: electron-app/src/main/__tests__/shortcuts.test.ts
       description: Verifies shortcut registration
       status: passing
 
-    - test_name: should handle registration conflicts gracefully
+    - test_name: Conflict Handling
       file: electron-app/src/main/__tests__/shortcuts.test.ts
       description: Verifies conflict handling logs warning
       status: passing
@@ -264,17 +273,17 @@
 
 *** Verification
     - test_name: should find available port starting from default
-      file: crates/ah-cli/src/webui.rs (unit tests)
+      file: crates/ah-cli/src/webui.rs
       description: Verifies port discovery increments until free port found
       status: pending
 
     - test_name: should write PID file after binding
-      file: crates/ah-cli/src/webui.rs (unit tests)
+      file: crates/ah-cli/src/webui.rs
       description: Verifies PID file is created with correct format
       status: pending
 
     - test_name: should clean up PID file on shutdown
-      file: crates/ah-cli/src/webui.rs (unit tests)
+      file: crates/ah-cli/src/webui.rs
       description: Verifies PID file removed on SIGTERM/SIGINT
       status: pending
 

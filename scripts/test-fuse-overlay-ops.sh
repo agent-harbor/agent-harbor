@@ -9,7 +9,7 @@ LOG_ROOT="$REPO_ROOT/logs"
 TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-overlay-ops-$TS"
 LOG_FILE="$RUN_DIR/overlay.log"
-MOUNTPOINT="${1:-/tmp/agentfs-overlay-ops}"
+MOUNTPOINT="${1:-/tmp/agentharborfs-overlay-ops}"
 LOWER_DIR="$RUN_DIR/lower"
 UPPER_DIR="$RUN_DIR/upper"
 WORK_SUBDIR="workspace"
@@ -94,15 +94,15 @@ cat >"$CONFIG_PATH" <<JSON
   }
 }
 JSON
-log "Building agentfs-fuse-host (with fuse feature) ..."
+log "Building agentharborfs-fuse-host (with fuse feature) ..."
 (
   cd "$REPO_ROOT"
-  cargo build -p agentfs-fuse-host --features fuse
+  cargo build -p agentharborfs-fuse-host --features fuse
 ) >>"$LOG_FILE" 2>&1
 cleanup
 mkdir -p "$MOUNTPOINT"
 log "Mounting overlay test target"
-AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$CONFIG_PATH" "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
+AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_CONFIG="$CONFIG_PATH" "$SCRIPT_DIR/mount-fuse.sh" "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
 wait_state "$MOUNTPOINT" mounted
 run_root() {
   log "[root] $1"

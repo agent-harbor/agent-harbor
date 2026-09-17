@@ -114,6 +114,76 @@ Design choices and rationale
 - Discovery is best‑effort: Not all backends have robust enumeration APIs. We expose list methods with minimal filters and rely on higher layers to track handles/titles.
 - Sync Result API: Keeps CLI/TUI code straightforward. Implementations internally enforce timeouts and non‑blocking behavior.
 
+### Pane output delivery (normative)
+
+A pane delivers **everything its child wrote**, including the bytes written
+immediately before the child exited. This is the contract every caller composing
+from the `AhPane` building block is entitled to assume, and it holds **regardless
+of when the pane's owner gets around to reading.** An owner that is busy laying
+out another frame, blocked on an editor's redraw, or simply polling for the
+child's exit status without reading must not lose output by being slow. Output
+retention is bounded by the pane's own drain, never by a wall clock.
+
+That last sentence is the whole requirement, and on Darwin it is not what a
+straightforward PTY implementation gives you.
+
+**Why the guarantee needs implementing.** A BSD tty runs its teardown on the
+**last slave** reference, not on the master: `ttylclose` calls `ttywflush`, which
+waits for the master to consume the output still queued on the line discipline,
+and if that wait does not succeed it falls back to `ttyflush(FREAD | FWRITE)` and
+discards it. Measured on macOS 26.5 (Darwin 25.5), a parent that does not read gets
+roughly one second of grace before the child's final output is gone. Linux does
+not behave this way — bytes already queued stay readable on the master until the
+**master** closes — so a pane that spawns a child with the three stdio handles as
+its only slave references is correct on Linux and silently lossy on macOS, which
+is exactly how a short-lived command (`printf foo`, an editor restoring the
+screen on its way out) loses its last frame in a pane whose owner happened to be
+busy for a second. See the XNU sources for `ttywflush` / `ttywait` / `ttylclose`
+in [`bsd/kern/tty.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/tty.c)
+and the pty slave close in
+[`bsd/kern/tty_ptmx.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/tty_ptmx.c).
+
+**How a pane keeps it.** The pane retains a **parent-side duplicate of the PTY
+slave**, taken at spawn before the stdio copies are surrendered to the child and
+marked close-on-exec so it cannot be inherited into an unrelated process and hold
+the PTY open somewhere the pane can never observe. The child's exit is then no
+longer the tty's last close, the timed flush never arms, and the queued bytes
+wait for the pane indefinitely instead of for one second.
+
+Retaining that reference is what creates the rest of the contract, because it
+inverts the dependency: the child can no longer **finish** exiting until the
+master drains. A `printf` that has written its bytes parks in the exiting state
+until somebody reads them. Therefore:
+
+- **Polling the child's status also drains the master.** A poll that did not read
+  could never observe the exit it was polling for — its own silence prevents it.
+  The drain is bounded per poll so a chatty child cannot hold the render loop
+  hostage; progress, not completion, is what the exiting child needs, and an
+  explicit read still drains without a cap.
+- **Output is reported exactly once.** Bytes a status poll had to consume on the
+  pane's behalf are handed to the next read, because callers use the byte count
+  as the "this pane changed, repaint it" signal and it must not matter which path
+  happened to read first.
+- **The retained slave is released as soon as draining is provably finished** —
+  the child reaped and the master with nothing queued, at which point no further
+  bytes can ever appear. Releasing it lets the master finally report EOF, which
+  is what lets the pane be retired. Holding it past that point would trade lost
+  output for a pane that never closes and a descriptor that never returns, so
+  every teardown route releases it too: kill, retirement, and the EOF/EIO read
+  paths alike. A pane dropped without ever being read must not leave its child
+  occupying a process slot.
+- **Retirement is the reader's decision, not the poller's.** A status poll that
+  encounters the master's close does not act on it. Retiring the pane in the same
+  breath that reports the exit would leave no interval in which an owner could
+  notice the exit, render a final frame, and only then let the pane go. An exited
+  pane instead stays available for a short bounded grace after its exit is
+  observed, and is retired once it has drained or that grace elapses.
+
+The behaviour under test is the stalled owner specifically: a pane whose child
+writes and exits while the owner does nothing at all for longer than the kernel's
+flush timer, and which is only read afterwards. A pane that is drained promptly
+passes whether or not any of this exists.
+
 ### High‑Level AH Adapter (in `ah-mux` monolith)
 
 An AH‑specific adapter provides:

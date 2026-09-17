@@ -764,16 +764,16 @@
       file: specs/Public/ACP.md
 
 *** Verification
-    - name: Existing tests still pass
+    - test_name: Existing tests still pass
       description: M2 tests pass without changes (env var still works via clap)
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/
 
-    - name: No env var checks in library code
+    - test_name: No env var checks in library code
       description: grep confirms no std::env::var("AH_TASK_MANAGER_SOCKET") in crates/ah-agents
       status: pending
 
-    - name: CLI --help shows option
+    - test_name: CLI --help shows option
       description: ah agent start --help shows --task-manager-socket option
       status: pending
 
@@ -1102,7 +1102,7 @@
     - test_name: test_goose_local_builds
       description: goose-local binary builds successfully via nix
       status: pending
-      file: Justfile (just build-goose-local)
+      file: Justfile
 
     - test_name: test_goose_acp_simple_text
       description: goose-local runs simple_text scenario via AcpClientHarness

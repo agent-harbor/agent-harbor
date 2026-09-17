@@ -75,18 +75,22 @@
     - test_name: notification_routes_crud_round_trip
       description: POST a NotificationRoute with all field types populated; GET it back and assert byte-equality; PATCH a field and assert the change; DELETE and assert 404 on subsequent GET.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
 
     - test_name: notification_routes_tenant_scoped
       description: Two tenants each create routes; GET from tenant A's auth context returns only A's routes; PATCH/DELETE attempts on B's route returns 403.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
 
     - test_name: notification_routes_serde_round_trip_all_kinds
       description: Unit test serializes/deserializes a NotificationRoute with every NotificationKind variant in match_filter, every FanoutMode, FailoverChain present and absent; JSON round-trips through both the REST surface and the DB BLOB columns.  (Original spec called for postcard for BLOBs; deferred to JSON because postcard can't encode adjacently-tagged enums or `serde_json::Value` fields; see `crates/ah-notification-routing/src/store.rs`.)
       status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
 
     - test_name: notification_routes_validation_errors
       description: POST with invalid sink_kind value returns 400 with structured error; POST with missing required fields returns 400.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/Cargo.toml (new)
@@ -140,18 +144,22 @@
     - test_name: webui_inbox_publish_and_list
       description: POST a NotificationPayload via /api/v1/notifications; GET /api/v1/notifications?recipient_user=X returns it; state is delivered.
       status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
 
     - test_name: webui_inbox_acknowledge_state_machine
       description: POST acknowledge transitions notification to completed, delivery to acknowledged; subsequent GET shows updated states.
       status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
 
     - test_name: webui_inbox_default_routing_when_no_routes
       description: With zero routes configured for the user, publishing a notification still lands in their webui inbox (built-in default).
       status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
 
     - test_name: notification_listing_filters
       description: Notifications created across multiple kinds + states; filtered queries return only the matching subset.
       status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sink.rs (new)
@@ -203,26 +211,32 @@
     - test_name: route_precedence_user_overrides_tenant
       description: Tenant route says all DraftApproval → email; user route says all DraftApproval → webui_inbox; user's notifications deliver to webui_inbox only.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
 
     - test_name: route_precedence_delegated_agent_overrides_user
       description: DelegatedAgent-scoped route for kind=DraftApproval; user-scoped route for kind=DraftApproval; notifications from that delegated agent follow the DA route, not the user route.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
 
     - test_name: builtin_critical_fans_out
       description: With no user/tenant routes, an urgency=Critical notification fans out to webui_inbox + presence_aware (resolves to webui_inbox when no presence info).
       status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
 
     - test_name: match_filter_urgency_min
       description: Route with urgency_min=High matches High and Critical notifications; not Low or Medium.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
 
     - test_name: fanout_all_matching
       description: Multiple matching routes with AllMatching FanoutMode all fire; multiple Deliveries created.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
 
     - test_name: route_time_of_day_filter
       description: Route with time_of_day=08:00-22:00 only fires within window; outside window, falls through to lower-priority route.
       status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/src/resolver.rs (new)
@@ -278,14 +292,17 @@
     - test_name: chat_session_sink_injects_message
       description: Publish a notification routed to chat_session; the user's active manager-agent session receives an inbound message containing the notification payload.
       status: passing
+      file: crates/ah-rest-server/tests/notification_chat_session_sink.rs
 
     - test_name: chat_session_sink_fallback_when_no_active_session
       description: User has no active session; chat_session sink returns NotAvailable; router falls through to next sink in chain; delivery state reflects this.
       status: passing
+      file: crates/ah-rest-server/tests/notification_chat_session_sink.rs
 
     - test_name: chat_session_sink_renders_draft_approval
       description: A DraftApproval notification injected via chat_session includes the draft body, target context, and a hint to respond with approve/reject/edit.
       status: passing
+      file: crates/ah-rest-server/tests/notification_chat_session_sink.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sinks/chat_session.rs (new)
@@ -356,14 +373,17 @@
     - test_name: email_sink_delivers_to_mailpit
       description: Publish a notification routed to email_sink; assert the test dispatch records exactly one send with expected subject, recipient, body; the delivery row carries `email` as `sink_id`, state `delivered`, and `external_ref` set to the assigned Message-ID.  Mailpit was NOT available in the implementation environment; the test exercises the same render + dispatch path via TestEmailDispatch (the production dispatch impl that talks to Mailpit's SMTP listener lands as a follow-up; see the honesty note in `src/sinks/email_dispatch.rs`).
       status: passing
+      file: crates/ah-rest-server/tests/notification_email_sink.rs
 
     - test_name: email_sink_threading_via_correlation_id
       description: Two notifications with the same correlation_id deliver as two emails; assert the second's `in_reply_to` and `references` headers point at the first's assigned Message-ID; both carry the same correlation_id + tenant.
       status: passing
+      file: crates/ah-rest-server/tests/notification_email_sink.rs
 
     - test_name: email_sink_failure_triggers_next_sink
       description: Configure the email dispatch to return `Rejected("unreachable smtp host: stub.invalid")` on send.  Under AllMatching fanout with a `webui_inbox` fallback route, the email delivery is recorded as `failed` with the error in `last_error`, the webui_inbox delivery succeeds, and the parent notification is `completed`.
       status: passing
+      file: crates/ah-rest-server/tests/notification_email_sink.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sinks/email.rs (new)
@@ -417,22 +437,27 @@
     - test_name: publish_and_await_resolves_on_respond
       description: Source publishes with expect_response=true via publish_and_await; another caller POSTs /respond with the typed payload; the awaiter receives the response.
       status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
 
     - test_name: response_supersedes_sibling_deliveries
       description: Notification fanned out to two sinks; first responds; sibling delivery transitions to Superseded; Sink::retract is called on the sibling.
       status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
 
     - test_name: ttl_expiry_cancels_await
       description: Publish a notification with expires_in_secs=2; no response arrives; after 2s the await rejects with TimeoutError and notification state is Expired.
       status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
 
     - test_name: response_payload_schema_validation
       description: A notification with response_schema requiring {code: string}; POST /respond with missing 'code' returns 400; valid payload accepted.
       status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
 
     - test_name: reassign_routes_to_new_recipient
       description: Notification reassigned to a different user re-evaluates routes; new deliveries land per the new recipient's routes.
       status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/src/state_machine.rs (new)
@@ -470,22 +495,27 @@
     - test_name: webhook_sink_posts_with_hmac
       description: Publish notification routed to webhook_sink configured against a wiremock server; received request includes JSON Notification body and valid X-AH-Signature header; verification of HMAC succeeds.
       status: passing
+      file: crates/ah-rest-server/tests/notification_webhook_sink.rs
 
     - test_name: webhook_sink_retries_on_5xx
       description: wiremock returns 503 twice then 200; webhook sink retries with exponential backoff and succeeds on third attempt.
       status: passing
+      file: crates/ah-rest-server/tests/notification_webhook_sink.rs
 
     - test_name: webhook_sink_response_body_resolves_await
       description: webhook sink's response body contains valid ResponsePayload JSON; expect_response=true publish_and_await resolves with that payload.
       status: passing
+      file: crates/ah-rest-server/tests/notification_webhook_sink.rs
 
     - test_name: sms_sink_delivers_via_provider
       description: Publish notification routed to sms_sink with TestSmsProvider; provider's send method is called with the truncated body and the URL.
       status: passing
+      file: crates/ah-rest-server/tests/notification_sms_sink.rs
 
     - test_name: sms_sink_body_truncation
       description: Notification with a 1000-char body delivered via sms_sink with max_body_chars=320 truncates to 320 chars + URL suffix.
       status: passing
+      file: crates/ah-rest-server/tests/notification_sms_sink.rs
 
 *** Key Source Files
     - crates/ah-notification-routing/src/sinks/webhook.rs (new)

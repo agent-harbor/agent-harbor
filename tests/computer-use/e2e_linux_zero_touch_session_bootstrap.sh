@@ -4,151 +4,303 @@
 #
 # e2e_linux_zero_touch_session_bootstrap
 # ---------------------------------------
-# Integration test for M0.b: Start a nested sway compositor, a private AT-SPI
-# bus, and verify the desktop automation substrate is functional.
-#
-# This test requires the Nix-managed Linux computer-use dev environment.
-# Missing runtime dependencies are test failures: they indicate the flake no
-# longer provisions the substrate expected by end users and review agents.
+# Black-box integration test for the production Linux desktop lifecycle. The
+# CLI must create the private D-Bus and Wayland substrate, launch a real GTK
+# fixture into it, expose that fixture through the managed AT-SPI WebDriver,
+# and remove every owned process and socket when the session is killed.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# Only run on Linux; this test is not meaningful on the macOS/Windows hosts.
+# This target is part of the Linux substrate suite. Other hosts exercise their
+# own platform-specific session creation tests.
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "SKIP: This test only runs on Linux"
   exit 0
 fi
 
-# Check prerequisites
-for cmd in curl dbus-daemon jq selenium-webdriver-at-spi-run sway; do
-  if ! command -v "$cmd" &>/dev/null; then
-    echo "FAIL: missing required Nix-managed command: $cmd"
-    exit 1
-  fi
-done
-
-if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-  XDG_RUNTIME_DIR="/run/user/$(id -u)"
-  if [[ ! -d "$XDG_RUNTIME_DIR" ]]; then
-    echo "FAIL: XDG_RUNTIME_DIR not available"
-    exit 1
-  fi
-  export XDG_RUNTIME_DIR
+POINTER_ROUNDTRIP=${AH_COMPUTER_USE_POINTER_ROUNDTRIP:-0}
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  LOG_ROOT="$REPO_ROOT/target/test-logs/computer-use-pointer-roundtrip"
+  SUCCESS_MESSAGE="Managed Sway pointer and semantic input roundtrip succeeded"
+else
+  LOG_ROOT="$REPO_ROOT/target/test-logs/computer-use-zero-touch"
+  SUCCESS_MESSAGE="Zero-touch production desktop session bootstrap and cleanup succeeded"
 fi
+mkdir -p "$LOG_ROOT"
+RUN_DIR=$(mktemp -d "$LOG_ROOT/run-XXXXXXXXXX")
+RUN_ID=${RUN_DIR##*/}
+LOG_FILE="$RUN_DIR/full.log"
+METADATA_DIR="$RUN_DIR/session-metadata"
+TEST_TMPDIR="$RUN_DIR/tmp"
+mkdir -p "$METADATA_DIR" "$TEST_TMPDIR"
+chmod 700 "$RUN_DIR" "$METADATA_DIR" "$TEST_TMPDIR"
+: >"$LOG_FILE"
 
-SWAY_CONFIG="$REPO_ROOT/nix/sway-headless.conf"
-if [[ ! -f "$SWAY_CONFIG" ]]; then
-  echo "FAIL: sway-headless.conf not found at $SWAY_CONFIG"
-  exit 1
-fi
+# Keep the normal test output small while retaining complete diagnostics.
+exec 3>&1 4>&2
+exec >>"$LOG_FILE" 2>&1
 
-# Track PIDs for cleanup
-SWAY_PID=""
-DBUS_PID=""
+AH=""
+SESSION_ID=""
+SESSION_ID_VALIDATED=0
+SESSION_HOST_PID=""
+SESSION_HOST_START_TIME=""
+SESSION_RUNTIME_DIR=""
+SESSION_RUNTIME_OWNED=0
 FIXTURE_PID=""
-WEBDRIVER_PID=""
+FIXTURE_START_TIME=""
+ARTIFACTS_DIR=""
+ARTIFACTS_DIR_OWNED=0
+TEST_SUCCEEDED=0
+FAILURE_MESSAGE="test exited before reporting success"
+
+fail() {
+  FAILURE_MESSAGE="$1"
+  printf 'FAIL: %s\n' "$FAILURE_MESSAGE"
+  exit 1
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing required Nix-managed command: $1"
+}
+
+wait_for_tree_match() {
+  local output=$1
+  local filter=$2
+
+  for _ in $(seq 1 40); do
+    "$AH" desktop tree --json --session "$SESSION_ID" >"$output" || return 1
+    if jq -e "$filter" "$output" >/dev/null; then
+      cat "$output"
+      return 0
+    fi
+    sleep 0.05
+  done
+  cat "$output"
+  return 1
+}
+
+process_group_members() {
+  local pgid=$1
+  ps -eo pid=,ppid=,pgid=,stat=,comm=,args= | awk -v pgid="$pgid" '$3 == pgid'
+}
+
+process_parent_pid() {
+  local pid=$1
+  local stat
+  local fields
+  local parent
+  [[ -r "/proc/$pid/stat" ]] || return 1
+  stat=$(<"/proc/$pid/stat") || return 1
+  # The command name is parenthesized and may contain spaces. Fields after its
+  # final `)` begin with state and parent PID.
+  fields=${stat##*) }
+  read -r _ parent _ <<<"$fields" || return 1
+  [[ "$parent" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$parent"
+}
+
+process_start_time() {
+  local pid=$1
+  local stat
+  local fields
+  local -a values
+  [[ -r "/proc/$pid/stat" ]] || return 1
+  stat=$(<"/proc/$pid/stat") || return 1
+  fields=${stat##*) }
+  read -r -a values <<<"$fields" || return 1
+  # /proc/<pid>/stat field 22 is index 19 after removing pid and comm.
+  [[ "${values[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${values[19]}"
+}
+
+process_identity_is_live() {
+  local pid=$1
+  local expected_start_time=$2
+  local actual_start_time
+  actual_start_time=$(process_start_time "$pid") || return 1
+  [[ "$actual_start_time" == "$expected_start_time" ]]
+}
+
+process_is_descendant_of() {
+  local current=$1
+  local ancestor=$2
+  local parent
+  local hops=0
+
+  while ((current > 1 && hops < 1024)); do
+    parent=$(process_parent_pid "$current") || return 1
+    [[ "$parent" == "$ancestor" ]] && return 0
+    [[ "$parent" == "$current" ]] && return 1
+    current=$parent
+    ((hops += 1))
+  done
+  return 1
+}
+
+wait_for_cleanup() {
+  local pgid=$1
+  local runtime_dir=$2
+  local metadata_file=$3
+
+  for _ in $(seq 1 100); do
+    if [[ -z "$(process_group_members "$pgid")" && ! -e "$runtime_dir" && ! -e "$metadata_file" ]]; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
+collect_process_logs() {
+  local child_log_dir="$RUN_DIR/child-logs"
+  local source
+  mkdir -p "$child_log_dir"
+
+  shopt -s nullglob
+  for source in \
+    "$TEST_TMPDIR/ah-desktop-lifecycle-logs/${SESSION_ID}.log" \
+    "$TEST_TMPDIR/ah-desktop-lifecycle-logs/ah-cu-${SESSION_HOST_PID}-"*.log; do
+    [[ -f "$source" ]] || continue
+    cp "$source" "$child_log_dir/$(basename "$source")"
+    printf '\n===== child log: %s =====\n' "$source"
+    cat "$source"
+  done
+  if ((ARTIFACTS_DIR_OWNED != 0)) && [[ -f "$ARTIFACTS_DIR/webdriver.log" ]]; then
+    source="$ARTIFACTS_DIR/webdriver.log"
+    cp "$source" "$child_log_dir/$(basename "$source")"
+    printf '\n===== child log: %s =====\n' "$source"
+    cat "$source"
+  fi
+  shopt -u nullglob
+}
 
 cleanup() {
-  echo "==> Cleaning up..."
-  [[ -n "$WEBDRIVER_PID" ]] && kill "$WEBDRIVER_PID" 2>/dev/null && wait "$WEBDRIVER_PID" 2>/dev/null || true
-  [[ -n "$FIXTURE_PID" ]] && kill "$FIXTURE_PID" 2>/dev/null && wait "$FIXTURE_PID" 2>/dev/null || true
-  [[ -n "$SWAY_PID" ]] && kill "$SWAY_PID" 2>/dev/null && wait "$SWAY_PID" 2>/dev/null || true
-  [[ -n "$DBUS_PID" ]] && kill "$DBUS_PID" 2>/dev/null && wait "$DBUS_PID" 2>/dev/null || true
+  local original_status=$?
+  local cleanup_failed=0
+  local owned_ids=""
+  local id
+  local -a sessions_to_kill=()
+
+  trap - EXIT INT TERM
+  set +e
+  printf '\n==> Cleaning up production desktop session\n'
+
+  # If session creation succeeded but stdout parsing did not, recover only
+  # sessions owned by this test process. Never use `session kill --all` here.
+  if [[ -n "$AH" && -x "$AH" ]]; then
+    owned_ids=$("$AH" desktop session list --json 2>/dev/null | jq -r --argjson owner "$$" \
+      '.sessions[] | select(.owner_pid == $owner) | .id' 2>/dev/null)
+  fi
+  mapfile -t sessions_to_kill < <({
+    ((SESSION_ID_VALIDATED != 0)) && printf '%s\n' "$SESSION_ID"
+    [[ -n "$owned_ids" ]] && printf '%s\n' "$owned_ids"
+  } | awk 'NF && !seen[$0]++')
+  for id in "${sessions_to_kill[@]}"; do
+    printf 'killing test-owned desktop session %s\n' "$id"
+    "$AH" desktop session kill "$id" || cleanup_failed=1
+  done
+
+  if ((SESSION_ID_VALIDATED != 0)); then
+    local post_kill_sessions
+    post_kill_sessions=$("$AH" desktop session list --json 2>&1) || cleanup_failed=1
+    printf '%s\n' "$post_kill_sessions"
+    if jq -e --arg id "$SESSION_ID" 'any(.sessions[]?; .id == $id)' \
+      <<<"$post_kill_sessions" >/dev/null 2>&1; then
+      printf 'desktop registry retained killed session %s\n' "$SESSION_ID"
+      cleanup_failed=1
+    fi
+    if "$AH" desktop session info "$SESSION_ID" --json >/dev/null 2>&1; then
+      printf 'desktop session info still resolved killed session %s\n' "$SESSION_ID"
+      cleanup_failed=1
+    fi
+  fi
+
+  if ((SESSION_RUNTIME_OWNED != 0)); then
+    if ! wait_for_cleanup \
+      "$SESSION_HOST_PID" \
+      "$SESSION_RUNTIME_DIR" \
+      "$METADATA_DIR/${SESSION_ID}.json"; then
+      printf 'production cleanup left resources behind:\n'
+      process_group_members "$SESSION_HOST_PID"
+      find "$SESSION_RUNTIME_DIR" -maxdepth 2 -printf '%y %p\n' 2>/dev/null
+      cleanup_failed=1
+
+      # The test must not leak resources even while reporting a product
+      # cleanup regression. This process group was created by this test.
+      kill -TERM -- "-$SESSION_HOST_PID" 2>/dev/null
+      sleep 0.2
+      kill -KILL -- "-$SESSION_HOST_PID" 2>/dev/null
+      rm -rf -- "$SESSION_RUNTIME_DIR"
+      ((SESSION_ID_VALIDATED != 0)) && rm -f -- "$METADATA_DIR/${SESSION_ID}.json"
+    fi
+  fi
+
+  collect_process_logs
+
+  if ((ARTIFACTS_DIR_OWNED != 0)) && [[ -e "$ARTIFACTS_DIR" ]]; then
+    rm -rf -- "$ARTIFACTS_DIR" || cleanup_failed=1
+  fi
+
+  if [[ -n "$FIXTURE_START_TIME" ]] &&
+    process_identity_is_live "$FIXTURE_PID" "$FIXTURE_START_TIME"; then
+    printf 'fixture process %s survived session cleanup\n' "$FIXTURE_PID"
+    kill -KILL "$FIXTURE_PID" 2>/dev/null
+    cleanup_failed=1
+  fi
+  if [[ -n "$SESSION_HOST_PID" && -n "$(process_group_members "$SESSION_HOST_PID")" ]]; then
+    printf 'desktop process group %s survived forced cleanup\n' "$SESSION_HOST_PID"
+    process_group_members "$SESSION_HOST_PID"
+    cleanup_failed=1
+  fi
+
+  if ((cleanup_failed != 0)); then
+    original_status=1
+    FAILURE_MESSAGE="production desktop session cleanup leaked owned resources"
+  fi
+  if ((TEST_SUCCEEDED == 0 && original_status == 0)); then
+    original_status=1
+  fi
+
+  local log_size
+  log_size=$(wc -c <"$LOG_FILE" | tr -d ' ')
+  if ((original_status == 0)); then
+    printf 'PASS: %s\n' "$SUCCESS_MESSAGE" >&3
+    printf 'log: %s (%s bytes)\n' "$LOG_FILE" "$log_size" >&3
+  else
+    printf 'e2e_linux_zero_touch_session_bootstrap failed\n' >&4
+    printf 'error: %s\n' "$FAILURE_MESSAGE" >&4
+    printf 'log: %s (%s bytes)\n' "$LOG_FILE" "$log_size" >&4
+  fi
+  exit "$original_status"
 }
+
+on_signal() {
+  FAILURE_MESSAGE="test interrupted by $1"
+  exit "$2"
+}
+
 trap cleanup EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
 
-# ---------------------------------------------------------------------------
-# 1. Start a private D-Bus session bus
-# ---------------------------------------------------------------------------
-echo "==> Starting private D-Bus session bus..."
-DBUS_ADDR=$(dbus-daemon --session --print-address --fork)
-if [[ -z "$DBUS_ADDR" ]]; then
-  echo "FAIL: dbus-daemon did not return an address"
-  exit 1
-fi
-export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
-echo "  DBUS_SESSION_BUS_ADDRESS=$DBUS_ADDR"
+printf 'run_id=%s\n' "$RUN_ID"
+printf 'repo_root=%s\n' "$REPO_ROOT"
+printf 'metadata_dir=%s\n' "$METADATA_DIR"
+printf 'tmpdir=%s\n' "$TEST_TMPDIR"
 
-# Extract PID from the address for cleanup (best effort)
-DBUS_PID=$(echo "$DBUS_ADDR" | grep -oP 'pid=\K[0-9]+' || true)
-
-# ---------------------------------------------------------------------------
-# 2. Start a nested sway compositor
-# ---------------------------------------------------------------------------
-echo "==> Starting nested sway compositor (headless)..."
-
-# Snapshot existing wayland sockets
-BEFORE_SOCKETS=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '.lock$' || true)
-
-SESSION_ID="ah-test-$$"
-export WLR_BACKENDS=headless
-export WLR_RENDERER=pixman
-export SWAYSOCK="$XDG_RUNTIME_DIR/${SESSION_ID}-ipc"
-
-sway -c "$SWAY_CONFIG" &
-SWAY_PID=$!
-echo "  sway PID=$SWAY_PID"
-
-# Wait for the new wayland socket to appear (up to 5 seconds)
-echo "==> Waiting for Wayland socket..."
-WAYLAND_SOCKET=""
-for i in $(seq 1 50); do
-  AFTER_SOCKETS=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '.lock$' || true)
-  NEW_SOCKET=$(comm -13 <(echo "$BEFORE_SOCKETS" | sort) <(echo "$AFTER_SOCKETS" | sort) | head -1)
-  if [[ -n "$NEW_SOCKET" ]]; then
-    WAYLAND_SOCKET=$(basename "$NEW_SOCKET")
-    break
-  fi
-  sleep 0.1
+for command in awk cargo cmp curl find jq ps python3 realpath rg selenium-webdriver-at-spi-run stat sway swaymsg; do
+  need "$command"
 done
-
-if [[ -z "$WAYLAND_SOCKET" ]]; then
-  # Fallback: check if wayland-0 exists
-  if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
-    WAYLAND_SOCKET="wayland-0"
-  else
-    echo "FAIL: No Wayland socket detected after 5 seconds"
-    exit 1
-  fi
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  need wlrctl
 fi
 
-export WAYLAND_DISPLAY="$WAYLAND_SOCKET"
-unset GTK_A11Y
-unset NO_AT_BRIDGE
-export XDG_DATA_DIRS="$(dirname "$(dirname "$(command -v at-spi-bus-launcher)")")/share:${XDG_DATA_DIRS:-}"
-echo "  WAYLAND_DISPLAY=$WAYLAND_SOCKET"
-
-# ---------------------------------------------------------------------------
-# 3. Verify the compositor is responding
-# ---------------------------------------------------------------------------
-echo "==> Verifying compositor is functional..."
-
-# swaymsg should work if sway is alive
-if command -v swaymsg &>/dev/null; then
-  if swaymsg -t get_outputs &>/dev/null; then
-    echo "  swaymsg get_outputs: OK"
-  else
-    echo "  swaymsg get_outputs: WARN (may need SWAYSOCK)"
-  fi
-fi
-
-# Verify the socket file exists and is a socket
-SOCKET_PATH="$XDG_RUNTIME_DIR/$WAYLAND_SOCKET"
-if [[ -S "$SOCKET_PATH" ]]; then
-  echo "  Socket $SOCKET_PATH: OK (is a socket)"
-else
-  echo "FAIL: $SOCKET_PATH is not a socket"
-  exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# 3b. Build the ah CLI (needed by later steps)
-# ---------------------------------------------------------------------------
-echo "==> Building ah CLI..."
-cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
+printf '\n==> Building the production ah CLI\n'
+cargo build -p ah-cli --quiet || fail "failed to build ah-cli"
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   if [[ "$CARGO_TARGET_DIR" = /* ]]; then
     TARGET_DIR="$CARGO_TARGET_DIR"
@@ -159,97 +311,291 @@ else
   TARGET_DIR="$REPO_ROOT/target"
 fi
 AH="$TARGET_DIR/debug/ah"
+[[ -x "$AH" ]] || fail "built ah CLI is not executable at $AH"
 
-# ---------------------------------------------------------------------------
-# 3c. Verify GTK fixture dependencies
-# ---------------------------------------------------------------------------
-echo "==> Checking GTK fixture dependencies..."
-if ! python3 -c "import gi; gi.require_version('Gtk', '4.0')" 2>/dev/null; then
-  echo "FAIL: python3 + PyGObject + GTK4 are not available for fixture"
-  exit 1
+# Isolate persisted desktop metadata while continuing to use the real global
+# session registry and process lifecycle implementation.
+export AH_DESKTOP_SESSION_METADATA_DIR="$METADATA_DIR"
+export TMPDIR="$TEST_TMPDIR"
+unset AH_DESKTOP_SESSION
+unset AH_DESKTOP_SESSION_BACKEND
+unset AH_DESKTOP_REUSE_HOST_DISPLAY
+unset AH_DESKTOP_REUSE_HOST_DBUS
+unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+unset GTK_A11Y NO_AT_BRIDGE
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then
+  EXPECTED_RUNTIME_BASE=$(realpath -e -- "$XDG_RUNTIME_DIR")
+else
+  EXPECTED_RUNTIME_BASE="/run/user/$(id -u)"
 fi
-echo "  GTK fixture dependencies available"
+[[ -d "$EXPECTED_RUNTIME_BASE" ]] ||
+  fail "no XDG runtime base is available for the managed compositor"
 
-# ---------------------------------------------------------------------------
-# 3d. Start the Linux AT-SPI WebDriver endpoint and assert tree reachability
-# ---------------------------------------------------------------------------
-echo "==> Starting AT-SPI WebDriver endpoint..."
-ARTIFACT_DIR="$REPO_ROOT/target/tmp/computer-use-zero-touch"
-mkdir -p "$ARTIFACT_DIR"
-APPIUM_ARTIFACT_OUTPUT_PATH="$ARTIFACT_DIR" \
-  TEST_WITH_KWIN_WAYLAND=0 \
-  TEST_WITH_VIDEO_RECORDER=0 \
-  selenium-webdriver-at-spi-run python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py" &
-WEBDRIVER_PID=$!
+CREATE_JSON="$RUN_DIR/session-create.json"
+INFO_JSON="$RUN_DIR/session-info.json"
+METADATA_JSON="$RUN_DIR/session-show.json"
+OUTPUTS_JSON="$RUN_DIR/sway-outputs.json"
+STATUS_JSON="$RUN_DIR/webdriver-status.json"
+DOCTOR_JSON="$RUN_DIR/doctor-managed-session.json"
+LAUNCH_JSON="$RUN_DIR/launch.json"
+TREE_JSON="$RUN_DIR/tree.json"
+SCREENSHOT_JSON="$RUN_DIR/screenshot-before-input.json"
+SCREENSHOT_PNG="$RUN_DIR/screenshot-before-input.png"
+CLICK_JSON="$RUN_DIR/click.json"
+TREE_AFTER_CLICK_JSON="$RUN_DIR/tree-after-click.json"
+SCROLL_JSON="$RUN_DIR/scroll.json"
+TREE_AFTER_SCROLL_JSON="$RUN_DIR/tree-after-scroll.json"
+DRAG_JSON="$RUN_DIR/drag.json"
+TREE_AFTER_DRAG_JSON="$RUN_DIR/tree-after-drag.json"
+ACTION_JSON="$RUN_DIR/action-click.json"
+TREE_AFTER_ACTION_JSON="$RUN_DIR/tree-after-action.json"
+PROCESS_GROUP_BEFORE="$RUN_DIR/process-group-before-cleanup.txt"
 
-for _ in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
-    break
+printf '\n==> Creating a production managed desktop session\n'
+if ! "$AH" desktop session new --idle-timeout 0 --json >"$CREATE_JSON"; then
+  fail "ah desktop session new failed"
+fi
+cat "$CREATE_JSON"
+SESSION_ID=$(jq -er '.id' "$CREATE_JSON") || fail "session creation did not return an id"
+SESSION_HOST_PID=$(jq -er '.pid | select(type == "number")' "$CREATE_JSON") ||
+  fail "session creation did not return a lifecycle host pid"
+SESSION_HOST_START_TIME=$(jq -er '.pid_start_time | select(type == "number")' "$CREATE_JSON") ||
+  fail "session creation did not return a lifecycle host start time"
+[[ "$SESSION_ID" =~ ^d-[a-z0-9]+$ ]] || fail "session creation returned an unsafe id"
+SESSION_ID_VALIDATED=1
+[[ "$SESSION_HOST_PID" =~ ^[0-9]+$ && "$SESSION_HOST_PID" -gt 1 ]] ||
+  fail "session creation returned an invalid lifecycle host pid"
+[[ "$SESSION_HOST_START_TIME" =~ ^[0-9]+$ ]] ||
+  fail "session creation returned an invalid lifecycle host start time"
+process_identity_is_live "$SESSION_HOST_PID" "$SESSION_HOST_START_TIME" ||
+  fail "lifecycle host pid identity disagrees with the session registry"
+ENDPOINT=$(jq -er '.endpoint | select(test("^http://127\\.0\\.0\\.1:[0-9]+$"))' "$CREATE_JSON") ||
+  fail "session creation did not allocate a loopback WebDriver endpoint"
+jq -e --arg id "$SESSION_ID" --argjson owner "$$" \
+  '.id == $id and .owner_pid == $owner and .backend == "real" and
+   .state == "lifecycle-ready" and .idle_timeout_seconds == 0' \
+  "$CREATE_JSON" >/dev/null || fail "created entity does not describe the requested real session"
+
+if ! "$AH" desktop session info "$SESSION_ID" --json >"$INFO_JSON"; then
+  fail "ah desktop session info could not inspect the new session"
+fi
+cat "$INFO_JSON"
+jq -e --arg id "$SESSION_ID" --arg endpoint "$ENDPOINT" --argjson pid "$SESSION_HOST_PID" \
+  '.id == $id and .endpoint == $endpoint and .pid == $pid and .state == "lifecycle-ready"' \
+  "$INFO_JSON" >/dev/null || fail "session info disagrees with session creation"
+
+if ! "$AH" desktop session show --session "$SESSION_ID" --json >"$METADATA_JSON"; then
+  fail "ah desktop session show could not read production metadata"
+fi
+cat "$METADATA_JSON"
+jq -e --arg id "$SESSION_ID" --arg endpoint "$ENDPOINT" \
+  '.sessionId == $id and .executionMode == "isolated_executor_session" and
+   .appiumEndpoint == $endpoint and .state == "ready"' \
+  "$METADATA_JSON" >/dev/null || fail "persisted metadata does not describe a ready isolated session"
+ARTIFACTS_DIR=$(jq -er '.artifactsDir' "$METADATA_JSON") ||
+  fail "managed session metadata did not include an artifacts directory"
+[[ "$ARTIFACTS_DIR" == "$TEST_TMPDIR/ah-desktop-artifacts/$SESSION_ID" ]] ||
+  fail "managed artifacts directory escaped this test run"
+ARTIFACTS_DIR_OWNED=1
+
+DISPLAY_HANDLE=$(jq -er '.displayHandle | select(startswith("/"))' "$METADATA_JSON") ||
+  fail "managed session did not persist an absolute Wayland socket"
+SESSION_RUNTIME_DIR=$(dirname "$DISPLAY_HANDLE")
+[[ "$(basename "$SESSION_RUNTIME_DIR")" == ah-desktop-* ]] ||
+  fail "Wayland socket is not inside an Agent Harbor private runtime"
+[[ "$(realpath -e -- "$(dirname "$SESSION_RUNTIME_DIR")")" == "$EXPECTED_RUNTIME_BASE" ]] ||
+  fail "managed desktop runtime escaped the expected XDG runtime base"
+[[ "$(stat -c '%u' "$SESSION_RUNTIME_DIR")" == "$(id -u)" ]] ||
+  fail "private desktop runtime is not owned by the current user"
+SESSION_RUNTIME_OWNED=1
+[[ -S "$DISPLAY_HANDLE" ]] || fail "persisted Wayland display is not a socket: $DISPLAY_HANDLE"
+[[ "$(stat -c '%a' "$SESSION_RUNTIME_DIR")" == "700" ]] ||
+  fail "private desktop runtime is not owner-only"
+
+mapfile -t SWAY_CONFIG_FILES < <(
+  find "$SESSION_RUNTIME_DIR" -maxdepth 1 -type f -name '.ah-sway-headless-*.conf' -print | sort
+)
+[[ "${#SWAY_CONFIG_FILES[@]}" -eq 1 ]] ||
+  fail "managed runtime did not retain exactly one bundled sway config"
+[[ "$(stat -c '%a' "${SWAY_CONFIG_FILES[0]}")" == "600" ]] ||
+  fail "materialized sway config is not owner-only"
+cmp -s "$REPO_ROOT/nix/sway-headless.conf" "${SWAY_CONFIG_FILES[0]}" ||
+  fail "materialized sway config differs from the bundled source"
+
+ACCESSIBILITY_HANDLE=$(jq -er '.accessibilityHandle' "$METADATA_JSON") ||
+  fail "managed session did not persist its accessibility bus"
+EXPECTED_ACCESSIBILITY_HANDLE="unix:path=$SESSION_RUNTIME_DIR/dbus-session-bus"
+[[ "$ACCESSIBILITY_HANDLE" == "$EXPECTED_ACCESSIBILITY_HANDLE" ]] ||
+  fail "accessibility bus is not scoped to the private runtime"
+[[ -S "$SESSION_RUNTIME_DIR/dbus-session-bus" ]] ||
+  fail "persisted private D-Bus address is not a live socket"
+
+mapfile -t SWAY_IPC_SOCKETS < <(
+  find "$SESSION_RUNTIME_DIR" -maxdepth 1 -type s -name 'ah-cu-*-ipc' -print | sort
+)
+[[ "${#SWAY_IPC_SOCKETS[@]}" -eq 1 ]] ||
+  fail "managed runtime did not contain exactly one sway IPC socket"
+if ! swaymsg -s "${SWAY_IPC_SOCKETS[0]}" -t get_outputs >"$OUTPUTS_JSON"; then
+  fail "managed sway IPC socket did not answer get_outputs"
+fi
+cat "$OUTPUTS_JSON"
+jq -e '
+  .[] |
+  select(
+    .name == "HEADLESS-1" and
+    .active == true and
+    .current_mode.width == 1920 and
+    .current_mode.height == 1080 and
+    .current_mode.refresh == 60000
+  )
+' "$OUTPUTS_JSON" >/dev/null ||
+  fail "managed sway did not apply the bundled 1920x1080@60 HEADLESS-1 config"
+
+if ! curl -fsS "$ENDPOINT/status" >"$STATUS_JSON"; then
+  fail "managed AT-SPI WebDriver endpoint is unreachable"
+fi
+cat "$STATUS_JSON"
+jq -e '
+  (.value.ready == true or .value.ready == "true") and
+  (.value.message | type == "string")
+' "$STATUS_JSON" >/dev/null ||
+  fail "managed AT-SPI WebDriver did not report ready"
+
+printf '\n==> Probing the live session through the public desktop doctor\n'
+if ! "$AH" desktop doctor --json >"$DOCTOR_JSON"; then
+  fail "ah desktop doctor failed while the managed session was live"
+fi
+cat "$DOCTOR_JSON"
+jq -e '
+  .host == "linux" and
+  .executionMode == "headless" and
+  any(
+    .capabilities[];
+    .feature == "tree.read" and .state == "available" and (has("reasonCode") | not)
+  )
+' "$DOCTOR_JSON" >/dev/null ||
+  fail "desktop doctor did not discover the live managed tree endpoint"
+
+[[ "$(ps -o pgid= -p "$SESSION_HOST_PID" | tr -d ' ')" == "$SESSION_HOST_PID" ]] ||
+  fail "desktop lifecycle host is not the leader of its owned process group"
+
+printf '\n==> Launching the GTK fixture through the public desktop CLI\n'
+FIXTURE_COMMAND=(python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py")
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  FIXTURE_COMMAND=(
+    python3 -c
+    'import os, runpy, sys; os.environ["AH_COMPUTER_USE_FIXTURE_TIMER_MS"] = "0"; runpy.run_path(sys.argv[1], run_name="__main__")'
+    "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py"
+  )
+fi
+if ! "$AH" desktop launch --json --session "$SESSION_ID" --timeout 30 -- \
+  "${FIXTURE_COMMAND[@]}" >"$LAUNCH_JSON"; then
+  fail "ah desktop launch could not expose the GTK fixture"
+fi
+cat "$LAUNCH_JSON"
+jq -e --arg id "$SESSION_ID" \
+  '.sessionId == $id and .success == true and .data.launch_method == "swaymsg" and
+   .data.app_name == "python3" and (.data | has("warning") | not)' \
+  "$LAUNCH_JSON" >/dev/null || fail "desktop launch did not use the managed sway session"
+FIXTURE_PID=$(jq -er '.data.pid | select(type == "number")' "$LAUNCH_JSON") ||
+  fail "desktop launch did not return the fixture pid"
+[[ "$FIXTURE_PID" =~ ^[0-9]+$ && "$FIXTURE_PID" -gt 1 ]] ||
+  fail "desktop launch returned an invalid fixture pid"
+FIXTURE_START_TIME=$(process_start_time "$FIXTURE_PID") ||
+  fail "launched GTK fixture exited before tree inspection"
+
+if ! "$AH" desktop tree --json --session "$SESSION_ID" >"$TREE_JSON"; then
+  fail "ah desktop tree failed for the managed session"
+fi
+cat "$TREE_JSON"
+jq -e '
+  .role == "desktop frame" and
+  (.children | length > 0) and
+  any(.. | objects; .role? == "frame" and .name? == "Agent Harbor Test Fixture") and
+  any(.. | objects; .name? == "Username") and
+  any(.. | objects; .name? == "Password") and
+  any(.. | objects; .name? == "Login") and
+  any(.. | objects; .name? == "Status: Ready")
+' "$TREE_JSON" >/dev/null || fail "public tree did not contain the deterministic GTK fixture contract"
+
+if [[ "$POINTER_ROUNDTRIP" == "1" ]]; then
+  printf '\n==> Delivering pointer input through the managed Wayland protocol\n'
+  if ! "$AH" desktop screenshot --json --session "$SESSION_ID" \
+    --output "$SCREENSHOT_PNG" >"$SCREENSHOT_JSON"; then
+    fail "managed screenshot before pointer input failed"
   fi
-  sleep 0.5
-done
+  cat "$SCREENSHOT_JSON"
+  [[ -s "$SCREENSHOT_PNG" ]] || fail "managed screenshot did not create a PNG"
+  jq -e 'all(.. | objects; .name? != "Status: Logged in 1")' "$TREE_JSON" >/dev/null ||
+    fail "coordinate-click postcondition was already present before input"
+  if ! "$AH" desktop click --json --session "$SESSION_ID" 71 219 >"$CLICK_JSON"; then
+    fail "managed coordinate click failed"
+  fi
+  cat "$CLICK_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl"' "$CLICK_JSON" >/dev/null ||
+    fail "managed coordinate click did not report the protocol provider"
+  wait_for_tree_match "$TREE_AFTER_CLICK_JSON" \
+    'any(.. | objects; .name? == "Status: Logged in 1")' ||
+    fail "coordinate click reported success without activating Login"
 
-if ! curl -fsS http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
-  echo "FAIL: AT-SPI WebDriver endpoint did not become ready on 127.0.0.1:4723"
-  exit 1
-fi
-echo "  AT-SPI WebDriver endpoint is reachable"
-sleep 3
+  jq -e 'all(.. | objects; ((.name? // "") | startswith("Status: Scrolled ")) | not)' \
+    "$TREE_AFTER_CLICK_JSON" >/dev/null ||
+    fail "scroll postcondition was already present before scrolling"
+  if ! "$AH" desktop scroll --json --session "$SESSION_ID" \
+    --x 960 --y 350 --direction down --amount 120 >"$SCROLL_JSON"; then
+    fail "managed pointer scroll failed"
+  fi
+  cat "$SCROLL_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl"' "$SCROLL_JSON" >/dev/null ||
+    fail "managed scroll did not report the protocol provider"
+  wait_for_tree_match "$TREE_AFTER_SCROLL_JSON" \
+    'any(.. | objects; (.name? // "") | startswith("Status: Scrolled "))' ||
+    fail "scroll reported success without changing the list adjustment"
 
-if ! kill -0 "$WEBDRIVER_PID" 2>/dev/null; then
-  echo "FAIL: AT-SPI WebDriver/GTK fixture process exited prematurely"
-  exit 1
-fi
-echo "  GTK fixture running under WebDriver wrapper (PID=$WEBDRIVER_PID)"
+  jq -e 'all(.. | objects; ((.name? // "") | startswith("Status: Slider ")) | not)' \
+    "$TREE_AFTER_SCROLL_JSON" >/dev/null ||
+    fail "drag postcondition was already present before dragging"
+  if ! "$AH" desktop drag --json --session "$SESSION_ID" \
+    --from 960,472 --to 1400,472 >"$DRAG_JSON"; then
+    fail "managed pointer drag failed"
+  fi
+  cat "$DRAG_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl"' "$DRAG_JSON" >/dev/null ||
+    fail "managed drag did not report the protocol provider"
+  wait_for_tree_match "$TREE_AFTER_DRAG_JSON" \
+    'any(.. | objects; ((.name? // "") | startswith("Status: Slider ")) and .name? != "Status: Slider 50")' ||
+    fail "drag reported success without changing the slider value"
 
-TREE=$("$AH" desktop tree --json 2>&1) || {
-  echo "FAIL: ah desktop tree failed:"
-  echo "$TREE"
-  exit 1
-}
-
-if ! echo "$TREE" | jq -e '.role and (.children | length > 0)' &>/dev/null; then
-  echo "FAIL: ah desktop tree did not return a populated accessibility tree"
-  echo "$TREE" | jq . 2>/dev/null || echo "$TREE"
-  exit 1
-fi
-echo "  Accessibility tree fetch: OK"
-
-# ---------------------------------------------------------------------------
-# 3e. Assert RustDesk reachability (if available)
-# ---------------------------------------------------------------------------
-echo "==> Checking RustDesk reachability..."
-if command -v rustdesk &>/dev/null; then
-  RUSTDESK_PATH=$(command -v rustdesk)
-  echo "  RustDesk binary found: $RUSTDESK_PATH"
-  echo "  RustDesk binary available for viewer attachment"
-else
-  echo "  RustDesk not available in this environment"
-fi
-
-# ---------------------------------------------------------------------------
-# 4. Run the doctor to confirm capabilities in this environment
-# ---------------------------------------------------------------------------
-echo "==> Running doctor in the bootstrapped environment..."
-
-DOCTOR_OUTPUT=$("$AH" desktop doctor --json 2>/dev/null)
-EXEC_MODE=$(echo "$DOCTOR_OUTPUT" | jq -r '.executionMode' 2>/dev/null || echo "unknown")
-echo "  executionMode=$EXEC_MODE"
-
-# In this environment we have a WAYLAND_DISPLAY, so mode should be "nested"
-if [[ "$EXEC_MODE" == "nested" ]]; then
-  echo "  Execution mode correctly detected as 'nested'"
-else
-  echo "FAIL: Expected 'nested' but got '$EXEC_MODE'"
-  exit 1
-fi
-
-TREE_READ_STATUS=$(echo "$DOCTOR_OUTPUT" | jq -r '.capabilities[] | select(.feature == "tree.read") | .state')
-if [[ "$TREE_READ_STATUS" != "available" ]]; then
-  echo "FAIL: Expected tree.read to be available while WebDriver endpoint is running"
-  echo "$DOCTOR_OUTPUT" | jq .
-  exit 1
+  LOGIN_PATH=$(jq -er \
+    'first(.. | objects | select(.role? == "button" and .name? == "Login") | .path)' \
+    "$TREE_AFTER_DRAG_JSON") || fail "Login button path was absent after pointer operations"
+  jq -e 'all(.. | objects; .name? != "Status: Logged in 2")' \
+    "$TREE_AFTER_DRAG_JSON" >/dev/null ||
+    fail "semantic-click postcondition was already present before the action"
+  if ! "$AH" desktop action --json --session "$SESSION_ID" \
+    "$LOGIN_PATH" click >"$ACTION_JSON"; then
+    fail "managed semantic element click failed"
+  fi
+  cat "$ACTION_JSON"
+  jq -e '.success == true and .data.provider == "wlrctl" and
+    (.data.injectionPoint.x | type) == "number" and
+    (.data.injectionPoint.y | type) == "number"' "$ACTION_JSON" >/dev/null ||
+    fail "managed semantic element click did not report protocol geometry"
+  wait_for_tree_match "$TREE_AFTER_ACTION_JSON" \
+    'any(.. | objects; .name? == "Status: Logged in 2")' ||
+    fail "semantic click reported success without a second Login activation"
 fi
 
-echo ""
-echo "PASS: Zero-touch session bootstrap succeeded"
+process_group_members "$SESSION_HOST_PID" >"$PROCESS_GROUP_BEFORE"
+ps -o pid=,ppid=,pgid=,sid=,stat=,comm=,args= -p "$FIXTURE_PID" >>"$PROCESS_GROUP_BEFORE"
+cat "$PROCESS_GROUP_BEFORE"
+rg -q 'dbus-daemon' "$PROCESS_GROUP_BEFORE" || fail "private D-Bus is outside the owned process group"
+rg -q 'sway' "$PROCESS_GROUP_BEFORE" || fail "sway is outside the owned process group"
+rg -q 'selenium-webdriver-at-spi' "$PROCESS_GROUP_BEFORE" ||
+  fail "AT-SPI WebDriver is outside the owned process group"
+process_is_descendant_of "$FIXTURE_PID" "$SESSION_HOST_PID" ||
+  fail "GTK fixture is not owned by the desktop lifecycle process tree"
+
+TEST_SUCCEEDED=1
+FAILURE_MESSAGE=""

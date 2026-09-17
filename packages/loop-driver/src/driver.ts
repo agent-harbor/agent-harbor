@@ -78,6 +78,10 @@ export interface PersistedLoopState {
   dumpDir: string | null;
 }
 
+type LoopStateUpdate = Partial<
+  Pick<LoopState, 'iteration' | 'currentMilestone' | 'error' | 'strategy'>
+>;
+
 /**
  * Resolves the Start-Up Agent decision currently used by the loop driver.
  *
@@ -154,6 +158,7 @@ export class LoopDriver {
   private driverStatus: DriverStatus = 'idle';
   private isCancelled = false;
   private isPaused = false;
+  private cancellationController = new AbortController();
   private pauseResolve: (() => void) | null = null;
   private shutdownPromise: Promise<void> | null = null;
   private lastDecision: SupervisorDecision | null = null;
@@ -197,6 +202,7 @@ export class LoopDriver {
     this.driverStatus = 'running';
     this.isCancelled = false;
     this.isPaused = false;
+    this.cancellationController = new AbortController();
 
     // Create shutdown promise for stop() to wait on
     this.shutdownPromise = (async () => {
@@ -230,6 +236,7 @@ export class LoopDriver {
    */
   async cancel(): Promise<void> {
     this.isCancelled = true;
+    this.cancellationController.abort(new Error('Loop cancelled'));
 
     // Stop active session if any
     if (this.state.activeSessionId) {
@@ -426,8 +433,10 @@ export class LoopDriver {
     // If a target phase is specified and different from current, transition
     if (targetPhase && this.stateMachine && targetPhase !== this.state.phase) {
       if (this.stateMachine.canTransition(targetPhase)) {
-        await this.stateMachine.transition(targetPhase, 'Resumed with target phase');
-        this.state.phase = targetPhase;
+        const stateMachine = this.stateMachine;
+        await this.runStateMachineMutation(stateMachine, () =>
+          stateMachine.transition(targetPhase, 'Resumed with target phase'),
+        );
       }
     }
 
@@ -609,7 +618,8 @@ export class LoopDriver {
 
     await this.recorder?.recordStartupDecision(startupDecision);
 
-    this.state.strategy = strategy;
+    const context = this.createStrategyContext(startupDecision);
+    await context.setStrategy(strategy);
 
     this.emit({
       type: 'progress',
@@ -623,7 +633,7 @@ export class LoopDriver {
       return;
     }
 
-    await this.executeStrategy(startupDecision);
+    await this.executeStrategy(startupDecision, context);
   }
 
   /**
@@ -634,7 +644,10 @@ export class LoopDriver {
    *
    * @param decision - StartupDecision with selected strategy
    */
-  private async executeStrategy(decision: StartupDecision): Promise<void> {
+  private async executeStrategy(
+    decision: StartupDecision,
+    context = this.createStrategyContext(decision),
+  ): Promise<void> {
     const { strategy } = decision;
 
     // Check if the strategy is implemented
@@ -647,9 +660,6 @@ export class LoopDriver {
     // Get the strategy implementation. Pass apiBaseUrl so SMART strategy can
     // wire the Manager heartbeat runner to the campaign REST server.
     const strategyImpl = getStrategy(strategy, this.config.apiBaseUrl);
-
-    // Create execution context
-    const context = this.createStrategyContext(decision);
 
     try {
       // Outer restart loop — for the Curated Backlog Loop (CUSTOM strategy),
@@ -704,15 +714,21 @@ export class LoopDriver {
           `Curated-backlog reached outer-restart cap (${outerMaxRestarts}) ` +
             `without draining backlog; surfacing as BLOCKED.`,
         );
-        this.state.error =
-          'Curated-backlog: reached outer-restart cap without draining all open items';
+        await context.setError(
+          'Curated-backlog: reached outer-restart cap without draining all open items',
+        );
         await this.transitionTo('paused', 'Outer-restart cap reached; backlog still has items');
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.state.error = message;
+      await context.setError(message);
       this.log(`Strategy execution error: ${message}`);
       await this.transitionTo('failed', `Strategy error: ${message}`);
+    } finally {
+      // Strategy implementations set this as soon as a child exists so cancel
+      // can find it. No strategy result or thrown path may leave that transient
+      // pointer looking live after execution has ended.
+      await context.setActiveSessionId(null);
     }
   }
 
@@ -734,16 +750,20 @@ export class LoopDriver {
     const boundPauseCheckpoint = this.pauseCheckpoint.bind(this);
     const boundCheckAndDeliverFeedback = this.checkAndDeliverFeedback.bind(this);
 
-    // Create a reference to state for the helpers
-    const state = this.state;
     const recorder = this.recorder;
     const stateMachine = this.stateMachine;
     const feedbackManager = this.feedbackManager;
+    const getCurrentState = (): Readonly<LoopState> => this.state;
 
     return {
       config: this.config,
       decision,
-      state: state as Readonly<LoopState>,
+      get state(): Readonly<LoopState> {
+        // transitionTo() replaces the driver's state object with the state
+        // machine's latest snapshot. Resolve it on every access so a strategy
+        // never retains the object that preceded a phase transition.
+        return getCurrentState();
+      },
 
       // API client adapter
       apiClient: {
@@ -807,37 +827,37 @@ export class LoopDriver {
 
       log: boundLog,
 
-      incrementIteration: () => {
-        state.iteration++;
-        if (stateMachine) {
-          void stateMachine.updateState({ iteration: state.iteration });
-        }
+      incrementIteration: async () => {
+        const iteration = (stateMachine?.getState().iteration ?? this.state.iteration) + 1;
+        await this.updateLoopState({ iteration });
       },
 
-      setCurrentMilestone: (milestoneId: string | null) => {
-        state.currentMilestone = milestoneId;
-        if (stateMachine) {
-          void stateMachine.updateState({ currentMilestone: milestoneId });
-        }
+      setCurrentMilestone: async (milestoneId: string | null) => {
+        await this.updateLoopState({ currentMilestone: milestoneId });
       },
 
       addSessionId: async (sessionId: string) => {
-        if (state.sessionIds.includes(sessionId)) {
+        const sessionIds = stateMachine?.getState().sessionIds ?? this.state.sessionIds;
+        if (sessionIds.includes(sessionId)) {
           return;
         }
 
         if (stateMachine) {
-          await stateMachine.addSessionId(sessionId);
+          await this.runStateMachineMutation(stateMachine, () =>
+            stateMachine.addSessionId(sessionId),
+          );
         } else {
-          state.sessionIds.push(sessionId);
+          this.state.sessionIds.push(sessionId);
         }
       },
 
       setActiveSessionId: async (sessionId: string | null) => {
         if (stateMachine) {
-          await stateMachine.setActiveSessionId(sessionId);
+          await this.runStateMachineMutation(stateMachine, () =>
+            stateMachine.setActiveSessionId(sessionId),
+          );
         } else {
-          state.activeSessionId = sessionId;
+          this.state.activeSessionId = sessionId;
         }
         // Also update feedback manager
         if (feedbackManager) {
@@ -845,21 +865,17 @@ export class LoopDriver {
         }
       },
 
-      setError: (error: string | null) => {
-        state.error = error;
-        if (stateMachine) {
-          void stateMachine.updateState({ error });
-        }
+      setError: async (error: string | null) => {
+        await this.updateLoopState({ error });
       },
 
-      setStrategy: (strategy: Strategy) => {
-        state.strategy = strategy;
-        if (stateMachine) {
-          void stateMachine.updateState({ strategy });
-        }
+      setStrategy: async (strategy: Strategy) => {
+        await this.updateLoopState({ strategy });
       },
 
       isCancelled: boundIsCancelled,
+
+      abortSignal: this.cancellationController.signal,
 
       // Pause checkpoint for cooperative pausing
       pauseCheckpoint: boundPauseCheckpoint,
@@ -1012,6 +1028,32 @@ export class LoopDriver {
   }
 
   /**
+   * Runs a state-machine mutation and always refreshes the driver's public
+   * state. Mutations happen before persistence, so rejected writes must still
+   * leave every in-memory reader on the same state-machine snapshot.
+   */
+  private async runStateMachineMutation<T>(
+    stateMachine: LoopStateMachine,
+    mutation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await mutation();
+    } finally {
+      this.state = stateMachine.getState();
+    }
+  }
+
+  /** Updates mutable loop state through the durable state machine when present. */
+  private async updateLoopState(updates: LoopStateUpdate): Promise<void> {
+    const stateMachine = this.stateMachine;
+    if (stateMachine) {
+      await this.runStateMachineMutation(stateMachine, () => stateMachine.updateState(updates));
+      return;
+    }
+    Object.assign(this.state, updates);
+  }
+
+  /**
    * Transitions to a new phase.
    *
    * @param to - Target phase
@@ -1027,13 +1069,13 @@ export class LoopDriver {
 
     // Use state machine if available
     if (this.stateMachine) {
-      await this.stateMachine.transition(to, reason, {
-        decision,
-        sessionId: this.state.activeSessionId ?? undefined,
-      });
-
-      // Sync state
-      this.state = this.stateMachine.getState();
+      const stateMachine = this.stateMachine;
+      await this.runStateMachineMutation(stateMachine, () =>
+        stateMachine.transition(to, reason, {
+          decision,
+          sessionId: this.state.activeSessionId ?? undefined,
+        }),
+      );
 
       // Store decision
       if (decision) {
@@ -1129,8 +1171,10 @@ export class LoopDriver {
       // Transition to paused state
       const previousPhase = this.state.phase;
       if (this.stateMachine && this.stateMachine.canTransition('paused')) {
-        await this.stateMachine.transition('paused', 'Pause checkpoint');
-        this.state = this.stateMachine.getState();
+        const stateMachine = this.stateMachine;
+        await this.runStateMachineMutation(stateMachine, () =>
+          stateMachine.transition('paused', 'Pause checkpoint'),
+        );
       }
 
       // Signal that we're paused
@@ -1149,8 +1193,10 @@ export class LoopDriver {
         this.stateMachine &&
         this.stateMachine.canTransition(previousPhase)
       ) {
-        await this.stateMachine.transition(previousPhase, 'Resumed from pause');
-        this.state = this.stateMachine.getState();
+        const stateMachine = this.stateMachine;
+        await this.runStateMachineMutation(stateMachine, () =>
+          stateMachine.transition(previousPhase, 'Resumed from pause'),
+        );
       }
 
       return !this.isCancelled;

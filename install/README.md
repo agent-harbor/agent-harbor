@@ -31,7 +31,7 @@ On Linux, users can choose between:
 
 2. **Nix** (`--nix` flag):
    - Uses the Nix package manager
-   - Optionally uses Cachix binary cache for faster installation
+   - Optionally uses Attic binary cache for faster installation
    - Reproducible, isolated installation
 
 ### macOS Installation

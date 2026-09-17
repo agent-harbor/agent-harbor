@@ -1,11 +1,12 @@
 <!-- Copyright 2026 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- cspell:words bootcmd -->
 
 ---
 
 title: Cloud VM Bootstrap Wire — per-platform credential injection
 status: Draft, Needs-Implementation
-last_updated: 2026-08-22
+last_updated: 2026-08-28
 
 ---
 
@@ -507,6 +508,25 @@ The daemon is both "provisioner" and "server" in the local case; it
 mints enrollment-token JWTs for itself and validates them in its
 own redemption endpoint. There is no "local mode" in the trust
 model — only the network distance differs.
+
+The sole missing-carrier exception is a transient local image-builder boot.
+An AH project recipe must select
+`bootstrap_carrier_policy = "allow-missing-for-local-image-build"`
+explicitly. A supporting local backend applies the exception before the shipped
+bootstrap service starts and invokes
+`bootstrap-from-carrier --allow-missing-carrier`. This is a backend-neutral
+creation contract: existing caller provisioning content and ordering are
+preserved, the exception does not survive image capture, and a backend that
+cannot satisfy the early/transient requirements rejects creation before boot.
+QEMU realizes the contract through a multiline cloud-init `bootcmd` entry that
+writes a drop-in under `/run/systemd/system` and reloads systemd before the
+unit's `After=cloud-config.service` boundary. Other backends may use their
+equivalent early-boot and ephemeral-unit mechanism; the project recipe does
+not encode a QEMU mechanism. The exception applies only when no carrier exists:
+a carrier that exists but is malformed, inaccessible, or fails validation
+remains fatal. Production cloud and task launchers use ordinary strict VM
+creation and MUST NOT select this recipe-build policy; an absent carrier in
+those paths is an error.
 
 ## 9. Bootstrap lifecycle and handoff to the enrollment-agent daemon
 

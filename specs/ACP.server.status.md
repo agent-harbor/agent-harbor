@@ -41,7 +41,7 @@ Target crate: `crates/ah-rest-server`. We will add an `acp` module and reuse `ag
 
 ## Filesystem Capability Strategy
 
-- Agent Harbor plays the **agent** role in ACP: sessions run inside Harbor-managed workspaces (ZFS/Btrfs/AgentFS/Git per [FS-Snapshots-Overview](Public/FS-Snapshots/FS-Snapshots-Overview.md)), so Harbor—not the editor—owns canonical filesystem state.
+- Agent Harbor plays the **agent** role in ACP: sessions run inside Harbor-managed workspaces (ZFS/Btrfs/AgentHarborFS/Git per [FS-Snapshots-Overview](Public/FS-Snapshots/FS-Snapshots-Overview.md)), so Harbor—not the editor—owns canonical filesystem state.
 - Therefore we **do not request** `fs.readTextFile` / `fs.writeTextFile` for the default sandboxed modes. Editors simply render status/log events while Harbor performs edits inside its isolated branch.
 - When tenants intentionally opt into `workingCopy = in-place`, Harbor can advertise and use the ACP filesystem methods. That integration is tracked as an optional milestone so we only surface it after the core ACP gateway ships.
 
@@ -679,7 +679,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [ ] When a session explicitly selects `workingCopy = in-place`, advertise ACP filesystem capabilities and implement `fs/read_text_file` / `fs/write_text_file` by proxying to the editor-owned workspace via the REST task file APIs.
 - [ ] Reuse `ah-fs-snapshots` provider metadata to verify absolute paths belong to the opted-in working copy; refuse access to other directories.
 - [ ] Provide tenant-level policy controls so administrators must opt into exposing local filesystem state before the capability bit is set.
-- [ ] Document the operational caveats (no AgentFS isolation, relies on client to persist edits) inside `specs/Public/Configuration.status.md`.
+- [ ] Document the operational caveats (no AgentHarborFS isolation, relies on client to persist edits) inside `specs/Public/Configuration.status.md`.
 - [ ] Extend the command-execution shim so that, when the ACP client advertises `fs.readTextFile` / `fs.writeTextFile`, agent-side file reads/writes are intercepted and serviced by remote `fs/*` calls to the client (with caching/fallback when the client is offline). This keeps the Harbor sandbox in lockstep with the editor’s workspace even in in-place mode.
 
 ##### Sub-milestones

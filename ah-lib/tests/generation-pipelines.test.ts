@@ -140,7 +140,9 @@ describe('ah spec new --quick', () => {
     await runSpec(deps, ['--project-name=demo', 'Build a note app']);
 
     expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Spec.md'))).toBe(true);
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Authoritative-Requirements.md'))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Authoritative-Requirements.md'))).toBe(
+      true,
+    );
     // Quick "skips refinement entirely" — one document, no index, no handoff.
     expect(prompts).toHaveLength(1);
     expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Spec-Index.md'))).toBe(false);
@@ -166,7 +168,10 @@ describe('ah spec new --quick', () => {
     const { deps } = scripted(SPEC_ANSWER);
     await runSpec(deps, ['--project-name=demo', '--from-features=features', 'Build a note app']);
 
-    const ar = fs.readFileSync(path.join(tmp, 'specs/Public/demo/Authoritative-Requirements.md'), 'utf8');
+    const ar = fs.readFileSync(
+      path.join(tmp, 'specs/Public/demo/Authoritative-Requirements.md'),
+      'utf8',
+    );
     expect(ar).toContain('> Build a note app');
     expect(ar).toContain('Offline sync');
     expect(ar).toContain(':origin: developer');
@@ -203,12 +208,12 @@ describe('ah spec new --deep', () => {
     // to be looking for. The loop's own completion line counted it
     // (`written.length + 1`) while the index did not, which is the
     // disagreement the M24 audit found.
-    expect(index).toContain(
-      '[Authoritative-Requirements.md](Authoritative-Requirements.md)',
-    );
+    expect(index).toContain('[Authoritative-Requirements.md](Authoritative-Requirements.md)');
     for (const file of fs.readdirSync(path.join(tmp, 'specs/Public/demo'))) {
       if (file === 'Spec-Index.md') continue;
-      expect(index, `${file} is in the suite and must be in its index`).toContain(`[${file}](${file})`);
+      expect(index, `${file} is in the suite and must be in its index`).toContain(
+        `[${file}](${file})`,
+      );
     }
 
     // What makes deep "deep" is the handoff into refinement, and the loop —
@@ -444,11 +449,11 @@ describe('ah research', () => {
     await runResearch(deps, [
       '--output-dir=specs/features',
       '--iterations=1',
-      '--attach-bundle=agentfs',
+      '--attach-bundle=agentharborfs',
       'A note app',
     ]);
 
-    expect(ahCalls).toContainEqual(['bundle', 'agentfs', '--stdout']);
+    expect(ahCalls).toContainEqual(['bundle', 'agentharborfs', '--stdout']);
     expect(prompts[0]).toContain('BUNDLE CONTENT');
   });
 });

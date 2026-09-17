@@ -2,13 +2,13 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# verify-test-files.sh - Verifies that test files exist in AgentFS overlay
+# verify-test-files.sh - Verifies that test files exist in AgentHarborFS overlay
 # This script checks that filesystem operations from previous overlay sessions
 # are properly accessible in subsequent overlay sessions
 
 set -e # Exit on any error
 
-echo "🔍 Verifying comprehensive filesystem operations work correctly in AgentFS overlay..."
+echo "🔍 Verifying comprehensive filesystem operations work correctly in AgentHarborFS overlay..."
 
 # 1. Test that we can perform various filesystem operations
 echo "Checking basic file operations..."
@@ -329,7 +329,7 @@ echo "✅ Edge case files (empty, whitespace, special chars): PASSED"
 echo "✅ File overwriting and appending operations: PASSED"
 echo "✅ Multiple programming languages working in overlay: PASSED"
 echo ""
-echo "🔍 AgentFS overlay functionality is working correctly!"
+echo "🔍 AgentHarborFS overlay functionality is working correctly!"
 echo "   All filesystem operations execute properly within the overlay environment."
 
 echo "overlay verification successful"

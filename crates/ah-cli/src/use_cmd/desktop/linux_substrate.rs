@@ -39,6 +39,8 @@ pub struct LinuxSubstrate {
     pub xdg_runtime_dir: Option<PathBuf>,
     /// The sway compositor child process.
     compositor: Option<Child>,
+    /// The bundled sway config, retained so runtime config reloads keep working.
+    sway_config: Option<crate::headless_sway::MaterializedSwayConfig>,
     /// The `WAYLAND_DISPLAY` socket name to pass to child processes.
     pub wayland_display: Option<String>,
     /// A private dbus-daemon for AT-SPI, if we started one.
@@ -80,6 +82,7 @@ impl LinuxSubstrate {
             runtime_dir,
             xdg_runtime_dir,
             compositor: None,
+            sway_config: None,
             wayland_display: None,
             dbus_daemon: None,
             dbus_session_bus_address: None,
@@ -153,6 +156,7 @@ impl LinuxSubstrate {
             runtime_dir: None,
             xdg_runtime_dir,
             compositor: None,
+            sway_config: None,
             wayland_display,
             dbus_daemon: None,
             dbus_session_bus_address,
@@ -254,7 +258,7 @@ impl LinuxSubstrate {
             .context("managed compositor requires a private XDG runtime directory")?;
 
         let existing_sockets = list_wayland_sockets(runtime_dir);
-        let sway_config = find_sway_config();
+        let sway_config = crate::headless_sway::materialize_sway_config(runtime_dir)?;
         let sway_log_path = process_log_path(session_id, "sway");
         let stdout = open_process_log(&sway_log_path)?;
         let stderr = stdout
@@ -270,9 +274,7 @@ impl LinuxSubstrate {
         );
         cmd.stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
 
-        if let Some(ref config_path) = sway_config {
-            cmd.arg("-c").arg(config_path);
-        }
+        cmd.arg("-c").arg(sway_config.path());
 
         let child = cmd.spawn().context("Failed to spawn sway for computer-use substrate")?;
         debug!(
@@ -311,6 +313,7 @@ impl LinuxSubstrate {
         debug!(socket = %socket_name, "Detected sway socket");
 
         self.compositor = Some(child);
+        self.sway_config = Some(sway_config);
         // An absolute display path lets clients launched from another process
         // find this session without inheriting its XDG runtime directory.
         self.wayland_display = Some(socket_path.to_string_lossy().into_owned());
@@ -440,6 +443,7 @@ impl Drop for LinuxSubstrate {
             debug!("Shutting down computer-use sway compositor");
             terminate_owned_child(child, "sway compositor");
         }
+        self.sway_config.take();
         if let Some(ref mut child) = self.dbus_daemon {
             debug!("Shutting down private D-Bus daemon");
             terminate_owned_child(child, "private D-Bus daemon");
@@ -453,8 +457,7 @@ impl Drop for LinuxSubstrate {
 }
 
 // ---------------------------------------------------------------------------
-// Shared helpers (same logic as display_session.rs, kept local to avoid
-// coupling the two modules).
+// Session bootstrap helpers.
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
@@ -533,19 +536,6 @@ fn terminate_owned_child(child: &mut Child, label: &str) {
     }
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[cfg(target_os = "linux")]
-fn find_sway_config() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1) {
-            let candidate = ancestor.join("nix/sway-headless.conf");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -664,6 +654,8 @@ fn format_log_tail(path: &std::path::Path) -> String {
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+    use crate::headless_sway::HEADLESS_SWAY_CONFIG;
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -739,6 +731,116 @@ mod tests {
     }
 
     #[test]
+    fn test_headless_sway_config_is_bundled_into_managed_runtime() {
+        let log_path = test_log_path("test_headless_sway_config_is_bundled_into_managed_runtime");
+        std::fs::write(&log_path, "starting bundled sway config regression test\n").unwrap_or_else(
+            |error| panic!("initialize test log at {}: {error}", log_path.display()),
+        );
+        let context = || {
+            format!(
+                "log={} size={} bytes",
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            )
+        };
+        let base = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create runtime base: {error}; {}", context()));
+        let runtime = create_private_runtime_dir(Some(base.path()))
+            .unwrap_or_else(|error| panic!("create private runtime: {error:#}; {}", context()));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| writeln!(log, "runtime={}", runtime.path().display()))
+            .unwrap_or_else(|error| panic!("record private runtime: {error}; {}", context()));
+        let materialized = crate::headless_sway::materialize_sway_config(runtime.path())
+            .unwrap_or_else(|error| {
+                panic!("materialize bundled sway config: {error:#}; {}", context())
+            });
+        let config_path = materialized.path().to_path_buf();
+        let config = std::fs::read_to_string(&config_path).unwrap_or_else(|error| {
+            panic!("read materialized sway config: {error}; {}", context())
+        });
+        let mode = config_path
+            .metadata()
+            .unwrap_or_else(|error| panic!("read sway config metadata: {error}; {}", context()))
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| {
+                writeln!(
+                    log,
+                    "config={}\nmode={mode:o}\nbytes={}",
+                    config_path.display(),
+                    config.len()
+                )
+            })
+            .unwrap_or_else(|error| panic!("append test diagnostics: {error}; {}", context()));
+
+        assert_eq!(
+            config,
+            HEADLESS_SWAY_CONFIG,
+            "materialized config differs from bundled bytes; {}",
+            context()
+        );
+        assert_eq!(
+            mode,
+            0o600,
+            "materialized config is not owner-only; {}",
+            context()
+        );
+        assert!(
+            config.contains("output HEADLESS-1"),
+            "materialized config is missing HEADLESS-1; {}",
+            context()
+        );
+        assert!(
+            config.contains("mode 1920x1080@60Hz"),
+            "materialized config is missing the specified mode; {}",
+            context()
+        );
+
+        let concurrent = crate::headless_sway::materialize_sway_config(runtime.path())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "materialize concurrent sway config: {error:#}; {}",
+                    context()
+                )
+            });
+        let concurrent_path = concurrent.path().to_path_buf();
+        assert_ne!(
+            concurrent_path,
+            config_path,
+            "concurrent compositors must not share a config path; {}",
+            context()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap_or_else(|error| {
+                panic!("reread materialized config: {error}; {}", context())
+            }),
+            HEADLESS_SWAY_CONFIG,
+            "creating a concurrent config must preserve the first config; {}",
+            context()
+        );
+        drop(concurrent);
+        assert!(
+            !concurrent_path.exists(),
+            "dropping a managed config must remove {}; {}",
+            concurrent_path.display(),
+            context()
+        );
+        drop(materialized);
+        assert!(
+            !config_path.exists(),
+            "dropping a managed config must remove {}; {}",
+            config_path.display(),
+            context()
+        );
+    }
+
+    #[test]
     fn test_drop_reaps_owned_dbus_and_removes_runtime() {
         let log_path = test_log_path("test_drop_reaps_owned_dbus_and_removes_runtime");
         let base = tempfile::tempdir().expect("runtime base");
@@ -748,6 +850,7 @@ mod tests {
             runtime_dir: Some(runtime),
             xdg_runtime_dir: Some(runtime_path.clone()),
             compositor: None,
+            sway_config: None,
             wayland_display: None,
             dbus_daemon: None,
             dbus_session_bus_address: None,
@@ -797,6 +900,7 @@ mod tests {
             runtime_dir: None,
             xdg_runtime_dir: Some(host_runtime.path().to_path_buf()),
             compositor: None,
+            sway_config: None,
             wayland_display: Some("wayland-host".to_string()),
             dbus_daemon: None,
             dbus_session_bus_address: Some("unix:path=/tmp/host-owned-bus".to_string()),
@@ -976,6 +1080,7 @@ mod tests {
             runtime_dir: None,
             xdg_runtime_dir: Some(PathBuf::from("/tmp/ah-runtime")),
             compositor: None,
+            sway_config: None,
             wayland_display: Some("wayland-ah-test".to_string()),
             dbus_daemon: None,
             dbus_session_bus_address: Some("unix:path=/tmp/ah-private-bus".to_string()),
@@ -993,6 +1098,7 @@ mod tests {
             runtime_dir: None,
             xdg_runtime_dir: Some(PathBuf::from("/tmp/ah-runtime-no-bus")),
             compositor: None,
+            sway_config: None,
             wayland_display: Some("wayland-ah-test-no-bus".to_string()),
             dbus_daemon: None,
             dbus_session_bus_address: None,

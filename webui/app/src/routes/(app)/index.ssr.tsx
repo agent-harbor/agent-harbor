@@ -75,17 +75,29 @@ const getTasksData = cache(async (tenantId?: string, projectId?: string, activeT
   return data;
 }, 'tasks');
 
+// Drafts ARE tenant-partitioned now: the mock-control surface serves
+// `GET /api/v1/drafts` from per-test seeded state when an `?org_id=` scope is
+// supplied (see `mock_control::mock_drafts_response`). So pass the scope
+// through rather than bailing out on it.
+//
+// This previously returned [] whenever a tenant was present, because
+// `/api/v1/drafts` had no way to scope and would have served the shared
+// default tenant. The side effect was that a scoped spec received NO drafts
+// and the dashboard fell back to `createFallbackDraft()` — so every dashboard
+// draft spec exercised the fallback draft instead of the fixture it had just
+// seeded via `__mock__/state`.
+//
+// NOTE: the sibling `getTasksData` workaround above is deliberately left in
+// place. Tasks have no equivalent mock-store path, so returning real tasks for
+// a scoped tenant would reintroduce exactly the cross-worker task-card leak
+// its comment documents.
 const getDraftsData = cache(async (tenantId?: string, projectId?: string) => {
   'use server';
-  if (tenantId) {
-    logger.log('[Dashboard] Skipping drafts fetch for isolated test tenant', {
-      tenantId,
-      projectId,
-    });
-    return [];
-  }
-  logger.log('[Dashboard] Fetching drafts...');
-  const data = await getDrafts();
+  logger.log('[Dashboard] Fetching drafts...', { tenantId, projectId });
+  const params: Parameters<typeof getDrafts>[0] = {};
+  if (tenantId) params.tenantId = tenantId;
+  if (projectId) params.projectId = projectId;
+  const data = await getDrafts(params);
   logger.log(`[Dashboard] Fetched ${data.length} drafts`);
   return data;
 }, 'drafts');

@@ -5,7 +5,7 @@
 //!
 //! [`HostFsStartingPointProvider`] is the primary production implementation
 //! of the [`StartingPointProvider`] trait. It wraps a Layer 1
-//! [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
+//! [`FsSnapshotProvider`] (ZFS, Btrfs, AgentHarborFS, or Git) and adds
 //! repository + commit + build lifecycle semantics on top.
 //!
 //! # Milestone scope
@@ -433,7 +433,7 @@ impl HostFsState {
 /// A [`StartingPointProvider`] backed by host filesystem snapshots.
 ///
 /// This is the primary production implementation. It wraps a Layer 1
-/// [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
+/// [`FsSnapshotProvider`] (ZFS, Btrfs, AgentHarborFS, or Git) and adds
 /// repository + commit + build lifecycle semantics.
 ///
 /// Production callers must use [`Self::persistent`] so metadata and cleanup
@@ -1576,7 +1576,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             .with_context(|| format!("failed to create workspace from {repo_url}"))?;
 
         let operation = async {
-            // AgentFS and other CoW providers often prepare a branch that is
+            // AgentHarborFS and other CoW providers often prepare a branch that is
             // already at the requested HEAD. Avoid no-op checkout churn.
             checkout_workspace_commit(&workspace.exec_path, commit)
                 .with_context(|| format!("git checkout failed for commit {commit}"))?;
@@ -1829,7 +1829,10 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             HostFsMetadata::InMemory(_) => None,
             HostFsMetadata::Persistent(store) => Some(
                 store
-                    .claim_for_gc_if_not_in_use(id.as_str())
+                    .claim_for_gc_if_not_in_use(
+                        id.as_str(),
+                        starting_point.artifact.as_ref().map(|artifact| artifact.id.as_str()),
+                    )
                     .await
                     .with_context(|| format!("claim starting point {id} for deletion"))?
                     .ok_or_else(|| {
@@ -1866,10 +1869,20 @@ impl StartingPointProvider for HostFsStartingPointProvider {
                     bail!("starting point metadata changed during delete: {id}");
                 }
             }
-            HostFsMetadata::Persistent(store) => store
-                .delete(id.as_str())
-                .await
-                .with_context(|| format!("finalize starting point metadata deletion {id}"))?,
+            HostFsMetadata::Persistent(store) => {
+                let claim = claim.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("missing persistent deletion claim for starting point {id}")
+                })?;
+                let finalized =
+                    store.delete_gc_claim(id.as_str(), claim).await.with_context(|| {
+                        format!("finalize exact starting point metadata deletion claim {id}")
+                    })?;
+                if !finalized {
+                    bail!(
+                        "provider snapshot was deleted but the exact metadata claim changed before finalization: {id}"
+                    );
+                }
+            }
         }
         Ok(())
     }

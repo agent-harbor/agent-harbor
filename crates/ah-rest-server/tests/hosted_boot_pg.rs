@@ -39,19 +39,27 @@
 //!     reaches `/api/v1/user/me` with its live org/team memberships, and can reach
 //!     `/api/v1/tasks`; the in-memory readiness store is not involved.
 //!
-//! All three boot through the SAME shared forced-RLS path the production
+//!   * [`real_hosted_byo_task_command_roundtrip_uses_restricted_roles`] (part d)
+//!     — an authenticated hosted task crosses the real HTTP handler, durable
+//!     assignment, detached background router, gateway command claim/result,
+//!     and request-visible terminal state while FORCE RLS admits only the exact
+//!     request and worker identities. It preserves the deployed O18 RLS error
+//!     as a negative control and makes a request-pool background enqueue fail.
+//!
+//! All four boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
 //! — for (a)/(b) directly with the front-door wrap the server applies; for (c) the
 //! full `ah_rest_server::Server`). Parts (a)/(b) use `oneshot` for hermetic,
-//! deterministic request injection; part (c) binds a real socket.
+//! deterministic request injection; parts (c)/(d) bind a real socket.
 //!
 //! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
 //! and per-run-unique databases / `PgNames` keep parallel runs isolated.
 
 use std::borrow::Cow;
-use std::fs::{File, metadata};
+use std::fs::{self, File, metadata};
 use std::io::Write;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,17 +74,20 @@ use ah_domain_types::scheduled_task::{
     ScheduledTask, ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec,
     ScheduledTaskStatus,
 };
+use ah_executor_control_proto::{AgentExitPayload, PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
-    DEFAULT_CELL_ID, Database, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore, PoolConfig,
-    ScheduledTasksStore, ServerNodeStore, TenantContext, TenantId, WakeupKind,
+    CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand, ExecutorGatewayStore,
+    HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore, NewSessionDelivery, PoolConfig,
+    RepoRecord, RepoStore, ScheduledTasksStore, ServerNodeStore, SessionDeliveryClaim,
+    SessionDeliveryCompletion, SessionDeliveryEvent, SessionDeliveryState, SessionDeliveryStore,
+    TeamId, TenantContext, TenantId, WakeupKind, shard_id_for,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::front_door::{
     DEFAULT_CANONICAL_ORIGIN, FrontDoorConfig, derive_signing_key, front_door_layer,
 };
 use ah_platform_api::hosted_boot::{
-    HostedMigrationParams, PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
-    migrate_hosted_database,
+    PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
 };
 use ah_platform_api::hosted_cell::HostedCell;
 use ah_platform_api::schema::{
@@ -84,6 +95,7 @@ use ah_platform_api::schema::{
     OPTIONAL_WORKER_DIRECT_TABLES, PgNames,
 };
 use ah_platform_api::test_support;
+use ah_platform_api::test_support::HostedFixture;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -106,10 +118,16 @@ struct TestLog {
     file: File,
 }
 
+/// This suite's log directory. Shared by [`TestLog`] and by the hosted-fixture
+/// release guard ([`test_support::HostedFixture`]) so one suite keeps one log
+/// location.
+fn test_log_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/rest")
+}
+
 impl TestLog {
     fn new(name: &str) -> Self {
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/rest");
+        let directory = test_log_dir();
         std::fs::create_dir_all(&directory).expect("create hosted boot test log directory");
         let path = directory.join(format!("hosted-boot-{name}-{}.log", uuid::Uuid::new_v4()));
         let file = File::create(&path).expect("create hosted boot test log");
@@ -497,10 +515,12 @@ fn shared_public_names() -> PgNames {
 /// sequence grant, and default-ACL revocation; this helper must not repair or
 /// broaden that catalog contract.
 async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgNames) -> String {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     sqlx::raw_sql(&format!(
         "ALTER ROLE {worker} LOGIN PASSWORD '{password}'; \
          ALTER ROLE {worker} SET search_path = {schema}, public;",
-        worker = names.worker,
+        worker = delivery_worker,
         password = TEST_WORKER_PASSWORD,
         schema = names.schema,
     ))
@@ -508,7 +528,7 @@ async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgName
     .await
     .expect("make the exact worker role a direct restricted login");
 
-    url_with_login(url, &names.worker, TEST_WORKER_PASSWORD)
+    url_with_login(url, &delivery_worker, TEST_WORKER_PASSWORD)
 }
 
 /// Assert the platform migration interpreted the authentic product catalog via
@@ -516,7 +536,7 @@ async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgName
 /// every registered relation must actually exist in the current product
 /// schema, rather than being an optional platform-only fixture.
 async fn assert_exact_product_rls_registry(admin: &AnyPool, names: &PgNames) {
-    assert_eq!(OPTIONAL_TENANT_SCOPED_TABLES.len(), 21);
+    assert_eq!(OPTIONAL_TENANT_SCOPED_TABLES.len(), 23);
     assert_eq!(OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES.len(), 19);
     assert_eq!(OPTIONAL_WORKER_DIRECT_TABLES.len(), 3);
 
@@ -717,12 +737,14 @@ fn distinct_worker_config(
 }
 
 async fn restricted_backend_count(admin: &AnyPool, names: &PgNames, operation: &str) -> i64 {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
     sqlx::query_scalar::<sqlx::Any, i64>(
         "SELECT COUNT(*) FROM pg_stat_activity \
          WHERE datname = current_database() AND usename IN ($1, $2, $3)",
     )
     .bind(&names.request)
-    .bind(&names.worker)
+    .bind(delivery_worker)
     .bind(test_support::maintenance_login_name(names))
     .fetch_one(admin)
     .await
@@ -772,64 +794,250 @@ async fn create_test_database(admin_url: &str, dbname: &str) -> String {
     url_with_database(admin_url, dbname)
 }
 
-/// Drop a test database (terminating any lingering backends first).
-async fn drop_test_database(admin_url: &str, dbname: &str) {
-    let admin = admin_pool(admin_url).await;
-    let _ = sqlx::raw_sql(
-        format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE datname = '{dbname}' AND pid <> pg_backend_pid()"
-        )
-        .as_str(),
-    )
-    .execute(&admin)
-    .await;
-    let _ = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
-        .execute(&admin)
-        .await;
-    admin.close().await;
-}
-
-async fn drop_test_roles(admin_url: &str, names: &PgNames) {
-    let admin = admin_pool(admin_url).await;
-    let maintenance_login = test_support::maintenance_login_name(names);
-    for role in [
-        &maintenance_login,
-        &names.request,
-        &names.worker,
-        &names.owner,
-        &names.maintenance,
-    ] {
-        let _ = sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {role}")).execute(&admin).await;
-    }
-    admin.close().await;
-}
-
+/// Drop the fixture's platform schemas. Roles are released separately by
+/// [`HostedFixture`], which is the only teardown path that also runs when a test
+/// aborts.
+///
+/// `names.schema` is `public` for the private-database fixtures (see
+/// [`shared_public_names`]); dropping it is harmless because the whole database
+/// is dropped immediately afterwards, and `CASCADE` clears the product catalog
+/// that would otherwise keep the fixture roles undroppable.
 async fn teardown(admin: &AnyPool, names: &PgNames) {
-    let _ = sqlx::raw_sql(&format!(
+    sqlx::raw_sql(&format!(
         "DROP SCHEMA IF EXISTS {schema} CASCADE; DROP SCHEMA IF EXISTS {sec} CASCADE;",
         schema = names.schema,
         sec = names.sec_schema,
     ))
     .execute(admin)
-    .await;
-    for role in [
-        &names.request,
-        &names.worker,
-        &names.owner,
-        &names.maintenance,
-    ] {
-        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {role}")).execute(admin).await;
+    .await
+    .unwrap_or_else(|error| panic!("drop hosted fixture schemas: {error}"));
+}
+
+// ============================================================================
+// Regression: an ABORTED hosted fixture must not poison the shared cluster.
+// ============================================================================
+
+/// Read the current member list of the cluster-global shared crypto executor.
+///
+/// Thin `.expect()` adapter over [`test_support::shared_crypto_executor_members`],
+/// which is owned next to the grant it observes so both this binary and
+/// `hosted_rls_boot.rs` assert on the SAME set.
+async fn shared_crypto_executor_members(admin: &AnyPool, names: &PgNames) -> Vec<String> {
+    test_support::shared_crypto_executor_members(admin, names)
+        .await
+        .expect("read shared crypto executor membership")
+}
+
+/// Every cluster-global role name one hosted fixture creates, for leak checks.
+///
+/// Derived from the platform's own destroy list rather than re-spelled here, so
+/// a role added to the fixture footprint cannot silently escape the leak check.
+fn fixture_role_names(names: &PgNames) -> Vec<String> {
+    test_support::hosted_fixture_role_names(names).expect("derive hosted fixture role names")
+}
+
+/// Return which of `roles` still exist in the cluster.
+async fn surviving_roles(admin: &AnyPool, roles: &[String]) -> Vec<String> {
+    test_support::surviving_fixture_roles(admin, roles)
+        .await
+        .expect("probe fixture role survival")
+}
+
+/// Prepare one complete hosted fixture — the real one-shot migration plus the
+/// restricted logins — inside the shared `DATABASE_URL` database.
+///
+/// This is the minimum that reproduces the cascade: the migration is what issues
+/// `GRANT @CRYPTO_EXECUTOR@ TO @OWNER@`
+/// (`platform/crates/ah-platform-api/src/schema/rls.sql:160`), and the login
+/// preparation plus product policy convergence are what create the other five
+/// cluster-global roles.
+async fn prepare_shared_database_fixture(url: &str, names: &PgNames) {
+    let admin = admin_pool(url).await;
+    sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
+        .execute(&admin)
+        .await
+        .expect("create the fixture's isolated platform schema");
+    run_migration(MigrationConfig {
+        migration_database_url: url.to_string(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("one-shot product + platform migration must succeed for a clean cluster");
+    test_support::prepare_request_login(&admin, url, names).await;
+    test_support::prepare_maintenance_login(&admin, url, names).await;
+    admin.close().await;
+}
+
+/// `ah_crypto_executor` is deliberately cluster-global, and its posture audit
+/// admits exactly ONE member: the owner currently under audit
+/// (`platform/crates/ah-platform-api/src/security.rs:1724-1794`, violation
+/// `OrgContextPosture("shared crypto executor role privileges or membership
+/// drifted")`). That makes teardown part of the security contract, not
+/// housekeeping: a fixture that aborts before tearing down leaves its own owner
+/// enrolled, and then EVERY later hosted test fails with the same misleading
+/// `MigrationError::PlatformMigration` — one real bug presenting as eleven.
+///
+/// This drives the cascade end to end. Fixture A runs the genuine one-shot
+/// migration against the shared cluster, proves the poison is really present,
+/// and then PANICS instead of tearing down — so only [`HostedFixture`]'s `Drop`
+/// can clean up. Fixture B must then migrate cleanly and see itself as the sole
+/// member of the shared executor.
+#[tokio::test(flavor = "multi_thread")]
+async fn aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor() {
+    let mut log = TestLog::new("aborted-fixture-does-not-poison");
+    let url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let admin = admin_pool(&url).await;
+
+    let aborted = PgNames::with_suffix(&uniq());
+    let aborted_roles = fixture_role_names(&aborted);
+
+    // Evidence the doomed fixture really established the shared-role state
+    // before aborting. Without it, the post-abort absence assertions below
+    // could pass vacuously against a fixture that never got set up.
+    let evidence: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let abort_names = aborted.clone();
+    let abort_url = url.clone();
+    let abort_evidence = Arc::clone(&evidence);
+    // Run the doomed fixture on its own OS thread with its own runtime. That
+    // models a genuinely aborting test most faithfully — the panic unwinds the
+    // whole fixture body, dropping the guard on the way out — and it keeps the
+    // panic catchable here instead of failing THIS test.
+    let aborting = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the doomed fixture's runtime")
+            .block_on(async move {
+                let _fixture =
+                    HostedFixture::in_shared_database(&test_log_dir(), &abort_url, &abort_names);
+                prepare_shared_database_fixture(&abort_url, &abort_names).await;
+                let observer = admin_pool(&abort_url).await;
+                let members = shared_crypto_executor_members(&observer, &abort_names).await;
+                let roles = surviving_roles(&observer, &fixture_role_names(&abort_names)).await;
+                observer.close().await;
+                {
+                    let mut evidence = abort_evidence.lock().expect("record abort evidence");
+                    evidence.push(format!("pre_abort_crypto_members={members:?}"));
+                    evidence.push(format!("pre_abort_roles={roles:?}"));
+                }
+                panic!("deliberate hosted fixture abort");
+            })
+    });
+    let payload = aborting.join().expect_err("the deliberate fixture abort must unwind");
+    let abort_message = payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    assert!(
+        abort_message.contains("deliberate hosted fixture abort"),
+        "the fixture must abort on its deliberate panic, not on something else: \
+         {abort_message:?}; log={}",
+        log.path.display()
+    );
+
+    let recorded = evidence.lock().expect("read abort evidence").clone();
+    for line in &recorded {
+        log.record(line);
     }
+    assert!(
+        recorded
+            .iter()
+            .any(|line| line.starts_with("pre_abort_crypto_members=")
+                && line.contains(&aborted.owner)),
+        "the doomed fixture must really have enrolled its owner in the shared \
+         crypto executor, otherwise this test proves nothing; evidence={recorded:?}; log={}",
+        log.path.display()
+    );
+    assert!(
+        recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
+            && aborted_roles.iter().all(|role| line.contains(role))),
+        "the doomed fixture must really have created all six cluster-global roles; \
+         evidence={recorded:?}; log={}",
+        log.path.display()
+    );
+
+    // The guard's `Drop` is the only teardown that ran. It must have left the
+    // cluster exactly as it found it.
+    let leaked_roles = surviving_roles(&admin, &aborted_roles).await;
+    log.record(format!("post_abort_leaked_roles={leaked_roles:?}"));
+    assert!(
+        leaked_roles.is_empty(),
+        "an aborted fixture must not leak cluster-global roles: {leaked_roles:?}; log={}",
+        log.path.display()
+    );
+    let members_after_abort = shared_crypto_executor_members(&admin, &aborted).await;
+    log.record(format!("post_abort_crypto_members={members_after_abort:?}"));
+    assert!(
+        !members_after_abort.contains(&aborted.owner),
+        "an aborted fixture must not leave its owner in the cluster-global \
+         {executor}: {members_after_abort:?}; log={}",
+        log.path.display(),
+        executor = aborted.crypto_executor,
+    );
+    let leaked_schemas: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pg_namespace WHERE nspname IN ($1, $2)")
+            .bind(&aborted.schema)
+            .bind(&aborted.sec_schema)
+            .fetch_one(&admin)
+            .await
+            .expect("probe aborted fixture schema survival");
+    assert_eq!(
+        leaked_schemas,
+        0,
+        "an aborted fixture must not leak its platform schemas; log={}",
+        log.path.display()
+    );
+
+    // The real consequence: the NEXT hosted fixture boots. Before the fix this
+    // failed inside the platform migration's posture audit with the opaque
+    // `MigrationError::PlatformMigration`.
+    let next = PgNames::with_suffix(&uniq());
+    let mut next_fixture = HostedFixture::in_shared_database(&test_log_dir(), &url, &next);
+    prepare_shared_database_fixture(&url, &next).await;
+    let members_after_next = shared_crypto_executor_members(&admin, &next).await;
+    log.record(format!(
+        "next_fixture_crypto_members={members_after_next:?}"
+    ));
+    assert_eq!(
+        members_after_next,
+        vec![next.owner.clone()],
+        "the shared crypto executor must admit exactly the current fixture owner; log={}",
+        log.path.display()
+    );
+
+    next_fixture.release().await;
+    let released = surviving_roles(&admin, &fixture_role_names(&next)).await;
+    assert!(
+        released.is_empty(),
+        "the explicit release path must drop every fixture role: {released:?}; log={}",
+        log.path.display()
+    );
+    admin.close().await;
 }
 
 fn bearer_for(user_id: &str, email: &str) -> String {
+    bearer_with_org(user_id, email, None)
+}
+
+fn bearer_for_org(user_id: &str, email: &str, org_id: &str) -> String {
+    bearer_with_org(user_id, email, Some(org_id))
+}
+
+fn bearer_with_org(user_id: &str, email: &str, org_id: Option<&str>) -> String {
     let config = trusted_jwt();
     let claims = AccessTokenClaims {
         sub: user_id.to_string(),
         email: email.to_string(),
         tenant_id: None,
-        org_id: None,
+        org_id: org_id.map(str::to_string),
         role: None,
         iss: config.issuer.clone(),
         aud: config.audience.clone(),
@@ -950,6 +1158,48 @@ async fn create_team(
     .await
     .unwrap();
     team_id.to_string()
+}
+
+fn run_git(repo_root: &std::path::Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .output()
+        .expect("run git command for hosted repository fixture");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed with status {} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn create_repository_fixture(root: &std::path::Path, marker: &str) -> std::path::PathBuf {
+    let repo_root = root.join(format!("{marker}-repo"));
+    fs::create_dir_all(repo_root.join("src")).expect("create hosted repository fixture");
+    fs::write(
+        repo_root.join("README.md"),
+        format!("# {marker} hosted repository\n"),
+    )
+    .expect("write hosted repository README");
+    fs::write(
+        repo_root.join("src").join("main.rs"),
+        format!("fn main() {{ println!(\"{marker}\"); }}\n"),
+    )
+    .expect("write hosted repository source");
+
+    run_git(&repo_root, &["init", "--quiet", "--initial-branch=main"]);
+    run_git(
+        &repo_root,
+        &["config", "user.email", "hosted-repo@example.test"],
+    );
+    run_git(&repo_root, &["config", "user.name", "Hosted Repo"]);
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "--quiet", "-m", "hosted fixture"]);
+    let feature_branch = format!("{marker}-feature");
+    run_git(&repo_root, &["branch", &feature_branch]);
+    repo_root
 }
 
 #[derive(Debug)]
@@ -1271,13 +1521,15 @@ fn test_sso_kek() -> (Vec<u8>, String) {
 /// layer EXACTLY as `Server::build_app`'s real-hosted branch does, returning the
 /// served app + the cell (for the RLS-alone probe + state assertions).
 async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
-    migrate_hosted_database(HostedMigrationParams {
-        migration_url: url.to_string(),
-        org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
-        names: Some(names.clone()),
+    run_migration(MigrationConfig {
+        migration_database_url: url.to_string(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
     })
     .await
-    .expect("platform migration-only preparation must succeed");
+    .expect("product/platform one-shot preparation must succeed");
 
     // Provision the request-role login, then boot the full production shape with a
     // dedicated request-role serving pool + the maintenance pool.
@@ -1353,6 +1605,7 @@ fn due_worker_task(
 // those remain a separate catalog and authority milestone.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
+    let mut log = TestLog::new("background-worker-delivery-recovery");
     let admin_url = postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
          test-hosted-serving-split-pg`; refusing a vacuous pass",
@@ -1361,6 +1614,9 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     let url = create_test_database(&admin_url, &dbname).await;
     let admin = admin_pool(&url).await;
     let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
     pre_rename_migrator()
         .run(&admin)
@@ -1501,6 +1757,244 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     .await
     .expect("authoritative migration repairs missing exact direct grant");
 
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let drift_role = format!("delivery_drift_{}", uniq());
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
+           INHERIT NOREPLICATION NOBYPASSRLS; \
+         GRANT {drift_role} TO {delivery_worker}"
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject delivery worker membership drift");
+    let role_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted delivery worker membership drift"),
+        Err(error) => error,
+    };
+    assert!(
+        role_drift_error.to_string().contains("unsafe attributes or memberships"),
+        "delivery role drift failure was not explicit: {role_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs delivery worker membership drift");
+
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT ON TABLE public.session_delivery_operations, \
+           public.feedback_requests TO {drift_role}"
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject unexpected durable-delivery ACLs");
+    let acl_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted unexpected delivery ACLs"),
+        Err(error) => error,
+    };
+    assert!(
+        acl_drift_error
+            .to_string()
+            .contains("durable session-delivery posture is unsafe"),
+        "delivery ACL drift failure was not explicit: {acl_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs unexpected delivery ACLs");
+    sqlx::query(&format!("DROP ROLE {drift_role}"))
+        .execute(&admin)
+        .await
+        .expect("drop repaired delivery membership fixture role");
+
+    sqlx::query(&format!(
+        "CREATE POLICY ah_unexpected_delivery_bypass ON public.feedback_requests \
+         TO {delivery_worker} USING (true) WITH CHECK (true)"
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject source-policy drift");
+    let source_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted an extra source policy"),
+        Err(error) => error,
+    };
+    assert!(
+        source_drift_error
+            .to_string()
+            .contains("lacks exact forced-RLS policies/grants"),
+        "source policy drift failure was not explicit: {source_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs source-policy drift");
+
+    sqlx::raw_sql(&format!(
+        "GRANT SELECT ON TABLE public.audit_events TO {}; \
+         GRANT UPDATE ON SEQUENCE public.audit_events_id_seq TO PUBLIC",
+        names.worker
+    ))
+    .execute(&admin)
+    .await
+    .expect("inject approval-audit table and sequence ACL drift");
+    let audit_drift_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted approval-audit ACL drift"),
+        Err(error) => error,
+    };
+    assert!(
+        audit_drift_error
+            .to_string()
+            .contains("lacks exact write-only worker authority"),
+        "approval-audit ACL drift failure was not explicit: {audit_drift_error:#}"
+    );
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs approval-audit ACL drift");
+
+    // Seed a consumer-acknowledged feedback operation before server startup.
+    // Startup recovery must complete its feedback row, SQL history, and
+    // projection checkpoint through the restricted delivery worker without a
+    // structured subscriber or an AHR writer registry.
+    let recovery_org = uuid::Uuid::new_v4().to_string();
+    let recovery_task = format!("delivery-recovery-task-{}", uniq());
+    let recovery_session = format!("delivery-recovery-session-{}", uniq());
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) \
+         VALUES ($1::uuid, 'Delivery recovery', $2, 'active')",
+    )
+    .bind(&recovery_org)
+    .bind(format!("delivery-recovery-{}", uniq()))
+    .execute(&admin)
+    .await
+    .expect("seed recovery org");
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, prompt, status, created_at, updated_at) \
+         VALUES ($1, $2::uuid, 'recover acknowledged delivery', 'running', NOW(), NOW())",
+    )
+    .bind(&recovery_task)
+    .bind(&recovery_org)
+    .execute(&admin)
+    .await
+    .expect("seed recovery task");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, task_id, status, started_at) \
+         VALUES ($1, $2::uuid, $3, 'running', NOW())",
+    )
+    .bind(&recovery_session)
+    .bind(&recovery_org)
+    .bind(&recovery_task)
+    .execute(&admin)
+    .await
+    .expect("seed recovery session");
+    let recovery_feedback_id: i64 = sqlx::query_scalar(
+        "INSERT INTO feedback_requests \
+           (task_id, feedback_type, question, status, org_id, session_id) \
+         VALUES ($1, 'question', 'recover me?', 'pending', $2::uuid, $3) \
+         RETURNING id::bigint",
+    )
+    .bind(&recovery_task)
+    .bind(&recovery_org)
+    .bind(&recovery_session)
+    .fetch_one(&admin)
+    .await
+    .expect("seed recovery feedback request");
+    let startup_operation_id = format!("startup-recovery-{}", uniq());
+    let startup_event = ApiSessionEvent::log(
+        ah_rest_api_contract::SessionLogLevel::Info,
+        "user: acknowledged before restart".to_string(),
+        None,
+        77,
+    );
+    let startup_payload = serde_json::to_string(&startup_event).expect("serialize startup event");
+    let startup_kind = serde_json::from_str::<serde_json::Value>(&startup_payload)
+        .expect("decode startup event")
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .expect("startup event type")
+        .to_string();
+    let recovery_store = SessionDeliveryStore::new(&admin);
+    recovery_store
+        .enqueue(&NewSessionDelivery {
+            operation_id: startup_operation_id.clone(),
+            session_id: recovery_session.clone(),
+            org_id: recovery_org.clone(),
+            message: "acknowledged before restart".to_string(),
+            idempotency_key: "feedback:acknowledged before restart".to_string(),
+            events: vec![SessionDeliveryEvent {
+                kind: startup_kind,
+                payload: startup_payload,
+            }],
+            completion: SessionDeliveryCompletion::Feedback {
+                feedback_id: recovery_feedback_id,
+                response_json: serde_json::to_string("yes").expect("serialize feedback answer"),
+                response_comment: Some("durably acknowledged".to_string()),
+                responder_user_id: Some("recovery-user".to_string()),
+            },
+        })
+        .await
+        .expect("enqueue startup recovery operation");
+    assert!(matches!(
+        recovery_store.claim(&startup_operation_id, "crashed-startup-worker", 30).await,
+        Ok(SessionDeliveryClaim::Send(_))
+    ));
+    recovery_store
+        .mark_in_flight(&startup_operation_id, "crashed-startup-worker")
+        .await
+        .expect("mark startup recovery operation in flight");
+    recovery_store
+        .mark_acknowledged(&startup_operation_id, "crashed-startup-worker")
+        .await
+        .expect("acknowledge startup recovery operation");
+
     let dependencies = DefaultServerDependencies::new(distinct_worker_config(
         &names,
         &request_url,
@@ -1511,6 +2005,92 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     .expect("exact direct restricted worker must pass dependency boot");
     let (state, abort_handles) = dependencies.into_state_with_abort_handles();
 
+    let startup_operation = recovery_store
+        .get(&startup_operation_id)
+        .await
+        .expect("read startup-recovered operation")
+        .expect("startup-recovered operation exists");
+    let (feedback_status, feedback_response, feedback_comment, feedback_responder): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, response::text, response_comment, responder_user_id \
+         FROM feedback_requests WHERE id = $1",
+    )
+    .bind(recovery_feedback_id)
+    .fetch_one(&admin)
+    .await
+    .expect("read startup-recovered feedback");
+    let startup_history_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE delivery_operation_id = $1")
+            .bind(&startup_operation_id)
+            .fetch_one(&admin)
+            .await
+            .expect("count startup-recovered history");
+    log.record(format!(
+        "startup operation={startup_operation:?} feedback_status={feedback_status} \
+         feedback_response={feedback_response:?} feedback_comment={feedback_comment:?} \
+         feedback_responder={feedback_responder:?} history={startup_history_count}"
+    ));
+    assert_eq!(startup_operation.state, SessionDeliveryState::Delivered);
+    assert!(startup_operation.projection_completed_at.is_some());
+    assert_eq!(feedback_status, "answered");
+    assert_eq!(feedback_response.as_deref(), Some("\"yes\""));
+    assert_eq!(feedback_comment.as_deref(), Some("durably acknowledged"));
+    assert_eq!(feedback_responder.as_deref(), Some("recovery-user"));
+    assert_eq!(startup_history_count, 1);
+
+    // The same DB-only path runs periodically. Seed after startup and wait for
+    // the five-second production recovery cadence; no transport is registered,
+    // so a delivered result proves the worker did not resend.
+    let periodic_operation_id = format!("periodic-recovery-{}", uniq());
+    recovery_store
+        .enqueue(&NewSessionDelivery {
+            operation_id: periodic_operation_id.clone(),
+            session_id: recovery_session.clone(),
+            org_id: recovery_org.clone(),
+            message: "periodic acknowledged delivery".to_string(),
+            idempotency_key: "direct:periodic acknowledged delivery".to_string(),
+            events: Vec::new(),
+            completion: SessionDeliveryCompletion::Direct,
+        })
+        .await
+        .expect("enqueue periodic recovery operation");
+    assert!(matches!(
+        recovery_store
+            .claim(&periodic_operation_id, "crashed-periodic-worker", 30)
+            .await,
+        Ok(SessionDeliveryClaim::Send(_))
+    ));
+    recovery_store
+        .mark_in_flight(&periodic_operation_id, "crashed-periodic-worker")
+        .await
+        .expect("mark periodic recovery operation in flight");
+    recovery_store
+        .mark_acknowledged(&periodic_operation_id, "crashed-periodic-worker")
+        .await
+        .expect("acknowledge periodic recovery operation");
+    let periodic_operation = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let operation = recovery_store
+                .get(&periodic_operation_id)
+                .await
+                .expect("poll periodic recovery operation")
+                .expect("periodic recovery operation exists");
+            if operation.state == SessionDeliveryState::Delivered
+                && operation.projection_completed_at.is_some()
+            {
+                break operation;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("periodic delivery recovery deadline");
+    log.record(format!("periodic operation={periodic_operation:?}"));
+
     let request_identity: String = sqlx::query_scalar("SELECT session_user::text")
         .fetch_one(state.db.pool())
         .await
@@ -1520,7 +2100,11 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         .await
         .expect("read worker identity");
     assert_eq!(request_identity, names.request);
-    assert_eq!(worker_identity, names.worker);
+    assert_eq!(
+        worker_identity,
+        ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("derive product delivery worker role")
+    );
     assert_ne!(request_identity, worker_identity);
 
     let org_a = uuid::Uuid::new_v4().to_string();
@@ -1573,8 +2157,509 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     tokio::join!(request_close, worker_close);
     drop(state);
     drop(admin);
-    drop_test_database(&admin_url, &dbname).await;
-    drop_test_roles(&admin_url, &names).await;
+    fixture.release().await;
+}
+
+// Regression for the exact production O18 boundary: the authenticated WebUI
+// task request succeeded far enough to create a session, but its detached BYO
+// job tried to enqueue `commands` through the forced-RLS request pool and died
+// with "new row violates row-level security policy for table commands". This
+// test crosses the production server's real durable PostgreSQL boundary under
+// distinct restricted request, maintenance, and worker logins. The gateway
+// consumer below is synthetic and in-process, using the migration-created
+// worker login; this is not evidence for real QUIC transport or a separately
+// deployed gateway/executor process.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
+    let mut log = TestLog::new("byo-task-command-roundtrip");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedbyocommand_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    pre_rename_migrator()
+        .run(&admin)
+        .await
+        .expect("prepare authentic pre-rename product catalog");
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare additive product catalog and platform roles");
+    assert_exact_product_rls_registry(&admin, &names).await;
+
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let worker = admin_pool(&worker_url).await;
+    let raw_request = admin_pool(&request_url).await;
+    let request_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&raw_request)
+        .await
+        .expect("read restricted request identity");
+    let worker_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&worker)
+        .await
+        .expect("read restricted gateway identity");
+    assert_eq!(request_identity, names.request);
+    assert_eq!(worker_identity, delivery_worker);
+    assert_ne!(request_identity, worker_identity);
+
+    let seed = schema_pool(&url, &names).await;
+    let email = format!("hosted-byo-command-{}@example.test", uniq());
+    let user_id = create_user(&seed, &email).await;
+    let org_id = create_org(&seed, &format!("hosted-byo-command-{}", uniq()), &user_id).await;
+    let team_id = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_id,
+        &user_id,
+        &team_id,
+        "O18 command boundary",
+        &format!("hosted-byo-command-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let executor_id = format!("hosted-byo-executor-{}", uniq());
+    let gateway_id = format!("hosted-byo-gateway-{}", uniq());
+    seed_live_byo_gateway(
+        &seed,
+        &executor_id,
+        &gateway_id,
+        &org_id,
+        &team_id,
+        &format!("c0ffee{}", uniq()),
+    )
+    .await;
+    seed.close().await;
+
+    // A raw request-role operation has table DML but no signed organization
+    // transaction. Preserve the exact O18 failure as a negative control: FORCE
+    // RLS must reject it rather than silently granting a process-wide bypass.
+    let unscoped_error = CommandStore::new(&raw_request)
+        .enqueue(&EnqueueCommand {
+            command_id: format!("unscoped-request-command-{}", uniq()),
+            executor_id: executor_id.clone(),
+            cell_id: DEFAULT_CELL_ID.to_string(),
+            shard_id: "unscoped-request-shard".to_string(),
+            org_id: org_id.clone(),
+            shard_epoch: 1,
+            verb: "execute_agent".to_string(),
+            payload: None,
+            idempotent: false,
+            priority: 0,
+            expires_in_secs: Some(60),
+        })
+        .await
+        .expect_err("unsigned request-role command insert must fail closed");
+    let unscoped_error = unscoped_error.to_string();
+    log.record(format!("unsigned request insert refused: {unscoped_error}"));
+    assert!(
+        unscoped_error.contains("row-level security") && unscoped_error.contains("commands"),
+        "unsigned request write must reproduce the exact O18 forced-RLS boundary: {unscoped_error}"
+    );
+    raw_request.close().await;
+
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept exact restricted principals");
+
+    // Turn the role split into an execution-time identity tripwire after the
+    // production boot assertions have passed. The HTTP request role can still
+    // create every request-scoped task/session/assignment row, but it can no
+    // longer insert a command even with valid signed context. Record the
+    // inserting session identity in the database as well: that distinguishes
+    // the exact worker login from every request, maintenance, owner, or
+    // migration-capable fallback rather than inferring it from configuration.
+    sqlx::raw_sql(&format!(
+        "REVOKE INSERT ON TABLE public.commands FROM {request};
+         CREATE TABLE public.o18_command_insert_identity_probe (
+             command_id TEXT PRIMARY KEY,
+             session_identity TEXT NOT NULL
+         );
+         CREATE FUNCTION public.o18_record_command_insert_identity()
+         RETURNS trigger
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = pg_catalog, public
+         AS $probe$
+         BEGIN
+             INSERT INTO public.o18_command_insert_identity_probe (
+                 command_id, session_identity
+             ) VALUES (NEW.command_id, session_user);
+             RETURN NEW;
+         END
+         $probe$;
+         REVOKE ALL ON FUNCTION public.o18_record_command_insert_identity() FROM PUBLIC;
+         CREATE TRIGGER o18_record_command_insert_identity
+         AFTER INSERT ON public.commands
+         FOR EACH ROW EXECUTE FUNCTION public.o18_record_command_insert_identity()",
+        request = names.request,
+    ))
+    .execute(&admin)
+    .await
+    .expect("install request-role command identity tripwire");
+
+    let bound = server.bind().await.expect("bind production hosted server");
+    let addr = bound.local_addr();
+    let base = format!("http://{addr}");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let task_prompt = format!("O18 restricted command roundtrip {}", uniq());
+    let workspace_path = "/workspace/o18-command-roundtrip";
+    let task_request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": task_prompt,
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "workspace_path": workspace_path,
+            "working_copy_mode": "in_place",
+            "output": {"format": "text", "flavor": "native"},
+            "agents": [{
+                "agent": {"software": "Codex", "version": "latest"},
+                "model": "o18-test-model",
+                "count": 1,
+                "settings": {}
+            }],
+            "taskExecutor": {"engine": "native"},
+            "labels": {"agentHarbor.executorId": executor_id}
+        }))
+        .expect("construct contract-valid hosted BYO task request");
+    let bearer = bearer_for_org(&user_id, &email, &org_id);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let response = client
+        .post(format!("{base}/api/v1/tasks"))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-AH-Tenant", &org_id)
+        .header("X-AH-Team", &team_id)
+        .json(&task_request)
+        .send()
+        .await
+        .expect("submit authenticated hosted BYO task");
+    let status = response.status();
+    let body = response.text().await.expect("read create-task response");
+    log.record(format!("create task status={status} body={body}"));
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "production hosted BYO task creation failed: {body}"
+    );
+    let created: ah_rest_api_contract::CreateTaskResponse =
+        serde_json::from_str(&body).expect("decode create-task response");
+    assert_eq!(created.session_ids.len(), 1);
+    let task_id = created.task_id;
+    let session_id = created.session_ids[0].clone();
+
+    let commands = CommandStore::new(&worker);
+    let claimed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(command) = commands
+                .claim_next_for(&gateway_id, std::slice::from_ref(&executor_id), 60)
+                .await
+                .expect("restricted worker claims hosted command")
+            {
+                break command;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("hosted background router must enqueue a command through the worker pool");
+    log.record(format!(
+        "claimed command={} executor={} org={} attempt={}",
+        claimed.command_id, claimed.executor_id, claimed.org_id, claimed.attempt_count
+    ));
+
+    assert_eq!(claimed.executor_id, executor_id);
+    assert_eq!(claimed.cell_id, DEFAULT_CELL_ID);
+    assert_eq!(claimed.org_id, org_id);
+    assert_eq!(
+        claimed.shard_id,
+        shard_id_for(&org_id, "session", &session_id)
+    );
+    assert_eq!(claimed.shard_epoch, 1);
+    assert_eq!(claimed.verb, "execute_agent");
+    assert!(
+        !claimed.idempotent,
+        "agent launch must remain non-idempotent"
+    );
+    assert_eq!(claimed.attempt_count, 1);
+
+    let envelope: serde_json::Value = serde_json::from_str(
+        claimed.payload.as_deref().expect("command carries the pull-RPC envelope"),
+    )
+    .expect("decode durable command envelope");
+    let delivered_request: PullRpcRequest = serde_json::from_value(
+        envelope.get("request").cloned().expect("durable command envelope has request"),
+    )
+    .expect("decode executor-delivered pull-RPC request");
+    match &delivered_request {
+        PullRpcRequest::ExecuteAgent {
+            session_id: delivered_session,
+            agent,
+            prompt,
+            cwd,
+            model,
+            acp_agent_cmd,
+            non_interactive,
+            fs_snapshots,
+            credential_files,
+            credential_env,
+            output_files,
+        } => {
+            assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
+            assert_eq!(agent, "codex");
+            assert_eq!(prompt.as_deref(), Some(task_prompt.as_str()));
+            assert_eq!(cwd.as_deref(), Some(workspace_path));
+            assert_eq!(model.as_deref(), Some("o18-test-model"));
+            assert_eq!(acp_agent_cmd, &None);
+            assert!(*non_interactive);
+            assert_eq!(fs_snapshots.as_deref(), Some("in_place"));
+            assert!(credential_files.is_empty());
+            assert!(credential_env.is_empty());
+            assert!(output_files.is_empty());
+        }
+        other => panic!("hosted BYO command delivered wrong request: {other:?}"),
+    }
+
+    let assignment = HostedExecutorAssignmentStore::new(&worker)
+        .get(&session_id)
+        .await
+        .expect("read hosted assignment as restricted worker")
+        .expect("hosted assignment exists");
+    assert_eq!(assignment.command_id, claimed.command_id);
+    assert_eq!(assignment.org_id, org_id);
+    assert_eq!(assignment.team_id.as_deref(), Some(team_id.as_str()));
+    assert_eq!(assignment.executor_id, executor_id);
+    assert_eq!(assignment.executor_session_id, session_id);
+    assert_eq!(
+        serde_json::from_str::<PullRpcRequest>(&assignment.request_payload)
+            .expect("decode assignment request"),
+        delivered_request
+    );
+
+    let binding: (String, Option<String>, String, String, Option<String>) = sqlx::query_as(
+        "SELECT CAST(s.org_id AS TEXT), s.team_id, s.task_id, CAST(t.org_id AS TEXT), t.team_id \
+         FROM sessions s JOIN tasks t ON t.id = s.task_id WHERE s.id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(&worker)
+    .await
+    .expect("restricted worker observes exact session/task binding");
+    assert_eq!(binding.0, org_id);
+    assert_eq!(binding.1.as_deref(), Some(team_id.as_str()));
+    assert_eq!(binding.2, task_id);
+    assert_eq!(binding.3, org_id);
+    assert_eq!(binding.4.as_deref(), Some(team_id.as_str()));
+
+    assert!(
+        commands
+            .claim_next_for(
+                &format!("{gateway_id}-competitor"),
+                std::slice::from_ref(&executor_id),
+                60,
+            )
+            .await
+            .expect("competing gateway claim remains valid")
+            .is_none(),
+        "a second gateway must not claim an already-claimed launch"
+    );
+    assert!(
+        commands
+            .mark_sent(&claimed.command_id, &gateway_id)
+            .await
+            .expect("gateway marks exact command sent")
+    );
+    let executor_stdout = format!("o18 executor completed exactly once {}", uniq());
+    let executor_result = PullRpcResponse::AgentExited(AgentExitPayload {
+        exit_code: 0,
+        stdout: executor_stdout.clone(),
+        stderr: String::new(),
+        output_files: Vec::new(),
+    });
+    let encoded_result = serde_json::to_string(&executor_result).expect("encode executor result");
+    commands
+        .mark_succeeded(&claimed.command_id, Some(&encoded_result), &gateway_id)
+        .await
+        .expect("gateway persists the fenced executor result");
+    assert!(
+        commands
+            .mark_succeeded(&claimed.command_id, Some(&encoded_result), &gateway_id)
+            .await
+            .is_err(),
+        "a duplicate terminal delivery must lose the claim fence"
+    );
+
+    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let task_response = client
+                .get(format!("{base}/api/v1/tasks/{task_id}"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org_id)
+                .header("X-AH-Team", &team_id)
+                .send()
+                .await
+                .expect("observe hosted task through request role");
+            let session_response = client
+                .get(format!("{base}/api/v1/sessions/{session_id}"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org_id)
+                .header("X-AH-Team", &team_id)
+                .send()
+                .await
+                .expect("observe hosted session through request role");
+            assert_eq!(task_response.status(), StatusCode::OK);
+            assert_eq!(session_response.status(), StatusCode::OK);
+            let task: serde_json::Value = task_response.json().await.expect("task JSON");
+            let session: serde_json::Value = session_response.json().await.expect("session JSON");
+            let assignment = HostedExecutorAssignmentStore::new(&worker)
+                .get(&session_id)
+                .await
+                .expect("poll assignment as restricted worker")
+                .expect("assignment remains durable");
+            if task["status"] == "completed"
+                && session["status"] == "completed"
+                && assignment.status == "succeeded"
+            {
+                break (task, session, assignment);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server must accept the durable result and publish terminal state");
+    assert_eq!(terminal.0["id"], task_id);
+    assert_eq!(terminal.0["session_count"], 1);
+    assert_eq!(terminal.1["id"], session_id);
+    assert_eq!(terminal.1["org_id"], org_id);
+    assert_eq!(terminal.2.command_id, claimed.command_id);
+
+    let persisted_result = commands
+        .result_of(&claimed.command_id)
+        .await
+        .expect("read persisted executor result")
+        .expect("executor result remains present");
+    assert_eq!(
+        serde_json::from_str::<PullRpcResponse>(&persisted_result)
+            .expect("decode persisted result"),
+        executor_result
+    );
+    assert_eq!(
+        commands
+            .attempt_count_of(&claimed.command_id)
+            .await
+            .expect("read durable attempt count"),
+        Some(1)
+    );
+    let command_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM commands WHERE command_id = $1 AND executor_id = $2 \
+         AND CAST(org_id AS TEXT) = $3",
+    )
+    .bind(&claimed.command_id)
+    .bind(&executor_id)
+    .bind(&org_id)
+    .fetch_one(&worker)
+    .await
+    .expect("count exact command as restricted worker");
+    assert_eq!(
+        command_count, 1,
+        "the launch must have one durable command row"
+    );
+    let insert_identities: Vec<(String, String)> = sqlx::query_as(
+        "SELECT command_id, session_identity
+           FROM public.o18_command_insert_identity_probe
+          ORDER BY command_id",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read database-side command insert identities");
+    assert_eq!(
+        insert_identities,
+        vec![(claimed.command_id.clone(), delivery_worker)],
+        "the one durable launch must be inserted by the exact dedicated delivery-worker login"
+    );
+    let output_event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_events WHERE session_id = $1 AND payload LIKE $2",
+    )
+    .bind(&session_id)
+    .bind(format!("%{executor_stdout}%"))
+    .fetch_one(&worker)
+    .await
+    .expect("observe accepted executor output through restricted worker storage");
+    assert_eq!(
+        output_event_count, 1,
+        "executor output must be accepted exactly once"
+    );
+    log.record(format!(
+        "terminal task={task_id} session={session_id} command={} result={persisted_result}",
+        claimed.command_id
+    ));
+
+    shutdown_tx.send(()).expect("signal production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    worker.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1588,6 +2673,9 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
     let url = create_test_database(&admin_url, &dbname).await;
     let admin = admin_pool(&url).await;
     let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
     pre_rename_migrator()
         .run(&admin)
@@ -1630,8 +2718,7 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
     drop(occupied);
     teardown(&admin, &names).await;
     admin.close().await;
-    drop_test_database(&admin_url, &dbname).await;
-    drop_test_roles(&admin_url, &names).await;
+    fixture.release().await;
 }
 
 // ============================================================================
@@ -1646,6 +2733,9 @@ async fn rest_server_forced_rls_bites_through_served_platform_router() {
     );
     let admin = admin_pool(&url).await;
     let names = PgNames::with_suffix(&uniq());
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::in_shared_database(&test_log_dir(), &url, &names);
     sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
         .execute(&admin)
         .await
@@ -1749,6 +2839,7 @@ async fn rest_server_forced_rls_bites_through_served_platform_router() {
     drop(seed);
     cell.shutdown().await.expect("hosted cell structured shutdown");
     teardown(&admin, &names).await;
+    fixture.release().await;
 }
 
 // ============================================================================
@@ -1763,6 +2854,9 @@ async fn rest_server_front_door_enforces_worker_contract() {
     );
     let admin = admin_pool(&url).await;
     let names = PgNames::with_suffix(&uniq());
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::in_shared_database(&test_log_dir(), &url, &names);
     sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
         .execute(&admin)
         .await
@@ -1877,6 +2971,951 @@ async fn rest_server_front_door_enforces_worker_contract() {
 
     cell.shutdown().await.expect("hosted cell structured shutdown");
     teardown(&admin, &names).await;
+    fixture.release().await;
+}
+
+// OT8 hosted-parity repository slice: exercise the genuine product store and
+// request routes over the production prepared catalog. The repository catalog
+// subsystem (`RepositoryCatalogStore` / `repository_catalog` /
+// `repository_metadata`) is intentionally separate and is not reached here.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_project_repository_requests_use_signed_restricted_transactions() {
+    let mut log = TestLog::new("project-repository-signed-request-transactions");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedprojectrepo_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    pre_rename_migrator()
+        .run(&admin)
+        .await
+        .expect("prepare authentic pre-rename product catalog");
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare product catalog and authoritative platform security layer");
+    assert_exact_product_rls_registry(&admin, &names).await;
+
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+
+    let fixture_dir = tempfile::tempdir().expect("create repository fixture directory");
+    let team_a_root = create_repository_fixture(fixture_dir.path(), "alpha");
+    let team_b_root = create_repository_fixture(fixture_dir.path(), "beta");
+    let org_root = create_repository_fixture(fixture_dir.path(), "org-level");
+    let nonmember_root = create_repository_fixture(fixture_dir.path(), "nonmember");
+    let other_org_root = create_repository_fixture(fixture_dir.path(), "other-org");
+    let team_a_session_root = fixture_dir.path().join("team-a-session-workspace");
+    let team_b_session_root = fixture_dir.path().join("team-b-session-workspace");
+    let org_session_root = fixture_dir.path().join("org-session-workspace");
+    for workspace in [
+        &team_a_session_root,
+        &team_b_session_root,
+        &org_session_root,
+    ] {
+        fs::create_dir_all(workspace).expect("create hosted session workspace fixture");
+    }
+
+    let seed = schema_pool(&url, &names).await;
+    let owner_email = format!("hosted-project-owner-{}@example.test", uniq());
+    let owner_user = create_user(&seed, &owner_email).await;
+    let org_a = create_org(
+        &seed,
+        &format!("hosted-project-org-a-{}", uniq()),
+        &owner_user,
+    )
+    .await;
+    let team_a = uuid::Uuid::new_v4().to_string();
+    let team_b = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_a,
+        &owner_user,
+        &team_a,
+        "Repository Alpha",
+        &format!("hosted-project-alpha-{}", uniq()),
+        "active",
+    )
+    .await;
+    create_team(
+        &seed,
+        &org_a,
+        &owner_user,
+        &team_b,
+        "Repository Beta",
+        &format!("hosted-project-beta-{}", uniq()),
+        "active",
+    )
+    .await;
+
+    let other_user = create_user(
+        &seed,
+        &format!("hosted-project-other-{}@example.test", uniq()),
+    )
+    .await;
+    let nonmember_team = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_a,
+        &other_user,
+        &nonmember_team,
+        "Repository Nonmember",
+        &format!("hosted-project-nonmember-{}", uniq()),
+        "active",
+    )
+    .await;
+    let org_b = create_org(
+        &seed,
+        &format!("hosted-project-org-b-{}", uniq()),
+        &other_user,
+    )
+    .await;
+    let other_org_team = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_b,
+        &other_user,
+        &other_org_team,
+        "Repository Other Org",
+        &format!("hosted-project-other-org-{}", uniq()),
+        "active",
+    )
+    .await;
+
+    let viewer_user = create_user(
+        &seed,
+        &format!("hosted-project-viewer-{}@example.test", uniq()),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO org_members (id, org_id, user_id, role) \
+         VALUES ($1, $2::uuid, $3, 'viewer')",
+    )
+    .bind(format!("hosted-project-viewer-org-{}", uniq()))
+    .bind(&org_a)
+    .bind(&viewer_user)
+    .execute(&seed)
+    .await
+    .expect("seed viewer org membership");
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ($1, $2, $3::uuid, $4, 'viewer', 'active')",
+    )
+    .bind(format!("hosted-project-viewer-team-{}", uniq()))
+    .bind(&team_a)
+    .bind(&org_a)
+    .bind(&viewer_user)
+    .execute(&seed)
+    .await
+    .expect("seed viewer team membership");
+
+    let owner_session = format!("hosted-project-owner-cookie-{}", uniq());
+    let owner_csrf = format!("hosted-project-owner-csrf-{}", uniq());
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id_hash, user_id, auth_level, csrf_token, acting_org_id, acting_team_id, expires_at) \
+         VALUES ($1, $2, 'authenticated', $3, $4::uuid, $5, NOW() + INTERVAL '15 minutes')",
+    )
+    .bind(ah_auth::hash_session_id(&owner_session))
+    .bind(&owner_user)
+    .bind(&owner_csrf)
+    .bind(&org_a)
+    .bind(&team_a)
+    .execute(&seed)
+    .await
+    .expect("seed owner browser session");
+    let viewer_session = format!("hosted-project-viewer-cookie-{}", uniq());
+    let viewer_csrf = format!("hosted-project-viewer-csrf-{}", uniq());
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id_hash, user_id, auth_level, csrf_token, acting_org_id, acting_team_id, expires_at) \
+         VALUES ($1, $2, 'authenticated', $3, $4::uuid, $5, NOW() + INTERVAL '15 minutes')",
+    )
+    .bind(ah_auth::hash_session_id(&viewer_session))
+    .bind(&viewer_user)
+    .bind(&viewer_csrf)
+    .bind(&org_a)
+    .bind(&team_a)
+    .execute(&seed)
+    .await
+    .expect("seed viewer browser session");
+    let team_a_session = format!("hosted-project-team-a-session-{}", uniq());
+    let team_b_session = format!("hosted-project-team-b-session-{}", uniq());
+    let org_session = format!("hosted-project-org-session-{}", uniq());
+    for (session_id, team_id, workspace_path) in [
+        (
+            team_a_session.as_str(),
+            Some(team_a.as_str()),
+            team_a_session_root.as_path(),
+        ),
+        (
+            team_b_session.as_str(),
+            Some(team_b.as_str()),
+            team_b_session_root.as_path(),
+        ),
+        (org_session.as_str(), None, org_session_root.as_path()),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions \
+             (id, org_id, team_id, status, workspace_path, started_at) \
+             VALUES ($1, $2::uuid, $3, 'running', $4, NOW())",
+        )
+        .bind(session_id)
+        .bind(&org_a)
+        .bind(team_id)
+        .bind(workspace_path.to_string_lossy().as_ref())
+        .execute(&seed)
+        .await
+        .expect("seed team-scoped session workspace");
+    }
+    seed.close().await;
+
+    let mut config =
+        distinct_worker_config(&names, &request_url, Some(worker_url), &maintenance_url);
+    config.bind_addr = "127.0.0.1:0".parse().expect("dynamic loopback bind");
+    let dependencies = DefaultServerDependencies::new(config.clone())
+        .await
+        .expect("production dependencies accept exact restricted principals");
+    let (state, dependency_abort_handles) = dependencies.into_state_with_abort_handles();
+    let request_database = Arc::clone(&state.db);
+    let request_identity: (String, String) =
+        sqlx::query_as("SELECT session_user::text, current_user::text")
+            .fetch_one(request_database.pool())
+            .await
+            .expect("inspect product request database identity");
+    assert_eq!(
+        request_identity,
+        (names.request.clone(), names.request.clone())
+    );
+
+    let server = Server::with_state(config, state)
+        .await
+        .expect("full hosted server accepts production dependency state");
+
+    // Install an execution-time identity probe only after both production boot
+    // assertions have accepted the authoritative catalog. The trigger runs as
+    // the invoker and therefore records the identity that actually executes
+    // each RepoStore INSERT, rather than a configured role name.
+    sqlx::raw_sql(&format!(
+        "CREATE TABLE public.ot8_repo_request_identity_probe (
+             repo_id BIGINT PRIMARY KEY,
+             session_identity TEXT NOT NULL,
+             current_identity TEXT NOT NULL
+         );
+         GRANT INSERT ON TABLE public.ot8_repo_request_identity_probe TO {request};
+         CREATE FUNCTION public.ot8_record_repo_request_identity()
+         RETURNS trigger
+         LANGUAGE plpgsql
+         SET search_path = pg_catalog, public
+         AS $probe$
+         BEGIN
+             INSERT INTO public.ot8_repo_request_identity_probe (
+                 repo_id, session_identity, current_identity
+             ) VALUES (NEW.id, session_user, current_user);
+             RETURN NEW;
+         END
+         $probe$;
+         REVOKE ALL ON FUNCTION public.ot8_record_repo_request_identity() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION public.ot8_record_repo_request_identity() TO {request};
+         CREATE TRIGGER ot8_record_repo_request_identity
+         AFTER INSERT ON public.repos
+         FOR EACH ROW EXECUTE FUNCTION public.ot8_record_repo_request_identity()",
+        request = names.request,
+    ))
+    .execute(&admin)
+    .await
+    .expect("install RepoStore request identity probe");
+
+    let tenant_a = TenantContext::new(TenantId::new(&org_a).expect("valid org A"));
+    let tenant_b = TenantContext::new(TenantId::new(&org_b).expect("valid org B"));
+    let team_a_id = TeamId::new(&team_a).expect("valid team A");
+    let team_b_id = TeamId::new(&team_b).expect("valid team B");
+    let nonmember_team_id = TeamId::new(&nonmember_team).expect("valid nonmember team");
+    let other_org_team_id = TeamId::new(&other_org_team).expect("valid other-org team");
+    let created_at = "2026-09-12T12:34:56.123456Z".to_string();
+    let record = |root: &std::path::Path, marker: &str| RepoRecord {
+        id: 9_999_999,
+        vcs: "git".to_string(),
+        root_path: Some(root.to_string_lossy().into_owned()),
+        remote_url: Some(format!("https://example.test/{marker}-{}.git", uniq())),
+        default_branch: Some("main".to_string()),
+        created_at: created_at.clone(),
+    };
+
+    let team_a_store = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .with_team(Some(team_a_id.clone()))
+        .with_org_level_access(false);
+    let team_a_repo = team_a_store
+        .insert(&record(&team_a_root, "alpha"))
+        .await
+        .expect("signed team A repository insert");
+    let org_repo = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .insert(&record(&org_root, "org-level"))
+        .await
+        .expect("signed org-level repository insert");
+    let team_b_repo = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .with_team(Some(team_b_id.clone()))
+        .insert(&record(&team_b_root, "beta"))
+        .await
+        .expect("signed team B repository insert");
+    let nonmember_repo = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .with_team(Some(nonmember_team_id))
+        .insert(&record(&nonmember_root, "nonmember"))
+        .await
+        .expect("signed nonmember-team repository fixture insert");
+    let other_org_repo = RepoStore::for_database(request_database.as_ref(), &tenant_b)
+        .with_team(Some(other_org_team_id))
+        .insert(&record(&other_org_root, "other-org"))
+        .await
+        .expect("signed other-org repository insert");
+    assert!(
+        team_a_repo < org_repo
+            && org_repo < team_b_repo
+            && team_b_repo < nonmember_repo
+            && nonmember_repo < other_org_repo,
+        "PostgreSQL must allocate distinct monotonically increasing owned-sequence ids"
+    );
+    assert_ne!(
+        team_a_repo, 9_999_999,
+        "caller record id must not replace SERIAL"
+    );
+
+    let inserted = team_a_store
+        .get_by_id(team_a_repo)
+        .await
+        .expect("get team A repository by id")
+        .expect("team A repository exists");
+    assert_eq!(
+        inserted.root_path.as_deref(),
+        Some(team_a_root.to_string_lossy().as_ref())
+    );
+    chrono::DateTime::parse_from_rfc3339(&inserted.created_at)
+        .expect("PostgreSQL timestamptz projection must decode as RFC3339");
+    assert_eq!(
+        team_a_store
+            .get_by_root_path(team_a_root.to_string_lossy().as_ref())
+            .await
+            .expect("get team A repository by root")
+            .expect("team A root exists")
+            .id,
+        team_a_repo
+    );
+    assert!(
+        team_a_store
+            .get_by_id(team_b_repo)
+            .await
+            .expect("team-scoped foreign get")
+            .is_none(),
+        "team A store must not widen to team B"
+    );
+    assert!(
+        team_a_store
+            .get_by_root_path(team_b_root.to_string_lossy().as_ref())
+            .await
+            .expect("team-scoped foreign root get")
+            .is_none(),
+        "team A root lookup must not widen to team B"
+    );
+    assert!(
+        team_a_store
+            .get_by_id(i64::MAX)
+            .await
+            .expect("missing repository id lookup")
+            .is_none()
+    );
+    assert!(
+        team_a_store
+            .get_by_root_path("/definitely/missing/hosted-repository")
+            .await
+            .expect("missing repository root lookup")
+            .is_none()
+    );
+    let team_a_only = team_a_store.list().await.expect("list team A repositories");
+    assert_eq!(
+        team_a_only.iter().map(|repo| repo.id).collect::<Vec<_>>(),
+        vec![team_a_repo]
+    );
+    let team_a_with_org = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .with_team(Some(team_a_id.clone()))
+        .with_org_level_access(true)
+        .list()
+        .await
+        .expect("list team A and org-level repositories");
+    let team_a_with_org_ids = team_a_with_org
+        .iter()
+        .map(|repo| repo.id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        team_a_with_org_ids,
+        std::collections::HashSet::from([team_a_repo, org_repo])
+    );
+    let no_team_viewer = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .with_org_level_access(false)
+        .list()
+        .await
+        .expect("list non-operator without selected team");
+    assert!(
+        no_team_viewer.is_empty(),
+        "missing team must never widen ordinary membership"
+    );
+    let no_team_operator = RepoStore::for_database(request_database.as_ref(), &tenant_a)
+        .with_org_level_access(true)
+        .list()
+        .await
+        .expect("list operator organization-level repositories without a selected team");
+    assert_eq!(
+        no_team_operator.iter().map(|repository| repository.id).collect::<Vec<_>>(),
+        vec![org_repo],
+        "a missing team may expose explicit organization-level rows, never every team's rows"
+    );
+    assert!(
+        RepoStore::for_database(request_database.as_ref(), &tenant_b)
+            .with_team(Some(
+                TeamId::new(&other_org_team).expect("valid other team")
+            ))
+            .get_by_id(team_a_repo)
+            .await
+            .expect("cross-org repository get")
+            .is_none(),
+        "signed org B transaction must not read org A"
+    );
+
+    let unsigned_error = RepoStore::new(request_database.pool(), &tenant_a)
+        .list()
+        .await
+        .expect_err("raw PostgreSQL RepoStore must fail closed");
+    assert!(
+        unsigned_error.to_string().contains("RepoStore::for_database"),
+        "unsigned refusal must name the typed constructor: {unsigned_error}"
+    );
+    let unsigned_visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos")
+        .fetch_one(request_database.pool())
+        .await
+        .expect("unsigned request-role repository read");
+    assert_eq!(
+        unsigned_visible, 0,
+        "unsigned request role must see no repositories"
+    );
+    let mut org_a_tx = request_database
+        .begin_tenant_tx(&org_a)
+        .await
+        .expect("begin signed org A negative-control transaction");
+    let cross_org_write = sqlx::query(
+        "INSERT INTO repos (org_id, team_id, vcs, root_path, created_at) \
+         VALUES ($1::uuid, $2, 'git', $3, NOW())",
+    )
+    .bind(&org_b)
+    .bind(&other_org_team)
+    .bind(format!("/cross-org-write-denied-{}", uniq()))
+    .execute(org_a_tx.as_mut())
+    .await
+    .expect_err("signed org A transaction must not write org B");
+    assert!(
+        cross_org_write.to_string().contains("row-level security"),
+        "cross-org write must be denied by FORCE RLS: {cross_org_write}"
+    );
+    drop(org_a_tx);
+
+    let identities: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT session_identity, current_identity \
+         FROM ot8_repo_request_identity_probe ORDER BY session_identity, current_identity",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read RepoStore execution identities");
+    assert_eq!(
+        identities,
+        vec![(names.request.clone(), names.request.clone())]
+    );
+    let identity_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ot8_repo_request_identity_probe")
+            .fetch_one(&admin)
+            .await
+            .expect("count probed RepoStore inserts");
+    assert_eq!(identity_count, 5);
+    let repo_acl: (bool, bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT \
+           has_table_privilege($1, 'public.repos', 'SELECT') \
+             AND has_table_privilege($1, 'public.repos', 'INSERT') \
+             AND has_table_privilege($1, 'public.repos', 'UPDATE') \
+             AND has_table_privilege($1, 'public.repos', 'DELETE'), \
+           has_sequence_privilege($1, 'public.repos_id_seq', 'USAGE') \
+             AND has_sequence_privilege($1, 'public.repos_id_seq', 'SELECT'), \
+           has_table_privilege($2, 'public.repos', 'SELECT'), \
+           has_table_privilege($2, 'public.repos', 'INSERT') \
+             OR has_table_privilege($2, 'public.repos', 'UPDATE') \
+             OR has_table_privilege($2, 'public.repos', 'DELETE'), \
+           has_sequence_privilege($2, 'public.repos_id_seq', 'USAGE') \
+             OR has_sequence_privilege($2, 'public.repos_id_seq', 'SELECT'), \
+           has_table_privilege($3, 'public.repos', 'SELECT') \
+             OR has_table_privilege($3, 'public.repos', 'INSERT') \
+             OR has_table_privilege($3, 'public.repos', 'UPDATE') \
+             OR has_table_privilege($3, 'public.repos', 'DELETE'), \
+           has_sequence_privilege($3, 'public.repos_id_seq', 'USAGE') \
+             OR has_sequence_privilege($3, 'public.repos_id_seq', 'SELECT')",
+    )
+    .bind(&names.request)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .fetch_one(&admin)
+    .await
+    .expect("inspect exact repository role authority");
+    assert_eq!(repo_acl, (true, true, true, false, false, false, false));
+
+    let bound = server.bind().await.expect("bind production hosted repository server");
+    let addr = bound.local_addr();
+    let base = format!("http://{addr}");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build hosted repository client");
+
+    let (default_status, default_repos) =
+        hosted_browser_json(&client, &base, &owner_session, "/api/v1/repos", None).await;
+    assert_eq!(default_status, StatusCode::OK);
+    let default_ids = default_repos
+        .as_array()
+        .expect("owner repository list")
+        .iter()
+        .filter_map(|repo| repo["id"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        default_ids,
+        std::collections::HashSet::from([team_a_repo.to_string(), org_repo.to_string()])
+    );
+
+    let (beta_status, beta_repos) = hosted_browser_json(
+        &client,
+        &base,
+        &owner_session,
+        "/api/v1/repos",
+        Some(&team_b),
+    )
+    .await;
+    assert_eq!(beta_status, StatusCode::OK);
+    let beta_ids = beta_repos
+        .as_array()
+        .expect("beta repository list")
+        .iter()
+        .filter_map(|repo| repo["id"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        beta_ids,
+        std::collections::HashSet::from([team_b_repo.to_string(), org_repo.to_string()])
+    );
+
+    let (viewer_status, viewer_repos) =
+        hosted_browser_json(&client, &base, &viewer_session, "/api/v1/repos", None).await;
+    assert_eq!(viewer_status, StatusCode::OK);
+    let viewer_ids = viewer_repos
+        .as_array()
+        .expect("viewer repository list")
+        .iter()
+        .filter_map(|repo| repo["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(viewer_ids, vec![team_a_repo.to_string()]);
+
+    sqlx::query("UPDATE auth_sessions SET acting_team_id = NULL WHERE id_hash = $1")
+        .bind(ah_auth::hash_session_id(&viewer_session))
+        .execute(&admin)
+        .await
+        .expect("remove viewer persisted team hint");
+    let (missing_hint_status, missing_hint_repos) =
+        hosted_browser_json(&client, &base, &viewer_session, "/api/v1/repos", None).await;
+    assert_eq!(missing_hint_status, StatusCode::OK);
+    let missing_hint_ids = missing_hint_repos
+        .as_array()
+        .expect("missing-hint viewer repository list")
+        .iter()
+        .filter_map(|repo| repo["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        missing_hint_ids,
+        vec![team_a_repo.to_string()],
+        "a missing hint must resolve only from live membership, never to broad organization scope"
+    );
+
+    sqlx::query(
+        "UPDATE team_members SET status = 'removed' \
+         WHERE team_id = $1 AND org_id = $2::uuid AND user_id = $3",
+    )
+    .bind(&team_a)
+    .bind(&org_a)
+    .bind(&viewer_user)
+    .execute(&admin)
+    .await
+    .expect("revoke viewer team membership");
+    let (revoked_membership_status, revoked_membership_repos) =
+        hosted_browser_json(&client, &base, &viewer_session, "/api/v1/repos", None).await;
+    assert_eq!(revoked_membership_status, StatusCode::OK);
+    assert!(
+        revoked_membership_repos
+            .as_array()
+            .expect("revoked-membership viewer repository list")
+            .is_empty(),
+        "a viewer without live team membership must not fall back to organization-level rows"
+    );
+    sqlx::query(
+        "UPDATE team_members SET status = 'active' \
+         WHERE team_id = $1 AND org_id = $2::uuid AND user_id = $3",
+    )
+    .bind(&team_a)
+    .bind(&org_a)
+    .bind(&viewer_user)
+    .execute(&admin)
+    .await
+    .expect("restore authoritative viewer team membership");
+    sqlx::query("UPDATE auth_sessions SET acting_team_id = $1 WHERE id_hash = $2")
+        .bind(&team_a)
+        .bind(ah_auth::hash_session_id(&viewer_session))
+        .execute(&admin)
+        .await
+        .expect("restore authoritative viewer team hint");
+
+    for denied_team in [&nonmember_team, &other_org_team] {
+        let (status, body) = hosted_browser_json(
+            &client,
+            &base,
+            &owner_session,
+            "/api/v1/repos",
+            Some(denied_team),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "unowned team selection must fail"
+        );
+        assert_eq!(body["error"], "forbidden");
+    }
+    let (malformed_status, _) = hosted_browser_json(
+        &client,
+        &base,
+        &owner_session,
+        "/api/v1/repos",
+        Some("not-a-team-uuid"),
+    )
+    .await;
+    assert_eq!(malformed_status, StatusCode::FORBIDDEN);
+    let conflicting_selection = client
+        .get(format!("{base}/api/v1/repos?__ah_selected_team={team_b}"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &team_a)
+        .send()
+        .await
+        .expect("conflicting selected-team transports request");
+    assert_eq!(conflicting_selection.status(), StatusCode::FORBIDDEN);
+    let forged_org = client
+        .get(format!("{base}/api/v1/repos"))
+        .header("host", "agent-harbor.com")
+        .header(
+            "Authorization",
+            bearer_for_org(&owner_user, &owner_email, &org_b),
+        )
+        .send()
+        .await
+        .expect("forged cross-org bearer request");
+    assert_eq!(forged_org.status(), StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE auth_sessions SET acting_team_id = $1 WHERE id_hash = $2")
+        .bind(&nonmember_team)
+        .bind(ah_auth::hash_session_id(&owner_session))
+        .execute(&admin)
+        .await
+        .expect("install forged nonmember session team hint");
+    let (forged_hint_status, forged_hint_repos) =
+        hosted_browser_json(&client, &base, &owner_session, "/api/v1/repos", None).await;
+    assert_eq!(forged_hint_status, StatusCode::OK);
+    let forged_hint_ids = forged_hint_repos
+        .as_array()
+        .expect("forged session-hint repository list")
+        .iter()
+        .filter_map(|repo| repo["id"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    let fallback_repo = if team_a < team_b {
+        team_a_repo
+    } else {
+        team_b_repo
+    };
+    assert_eq!(
+        forged_hint_ids,
+        std::collections::HashSet::from([fallback_repo.to_string(), org_repo.to_string()]),
+        "a forged persisted hint must fall back only to a live membership and never expose its team"
+    );
+    assert!(!forged_hint_ids.contains(&nonmember_repo.to_string()));
+    sqlx::query("UPDATE auth_sessions SET acting_team_id = $1 WHERE id_hash = $2")
+        .bind(&team_a)
+        .bind(ah_auth::hash_session_id(&owner_session))
+        .execute(&admin)
+        .await
+        .expect("restore authoritative owner session team hint");
+
+    let (branches_status, branches) = hosted_browser_json(
+        &client,
+        &base,
+        &owner_session,
+        &format!("/api/v1/repositories/{team_a_repo}/branches"),
+        None,
+    )
+    .await;
+    assert_eq!(branches_status, StatusCode::OK);
+    assert!(
+        branches["branches"]
+            .as_array()
+            .expect("repository branches")
+            .iter()
+            .any(|branch| branch["name"] == "alpha-feature")
+    );
+    let (files_status, files) = hosted_browser_json(
+        &client,
+        &base,
+        &owner_session,
+        &format!("/api/v1/repositories/{team_a_repo}/files"),
+        None,
+    )
+    .await;
+    assert_eq!(files_status, StatusCode::OK);
+    assert!(
+        files["files"]
+            .as_array()
+            .expect("repository files")
+            .iter()
+            .any(|file| file["path"] == "src/main.rs")
+    );
+    let (autocomplete_status, autocomplete) = hosted_browser_json(
+        &client,
+        &base,
+        &owner_session,
+        &format!("/api/v1/repositories/{team_a_repo}/autocomplete?types=files&q=main"),
+        None,
+    )
+    .await;
+    assert_eq!(autocomplete_status, StatusCode::OK);
+    assert!(
+        autocomplete["files"]
+            .as_array()
+            .expect("repository autocomplete files")
+            .iter()
+            .any(|file| file["path"] == "src/main.rs")
+    );
+    for forbidden_repo in [team_b_repo, other_org_repo] {
+        let (status, _) = hosted_browser_json(
+            &client,
+            &base,
+            &owner_session,
+            &format!("/api/v1/repositories/{forbidden_repo}/files"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (viewer_org_repo_status, _) = hosted_browser_json(
+        &client,
+        &base,
+        &viewer_session,
+        &format!("/api/v1/repositories/{org_repo}/files"),
+        None,
+    )
+    .await;
+    assert_eq!(viewer_org_repo_status, StatusCode::NOT_FOUND);
+
+    let semantic_allowed = client
+        .get(format!("{base}/api/v1/semantic-search/status"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .query(&[("workspace_path", team_a_root.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .expect("authorized semantic repository workspace status");
+    assert_eq!(semantic_allowed.status(), StatusCode::OK);
+    let semantic_forbidden = client
+        .get(format!("{base}/api/v1/semantic-search/status"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .query(&[("workspace_path", team_b_root.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .expect("cross-team semantic repository workspace status");
+    assert_eq!(semantic_forbidden.status(), StatusCode::NOT_FOUND);
+
+    let viewer_team_session = client
+        .get(format!("{base}/api/v1/semantic-search/status"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={viewer_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .query(&[(
+            "workspace_path",
+            team_a_session_root.to_string_lossy().as_ref(),
+        )])
+        .send()
+        .await
+        .expect("viewer team-session workspace status");
+    assert_eq!(viewer_team_session.status(), StatusCode::OK);
+    let viewer_org_session = client
+        .get(format!("{base}/api/v1/semantic-search/status"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={viewer_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .query(&[(
+            "workspace_path",
+            org_session_root.to_string_lossy().as_ref(),
+        )])
+        .send()
+        .await
+        .expect("viewer organization-session workspace status");
+    assert_eq!(viewer_org_session.status(), StatusCode::NOT_FOUND);
+    let owner_org_session = client
+        .get(format!("{base}/api/v1/semantic-search/status"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .query(&[(
+            "workspace_path",
+            org_session_root.to_string_lossy().as_ref(),
+        )])
+        .send()
+        .await
+        .expect("owner organization-session workspace status");
+    assert_eq!(owner_org_session.status(), StatusCode::OK);
+    let owner_other_team_session = client
+        .get(format!("{base}/api/v1/semantic-search/status"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .query(&[(
+            "workspace_path",
+            team_b_session_root.to_string_lossy().as_ref(),
+        )])
+        .send()
+        .await
+        .expect("cross-team session workspace status");
+    assert_eq!(owner_other_team_session.status(), StatusCode::NOT_FOUND);
+
+    let snapshot_allowed = client
+        .post(format!("{base}/api/v1/snapshots"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-CSRF-Token", &owner_csrf)
+        .json(&serde_json::json!({
+            "workspacePath": team_a_root.to_string_lossy(),
+            "name": "signed-request-team-a-repository"
+        }))
+        .send()
+        .await
+        .expect("authorized repository workspace snapshot");
+    assert_eq!(snapshot_allowed.status(), StatusCode::CREATED);
+    let snapshot_forbidden = client
+        .post(format!("{base}/api/v1/snapshots"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-CSRF-Token", &owner_csrf)
+        .json(&serde_json::json!({
+            "workspacePath": team_b_root.to_string_lossy(),
+            "name": "cross-team-repository-must-not-snapshot"
+        }))
+        .send()
+        .await
+        .expect("cross-team repository workspace snapshot");
+    assert_eq!(snapshot_forbidden.status(), StatusCode::NOT_FOUND);
+    let session_snapshot_forbidden = client
+        .post(format!("{base}/api/v1/snapshots"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={owner_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-CSRF-Token", &owner_csrf)
+        .json(&serde_json::json!({
+            "sessionId": team_b_session,
+            "name": "cross-team-session-must-not-snapshot"
+        }))
+        .send()
+        .await
+        .expect("cross-team session snapshot");
+    assert_eq!(session_snapshot_forbidden.status(), StatusCode::NOT_FOUND);
+    let viewer_org_snapshot_forbidden = client
+        .post(format!("{base}/api/v1/snapshots"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={viewer_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-CSRF-Token", &viewer_csrf)
+        .json(&serde_json::json!({
+            "workspacePath": org_session_root.to_string_lossy(),
+            "name": "viewer-org-session-must-not-snapshot"
+        }))
+        .send()
+        .await
+        .expect("viewer organization-session workspace snapshot");
+    assert_eq!(
+        viewer_org_snapshot_forbidden.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    log.record(format!(
+        "request={} repos={{team_a:{team_a_repo},org:{org_repo},team_b:{team_b_repo},other:{other_org_repo}}}",
+        names.request
+    ));
+    shutdown_tx.send(()).expect("request hosted repository shutdown");
+    tokio::time::timeout(Duration::from_secs(20), server_handle)
+        .await
+        .expect("hosted repository server shutdown deadline")
+        .expect("join hosted repository server")
+        .expect("hosted repository server shutdown");
+    for handle in dependency_abort_handles {
+        handle.abort();
+    }
+    request_database.pool().close().await;
+    drop(request_database);
+    assert_no_restricted_backends(&admin, &names, "hosted repository shutdown", &mut log).await;
+    admin.close().await;
+    fixture.release().await;
 }
 
 // ============================================================================
@@ -1900,6 +3939,9 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     // Product and platform tables share production's `public` data schema while
     // cluster-global roles/security schemas stay unique under parallel tests.
     let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
     // Reproduce the real mixed-version rollout boundary: the exact pre-rename
     // embedded product manifest exists first, then the one-shot performs only
     // additive schema expansion plus platform preparation. The current server
@@ -2125,8 +4167,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         Err(e) => {
             teardown(&admin, &names).await;
             admin.close().await;
-            drop_test_database(&admin_url, &dbname).await;
-            drop_test_roles(&admin_url, &names).await;
+            fixture.release().await;
             panic!("the unified real-hosted ah-rest-server must boot: {e}");
         }
     };
@@ -3262,6 +5303,5 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     release.await.expect("join delayed backend release");
     teardown(&admin, &names).await;
     admin.close().await;
-    drop_test_database(&admin_url, &dbname).await;
-    drop_test_roles(&admin_url, &names).await;
+    fixture.release().await;
 }

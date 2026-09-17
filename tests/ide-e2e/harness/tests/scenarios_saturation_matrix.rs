@@ -768,9 +768,9 @@ fn branch_ids(sessions: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|session| {
-            session["agentfsBranchId"]
+            session["agentharborfsBranchId"]
                 .as_str()
-                .or_else(|| session["agentfs_branch_id"].as_str())
+                .or_else(|| session["agentharborfs_branch_id"].as_str())
                 .map(ToOwned::to_owned)
         })
         .collect()

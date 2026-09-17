@@ -781,7 +781,13 @@ impl RecordingAggregator {
             | TaskManagerMessage::SessionFileEvent(_)
             | TaskManagerMessage::PassthroughPing(_)
             | TaskManagerMessage::PassthroughPong(_)
-            | TaskManagerMessage::BacklogFloor(_) => {
+            | TaskManagerMessage::BacklogFloor(_)
+            | TaskManagerMessage::RegisterPromptSubscriber(_)
+            // The AHR aggregator has no lifecycle state to publish, so the
+            // producer's drain announcement carries no work for it. Keep
+            // reading: a single `task_manager_sock` connection may be shared
+            // by several sessions, so this frame must not end the connection.
+            | TaskManagerMessage::ProducerDrained(_) => {
                 debug!(
                     session_id = %session_id,
                     "Ignoring non-event task_manager_sock frame in M7 aggregator (covered in M8/M10)"
@@ -793,6 +799,10 @@ impl RecordingAggregator {
             TaskManagerMessage::InjectInput(_)
             | TaskManagerMessage::Signal(_)
             | TaskManagerMessage::SendPrompt(_)
+            | TaskManagerMessage::SendPromptOperation(_)
+            | TaskManagerMessage::PromptDeliveryAck(_)
+            | TaskManagerMessage::PromptSubscriberReady(_)
+            | TaskManagerMessage::TerminalStatusPublished(_)
             | TaskManagerMessage::DeliverQuestionAnswer(_) => {
                 warn!(
                     session_id = %session_id,
@@ -953,6 +963,12 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
+        TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
+        TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
+        TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
+        TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
+        TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
+        TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
     }
 }
 
@@ -1427,6 +1443,12 @@ impl DaemonSessionClient {
     #[doc(hidden)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Override the discovery budget without changing production defaults.
+    #[doc(hidden)]
+    pub fn set_overall_timeout_for_tests(&mut self, timeout: Duration) {
+        self.overall_timeout = timeout;
     }
 
     /// Test helper: drop the underlying stream so the next send forces a

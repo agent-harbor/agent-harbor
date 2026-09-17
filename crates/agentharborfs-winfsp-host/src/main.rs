@@ -1,0 +1,4797 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! AgentHarborFS WinFsp host.
+//!
+//! This adapter exposes AgentHarborFS branches under `\\branches\\<branch-id>` and a minimal
+//! control namespace under `\\.agentharborfs`.
+
+use anyhow::Result;
+use clap::Parser;
+use std::path::PathBuf;
+
+/// Per-callback operation counters.
+///
+/// Compiled on every platform so its unit tests run everywhere, but only
+/// *called* from the Windows adapter — the crate has no filesystem
+/// implementation elsewhere (`main` bails immediately off Windows).
+///
+/// That deliberate split is exactly what `dead_code` reports off Windows:
+/// the counters, the `OpClass` variants, and `OpTimer` have no caller on a
+/// non-Windows build and cannot have one, because the only call sites live
+/// behind `#[cfg(target_os = "windows")]` below. The allow is scoped to the
+/// platforms where that is true rather than blanket-applied, so a genuinely
+/// dead item on Windows — the platform that ships — is still reported.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod op_counters;
+
+#[cfg(target_os = "windows")]
+use {
+    agentharborfs_core::{
+        BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, ShareMode,
+    },
+    agentharborfs_proto::{BranchInfo, Request, Response, SnapshotInfo, validate_request},
+    ssz::{Decode, Encode},
+    std::{
+        ffi::c_void,
+        path::{Component, Path},
+        sync::{Arc, Mutex},
+    },
+    tracing::{error, info},
+    winfsp::FspError,
+    winfsp::{
+        Result as WinFspResult, U16CStr,
+        constants::FspCleanupFlags,
+        filesystem::{
+            DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
+            VolumeInfo, WideNameInfo,
+        },
+        host::{FileSystemHost, VolumeParams},
+        winfsp_init,
+    },
+    winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES},
+};
+
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::{
+    Foundation::{
+        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE,
+        STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    },
+    Storage::FileSystem::{
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    },
+};
+
+#[derive(Parser)]
+struct Args {
+    /// Drive letter to mount (e.g. X:)
+    mount_point: String,
+    /// Path to a JSON config file (agentharborfs_core::FsConfig).
+    /// When supplied, fully replaces the auto-derived defaults; the
+    /// `--workspace-root` / `--backstore-*` / `--overlay-*` flags
+    /// below are ignored.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Workspace root used to derive defaults.  When omitted, the
+    /// host walks up from CWD per `specs/Public/Glossary.md`
+    /// § "Workspace" — `.ah-workspace` marker → top-most multi-repo
+    /// parent → nearest VCS root → CWD.
+    #[arg(long)]
+    workspace_root: Option<PathBuf>,
+
+    /// Backstore mode.  Default: `hostfs` (writes spill to the
+    /// directory passed via `--backstore-root`, enabling the
+    /// reflink/block-clone fast path on ReFS).  `in-memory` keeps
+    /// upper-layer state in RAM only.
+    #[arg(long, value_parser = ["hostfs", "in-memory"])]
+    backstore: Option<String>,
+
+    /// Backstore root directory.  Default:
+    /// `agentharborfs_core::config::default_backstore_root(<workspace-root>)`
+    /// — a per-user, per-workspace directory OUTSIDE the workspace.
+    /// Created if it does not exist.  Only meaningful when
+    /// `--backstore=hostfs`.
+    #[arg(long)]
+    backstore_root: Option<PathBuf>,
+
+    /// Overlay mode.  Default: `auto` (enabled, lower-root =
+    /// workspace).  `disabled` runs FsCore standalone with no
+    /// read-through to the host filesystem.
+    #[arg(long, value_parser = ["auto", "disabled"])]
+    overlay: Option<String>,
+
+    /// Overlay lower-root override.  Default: workspace root.
+    /// Only meaningful when overlay is enabled.
+    #[arg(long)]
+    overlay_lower_root: Option<PathBuf>,
+
+    /// Branch-creation materialization mode — see
+    /// `agentharborfs_core::config::MaterializationMode`.  Default:
+    /// `eager` (reflinks the lower tree at branch create time when
+    /// the backstore filesystem supports it; falls back to byte-copy
+    /// otherwise).  `lazy` skips upfront materialization entirely
+    /// (intended for controlled CI environments).
+    #[arg(long, value_parser = ["lazy", "eager"])]
+    materialization_mode: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+// WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
+// Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
+const AGENTHARBORFS_IOCTL_CMD: u32 = 0x8000_2000;
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedPath {
+    Root,
+    BranchesContainer,
+    BranchRoot(BranchId),
+    BranchPath(BranchId, PathBuf),
+    /// A ghost directory inside a branch's workspace-prefix chain.
+    ///
+    /// `depth` is how many prefix components have been traversed.  At
+    /// `depth = 0` the path is `<mount>/branches/<id>` itself (which is
+    /// also returned as `BranchRoot` for code symmetry — both should be
+    /// handled identically by callers, but `BranchRoot` is kept as a
+    /// separate variant so existing call sites don't need to change
+    /// when the workspace prefix is empty / unset).  At
+    /// `depth = prefix.len()` the path equals the workspace root — but
+    /// `resolve_winfsp_path` returns `BranchPath(id, "/")` for that
+    /// case rather than `BranchPrefixGhost`.
+    ///
+    /// `BranchPrefixGhost(id, depth)` represents
+    /// `1 <= depth < prefix.len()`.
+    ///
+    /// `readdir` on a ghost dir returns the next prefix component **plus**
+    /// whatever else the host has at the same drive-relative path, as
+    /// read-only passthrough entries — see
+    /// [`AgentHarborFsWinFsp::list_branch_prefix_ghost`] for why omitting
+    /// them made lookup and enumeration disagree.  All other ops
+    /// (`getattr` → directory, `open` → succeeds with no underlying handle,
+    /// `write` / `create` / `delete` → `ACCESS_DENIED`).
+    BranchPrefixGhost(BranchId, usize),
+    /// A path on the redirected drive that is **not** under the
+    /// branch's workspace prefix — e.g. `D:\blocksense-dev-deps\…\gcc.exe`
+    /// when the branch's workspace is `D:\ah\dev\agent-harbor`.
+    ///
+    /// The sandbox's per-process device map redirects an entire DOS
+    /// drive letter to the branch root, so *every* path on that drive
+    /// arrives here, not just workspace paths.  Returning `NotFound`
+    /// for these would sever the toolchain (compilers, SDKs, package
+    /// caches) that lives elsewhere on the same drive, which is not
+    /// what the sandbox is supposed to isolate: only the **workspace**
+    /// gets overlay semantics.
+    ///
+    /// Per `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+    /// §5.2, the correct class for these is **Read-only passthrough**
+    /// ("Read-only host access after policy approval"): reads resolve
+    /// to the real host object, every write is denied with
+    /// `STATUS_ACCESS_DENIED`.
+    ///
+    /// The payload is the **drive-relative** path (`/blocksense-dev-deps/…`);
+    /// the host path is reconstructed by joining it onto the branch's
+    /// drive root — see `AgentHarborFsWinFsp::branch_drive_root`.
+    BranchPassthrough(BranchId, PathBuf),
+    ControlDir,
+    ControlFile,
+    WorkspacePath(PathBuf),
+    NotFound,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct FileContext {
+    handle_id: Option<HandleId>,
+    path: String,
+    is_dir: bool,
+    pending_delete: Mutex<bool>,
+    /// Set when this handle refers to a
+    /// [`ResolvedPath::BranchPassthrough`] target — a real host object
+    /// exposed **read-only** through the redirected drive per
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// row 3.  Mutually exclusive with `handle_id` (no AgentHarborFS handle
+    /// exists for passthrough objects).
+    passthrough: Option<PassthroughContext>,
+}
+
+/// Open state for a host passthrough handle.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct PassthroughContext {
+    /// Absolute host path (e.g. `D:\blocksense-dev-deps\…\gcc.exe`).
+    host_path: PathBuf,
+    /// `None` for directories; `Some` for files.
+    file: Mutex<Option<std::fs::File>>,
+    /// `true` only when the target classifies as
+    /// [`PathCategory::WritableCarveout`] — spec §5.2 row 4, "Persistent
+    /// carve-out (opt-in)": *direct host R/W, survives past teardown*.
+    /// Every other passthrough target is row 3, read-only, and its
+    /// [`std::fs::File`] is opened without write access.
+    writable: bool,
+}
+
+#[cfg(target_os = "windows")]
+struct AgentHarborFsWinFsp {
+    core: Arc<FsCore>,
+    volume_label: Mutex<String>,
+}
+
+/// Strip a branch's workspace-prefix components off the tail of an
+/// absolute **workspace root**, yielding the **drive root** that
+/// workspace lives on (e.g. `D:\ah\dev\agent-harbor` minus `["ah","dev",
+/// "agent-harbor"]` → `D:\`).
+///
+/// The two are related by construction: the prefix *is* the
+/// drive-relative path of the workspace root (see
+/// `agentharborfs_core::config::workspace_prefix_for_path` and
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+/// § "Drive-Shaped Branch Layout").  The check is componentwise and
+/// case-insensitive, and **fails closed** — returning `None`, i.e. no
+/// passthrough at all — if the two ever disagree, rather than guessing a
+/// root and exposing an unrelated part of the host filesystem.
+///
+/// Returns `None` for an empty prefix: a branch whose workspace sits at
+/// the branch root has no drive shape, so there is no "rest of the
+/// drive" to pass through.
+#[cfg(target_os = "windows")]
+fn drive_root_from_lower_root(lower_root: &Path, prefix: &[String]) -> Option<PathBuf> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut root = lower_root.to_path_buf();
+    for expected in prefix.iter().rev() {
+        let name = root.file_name()?.to_str()?.to_string();
+        if !name.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+        root = root.parent()?.to_path_buf();
+    }
+    Some(root)
+}
+
+/// Pick the drive root for a branch out of the **per-branch** workspace
+/// roots recorded on its `PathPolicyConfig` (spec §5.2 row 1,
+/// "Workspace").
+///
+/// Why this exists rather than only consulting the host's global
+/// `overlay.lower_root`:
+///
+/// One `agentharborfs-winfsp-host` process serves branches for MANY different
+/// workspaces — that is the stated design property of the drive-shaped
+/// layout ("Each branch carries its OWN prefix, so a single shared WinFsp
+/// host process can serve overlays for many different workspaces
+/// concurrently", `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+/// § "Drive-Shaped Branch Layout").  `FsConfig::overlay.lower_root`, by
+/// contrast, is a single process-wide value fixed at host startup from
+/// `--workspace-root`.  Deriving the drive root from it therefore only
+/// worked for the ONE branch whose workspace happens to equal the host's
+/// own: for every other branch the componentwise check failed, the
+/// fail-closed path disabled passthrough entirely, and every
+/// non-workspace path on the redirected drive resolved to
+/// `STATUS_OBJECT_NAME_NOT_FOUND`.  Because the redirect covers the whole
+/// drive letter, that includes the sandboxed child's own image and its
+/// imported DLLs, so the child died at load time with
+/// `STATUS_DLL_NOT_FOUND` (0xC0000135) — the exact opposite of M4's
+/// "Ensure `ReadOnlyPassthrough` READS still succeed" and M5's "must not
+/// break `rustc.exe` self-exec or `link.exe` system-lib access"
+/// (`specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+/// lines 151 and 180).
+///
+/// The branch's own policy carries the absolute host workspace path
+/// (`PathPolicyConfig::workspace_roots`, populated by
+/// `ah_sandbox::PathPolicyBuilder::workspace`), which is exactly the
+/// value `workspace_prefix_for_path` was applied to when the branch was
+/// created — so it is the authoritative per-branch source.
+///
+/// Each candidate is still validated with [`drive_root_from_lower_root`],
+/// so a policy listing an unrelated workspace cannot silently widen what
+/// the branch exposes: only a root whose tail matches this branch's
+/// prefix componentwise is accepted.
+#[cfg(target_os = "windows")]
+fn drive_root_from_workspace_roots(roots: &[PathBuf], prefix: &[String]) -> Option<PathBuf> {
+    roots.iter().find_map(|root| drive_root_from_lower_root(root, prefix))
+}
+
+/// Join a drive-relative path (`/blocksense-dev-deps/bin/gcc.exe`) onto a
+/// drive root.
+///
+/// The join is componentwise and **rejects any `.` or `..` segment**, so
+/// a passthrough target can never escape the drive root by traversal.
+/// Rejecting rather than normalizing is deliberate: WinFsp hands us
+/// already-canonicalized paths, so a relative segment reaching this
+/// function means something is wrong and the safe answer is to refuse.
+#[cfg(target_os = "windows")]
+fn join_drive_relative(drive_root: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut out = drive_root.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => {}
+            Component::Normal(s) => out.push(s),
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Copy a host object's self-relative security descriptor into
+/// `buffer`, returning its size in bytes (0 when it cannot be read).
+///
+/// `buffer = None` is the size query WinFsp issues before it allocates.
+/// A "buffer too small" failure still fills the required size, and
+/// reporting it is how WinFsp learns to come back with a larger buffer.
+/// Any other failure (the host object vanished, the caller lacks
+/// `READ_CONTROL`) reports 0 — "no descriptor" — rather than failing the
+/// query: a missing owner degrades one consumer, an error breaks every
+/// open of the object.
+///
+/// OWNER + GROUP + DACL only. Retrieving a SACL needs `SE_SECURITY_NAME`,
+/// which a sandbox host must not require.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfilesecurityw>
+#[cfg(target_os = "windows")]
+fn read_host_security_descriptor(host_path: &Path, buffer: Option<&mut [c_void]>) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetFileSecurityW,
+        OWNER_SECURITY_INFORMATION,
+    };
+    const REQUESTED: u32 =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+
+    let wide: Vec<u16> = host_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut needed: u32 = 0;
+    let (out, capacity) = match buffer {
+        None => (std::ptr::null_mut(), 0u32),
+        Some(buf) => (buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32),
+    };
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `out` is
+    // either null with a zero capacity or a live slice of exactly
+    // `capacity` bytes; `needed` is a live out-parameter.
+    unsafe { GetFileSecurityW(wide.as_ptr(), REQUESTED, out, capacity, &mut needed) };
+    needed as u64
+}
+
+/// Whether a path reached through the redirected drive as a
+/// [`ResolvedPath::BranchPassthrough`] may be **written**, given its
+/// [`PathCategory`].
+///
+/// Exhaustive on purpose — a new `PathCategory` must not default to
+/// writable through this door.
+///
+/// * [`PathCategory::WritableCarveout`] — spec §5.2 row 4, the only
+///   class an operator can opt a host path into with `--mount-rw`:
+///   "Writes go directly to host filesystem, no overlay" and survive
+///   teardown.
+/// * [`PathCategory::ReadOnlyPassthrough`] — row 3: reads only.
+/// * [`PathCategory::Blacklisted`] — row 5: denied for reads too.
+/// * [`PathCategory::OverlayBackedCache`] — row 2: writes must copy-up
+///   into the **session upper** and be discarded at teardown, which this
+///   host-passthrough door cannot do. Denying here is correct: the
+///   interpose shim routes `--overlay` paths through the AgentHarborFS
+///   daemon (`OVERLAY_ROOTS` in
+///   `crates/agentharborfs-interpose-shim/src/windows/mod.rs`), so a
+///   correctly-hooked overlay write never arrives as a passthrough write.
+///   Allowing it here would mutate the host cache — exactly what row 2
+///   forbids.
+/// * [`PathCategory::Workspace`] — row 1: overlay semantics, served as
+///   `BranchPath`, never as passthrough. Denying is the fail-closed
+///   answer if the classifier and the resolver ever disagree.
+#[cfg(target_os = "windows")]
+fn passthrough_write_allowed(category: PathCategory) -> bool {
+    match category {
+        PathCategory::WritableCarveout => true,
+        PathCategory::ReadOnlyPassthrough
+        | PathCategory::Blacklisted
+        | PathCategory::OverlayBackedCache
+        | PathCategory::Workspace => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_winfsp_path(
+    path: &Path,
+    branch_prefix_lookup: impl Fn(BranchId) -> Vec<String>,
+) -> ResolvedPath {
+    let components: Vec<_> = path.components().collect();
+
+    if components.is_empty()
+        || (components.len() == 1
+            && (components[0] == Component::RootDir
+                || matches!(components[0], Component::Prefix(_))))
+    {
+        return ResolvedPath::Root;
+    }
+
+    let start = if matches!(
+        components.first(),
+        Some(Component::RootDir) | Some(Component::Prefix(_))
+    ) {
+        1
+    } else {
+        0
+    };
+
+    if start >= components.len() {
+        return ResolvedPath::Root;
+    }
+
+    let first = match components[start] {
+        Component::Normal(s) => s,
+        _ => return ResolvedPath::NotFound,
+    };
+
+    if first == "branches" {
+        if components.len() == start + 1 {
+            return ResolvedPath::BranchesContainer;
+        }
+
+        let branch_str = match components[start + 1] {
+            Component::Normal(s) => s,
+            _ => return ResolvedPath::NotFound,
+        };
+
+        let branch_str = match branch_str.to_str() {
+            Some(s) => s,
+            None => return ResolvedPath::NotFound,
+        };
+
+        let branch_id = match branch_str.parse::<BranchId>() {
+            Ok(id) => id,
+            Err(_) => return ResolvedPath::NotFound,
+        };
+
+        if components.len() == start + 2 {
+            return ResolvedPath::BranchRoot(branch_id);
+        }
+
+        // Collect the under-branch components into &str for the prefix walk.
+        let rest_components = &components[(start + 2)..];
+
+        // Look up this branch's workspace prefix.
+        let prefix_owned: Vec<String> = branch_prefix_lookup(branch_id);
+        let workspace_prefix_components: Vec<&str> =
+            prefix_owned.iter().map(|s| s.as_str()).collect();
+
+        // No workspace prefix configured — preserve legacy mapping.
+        if workspace_prefix_components.is_empty() {
+            let mut branch_path = PathBuf::from("/");
+            for component in rest_components {
+                if let Component::Normal(s) = component {
+                    branch_path.push(s);
+                } else {
+                    return ResolvedPath::NotFound;
+                }
+            }
+            return ResolvedPath::BranchPath(branch_id, branch_path);
+        }
+
+        // Helper: the drive-relative path formed by every component
+        // under `\branches\<id>\`.  This is what the sandboxed process
+        // originally named on the redirected drive, minus the letter.
+        let drive_relative = || -> Option<PathBuf> {
+            let mut p = PathBuf::from("/");
+            for component in rest_components {
+                match component {
+                    Component::Normal(s) => p.push(s),
+                    _ => return None,
+                }
+            }
+            Some(p)
+        };
+
+        // Walk rest against the workspace prefix.
+        let prefix_len = workspace_prefix_components.len();
+        let rest_len = rest_components.len();
+
+        // Validate every rest component is a Normal segment up to
+        // min(rest_len, prefix_len) and matches case-insensitively.
+        let compare_len = rest_len.min(prefix_len);
+        for i in 0..compare_len {
+            let seg = match rest_components[i] {
+                Component::Normal(s) => match s.to_str() {
+                    Some(s) => s,
+                    None => return ResolvedPath::NotFound,
+                },
+                _ => return ResolvedPath::NotFound,
+            };
+            if !seg.eq_ignore_ascii_case(workspace_prefix_components[i]) {
+                // Off the workspace prefix chain: this is some OTHER
+                // location on the drive the sandbox redirected — the
+                // toolchain, a sibling checkout, a package cache.
+                // Spec §5.2 row 3 (Read-only passthrough): resolve it
+                // to the real host object, read-only.  Returning
+                // `NotFound` here (the previous behavior) made the
+                // whole drive disappear except the workspace, which is
+                // why a genuinely-live device map could not be shipped.
+                return match drive_relative() {
+                    Some(rel) => ResolvedPath::BranchPassthrough(branch_id, rel),
+                    None => ResolvedPath::NotFound,
+                };
+            }
+        }
+
+        if rest_len < prefix_len {
+            // All matched so far, still inside the ghost chain.
+            return ResolvedPath::BranchPrefixGhost(branch_id, rest_len);
+        }
+
+        if rest_len == prefix_len {
+            // Exactly the workspace root inside the branch.
+            return ResolvedPath::BranchPath(branch_id, PathBuf::from("/"));
+        }
+
+        // rest_len > prefix_len — append the trailing components after
+        // the prefix to "/".
+        let mut branch_path = PathBuf::from("/");
+        for component in &rest_components[prefix_len..] {
+            if let Component::Normal(s) = component {
+                branch_path.push(s);
+            } else {
+                return ResolvedPath::NotFound;
+            }
+        }
+        return ResolvedPath::BranchPath(branch_id, branch_path);
+    }
+
+    if first == ".agentharborfs" {
+        if components.len() == start + 1 {
+            return ResolvedPath::ControlDir;
+        }
+
+        let second = match components[start + 1] {
+            Component::Normal(s) => s,
+            _ => return ResolvedPath::NotFound,
+        };
+
+        if second == "control" && components.len() == start + 2 {
+            return ResolvedPath::ControlFile;
+        }
+
+        return ResolvedPath::NotFound;
+    }
+
+    // Paths outside branches/ and .agentharborfs/ live in the default workspace.
+    let mut ws_path = PathBuf::from("/");
+    for component in &components[start..] {
+        if let Component::Normal(s) = component {
+            ws_path.push(s);
+        } else {
+            return ResolvedPath::NotFound;
+        }
+    }
+    ResolvedPath::WorkspacePath(ws_path)
+}
+
+#[cfg(target_os = "windows")]
+impl AgentHarborFsWinFsp {
+    fn new(core: Arc<FsCore>) -> Self {
+        Self {
+            core,
+            volume_label: Mutex::new("AgentHarborFS".to_string()),
+        }
+    }
+
+    /// Components of the workspace prefix recorded for `branch_id`, or
+    /// the empty vector when the branch has no prefix (legacy "workspace
+    /// at branch root" layout).  See `Branch::workspace_prefix` in
+    /// `agentharborfs-core`.
+    fn branch_prefix_components(&self, branch_id: BranchId) -> Vec<String> {
+        let Some(prefix) = self.core.branch_workspace_prefix(branch_id) else {
+            return Vec::new();
+        };
+        let trimmed = prefix.trim_start_matches('/');
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed.split('/').map(|s| s.to_string()).collect()
+        }
+    }
+
+    /// The **drive root** of the volume this branch's workspace lives
+    /// on (e.g. `D:\` for a workspace at `D:\ah\dev\agent-harbor`).
+    ///
+    /// Derivation: the branch's `workspace_prefix` is by construction the
+    /// drive-relative POSIX path of that branch's workspace root (see
+    /// `agentharborfs_core::config::workspace_prefix_for_path` and
+    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+    /// § "Drive-Shaped Branch Layout").  Stripping the prefix's
+    /// components off the tail of the workspace root therefore yields
+    /// exactly the drive root — and the componentwise, case-insensitive
+    /// check makes the derivation fail closed (returning `None`, i.e. no
+    /// passthrough) if the two ever disagree.
+    ///
+    /// Two sources are consulted, in this order:
+    ///
+    /// 1. **The branch's own** `PathPolicyConfig::workspace_roots` (spec
+    ///    §5.2 row 1) — authoritative, because one host process serves
+    ///    branches for many different workspaces and this is the only
+    ///    per-branch record of the workspace's absolute host path.
+    /// 2. The host's process-wide `overlay.lower_root` — the legacy
+    ///    single-workspace case (a host started with `--workspace-root`
+    ///    equal to the branch's workspace, and any branch created without
+    ///    a per-branch policy, e.g. by `ah agent fs branch create`).
+    ///
+    /// Consulting (1) first is what makes the read-only passthrough
+    /// contract hold for EVERY branch instead of only the one whose
+    /// workspace matches the host's startup `--workspace-root`.  See
+    /// [`drive_root_from_workspace_roots`] for the failure mode that
+    /// ordering fixes.
+    fn branch_drive_root(&self, branch_id: BranchId) -> Option<PathBuf> {
+        let prefix = self.branch_prefix_components(branch_id);
+        if let Some(policy) = self.core.branch_path_policy(branch_id) {
+            if let Some(root) = drive_root_from_workspace_roots(&policy.workspace_roots, &prefix) {
+                return Some(root);
+            }
+        }
+        let lower_root = self.core.config().overlay.lower_root.clone()?;
+        drive_root_from_lower_root(&lower_root, &prefix)
+    }
+
+    /// Absolute host path for a [`ResolvedPath::BranchPassthrough`]
+    /// target, or `None` when the drive root cannot be derived.
+    ///
+    /// `rel` is the drive-relative path (`/blocksense-dev-deps/gcc.exe`).
+    fn passthrough_host_path(&self, branch_id: BranchId, rel: &Path) -> Option<PathBuf> {
+        join_drive_relative(&self.branch_drive_root(branch_id)?, rel)
+    }
+
+    /// Whether a passthrough target may be **written**.
+    ///
+    /// True only for [`PathCategory::WritableCarveout`] — spec §5.2 row 4,
+    /// "Persistent carve-out (opt-in) … Direct host R/W", the class an
+    /// operator opts into with `ah agent sandbox --mount-rw <path>`
+    /// (`ah_sandbox::PathPolicyBuilder::carveout` →
+    /// [`agentharborfs_core::PathPolicyConfig::writable_carveouts`]).
+    ///
+    /// Everything else on the redirected drive is row 3, read-only
+    /// passthrough, and fails closed here: an undrivable drive root, a
+    /// branch with no policy, or a zero-config mount all classify away
+    /// from `WritableCarveout` and therefore deny.
+    ///
+    /// # Why this is not simply "deny every passthrough write"
+    ///
+    /// It used to be, and that silently broke row 4 whenever the carve-out
+    /// sat on the workspace's own drive letter. The per-process device map
+    /// is drive-letter granular — it cannot redirect the workspace subtree
+    /// alone — so a `--mount-rw` target on that drive arrives here as a
+    /// passthrough path, and an unconditional deny turns the *opt-in
+    /// writable* class into a read-only one. The contract it violates is
+    /// explicit: writes "go directly to host filesystem, no overlay" and
+    /// "survive past sandbox teardown"
+    /// (`PathPolicyConfig::writable_carveouts`, and
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2).
+    ///
+    /// This was latent until the device map reached descendants
+    /// (`9d5735213`): before that a carve-out write issued by anything
+    /// other than the directly launched child resolved the drive letter to
+    /// the host volume and never reached this adapter.
+    fn passthrough_is_writable_carveout(&self, branch_id: BranchId, rel: &Path) -> bool {
+        match self.passthrough_host_path(branch_id, rel) {
+            Some(host) => {
+                passthrough_write_allowed(self.core.classify_path_for_branch(branch_id, &host))
+            }
+            None => false,
+        }
+    }
+
+    /// The absolute host path of this branch's **workspace root** — the
+    /// directory whose drive-relative form is the branch's
+    /// `workspace_prefix` (e.g. `D:\ah\dev\agent-harbor` for prefix
+    /// `/ah/dev/agent-harbor`).
+    ///
+    /// `None` when the branch has no drive shape (empty prefix) or its
+    /// drive root cannot be derived — the same fail-closed condition as
+    /// [`AgentHarborFsWinFsp::branch_drive_root`].
+    fn branch_workspace_root(&self, branch_id: BranchId) -> Option<PathBuf> {
+        let prefix = self.branch_prefix_components(branch_id);
+        let mut root = self.branch_drive_root(branch_id)?;
+        for component in &prefix {
+            root.push(component);
+        }
+        Some(root)
+    }
+
+    /// The logical **host** path a branch-relative path corresponds to,
+    /// for feeding the lexical `classify_path` family.
+    ///
+    /// `branch_relative` is rooted at the branch's workspace (`/Cargo.toml`
+    /// means `<workspace>\Cargo.toml`), so the correct logical path is
+    /// that path joined onto the branch's own workspace root.  Getting
+    /// this right matters as soon as a branch carries a
+    /// `PathPolicyConfig`: the policy's `workspace_roots` hold absolute
+    /// host paths, so a logical path built from a *guessed* drive root
+    /// would not be under any workspace root and every in-workspace write
+    /// would classify as `ReadOnlyPassthrough` and be denied.
+    ///
+    /// Falls back to [`AgentHarborFsWinFsp::reconstruct_logical_path`] when the
+    /// branch has no derivable workspace root, or when the join is refused
+    /// (a `..` segment) — both fail closed, i.e. towards a path that does
+    /// not match any workspace root rather than towards one that does.
+    fn branch_logical_path(&self, branch_id: BranchId, branch_relative: &Path) -> PathBuf {
+        self.branch_workspace_root(branch_id)
+            .and_then(|ws| join_drive_relative(&ws, branch_relative))
+            .unwrap_or_else(|| Self::reconstruct_logical_path(branch_relative))
+    }
+
+    /// Attributes for a real host object, in WinFsp's `FileInfo` shape.
+    fn passthrough_file_info(meta: &std::fs::Metadata) -> FileInfo {
+        let mut info: FileInfo = unsafe { std::mem::zeroed() };
+        info.file_attributes = if meta.is_dir() {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_ARCHIVE
+        };
+        let size = if meta.is_dir() { 0 } else { meta.len() };
+        info.file_size = size;
+        info.allocation_size = size;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| Self::now_filetime(d.as_secs() as i64, d.subsec_nanos()))
+            .unwrap_or(0);
+        info.creation_time = mtime;
+        info.last_access_time = mtime;
+        info.last_write_time = mtime;
+        info.change_time = mtime;
+        info
+    }
+
+    /// Turn a byte count into the return value WinFsp's `Read` operation
+    /// expects.
+    ///
+    /// **A zero-byte read MUST be reported as `STATUS_END_OF_FILE`, not as
+    /// success with `BytesTransferred = 0`.**  That is the contract every
+    /// WinFsp reference implementation follows: `memfs`'s `Read` returns
+    /// `STATUS_END_OF_FILE` up front when the offset is at or past the
+    /// file size, before it copies anything —
+    /// <https://github.com/winfsp/winfsp/blob/master/tst/memfs/memfs.cpp>
+    /// (`Read`), against the interface declared in
+    /// <https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>
+    /// (`FSP_FILE_SYSTEM_INTERFACE::Read`).
+    ///
+    /// Returning `Ok(0)` instead makes the caller retry the identical
+    /// request forever: the FSD reports a successful transfer of nothing,
+    /// so the requester's "read until I have my bytes" loop makes no
+    /// progress and never sees EOF.  That is not a theoretical concern —
+    /// it is the observed failure mode.  MSYS2's runtime reads
+    /// `<git>\etc\nsswitch.conf` (211 bytes) with a 32 KiB request; the
+    /// follow-up request at `offset = 211` returned `Ok(0)` and every
+    /// sandboxed `bash` then span at 100 % CPU inside the loader,
+    /// deadlocking the whole `sandbox_workspace_agentharborfs_windows` suite
+    /// (nextest reported 360 s timeouts) once the read-only passthrough
+    /// made those host files reachable through the redirected drive at
+    /// all.
+    ///
+    /// The `expected == 0` guard keeps a genuine zero-length request
+    /// (WinFsp can issue one) a success rather than an EOF error.
+    fn read_result(transferred: usize, expected: usize) -> WinFspResult<u32> {
+        if transferred == 0 && expected != 0 {
+            return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
+        }
+        Ok(transferred as u32)
+    }
+
+    /// Write a directory-entry name into a `DirInfo` with the length WinFsp
+    /// expects: **the characters only, without the terminating NUL**.
+    ///
+    /// # The defect this exists to prevent
+    ///
+    /// `FSP_FSCTL_DIR_INFO` is length-prefixed, not NUL-terminated: WinFsp
+    /// derives the name length as `Size - sizeof(FSP_FSCTL_DIR_INFO)`
+    /// (`FileNameBuf` is the trailing flexible array; WinFsp's own `memfs`
+    /// sets `Size = sizeof(FSP_FSCTL_DIR_INFO) + wcslen(FileName) *
+    /// sizeof(WCHAR)`).
+    ///
+    /// `winfsp::filesystem::WideNameInfo::set_name` appends a NUL and
+    /// includes it in that size, so every entry this host reported was
+    /// **one character too long, ending in U+0000**. The consequences are
+    /// invisible in the common cases and fatal in the precise ones:
+    ///
+    /// * a plain `dir` still looks right — the trailing NUL prints as
+    ///   nothing;
+    /// * a *prefix* wildcard still matches (`READ*` absorbs the NUL);
+    /// * but any pattern anchored at the END of the name fails. Measured
+    ///   on a `README.md` entry: `READ*` and `*` matched, while `*.md`,
+    ///   `README.m?` and the exact name `README.md` all returned
+    ///   `ERROR_FILE_NOT_FOUND`.
+    ///
+    /// An exact-name query is how Win32 resolves one component of a path
+    /// through a directory, so the fallout is name *lookup*, not listing:
+    /// `cmd`'s `if exist <file>` reported MISSING for a file whose
+    /// contents `type` printed happily, and `GetLongPathNameW` — which
+    /// walks a path component by component — failed, taking
+    /// Git-for-Windows' `mingw_getcwd` with it (`fatal: unable to get
+    /// current working directory: No such file or directory` from any
+    /// `git` process whose CWD is served by this host).
+    ///
+    /// `DirInfo::new()` zeroes the name buffer, so dropping the NUL from
+    /// the reported length leaves the bytes beyond it zero anyway — the
+    /// entry is byte-identical to what WinFsp's C samples emit.
+    fn set_dir_entry_name(dir_info: &mut DirInfo<255>, name: &str) -> WinFspResult<()> {
+        // Collected without a trailing NUL: the slice length IS the name
+        // length WinFsp will report.
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        dir_info.set_name_raw(wide.as_slice())
+    }
+
+    fn passthrough_io_error(err: &std::io::Error) -> FspError {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
+            std::io::ErrorKind::PermissionDenied => FspError::NTSTATUS(STATUS_ACCESS_DENIED),
+            _ => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
+        }
+    }
+
+    /// Read a real host directory into the `(name, is_dir, len)` shape the
+    /// listing emitters consume.  Entries whose metadata cannot be read are
+    /// skipped rather than failing the whole enumeration — a single
+    /// locked/deleted child must not make the directory unlistable.
+    fn read_host_dir_entries(host_path: &Path) -> std::io::Result<Vec<(String, bool, u64)>> {
+        let mut names: Vec<(String, bool, u64)> = Vec::new();
+        for entry in std::fs::read_dir(host_path)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (is_dir, len) = match entry.metadata() {
+                Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }),
+                Err(_) => continue,
+            };
+            names.push((name, is_dir, len));
+        }
+        Ok(names)
+    }
+
+    /// Emit `(name, is_dir, len)` entries into a WinFsp readdir buffer.
+    ///
+    /// The list is sorted by name and resumed from `marker` by strict
+    /// lexicographic comparison, which is the contract WinFsp's
+    /// marker-based continuation requires: a `ReadDirectory` with a marker
+    /// must return only the entries that sort *after* it, so the ordering
+    /// has to be stable across calls.
+    fn emit_dir_entries(
+        mut entries: Vec<(String, bool, u64)>,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let mut cursor = 0;
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, is_dir, len) in entries {
+            if let Some(ref m) = marker_str {
+                if name.as_str() <= m.as_ref() as &str {
+                    continue;
+                }
+            }
+            let mut dir_info = DirInfo::<255>::new();
+            AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, name.as_str())?;
+            let f = dir_info.file_info_mut();
+            f.file_attributes = if is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            f.file_size = len;
+            f.allocation_size = len;
+            if !dir_info.append_to_buffer(buffer, &mut cursor) {
+                break;
+            }
+        }
+        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
+    }
+
+    /// Enumerate a real host directory for a passthrough handle.
+    fn list_passthrough_dir(
+        host_path: &Path,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let entries =
+            Self::read_host_dir_entries(host_path).map_err(|e| Self::passthrough_io_error(&e))?;
+        Self::emit_dir_entries(entries, marker, buffer)
+    }
+
+    fn now_filetime(ts_sec: i64, ts_nsec: u32) -> u64 {
+        // Unix epoch to FILETIME epoch offset in 100ns ticks.
+        const EPOCH_DIFF_100NS: u64 = 11644473600_u64 * 10_000_000;
+        if ts_sec <= 0 {
+            return EPOCH_DIFF_100NS;
+        }
+        EPOCH_DIFF_100NS
+            .saturating_add((ts_sec as u64).saturating_mul(10_000_000))
+            .saturating_add((ts_nsec as u64) / 100)
+    }
+
+    fn to_virtual_path(file_name: &U16CStr) -> PathBuf {
+        let mut path = file_name.to_string_lossy();
+        if path.is_empty() {
+            path.push('\\');
+        }
+        if !path.starts_with('\\') {
+            path.insert(0, '\\');
+        }
+        PathBuf::from(path)
+    }
+
+    /// Stash the case-preserved path back into WinFsp's `OpenFileInfo`
+    /// as the *normalized name* of the just-created / just-opened
+    /// handle.  Without this, WinFsp's kernel driver keeps its own
+    /// canonicalized form of the name (uppercased when
+    /// `VolumeParams::case_sensitive_search(false)` is set — which we
+    /// set for Cygwin fork compatibility) and later dispatches — most
+    /// visibly the source name in the `rename` IRP — arrive at the
+    /// adapter in ALL CAPS.  AgentHarborFS core does a case-sensitive path
+    /// lookup, so the caps'd path dead-ends in `NotFound` and every
+    /// `std::fs::rename` / `MoveFileExW` on the mount fails with
+    /// `ERROR_FILE_NOT_FOUND`.  This mirrors the `set_normalized_name`
+    /// call the reference `memfs-winfsp-rs` filesystem makes in its
+    /// own `create` / `open` handlers on case-insensitive volumes.
+    ///
+    /// `file_name` is exactly what WinFsp handed us — already
+    /// backslash-prefixed and case-preserved by the Win32 caller —
+    /// so we hand the raw wide slice back verbatim.
+    fn set_normalized_open_name(file_info: &mut OpenFileInfo, file_name: &U16CStr) {
+        const BACKSLASH: u16 = b'\\' as u16;
+        let name = file_name.as_slice();
+        if name.is_empty() {
+            // WinFsp's `set_normalized_name` still needs a valid slice.
+            // An empty path can only come from the root open — pass a
+            // single-backslash slice so the driver caches "root as \".
+            file_info.set_normalized_name(&[BACKSLASH], None);
+            return;
+        }
+        // `set_normalized_name` will refuse a name longer than
+        // `FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX` (16 KiB) in bytes.
+        // AgentHarborFS's own `PATH_MAX` is 4 KiB — well below that — so we
+        // let the winfsp-rs bounds check fire only if a client
+        // somehow smuggles a longer path past both limits.
+        file_info.set_normalized_name(name, Some(BACKSLASH));
+    }
+
+    fn get_client_pid(&self) -> PID {
+        let pid = std::process::id();
+        self.core.register_process_identity_simple(pid, 0, 0)
+    }
+
+    /// Read the caller's NT **`ShareAccess`** mask for the create/open
+    /// request currently being serviced.
+    ///
+    /// # Why this has to go out of band
+    ///
+    /// WinFsp does not pass the share mode to the user-mode filesystem.
+    /// None of `Create`, `CreateEx`, `Open` or `Overwrite` in
+    /// `FSP_FILE_SYSTEM_INTERFACE` has a share parameter — only
+    /// `GrantedAccess` — and the `winfsp` crate's [`FileSystemContext`]
+    /// trait mirrors that exactly.  The share mask *is* present in the
+    /// kernel→user transaction record, as
+    /// `FSP_FSCTL_TRANSACT_REQ::Req::Create::ShareAccess`
+    /// (`third_party/winfsp-sys/winfsp/inc/winfsp/fsctl.h`, the field
+    /// commented `/* FILE_SHARE_{READ,WRITE,DELETE} */`), and
+    /// [`FileSystemContext::with_operation_request`] is the accessor for
+    /// the in-flight record — it reads the thread-local operation context
+    /// that WinFsp installs for the duration of the callback.
+    ///
+    /// Both callers (`open` and `create`) run inside a WinFsp callback, so
+    /// the thread-local context is populated and the `unsafe` contract on
+    /// `with_operation_request` ("may be used only when servicing one of
+    /// the `FileSystemContext` operations") is satisfied.  The union arm is
+    /// `Create` for both, because the FSD sends one `Create`-kind
+    /// transaction for every `IRP_MJ_CREATE` and WinFsp then dispatches it
+    /// to either callback depending on the disposition.
+    ///
+    /// Returns `None` only if there is no operation context — which cannot
+    /// happen from the two call sites, and for which the callers fail open
+    /// (see `convert_open_options`).
+    fn current_share_access(&self) -> Option<u32> {
+        // SAFETY: called only from the `open` / `create` callbacks, where
+        // WinFsp guarantees a live thread-local operation context. Reading
+        // the `Create` arm of the request union is correct for both (see
+        // the doc comment above); `ShareAccess` is a plain `UINT32`, so the
+        // read cannot be invalidated by a wrong-arm interpretation of a
+        // pointer or buffer field.
+        unsafe { self.with_operation_request(|req| req.Req.Create.ShareAccess) }
+    }
+
+    /// Translate a WinFsp create/open into core's [`OpenOptions`].
+    ///
+    /// `granted_access` is an NT **`ACCESS_MASK`** and `share_access` is an
+    /// NT **share mask**.  These are two different bit namespaces that
+    /// happen to use the same low three values, which is why they must
+    /// never be read out of the same word:
+    ///
+    /// | value | access right (`ACCESS_MASK`) | share right (share mask) |
+    /// | ----- | ---------------------------- | ------------------------ |
+    /// | `0x1` | `FILE_READ_DATA`             | `FILE_SHARE_READ`        |
+    /// | `0x2` | `FILE_WRITE_DATA`            | `FILE_SHARE_WRITE`       |
+    /// | `0x4` | `FILE_APPEND_DATA`           | `FILE_SHARE_DELETE`      |
+    ///
+    /// Access-right values:
+    /// <https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights>
+    /// Share-mode values (`dwShareMode`):
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
+    ///
+    /// This function used to derive the share vector by masking
+    /// `granted_access` with `FILE_SHARE_*`.  Because of the table above
+    /// that compiled, ran, and produced a share vector that was a pure
+    /// alias of the *access* bits: a read-only open recorded
+    /// `share = [Read]`, and an append open recorded `share = [Delete]`.
+    /// Core enforces share conflicts in `FsCore::share_mode_conflicts`
+    /// (`agentharborfs-core/src/vfs.rs`), so the aliased vector could deny a
+    /// legitimate second open with `STATUS_ACCESS_DENIED` — e.g. a
+    /// write-only open (`granted = FILE_WRITE_DATA`) recorded
+    /// `share = [Write]`, after which any reader was refused even though
+    /// the writer had asked for `FILE_SHARE_READ | FILE_SHARE_WRITE`.
+    ///
+    /// # Lossiness of the mapping, and why failing open is right
+    ///
+    /// Core models sharing as `Vec<ShareMode>` where the **empty vector
+    /// means "unrestricted"** (`share_allows` short-circuits on
+    /// `share.is_empty()`).  NT's `ShareAccess == 0` means the opposite —
+    /// exclusive access — so that one value cannot be represented.  We map
+    /// it to the empty vector (permissive) rather than inventing a
+    /// representation, because WinFsp's FSD has *already* performed the
+    /// share-access check before the callback fires: "Upon receiving this
+    /// call all access checks have been performed and the user mode file
+    /// system need not perform any additional checks"
+    /// (`winfsp.h`, `Create`/`Open`/`CreateEx` `GrantedAccess` docs).  The
+    /// kernel is the authority for Windows share semantics; core's check is
+    /// belt-and-braces, so an under-restrictive core view can only ever
+    /// agree with the FSD, never contradict it.  An *over*-restrictive one
+    /// — which is what the aliasing bug produced — invents denials the
+    /// kernel never asked for.
+    ///
+    /// `create_options` is deliberately unused for `truncate`: WinFsp's FSD
+    /// splits overwriting dispositions (`FILE_SUPERSEDE`,
+    /// `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`) into a `Create`/`Open`
+    /// followed by a separate `Overwrite` dispatch, so truncation is never
+    /// this callback's job.
+    /// Deliberately an associated function, not a method: the translation
+    /// is a pure function of the three NT masks, so it stays unit-testable
+    /// without a mounted volume, an `FsCore`, or a live WinFsp operation
+    /// context (see `mod tests` at the end of this file).
+    fn convert_open_options(
+        _create_options: u32,
+        granted_access: FILE_ACCESS_RIGHTS,
+        share_access: Option<u32>,
+    ) -> OpenOptions {
+        let granted = granted_access;
+        // Fail open when the share mask is unavailable: see the doc comment
+        // — the FSD already enforced sharing, and an empty vector is core's
+        // "unrestricted" encoding.
+        let share = share_access.map_or_else(Vec::new, |share_access| {
+            let mut share = Vec::new();
+            if (share_access & FILE_SHARE_READ) != 0 {
+                share.push(ShareMode::Read);
+            }
+            if (share_access & FILE_SHARE_WRITE) != 0 {
+                share.push(ShareMode::Write);
+            }
+            if (share_access & FILE_SHARE_DELETE) != 0 {
+                share.push(ShareMode::Delete);
+            }
+            share
+        });
+
+        OpenOptions {
+            read: (granted & FILE_READ_DATA) != 0,
+            write: (granted & FILE_WRITE_DATA) != 0 || (granted & FILE_APPEND_DATA) != 0,
+            create: true,
+            truncate: false,
+            append: (granted & FILE_APPEND_DATA) != 0,
+            share,
+            stream: None,
+        }
+    }
+
+    fn convert_file_info(&self, attrs: &agentharborfs_core::Attributes) -> FileInfo {
+        FileInfo {
+            file_attributes: if attrs.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            },
+            allocation_size: attrs.len,
+            file_size: attrs.len,
+            creation_time: Self::now_filetime(attrs.times.birthtime, attrs.times.birthtime_nsec),
+            last_access_time: Self::now_filetime(attrs.times.atime, attrs.times.atime_nsec),
+            last_write_time: Self::now_filetime(attrs.times.mtime, attrs.times.mtime_nsec),
+            change_time: Self::now_filetime(attrs.times.ctime, attrs.times.ctime_nsec),
+            index_number: 0,
+            hard_links: attrs.nlink,
+            ea_size: 0,
+            ..Default::default()
+        }
+    }
+
+    fn fs_not_found<T>() -> WinFspResult<T> {
+        Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))
+    }
+
+    fn map_fs_error(err: agentharborfs_core::FsError) -> FspError {
+        use agentharborfs_core::FsError;
+        match err {
+            FsError::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
+            FsError::AlreadyExists => FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION),
+            FsError::NotADirectory => FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY),
+            FsError::AccessDenied => FspError::NTSTATUS(STATUS_ACCESS_DENIED),
+            _ => FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST),
+        }
+    }
+
+    /// Milestone M3 (spec §5.2 row 5, `Blacklisted`): consult
+    /// [`FsCore::classify_path_for_branch`] on the resolved path and
+    /// return `STATUS_ACCESS_DENIED` when the category is
+    /// [`PathCategory::Blacklisted`].  All other categories fall through
+    /// so the caller keeps its existing behavior — M4 will add
+    /// `ReadOnlyPassthrough` write-deny separately.
+    ///
+    /// Non-branch/non-workspace resolved paths (root, branches container,
+    /// control dir, control file, branch root, ghost dirs, NotFound) have
+    /// no per-entry policy meaning and are skipped: those either succeed
+    /// as virtual containers or already fail with a distinct NTSTATUS in
+    /// the entry point below.
+    ///
+    /// `WorkspacePath` classification uses the client PID's branch
+    /// (matching the workspace-flavored `FsCore::getattr`/`open`/`opendir`
+    /// paths, which internally resolve the branch via
+    /// `branch_for_process`).
+    fn deny_if_blacklisted(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
+        // If no sandbox policy is configured (empty host policy AND no
+        // per-branch policies), skip enforcement entirely. The classifier
+        // would still return `ReadOnlyPassthrough` for every path that
+        // isn't under an explicit `workspace_roots` or `lower_root`, and
+        // that's the correct behavior for `ah agent sandbox` invocations,
+        // but zero-config WinFsp mounts driven by the shared test harness
+        // (`agentharborfs/tests/shared_fs_tests.rs`) create files at the mount
+        // root with a default `PathPolicyConfig` — those must succeed.
+        if self.effective_policy_is_empty() {
+            return Ok(());
+        }
+        let category = match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let logical = self.branch_logical_path(*branch_id, branch_path);
+                self.core.classify_path_for_branch(*branch_id, &logical)
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let logical = Self::reconstruct_logical_path(ws_path);
+                self.core.classify_path_for_pid(&pid, &logical)
+            }
+            // Read-only passthrough targets are classified against the
+            // *logical* host path the agent named (the drive-relative
+            // path is exactly that, minus the letter), so a blacklisted
+            // location outside the workspace is still denied.
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                match self.passthrough_host_path(*branch_id, rel) {
+                    // The reconstructed host path IS the drive-anchored
+                    // shape `--blacklist` entries are stored in, so the
+                    // classifier's lexical prefix test fires directly.
+                    Some(host) => self.core.classify_path_for_branch(*branch_id, &host),
+                    None => return Ok(()),
+                }
+            }
+            // Virtual containers / control endpoints / ghost dirs / branch
+            // root / NotFound: no per-entry policy meaning.  Skip.
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile
+            | ResolvedPath::NotFound => return Ok(()),
+        };
+        match category {
+            PathCategory::Blacklisted => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
+            PathCategory::Workspace
+            | PathCategory::OverlayBackedCache
+            | PathCategory::WritableCarveout
+            | PathCategory::ReadOnlyPassthrough => Ok(()),
+        }
+    }
+
+    /// Returns `true` when no sandbox policy has been configured — no
+    /// per-branch `PathPolicyConfig` on any branch, and the host-level
+    /// `overlay.path_policy` has an empty
+    /// `workspace_roots`/`writable_carveouts`/`overlay_paths`/
+    /// `blacklisted_paths` set. The path-class enforcement helpers
+    /// short-circuit to `Ok(())` in that case so zero-config WinFsp
+    /// consumers (bench harnesses, shared test suites, direct API
+    /// callers) aren't gated by a `ReadOnlyPassthrough` default that
+    /// only makes sense when `ah agent sandbox` explicitly configured
+    /// a workspace.
+    fn effective_policy_is_empty(&self) -> bool {
+        let host = &self.core.config().overlay.path_policy;
+        // Bare `workspace_roots = ["/"]` is the AgentHarborFS-root convention
+        // used by `crates/agentharborfs/src/modes/winfsp.rs` when a `base_dir`
+        // is configured — it declares "the whole mount is the
+        // workspace", not a sandbox path-class policy. Treat it the
+        // same as an empty policy so the M3/M4 deny helpers skip.
+        let workspace_roots_is_bare_root = host.workspace_roots.len() == 1
+            && host.workspace_roots.first().map(|p| p.as_os_str())
+                == Some(std::ffi::OsStr::new("/"));
+        (host.workspace_roots.is_empty() || workspace_roots_is_bare_root)
+            && host.writable_carveouts.is_empty()
+            && host.overlay_paths.is_empty()
+            && host.blacklisted_paths.is_empty()
+            && !self.core.any_branch_has_policy()
+    }
+
+    /// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): consult
+    /// [`FsCore::classify_path_for_branch`] and return
+    /// `STATUS_ACCESS_DENIED` for a WRITE operation whose target is either
+    /// `ReadOnlyPassthrough` (row 3, the default-outside category for
+    /// paths not otherwise classified) or `Blacklisted` (row 5, denied
+    /// for both reads and writes — belt-and-suspenders alongside the
+    /// M3 [`deny_if_blacklisted`] hooks at read entry points).
+    ///
+    /// This is the WinFsp-adapter half of the M4 enforcement.  The
+    /// primary M4 fix is in the interpose shim's `NtCreateFile` /
+    /// `NtOpenFile` hooks (the test's `bash -c "touch $RO/..."` names
+    /// paths OUTSIDE the WinFsp mount, so the adapter never sees them).
+    /// This adapter check catches the corner case where a write reaches
+    /// the mount because the caller addressed the workspace-mapped
+    /// drive letter directly — that path CAN classify as
+    /// ReadOnlyPassthrough when the branch's PathPolicyConfig treats
+    /// out-of-workspace-inside-mount targets that way.
+    ///
+    /// Non-branch/non-workspace `ResolvedPath` variants (virtual
+    /// containers, control endpoints, ghost dirs, `NotFound`) skip the
+    /// check because they have no per-entry policy meaning — same
+    /// rationale as [`deny_if_blacklisted`].
+    fn deny_if_readonly_write(&self, resolved: &ResolvedPath) -> WinFspResult<()> {
+        // Spec §5.2 row 3 (Read-only passthrough): everything reachable
+        // on the redirected drive that is NOT the branch's workspace is
+        // host data exposed read-only — EXCEPT row 4, an explicitly
+        // opted-in `--mount-rw` carve-out, which is "direct host R/W" by
+        // definition (see `passthrough_is_writable_carveout`).  This deny
+        // is checked BEFORE the zero-config bypass below on purpose: a
+        // mount with no explicit path policy has no carve-outs, so the
+        // classifier denies and the per-process device map cannot turn
+        // into a write-through hole onto the very filesystem the sandbox
+        // exists to protect.
+        if let ResolvedPath::BranchPassthrough(branch_id, ref rel) = *resolved {
+            return if self.passthrough_is_writable_carveout(branch_id, rel) {
+                Ok(())
+            } else {
+                Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED))
+            };
+        }
+        // Zero-config bypass — see `deny_if_blacklisted` for why.
+        if self.effective_policy_is_empty() {
+            return Ok(());
+        }
+        let category = match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let logical = self.branch_logical_path(*branch_id, branch_path);
+                self.core.classify_path_for_branch(*branch_id, &logical)
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let logical = Self::reconstruct_logical_path(ws_path);
+                self.core.classify_path_for_pid(&pid, &logical)
+            }
+            // Handled above, before the zero-config bypass — the early
+            // return covers both the allow (row 4 carve-out) and the deny
+            // (row 3) case, so this arm is unreachable.
+            ResolvedPath::BranchPassthrough(_, _) => {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile
+            | ResolvedPath::NotFound => return Ok(()),
+        };
+        // Exhaustive match on `PathCategory` (5 variants) — see the
+        // milestone brief's rule against `_ => …` fallbacks.
+        match category {
+            PathCategory::Blacklisted | PathCategory::ReadOnlyPassthrough => {
+                Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED))
+            }
+            PathCategory::Workspace
+            | PathCategory::OverlayBackedCache
+            | PathCategory::WritableCarveout => Ok(()),
+        }
+    }
+
+    /// Convenience for handle-based WRITE entry points where the
+    /// `FileContext.path` is a `String`.  Symmetric to
+    /// [`AgentHarborFsWinFsp::deny_if_blacklisted_by_context_path`].
+    fn deny_if_readonly_write_by_context_path(&self, context_path: &str) -> WinFspResult<()> {
+        let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
+            context_path.to_string()
+        } else {
+            format!("\\{}", context_path)
+        });
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        self.deny_if_readonly_write(&resolved)
+    }
+
+    /// Reconstruct the drive-letter-anchored logical path that the agent
+    /// NAMED before the per-process device map redirected the workspace's
+    /// drive letter (typically `C:`) to the WinFsp branch mount root.
+    ///
+    /// `resolve_winfsp_path` returns paths anchored at the WinFsp virtual
+    /// root:
+    ///   * `BranchPath(..)`  → `\Users\…\ggiNZw\secret.txt` (the
+    ///     leftovers after the branch-id + workspace-prefix walk).
+    ///   * `WorkspacePath(..)` → `\Users\…\ggiNZw\secret.txt` (paths
+    ///     outside `\branches\` and `\.agentharborfs\` in the mount).
+    ///
+    /// Neither has the drive-letter prefix — that prefix lives in the
+    /// per-process device map binding installed by the sandbox launcher,
+    /// NOT in the WinFsp mount namespace.
+    ///
+    /// But [`agentharborfs_core::PathPolicyConfig::blacklisted_paths`] is
+    /// populated from CLI `--blacklist` args, which ARE drive-anchored
+    /// (`C:/Users/…/ggiNZw`).  `classify_path`'s lexical `starts_with`
+    /// check is component-wise: without matching drive-prefix components
+    /// on both sides, no incoming WinFsp path could ever match a
+    /// blacklist entry.
+    ///
+    /// Prepending the workspace drive letter (`C:`) reconstructs the
+    /// SAME drive-anchored shape the blacklist stores, so a
+    /// straightforward `starts_with` in `classify_path` fires.  We
+    /// hard-code `C:` because the sandbox launcher's WinFsp overlay
+    /// device map only installs a redirect for the workspace's own
+    /// drive letter (currently `C:` in every M3 test — see
+    /// `build_winfsp_overlay_device_map` in `crates/ah-cli/src/sandbox.rs`
+    /// and the sandbox device-map log `C:→\??\C:\Users\…\branches\<id>`).
+    /// Once multi-drive sandboxes reach the WinFsp adapter, this should
+    /// be plumbed through from the mount config instead.
+    ///
+    /// The transform belongs at the adapter/shim boundary (not inside
+    /// `classify_path`) because it's the physical→logical mapping that
+    /// only the WinFsp layer knows — the classifier is deliberately
+    /// lexical.
+    ///
+    /// Prefer [`AgentHarborFsWinFsp::branch_logical_path`] whenever a
+    /// `BranchId` is in hand: it reconstructs the branch's OWN workspace
+    /// root instead of guessing a drive letter, and only falls back here
+    /// when the branch has no drive shape at all.
+    fn reconstruct_logical_path(workspace_relative: &Path) -> PathBuf {
+        let raw = workspace_relative.to_string_lossy();
+        let mut s = String::with_capacity(raw.len() + 3);
+        s.push_str("C:");
+        // Guard against a workspace-relative input that lacks a leading
+        // separator (both `BranchPath` and `WorkspacePath` produce
+        // `/`-rooted paths today, but the walker in `resolve_winfsp_path`
+        // could in principle emit a bare component — defend so we do
+        // not accidentally produce a drive-relative path like `C:foo`,
+        // which would resolve against the calling process's CWD.
+        if !raw.starts_with(['/', '\\']) {
+            s.push('/');
+        }
+        s.push_str(&raw);
+        PathBuf::from(s)
+    }
+
+    /// Convenience for the handle-based `read` path where the
+    /// `FileContext.path` is a `String`.  Resolves the virtual path back
+    /// to a `ResolvedPath` and delegates to
+    /// [`AgentHarborFsWinFsp::deny_if_blacklisted`].
+    fn deny_if_blacklisted_by_context_path(&self, context_path: &str) -> WinFspResult<()> {
+        let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
+            context_path.to_string()
+        } else {
+            format!("\\{}", context_path)
+        });
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        self.deny_if_blacklisted(&resolved)
+    }
+
+    fn fs_error_to_errno(err: &FsError) -> u32 {
+        match err {
+            FsError::NotFound => 2,              // ENOENT
+            FsError::AlreadyExists => 17,        // EEXIST
+            FsError::AccessDenied => 13,         // EACCES
+            FsError::OperationNotPermitted => 1, // EPERM
+            FsError::InvalidArgument => 22,      // EINVAL
+            FsError::Busy => 16,                 // EBUSY
+            _ => 5,                              // EIO
+        }
+    }
+
+    fn extract_framed_payload(data: &[u8]) -> Result<&[u8], FspError> {
+        if data.len() < 4 {
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&data[..4]);
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        let end = 4 + payload_len;
+        if payload_len == 0 || end > data.len() {
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+        Ok(&data[4..end])
+    }
+
+    fn frame_response_bytes(mut payload: Vec<u8>) -> Vec<u8> {
+        let mut framed = Vec::with_capacity(payload.len() + 4);
+        framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        framed.append(&mut payload);
+        framed
+    }
+
+    fn handle_control_request(&self, input: &[u8]) -> WinFspResult<Vec<u8>> {
+        let payload = Self::extract_framed_payload(input)?;
+        let request = Request::from_ssz_bytes(payload)
+            .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+
+        if let Err(err) = validate_request(&request) {
+            let response = Response::error(err.to_string(), Some(22));
+            return Ok(Self::frame_response_bytes(response.as_ssz_bytes()));
+        }
+
+        match request {
+            Request::SnapshotCreate((_, req)) => {
+                let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+                match self.core.snapshot_create(name.as_deref()) {
+                    Ok(snapshot_id) => {
+                        let snapshots = self.core.snapshot_list();
+                        let name = snapshots
+                            .iter()
+                            .find(|(id, _)| *id == snapshot_id)
+                            .and_then(|(_, snapshot_name)| snapshot_name.clone());
+                        let response = Response::snapshot_create(SnapshotInfo {
+                            id: snapshot_id.to_string().into_bytes(),
+                            name: name.map(|n| n.into_bytes()),
+                        });
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(err) => {
+                        let response = Response::error(
+                            format!("{:?}", err),
+                            Some(Self::fs_error_to_errno(&err)),
+                        );
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
+            Request::SnapshotList(_) => {
+                let snapshots = self.core.snapshot_list();
+                let infos: Vec<SnapshotInfo> = snapshots
+                    .into_iter()
+                    .map(|(id, name)| SnapshotInfo {
+                        id: id.to_string().into_bytes(),
+                        name: name.map(|n| n.into_bytes()),
+                    })
+                    .collect();
+                let response = Response::snapshot_list(infos);
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            Request::BranchCreate((_, req)) => {
+                let from = String::from_utf8_lossy(&req.from);
+                let snapshot_id =
+                    from.parse().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let name = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+                let workspace_prefix =
+                    req.workspace_prefix.as_ref().map(|p| String::from_utf8_lossy(p).to_string());
+                let path_policy: Option<agentharborfs_core::PathPolicyConfig> = req
+                    .path_policy_json
+                    .as_ref()
+                    .and_then(|bytes| match serde_json::from_slice(bytes) {
+                        Ok(p) => Some(p),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "branch_create: path_policy_json decode failed; \
+                                 ignoring per-branch policy override"
+                            );
+                            None
+                        }
+                    });
+                match self.core.branch_create_from_snapshot_with_policy(
+                    snapshot_id,
+                    name.as_deref(),
+                    workspace_prefix,
+                    path_policy,
+                ) {
+                    Ok(branch_id) => {
+                        let branches = self.core.branch_list();
+                        let branch = branches
+                            .iter()
+                            .find(|b| b.id == branch_id)
+                            .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                        let response = Response::branch_create(BranchInfo {
+                            id: branch.id.to_string().into_bytes(),
+                            name: branch.name.clone().map(|n| n.into_bytes()),
+                            parent: branch
+                                .parent
+                                .map(|p| p.to_string())
+                                .unwrap_or_default()
+                                .into_bytes(),
+                        });
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(err) => {
+                        let response = Response::error(
+                            format!("{:?}", err),
+                            Some(Self::fs_error_to_errno(&err)),
+                        );
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
+            Request::BranchDelete((_, req)) => {
+                let branch = String::from_utf8_lossy(&req.branch);
+                let branch_id = branch
+                    .parse::<BranchId>()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                match self.core.branch_delete(branch_id, req.force) {
+                    Ok(bytes_reclaimed) => {
+                        let response = Response::branch_delete(req.branch, bytes_reclaimed);
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                    Err(err) => {
+                        let response = Response::error(
+                            format!("{:?}", err),
+                            Some(Self::fs_error_to_errno(&err)),
+                        );
+                        Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                    }
+                }
+            }
+            Request::BranchList(_) => {
+                let branches = self.core.branch_list();
+                let infos: Vec<BranchInfo> = branches
+                    .into_iter()
+                    .map(|branch| BranchInfo {
+                        id: branch.id.to_string().into_bytes(),
+                        name: branch.name.map(|n| n.into_bytes()),
+                        parent: branch
+                            .parent
+                            .map(|p| p.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                    })
+                    .collect();
+                let response = Response::branch_list(infos);
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            Request::BranchBind((_, _)) | Request::BranchUnbind((_, _)) => {
+                let response = Response::error(
+                    "Branch bind operations are not supported in WinFSP path mode".to_string(),
+                    Some(95),
+                );
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            _ => {
+                let response = Response::error("Unsupported operation".to_string(), Some(95));
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+        }
+    }
+
+    fn list_virtual_root(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
+        let mut cursor = 0;
+        // Fixed virtual entries in sorted order.  When `marker` contains a
+        // name, skip all entries up to and including it (WinFSP resumes
+        // *after* the marker).
+        let virtual_entries: &[&str] = &[".agentharborfs", "branches"];
+        let start = Self::skip_past_marker(virtual_entries, marker);
+
+        for &name in &virtual_entries[start..] {
+            let mut entry = DirInfo::<255>::new();
+            Self::set_dir_entry_name(&mut entry, name)?;
+            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+            if !entry.append_to_buffer(buffer, &mut cursor) {
+                return Ok(cursor);
+            }
+        }
+
+        // Also enumerate workspace root entries from FsCore.
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+        let pid = self.get_client_pid();
+        if let Ok(dir_handle) = self.core.opendir(&pid, Path::new("/")) {
+            loop {
+                match self.core.readdir(&pid, dir_handle) {
+                    Ok(Some(ws_entry)) => {
+                        // Skip entries that duplicate virtual names.
+                        if ws_entry.name == ".agentharborfs" || ws_entry.name == "branches" {
+                            continue;
+                        }
+                        // Respect the marker: skip entries <= marker.
+                        if let Some(ref m) = marker_str {
+                            if ws_entry.name.as_str() <= m.as_ref() as &str {
+                                continue;
+                            }
+                        }
+                        let mut entry = DirInfo::<255>::new();
+                        if Self::set_dir_entry_name(&mut entry, &ws_entry.name).is_err() {
+                            continue;
+                        }
+                        let f = entry.file_info_mut();
+                        f.file_attributes = if ws_entry.is_dir {
+                            FILE_ATTRIBUTE_DIRECTORY
+                        } else {
+                            FILE_ATTRIBUTE_ARCHIVE
+                        };
+                        f.file_size = ws_entry.len;
+                        f.allocation_size = ws_entry.len;
+                        if !entry.append_to_buffer(buffer, &mut cursor) {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            let _ = self.core.close(&pid, dir_handle);
+        }
+
+        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
+    }
+
+    fn list_branches(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
+        let mut cursor = 0;
+        let branches = self.core.branch_list();
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+
+        let mut past_marker = marker.is_none();
+        for branch in branches {
+            let name = format!("{:016x}", branch.id.0);
+            if !past_marker {
+                if marker_str.as_deref() == Some(&name) {
+                    past_marker = true;
+                }
+                continue;
+            }
+            let mut entry = DirInfo::<255>::new();
+            Self::set_dir_entry_name(&mut entry, &name)?;
+            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+            if !entry.append_to_buffer(buffer, &mut cursor) {
+                break;
+            }
+        }
+
+        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
+    }
+
+    /// Absolute host path of a branch-prefix ghost directory — the first
+    /// `depth` prefix components joined onto the branch's drive root.
+    ///
+    /// `depth == 0` is the branch root, whose host counterpart is the drive
+    /// root itself (`D:\`).  `None` when the drive root cannot be derived,
+    /// which is the same fail-closed condition as
+    /// [`AgentHarborFsWinFsp::branch_drive_root`].
+    fn ghost_host_path(&self, branch_id: BranchId, depth: usize) -> Option<PathBuf> {
+        let prefix = self.branch_prefix_components(branch_id);
+        let mut host = self.branch_drive_root(branch_id)?;
+        for component in prefix.iter().take(depth) {
+            host.push(component);
+        }
+        Some(host)
+    }
+
+    /// Merge a ghost directory's host entries with the prefix component
+    /// that leads to the workspace.
+    ///
+    /// The workspace component is guaranteed to appear as a directory even
+    /// when it is absent from `host_entries` (an unreadable host directory,
+    /// or a workspace root that no longer exists on the host): the chain
+    /// from the branch root to the workspace must never be un-navigable.
+    /// A host entry of the same name is replaced rather than duplicated —
+    /// WinFsp callers treat a repeated name in one enumeration as
+    /// corruption, and `dir`/`FindNextFileW` would report the workspace
+    /// twice.
+    ///
+    /// Pure function so the merge rule is unit-testable without a mount.
+    fn merge_ghost_entries(
+        mut host_entries: Vec<(String, bool, u64)>,
+        workspace_component: Option<&str>,
+    ) -> Vec<(String, bool, u64)> {
+        if let Some(name) = workspace_component {
+            host_entries.retain(|(existing, _, _)| !existing.eq_ignore_ascii_case(name));
+            host_entries.push((name.to_string(), true, 0));
+        }
+        host_entries
+    }
+
+    /// List a branch-prefix ghost directory: the next workspace-prefix
+    /// component **plus** everything else the host has at the same path.
+    ///
+    /// `depth` is the number of prefix components already traversed.  Used
+    /// both for `BranchPrefixGhost(_, depth)` (depth >= 1) and for
+    /// `BranchRoot` when the workspace prefix is non-empty (depth == 0).
+    ///
+    /// # Why the host entries belong here
+    ///
+    /// The sandbox's per-process device map redirects an entire DOS drive
+    /// letter at the branch root, so every path on that drive arrives in
+    /// this adapter — and per
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+    /// the non-workspace ones are **read-only passthrough**, not absent:
+    /// "out-of-workspace paths on the workspace's drive MUST stay readable"
+    /// (`crates/ah-cli/src/sandbox.rs`, the `use_winfsp_overlay_redirect`
+    /// rationale, citing
+    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// M4 line 151 and M5 line 180).
+    ///
+    /// `open` has honoured that from the start — [`ResolvedPath::BranchPassthrough`]
+    /// resolves to the real host object.  This listing did not: it returned
+    /// the single prefix component and nothing else, so *lookup* and
+    /// *enumeration* disagreed about what exists. Every Win32 consumer that
+    /// resolves a name by enumerating its parent then failed on a
+    /// passthrough path while a direct open of the very same path
+    /// succeeded:
+    ///
+    /// * `cmd /c if exist D:\<non-workspace>\file` reported MISSING while
+    ///   `cmd /c type` on the same path printed its contents;
+    /// * `GetLongPathNameW` — which walks a path component by component
+    ///   through directory enumeration — failed, and with it
+    ///   Git-for-Windows' `mingw_getcwd`, so any `git` process whose CWD sat
+    ///   outside the workspace on the workspace's drive died with
+    ///   `fatal: unable to get current working directory: No such file or
+    ///   directory`. `git clone <source-outside-the-workspace>` spawns
+    ///   exactly such a process (`git upload-pack`, CWD = the source repo).
+    ///
+    /// This was latent until the device map reached descendants
+    /// (`9d5735213`): before that, only the directly launched child was
+    /// bound, so every `git`/`cmd`/toolchain process the sandboxed shell
+    /// spawned resolved the drive letter straight to the host volume and
+    /// never consulted this adapter at all.
+    ///
+    /// A host directory that cannot be read is not an error: the guaranteed
+    /// prefix component is still emitted, which degrades to exactly the old
+    /// behaviour instead of failing the enumeration.
+    fn list_branch_prefix_ghost(
+        &self,
+        branch_id: BranchId,
+        depth: usize,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let prefix = self.branch_prefix_components(branch_id);
+        // depth must be < prefix.len() — guarded by resolve_winfsp_path.
+        let workspace_component = prefix.get(depth).map(String::as_str);
+        let host_entries = self
+            .ghost_host_path(branch_id, depth)
+            .and_then(|host| Self::read_host_dir_entries(&host).ok())
+            .unwrap_or_default();
+        let entries = Self::merge_ghost_entries(host_entries, workspace_component);
+        Self::emit_dir_entries(entries, marker, buffer)
+    }
+
+    fn list_control_dir(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
+        let mut cursor = 0;
+        // Only one entry: "control".  If the marker already points at it,
+        // we have exhausted the directory.
+        if marker.is_none() {
+            let mut control = DirInfo::<255>::new();
+            Self::set_dir_entry_name(&mut control, "control")?;
+            control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+            let _ = control.append_to_buffer(buffer, &mut cursor);
+        }
+        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
+    }
+
+    /// Given a sorted list of entry names and a DirMarker, return the index
+    /// of the first entry *after* the marker.  Entries whose name is
+    /// lexicographically <= the marker are skipped.  This handles both exact
+    /// matches and markers that refer to entries outside the virtual list
+    /// (e.g. workspace files that sort after "branches").
+    fn skip_past_marker(entries: &[&str], marker: &DirMarker) -> usize {
+        let name = match marker.inner_as_cstr() {
+            Some(m) => m.to_string_lossy(),
+            None => return 0,
+        };
+        let mut start = 0;
+        for (i, entry) in entries.iter().enumerate() {
+            if *entry <= &*name {
+                start = i + 1;
+            }
+        }
+        start
+    }
+
+    fn list_branch_path(
+        &self,
+        handle: HandleId,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let mut cursor = 0;
+        let pid = self.get_client_pid();
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+
+        while let Some(entry) = self.core.readdir(&pid, handle).map_err(Self::map_fs_error)? {
+            // Skip entries up to and including the marker so WinFSP
+            // resumes after the last entry it already returned.
+            if let Some(ref m) = marker_str {
+                if entry.name.as_str() <= m.as_ref() as &str {
+                    continue;
+                }
+            }
+            let mut dir_info = DirInfo::<255>::new();
+            Self::set_dir_entry_name(&mut dir_info, &entry.name)?;
+            let f = dir_info.file_info_mut();
+            f.file_attributes = if entry.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            f.file_size = entry.len;
+            f.allocation_size = entry.len;
+            if !dir_info.append_to_buffer(buffer, &mut cursor) {
+                break;
+            }
+        }
+
+        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl FileSystemContext for AgentHarborFsWinFsp {
+    type FileContext = FileContext;
+
+    fn get_security_by_name(
+        &self,
+        file_name: &U16CStr,
+        _security_descriptor: Option<&mut [c_void]>,
+        _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+    ) -> WinFspResult<FileSecurity> {
+        let path = Self::to_virtual_path(file_name);
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        // Counted before the blacklist check so a denied probe still shows
+        // up as adapter traffic: the cost of serving it was already paid,
+        // and hiding denials would understate the mount's load.
+        let _t = op_counters::timed(op_counters::Op::GetSecurityByName);
+        op_counters::record_classified(
+            op_counters::Op::GetSecurityByName,
+            op_counters::Op::GetSecurityByNamePassthrough,
+            op_counters::Op::GetSecurityByNameOverlay,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(
+                if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
+                    op_counters::Op::GetSecurityByNamePassthrough
+                } else {
+                    op_counters::Op::GetSecurityByNameOverlay
+                },
+            );
+        }
+        // M3: Blacklisted read-time enforcement (spec §5.2 row 5).  Deny
+        // before we hand any attributes back — otherwise a probing agent
+        // could enumerate the presence + type of a blacklisted target from
+        // the `FileSecurity.attributes` value alone.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: FILE_ATTRIBUTE_DIRECTORY,
+                })
+            }
+            ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPrefixGhost(_, _) => {
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: FILE_ATTRIBUTE_DIRECTORY,
+                })
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: if attrs.is_dir {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_ARCHIVE
+                    },
+                })
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let meta =
+                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: if meta.is_dir() {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_ARCHIVE
+                    },
+                })
+            }
+            ResolvedPath::ControlFile => Ok(FileSecurity {
+                reparse: false,
+                sz_security_descriptor: 0,
+                attributes: FILE_ATTRIBUTE_ARCHIVE,
+            }),
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: if attrs.is_dir {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_ARCHIVE
+                    },
+                })
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+        }
+    }
+
+    fn open(
+        &self,
+        file_name: &U16CStr,
+        create_options: u32,
+        granted_access: FILE_ACCESS_RIGHTS,
+        file_info: &mut OpenFileInfo,
+    ) -> WinFspResult<Self::FileContext> {
+        let path = Self::to_virtual_path(file_name);
+        // Tell WinFsp the case-preserved canonical name.  Without this
+        // call, WinFsp's kernel driver keeps its own uppercase
+        // canonical form (a side effect of `CaseSensitiveSearch=0` in
+        // VolumeParams) and later dispatches — notably the source name
+        // of a rename IRP — arrive at us as ALL-CAPS (`\FILE1.TXT`)
+        // even though the file was created and opened in lowercase.
+        // AgentHarborFS core does a case-sensitive path lookup, so those
+        // uppercase paths dead-end in `NotFound` and every
+        // `MoveFile`/`std::fs::rename` on the mount fails with
+        // ERROR_FILE_NOT_FOUND.  See `memfs-winfsp-rs`, which does the
+        // same call for every case-insensitive open.
+        Self::set_normalized_open_name(file_info, file_name);
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        let _t = op_counters::timed(op_counters::Op::Open);
+        op_counters::record_classified(
+            op_counters::Op::Open,
+            op_counters::Op::OpenPassthrough,
+            op_counters::Op::OpenOverlay,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(
+                if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
+                    op_counters::Op::OpenPassthrough
+                } else {
+                    op_counters::Op::OpenOverlay
+                },
+            );
+        }
+        op_counters::record_watched(op_counters::Op::OpenWatched, &path.to_string_lossy());
+        // M3: Blacklisted read-time enforcement.  We deny unconditionally
+        // (regardless of read/write intent — see M3 brief) so no handle to
+        // a blacklisted target ever escapes, whether the caller asked for
+        // read only, write only, or read + write access.
+        self.deny_if_blacklisted(&resolved)?;
+        // M4: ReadOnlyPassthrough write-deny.  Unlike the Blacklisted
+        // deny above, this one is CONDITIONAL on the caller asking for
+        // write access — a read-only `open` of a ROPassthrough target
+        // must still succeed (that's the whole point of the class).
+        // The `granted_access` bits mirror the ones used by
+        // [`convert_open_options`] to derive `OpenOptions.write`.
+        let granted = granted_access;
+        let write_intent = (granted & FILE_WRITE_DATA) != 0 || (granted & FILE_APPEND_DATA) != 0;
+        if write_intent {
+            self.deny_if_readonly_write(&resolved)?;
+        }
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir: true,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::BranchPrefixGhost(_, _) => {
+                file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir: true,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::BranchRoot(branch_id) => {
+                // When the workspace prefix is non-empty, the branch
+                // root is itself a ghost directory whose sole entry is
+                // the first prefix component.  Hand back a virtual
+                // (handle-less) directory context so `read_directory`
+                // can synthesize the listing.
+                if !self.branch_prefix_components(branch_id).is_empty() {
+                    file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                    return Ok(FileContext {
+                        handle_id: None,
+                        path: file_name.to_string_lossy(),
+                        is_dir: true,
+                        pending_delete: Mutex::new(false),
+                        passthrough: None,
+                    });
+                }
+
+                let pid = self.get_client_pid();
+                let handle_id = self
+                    .core
+                    .opendir_in_branch(branch_id, &pid, Path::new("/"))
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+
+                file_info.as_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: true,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                let handle_id = if attrs.is_dir {
+                    self.core
+                        .opendir_in_branch(branch_id, &pid, &branch_path)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                } else {
+                    let opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
+                    self.core
+                        .open_in_branch(branch_id, &pid, &branch_path, &opts)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                };
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                // Spec §5.2 rows 3 and 4.  `deny_if_readonly_write` above
+                // has already rejected a write-intent open of a row-3
+                // (read-only) target, so a write-capable handle here can
+                // only be a row-4 `--mount-rw` carve-out.
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let meta =
+                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let is_dir = meta.is_dir();
+                *file_info.as_mut() = Self::passthrough_file_info(&meta);
+                // Only ask the host for write access when the caller asked
+                // for it AND policy allows it: requesting write
+                // unconditionally would fail every read of a
+                // read-only-on-disk carve-out file.
+                let wants_write = (granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+                let writable = self.passthrough_is_writable_carveout(branch_id, &rel);
+                let file = if is_dir {
+                    None
+                } else {
+                    Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(wants_write && writable)
+                            .open(&host)
+                            .map_err(|e| Self::passthrough_io_error(&e))?,
+                    )
+                };
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir,
+                    pending_delete: Mutex::new(false),
+                    passthrough: Some(PassthroughContext {
+                        host_path: host,
+                        file: Mutex::new(file),
+                        writable,
+                    }),
+                })
+            }
+            ResolvedPath::ControlFile => {
+                info!(path = %file_name.to_string_lossy(), "opening control file");
+                file_info.as_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir: false,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                let handle_id = if attrs.is_dir {
+                    self.core.opendir(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?
+                } else {
+                    let opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
+                    self.core
+                        .open(&pid, &ws_path, &opts)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                };
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+        }
+    }
+
+    fn create(
+        &self,
+        file_name: &U16CStr,
+        create_options: u32,
+        granted_access: FILE_ACCESS_RIGHTS,
+        file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        _security_descriptor: Option<&[c_void]>,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        _extra_buffer_is_reparse_point: bool,
+        file_info: &mut OpenFileInfo,
+    ) -> WinFspResult<Self::FileContext> {
+        let _t = op_counters::timed(op_counters::Op::Create);
+        op_counters::record(op_counters::Op::Create);
+        let path = Self::to_virtual_path(file_name);
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        let is_dir_create = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        // Seed WinFsp's canonical name cache with the case-preserved
+        // path (see the identical call in `open`).  Skipping this
+        // would leak the driver's ALL-CAPS canonicalization into every
+        // subsequent rename IRP, breaking `std::fs::rename` after
+        // create.
+        Self::set_normalized_open_name(file_info, file_name);
+
+        // M4: WinFsp's `create` handler is only invoked for write-
+        // creating dispositions (`FILE_CREATE`, `FILE_OPEN_IF` where the
+        // target doesn't exist, `FILE_OVERWRITE_IF`, `FILE_OVERWRITE`,
+        // `FILE_SUPERSEDE`) — the FSD dispatches read-existing opens to
+        // `open` instead.  So every `create` invocation is
+        // unconditionally a WRITE and gets the ReadOnlyPassthrough deny.
+        self.deny_if_readonly_write(&resolved)?;
+
+        match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let handle_id = if is_dir_create {
+                    self.core
+                        .mkdir_in_branch(branch_id, &pid, &branch_path, 0o755)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                    self.core
+                        .opendir_in_branch(branch_id, &pid, &branch_path)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                } else {
+                    let mut opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
+                    opts.create = true;
+                    self.core
+                        .create_in_branch(branch_id, &pid, &branch_path, &opts)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                };
+
+                let attrs = self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let handle_id = if is_dir_create {
+                    self.core
+                        .mkdir(&pid, &ws_path, 0o755)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                    self.core.opendir(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?
+                } else {
+                    let mut opts = Self::convert_open_options(
+                        create_options,
+                        granted_access,
+                        self.current_share_access(),
+                    );
+                    opts.create = true;
+                    self.core
+                        .create(&pid, &ws_path, &opts)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                };
+
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                    passthrough: None,
+                })
+            }
+            // Spec §5.2 row 4, "Persistent carve-out (opt-in)": creation
+            // inside a `--mount-rw` target goes straight to the host and
+            // survives teardown.  `deny_if_readonly_write` above already
+            // refused every non-carve-out passthrough path, so reaching
+            // here means policy permits the write.
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let file = if is_dir_create {
+                    std::fs::create_dir(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                    None
+                } else {
+                    // `create` is dispatched for FILE_CREATE /
+                    // FILE_OVERWRITE{,_IF} / FILE_SUPERSEDE, all of which
+                    // mean "the resulting file starts empty", so truncate.
+                    Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&host)
+                            .map_err(|e| Self::passthrough_io_error(&e))?,
+                    )
+                };
+                let meta =
+                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *file_info.as_mut() = Self::passthrough_file_info(&meta);
+                Ok(FileContext {
+                    handle_id: None,
+                    path: file_name.to_string_lossy(),
+                    is_dir: is_dir_create,
+                    pending_delete: Mutex::new(false),
+                    passthrough: Some(PassthroughContext {
+                        host_path: host,
+                        file: Mutex::new(file),
+                        writable: true,
+                    }),
+                })
+            }
+            _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
+        }
+    }
+
+    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        let _t = op_counters::timed(op_counters::Op::Cleanup);
+        op_counters::record(op_counters::Op::Cleanup);
+        if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+            if let Ok(mut pending) = context.pending_delete.lock() {
+                *pending = true;
+            }
+        }
+    }
+
+    fn close(&self, context: Self::FileContext) {
+        let _t = op_counters::timed(op_counters::Op::Close);
+        op_counters::record(op_counters::Op::Close);
+        if let Some(handle_id) = context.handle_id {
+            let pid = self.get_client_pid();
+            if let Err(err) = self.core.close(&pid, handle_id) {
+                error!(?err, "failed to close handle");
+            }
+        }
+
+        let pending_delete = context.pending_delete.lock().map(|p| *p).unwrap_or(false);
+        if !pending_delete {
+            return;
+        }
+
+        // Spec §5.2 row 4: a delete inside a `--mount-rw` carve-out is a
+        // host mutation like any other write, and `set_delete` already
+        // enforced the classification.  Row-3 handles never reach here
+        // with `writable` set.
+        if let Some(ref pt) = context.passthrough {
+            if pt.writable {
+                let result = if context.is_dir {
+                    std::fs::remove_dir(&pt.host_path)
+                } else {
+                    std::fs::remove_file(&pt.host_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, path = %pt.host_path.display(),
+                        "carve-out delete-on-close failed");
+                }
+            }
+            return;
+        }
+
+        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
+            context.path
+        } else {
+            format!("\\{}", context.path)
+        });
+
+        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
+                } else {
+                    self.core.unlink_in_branch(branch_id, &pid, &branch_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir(&pid, &ws_path)
+                } else {
+                    self.core.unlink(&pid, &ws_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
+            }
+            // Ghost dirs, branch container, root, control dir: no
+            // backing entry to delete.
+            _ => {}
+        }
+    }
+
+    fn flush(
+        &self,
+        context: Option<&Self::FileContext>,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::Flush);
+        op_counters::record(op_counters::Op::Flush);
+        if let Some(ctx) = context {
+            // Row-4 carve-out: the bytes live in a real host file, so a
+            // flush must reach the disk the same way it would outside the
+            // sandbox.  A failed sync is reported, not swallowed: a caller
+            // that asked for durability must not be told it got it.
+            if let Some(ref pt) = ctx.passthrough {
+                if pt.writable {
+                    let guard = pt
+                        .file
+                        .lock()
+                        .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                    if let Some(file) = guard.as_ref() {
+                        file.sync_all().map_err(|e| Self::passthrough_io_error(&e))?;
+                    }
+                }
+                return Ok(());
+            }
+            if ctx.handle_id.is_some() {
+                self.get_file_info(ctx, file_info)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_file_info(
+        &self,
+        context: &Self::FileContext,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::GetFileInfo);
+        op_counters::record_classified(
+            op_counters::Op::GetFileInfo,
+            op_counters::Op::GetFileInfoPassthrough,
+            op_counters::Op::GetFileInfoOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::GetFileInfoPassthrough
+            } else {
+                op_counters::Op::GetFileInfoOverlay
+            });
+        }
+        op_counters::record_watched(op_counters::Op::GetFileInfoWatched, &context.path);
+        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
+            context.path.clone()
+        } else {
+            format!("\\{}", context.path)
+        });
+
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement.  Metadata queries on a
+        // blacklisted handle must fail — otherwise the caller can infer
+        // presence, size, and timestamps of the blacklisted target from
+        // the returned FileInfo even though the file contents are gated
+        // in `read`.  The `open` above already rejected blacklisted
+        // targets, but we re-check because the policy could have been
+        // reconfigured after the open (see the SECURITY note in
+        // `classify_path`).
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                file_info.file_size = 0;
+                file_info.allocation_size = 0;
+                Ok(())
+            }
+            ResolvedPath::ControlFile => {
+                file_info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+                file_info.file_size = 0;
+                file_info.allocation_size = 0;
+                Ok(())
+            }
+            ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPrefixGhost(_, _) => {
+                file_info.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                file_info.file_size = 0;
+                file_info.allocation_size = 0;
+                Ok(())
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let meta =
+                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *file_info = Self::passthrough_file_info(&meta);
+                Ok(())
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *file_info = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *file_info = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+        }
+    }
+
+    fn read(
+        &self,
+        context: &Self::FileContext,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> WinFspResult<u32> {
+        // T4 ("Interpose zero-overhead",
+        // `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15)
+        // asserts this counter stays at zero for a shimmed process's file
+        // I/O, because the kernel is supposed to be serving a forwarded
+        // handle instead.  See `op_counters`.
+        let _t = op_counters::timed(op_counters::Op::Read);
+        op_counters::record_classified(
+            op_counters::Op::Read,
+            op_counters::Op::ReadPassthrough,
+            op_counters::Op::ReadOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::ReadPassthrough
+            } else {
+                op_counters::Op::ReadOverlay
+            });
+        }
+        op_counters::record_watched(op_counters::Op::ReadWatched, &context.path);
+        // Read-only host passthrough (spec section 5.2 row 3): serve
+        // straight from the real file this handle was opened on.
+        if let Some(ref pt) = context.passthrough {
+            self.deny_if_blacklisted_by_context_path(&context.path)?;
+            use std::io::{Read, Seek, SeekFrom};
+            let mut slot =
+                pt.file.lock().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            let file = slot.as_mut().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| Self::passthrough_io_error(&e))?;
+            let mut total = 0usize;
+            while total < buffer.len() {
+                match file.read(&mut buffer[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(Self::passthrough_io_error(&e)),
+                }
+            }
+            return Self::read_result(total, buffer.len());
+        }
+        let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        // M3: Blacklisted read-time enforcement.  The `open` above already
+        // rejects blacklisted targets, but we re-check here because the
+        // per-branch policy could have been reconfigured AFTER the handle
+        // was issued, and because the handle's underlying target could be
+        // a symlink whose realpath resolves into the blacklist (see the
+        // SECURITY note in `crates/agentharborfs-core/src/vfs.rs` around
+        // `classify_path`).
+        self.deny_if_blacklisted_by_context_path(&context.path)?;
+        let pid = self.get_client_pid();
+        let read = self
+            .core
+            .read(&pid, handle, offset, buffer)
+            .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+        Self::read_result(read, buffer.len())
+    }
+
+    fn write(
+        &self,
+        context: &Self::FileContext,
+        buffer: &[u8],
+        offset: u64,
+        _write_to_eof: bool,
+        _constrained_io: bool,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<u32> {
+        // Counted for the same reason as `read` above — T4 forbids both.
+        let _t = op_counters::timed(op_counters::Op::Write);
+        op_counters::record_classified(
+            op_counters::Op::Write,
+            op_counters::Op::WritePassthrough,
+            op_counters::Op::WriteOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::WritePassthrough
+            } else {
+                op_counters::Op::WriteOverlay
+            });
+        }
+        op_counters::record_watched(op_counters::Op::WriteWatched, &context.path);
+        // M4: handle-based write path.  The `create` / `open` guards
+        // above should have already denied any write handle to a
+        // ROPassthrough target, but we re-check defensively — the
+        // per-branch policy could have been reconfigured after the
+        // handle was issued (see the SECURITY note in
+        // `crates/agentharborfs-core/src/vfs.rs` around `classify_path`).
+        self.deny_if_readonly_write_by_context_path(&context.path)?;
+        // Spec §5.2 row 4 (`--mount-rw` carve-out): the bytes go straight
+        // to the host file, not through the overlay, so the write persists
+        // past sandbox teardown.  `writable` is false for every row-3
+        // handle, and the guard above already denied those.
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            use std::io::{Seek, SeekFrom, Write};
+            let mut guard =
+                pt.file.lock().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            let file = guard.as_mut().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| Self::passthrough_io_error(&e))?;
+            file.write_all(buffer).map_err(|e| Self::passthrough_io_error(&e))?;
+            // Refresh from the host so the caller sees the new size; the
+            // metadata read needs the lock released.
+            drop(guard);
+            self.get_file_info(context, file_info)?;
+            return Ok(buffer.len() as u32);
+        }
+        let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        let pid = self.get_client_pid();
+        let wrote = self
+            .core
+            .write(&pid, handle, offset, buffer)
+            .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+        self.get_file_info(context, file_info)?;
+        Ok(wrote as u32)
+    }
+
+    fn read_directory(
+        &self,
+        context: &Self::FileContext,
+        _pattern: Option<&U16CStr>,
+        marker: DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let _t = op_counters::timed(op_counters::Op::ReadDirectory);
+        op_counters::record_classified(
+            op_counters::Op::ReadDirectory,
+            op_counters::Op::ReadDirectoryPassthrough,
+            op_counters::Op::ReadDirectoryOverlay,
+            context.passthrough.is_some(),
+        );
+        // Attribute this callback's *time* to the same class, not just
+        // its count -- see `OpTimer::attribute`.
+        if let Some(t) = &_t {
+            t.attribute(if context.passthrough.is_some() {
+                op_counters::Op::ReadDirectoryPassthrough
+            } else {
+                op_counters::Op::ReadDirectoryOverlay
+            });
+        }
+        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
+            context.path.clone()
+        } else {
+            format!("\\{}", context.path)
+        });
+
+        let resolved = resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement — enumeration of a
+        // blacklisted directory must fail, and no entries may leak.  We
+        // deny before we synthesize any DirInfo bytes into the buffer.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
+            ResolvedPath::Root => self.list_virtual_root(&marker, buffer),
+            ResolvedPath::BranchesContainer => self.list_branches(&marker, buffer),
+            ResolvedPath::ControlDir => self.list_control_dir(&marker, buffer),
+            ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
+                self.list_branch_prefix_ghost(branch_id, depth, &marker, buffer)
+            }
+            ResolvedPath::BranchPassthrough(_, _) => {
+                let pt = context
+                    .passthrough
+                    .as_ref()
+                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                Self::list_passthrough_dir(&pt.host_path, &marker, buffer)
+            }
+            ResolvedPath::BranchRoot(branch_id) => {
+                // With a non-empty workspace prefix, the branch root is
+                // itself a depth-0 ghost dir: list the prefix chain plus
+                // the drive root's other (read-only passthrough) entries,
+                // and skip the AgentHarborFS readdir.
+                if !self.branch_prefix_components(branch_id).is_empty() {
+                    return self.list_branch_prefix_ghost(branch_id, 0, &marker, buffer);
+                }
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(handle, &marker, buffer)
+            }
+            ResolvedPath::BranchPath(_, _) => {
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(handle, &marker, buffer)
+            }
+            ResolvedPath::WorkspacePath(_) => {
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(handle, &marker, buffer)
+            }
+            _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
+        }
+    }
+
+    fn set_delete(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        delete_file: bool,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetDelete);
+        op_counters::record(op_counters::Op::SetDelete);
+        // M4: deletion is a WRITE — reject on ReadOnlyPassthrough /
+        // Blacklisted.  We only run the check when the caller is
+        // ACTUALLY marking the handle delete-on-close (`delete_file`
+        // true); a caller clearing the flag (`delete_file` false) is
+        // undoing a prior state change and should always succeed even
+        // if the target is now classified read-only.
+        if delete_file {
+            self.deny_if_readonly_write_by_context_path(&context.path)?;
+        }
+        let mut pending = context
+            .pending_delete
+            .lock()
+            .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        *pending = delete_file;
+        Ok(())
+    }
+
+    fn set_file_size(
+        &self,
+        context: &Self::FileContext,
+        new_size: u64,
+        _set_allocation_size: bool,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetFileSize);
+        op_counters::record(op_counters::Op::SetFileSize);
+        // M4: `set_file_size` truncates / extends the file — a WRITE.
+        self.deny_if_readonly_write_by_context_path(&context.path)?;
+        // Row-4 carve-out: resize the host file directly (see `write`).
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            {
+                let guard = pt
+                    .file
+                    .lock()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let file =
+                    guard.as_ref().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                file.set_len(new_size).map_err(|e| Self::passthrough_io_error(&e))?;
+            }
+            return self.get_file_info(context, file_info);
+        }
+        let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+        let pid = self.get_client_pid();
+        self.core
+            .ftruncate(&pid, handle, new_size)
+            .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+        self.get_file_info(context, file_info)
+    }
+
+    /// Set file or directory basic information.
+    ///
+    /// WinFSP invokes `SetBasicInfo` for the Windows-side equivalents of
+    /// `utime(2)` / `utimensat(2)` (e.g. `touch`, `cp -p`, `tar -p`,
+    /// `git checkout`'s `.git/index` mtime stamp).  The default
+    /// `winfsp::filesystem::FileSystemContext::set_basic_info` returns
+    /// `STATUS_INVALID_DEVICE_REQUEST`, which Cygwin / MSYS bash surfaces
+    /// as `touch: setting times of '...': Invalid request code` and breaks
+    /// every shell script that opens a file before reading it (POSIX
+    /// `touch` on a fresh path does `open(O_CREAT) + futimens()`).
+    ///
+    /// FILETIME is 100-ns ticks since 1601-01-01 UTC; AgentHarborFS uses Unix
+    /// epoch seconds + nanoseconds.  `FILETIME == 0` means "do not change
+    /// this field" per the WinFSP / NTFS convention — we preserve the
+    /// existing timestamp in that case.
+    fn set_basic_info(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        creation_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
+        last_change_time: u64,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetBasicInfo);
+        op_counters::record(op_counters::Op::SetBasicInfo);
+        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
+            context.path.clone()
+        } else {
+            format!("\\{}", context.path)
+        });
+        // M4: `set_basic_info` changes timestamps / attributes — a
+        // WRITE.  Consulted before we synthesize the FILETIME
+        // conversions so a ROPassthrough utime never gets close to
+        // reaching AgentHarborFS.
+        let resolved_for_m4 =
+            resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
+        self.deny_if_readonly_write(&resolved_for_m4)?;
+        let pid = self.get_client_pid();
+
+        // Fetch current times so the "0 means leave alone" semantics are honored
+        // exactly the way NTFS does.  This also gives us the right starting
+        // point for ctime/birthtime which AgentHarborFS tracks but the caller usually
+        // omits.
+        let current =
+            match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+                ResolvedPath::BranchPath(branch_id, ref branch_path) => self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?,
+                ResolvedPath::WorkspacePath(ref ws_path) => {
+                    self.core.getattr(&pid, ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?
+                }
+                // Root / branch container / control dir / branch root /
+                // ghost-dirs have no per-entry times to mutate; treat as a
+                // successful no-op so the kernel's metadata round-trip
+                // during `touch` etc. doesn't fail.
+                _ => return self.get_file_info(context, file_info),
+            };
+
+        fn ft_to_unix(ft: u64, fallback_sec: i64, fallback_nsec: u32) -> (i64, u32) {
+            const EPOCH_DIFF_100NS: u64 = 11644473600_u64 * 10_000_000;
+            if ft == 0 || ft < EPOCH_DIFF_100NS {
+                return (fallback_sec, fallback_nsec);
+            }
+            let since_unix = ft - EPOCH_DIFF_100NS; // 100-ns ticks
+            let sec = (since_unix / 10_000_000) as i64;
+            let nsec = ((since_unix % 10_000_000) * 100) as u32;
+            (sec, nsec)
+        }
+
+        let (a_sec, a_nsec) = ft_to_unix(
+            last_access_time,
+            current.times.atime,
+            current.times.atime_nsec,
+        );
+        let (m_sec, m_nsec) = ft_to_unix(
+            last_write_time,
+            current.times.mtime,
+            current.times.mtime_nsec,
+        );
+        let (c_sec, c_nsec) = ft_to_unix(
+            last_change_time,
+            current.times.ctime,
+            current.times.ctime_nsec,
+        );
+        let (b_sec, b_nsec) = ft_to_unix(
+            creation_time,
+            current.times.birthtime,
+            current.times.birthtime_nsec,
+        );
+
+        let new_times = agentharborfs_core::FileTimes {
+            atime: a_sec,
+            atime_nsec: a_nsec,
+            mtime: m_sec,
+            mtime_nsec: m_nsec,
+            ctime: c_sec,
+            ctime_nsec: c_nsec,
+            birthtime: b_sec,
+            birthtime_nsec: b_nsec,
+        };
+
+        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                self.core
+                    .set_times_in_branch(branch_id, &pid, &branch_path, new_times)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                self.core
+                    .set_times(&pid, &ws_path, new_times)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+            }
+            // Ghost-dirs / virtual containers: no per-entry times.
+            _ => {}
+        }
+
+        self.get_file_info(context, file_info)
+    }
+
+    fn rename(
+        &self,
+        _context: &Self::FileContext,
+        file_name: &U16CStr,
+        new_file_name: &U16CStr,
+        _replace_if_exists: bool,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::Rename);
+        op_counters::record(op_counters::Op::Rename);
+        let old_path = Self::to_virtual_path(file_name);
+        let new_path = Self::to_virtual_path(new_file_name);
+
+        // M4: rename mutates both the source (unlink) and the target
+        // (create-or-replace) — a WRITE on both sides.  Either side
+        // classifying as ReadOnlyPassthrough / Blacklisted denies the
+        // whole op.
+        let old_resolved = resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id));
+        let new_resolved = resolve_winfsp_path(&new_path, |id| self.branch_prefix_components(id));
+        self.deny_if_readonly_write(&old_resolved)?;
+        self.deny_if_readonly_write(&new_resolved)?;
+
+        match (
+            resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id)),
+            resolve_winfsp_path(&new_path, |id| self.branch_prefix_components(id)),
+        ) {
+            (
+                ResolvedPath::BranchPath(old_branch, old_rel),
+                ResolvedPath::BranchPath(new_branch, new_rel),
+            ) if old_branch == new_branch => {
+                let pid = self.get_client_pid();
+                self.core
+                    .rename_in_branch(old_branch, &pid, &old_rel, &new_rel)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)
+            }
+            (ResolvedPath::WorkspacePath(old_ws), ResolvedPath::WorkspacePath(new_ws)) => {
+                let pid = self.get_client_pid();
+                self.core
+                    .rename(&pid, &old_ws, &new_ws)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)
+            }
+            // Spec §5.2 row 4: both ends inside `--mount-rw` carve-outs —
+            // the guards above proved that — so the rename happens on the
+            // host, which is what "direct host R/W" means.  Cross-class
+            // renames stay denied by the fall-through.
+            (
+                ResolvedPath::BranchPassthrough(old_branch, old_rel),
+                ResolvedPath::BranchPassthrough(new_branch, new_rel),
+            ) => {
+                let old_host = self
+                    .passthrough_host_path(old_branch, &old_rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let new_host = self
+                    .passthrough_host_path(new_branch, &new_rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                std::fs::rename(&old_host, &new_host).map_err(|e| Self::passthrough_io_error(&e))
+            }
+            _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
+        }
+    }
+
+    fn get_dir_info_by_name(
+        &self,
+        _context: &Self::FileContext,
+        file_name: &U16CStr,
+        out_dir_info: &mut DirInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::GetDirInfoByName);
+        op_counters::record(op_counters::Op::GetDirInfoByName);
+        let path = Self::to_virtual_path(file_name);
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        // M3: Blacklisted read-time enforcement.  Deny before populating
+        // any DirInfo fields — otherwise a probing agent could infer
+        // presence/type of a blacklisted entry from the returned
+        // attributes.
+        self.deny_if_blacklisted(&resolved)?;
+        match resolved {
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::ControlDir
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _) => {
+                out_dir_info.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                Ok(())
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(branch_id, &rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                let meta =
+                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *out_dir_info.file_info_mut() = Self::passthrough_file_info(&meta);
+                Ok(())
+            }
+            ResolvedPath::ControlFile => {
+                out_dir_info.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+                Ok(())
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+        }
+    }
+
+    fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::GetVolumeInfo);
+        op_counters::record(op_counters::Op::GetVolumeInfo);
+        let stats = self.core.stats();
+        out_volume_info.total_size = 1024 * 1024 * 1024;
+        out_volume_info.free_size = out_volume_info
+            .total_size
+            .saturating_sub(stats.bytes_in_memory + stats.bytes_spilled);
+
+        let label = self
+            .volume_label
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_else(|_| "AgentHarborFS".to_string());
+        out_volume_info.set_volume_label(label);
+        Ok(())
+    }
+
+    fn set_volume_label(
+        &self,
+        volume_label: &U16CStr,
+        volume_info: &mut VolumeInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetVolumeLabel);
+        op_counters::record(op_counters::Op::SetVolumeLabel);
+        let label = volume_label.to_string_lossy();
+        if let Ok(mut existing) = self.volume_label.lock() {
+            *existing = label.clone();
+        }
+        volume_info.set_volume_label(label);
+        Ok(())
+    }
+
+    fn control(
+        &self,
+        context: &Self::FileContext,
+        control_code: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let _t = op_counters::timed(op_counters::Op::Control);
+        op_counters::record(op_counters::Op::Control);
+        // Route control requests by handle identity instead of path text.
+        // For the control pseudo-file we always create a non-directory context
+        // with no backing core handle.
+        let is_control_handle = context.handle_id.is_none() && !context.is_dir;
+        info!(
+            path = %context.path,
+            code = control_code,
+            input_len = input.len(),
+            output_len = output.len(),
+            is_control_handle,
+            "control request"
+        );
+
+        if !is_control_handle {
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+
+        if control_code != AGENTHARBORFS_IOCTL_CMD {
+            info!(
+                code = control_code,
+                expected = AGENTHARBORFS_IOCTL_CMD,
+                "unexpected control code"
+            );
+            return Err(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST));
+        }
+
+        let response = self.handle_control_request(input)?;
+        if response.len() > output.len() {
+            return Err(FspError::NTSTATUS(STATUS_BUFFER_TOO_SMALL));
+        }
+        output[..response.len()].copy_from_slice(&response);
+        Ok(response.len() as u32)
+    }
+
+    /// Return an object's security descriptor.
+    ///
+    /// For everything AgentHarborFS itself serves this stays `0` ("no
+    /// descriptor"), the historical behaviour: the volume is mounted with
+    /// `persistent_acls(false)`, so WinFsp does not use our descriptors
+    /// for access checks and overlay objects have no NT security identity
+    /// of their own.
+    ///
+    /// A **read-only passthrough** object is different: it IS a real host
+    /// file, and spec §5.2 row 3 exposes it as "Read-only host access".
+    /// Ownership is part of what a faithful read-only view of a host file
+    /// means, and at least one very common consumer depends on it: Git
+    /// refuses to operate on a repository whose owner is not the current
+    /// user —
+    /// `fatal: detected dubious ownership in repository at '…'`
+    /// (the CVE-2022-24765 hardening, see
+    /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-safedirectory>).
+    /// Reporting no owner made every `git` operation on a
+    /// passthrough repository fail, which is how
+    /// `git clone <source-outside-the-workspace>` broke once the
+    /// per-process device map reached descendants (`9d5735213`): before
+    /// that, `git` resolved the source's drive letter to the host volume
+    /// and read the real owner directly.
+    ///
+    /// `GetFileSecurityW` writes a *self-relative* descriptor straight
+    /// into the caller's buffer, which is exactly the shape WinFsp wants;
+    /// see
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfilesecurityw>.
+    /// OWNER + GROUP + DACL only: SACL retrieval needs
+    /// `SE_SECURITY_NAME`, which a sandbox host must not require.
+    fn get_security(
+        &self,
+        context: &Self::FileContext,
+        security_descriptor: Option<&mut [c_void]>,
+    ) -> WinFspResult<u64> {
+        let _t = op_counters::timed(op_counters::Op::GetSecurity);
+        op_counters::record(op_counters::Op::GetSecurity);
+        let Some(ref pt) = context.passthrough else {
+            return Ok(0);
+        };
+        Ok(read_host_security_descriptor(
+            &pt.host_path,
+            security_descriptor,
+        ))
+    }
+
+    fn set_security(
+        &self,
+        _context: &Self::FileContext,
+        _security_information: u32,
+        _modification_descriptor: winfsp::filesystem::ModificationDescriptor,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::SetSecurity);
+        op_counters::record(op_counters::Op::SetSecurity);
+        Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED))
+    }
+}
+
+/// Environment override for `VolumeParams::file_info_timeout`, in
+/// milliseconds.
+///
+/// Exists so the experiment in
+/// `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`
+/// § "Correction (2026-09-16)" is repeatable without editing and
+/// rebuilding the host, and **without changing the shipped default**.
+///
+/// The default of `0` disables the kernel's metadata cache. It is held in
+/// place as an empirical guard against a Cygwin `fork()` failure whose
+/// documented explanation has been shown to be impossible but whose
+/// observation has not been disproven — see the long comment at the
+/// `VolumeParams` construction site. `1000` is the value measured in
+/// `docs/AgentHarborFS-Overhead-Research-Log.md` O4 to recover 22–33 % of
+/// the metadata overhead.
+///
+/// An unparseable value is a configuration error and is reported rather
+/// than silently ignored: a typo'd override that appeared to work would
+/// invalidate whatever measurement it was set for.
+#[cfg(target_os = "windows")]
+fn cygwin_guard_file_info_timeout_ms() -> u32 {
+    const ENV: &str = "AGENTHARBORFS_WINFSP_FILE_INFO_TIMEOUT_MS";
+    const DEFAULT: u32 = 0;
+    match std::env::var(ENV) {
+        Err(_) => DEFAULT,
+        Ok(raw) => match raw.trim().parse::<u32>() {
+            Ok(v) => {
+                eprintln!(
+                    "agentharborfs-winfsp-host: {ENV}={v} overrides the default \
+                     file_info_timeout({DEFAULT}) — diagnostic use only, see \
+                     Cygwin-Binary-Rebasing.md"
+                );
+                v
+            }
+            Err(err) => {
+                eprintln!(
+                    "agentharborfs-winfsp-host: ignoring {ENV}={raw:?}: {err}; \
+                     using default {DEFAULT}"
+                );
+                DEFAULT
+            }
+        },
+    }
+}
+
+/// Environment override for `VolumeParams::flush_and_purge_on_cleanup`.
+///
+/// Same rationale and same caveats as
+/// [`cygwin_guard_file_info_timeout_ms`]. Accepts the codebase's
+/// conventional boolean spellings; the default is `true`.
+#[cfg(target_os = "windows")]
+fn cygwin_guard_flush_and_purge_on_cleanup() -> bool {
+    const ENV: &str = "AGENTHARBORFS_WINFSP_FLUSH_AND_PURGE_ON_CLEANUP";
+    const DEFAULT: bool = true;
+    let Ok(raw) = std::env::var(ENV) else {
+        return DEFAULT;
+    };
+    let value = match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "enabled" => Some(true),
+        "0" | "false" | "off" | "no" | "disabled" => Some(false),
+        _ => None,
+    };
+    match value {
+        Some(v) => {
+            eprintln!(
+                "agentharborfs-winfsp-host: {ENV}={v} overrides the default \
+                 flush_and_purge_on_cleanup({DEFAULT}) — diagnostic use only, see \
+                 Cygwin-Binary-Rebasing.md"
+            );
+            v
+        }
+        None => {
+            eprintln!(
+                "agentharborfs-winfsp-host: ignoring unrecognized {ENV}={raw:?}; \
+                 using default {DEFAULT}"
+            );
+            DEFAULT
+        }
+    }
+}
+
+/// Build the FsConfig from CLI args when no `--config` JSON is
+/// supplied.  Starts from `FsConfig::for_workspace(workspace)` (the
+/// HostFs + overlay + Eager-with-reflink default — see
+/// `specs/Public/Configuration.md` § "[agentharborfs]") and overrides the
+/// fields the user passed explicitly.  Also applies the
+/// WinFsp-host-specific Windows tweaks (case-insensitive preserving,
+/// 512 MiB in-memory cap, larger handle/branch/snapshot limits,
+/// 1 s attribute/entry TTL, passthrough enabled, ADS on).
+#[cfg(target_os = "windows")]
+fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
+    let workspace = match args.workspace_root.clone() {
+        Some(p) => p,
+        None => agentharborfs_core::workspace::detect_workspace_root(&std::env::current_dir()?)
+            .ok_or_else(|| anyhow::anyhow!("cannot canonicalize CWD for workspace detection"))?,
+    };
+
+    let mut config = agentharborfs_core::FsConfig::for_workspace(&workspace);
+
+    // Apply --backstore / --backstore-root overrides.
+    let backstore_mode = args.backstore.as_deref().unwrap_or("hostfs");
+    match backstore_mode {
+        "in-memory" => {
+            config.backstore = agentharborfs_core::BackstoreMode::InMemory;
+        }
+        "hostfs" => {
+            let root = args
+                .backstore_root
+                .clone()
+                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
+            std::fs::create_dir_all(&root)?;
+            config.backstore = agentharborfs_core::BackstoreMode::HostFs {
+                root,
+                prefer_native_snapshots: true,
+            };
+        }
+        other => anyhow::bail!("unknown --backstore mode: {other}"),
+    }
+
+    // Apply --overlay / --overlay-lower-root.
+    let overlay_mode = args.overlay.as_deref().unwrap_or("auto");
+    match overlay_mode {
+        "auto" => {
+            if let Some(ref lower) = args.overlay_lower_root {
+                config.overlay.lower_root = Some(lower.clone());
+            }
+            // `for_workspace` already enabled overlay; leave alone.
+        }
+        "disabled" => {
+            config.overlay.enabled = false;
+            config.overlay.lower_root = None;
+        }
+        other => anyhow::bail!("unknown --overlay mode: {other}"),
+    }
+
+    // Apply --materialization-mode.
+    if let Some(ref m) = args.materialization_mode {
+        config.overlay.materialization = match m.as_str() {
+            "lazy" => agentharborfs_core::MaterializationMode::Lazy,
+            "eager" => agentharborfs_core::MaterializationMode::Eager,
+            other => anyhow::bail!("unknown --materialization-mode: {other}"),
+        };
+    }
+
+    // WinFsp-host-specific tweaks layered on top of for_workspace defaults.
+    // Windows mounts are case-preserving but case-insensitive
+    // (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6).  Go
+    // through the shared helper rather than naming the variant here, so the
+    // WinFsp host and the interpose daemon cannot drift apart on what a
+    // Windows-facing mount means.
+    config.case_sensitivity = agentharborfs_core::config::default_case_sensitivity_for_host();
+    config.memory = agentharborfs_core::MemoryPolicy {
+        max_bytes_in_memory: Some(512 * 1024 * 1024),
+        spill_directory: None,
+    };
+    config.limits = agentharborfs_core::FsLimits {
+        max_open_handles: 65536,
+        max_branches: 256,
+        max_snapshots: 4096,
+    };
+    config.cache = agentharborfs_core::CachePolicy {
+        attr_ttl_ms: 1000,
+        entry_ttl_ms: 1000,
+        negative_ttl_ms: 1000,
+        enable_readdir_plus: true,
+        auto_cache: true,
+        writeback_cache: false,
+        direct_io: false,
+        enable_passthrough: true,
+    };
+    config.enable_xattrs = true;
+    config.enable_ads = true;
+    config.track_events = true;
+
+    Ok(config)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Startup diagnostics
+//
+// This binary is spawned detached, with stdout on `NUL` and stderr
+// redirected into `target/<profile>/agentharborfs-winfsp-host-<mount-hash>.log`
+// (`ah_fs_snapshots::winfsp_host::{host_log_path, open_host_log}` — one log
+// per MOUNT, because one binary serves several mounts at once).  The caller only
+// learns "the host exited before the control file appeared" plus the tail
+// of that log, so anything the host does not write to stderr before dying
+// is lost.
+//
+// The failure that motivated this block wrote exactly one line —
+//
+//     Error: 0xD000003A
+//
+// — with no operation, no path, and no decoding.  Every helper below
+// exists to make sure that never happens again: the invocation is echoed
+// up front, each WinFsp entry point names itself and the object it was
+// working on, and status codes are rendered symbolically.
+// ─────────────────────────────────────────────────────────────────────
+
+/// `HRESULT_FROM_NT` maps an NTSTATUS into HRESULT space by setting the
+/// FACILITY_NT bit.  `windows::core::Error` (what `winfsp`'s `host` module
+/// returns, because `winfsp::host::fshost` uses `windows::core::Result`)
+/// carries the HRESULT form, so `0xC000003A` reaches us as `0xD000003A`.
+/// See <https://learn.microsoft.com/windows/win32/com/structure-of-com-error-codes>.
+#[cfg(target_os = "windows")]
+const FACILITY_NT_BIT: u32 = 0x1000_0000;
+
+/// Symbolic names for the statuses the WinFsp entry points below can
+/// realistically produce.  `FormatMessage` supplies prose but never the
+/// `STATUS_*` identifier, and the identifier is what makes an error
+/// greppable in WinFsp's sources and in MS-ERREF.
+#[cfg(target_os = "windows")]
+const NT_STATUS_NAMES: &[(u32, &str)] = &[
+    (0xC000_0002, "STATUS_NOT_IMPLEMENTED"),
+    (0xC000_000D, "STATUS_INVALID_PARAMETER"),
+    (0xC000_0010, "STATUS_INVALID_DEVICE_REQUEST"),
+    (0xC000_0022, "STATUS_ACCESS_DENIED"),
+    (0xC000_0024, "STATUS_OBJECT_TYPE_MISMATCH"),
+    (0xC000_0033, "STATUS_OBJECT_NAME_INVALID"),
+    (0xC000_0034, "STATUS_OBJECT_NAME_NOT_FOUND"),
+    (0xC000_0035, "STATUS_OBJECT_NAME_COLLISION"),
+    (0xC000_0039, "STATUS_OBJECT_PATH_INVALID"),
+    (0xC000_003A, "STATUS_OBJECT_PATH_NOT_FOUND"),
+    (0xC000_003B, "STATUS_OBJECT_PATH_SYNTAX_BAD"),
+    (0xC000_0043, "STATUS_SHARING_VIOLATION"),
+    (0xC000_007B, "STATUS_INVALID_IMAGE_FORMAT"),
+    (0xC000_009A, "STATUS_INSUFFICIENT_RESOURCES"),
+    (0xC000_00BB, "STATUS_NOT_SUPPORTED"),
+    (0xC000_0101, "STATUS_DIRECTORY_NOT_EMPTY"),
+    (0xC000_0135, "STATUS_DLL_NOT_FOUND"),
+    (0xC000_0142, "STATUS_DLL_INIT_FAILED"),
+    (0xC000_0225, "STATUS_NOT_FOUND"),
+];
+
+/// Render a status code the way a human can act on it:
+///
+/// ```text
+/// NTSTATUS 0xC000003A STATUS_OBJECT_PATH_NOT_FOUND (as HRESULT 0xD000003A): The object path was not found.
+/// ```
+///
+/// `raw` may be either a bare NTSTATUS or its `HRESULT_FROM_NT` form; the
+/// FACILITY_NT bit is stripped so both spellings decode identically.
+#[cfg(target_os = "windows")]
+fn describe_status(raw: u32) -> String {
+    let looks_like_nt_hresult = raw & FACILITY_NT_BIT != 0 && (raw >> 30) == 0b11;
+    let nt = if looks_like_nt_hresult {
+        raw & !FACILITY_NT_BIT
+    } else {
+        raw
+    };
+    let name = NT_STATUS_NAMES.iter().find(|(code, _)| *code == nt).map(|(_, name)| *name);
+
+    let mut out = format!("NTSTATUS 0x{nt:08X}");
+    if let Some(name) = name {
+        out.push(' ');
+        out.push_str(name);
+    }
+    if looks_like_nt_hresult {
+        out.push_str(&format!(" (as HRESULT 0x{raw:08X})"));
+    }
+    if let Some(text) = nt_status_message(nt) {
+        out.push_str(": ");
+        out.push_str(&text);
+    }
+    out
+}
+
+/// Resolve an NTSTATUS to its system message text via ntdll's message
+/// table.  `FORMAT_MESSAGE_FROM_SYSTEM` alone does **not** cover NTSTATUS
+/// values — the table lives in `ntdll.dll`, which is why the caller must
+/// pass its module handle with `FORMAT_MESSAGE_FROM_HMODULE`.  See
+/// <https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-formatmessagew>.
+#[cfg(target_os = "windows")]
+fn nt_status_message(status: u32) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    let ntdll_name: Vec<u16> = "ntdll.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `ntdll.dll` is loaded into every Win32 process, so the
+    // handle is valid; `GetModuleHandleW` does not increment a refcount
+    // and the returned handle must not be freed.
+    let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+    if ntdll.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 512];
+    // SAFETY: `buffer` is a valid writable slice of `buffer.len()` u16s,
+    // and `FORMAT_MESSAGE_IGNORE_INSERTS` means the `arguments` pointer is
+    // never dereferenced.
+    let len = unsafe {
+        FormatMessageW(
+            FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
+            ntdll.cast(),
+            status,
+            0,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            std::ptr::null(),
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buffer[..len as usize]);
+    let text = text.trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Wrap a WinFsp failure with the operation, the object it was working
+/// on, and a decoded status.
+///
+/// # Why every call site funnels through [`FspError`]
+///
+/// `winfsp::host` (`FileSystemHost::new` / `mount` / `start`) reports
+/// through `windows::core::Error`, and **that type must never be
+/// formatted here**.  Its `Display` and `Debug` both call
+/// `HRESULT::message()`, which in `windows-core` 0.52 does
+///
+/// ```text
+/// let size = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM, …, &mut message.0, …);
+/// HSTRING::from_wide(wide_trim_end(std::slice::from_raw_parts(message.0 as *const u16, size as usize)))
+/// ```
+///
+/// `FORMAT_MESSAGE_FROM_SYSTEM` has no text for a FACILITY_NT HRESULT, so
+/// `FormatMessageW` returns 0 and leaves the buffer pointer NULL — and
+/// `slice::from_raw_parts(NULL, 0)` is undefined behaviour.  A release
+/// build silently produces the `{:#010X}` fallback (which is exactly
+/// where the original bare `Error: 0xD000003A` came from); a **debug**
+/// build trips the `unsafe precondition` check and *aborts the process*.
+/// Formatting the error would therefore have made the debug host die even
+/// harder than it already did.
+///
+/// [`FspError`]'s conversion reads only `Error::code()`, never
+/// `message()`, and `FspError::to_ntstatus` normalizes every variant
+/// (HRESULT / WIN32 / NTSTATUS / IO) to a plain NTSTATUS we can decode
+/// ourselves against ntdll's message table.  `FspError`'s own `Display`
+/// is just the discriminant name (`"NTRESULT"`, `"WIN32"`, …) and is
+/// deliberately not used.
+#[cfg(target_os = "windows")]
+fn fsp_failure(operation: &str, subject: &str, err: impl Into<FspError>) -> anyhow::Error {
+    let err: FspError = err.into();
+    anyhow::anyhow!(
+        "{operation} failed on {subject}: {}",
+        describe_status(err.to_ntstatus() as u32)
+    )
+}
+
+/// Is the mount-point argument a bare drive letter (`"X:"`) rather than a
+/// directory path?  WinFsp accepts both; only the directory form has a
+/// filesystem object we can preflight.
+#[cfg(target_os = "windows")]
+fn mount_arg_is_drive_letter(mount_point: &Path) -> bool {
+    let s = mount_point.to_string_lossy();
+    matches!(s.as_bytes(), [c, b':'] | [c, b':', b'\\'] | [c, b':', b'/'] if c.is_ascii_alphabetic())
+}
+
+/// Diagnose a directory mount point that WinFsp will not be able to claim.
+///
+/// The case worth catching early is a **dangling reparse point**: WinFsp
+/// implements a directory mount by stamping the directory with an
+/// `IO_REPARSE_TAG_MOUNT_POINT` reparse point naming the volume device it
+/// created.  If the machine stops without letting the WinFsp FSD clean up
+/// (bugcheck, hard reset, power loss) the reparse point survives the
+/// reboot and the volume does not.  Every path-following open of that
+/// name then returns `STATUS_OBJECT_PATH_NOT_FOUND` — including WinFsp's
+/// own `FspFileSystemSetMountPoint`, which is where `0xD000003A` came
+/// from.
+///
+/// The trap that let it go unnoticed: Windows reports the Win32 spelling
+/// (`ERROR_PATH_NOT_FOUND`) and Rust maps it to
+/// `io::ErrorKind::NotFound`, identical to a path that simply does not
+/// exist.  `symlink_metadata` opens with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// and is the only probe that tells the two apart.
+///
+/// Returns `None` when nothing is detectably wrong (including for a
+/// *live* reparse point, which is a healthy mount).
+#[cfg(target_os = "windows")]
+fn describe_mount_point_problem(mount_point: &Path) -> Option<String> {
+    if mount_arg_is_drive_letter(mount_point) {
+        return None;
+    }
+    match std::fs::symlink_metadata(mount_point) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::metadata(mount_point).is_ok() {
+                // Traversable: a live mount or a healthy junction.
+                return None;
+            }
+            let target = std::fs::read_link(mount_point)
+                .map(|t| t.display().to_string())
+                .unwrap_or_else(|_| "<unreadable>".to_string());
+            Some(format!(
+                "it is a DANGLING reparse point (junction) -> {target}. Its target no \
+                 longer exists, so every open of this path fails with \
+                 STATUS_OBJECT_PATH_NOT_FOUND (0xC000003A). This is what an unclean \
+                 machine shutdown leaves behind when the WinFsp FSD never got to \
+                 remove the mount point. Remove it with: rmdir \"{}\"  (that unlinks \
+                 the junction only, never its target).",
+                mount_point.display()
+            ))
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = mount_point.parent()?;
+            if parent.as_os_str().is_empty() || parent.exists() {
+                None
+            } else {
+                Some(format!(
+                    "its parent directory {} does not exist; WinFsp creates the \
+                     mount-point leaf but not the path above it",
+                    parent.display()
+                ))
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// Context line attached to a `FspFileSystemSetMountPoint` failure.
+#[cfg(target_os = "windows")]
+fn mount_point_hint(mount_point: &Path) -> String {
+    match describe_mount_point_problem(mount_point) {
+        Some(problem) => format!("mount point {}: {problem}", mount_point.display()),
+        None => format!(
+            "mount point {} (entry present: {}, parent present: {})",
+            mount_point.display(),
+            std::fs::symlink_metadata(mount_point).is_ok(),
+            mount_point.parent().map(|p| p.exists()).unwrap_or(false),
+        ),
+    }
+}
+
+/// Everything about this invocation that a post-mortem reader needs.
+#[cfg(target_os = "windows")]
+fn startup_banner(args: &Args) -> String {
+    fn show(value: &Option<PathBuf>) -> String {
+        value
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unset>".to_string())
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("<unknown: {e}>"));
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("<unknown: {e}>"));
+    format!(
+        "agentharborfs-winfsp-host starting\n\
+         \x20 pid                   : {pid}\n\
+         \x20 exe                   : {exe}\n\
+         \x20 cwd                   : {cwd}\n\
+         \x20 mount point           : {mount}\n\
+         \x20 --config              : {config}\n\
+         \x20 --workspace-root      : {workspace}\n\
+         \x20 --backstore           : {backstore}\n\
+         \x20 --backstore-root      : {backstore_root}\n\
+         \x20 --overlay             : {overlay}\n\
+         \x20 --overlay-lower-root  : {overlay_lower}\n\
+         \x20 --materialization-mode: {materialization}",
+        pid = std::process::id(),
+        mount = args.mount_point,
+        config = show(&args.config),
+        workspace = show(&args.workspace_root),
+        backstore = args.backstore.as_deref().unwrap_or("<unset>"),
+        backstore_root = show(&args.backstore_root),
+        overlay = args.overlay.as_deref().unwrap_or("<unset>"),
+        overlay_lower = show(&args.overlay_lower_root),
+        materialization = args.materialization_mode.as_deref().unwrap_or("<unset>"),
+    )
+}
+
+/// The *effective* configuration, after CLI defaults and `--config` have
+/// been resolved.  Without this the log cannot answer "which directory is
+/// the overlay actually reading through?", which is the first question
+/// asked of every AgentHarborFS read-through bug.
+#[cfg(target_os = "windows")]
+fn config_banner(config: &agentharborfs_core::FsConfig) -> String {
+    let backstore = match &config.backstore {
+        agentharborfs_core::BackstoreMode::InMemory => "in-memory".to_string(),
+        agentharborfs_core::BackstoreMode::HostFs {
+            root,
+            prefer_native_snapshots,
+        } => format!(
+            "hostfs root={} prefer_native_snapshots={prefer_native_snapshots}",
+            root.display()
+        ),
+        other => format!("{other:?}"),
+    };
+    format!(
+        "agentharborfs-winfsp-host effective configuration\n\
+         \x20 backstore             : {backstore}\n\
+         \x20 overlay.enabled       : {enabled}\n\
+         \x20 overlay.lower_root    : {lower}\n\
+         \x20 overlay.materialization: {materialization:?}\n\
+         \x20 overlay.visible_subdir: {subdir}",
+        enabled = config.overlay.enabled,
+        lower = config
+            .overlay
+            .lower_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<none>".to_string()),
+        materialization = config.overlay.materialization,
+        subdir = config
+            .overlay
+            .visible_subdir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<none>".to_string()),
+    )
+}
+
+fn main() -> Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("agentharborfs-winfsp-host is Windows-only");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        tracing_subscriber::fmt::init();
+        let args = Args::parse();
+
+        // This process is normally spawned detached with stderr redirected
+        // into `target/<profile>/agentharborfs-winfsp-host-<mount-hash>.log` (see
+        // `ah_fs_snapshots::winfsp_host::host_log_path`).  That log is
+        // the ONLY artifact anyone gets when the host dies during startup,
+        // so record what we were asked to do before anything can fail.
+        eprintln!("{}", startup_banner(&args));
+
+        let _init = winfsp_init().map_err(|err| {
+            fsp_failure(
+                "winfsp_init (LoadLibrary winfsp-x64.dll)",
+                "the WinFsp runtime DLL — is WinFsp installed, and is \
+                 %ProgramFiles(x86)%\\WinFsp\\bin on PATH?",
+                err,
+            )
+        })?;
+
+        let config = if let Some(ref config_path) = args.config {
+            let data = std::fs::read_to_string(config_path).map_err(|err| {
+                anyhow::anyhow!("reading --config {}: {err}", config_path.display())
+            })?;
+            serde_json::from_str::<agentharborfs_core::FsConfig>(&data).map_err(|err| {
+                anyhow::anyhow!("parsing --config {}: {err}", config_path.display())
+            })?
+        } else {
+            build_config_from_cli(&args)?
+        };
+        eprintln!("{}", config_banner(&config));
+
+        // Fail *here*, with an explanation, rather than inside WinFsp with
+        // a bare status code.  See `describe_mount_point_problem`.
+        if let Some(problem) = describe_mount_point_problem(Path::new(&args.mount_point)) {
+            anyhow::bail!("mount point {} is unusable: {problem}", args.mount_point);
+        }
+
+        // Start counting BEFORE the filesystem is mounted, so that no
+        // callback can run against an un-enabled counter set and silently
+        // under-report.  Reported on stderr because the host's stderr is
+        // redirected into its log file and is the only artifact an
+        // operator gets (see the startup banner comment above).
+        match op_counters::init(&args.mount_point) {
+            Some(path) => eprintln!(
+                "agentharborfs-winfsp-host: publishing per-callback operation counts and \
+                 latencies to {} (every 100 ms; see the `op_counters` module docs)",
+                path.display()
+            ),
+            None => eprintln!(
+                "agentharborfs-winfsp-host: operation counters disabled (set {} to a file path \
+                 to enable)",
+                op_counters::COUNTERS_PATH_ENV
+            ),
+        }
+
+        let core = Arc::new(
+            FsCore::new(config).map_err(|err| anyhow::anyhow!("FsCore::new failed: {err:?}"))?,
+        );
+        let context = AgentHarborFsWinFsp::new(core);
+
+        // -- Cygwin/MSYS2 fork compatibility on WinFsp overlay --
+        //
+        // Cygwin's `fork()` re-execs the parent binary in a fresh
+        // child, then replays the parent's writable address space via
+        // Windows section objects.  Every cygwin runtime DLL
+        // (`msys-2.0.dll` for Git Bash, `cygwin1.dll` for upstream
+        // Cygwin) MUST land at the same VA in the child or its
+        // `DllMain` returns FALSE → child exits 0xC0000142 /
+        // STATUS_DLL_INIT_FAILED → parent retries → bash gives up
+        // with "fork: Resource temporarily unavailable".  See
+        // <https://winfsp.dev/doc/SSHFS-Port-Case-Study/> and
+        // <https://chromium.googlesource.com/chromium/src/+/master/docs/cygwin_dll_remapping_failure.md>.
+        //
+        // ⚠ THE RATIONALE BELOW IS WRONG, AND THE SETTINGS ARE KEPT
+        // ANYWAY.  Read this paragraph before changing anything here.
+        //
+        // The original reasoning was: "when cwd is on a WinFsp mount,
+        // the kernel driver's I/O manager + cache manager keep section
+        // objects backed by user-mode VM in our address space, and any
+        // still alive when fork-replay runs can sit at the VA the child
+        // wants for `msys-2.0.dll`".  That cannot happen:
+        //
+        //   * THIS process is not the forking process.  A virtual
+        //     address is per-process; allocations in
+        //     `agentharborfs-winfsp-host.exe` cannot displace
+        //     `msys-2.0.dll` inside `bash.exe`.
+        //   * `file_info_timeout` and `flush_and_purge_on_cleanup` do
+        //     not touch any client's user-mode VM.  Per WinFsp's own
+        //     `FSP_FSCTL_VOLUME_PARAMS` in
+        //     `winfsp-sys/winfsp/inc/winfsp/fsctl.h`, `FileInfoTimeout`
+        //     (:204) is a "FileInfo/Security/VolumeInfo timeout
+        //     (millis)" and `FlushAndPurgeOnCleanup` (:221) "keeps file
+        //     off \"standby\" list" — a metadata cache lifetime and a
+        //     system standby-list control, both declared under the
+        //     header's `/* kernel-mode flags */` block (:216).
+        //
+        // They are NOT relaxed here regardless, because the *empirical*
+        // claim — that these settings reduce the observed Cygwin fork
+        // failure rate — has not been disproven, only its explanation.
+        // Flipping a correctness-affecting default on the strength of an
+        // argument would be exactly the mistake that produced this
+        // comment.  Instead both are overridable at runtime (see the
+        // env vars below) so the experiment can be run;
+        // `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`
+        // § "Correction (2026-09-16)" states it, and
+        // `docs/AgentHarborFS-Overhead-Research-Log.md` O4/O5 record
+        // that these two settings cost 22–33 % of the metadata overhead
+        // on the **shipping** Windows transport.
+        //
+        // The original per-setting notes follow, with the same caveat:
+        //
+        //   * `case_sensitive_search(false)` — Cygwin case-folds
+        //     internally and ships with the Windows-default
+        //     case-insensitive expectation; mismatched semantics
+        //     widen the window in which the kernel holds an extra
+        //     cached name-lookup section per affected handle.
+        //   * `AlwaysUseDoubleBuffering(0)` — winfsp-rs's
+        //     `VolumeParams::new()` forcibly sets this to 1, which
+        //     causes the WinFsp kernel driver to allocate per-IRP
+        //     double-buffer pages inside the **calling process's**
+        //     user-mode VM.  Those allocations land at exactly the
+        //     high addresses Cygwin needs, and they are the only
+        //     volume-params bit not exposed through the safe
+        //     setter list.  Flip the bit directly via the underlying
+        //     FFI struct (which is `pub(crate)` in the wrapper but
+        //     `#[repr(transparent)]`).
+        //   * `file_info_timeout(0)` — disables in-kernel caching of
+        //     file metadata: every getattr round-trips to user-mode
+        //     and the kernel never accumulates stale file-info
+        //     sections in the calling process.
+        //   * `flush_and_purge_on_cleanup(true)` — forces immediate
+        //     cache-section drop on every Cleanup IRP (i.e. when a
+        //     handle's last reference is released).  Without this,
+        //     WinFsp keeps the section alive until *last-handle*
+        //     close, which means the parent's still-open sections
+        //     are exactly the user-mode pages that collide with the
+        //     child's msys-2.0.dll remap.
+        //
+        // The combination measurably reduces the frequency of the
+        // failure (e.g. `bench-nim-bootstrap.sh` no longer dies at
+        // the first `$(grep…)`) but does NOT fully eliminate the
+        // statistical Windows-VM-layout collision — that would
+        // require Cygwin-side `rebaseall` or a kernel-mode WinFsp
+        // change beyond the user-mode adapter's reach.  Regression
+        // coverage lives in
+        // `crates/agentharborfs-e2e-tests/tests/winfsp_cygwin_fork.rs`.
+        let mut volume_params = VolumeParams::new();
+        volume_params
+            .filesystem_name("AgentHarborFS")
+            .case_preserved_names(true)
+            .case_sensitive_search(false)
+            .unicode_on_disk(true)
+            .persistent_acls(false)
+            .reparse_points(false)
+            .named_streams(true)
+            .device_control(true)
+            .read_only_volume(false)
+            .file_info_timeout(cygwin_guard_file_info_timeout_ms())
+            .flush_and_purge_on_cleanup(cygwin_guard_flush_and_purge_on_cleanup())
+            .max_component_length(255)
+            .sector_size(4096)
+            .sectors_per_allocation_unit(1)
+            .volume_serial_number(0xA11F_5001);
+
+        // SAFETY: `winfsp::host::VolumeParams` is
+        // `#[repr(transparent)]` over `FSP_FSCTL_VOLUME_PARAMS` —
+        // see winfsp-0.11.3/src/host/volumeparams.rs.  Same layout,
+        // same size, same alignment — transmuting a
+        // `&mut VolumeParams` to `&mut FSP_FSCTL_VOLUME_PARAMS` is
+        // a documented invariant of `#[repr(transparent)]`.
+        unsafe {
+            let raw: &mut winfsp_sys::FSP_FSCTL_VOLUME_PARAMS =
+                std::mem::transmute(&mut volume_params);
+            raw.set_AlwaysUseDoubleBuffering(0);
+        }
+
+        let mut host = FileSystemHost::new(volume_params, context).map_err(|err| {
+            fsp_failure(
+                "FspFileSystemCreate (FileSystemHost::new)",
+                "volume parameters",
+                err,
+            )
+        })?;
+        host.mount(args.mount_point.clone()).map_err(|err| {
+            fsp_failure(
+                "FspFileSystemSetMountPoint (FileSystemHost::mount)",
+                &args.mount_point,
+                err,
+            )
+            .context(mount_point_hint(Path::new(&args.mount_point)))
+        })?;
+        host.start().map_err(|err| {
+            fsp_failure(
+                "FspFileSystemStartDispatcher (FileSystemHost::start)",
+                &args.mount_point,
+                err,
+            )
+        })?;
+
+        info!(mount = %args.mount_point, "AgentHarborFS WinFSP host started");
+        println!(
+            "Mounted AgentHarborFS at {}. Press Ctrl+C to stop.",
+            args.mount_point
+        );
+
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod resolve_winfsp_path_tests {
+    use super::*;
+
+    fn bid(v: u64) -> BranchId {
+        BranchId(v)
+    }
+
+    /// Format a branch path string the way WinFSP delivers it:
+    /// always backslash-separated, always with a leading backslash.
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// Build a per-branch prefix lookup closure that returns the same
+    /// owned `Vec<String>` for every branch — the unit tests only
+    /// exercise the path-walk logic, not the per-branch wiring.
+    fn const_prefix(components: &[&str]) -> impl Fn(BranchId) -> Vec<String> {
+        let owned: Vec<String> = components.iter().map(|s| s.to_string()).collect();
+        move |_id| owned.clone()
+    }
+
+    #[test]
+    fn branch_root_with_empty_prefix() {
+        // \branches\0000000000000001  → BranchRoot(1)
+        let id = bid(1);
+        let path = p(&format!(r"\branches\{:016x}", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&[])),
+            ResolvedPath::BranchRoot(id)
+        );
+    }
+
+    #[test]
+    fn branch_root_with_non_empty_prefix_still_branch_root() {
+        // The variant is still BranchRoot — callers branch on
+        // the branch's workspace prefix being empty to decide whether
+        // to treat it as a depth-0 ghost dir.
+        let id = bid(2);
+        let path = p(&format!(r"\branches\{:016x}", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchRoot(id)
+        );
+    }
+
+    #[test]
+    fn first_prefix_component_becomes_ghost_depth_1() {
+        let id = bid(3);
+        let path = p(&format!(r"\branches\{:016x}\ah", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPrefixGhost(id, 1)
+        );
+    }
+
+    #[test]
+    fn full_prefix_resolves_to_branch_root_path() {
+        let id = bid(4);
+        let path = p(&format!(r"\branches\{:016x}\ah\dev", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPath(id, PathBuf::from("/"))
+        );
+    }
+
+    #[test]
+    fn trailing_component_after_prefix_is_branch_relative() {
+        let id = bid(5);
+        let path = p(&format!(r"\branches\{:016x}\ah\dev\foo", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPath(id, PathBuf::from("/foo"))
+        );
+    }
+
+    /// A component that does not match the branch's workspace prefix is
+    /// **read-only passthrough**, not `NotFound`.
+    ///
+    /// Re-grounded assertion (was `ResolvedPath::NotFound`).  The
+    /// sandbox's per-process device map redirects a whole DOS drive
+    /// letter into the branch root, so every path on that drive — the
+    /// toolchain, sibling checkouts, package caches — arrives through
+    /// this resolver.  `NotFound` made the entire drive vanish except
+    /// the workspace, which is why the device map could never actually
+    /// be switched on.
+    ///
+    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// classifies exactly these paths as **"Read-only passthrough —
+    /// Read-only host access after policy approval"**, and §5.1 requires
+    /// the sandbox to "present the host filesystem at its usual drive
+    /// letters and paths"; only **Workspace** roots get "full overlay,
+    /// writable, session-local upper".  So the resolver must hand back a
+    /// passthrough target and the adapter must deny writes to it — which
+    /// `deny_if_readonly_write` does unconditionally for this variant.
+    #[test]
+    fn non_matching_first_component_is_readonly_passthrough() {
+        let id = bid(6);
+        let path = p(&format!(r"\branches\{:016x}\bar", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPassthrough(id, PathBuf::from("/bar"))
+        );
+    }
+
+    /// The mismatch can happen at any depth of the prefix chain, and the
+    /// passthrough payload is the full drive-relative path (so the host
+    /// path reconstruction is unambiguous).
+    #[test]
+    fn mismatch_deeper_in_the_prefix_chain_is_readonly_passthrough() {
+        let id = bid(66);
+        let path = p(&format!(r"\branches\{:016x}\ah\other\thing.txt", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev", "agent-harbor"])),
+            ResolvedPath::BranchPassthrough(id, PathBuf::from("/ah/other/thing.txt"))
+        );
+    }
+
+    #[test]
+    fn prefix_match_is_case_insensitive() {
+        let id = bid(7);
+        let path = p(&format!(r"\branches\{:016x}\AH\Dev\foo", id.0));
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::BranchPath(id, PathBuf::from("/foo"))
+        );
+    }
+
+    #[test]
+    fn workspace_path_is_unaffected_by_prefix() {
+        // Top-level non-branches paths still resolve to WorkspacePath
+        // verbatim regardless of the configured workspace prefix.
+        let path = p(r"\some\file.txt");
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::WorkspacePath(PathBuf::from("/some/file.txt"))
+        );
+    }
+
+    #[test]
+    fn control_dir_is_unaffected_by_prefix() {
+        let path = p(r"\.agentharborfs\control");
+        assert_eq!(
+            resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
+            ResolvedPath::ControlFile
+        );
+    }
+}
+
+/// Read-only passthrough: reconstructing the host path of a
+/// **non-workspace** location on the redirected drive.
+///
+/// The sandbox's per-process device map redirects a whole DOS drive
+/// letter into the branch root, so paths like
+/// `D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe` arrive at this adapter
+/// even though only `D:\ah\dev\agent-harbor` is the workspace.
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+/// classifies those as **read-only passthrough** ("Read-only host access
+/// after policy approval") while §5.1 requires the sandbox to "present
+/// the host filesystem at its usual drive letters and paths".  These
+/// tests pin both halves: the path must reconstruct to the real host
+/// object (so the toolchain stays *reachable* from inside the sandbox),
+/// and the reconstruction must never be able to wander off the drive
+/// root.
+#[cfg(all(test, target_os = "windows"))]
+mod passthrough_path_tests {
+    use super::{drive_root_from_lower_root, drive_root_from_workspace_roots, join_drive_relative};
+    use std::path::{Path, PathBuf};
+
+    fn prefix(components: &[&str]) -> Vec<String> {
+        components.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// One host process serves branches for MANY workspaces, so the drive
+    /// root must come from the branch's OWN `workspace_roots`, never from
+    /// the host's process-wide `--workspace-root`.
+    ///
+    /// Regression gate for the defect that made `sandbox_workspace_agentharborfs_windows`
+    /// 3/27 with every failure reported as
+    /// `Sandboxed command exited with code -1073741515` (0xC0000135
+    /// `STATUS_DLL_NOT_FOUND`): the e2e suite's workspaces live under
+    /// `std::env::temp_dir()`, while the shared test host is started with
+    /// `--workspace-root D:\ah\dev\agent-harbor`.  Deriving the drive root
+    /// from that global value failed the componentwise check for every
+    /// such branch, the fail-closed path disabled passthrough entirely,
+    /// and the sandboxed child could no longer resolve its own image or
+    /// its imported DLLs on the redirected drive.
+    ///
+    /// The assertion is the positive contract required by
+    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// M4 (line 151, "Ensure `ReadOnlyPassthrough` READS still succeed")
+    /// and M5 (line 180, the device map "must not break `rustc.exe`
+    /// self-exec or `link.exe` system-lib access").
+    #[test]
+    fn drive_root_comes_from_the_branch_policy_not_the_hosts_own_workspace() {
+        // The branch's workspace: a temp dir on C:, 6 components deep.
+        let branch_prefix = prefix(&["Users", "zahary", "AppData", "Local", "Temp", ".tmpQ5cYD4"]);
+        let branch_workspace = PathBuf::from(r"C:\Users\zahary\AppData\Local\Temp\.tmpQ5cYD4");
+        // The host's own `--workspace-root`, which has nothing to do with
+        // this branch.
+        let host_lower_root = PathBuf::from(r"D:\ah\dev\agent-harbor");
+
+        assert_eq!(
+            drive_root_from_lower_root(&host_lower_root, &branch_prefix),
+            None,
+            "sanity: the host's global lower_root cannot describe this branch"
+        );
+        assert_eq!(
+            drive_root_from_workspace_roots(&[branch_workspace], &branch_prefix),
+            Some(PathBuf::from(r"C:\")),
+            "the branch's own §5.2 workspace root must yield its drive root, so \
+             non-workspace paths on the redirected drive (the child's own \
+             bash.exe, its MSYS runtime DLLs, System32) stay readable and \
+             executable instead of resolving to STATUS_OBJECT_NAME_NOT_FOUND"
+        );
+    }
+
+    /// A policy listing several workspaces must not widen what the branch
+    /// exposes: only the root whose tail matches THIS branch's prefix is
+    /// accepted, and an unrelated-only list still fails closed.
+    #[test]
+    fn only_a_matching_workspace_root_is_accepted() {
+        let branch_prefix = prefix(&["ws", "b"]);
+        let unrelated = PathBuf::from(r"E:\somewhere\else");
+        let matching = PathBuf::from(r"F:\ws\b");
+
+        assert_eq!(
+            drive_root_from_workspace_roots(&[unrelated.clone(), matching.clone()], &branch_prefix),
+            Some(PathBuf::from(r"F:\")),
+            "the matching root must be selected even when it is not first"
+        );
+        assert_eq!(
+            drive_root_from_workspace_roots(&[unrelated], &branch_prefix),
+            None,
+            "a policy with no matching workspace root must fail closed rather \
+             than expose an unrelated volume read-only"
+        );
+        assert_eq!(
+            drive_root_from_workspace_roots(&[], &branch_prefix),
+            None,
+            "an empty workspace_roots list must fall through, not guess"
+        );
+    }
+
+    /// The bench machine's exact shape: workspace `D:\ah\dev\agent-harbor`,
+    /// toolchain `D:\blocksense-dev-deps\...`.
+    #[test]
+    fn non_workspace_tool_on_the_redirected_drive_reconstructs_to_its_host_path() {
+        let lower = PathBuf::from(r"D:\ah\dev\agent-harbor");
+        let root = drive_root_from_lower_root(&lower, &prefix(&["ah", "dev", "agent-harbor"]))
+            .expect("drive root must derive from lower_root + workspace prefix");
+        assert_eq!(root, PathBuf::from(r"D:\"));
+
+        let host = join_drive_relative(
+            &root,
+            Path::new("/blocksense-dev-deps/mingw-gcc/bin/gcc.exe"),
+        )
+        .expect("a non-workspace path on the redirected drive must reconstruct");
+        assert_eq!(
+            host,
+            PathBuf::from(r"D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe"),
+            "a tool outside the workspace but on the redirected drive must resolve \
+             back to its real host path. Returning NotFound instead makes the entire \
+             drive vanish except the workspace, which severs the compiler, the SDKs \
+             and every package cache from the sandboxed build \
+             (Local-Sandboxing-on-Windows.md 5.1/5.2)."
+        );
+    }
+
+    /// Prefix matching is case-insensitive, like the rest of the Windows
+    /// path surface.
+    #[test]
+    fn drive_root_derivation_is_case_insensitive() {
+        let lower = PathBuf::from(r"D:\AH\Dev\Agent-Harbor");
+        assert_eq!(
+            drive_root_from_lower_root(&lower, &prefix(&["ah", "dev", "agent-harbor"])),
+            Some(PathBuf::from(r"D:\"))
+        );
+    }
+
+    /// Fail closed.  If the prefix and the lower root disagree we do NOT
+    /// know which volume the branch is shaped after, and guessing would
+    /// expose an unrelated part of the host filesystem read-only.
+    #[test]
+    fn mismatched_prefix_yields_no_drive_root() {
+        let lower = PathBuf::from(r"D:\ah\dev\agent-harbor");
+        assert_eq!(
+            drive_root_from_lower_root(&lower, &prefix(&["ah", "dev", "something-else"])),
+            None,
+            "a prefix that does not match the lower root must disable passthrough \
+             entirely rather than resolve against a guessed drive root"
+        );
+        assert_eq!(
+            drive_root_from_lower_root(&lower, &prefix(&["ah", "dev", "agent-harbor", "extra"])),
+            None,
+            "a prefix longer than the lower root must not walk past the drive root"
+        );
+    }
+
+    /// A branch whose workspace sits at the branch root has no drive
+    /// shape, so there is no "rest of the drive" to pass through.
+    #[test]
+    fn empty_prefix_disables_passthrough() {
+        assert_eq!(drive_root_from_lower_root(Path::new(r"D:\ws"), &[]), None);
+    }
+
+    /// Containment: a passthrough target can never escape the drive root.
+    ///
+    /// Only `..` needs an explicit guard.  `std::path::Components` is
+    /// documented to normalize `.` away ("Occurrences of `.` are
+    /// normalized away, except if they are at the beginning of the
+    /// path"), so a `.` segment cannot change where the join lands; `..`
+    /// is preserved verbatim and is the one that could walk out of the
+    /// drive root.
+    #[test]
+    fn parent_traversal_segments_are_rejected() {
+        let root = PathBuf::from(r"D:\");
+        for hostile in ["/..", "/a/../../b", "/../../Windows/System32", "/a/.."] {
+            assert_eq!(
+                join_drive_relative(&root, Path::new(hostile)),
+                None,
+                "`{hostile}` must be refused, not normalized: WinFsp delivers \
+                 canonicalized paths, so a `..` segment here means the input is \
+                 untrustworthy and the safe answer is to expose nothing"
+            );
+        }
+    }
+
+    /// The companion to the above: a `.` segment is normalized by
+    /// `Components` before we ever see it, so it resolves to the same
+    /// host path rather than failing the open.
+    #[test]
+    fn current_dir_segments_are_normalized_not_rejected() {
+        let root = PathBuf::from(r"D:\");
+        assert_eq!(
+            join_drive_relative(&root, Path::new("/a/./b")),
+            Some(PathBuf::from(r"D:\a\b"))
+        );
+    }
+}
+
+/// Ghost-directory listings: the prefix chain to the workspace **plus**
+/// the rest of the host directory as read-only passthrough entries.
+///
+/// The defect these guard: `list_branch_prefix_ghost` used to emit only
+/// `workspace_prefix_components[depth]`, so a ghost directory listed one
+/// entry while `open` on any of its host siblings succeeded (spec §5.2
+/// row 3, read-only passthrough). Lookup and enumeration disagreed, and
+/// every Win32 consumer that resolves a name by enumerating its parent
+/// — `cmd`'s `if exist`, `GetLongPathNameW`, and therefore
+/// Git-for-Windows' `mingw_getcwd` — reported a non-workspace path on the
+/// workspace's drive as missing. `git clone <outside-source>` died with
+/// `fatal: unable to get current working directory: No such file or
+/// directory` from the `git upload-pack` process whose CWD is that source.
+#[cfg(all(test, target_os = "windows"))]
+mod ghost_listing_tests {
+    use super::*;
+
+    fn names(entries: &[(String, bool, u64)]) -> Vec<String> {
+        let mut out: Vec<String> = entries.iter().map(|(n, _, _)| n.clone()).collect();
+        out.sort();
+        out
+    }
+
+    fn host(entries: &[(&str, bool, u64)]) -> Vec<(String, bool, u64)> {
+        entries.iter().map(|(n, d, l)| (n.to_string(), *d, *l)).collect()
+    }
+
+    /// The regression gate: a ghost directory must surface its host
+    /// siblings, not just the one component that leads to the workspace.
+    #[test]
+    fn ghost_listing_includes_host_siblings() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(
+            host(&[("src", true, 0), ("ws", true, 0), ("notes.txt", false, 17)]),
+            Some("ws"),
+        );
+        assert_eq!(
+            names(&merged),
+            vec!["notes.txt".to_string(), "src".to_string(), "ws".to_string()],
+            "a ghost directory that hides its host siblings makes enumeration \
+             disagree with lookup: `open` on `src` succeeds as read-only \
+             passthrough while `if exist`/`GetLongPathNameW` report it missing"
+        );
+    }
+
+    /// The workspace component must appear exactly once even though the
+    /// host directory contains it too — a repeated name in one WinFsp
+    /// enumeration makes `dir` / `FindNextFileW` report it twice.
+    #[test]
+    fn workspace_component_is_not_duplicated_and_is_a_directory() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(
+            host(&[("ws", false, 99), ("other", true, 0)]),
+            Some("ws"),
+        );
+        let ws: Vec<_> = merged.iter().filter(|(n, _, _)| n == "ws").collect();
+        assert_eq!(ws.len(), 1, "the workspace component must appear once");
+        assert!(
+            ws[0].1,
+            "the path from the branch root to the workspace must always be \
+             navigable, so the prefix component is a directory regardless of \
+             what the host reports for that name"
+        );
+        assert_eq!(ws[0].2, 0, "directories report size 0");
+    }
+
+    /// Case-insensitive de-duplication: Windows path lookup is
+    /// case-insensitive, and the volume is mounted with
+    /// `case_sensitive_search(false)`, so `WS` and `ws` are one name.
+    #[test]
+    fn workspace_component_dedup_is_case_insensitive() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(host(&[("WS", true, 0)]), Some("ws"));
+        assert_eq!(names(&merged), vec!["ws".to_string()]);
+    }
+
+    /// An unreadable host directory must degrade to the old behaviour —
+    /// the prefix chain stays navigable rather than the enumeration
+    /// failing.
+    #[test]
+    fn unreadable_host_directory_still_yields_the_prefix_component() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(Vec::new(), Some("ws"));
+        assert_eq!(names(&merged), vec!["ws".to_string()]);
+    }
+
+    /// Past the end of the prefix chain there is no workspace component to
+    /// guarantee; the listing is purely the host's.
+    #[test]
+    fn no_workspace_component_yields_only_host_entries() {
+        let merged = AgentHarborFsWinFsp::merge_ghost_entries(host(&[("a", true, 0)]), None);
+        assert_eq!(names(&merged), vec!["a".to_string()]);
+    }
+}
+
+/// Directory-entry name lengths reported to WinFsp.
+///
+/// The defect these guard: `winfsp::filesystem::WideNameInfo::set_name`
+/// NUL-terminates the name and counts the NUL in `FSP_FSCTL_DIR_INFO::Size`,
+/// from which WinFsp derives the name length. Every entry this host
+/// reported was therefore one character too long, ending in U+0000 —
+/// invisible to a plain `dir`, invisible to a prefix wildcard, and fatal to
+/// any pattern anchored at the end of the name, which is how Win32 resolves
+/// a single path component through a directory. See
+/// [`AgentHarborFsWinFsp::set_dir_entry_name`] for the measured symptoms.
+#[cfg(all(test, target_os = "windows"))]
+mod dir_entry_name_tests {
+    use super::*;
+
+    /// Decode the first `FSP_FSCTL_DIR_INFO` a `DirInfo` appends into a
+    /// readdir buffer, returning `(reported_name_length_in_bytes, name)`.
+    fn emitted_name(name: &str) -> (usize, String) {
+        let mut info = DirInfo::<255>::new();
+        AgentHarborFsWinFsp::set_dir_entry_name(&mut info, name).expect("set name");
+        let mut buffer = [0u8; 1024];
+        let mut cursor = 0u32;
+        assert!(
+            info.append_to_buffer(&mut buffer, &mut cursor),
+            "one entry must fit in a 1 KiB buffer"
+        );
+        // `FSP_FSCTL_DIR_INFO` starts with `UINT16 Size`, and the name is
+        // the trailing flexible array `FileNameBuf`, so WinFsp computes
+        // the name length as `Size - sizeof(FSP_FSCTL_DIR_INFO)`.
+        let size = u16::from_le_bytes([buffer[0], buffer[1]]) as usize;
+        let header = std::mem::size_of::<DirInfo<0>>();
+        let name_bytes = size - header;
+        let units: Vec<u16> = buffer[header..header + name_bytes]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        (name_bytes, String::from_utf16(&units).expect("utf16 name"))
+    }
+
+    #[test]
+    fn directory_entry_name_length_excludes_the_terminating_nul() {
+        let (name_bytes, decoded) = emitted_name("README.md");
+        assert_eq!(
+            name_bytes,
+            "README.md".encode_utf16().count() * 2,
+            "WinFsp derives the entry name length from FSP_FSCTL_DIR_INFO::Size; \
+             counting a terminating NUL makes every name one character too long, \
+             so `*.md` and the exact name `README.md` stop matching while `READ*` \
+             still does — which breaks single-component path lookup (cmd's \
+             `if exist`, GetLongPathNameW, Git's mingw_getcwd)"
+        );
+        assert_eq!(
+            decoded, "README.md",
+            "the reported bytes must be exactly the name, with no trailing NUL"
+        );
+    }
+
+    /// Non-ASCII names must report their UTF-16 length, not their byte
+    /// length — the split is by code unit, not by `char`.
+    #[test]
+    fn non_ascii_entry_names_report_their_utf16_length() {
+        let (name_bytes, decoded) = emitted_name("naïve-Ω.txt");
+        assert_eq!(name_bytes, "naïve-Ω.txt".encode_utf16().count() * 2);
+        assert_eq!(decoded, "naïve-Ω.txt");
+    }
+
+    /// Pins WHY this host cannot use `WideNameInfo::set_name`: it counts
+    /// the NUL it appends. If a future winfsp-rs stops doing that, this
+    /// test fails and [`AgentHarborFsWinFsp::set_dir_entry_name`] can go
+    /// away.
+    #[test]
+    fn the_crates_set_name_still_counts_the_nul_it_appends() {
+        let mut info = DirInfo::<255>::new();
+        info.set_name("README.md").expect("set name");
+        let mut buffer = [0u8; 1024];
+        let mut cursor = 0u32;
+        assert!(info.append_to_buffer(&mut buffer, &mut cursor));
+        let size = u16::from_le_bytes([buffer[0], buffer[1]]) as usize;
+        let name_bytes = size - std::mem::size_of::<DirInfo<0>>();
+        assert_eq!(
+            name_bytes,
+            ("README.md".encode_utf16().count() + 1) * 2,
+            "if winfsp-rs has stopped counting the terminating NUL, \
+             `set_dir_entry_name` is no longer needed — drop it and call \
+             `set_name` directly"
+        );
+    }
+}
+
+/// Write permission for host-passthrough targets reached through the
+/// redirected drive letter.
+///
+/// The defect these guard: `deny_if_readonly_write` returned
+/// `STATUS_ACCESS_DENIED` for **every** [`ResolvedPath::BranchPassthrough`]
+/// before consulting the classifier, so spec §5.2 row 4 ("Persistent
+/// carve-out (opt-in) … Direct host R/W", i.e. `--mount-rw`) silently
+/// behaved as row 3 whenever the carve-out sat on the workspace's own
+/// drive letter — which the per-process device map redirects wholesale,
+/// because a device map cannot redirect a subtree. Latent until
+/// `9d5735213` made the map cover descendants: before that, a carve-out
+/// write from anything but the directly launched child resolved the drive
+/// letter to the host volume and never reached this adapter.
+/// Security descriptors for read-only passthrough targets.
+///
+/// The defect these guard: `get_security` returned `Ok(0)` — "no
+/// descriptor" — for every object, including real host files exposed as
+/// read-only passthrough (spec §5.2 row 3, "Read-only host access"). The
+/// sandbox therefore reported no owner for them (`cmd /c dir /q` printed
+/// `...` where the host prints `DOMAIN\user`), and Git's `safe.directory`
+/// hardening refuses a repository it cannot attribute to the current
+/// user: `fatal: detected dubious ownership in repository at '…'`. That
+/// broke `git clone <source-outside-the-workspace>` as soon as the
+/// per-process device map reached descendants (`9d5735213`) and `git`
+/// stopped resolving the source's drive letter to the host volume.
+#[cfg(all(test, target_os = "windows"))]
+mod passthrough_security_tests {
+    use super::*;
+
+    /// Create a uniquely named file under the system temp directory and
+    /// remove it on drop, so a failing assertion cannot leave litter.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agentharborfs-winfsp-host-sd-{tag}-{}-{:?}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::write(&path, b"probe").expect("seed probe file");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_real_host_file_yields_a_non_empty_security_descriptor() {
+        let file = TempFile::new("present");
+        let needed = read_host_security_descriptor(&file.0, None);
+        assert!(
+            needed > 0,
+            "a host file must report a security-descriptor size; 0 means the \
+             sandbox shows the object with no owner, and Git then refuses it \
+             with `detected dubious ownership`"
+        );
+
+        let mut buffer = vec![0u8; needed as usize];
+        // SAFETY: `c_void` and `u8` have the same size and alignment
+        // requirements for a byte buffer that only the OS writes into.
+        let as_void: &mut [c_void] = unsafe {
+            std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<c_void>(), buffer.len())
+        };
+        let written = read_host_security_descriptor(&file.0, Some(as_void));
+        assert_eq!(
+            written, needed,
+            "the second call must fill exactly the size the probe reported"
+        );
+        assert!(
+            buffer.iter().any(|&b| b != 0),
+            "the descriptor buffer must actually be populated"
+        );
+    }
+
+    /// A path that does not exist reports 0 rather than failing, so a
+    /// vanished passthrough target degrades one consumer instead of
+    /// breaking every open of the volume.
+    #[test]
+    fn a_missing_host_file_reports_no_descriptor_instead_of_failing() {
+        let missing = std::env::temp_dir().join(format!(
+            "agentharborfs-winfsp-host-sd-absent-{}",
+            std::process::id()
+        ));
+        assert!(!missing.exists(), "probe path must not exist");
+        assert_eq!(read_host_security_descriptor(&missing, None), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod passthrough_write_policy_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_writable_carveout_class_may_write_through_the_redirected_drive() {
+        assert!(
+            passthrough_write_allowed(PathCategory::WritableCarveout),
+            "spec §5.2 row 4 makes `--mount-rw` targets direct host R/W that \
+             survive teardown; denying them turns the opt-in writable class \
+             into a read-only one"
+        );
+        for denied in [
+            PathCategory::ReadOnlyPassthrough,
+            PathCategory::Blacklisted,
+            PathCategory::OverlayBackedCache,
+            PathCategory::Workspace,
+        ] {
+            assert!(
+                !passthrough_write_allowed(denied),
+                "{denied:?} must NOT be writable through the host-passthrough \
+                 door: rows 2/3/5 either forbid host writes outright or (row 2) \
+                 require copy-up into the session upper, which this door cannot \
+                 do, and row 1 is served as BranchPath — reaching here means the \
+                 classifier and resolver disagree, so fail closed"
+            );
+        }
+    }
+}
+
+/// Startup-diagnostics tests.
+///
+/// The defect these guard: the host used to die during startup writing a
+/// single line — `Error: 0xD000003A` — into a detached log file, with no
+/// operation, no path and no decoding, which made every AgentHarborFS WinFsp
+/// startup failure on Windows undebuggable.
+#[cfg(all(test, target_os = "windows"))]
+mod startup_diagnostics_tests {
+    use super::{FACILITY_NT_BIT, describe_mount_point_problem, describe_status};
+    use std::path::Path;
+
+    /// Create a junction at `<dir>/<name>` and then delete its target, so
+    /// the junction is left dangling.  `mklink /J` needs no privileges
+    /// (unlike `std::os::windows::fs::symlink_dir`).
+    fn dangling_junction(dir: &Path, name: &str) -> std::path::PathBuf {
+        let target = dir.join(format!("{name}-target"));
+        let link = dir.join(name);
+        std::fs::create_dir_all(&target).expect("create junction target");
+        make_junction(&link, &target);
+        std::fs::remove_dir(&target).expect("remove junction target");
+        link
+    }
+
+    fn make_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+    }
+
+    /// The exact code from the failure, in the exact HRESULT spelling the
+    /// log showed.
+    #[test]
+    fn decodes_the_facility_nt_hresult_that_started_this() {
+        let described = describe_status(0xD000_003A);
+        assert!(
+            described.contains("0xC000003A"),
+            "the FACILITY_NT bit must be stripped so the NTSTATUS is recognizable: {described}"
+        );
+        assert!(
+            described.contains("STATUS_OBJECT_PATH_NOT_FOUND"),
+            "the symbolic name is what makes the status greppable in WinFsp's sources \
+             and in MS-ERREF: {described}"
+        );
+        assert!(
+            described.contains("0xD000003A"),
+            "the raw code as it appeared in the log must still be quoted so an operator \
+             can match a historical log line to this message: {described}"
+        );
+    }
+
+    /// A bare NTSTATUS (no FACILITY_NT bit) decodes identically, minus
+    /// the HRESULT note.
+    #[test]
+    fn decodes_a_bare_ntstatus() {
+        let described = describe_status(0xC000_0035);
+        assert!(described.contains("0xC0000035"), "{described}");
+        assert!(
+            described.contains("STATUS_OBJECT_NAME_COLLISION"),
+            "{described}"
+        );
+        assert!(
+            !described.contains("as HRESULT"),
+            "a bare NTSTATUS must not claim to be an HRESULT: {described}"
+        );
+    }
+
+    /// Unknown codes must still round-trip a usable number rather than
+    /// swallowing the failure.
+    #[test]
+    fn unknown_status_still_reports_its_code() {
+        let described = describe_status(0xC000_ABCD);
+        assert!(described.contains("0xC000ABCD"), "{described}");
+    }
+
+    #[test]
+    fn facility_nt_bit_matches_the_documented_constant() {
+        // HRESULT_FROM_NT(x) == x | FACILITY_NT_BIT, per
+        // https://learn.microsoft.com/windows/win32/com/structure-of-com-error-codes
+        assert_eq!(FACILITY_NT_BIT, 0x1000_0000);
+        assert_eq!(0xC000_003A_u32 | FACILITY_NT_BIT, 0xD000_003A);
+    }
+
+    /// A dangling mount-point reparse point — the state an unclean
+    /// machine shutdown leaves at `%LOCALAPPDATA%\AgentHarbor\agentharborfs` —
+    /// must be diagnosed by name, before WinFsp is asked to claim it.
+    #[test]
+    fn dangling_mount_point_reparse_point_is_diagnosed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = dangling_junction(tmp.path(), "agentharborfs");
+
+        let problem = describe_mount_point_problem(&link).unwrap_or_else(|| {
+            panic!(
+                "a dangling reparse point at {} was not diagnosed. WinFsp then fails \
+                 with STATUS_OBJECT_PATH_NOT_FOUND and the host writes only \
+                 `Error: 0xD000003A` to its detached log.",
+                link.display()
+            )
+        });
+        assert!(
+            problem.contains("DANGLING"),
+            "the diagnosis must name the condition: {problem}"
+        );
+        assert!(
+            problem.contains("0xC000003A"),
+            "the diagnosis must quote the status an operator will have seen: {problem}"
+        );
+    }
+
+    /// A *live* reparse point is a healthy mount and must not be
+    /// reported as a problem.
+    #[test]
+    fn live_reparse_point_is_not_a_problem() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("live");
+        let link = tmp.path().join("agentharborfs");
+        std::fs::create_dir_all(&target).expect("create target");
+        make_junction(&link, &target);
+        assert_eq!(describe_mount_point_problem(&link), None);
+    }
+
+    #[test]
+    fn absent_mount_point_with_existing_parent_is_fine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            describe_mount_point_problem(&tmp.path().join("not-created-yet")),
+            None,
+            "WinFsp creates the mount-point leaf itself; only the path above it must exist"
+        );
+    }
+
+    #[test]
+    fn missing_parent_is_diagnosed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let problem = describe_mount_point_problem(&tmp.path().join("missing").join("leaf"))
+            .expect("a missing parent directory must be diagnosed");
+        assert!(problem.contains("parent"), "{problem}");
+    }
+
+    #[test]
+    fn drive_letter_mount_points_are_not_probed_as_paths() {
+        assert_eq!(describe_mount_point_problem(Path::new("Z:")), None);
+        assert_eq!(describe_mount_point_problem(Path::new("Z:\\")), None);
+    }
+}
+
+/// Regression coverage for the NT **access-mask vs share-mask** confusion
+/// in [`AgentHarborFsWinFsp::convert_open_options`].
+///
+/// The two masks are separate bit namespaces that share their low three
+/// values (see the table on `convert_open_options`), so reading share bits
+/// out of `granted_access` type-checks, compiles, and silently produces a
+/// share vector that is an alias of the *access* bits. Nothing but a test
+/// that feeds the two masks DIFFERENT values can catch that — which is
+/// exactly why the defect survived: every existing exercise happened to
+/// pass masks whose low bits agreed.
+#[cfg(all(test, target_os = "windows"))]
+mod share_access_tests {
+    use super::*;
+
+    /// Every test here is written against the identity that made the bug
+    /// invisible, so pin it. If a future `windows-sys` ever renumbers these
+    /// (it cannot — they are ABI) the tests below would stop being
+    /// discriminating and this assertion says so out loud.
+    ///
+    /// Access rights:
+    /// <https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights>
+    /// Share modes:
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
+    #[test]
+    fn access_and_share_bit_namespaces_collide_numerically() {
+        assert_eq!(FILE_SHARE_READ, FILE_READ_DATA);
+        assert_eq!(FILE_SHARE_WRITE, FILE_WRITE_DATA);
+        assert_eq!(FILE_SHARE_DELETE, FILE_APPEND_DATA);
+    }
+
+    /// A write-only open that permits full sharing.
+    ///
+    /// `granted_access = FILE_WRITE_DATA` (0x2) and
+    /// `share_access = FILE_SHARE_READ | WRITE | DELETE` (0x7) disagree, so
+    /// this distinguishes the two sources.
+    ///
+    /// With the fix: `share == [Read, Write, Delete]` — the caller said all
+    /// three are shareable.
+    /// Without it (masking `granted_access`): `share == [Write]`, after
+    /// which `FsCore::share_mode_conflicts` refuses any later reader with
+    /// `STATUS_ACCESS_DENIED` even though the writer explicitly allowed
+    /// `FILE_SHARE_READ`.
+    #[test]
+    fn share_vector_comes_from_the_share_mask_not_the_access_mask() {
+        let opts = AgentHarborFsWinFsp::convert_open_options(
+            0,
+            FILE_WRITE_DATA,
+            Some(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+        );
+        assert_eq!(
+            opts.share,
+            vec![ShareMode::Read, ShareMode::Write, ShareMode::Delete],
+            "the share vector must be decoded from the NT ShareAccess mask \
+             (FSP_FSCTL_TRANSACT_REQ::Req::Create::ShareAccess), not from \
+             granted_access. Deriving it from granted_access yields [Write] \
+             here, and FsCore::share_mode_conflicts then denies every \
+             subsequent reader."
+        );
+        // The access-derived fields must still come from granted_access.
+        assert!(opts.write, "FILE_WRITE_DATA must set OpenOptions::write");
+        assert!(!opts.read, "FILE_WRITE_DATA must not set OpenOptions::read");
+        assert!(!opts.append, "FILE_WRITE_DATA is not FILE_APPEND_DATA");
+    }
+
+    /// The inverse aliasing: an append open that shares only for reading.
+    ///
+    /// `granted_access = FILE_APPEND_DATA` (0x4) and
+    /// `share_access = FILE_SHARE_READ` (0x1).
+    ///
+    /// With the fix: `share == [Read]`.
+    /// Without it: `FILE_APPEND_DATA` collides with `FILE_SHARE_DELETE`, so
+    /// the old code produced `share == [Delete]` — a vector that permits
+    /// neither reading nor writing and therefore denies both.
+    #[test]
+    fn append_access_is_not_mistaken_for_delete_sharing() {
+        let opts =
+            AgentHarborFsWinFsp::convert_open_options(0, FILE_APPEND_DATA, Some(FILE_SHARE_READ));
+        assert_eq!(
+            opts.share,
+            vec![ShareMode::Read],
+            "FILE_APPEND_DATA (0x4) in granted_access must not be read as \
+             FILE_SHARE_DELETE (0x4) in the share vector"
+        );
+        assert!(opts.append, "FILE_APPEND_DATA must set OpenOptions::append");
+        assert!(
+            opts.write,
+            "append implies write for core's copy-up decision"
+        );
+    }
+
+    /// A read-only open that permits no sharing at all (`ShareAccess == 0`,
+    /// i.e. NT exclusive access).
+    ///
+    /// Core encodes "unrestricted" as the EMPTY share vector
+    /// (`FsCore::share_allows` short-circuits on `share.is_empty()`), so
+    /// NT's "exclusive" cannot be represented and maps to the permissive
+    /// value. That is deliberate and safe: WinFsp's FSD has already
+    /// performed the share-access check before this callback runs
+    /// (`winfsp.h`, `Create`/`Open` `GrantedAccess` docs), so an
+    /// under-restrictive core view can only agree with the kernel, while an
+    /// over-restrictive one invents denials. This test pins the direction
+    /// of that trade-off so it cannot be silently inverted.
+    #[test]
+    fn exclusive_open_maps_to_cores_permissive_encoding() {
+        let opts = AgentHarborFsWinFsp::convert_open_options(0, FILE_READ_DATA, Some(0));
+        assert!(
+            opts.share.is_empty(),
+            "ShareAccess == 0 (exclusive) has no representation in core's \
+             Vec<ShareMode>; it must map to the empty (permissive) vector \
+             because the FSD is the authority for Windows share semantics"
+        );
+        assert!(opts.read);
+        assert!(!opts.write);
+    }
+
+    /// No operation context ⇒ no share mask ⇒ fail open, for the same
+    /// reason as the exclusive case above.
+    #[test]
+    fn absent_share_mask_fails_open() {
+        let opts = AgentHarborFsWinFsp::convert_open_options(0, FILE_READ_DATA, None);
+        assert!(
+            opts.share.is_empty(),
+            "an unavailable ShareAccess must not be fabricated from \
+             granted_access; it must fall back to core's permissive encoding"
+        );
+    }
+}

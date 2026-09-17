@@ -56,7 +56,7 @@ function sessionBody(state: RouteState) {
     endedAt: '2026-05-14T09:05:00Z',
     prompt: 'Complete REST M13 browser open IDE modes',
     workspace: {
-      snapshotProvider: 'agentfs',
+      snapshotProvider: 'agentharborfs',
       mountPath: state.workspacePath,
       ...(state.mode === 'hosted'
         ? {

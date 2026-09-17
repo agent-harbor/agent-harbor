@@ -14,7 +14,7 @@
 //! ┌─────────────────────────────────────────────┐
 //! │         Windows Sandbox Session             │
 //! ├────────────┬──────────┬─────────────────────┤
-//! │ AgentFS    │  Drive   │  Sandbox Interpose  │
+//! │ AgentHarborFS    │  Drive   │  Sandbox Interpose  │
 //! │ WinFSP     │  Subst   │  DLL (Detours)      │
 //! │ Host       │          │                     │
 //! │  Z:\       │  S: →    │  • FS path rewrite  │
@@ -117,13 +117,13 @@ impl Default for WindowsSandboxProvider {
     }
 }
 
-/// Belt-and-suspenders safety-net plan for `agentfs-interpose` sandbox
+/// Belt-and-suspenders safety-net plan for `agentharborfs-interpose` sandbox
 /// launches on Windows.
 ///
 /// In interpose mode the shim's hook coverage IS the primary isolation
 /// mechanism (writes are intercepted in the child and forwarded to the
 /// daemon).  If subst were the primary mechanism we'd be in WinFsp mode
-/// (`--fs-snapshots agentfs` on Windows), where the kernel routes all
+/// (`--fs-snapshots agentharborfs` on Windows), where the kernel routes all
 /// FS calls through the WinFsp adapter on a substed drive letter.
 ///
 /// This safety net exists *only* as defense in depth: a per-process
@@ -131,7 +131,7 @@ impl Default for WindowsSandboxProvider {
 /// NT directory so that, if a future hook-coverage regression lets an
 /// unhooked syscall through, that syscall resolves to nothing instead
 /// of the host workspace.  Tests in
-/// `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs` cover
+/// `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` cover
 /// both the "safety net catches a deliberate gap" property and the
 /// "safety net OFF, hook coverage alone isolates" property — see
 /// `Windows-Interpose-Parity.milestones.org` M4.
@@ -145,7 +145,7 @@ pub struct InterposeSafetyNet {
     /// chars where the first is alphabetic and the second is `:`.
     pub drive: String,
     /// Unreachable NT object path to point the drive letter at.
-    /// Conventionally `\Device\AgentFsSafetyNet_<token>` — `\Device\`
+    /// Conventionally `\Device\AgentHarborFsSafetyNet_<token>` — `\Device\`
     /// is a real NT directory but the named child doesn't exist, so
     /// every resolution through the substed drive returns
     /// `STATUS_OBJECT_NAME_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`.
@@ -155,10 +155,10 @@ pub struct InterposeSafetyNet {
 }
 
 /// Construct the conventional unreachable NT target for an interpose-mode
-/// safety-net device map.  Uses `\Device\AgentFsSafetyNet_<token>` —
+/// safety-net device map.  Uses `\Device\AgentHarborFsSafetyNet_<token>` —
 /// `\Device\` is a real NT directory (so the symbolic-link target
 /// itself is well-formed and `NtCreateSymbolicLinkObject` accepts it),
-/// but no `AgentFsSafetyNet_<token>` device exists, so any path lookup
+/// but no `AgentHarborFsSafetyNet_<token>` device exists, so any path lookup
 /// through the substed drive letter resolves to nothing.  `<token>` is
 /// the caller-supplied session id, which keeps concurrent sandboxes
 /// from accidentally sharing or colliding on the same name.
@@ -173,25 +173,25 @@ pub fn safety_net_unreachable_target(session_id: &str) -> String {
             }
         })
         .collect();
-    format!(r"\Device\AgentFsSafetyNet_{cleaned}")
+    format!(r"\Device\AgentHarborFsSafetyNet_{cleaned}")
 }
 
-/// Per-process device-map plan for AgentFS WinFsp sandbox launches.
+/// Per-process device-map plan for AgentHarborFS WinFsp sandbox launches.
 ///
-/// In WinFsp mode the AgentFS host exposes the workspace at its drive-
+/// In WinFsp mode the AgentHarborFS host exposes the workspace at its drive-
 /// shaped path inside each branch (see `FsConfig::workspace_prefix`):
 /// for a workspace at `D:\ah\dev\agent-harbor` and a mount root at
-/// `C:\Users\u\AppData\Local\AgentHarbor\agentfs`, the workspace files
+/// `C:\Users\u\AppData\Local\AgentHarbor\agentharborfs`, the workspace files
 /// live at `<mount>\branches\<id>\ah\dev\agent-harbor\...`.
 ///
 /// This plan installs a per-process device map on the launched child
 /// that redirects one or more drive letters into the branch root in
 /// NT-object form (`\??\<mount>\branches\<id>`), so the child sees its
 /// CWD at the original host path and every drive in scope of the spec
-/// §5.2 path-policy classes routes through the AgentFS overlay.  The
+/// §5.2 path-policy classes routes through the AgentHarborFS overlay.  The
 /// per-drive policy enforcement (workspace CoW / overlay-cache / RO
 /// passthrough / blacklisted / persistent carve-out) is consulted at
-/// the AgentFS layer; the device map just makes the right drive
+/// the AgentHarborFS layer; the device map just makes the right drive
 /// letters point at the policy-aware overlay.
 ///
 /// `drives` MUST contain at least the workspace's drive letter.  For
@@ -227,6 +227,46 @@ pub struct WinFspOverlayDriveRedirect {
     pub overlay_target: String,
 }
 
+/// Fold Win32 forward slashes to the single separator the NT object
+/// manager understands.
+///
+/// Win32 accepts `/` and `\` interchangeably in every non-verbatim path
+/// — `CreateFileW("C:/Users/u/foo")` opens the same file as
+/// `CreateFileW(r"C:\Users\u\foo")`, because the Win32 layer normalizes
+/// before it hands the name to the kernel.  The **NT object namespace
+/// below it does not**: `\` is the only component separator there, and
+/// `/` is an ordinary character that is legal inside an object *name*.
+///
+/// So an NT path composed by pasting an un-normalized Win32 tail onto a
+/// device prefix — `\Device\HarddiskVolume5` + `/Users/u/branches/7` —
+/// is not "the branch root with odd slashes".  It names a single
+/// non-existent object literally called `/Users/u/branches/7` directly
+/// under the volume device.  Nothing resolves through it.
+///
+/// This is exactly how a forward-slash `AGENTHARBORFS_CONTROL_PATH` used to
+/// take down a sandboxed launch: the mount root, the exec path, and
+/// hence the branch root all inherited `/`, the drive-letter symbolic
+/// link in the child's private device map was created pointing at that
+/// unresolvable name, and the failure only surfaced three layers away
+/// as `STATUS_DLL_NOT_FOUND` (0xC0000135) when the loader could not
+/// read the child's own imports off the redirected drive.
+///
+/// Normalizing (rather than rejecting) is the right call *here*
+/// specifically because this function is the Win32 → NT boundary: the
+/// input is a legitimate Win32 path in a form Windows itself accepts
+/// and that shell/CI tooling produces naturally, and the separator
+/// meaning changes precisely at this call. Callers that hand an
+/// already-NT string straight to the device map get no second chance,
+/// which is why `device_map_per_process::validate_common` additionally
+/// *rejects* a `/` in an NT target outright — see that function.
+fn nt_separators(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('/') {
+        std::borrow::Cow::Owned(s.replace('/', "\\"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 /// Convert a Win32 absolute path (e.g. `C:\Users\u\foo`) into the NT
 /// object-manager form (`\??\C:\Users\u\foo`) used as a symbolic-link
 /// target in per-process device maps.
@@ -234,8 +274,12 @@ pub struct WinFspOverlayDriveRedirect {
 /// Handles `\\?\` verbatim prefixes (preserved as the equivalent
 /// `\??\` form) and pre-stripped paths.  Returns the input unchanged
 /// if it already starts with `\??\`.
+///
+/// Forward slashes are folded to `\` — see [`nt_separators`] for why
+/// that is mandatory rather than cosmetic.
 pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String {
     let s = path.to_string_lossy();
+    let s = nt_separators(&s);
     if s.starts_with(r"\??\") {
         return s.into_owned();
     }
@@ -253,7 +297,7 @@ pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String 
 /// against the **calling process's device map**.  Inside the sandboxed
 /// child that map is the private directory we just installed, so a
 /// target of `\??\C:\…` is re-resolved through our own redirects.  When
-/// the workspace drive and the drive hosting the AgentFS mount are the
+/// the workspace drive and the drive hosting the AgentHarborFS mount are the
 /// same letter (very common — a workspace under `%TEMP%` on `C:` with
 /// the mount under `%LOCALAPPDATA%`, also on `C:`), `C:` → `\??\C:\…`
 /// is a self-referential loop and every open through the redirected
@@ -267,8 +311,26 @@ pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String 
 /// Falls back to the `\??\` form when the drive cannot be resolved
 /// (`QueryDosDeviceW` failure, UNC path, or a non-Windows build), which
 /// preserves the previous behavior rather than failing the launch.
+///
+/// Forward slashes in `path` are folded to `\` before the device prefix
+/// is pasted on — see [`nt_separators`].
 pub fn nt_device_target_for_win32_path(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy();
+    nt_device_target_with_resolver(path, query_dos_device)
+}
+
+/// Pure composition core of [`nt_device_target_for_win32_path`], with the
+/// `QueryDosDeviceW` lookup injected so the string algebra can be tested
+/// on every platform (and without depending on which volume the test
+/// host happens to mount where).
+fn nt_device_target_with_resolver(
+    path: &std::path::Path,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> String {
+    let raw = path.to_string_lossy();
+    // Normalize BEFORE any prefix stripping: `//?/C:/x` is a valid Win32
+    // spelling of the verbatim prefix, and would otherwise slip past the
+    // `\\?\` strip and be treated as a UNC-ish path with no drive letter.
+    let s = nt_separators(&raw);
     let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let trimmed = trimmed.strip_prefix(r"\??\").unwrap_or(trimmed);
     let bytes = trimmed.as_bytes();
@@ -277,7 +339,7 @@ pub fn nt_device_target_for_win32_path(path: &std::path::Path) -> String {
     }
     let drive = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
     let rest = &trimmed[2..];
-    match query_dos_device(&drive) {
+    match resolve(&drive) {
         Some(device) => {
             let device = device.trim_end_matches('\\');
             format!("{device}{rest}")
@@ -330,9 +392,80 @@ impl<'a> ResolvedDeviceMap<'a> {
             drive: &plan.drive,
             target: &plan.unreachable_target,
             session_id: &plan.session_id,
-            diag_label: "AgentFS interpose safety-net",
+            diag_label: "AgentHarborFS interpose safety-net",
         }
     }
+}
+
+/// Read a drive letter's volume identity — the GUID form and the NT device
+/// path — from the **launcher's** namespace, i.e. before any redirect.
+///
+/// `drive` is the `"D:"` spelling the device-map plans carry. Returns `None`
+/// when either query fails; the caller degrades rather than publishing a
+/// half-known identity (see [`ah_win_device_map::format_drive_volume_identities`]).
+///
+/// * `GetVolumeNameForVolumeMountPointW` wants the mount point WITH a
+///   trailing backslash (`D:\`) and yields `\\?\Volume{…}\`; the trailing
+///   backslash is the volume root, so it is stripped here and the consumer
+///   re-attaches the remainder of the path.
+///   <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getvolumenameforvolumemountpointw>
+/// * `QueryDosDeviceW` wants the drive WITHOUT one (`D:`) and yields a
+///   sequence of NUL-terminated names whose first entry is canonical.
+///   <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-querydosdevicew>
+#[cfg(windows)]
+fn resolve_drive_volume_identity(drive: &str) -> Option<ah_win_device_map::DriveVolumeIdentity> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeNameForVolumeMountPointW, QueryDosDeviceW,
+    };
+
+    let letter = drive.chars().next().filter(|c| c.is_ascii_alphabetic())?.to_ascii_uppercase();
+
+    let wide = |s: String| -> Vec<u16> {
+        std::ffi::OsStr::new(&s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+
+    let mount_point = wide(format!("{letter}:\\"));
+    let mut guid_buf = vec![0u16; 260];
+    // SAFETY: `mount_point` is NUL-terminated and outlives the call; the
+    // output buffer length is passed in wide characters as documented.
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            mount_point.as_ptr(),
+            guid_buf.as_mut_ptr(),
+            guid_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let nul = guid_buf.iter().position(|&c| c == 0).unwrap_or(guid_buf.len());
+    let guid_form = std::ffi::OsString::from_wide(&guid_buf[..nul])
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_string();
+
+    let dos_name = wide(format!("{letter}:"));
+    let mut nt_buf = vec![0u16; 1024];
+    // SAFETY: as above.
+    let written =
+        unsafe { QueryDosDeviceW(dos_name.as_ptr(), nt_buf.as_mut_ptr(), nt_buf.len() as u32) };
+    if written == 0 {
+        return None;
+    }
+    let first_nul = nt_buf.iter().position(|&c| c == 0).unwrap_or(nt_buf.len());
+    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul])
+        .to_string_lossy()
+        .into_owned();
+
+    if guid_form.is_empty() || nt_form.is_empty() {
+        return None;
+    }
+    Some(ah_win_device_map::DriveVolumeIdentity {
+        drive_letter: letter,
+        guid_form,
+        nt_form,
+    })
 }
 
 /// Run a command inside a Job Object container and return its exit code.
@@ -343,7 +476,7 @@ impl<'a> ResolvedDeviceMap<'a> {
 /// Originally this function spawned management processes
 /// (`ah tui acp-client`) which deliberately ran without API hooks so
 /// the supervisor's named-pipe IPC and process orchestration aren't
-/// intercepted. Workloads that DO want interpose hooks (AgentFS
+/// intercepted. Workloads that DO want interpose hooks (AgentHarborFS
 /// CoW overlay, command tracing, etc.) must use
 /// `run_in_job_object_with_dlls` and pass the relevant DLL paths.
 pub fn run_in_job_object(
@@ -386,7 +519,7 @@ pub fn run_in_job_object_with_dlls(
 /// `safety_net.unreachable_target`.
 ///
 /// This is the **belt-and-suspenders safety net** for
-/// `agentfs-interpose` mode (M4 of `Windows-Interpose-Parity`):
+/// `agentharborfs-interpose` mode (M4 of `Windows-Interpose-Parity`):
 /// subst is NOT the primary isolation mechanism — the shim's hook
 /// coverage is.  If subst were primary we'd be in WinFsp mode.  See
 /// [`InterposeSafetyNet`] for the rationale.
@@ -421,11 +554,11 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
 /// Like [`run_in_job_object_with_dlls`] but additionally installs a
 /// per-process device map on the suspended child (before
 /// `ResumeThread`) that redirects `overlay.drive` to
-/// `overlay.overlay_target` — the NT-object form of the AgentFS branch
+/// `overlay.overlay_target` — the NT-object form of the AgentHarborFS branch
 /// root inside the WinFsp mount.  The child then sees its workspace at
 /// the original host path (e.g. `D:\ah\dev\agent-harbor`) and every
 /// I/O routes through the WinFsp overlay.  See
-/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` and
+/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` and
 /// [`WinFspOverlayDeviceMap`].
 ///
 /// When `overlay` is `None`, behaves identically to
@@ -446,7 +579,7 @@ pub fn run_in_job_object_with_dlls_and_winfsp_overlay(
                 drive: &d.drive,
                 target: &d.overlay_target,
                 session_id: &plan.session_id,
-                diag_label: "AgentFS WinFsp overlay",
+                diag_label: "AgentHarborFS WinFsp overlay",
             })
             .collect(),
         None => Vec::new(),
@@ -524,8 +657,119 @@ fn run_in_job_object_with_dlls_and_device_map(
         let cwd_wide: Vec<u16> =
             working_dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
-        // Build environment block from provided env_vars
+        // Build environment block from provided env_vars.
         let mut sorted_env: Vec<(String, String)> = env_vars.to_vec();
+
+        // Hand the private device-map directory's NT object path to the
+        // sandbox so every process inside it can bind the map to ITSELF.
+        //
+        // This is not a convenience: `NtSetInformationProcess(
+        // ProcessDeviceMap)` applies to exactly one process and is NOT
+        // inherited by its children (see `ah_win_device_map`'s module docs
+        // for the citation and the measurement). Binding only the child we
+        // launch therefore covers the shell and nothing the shell runs —
+        // which is the entire workload. The AgentHarborFS interpose shim,
+        // which Detours propagates into every descendant, re-binds the map
+        // from its DLL entry point, i.e. before any of the new process's own
+        // code executes. Re-binding from the outside instead (on a
+        // job-object new-process notification) cannot be race-free: by the
+        // time an external watcher learns a process exists, it has run.
+        //
+        // The variable is REPLACED, never merged: `env_vars` is often
+        // `std::env::vars()` from a parent that may itself be inside a
+        // sandbox, and inheriting a stale directory name would bind the
+        // child to the wrong session's map. When there is no device map we
+        // strip the variable for the same reason.
+        sorted_env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case(device_map_per_process::ENV_DEVICE_MAP_DIRECTORY)
+        });
+        // The published name is the ABSOLUTE object-namespace path, not the
+        // `\??\…` form the launcher creates the directory under. `\??` is
+        // rewritten per-process by the object manager — to the reader's own
+        // device map if it has one — so a `\??\…` name means something
+        // different in a process that has already bound the map (the
+        // top-level child, which we bind below) than in one that has not.
+        // See `ah_win_device_map::absolute_device_map_directory`.
+        //
+        // All plans in `device_maps` share one session id and therefore one
+        // private directory (see the loop below), so the first is
+        // representative.
+        if let Some(plan) = device_maps.first() {
+            let directory = device_map_per_process::sandbox_device_map_directory(plan.session_id)
+                .map_err(|e| {
+                format!(
+                    "{label} directory name invalid: {e}",
+                    label = plan.diag_label
+                )
+            })?;
+            let published =
+                ah_win_device_map::absolute_device_map_directory(&directory).map_err(|e| {
+                    format!(
+                        "{label}: cannot resolve {directory} to an absolute NT \
+                         object path: {e}",
+                        label = plan.diag_label
+                    )
+                })?;
+            sorted_env.push((
+                device_map_per_process::ENV_DEVICE_MAP_DIRECTORY.to_string(),
+                published,
+            ));
+        }
+
+        // Publish each redirected drive's PRE-redirect volume identity.
+        //
+        // Redirecting a drive letter makes that letter stop naming a volume
+        // root, so nothing inside the sandbox can answer "which volume is
+        // `D:`?" any more: `GetVolumeNameForVolumeMountPointW("D:\")`
+        // resolves through the caller's own device map, which is exactly the
+        // thing we replaced. Measured inside a sandbox — `mountvol D: /L`
+        // reports "Incorrect function." while `mountvol C: /L` on the
+        // un-redirected drive returns its `\\?\Volume{…}\` name.
+        //
+        // This launcher runs before and outside the redirect, so it is the
+        // only place the real identity can be read. The consumer is the
+        // AgentHarborFS interpose shim's `GetFinalPathNameByHandleW` hook,
+        // which must report the `VOLUME_NAME_GUID` / `VOLUME_NAME_NT` forms
+        // of a workspace path in the workspace-side spelling — the same
+        // reason it reports the DOS form as `\\?\D:\…` instead of the
+        // branch's backing path. Without this the hook fails those two
+        // forms with `ERROR_GEN_FAILURE`, which is what
+        // `e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants`
+        // observed once the device map started covering descendants
+        // (`9d5735213`): the probe is a grandchild of the launcher, and
+        // before that commit it resolved `D:` to the host volume itself.
+        //
+        // REPLACED, never merged, for the same reason as the directory
+        // above: an inherited value from an enclosing sandbox would describe
+        // the wrong drives.
+        sorted_env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case(ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES)
+        });
+        if !device_maps.is_empty() {
+            let identities: Vec<ah_win_device_map::DriveVolumeIdentity> = device_maps
+                .iter()
+                .filter_map(|plan| resolve_drive_volume_identity(plan.drive))
+                .collect();
+            let encoded = ah_win_device_map::format_drive_volume_identities(&identities);
+            if encoded.is_empty() {
+                // Not fatal: only the two non-DOS `GetFinalPathNameByHandleW`
+                // forms depend on it, and the shim reports a clean
+                // ERROR_GEN_FAILURE for those rather than inventing a path.
+                tracing::warn!(
+                    target: "ah::sandbox::windows",
+                    drives = ?device_maps.iter().map(|p| p.drive).collect::<Vec<_>>(),
+                    "could not resolve the volume identity of any redirected \
+                     drive; GetFinalPathNameByHandleW's VOLUME_NAME_GUID / \
+                     VOLUME_NAME_NT forms will fail inside the sandbox"
+                );
+            } else {
+                sorted_env.push((
+                    ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES.to_string(),
+                    encoded,
+                ));
+            }
+        }
+
         sorted_env.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
 
         let mut env_block: Vec<u16> = Vec::new();
@@ -592,7 +836,7 @@ fn run_in_job_object_with_dlls_and_device_map(
             }
         } else {
             api_name = "DetourCreateProcessWithDllsW";
-            // Link to Detours statically (the agentfs-winfsp-host build
+            // Link to Detours statically (the agentharborfs-winfsp-host build
             // also pulls Detours; vendored via third_party/detours).
             #[link(name = "detours", kind = "static")]
             unsafe extern "system" {
@@ -651,18 +895,18 @@ fn run_in_job_object_with_dlls_and_device_map(
         // Optional per-process device map applied to the suspended child
         // before ResumeThread.  Two modes share this code path:
         //
-        // - **Interpose safety-net** (`agentfs-interpose` mode): redirects
+        // - **Interpose safety-net** (`agentharborfs-interpose` mode): redirects
         //   the workspace's drive letter to an unreachable NT target so
         //   any syscall that escapes the shim's hook coverage fails
         //   closed.  Subst is NOT the primary isolation mechanism —
         //   the shim's coverage is.
         //
-        // - **WinFsp overlay redirect** (`agentfs` / WinFsp mode):
-        //   redirects the workspace's drive letter to the AgentFS branch
+        // - **WinFsp overlay redirect** (`agentharborfs` / WinFsp mode):
+        //   redirects the workspace's drive letter to the AgentHarborFS branch
         //   root in NT-object form.  Subst IS the primary mechanism here:
         //   the child sees its CWD at the original host path and the
         //   kernel routes every I/O through the WinFsp overlay.  See
-        //   `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+        //   `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
         // Install every drive-letter symlink in the shared private
         // device-map directory.  All entries share the same session_id
         // (and therefore the same directory) — the directory creation
@@ -1013,6 +1257,91 @@ impl SandboxProvider for WindowsSandboxProvider {
     }
 }
 
+/// The launcher's side of the drive-volume-identity contract.
+///
+/// The defect these guard: once the per-process device map reached every
+/// descendant (`9d5735213`), nothing inside a sandbox could resolve the
+/// redirected drive letter's volume any more — a redirected letter stops
+/// naming a volume root, so `GetVolumeNameForVolumeMountPointW` fails
+/// (`mountvol D: /L` inside a sandbox reports "Incorrect function.").
+/// The AgentHarborFS interpose shim's `GetFinalPathNameByHandleW` hook
+/// consequently failed its `VOLUME_NAME_GUID` / `VOLUME_NAME_NT` forms
+/// with `ERROR_GEN_FAILURE`. The launcher runs outside the redirect and
+/// is the only place the real identity can be read.
+#[cfg(all(test, windows))]
+mod drive_volume_identity_tests {
+    use super::resolve_drive_volume_identity;
+
+    /// The system drive is never redirected by a sandbox launch, so it is
+    /// always resolvable and makes a stable fixture for the resolver
+    /// itself.
+    fn system_drive() -> String {
+        std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string())
+    }
+
+    #[test]
+    fn resolves_a_real_drive_to_both_volume_forms() {
+        let drive = system_drive();
+        let identity = resolve_drive_volume_identity(&drive).unwrap_or_else(|| {
+            panic!(
+                "{drive} must resolve to a volume identity in the launcher's \
+                 own namespace; if this fails the publication is silently \
+                 empty and the sandbox loses GetFinalPathNameByHandleW's \
+                 GUID / NT forms"
+            )
+        });
+        let expected_letter = drive.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('C');
+        assert_eq!(identity.drive_letter, expected_letter);
+        assert!(
+            identity.guid_form.starts_with(r"\\?\Volume{"),
+            "the GUID form must be the spelling the shim substitutes into a \
+             path, got {}",
+            identity.guid_form
+        );
+        assert!(
+            !identity.guid_form.ends_with('\\'),
+            "the trailing backslash IS the volume root and must be stripped so \
+             the consumer can re-attach the rest of the path, got {}",
+            identity.guid_form
+        );
+        assert!(
+            identity.nt_form.starts_with(r"\Device\"),
+            "the NT form must be an NT device path, got {}",
+            identity.nt_form
+        );
+    }
+
+    /// A letter with no volume behind it must report nothing rather than a
+    /// half-known identity — the publisher drops such records, and the
+    /// shim then falls back to its own query and fails cleanly.
+    #[test]
+    fn an_unassigned_drive_letter_resolves_to_nothing() {
+        // Find a letter that is genuinely unused on this machine.
+        let unused =
+            ('D'..='Z').find(|letter| !std::path::Path::new(&format!("{letter}:\\")).exists());
+        let Some(letter) = unused else {
+            // Every letter is in use; the property is untestable here, and
+            // returning is better than asserting something vacuous.
+            return;
+        };
+        assert!(
+            resolve_drive_volume_identity(&format!("{letter}:")).is_none(),
+            "{letter}: has no volume, so no identity may be reported"
+        );
+    }
+
+    /// Junk input is refused rather than probed.
+    #[test]
+    fn a_non_drive_spelling_is_refused() {
+        for hostile in ["", ":", r"\\server\share", "1:"] {
+            assert!(
+                resolve_drive_volume_identity(hostile).is_none(),
+                "{hostile:?} is not a drive letter"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod nt_target_tests {
     use super::nt_symbolic_link_target_for_win32_path;
@@ -1034,5 +1363,95 @@ mod nt_target_tests {
     fn already_nt_form_is_idempotent() {
         let s = nt_symbolic_link_target_for_win32_path(Path::new(r"\??\C:\Users\u\foo"));
         assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    // ── Forward-slash normalization at the Win32 → NT boundary ──────
+    //
+    // Regression for the malformed device-map target that a forward-slash
+    // `AGENTHARBORFS_CONTROL_PATH` used to produce.  The `/` propagated from the
+    // control path through the mount root and exec path into the branch
+    // root, and the composed target came out as
+    // `\Device\HarddiskVolume5/Users/...`.  `/` is not a separator in the
+    // NT object namespace, so that string names a single non-existent
+    // object under the volume device; the drive redirect resolved to
+    // nothing and the sandboxed child died at image load with
+    // `STATUS_DLL_NOT_FOUND` (0xC0000135).
+    //
+    // These use a stubbed drive resolver so the exact composed string is
+    // asserted on every platform, rather than only where `QueryDosDeviceW`
+    // happens to return a particular volume.
+
+    use super::nt_device_target_with_resolver;
+
+    fn stub_volume(_drive: &str) -> Option<String> {
+        Some(r"\Device\HarddiskVolume5".to_string())
+    }
+
+    #[test]
+    fn device_target_folds_forward_slashes_to_nt_separators() {
+        let s = nt_device_target_with_resolver(Path::new("C:/Users/u/branches/7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    #[test]
+    fn device_target_folds_mixed_separators() {
+        let s = nt_device_target_with_resolver(Path::new(r"C:\Users/u\branches/7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    #[test]
+    fn device_target_backslash_form_is_unchanged() {
+        let s = nt_device_target_with_resolver(Path::new(r"C:\Users\u\branches\7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    /// `//?/C:/x` is a legal Win32 spelling of the verbatim prefix.  It has
+    /// to be normalized *before* the `\\?\` strip, or the drive letter is
+    /// never recognised and the whole path silently degrades to the
+    /// self-referential `\??\` fallback form.
+    #[test]
+    fn device_target_normalizes_forward_slash_verbatim_prefix() {
+        let s = nt_device_target_with_resolver(Path::new("//?/C:/Users/u/branches/7"), stub_volume);
+        assert_eq!(s, r"\Device\HarddiskVolume5\Users\u\branches\7");
+    }
+
+    #[test]
+    fn device_target_fallback_form_also_folds_separators() {
+        // No drive resolution available → `\??\` fallback, which must be
+        // just as free of `/` as the device-absolute form.
+        let s = nt_device_target_with_resolver(Path::new("C:/Users/u/branches/7"), |_| None);
+        assert_eq!(s, r"\??\C:\Users\u\branches\7");
+    }
+
+    #[test]
+    fn symbolic_link_target_folds_forward_slashes() {
+        let s = nt_symbolic_link_target_for_win32_path(Path::new("C:/Users/u/foo"));
+        assert_eq!(s, r"\??\C:\Users\u\foo");
+    }
+
+    /// The two composition helpers are the only sanctioned way to build a
+    /// device-map target, and `device_map_per_process::validate_common`
+    /// rejects any target containing `/`.  Pin the contract between them
+    /// so the pair cannot drift apart.
+    #[test]
+    fn composed_targets_pass_device_map_validation() {
+        for raw in [
+            "C:/Users/u/branches/7",
+            r"C:\Users/u\branches/7",
+            "//?/C:/Users/u/branches/7",
+            r"\\?\C:\Users\u\branches\7",
+        ] {
+            for target in [
+                nt_device_target_with_resolver(Path::new(raw), stub_volume),
+                nt_symbolic_link_target_for_win32_path(Path::new(raw)),
+            ] {
+                assert!(
+                    !target.contains('/'),
+                    "composed NT target {target:?} (from {raw:?}) still contains a \
+                     forward slash; the object manager would treat it as part of an \
+                     object name rather than a separator"
+                );
+            }
+        }
     }
 }

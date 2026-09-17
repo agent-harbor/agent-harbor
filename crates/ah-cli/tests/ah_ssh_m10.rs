@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! SSH-Remote-Sessions M10 verification: the `ah ssh` / `ah winrm` rebrand + the
-//! in-place-default / `--agentfs` / `--sandbox` mode knobs, and the
+//! in-place-default / `--agentharborfs` / `--sandbox` mode knobs, and the
 //! `ah task --remote` alias mapping to the same resolved config as `ah ssh`.
 //!
 //! These are resolver-layer tests (no real SSH): they assert on the *resolved*
@@ -66,7 +66,7 @@ fn resolve_for_ssh(args: &SshArgs) -> ResolvedRemoteSession {
 }
 
 /// `ah_ssh_command_defaults_to_inplace_no_sandbox`:
-/// `ah ssh user@host` resolves to in-place mode with no sandbox; `--agentfs`
+/// `ah ssh user@host` resolves to in-place mode with no sandbox; `--agentharborfs`
 /// flips to the overlay backend; `--sandbox <profile>` selects the overlay path
 /// AND records the profile.
 ///
@@ -101,20 +101,20 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
         AuthMethod::key_file(PathBuf::from("/keys/id"))
     );
 
-    // `--agentfs` flips to the overlay backend, still no sandbox profile.
-    let agentfs_args = ssh_args(
+    // `--agentharborfs` flips to the overlay backend, still no sandbox profile.
+    let agentharborfs_args = ssh_args(
         "alice@host.example",
         Some("/keys/id"),
         RemoteModeArgs {
-            agentfs: true,
+            agentharborfs: true,
             sandbox: None,
         },
     );
-    let resolved = resolve_for_ssh(&agentfs_args);
+    let resolved = resolve_for_ssh(&agentharborfs_args);
     assert_eq!(
         resolved.mode.server_mode,
-        ServerMode::Agentfs,
-        "--agentfs must select the overlay backend"
+        ServerMode::AgentHarborFs,
+        "--agentharborfs must select the overlay backend"
     );
     assert_eq!(resolved.mode.sandbox_profile, None);
 
@@ -123,14 +123,14 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
         "alice@host.example",
         Some("/keys/id"),
         RemoteModeArgs {
-            agentfs: false,
+            agentharborfs: false,
             sandbox: Some("confined".to_string()),
         },
     );
     let resolved = resolve_for_ssh(&sandbox_args);
     assert_eq!(
         resolved.mode.server_mode,
-        ServerMode::Agentfs,
+        ServerMode::AgentHarborFs,
         "--sandbox must select the overlay (sandboxed) backend"
     );
     assert_eq!(
@@ -143,16 +143,19 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
         "the sandbox profile is recorded but remote application is not yet implemented"
     );
 
-    // `--agentfs` and `--sandbox` are mutually exclusive.
+    // `--agentharborfs` and `--sandbox` are mutually exclusive.
     let conflict = resolve_remote_mode(&RemoteModeArgs {
-        agentfs: true,
+        agentharborfs: true,
         sandbox: Some("p".to_string()),
     });
-    assert!(conflict.is_err(), "--agentfs + --sandbox must be rejected");
+    assert!(
+        conflict.is_err(),
+        "--agentharborfs + --sandbox must be rejected"
+    );
 
     // An empty `--sandbox` profile is rejected.
     let empty = resolve_remote_mode(&RemoteModeArgs {
-        agentfs: false,
+        agentharborfs: false,
         sandbox: Some("   ".to_string()),
     });
     assert!(empty.is_err(), "empty --sandbox profile must be rejected");
@@ -346,54 +349,54 @@ fn test_remote_inplace_rejects_managed_starting_point_selector() {
 }
 
 #[test]
-fn test_remote_agentfs_starting_point_selector_is_explicit() {
-    let agentfs_task = RemoteTaskArgs {
+fn test_remote_agentharborfs_starting_point_selector_is_explicit() {
+    let agentharborfs_task = RemoteTaskArgs {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
-            agentfs: true,
+            agentharborfs: true,
             sandbox: None,
         },
         ..Default::default()
     };
-    let metadata = validate_remote_starting_point_for_args(&agentfs_task, &None, &None)
-        .expect("remote AgentFS without a managed selector is allowed");
+    let metadata = validate_remote_starting_point_for_args(&agentharborfs_task, &None, &None)
+        .expect("remote AgentHarborFS without a managed selector is allowed");
     assert_eq!(metadata.transport, "ssh");
-    assert_eq!(metadata.mode, "agentfs");
-    assert_eq!(metadata.server_mode, "agentfs");
+    assert_eq!(metadata.mode, "agentharborfs");
+    assert_eq!(metadata.server_mode, "agentharborfs");
     assert!(!metadata.starting_point.managed);
     assert_eq!(
         metadata.starting_point.behavior, "overlay-no-managed-starting-point",
         "remote overlay without a selector must be explicit metadata, not a silent managed default"
     );
 
-    let agentfs_err = validate_remote_starting_point_for_args(
-        &agentfs_task,
+    let agentharborfs_err = validate_remote_starting_point_for_args(
+        &agentharborfs_task,
         &Some(StartingPointMode::Specific(StartingPointId::new(
             "sp-remote",
         ))),
         &None,
     )
-    .expect_err("remote AgentFS selectors are explicitly deferred");
+    .expect_err("remote AgentHarborFS selectors are explicitly deferred");
     assert_eq!(
-        agentfs_err,
-        RemoteStartingPointError::AgentfsSelectorDeferred {
+        agentharborfs_err,
+        RemoteStartingPointError::AgentHarborFsSelectorDeferred {
             selector: RemoteStartingPointSelector::StartingPoint(StartingPointMode::Specific(
                 StartingPointId::new("sp-remote")
             )),
-            mode: "agentfs".to_string(),
+            mode: "agentharborfs".to_string(),
         }
     );
-    let agentfs_msg = agentfs_err.to_string();
+    let agentharborfs_msg = agentharborfs_err.to_string();
     assert!(
-        agentfs_msg.contains("omit the selector for now")
-            && agentfs_msg.contains("remote AgentFS provider support is wired"),
-        "deferred AgentFS error must include remediation; got: {agentfs_msg}"
+        agentharborfs_msg.contains("omit the selector for now")
+            && agentharborfs_msg.contains("remote AgentHarborFS provider support is wired"),
+        "deferred AgentHarborFS error must include remediation; got: {agentharborfs_msg}"
     );
 
     let sandbox_task = RemoteTaskArgs {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
-            agentfs: false,
+            agentharborfs: false,
             sandbox: Some("confined".to_string()),
         },
         ..Default::default()
@@ -401,7 +404,7 @@ fn test_remote_agentfs_starting_point_selector_is_explicit() {
     let sandbox_metadata = validate_remote_starting_point_for_args(&sandbox_task, &None, &None)
         .expect("remote sandbox without a managed selector is allowed as overlay metadata");
     assert_eq!(sandbox_metadata.mode, "sandbox");
-    assert_eq!(sandbox_metadata.server_mode, "agentfs");
+    assert_eq!(sandbox_metadata.server_mode, "agentharborfs");
     assert_eq!(
         sandbox_metadata.sandbox_profile.as_deref(),
         Some("confined")
@@ -412,10 +415,12 @@ fn test_remote_agentfs_starting_point_selector_is_explicit() {
         &None,
         &Some("snap-456".to_string()),
     )
-    .expect_err("remote sandbox selectors are explicitly deferred with AgentFS provider support");
+    .expect_err(
+        "remote sandbox selectors are explicitly deferred with AgentHarborFS provider support",
+    );
     assert_eq!(
         sandbox_err,
-        RemoteStartingPointError::AgentfsSelectorDeferred {
+        RemoteStartingPointError::AgentHarborFsSelectorDeferred {
             selector: RemoteStartingPointSelector::FromSnapshot("snap-456".to_string()),
             mode: "sandbox".to_string(),
         }
@@ -424,16 +429,16 @@ fn test_remote_agentfs_starting_point_selector_is_explicit() {
 
 #[test]
 fn test_remote_session_metadata_records_starting_point_mode() {
-    let agentfs_task = RemoteTaskArgs {
+    let agentharborfs_task = RemoteTaskArgs {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
-            agentfs: true,
+            agentharborfs: true,
             sandbox: None,
         },
         ..Default::default()
     };
-    let metadata = validate_remote_starting_point_for_args(&agentfs_task, &None, &None)
-        .expect("accepted remote AgentFS no-selector launch should produce metadata");
+    let metadata = validate_remote_starting_point_for_args(&agentharborfs_task, &None, &None)
+        .expect("accepted remote AgentHarborFS no-selector launch should produce metadata");
     let value = metadata.to_record_env_value().expect("metadata env payload should serialize");
     let parsed: serde_json::Value =
         serde_json::from_str(&value).expect("metadata env payload must be valid JSON");
@@ -443,8 +448,8 @@ fn test_remote_session_metadata_records_starting_point_mode() {
         "AH_RECORD_REMOTE_STARTING_POINT"
     );
     assert_eq!(parsed["transport"].as_str(), Some("ssh"));
-    assert_eq!(parsed["mode"].as_str(), Some("agentfs"));
-    assert_eq!(parsed["server_mode"].as_str(), Some("agentfs"));
+    assert_eq!(parsed["mode"].as_str(), Some("agentharborfs"));
+    assert_eq!(parsed["server_mode"].as_str(), Some("agentharborfs"));
     assert_eq!(parsed["starting_point"]["managed"].as_bool(), Some(false));
     assert_eq!(
         parsed["starting_point"]["behavior"].as_str(),

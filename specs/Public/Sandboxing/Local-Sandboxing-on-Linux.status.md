@@ -22,7 +22,7 @@ The Linux sandboxing implementation provides these core capabilities:
 
 - **Namespace Isolation**: User, mount, PID, UTS, IPC, and time namespaces for process isolation
 - **Filesystem Controls**: Dynamic read allow-list via seccomp notify, static RO sealing with overlays, and bind mounts for working directories
-- **Resource Limits**: cgroup v2 integration for memory, CPU, PID, and I/O limits
+- **Resource Limits**: cgroup v2 integration for memory, CPU, and PID limits; explicit I/O limits currently fail closed
 - **Network Isolation**: Loopback-only by default with optional slirp4netns integration for internet access
 - **Debugging Support**: Configurable ptrace restrictions for development vs production modes
 - **Container Compatibility**: Support for running containers and VMs within sandboxed environments
@@ -53,7 +53,7 @@ Once the core sandbox infrastructure (M1-M4) is established, multiple developmen
 - crates/sandbox-core: Namespace orchestration, lifecycle, exec, process supervision, unified config model.
 - crates/sandbox-fs: Mount planning (RO sealing, RW binds, overlays), ID‑mapped mounts (when available), path normalization.
 - crates/sandbox-seccomp: Policy builder + user notification server, ADDFD injection, rule sets (normal/debug).
-- crates/sandbox-cgroups: cgroup v2 subtrees, limits (pids/mem/cpu/io), metrics.
+- crates/sandbox-cgroups: cgroup v2 subtrees, limits (pids/mem/cpu), metrics.
 - crates/sandbox-net: loopback bring‑up, slirp4netns orchestration, veth/bridge (privileged optional), nftables glue.
 - crates/sandbox-proto: Typed protocol for helper⇄supervisor JSON messages; versioned.
 - bins/sbx-helper: Rust binary that becomes PID 1 in the sandbox; links the crates above.
@@ -180,33 +180,33 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - Metrics sampling (read files under cgroupfs).
 
 - Verification:
-  - ✅ **Integration test: cgroup subtree created and cleaned up properly** (implemented)
-  - ✅ **E2E test: fork-bomb process containment** - Orchestrator launches sandbox with fork-bomb process and verifies PID limits are enforced (implemented with safety mechanism)
-  - ✅ **E2E test: memory OOM kill enforcement** - Orchestrator launches sandbox with memory-hog process and verifies OOM kill occurs at limit (implemented with safety mechanism)
-  - ✅ **E2E test: CPU throttling enforcement** - Orchestrator launches sandbox with CPU-burner process and verifies throttling at limit (implemented with safety mechanism)
+  - ✅ **Production CLI delegation and cleanup**: a normal unprivileged `ah agent sandbox` invocation creates exactly one fresh delegated user-systemd scope and a distinct AH child, preserves exact arguments/environment/working directory/stdio, and leaves neither cgroup nor transient unit behind.
+  - ✅ **Exact configured limits**: the E2E reads `pids.max`, `memory.high`, `memory.max`, `memory.swap.max`, and `cpu.max` from the live AH child reached through the built production CLI.
+  - ✅ **Controller enforcement**: bounded fork, memory, and CPU probes require non-zero `pids.events max`, `memory.events oom_kill`, and increasing `cpu.stat` throttle counters from the AH child.
+  - ✅ **Negative paths**: invalid delegation fails before workload execution; a matching but populated delegated root is rejected without migrating its pre-existing process; outer-scope-only evidence is rejected.
+  - ✅ **Recursion, signals, and leaks**: the private re-exec marker is absent from the workload, exactly one production scope is observed, SIGTERM is reproduced at the original CLI boundary after bounded unit teardown, the owned process group is reaped, and no descendant cgroup or transient unit survives.
 
 - Implementation details:
   - **`sandbox-cgroups` crate**: New crate providing cgroup v2 management with configurable resource limits and metrics collection
-  - **Resource limits**: PID limits (pids.max, default 1024), memory limits (memory.high/memory.max, defaults 1GB/2GB), CPU limits (cpu.max, default 80% of one core)
+  - **Production delegation**: an outer `ah` signal/exit supervisor launches `systemd-run --user --scope --collect` with `Delegate=yes`; the inner `ah` validates the expected unique scope and moves only itself into a supervisor child before enabling controllers.
+  - **Resource limits**: effective configured PID, memory, and CPU values are written and read back from a distinct `sbx-<uuid>` child. `memory.swap.max=0` accompanies memory limits. Explicit I/O policy is rejected until `io.max` is wired.
   - **Metrics collection**: Real-time monitoring of PID count, memory usage, CPU usage, and OOM events from cgroup filesystem
-  - **Integration**: Optional cgroups feature in sandbox-core, enabled by default in sbx-helper
-  - **Security**: Graceful fallback when cgroup v2 unavailable, proper process migration during cleanup
-  - **E2E testing**: Test orchestrator with resource-abusive programs (fork_bomb, memory_hog, cpu_burner) protected by SANDBOX_TEST_MODE environment variable for safe development
+  - **Integration**: Linux `SandboxRunArgs` supplies the delegated root and exact effective limits to `Sandbox`/`CgroupManager`; configured enforcement is mandatory.
+  - **Security**: No graceful cgroup fallback. Setup, attachment, read-back, or cleanup failure is fatal. Cleanup restores only explicitly attached supervisor PIDs and kills remaining workload descendants recursively.
+  - **E2E testing**: The orchestrator drives the built `ah agent sandbox` command. Resource-abusive helpers retain independent downward-only ceilings and the test has a looser systemd safety envelope.
 
 - Key Source Files:
   - `crates/sandbox-cgroups/src/lib.rs` - Core cgroup management API and resource control
   - `crates/sandbox-core/src/lib.rs` - Cgroups integration with optional feature flag
-  - `crates/sbx-helper/src/main.rs` - Default cgroups enablement and SANDBOX_TEST_MODE environment variable
+  - `crates/ah-cli/src/sandbox.rs` - user-systemd delegation, effective-limit translation, production wiring, and fail-closed cleanup propagation
+  - `crates/sbx-helper/src/main.rs` - optional explicit delegated-root support for component tests
   - `tests/sandbox-integration/main.rs` - Integration tests with cgroups feature
   - `tests/cgroup-enforcement/src/` - E2E test programs (fork_bomb, memory_hog, cpu_burner) and orchestrator
 
 - Test Coverage:
-  - **Unit tests** (5 tests): Configuration validation, manager lifecycle, metrics collection
-  - **Integration tests** (5 tests): Cgroups in sandbox lifecycle, metrics during operation, direct manager usage, E2E enforcement verification
-  - **E2E tests** (3 test programs + orchestrator): fork_bomb, memory_hog, cpu_burner with safety mechanisms and automated verification
-  - **Feature-gated testing**: Separate test runs with `--features cgroups` for optional functionality
-  - **Safety mechanisms**: SANDBOX_TEST_MODE environment variable prevents accidental system damage during development
-  - **CI integration**: All tests pass in `cargo test --workspace` pipeline
+  - **Manager/unit tests**: configuration defaults, mandatory setup, exact translation, swap policy, and invalid-root failures.
+  - **Safety regressions**: downward-only helper ceilings, process-group teardown/reaping, strict cgroup/counter parsing, and rejection of outer-only evidence.
+  - **Production E2E**: automatic delegation, exact terminating-signal propagation and cleanup, invalid and populated delegation rejection, exact child limits, three controller-pressure proofs, and cgroup/unit leak checks, all invoked through `just test-cgroups`.
 
 - Integration Points:
   - **M2 namespace isolation**: Cgroups complement namespace isolation with resource controls
@@ -650,7 +650,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - ✅ Integrate `sandbox-net` crate with `ah agent sandbox` CLI command
   - ✅ Add `CLONE_NEWNET` to namespace creation in sandbox-core
   - ✅ Wire slirp4netns to `--allow-network` flag in CLI
-  - ✅ Ensure network isolation works in AgentFS sandbox context
+  - ✅ Ensure network isolation works in AgentHarborFS sandbox context
 
 - Verification:
   - [x] `ah agent sandbox` creates network namespace by default
@@ -673,12 +673,12 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `crates/sandbox-core/src/lib.rs` - Default network namespace enabled in `Sandbox::new()`
   - `crates/ah-cli/src/sandbox.rs` - CLI integration with network namespace and slirp4netns
   - `crates/sbx-helper/src/main.rs` - Updated to include network config fields
-  - `scripts/test-agentfs-sandbox.sh` - Updated T16.6 and T16.7 tests to expect network isolation
+  - `scripts/test-agentharborfs-sandbox.sh` - Updated T16.6 and T16.7 tests to expect network isolation
 
 - Verification Commands:
   - `cargo test -p sandbox-core` - Unit tests for namespace and process management
-  - `just test-agentfs-sandbox` - Run F16 integration tests including network isolation
-  - `./scripts/test-agentfs-sandbox.sh test_network_isolation test_network_egress_enabled` - Run specific network tests
+  - `just test-agentharborfs-sandbox` - Run F16 integration tests including network isolation
+  - `./scripts/test-agentharborfs-sandbox.sh test_network_isolation test_network_egress_enabled` - Run specific network tests
 
 **Phase 4: Security Hardening & Test Quality** (4-6 weeks total, incremental milestones)
 

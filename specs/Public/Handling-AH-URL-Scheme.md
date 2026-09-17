@@ -170,7 +170,7 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   ([Session Sharing](Session-Sharing.md)). This is the deep-link form of a
   **session** share (the live run and its conversation), distinct from the
   `agent-harbor://fs/branch/<id>` **code / branch** share
-  ([AgentFS Cross-Machine Branch Sharing](AgentFS/Cross-Machine-Branch-Sharing.md))
+  ([AgentHarborFS Cross-Machine Branch Sharing](AgentHarborFS/Cross-Machine-Branch-Sharing.md))
   which materializes filesystem state. The optional **`host=<origin>`** parameter
   names the server origin to reach the share at when it is not the local WebUI —
   it makes the link resolvable **cross-machine** (a link minted on one host can be

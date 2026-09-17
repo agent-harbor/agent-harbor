@@ -34,22 +34,27 @@
     - [x] Create comprehensive unit tests covering all state transitions, edge cases, and helper functions
 
 *** Verification
-    - test_name: test_spec_suggestions_vm_cycle_above_threshold
-      description: Verifies cycling state for items above threshold follows auto→force-excluded→auto
+    - test_name: test_cycle_above_threshold_auto_to_excluded: above-threshold auto -> force-excluded
+      description: Verifies the first half of the above-threshold cycle: auto→force-excluded
       status: passing
       file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
 
-    - test_name: test_spec_suggestions_vm_cycle_below_threshold
+    - test_name: test_cycle_above_threshold_excluded_to_auto: force-excluded -> auto
+      description: Verifies the second half of the above-threshold cycle: force-excluded→auto
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
+
+    - test_name: test_cycle_full_below_threshold_loop: auto -> selected -> excluded -> auto
       description: Verifies cycling state for items below threshold follows auto→force-selected→force-excluded→auto
       status: passing
       file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
 
-    - test_name: test_spec_suggestions_vm_override_persistence
+    - test_name: Override persistence
       description: Verifies manual overrides persist when setResults is called with new data
       status: passing
       file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
 
-    - test_name: test_spec_suggestions_vm_selected_file_paths
+    - test_name: selectedFilePaths
       description: Verifies selectedFilePaths returns correct set based on threshold and overrides
       status: passing
       file: webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts
@@ -132,12 +137,12 @@
     - [x] Add viewmodel unit tests for any new draft-card-vm presentation logic
 
 *** Verification
-    - test_name: test_vm_spec_suggestions_passes_through
+    - test_name: test_vm_spec_suggestions_passes_through: viewProps includes specSuggestions from config
       description: Verifies DraftCardVM passes through specSuggestions props correctly in viewProps
       status: passing
       file: webui/app/src/viewmodel/__tests__/draft-card-vm.test.ts
 
-    - test_name: test_vm_spec_suggestions_idle_default
+    - test_name: test_vm_spec_suggestions_idle_default: default config has idle hidden panel
       description: Verifies default config produces idle hidden panel state
       status: passing
       file: webui/app/src/viewmodel/__tests__/draft-card-vm.test.ts
@@ -186,42 +191,42 @@
     - [x] Create Playwright E2E test: panel hidden for short input
 
 *** Verification
-    - test_name: e2e_spec_suggestions_panel_appears
+    - test_name: panel appears after typing sufficient text
       description: Verifies panel appears after typing sufficient text with mocked semantic search
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_short_input_hidden
+    - test_name: panel hidden for short input
       description: Verifies panel does not appear for input shorter than 10 characters
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_styling
+    - test_name: results render with correct selected/dimmed styling
       description: Verifies items above threshold render without opacity-50, items below have opacity-50
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_click_cycles
+    - test_name: click cycles file selection state
       description: Verifies clicking an item cycles through auto -> force-excluded -> auto states
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_override_persists
+    - test_name: manual override persists across search updates
       description: Verifies force-selected override persists when new search results arrive
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_context_files_submitted
+    - test_name: contextFiles sent in POST /tasks on submission
       description: Verifies contextFiles array is included in POST /tasks request body
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_no_repo_hidden
+    - test_name: panel hidden without repository selected
       description: Verifies panel does not appear when no repository is selected
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts
 
-    - test_name: e2e_spec_suggestions_collapse_expand
+    - test_name: collapse/expand toggle
       description: Verifies header click toggles collapse/expand with summary text when collapsed
       status: passing
       file: webui/e2e-tests/tests/spec-suggestions.spec.ts

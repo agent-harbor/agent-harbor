@@ -1,0 +1,83 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "agentharborfs-daemon"
+path = "src/bin/agentharborfs-daemon.rs"
+
+[dependencies]
+agentharborfs-core = { workspace = true }
+agentharborfs-proto = { workspace = true }
+ah-logging = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+libc = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ssz = { package = "ethereum_ssz", version = "0.8" }
+ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
+tempfile = "3.0"
+thiserror = { workspace = true }
+tokio = { version = "1.0", features = [
+  "net",
+  "io-util",
+  "sync",
+  "macros",
+  "rt-multi-thread",
+] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+] }
+
+[dev-dependencies]
+agentharborfs-client = { workspace = true }
+agentharborfs-e2e-tests = { workspace = true }
+
+# macOS-specific dependencies
+[target.'cfg(target_os = "macos")'.dependencies]
+agentharborfs-backstore-macos = { workspace = true }
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+scopeguard = "1.2"
+
+# Windows-specific dependencies
+[target.'cfg(windows)'.dependencies]
+ah-ipc = { workspace = true }
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
+
+# Windows-specific dev-dependencies for the FD-forwarding verification
+# tests in tests/windows_fd_open.rs.  These mirror the main `[target.cfg(windows)]`
+# dependency set so the test file can drive the named-pipe protocol directly
+# (the test does not use agentharborfs-client, which is macOS/Linux-only).
+[target.'cfg(windows)'.dev-dependencies]
+ah-ipc = { workspace = true }
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }

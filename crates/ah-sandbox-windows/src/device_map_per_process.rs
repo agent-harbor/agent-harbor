@@ -19,6 +19,25 @@ use serde::{Deserialize, Serialize};
 /// Launcher mode name for opt-in live-retargetable Windows editor sessions.
 pub const MODE_NAME: &str = "device-map-per-process";
 
+/// Environment variable through which the launcher publishes the private
+/// device-map directory to the sandbox, so each process inside it can bind
+/// the map to itself.
+///
+/// Re-exported from the shared primitive crate — the launcher and the
+/// interpose shim MUST agree on this name, and they agree by both using this
+/// one definition rather than two string literals. See
+/// [`ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY`] for the full rationale.
+#[cfg(windows)]
+pub use ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY;
+
+/// Non-Windows mirror of the variable name, so cross-platform code (tests,
+/// diagnostics, env-scrubbing lists) can refer to it without `cfg`.
+///
+/// Pinned to the Windows definition by
+/// `env_device_map_directory_name_matches_the_shared_definition`.
+#[cfg(not(windows))]
+pub const ENV_DEVICE_MAP_DIRECTORY: &str = "AGENTHARBORFS_DEVICE_MAP_DIRECTORY";
+
 /// Input needed to create and apply a private device map for a launched process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceMapLaunchPlan {
@@ -113,6 +132,19 @@ impl DeviceMapError {
     /// Stable message for REST blocked responses.
     pub fn blocked_message(&self) -> String {
         self.to_string()
+    }
+}
+
+/// Lift a failure from the shared NT primitives
+/// ([`ah_win_device_map`]) into this module's error type, preserving the
+/// operation name so the failure stays attributable.
+#[cfg(windows)]
+impl From<ah_win_device_map::NtError> for DeviceMapError {
+    fn from(error: ah_win_device_map::NtError) -> Self {
+        DeviceMapError::NtStatus {
+            operation: error.operation,
+            status: error.status,
+        }
     }
 }
 
@@ -274,6 +306,34 @@ fn validate_common(
             "target must be a non-empty NT object path without NUL bytes".to_string(),
         ));
     }
+    // `/` is NOT a component separator in the NT object namespace — it is
+    // an ordinary character that is legal inside an object *name*.  A
+    // target such as `\Device\HarddiskVolume5/Users/u/branches/7`
+    // therefore names one non-existent object literally called
+    // `/Users/u/branches/7` under the volume device, and
+    // `NtCreateSymbolicLinkObject` happily accepts it: the failure only
+    // surfaces later, and far away, as the child's image loader failing
+    // to read its own imports off the redirected drive
+    // (`STATUS_DLL_NOT_FOUND`, 0xC0000135).
+    //
+    // Every in-tree composition site now folds separators at the Win32 →
+    // NT boundary (`nt_device_target_for_win32_path` /
+    // `nt_symbolic_link_target_for_win32_path`, see
+    // `crate::nt_separators`).  This check is the backstop that makes a
+    // future site which forgets to do so fail *here*, naming the exact
+    // malformed target, instead of three layers away.  Normalizing
+    // silently at this point would be wrong: by the time a string is
+    // typed as an NT object path the caller has already asserted it is
+    // one, and a `/` means their composition is broken.
+    if target.contains('/') {
+        return Err(DeviceMapError::InvalidInput(format!(
+            "target '{target}' contains a forward slash; the NT object namespace \
+             separates components with '\\' only, so '/' would be taken as part of \
+             an object name and the redirect would resolve to nothing. Compose NT \
+             targets with nt_device_target_for_win32_path()/\
+             nt_symbolic_link_target_for_win32_path(), which fold Win32 '/' to '\\'"
+        )));
+    }
     validate_drive(drive)
 }
 
@@ -431,67 +491,37 @@ pub fn read_drive_symlink_target(directory: &str, drive: &str) -> Result<String,
 #[cfg(windows)]
 mod native {
     use super::DeviceMapError;
-    use std::{ffi::c_void, ptr};
+    use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     };
 
-    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-    const OBJ_OPENIF: u32 = 0x0000_0080;
-    const DIRECTORY_QUERY: u32 = 0x0001;
-    const DIRECTORY_TRAVERSE: u32 = 0x0002;
-    const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
+    // The NT object-manager contract for device maps — constants, structs,
+    // the `UNICODE_STRING` helper, and the three entry points a *sandboxed*
+    // process also needs — lives in `ah-win-device-map` so the launcher and
+    // the interpose shim cannot drift apart on it. The launcher-only
+    // operations (creating the directory, creating/destroying drive-letter
+    // symlinks) stay here: a sandboxed process must never be able to mutate
+    // its own device map.
+    use ah_win_device_map::{
+        DIRECTORY_CREATE_OBJECT, DIRECTORY_QUERY, DIRECTORY_TRAVERSE, OBJ_CASE_INSENSITIVE,
+        OBJ_OPENIF, PROCESS_DEVICE_MAP,
+    };
+    pub(super) use ah_win_device_map::{
+        NtOpenDirectoryObject, NtSetInformationProcess, ObjectAttributes,
+        ProcessDeviceMapInformation, UnicodeString, WideString, object_attributes, object_name,
+    };
+
     const SYMBOLIC_LINK_QUERY: u32 = 0x0001;
     const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0x000F_0001;
-    const PROCESS_DEVICE_MAP: u32 = 23;
     const STATUS_SUCCESS: NTSTATUS = 0;
     const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = -1073741771_i32;
     const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = -1073741772_i32;
 
-    #[repr(C)]
-    struct UnicodeString {
-        length: u16,
-        maximum_length: u16,
-        buffer: *mut u16,
-    }
-
-    #[repr(C)]
-    struct ObjectAttributes {
-        length: u32,
-        root_directory: HANDLE,
-        object_name: *mut UnicodeString,
-        attributes: u32,
-        security_descriptor: *mut c_void,
-        security_quality_of_service: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct ProcessDeviceMapInformation {
-        directory_handle: HANDLE,
-    }
-
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtCreateDirectoryObject(
-            directory_handle: *mut HANDLE,
-            desired_access: u32,
-            object_attributes: *mut ObjectAttributes,
-        ) -> NTSTATUS;
-        /// Windows Vista+: like [`NtCreateDirectoryObject`] but accepts a
-        /// shadow directory whose entries fall through transparently for
-        /// names not found in the new directory.  This is what subst and
-        /// per-process sandboxing tools use to keep the global DOS drive
-        /// map (`C:`, `D:`, etc.) visible while overriding a subset of
-        /// drive letters in the private directory.
-        fn NtCreateDirectoryObjectEx(
-            directory_handle: *mut HANDLE,
-            desired_access: u32,
-            object_attributes: *mut ObjectAttributes,
-            shadow_directory_handle: HANDLE,
-            flags: u32,
-        ) -> NTSTATUS;
-        fn NtOpenDirectoryObject(
             directory_handle: *mut HANDLE,
             desired_access: u32,
             object_attributes: *mut ObjectAttributes,
@@ -513,22 +543,6 @@ mod native {
             returned_length: *mut u32,
         ) -> NTSTATUS;
         fn NtMakeTemporaryObject(handle: HANDLE) -> NTSTATUS;
-        /// Used to read an object's own fully-qualified name so we can prove
-        /// a symlink is private before destroying it — see
-        /// `remove_symlink_if_present`.
-        fn NtQueryObject(
-            handle: HANDLE,
-            object_information_class: u32,
-            object_information: *mut c_void,
-            object_information_length: u32,
-            return_length: *mut u32,
-        ) -> NTSTATUS;
-        fn NtSetInformationProcess(
-            process_handle: HANDLE,
-            process_information_class: u32,
-            process_information: *mut c_void,
-            process_information_length: u32,
-        ) -> NTSTATUS;
     }
 
     #[derive(Debug)]
@@ -550,26 +564,45 @@ mod native {
         }
     }
 
+    /// Create (or re-open) the private device-map directory.
+    ///
+    /// # No shadow directory — and why that is correct, not a shortcut
+    ///
+    /// This used to try `NtCreateDirectoryObjectEx` with `\??\` as a
+    /// **shadow directory**, on the theory that without a fall-through the
+    /// child would lose every drive letter we don't explicitly populate —
+    /// including the system drive the loader needs. Both halves of that
+    /// were wrong, and the code never ran:
+    ///
+    /// 1. `\??\` — *with* the trailing backslash — is not a valid NT
+    ///    object name. `NtOpenDirectoryObject(r"\??\")` returns
+    ///    `STATUS_OBJECT_NAME_INVALID` (`0xC0000033`); the correct
+    ///    spellings are `\??` and `\GLOBAL??`. So the helper that opened
+    ///    it returned `None` on every call for the whole life of the
+    ///    feature and the shadowing branch was dead code: every private
+    ///    device map has always been created unshadowed.
+    /// 2. A shadow directory is not needed. The object manager already
+    ///    falls back to the global DOS device directory when a name
+    ///    misses the process device map, on XP and later. Measured on
+    ///    Windows 11 26200: a child whose private map contains exactly one
+    ///    drive letter still resolves `C:`, launches executables out of
+    ///    `C:\Windows\System32`, and writes to `C:` paths.
+    /// 3. A shadowed directory cannot *be* a device map anyway.
+    ///    `NtSetInformationProcess(ProcessDeviceMap)` on a directory
+    ///    created by `NtCreateDirectoryObjectEx` fails with
+    ///    `STATUS_INVALID_PARAMETER` (`0xC000000D`) — measured with both
+    ///    `\??` and `\GLOBAL??` as the shadow. So "fixing" the name in (1)
+    ///    would have *broken* the feature: the bug was load-bearing.
+    ///
+    /// See [`ah_win_device_map`]'s module docs for the citations and the
+    /// full measurement.
+    ///
+    /// Note that the global fallback in (2) is also what makes
+    /// [`remove_symlink_if_present`] dangerous, and it is why that
+    /// function verifies the object's own name before destroying it: a
+    /// relative open of `<private dir>\D:` while the private directory has
+    /// no `D:` entry does not fail — it returns the HOST's `\GLOBAL??\D:`.
     pub fn create_or_open_directory(path: &str) -> Result<Handle, DeviceMapError> {
-        // Open the global DOS namespace to use as a SHADOW DIRECTORY
-        // for our private device map.  Without this fall-back, the
-        // process loses access to every drive letter we don't
-        // explicitly populate — including the system drive `C:` that
-        // the loader uses for runtime DLLs, and (crucially) the drive
-        // that backs the WinFsp mount we're redirecting *to*: the
-        // target path `\??\C:\Users\…\branches\<id>` requires the
-        // private directory to know how to resolve `C:` to its
-        // underlying volume.  Using `NtCreateDirectoryObjectEx` with
-        // `\??\` as the shadow gives us that fall-through transparently.
-        //
-        // If opening the shadow directory fails (e.g. on a stripped
-        // sandbox, or pre-Vista), or if `NtCreateDirectoryObjectEx`
-        // returns STATUS_NOT_IMPLEMENTED, we fall back to plain
-        // `NtCreateDirectoryObject`; the caller's drive-letter override
-        // will still work for paths that don't depend on the global
-        // device map for their target resolution.
-        let shadow_handle = open_global_dos_namespace().unwrap_or(ptr::null_mut());
-
         let mut name = WideString::new(path)?;
         let mut attrs = object_attributes(
             ptr::null_mut(),
@@ -578,8 +611,6 @@ mod native {
         );
         let mut handle = ptr::null_mut();
 
-        // Try the shadowing variant first.
-        //
         // With `OBJ_OPENIF` a *successful* create-or-open reports
         // `STATUS_SUCCESS` (created) or `STATUS_OBJECT_NAME_EXISTS`
         // (opened an existing directory — an NT *informational* status,
@@ -588,27 +619,6 @@ mod native {
         // previous `== STATUS_SUCCESS || == STATUS_OBJECT_NAME_COLLISION`
         // test dropped the `STATUS_OBJECT_NAME_EXISTS` handle on the
         // floor and re-created the directory below.
-        let status_ex = if !shadow_handle.is_null() {
-            unsafe {
-                NtCreateDirectoryObjectEx(
-                    &mut handle,
-                    DIRECTORY_QUERY | DIRECTORY_TRAVERSE | DIRECTORY_CREATE_OBJECT,
-                    &mut attrs,
-                    shadow_handle,
-                    0,
-                )
-            }
-        } else {
-            -1 // sentinel: skip; fall through to plain Create
-        };
-        if status_ex >= STATUS_SUCCESS && !handle.is_null() {
-            if !shadow_handle.is_null() {
-                unsafe { CloseHandle(shadow_handle) };
-            }
-            return Ok(Handle(handle));
-        }
-        // Fall back to non-shadowing Create if Ex was unavailable.
-        handle = ptr::null_mut();
         let status = unsafe {
             NtCreateDirectoryObject(
                 &mut handle,
@@ -616,9 +626,6 @@ mod native {
                 &mut attrs,
             )
         };
-        if !shadow_handle.is_null() {
-            unsafe { CloseHandle(shadow_handle) };
-        }
         if status >= STATUS_SUCCESS && !handle.is_null() {
             return Ok(Handle(handle));
         }
@@ -635,27 +642,6 @@ mod native {
         };
         nt_result(open_status, "NtOpenDirectoryObject")?;
         Ok(Handle(handle))
-    }
-
-    /// Open `\??\` (the per-session DOS namespace) for use as a shadow
-    /// directory.  Returns a raw handle (caller closes) or NULL on
-    /// failure.
-    fn open_global_dos_namespace() -> Option<HANDLE> {
-        let mut name = WideString::new(r"\??\").ok()?;
-        let mut attrs = object_attributes(ptr::null_mut(), &mut name, OBJ_CASE_INSENSITIVE);
-        let mut handle = ptr::null_mut();
-        let status = unsafe {
-            NtOpenDirectoryObject(
-                &mut handle,
-                DIRECTORY_QUERY | DIRECTORY_TRAVERSE,
-                &mut attrs,
-            )
-        };
-        if status >= 0 && !handle.is_null() {
-            Some(handle)
-        } else {
-            None
-        }
     }
 
     /// Create `<directory>\<drive>` as a symbolic link to `target`,
@@ -675,14 +661,21 @@ mod native {
         // ────────────────────────────────────────────────────────────────
         // DO NOT "remove the existing entry" before creating this one.
         //
-        // Our private device-map directory is created with `\??\` (the
-        // GLOBAL DOS namespace) as its SHADOW DIRECTORY — see
-        // `create_or_open_directory`, which needs that fall-through so the
-        // child can still resolve `C:` for the loader and for the WinFsp
-        // target path.  Shadow directories are consulted on every *lookup
-        // miss*: opening `<private_dir>\D:` while the private directory is
-        // still empty does NOT fail — the object manager transparently
-        // returns the handle to `\GLOBAL??\D:`, the HOST's real drive.
+        // The object manager falls back to the GLOBAL DOS device directory
+        // whenever a name misses a process device map (documented for XP
+        // and later; see `ah_win_device_map`'s module docs for the citation
+        // and the measurement). That fallback is consulted on every *lookup
+        // miss*, so opening `<private_dir>\D:` while the private directory
+        // has no `D:` entry does NOT fail — the object manager
+        // transparently hands back `\GLOBAL??\D:`, the HOST's real drive.
+        //
+        // (An earlier revision of this comment blamed a shadow directory
+        // created via `NtCreateDirectoryObjectEx`. That was wrong twice
+        // over: the shadow was never actually installed — the code opened
+        // `\??\`, which is STATUS_OBJECT_NAME_INVALID — and a shadowed
+        // directory cannot be a device map at all. The hazard is the
+        // object manager's own global fallback, which needs no shadow and
+        // cannot be turned off.)
         //
         // The previous implementation called
         // `remove_symlink_if_present(directory, drive)` here, which did
@@ -696,8 +689,8 @@ mod native {
         // toolchain living on that drive, losing it under a running system
         // is catastrophic rather than merely inconvenient.
         //
-        // Create-first is the correct order and needs no pre-removal:
-        // a shadow entry causes lookup fall-through but never a *create*
+        // Create-first is the correct order and needs no pre-removal: the
+        // fallback causes lookup fall-through but never a *create*
         // collision, so `STATUS_OBJECT_NAME_COLLISION` here proves the name
         // genuinely already lives in OUR private directory — only then is
         // removing it both safe and necessary (idempotent re-apply).
@@ -807,22 +800,43 @@ mod native {
 
     /// Destroy `<directory>\<drive>` if it exists **in that directory**.
     ///
-    /// # Safety contract — shadow directories
+    /// # Safety contract
     ///
-    /// `directory` must be a private device map whose shadow is the global
-    /// DOS namespace, and this function must only be called once a *create*
-    /// has reported `STATUS_OBJECT_NAME_COLLISION` for `drive`. A bare
+    /// This function must only be called once a *create* has reported
+    /// `STATUS_OBJECT_NAME_COLLISION` for `drive`. A bare
     /// `NtOpenSymbolicLinkObject` on a name that is absent from the private
-    /// directory falls through the shadow and hands back the HOST's global
-    /// symlink; making that temporary and closing it deletes the host's
-    /// drive letter machine-wide. See the long comment in
-    /// [`replace_drive_symlink`] for the incident this caused.
+    /// directory falls through the object manager's global-DOS fallback and
+    /// hands back the HOST's `\GLOBAL??` symlink; making that temporary and
+    /// closing it deletes the host's drive letter machine-wide. See the
+    /// long comment in [`replace_drive_symlink`] for the incident this
+    /// caused.
     ///
-    /// The `MUST_MATCH_PARENT` guard below turns that contract into a
-    /// runtime check rather than a convention: we ask the object for its own
-    /// fully-qualified name and refuse to destroy anything that does not sit
-    /// beneath the private directory we were handed.
+    /// The guard below turns that contract into a runtime check rather than
+    /// a convention: we ask both the private directory and the symlink for
+    /// their own fully-qualified names and refuse to destroy anything that
+    /// does not sit **directly beneath** the directory we were handed.
+    ///
+    /// It is a *positive* match, not a blacklist. An earlier version
+    /// refused only names starting with `\GLOBAL??\` or `\??\`, which was
+    /// unsound in two ways. `\??\` never appears in a queried object name
+    /// at all — the object manager reports the resolved path, so the
+    /// session DOS directory comes back as
+    /// `\Sessions\0\DosDevices\<logon-id>\…`, which that test did not catch
+    /// and which is just as much the operator's namespace as `\GLOBAL??`
+    /// is (it is where `subst` drives live). And a blacklist is the wrong
+    /// shape for a "never destroy anything but our own object" rule: every
+    /// namespace someone forgets to enumerate defaults to *destroy*.
+    /// Requiring a match against the private directory defaults to
+    /// *refuse*.
     fn remove_symlink_if_present(directory: HANDLE, drive: &str) -> Result<(), DeviceMapError> {
+        // Resolve the private directory's own name first. If we cannot name
+        // the parent we cannot prove anything about the child, so there is
+        // no point opening the symlink at all.
+        // SAFETY: `directory` is the caller-owned private device-map
+        // directory handle, alive for the whole of `replace_drive_symlink`.
+        let parent_name = unsafe { object_name(directory) }.map_err(DeviceMapError::from)?;
+        let expected = format!("{parent_name}\\{drive}").to_uppercase();
+
         let mut name = WideString::new(drive)?;
         let mut attrs = object_attributes(directory, &mut name, OBJ_CASE_INSENSITIVE);
         let mut handle = ptr::null_mut();
@@ -838,17 +852,18 @@ mod native {
         }
         nt_result(status, "NtOpenSymbolicLinkObject")?;
 
-        // Belt-and-braces: never destroy an object that resolved through the
-        // shadow directory into the global DOS namespace.
-        match query_object_name(handle) {
+        // SAFETY: `handle` came from the successful `NtOpenSymbolicLinkObject`
+        // above and is closed on every arm below.
+        match unsafe { object_name(handle) } {
+            Ok(full_name) if full_name.to_uppercase() == expected => {}
             Ok(full_name) => {
-                let upper = full_name.to_uppercase();
-                if upper.starts_with("\\GLOBAL??\\") || upper.starts_with("\\??\\") {
-                    unsafe {
-                        CloseHandle(handle);
-                    }
-                    return Err(DeviceMapError::RefusedGlobalSymlinkDeletion { name: full_name });
+                // Resolved somewhere other than our private directory —
+                // i.e. through the global-DOS fallback to a symlink that
+                // belongs to the host or to the operator's session.
+                unsafe {
+                    CloseHandle(handle);
                 }
+                return Err(DeviceMapError::RefusedGlobalSymlinkDeletion { name: full_name });
             }
             // If the name cannot be queried we cannot prove the object is
             // private, so fail closed rather than risk the host's drive.
@@ -856,7 +871,7 @@ mod native {
                 unsafe {
                     CloseHandle(handle);
                 }
-                return Err(error);
+                return Err(DeviceMapError::from(error));
             }
         }
 
@@ -867,57 +882,6 @@ mod native {
         nt_result(make_temporary, "NtMakeTemporaryObject")
     }
 
-    /// Return an NT object's own fully-qualified name (e.g.
-    /// `\GLOBAL??\D:` or `\Sessions\0\DosDevices\…\D:`) via
-    /// `NtQueryObject(ObjectNameInformation)`.
-    fn query_object_name(handle: HANDLE) -> Result<String, DeviceMapError> {
-        const OBJECT_NAME_INFORMATION: u32 = 1;
-        // UNICODE_STRING header followed by the buffer the kernel fills.
-        let mut buffer = vec![0u8; 2048];
-        let mut returned: u32 = 0;
-        let status = unsafe {
-            NtQueryObject(
-                handle,
-                OBJECT_NAME_INFORMATION,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                &mut returned,
-            )
-        };
-        nt_result(status, "NtQueryObject(ObjectNameInformation)")?;
-        // Decode the leading UNICODE_STRING { Length, MaximumLength, Buffer }.
-        let length = u16::from_ne_bytes([buffer[0], buffer[1]]) as usize;
-        if length == 0 {
-            return Ok(String::new());
-        }
-        let ptr_size = std::mem::size_of::<usize>();
-        let data_offset = 2 * std::mem::size_of::<u16>() + ptr_size;
-        let end = data_offset
-            .checked_add(length)
-            .filter(|end| *end <= buffer.len())
-            .ok_or(DeviceMapError::ObjectNameTooLong)?;
-        let wide: Vec<u16> = buffer[data_offset..end]
-            .chunks_exact(2)
-            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&wide))
-    }
-
-    fn object_attributes(
-        root_directory: HANDLE,
-        name: &mut WideString,
-        attributes: u32,
-    ) -> ObjectAttributes {
-        ObjectAttributes {
-            length: std::mem::size_of::<ObjectAttributes>() as u32,
-            root_directory,
-            object_name: name.as_unicode_string_mut(),
-            attributes,
-            security_descriptor: ptr::null_mut(),
-            security_quality_of_service: ptr::null_mut(),
-        }
-    }
-
     fn nt_result(status: NTSTATUS, operation: &'static str) -> Result<(), DeviceMapError> {
         if status >= 0 {
             Ok(())
@@ -926,43 +890,6 @@ mod native {
                 operation,
                 status: status as u32,
             })
-        }
-    }
-
-    struct WideString {
-        bytes: Vec<u16>,
-        unicode: UnicodeString,
-    }
-
-    impl WideString {
-        fn new(value: &str) -> Result<Self, DeviceMapError> {
-            if value.contains('\0') {
-                return Err(DeviceMapError::InvalidInput(
-                    "NT object string must not contain NUL bytes".to_string(),
-                ));
-            }
-            let mut bytes: Vec<u16> = value.encode_utf16().collect();
-            let byte_len = bytes.len().checked_mul(2).ok_or_else(|| {
-                DeviceMapError::InvalidInput("NT object string is too long".to_string())
-            })?;
-            let length = u16::try_from(byte_len).map_err(|_| {
-                DeviceMapError::InvalidInput("NT object string is too long".to_string())
-            })?;
-            bytes.push(0);
-            let maximum_length = u16::try_from(bytes.len() * 2).map_err(|_| {
-                DeviceMapError::InvalidInput("NT object string is too long".to_string())
-            })?;
-            let unicode = UnicodeString {
-                length,
-                maximum_length,
-                buffer: bytes.as_mut_ptr(),
-            };
-            Ok(Self { bytes, unicode })
-        }
-
-        fn as_unicode_string_mut(&mut self) -> *mut UnicodeString {
-            self.unicode.buffer = self.bytes.as_mut_ptr();
-            &mut self.unicode
         }
     }
 }
@@ -1009,6 +936,50 @@ mod tests {
         assert!(err.blocked_message().contains("path separators"));
     }
 
+    /// Regression: a device-map target carrying Win32 forward slashes must
+    /// be rejected at composition time, not accepted and left to fail three
+    /// layers away.
+    ///
+    /// `/` is not a component separator in the NT object namespace, so
+    /// `\Device\HarddiskVolume5/Users/u/branches/7` names one non-existent
+    /// object called `/Users/u/branches/7` under the volume device.
+    /// `NtCreateSymbolicLinkObject` accepts it, the launch appears to
+    /// succeed, and the child dies at image load with
+    /// `STATUS_DLL_NOT_FOUND` (0xC0000135) because the loader cannot read
+    /// its own imports through the redirected drive.  The trigger in the
+    /// field was a forward-slash `AGENTHARBORFS_CONTROL_PATH`, whose separators
+    /// propagated through mount root → exec path → branch root.
+    #[test]
+    fn rejects_nt_target_with_forward_slashes() {
+        let malformed = r"\Device\HarddiskVolume5/Users/u/branches/7";
+        let err = match validate_common(4242, r"\??\ah-sandbox-test", "D:", malformed) {
+            Ok(()) => panic!(
+                "device-map target {malformed} was accepted; the NT object manager \
+                 would resolve it to a single non-existent object name"
+            ),
+            Err(err) => err,
+        };
+        let msg = err.blocked_message();
+        assert!(
+            msg.contains("forward slash"),
+            "error should name the defect; got: {msg}"
+        );
+        assert!(
+            msg.contains(malformed),
+            "error should quote the offending target so the composition site is \
+             identifiable; got: {msg}"
+        );
+
+        // The well-formed spelling of the same path stays accepted.
+        validate_common(
+            4242,
+            r"\??\ah-sandbox-test",
+            "D:",
+            r"\Device\HarddiskVolume5\Users\u\branches\7",
+        )
+        .expect("backslash-separated NT target must remain valid");
+    }
+
     #[test]
     fn non_windows_apply_reports_unsupported_after_validation() {
         if cfg!(windows) {
@@ -1018,7 +989,7 @@ mod tests {
             editor_pid: 1,
             directory: r"\??\ah-sandbox-test".to_string(),
             drive: "W:".to_string(),
-            target: r"\Device\AgentFS-test\branches\branch-b".to_string(),
+            target: r"\Device\AgentHarborFS-test\branches\branch-b".to_string(),
         };
         let err = match retarget_process_device_map(&plan) {
             Ok(report) => panic!("non-Windows retarget unexpectedly succeeded: {report:?}"),
@@ -1066,7 +1037,7 @@ mod tests {
             directory: format!(r"\??\ah-sandbox-shadow-guard-{}", std::process::id()),
             drive: drive.to_string(),
             // Target the drive at its own real root: harmless if it takes
-            // effect, and it keeps the test from depending on AgentFS.
+            // effect, and it keeps the test from depending on AgentHarborFS.
             target: format!(r"\??\{host_root}"),
         };
 

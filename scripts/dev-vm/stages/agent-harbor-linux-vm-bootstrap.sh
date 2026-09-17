@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S bash -p
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
@@ -9,7 +9,50 @@
 
 set -euo pipefail
 
-USER_NAME="$(id -un)"
+# Keep this bootstrap byte-for-byte synchronized with both Agent Harbor
+# finalizers. It cannot live in checkout-controlled project-common code because
+# inherited Bash functions must be removed before any trust-boundary command or
+# later shell-script executable runs. Privileged Bash prevents initial import;
+# the fixed `env` re-exec also removes raw function and shell-startup entries so
+# descendants cannot import them again, while preserving operational state such
+# as Nix paths, interposition variables, and recipe inputs.
+ah_provider_sanitize_exported_functions() {
+  local env_bin=""
+  local candidate environment_entry environment_name
+  local -a unset_arguments=()
+
+  for candidate in \
+    /usr/bin/env \
+    /bin/env \
+    /run/current-system/sw/bin/env \
+    /nix/var/nix/profiles/default/bin/env; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      env_bin="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$env_bin" ]]; then
+    echo "trusted environment sanitization tooling is unavailable" >&2
+    return 1
+  fi
+
+  while IFS= read -r environment_entry; do
+    environment_name="${environment_entry%%=*}"
+    case "$environment_name" in
+    BASH_ENV | ENV | SHELLOPTS | BASHOPTS | CDPATH | GLOBIGNORE | BASH_FUNC_*%%)
+      unset_arguments+=(-u "$environment_name")
+      ;;
+    esac
+  done < <("$env_bin")
+
+  if ((${#unset_arguments[@]} > 0)); then
+    exec "$env_bin" "${unset_arguments[@]}" \
+      "$BASH" --noprofile --norc -p "$0" "$@"
+  fi
+}
+
+ah_provider_sanitize_exported_functions "$@" || exit 1
+
 USER_HOME="${HOME:-}"
 if [[ -z "$USER_HOME" ]]; then
   USER_HOME="$(cd ~ && pwd)"
@@ -30,10 +73,141 @@ SOURCE_TARGET_ROOT="${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
 BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
 DEPENDENCIES_PRIMED="${AH_PROJECT_DEPENDENCIES_PRIMED:-0}"
+FROZEN_CHECKOUT_MATERIALIZED="${AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED:-0}"
+BOUNDARY_COMMAND_PATH="/usr/local/sbin:/usr/local/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+AH_COMMAND_PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin"
 COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh ]]; then
   COMMON=/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh
 fi
+
+# Resolve only executable filesystem entries under the provider's fixed path.
+# A PATH-scoped `command -v` can return an inherited Bash function and cause a
+# later bare-name invocation to execute project-controlled code.
+ah_linux_vm_boundary_executable() {
+  local name="$1"
+  local search_path="${2:-$BOUNDARY_COMMAND_PATH}"
+  local remaining="$search_path"
+  local directory candidate
+
+  while :; do
+    if [[ "$remaining" == *:* ]]; then
+      directory="${remaining%%:*}"
+      remaining="${remaining#*:}"
+    else
+      directory="$remaining"
+      remaining=""
+    fi
+    candidate="$directory/$name"
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    [[ -n "$remaining" ]] || return 1
+  done
+}
+
+ah_linux_vm_project_roots_are_equal() {
+  if [[ "$SOURCE_ROOT" == "$PROJECT_ROOT" ]]; then
+    return 0
+  fi
+  [[ -d "$SOURCE_ROOT" && -d "$PROJECT_ROOT" ]] || return 1
+  [[ "$(cd "$SOURCE_ROOT" && pwd -P)" == "$(cd "$PROJECT_ROOT" && pwd -P)" ]]
+}
+
+# This guard intentionally remains local to the provider-delivered stage
+# action and runs before COMMON is sourced. Sharing it through the checkout's
+# project-common helper would move the isolation decision behind
+# project-controlled code. It may be deduplicated only into another
+# provider-delivered, ownership-validated action that is available here first.
+ah_linux_vm_require_materialized_checkout() {
+  if [[ "$DEPENDENCIES_PRIMED" != "1" || "$FROZEN_CHECKOUT_MATERIALIZED" != "1" ]]; then
+    echo "dependency-first Layer-4 checkout flags are absent"
+    return 1
+  fi
+
+  local marker="$PROJECT_ROOT/.ah-layer3-checkout-materialized"
+  local marker_version marker_identity marker_extra marker_metadata marker_size stat_bin findmnt_bin
+  if [[ ! -f "$marker" || -L "$marker" ]]; then
+    echo "frozen-checkout materialization marker is missing or unsafe"
+    return 1
+  fi
+  stat_bin="$(ah_linux_vm_boundary_executable stat)" || {
+    echo "trusted mount-boundary inspection tooling is unavailable"
+    return 1
+  }
+  findmnt_bin="$(ah_linux_vm_boundary_executable findmnt)" || {
+    echo "trusted mount-boundary inspection tooling is unavailable"
+    return 1
+  }
+  marker_version="ah-layer3-checkout-materialized/v1"
+  marker_size=$((${#marker_version} + 66))
+  marker_metadata="$("$stat_bin" -c '%u:%a:%s:%h' -- "$marker" 2>/dev/null)" || {
+    echo "frozen-checkout materialization marker metadata is unreadable"
+    return 1
+  }
+  if [[ "$marker_metadata" != "$EUID:600:$marker_size:1" ]]; then
+    echo "frozen-checkout materialization marker owner, mode, size, or link count is unsafe"
+    return 1
+  fi
+  if ! {
+    IFS= read -r marker_version &&
+      IFS= read -r marker_identity &&
+      ! IFS= read -r marker_extra
+  } <"$marker"; then
+    echo "frozen-checkout materialization marker is unreadable or not newline-terminated"
+    return 1
+  fi
+  if [[ "$marker_version" != "ah-layer3-checkout-materialized/v1" ]] ||
+    [[ ! "$marker_identity" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "frozen-checkout materialization marker is invalid"
+    return 1
+  fi
+  # The identity is deliberately not treated as an authentication token: no
+  # second dynamic value available to this stage is more trusted than the
+  # provider marker itself. Its bytes invalidate stage-state reuse; isolation
+  # is established by the explicit dependency-first recipe flag, reserved
+  # provider publication, and the mount-boundary check together.
+
+  local project_real mount_root mount_real
+  project_real="$(CDPATH= cd -- "$PROJECT_ROOT" && pwd -P)" || {
+    echo "project root cannot be canonicalized"
+    return 1
+  }
+  # `stat -c %m` infers boundaries from device IDs and misses bind mounts
+  # whose source is on the same filesystem. findmnt reads the kernel mount
+  # table, so the deepest bind/virtiofs/filesystem mount containing the
+  # checkout remains visible even when PROJECT_ROOT is nested below it.
+  mount_root="$("$findmnt_bin" --target "$project_real" --noheadings --first-only --output TARGET 2>/dev/null)" || {
+    echo "source/build root mount boundary cannot be inspected"
+    return 1
+  }
+  if [[ "$mount_root" != /* ]]; then
+    echo "source/build root mount boundary is not absolute"
+    return 1
+  fi
+  mount_real="$(CDPATH= cd -- "$mount_root" && pwd -P)" || {
+    echo "source/build root mount boundary cannot be canonicalized"
+    return 1
+  }
+  if [[ "$project_real" == "/" ]]; then
+    echo "source/build root is the guest root mount point"
+    return 1
+  fi
+  if [[ "$mount_real" == "/" ]]; then
+    return 0
+  fi
+  case "$project_real" in
+  "$mount_real" | "$mount_real"/*)
+    echo "source/build root is on a non-root mounted filesystem at $mount_real"
+    return 1
+    ;;
+  *)
+    echo "source/build root mount boundary is inconsistent with its canonical path"
+    return 1
+    ;;
+  esac
+}
 
 ah_linux_vm_systemd_override_root() {
   local purpose="$1"
@@ -54,7 +228,7 @@ ah_linux_vm_systemd_override_root() {
   printf '%s\n' "$override_root"
 }
 
-ah_linux_vm_agentfs_systemctl() {
+ah_linux_vm_agentharborfs_systemctl() {
   local build_policy="$1"
   local label="$2"
   shift 2
@@ -69,17 +243,17 @@ ah_linux_vm_agentfs_systemctl() {
       sudo -n systemctl "$@" && return 0
       status=$?
     fi
-    echo "WARN: agentfs-daemon $label failed (attempt $attempt/3, status $status)" >&2
+    echo "WARN: agentharborfs-daemon $label failed (attempt $attempt/3, status $status)" >&2
     attempt=$((attempt + 1))
     sleep 2
   done
 
   if [[ "$build_policy" == "no-build" ]]; then
-    echo "WARN: deferring strict agentfs-daemon verification until after nix develop warmup" >&2
+    echo "WARN: deferring strict agentharborfs-daemon verification until after nix develop warmup" >&2
     return 0
   fi
 
-  echo "FAIL: agentfs-daemon $label failed after service repair" >&2
+  echo "FAIL: agentharborfs-daemon $label failed after service repair" >&2
   return "$status"
 }
 
@@ -192,7 +366,9 @@ Wants=cloud-config.service
 
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
+# The recipe backend's /run drop-in owns the carrierless build exception.
+# This persistent stale-image repair must remain strict after image capture.
+ExecStart=/usr/local/bin/ah server bootstrap-from-carrier
 Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json
 Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime
 Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share
@@ -208,7 +384,7 @@ UNIT
 ExecStart=
 ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never
 Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin
-Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock
+Environment=AGENTHARBORFS_INTERPOSE_SOCKET=/var/lib/agentharborfs-daemon/agentharborfs.sock
 Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell
 Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop
@@ -232,7 +408,7 @@ UNIT
 
   sudo -n install -d -m 0755 /etc/sudoers.d
   {
-    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
+    echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'
     echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *'
   } | sudo -n tee /etc/sudoers.d/ah-enroll-local-ah >/dev/null
   sudo -n chmod 0440 /etc/sudoers.d/ah-enroll-local-ah
@@ -244,7 +420,7 @@ UNIT
   fi
 }
 
-ah_linux_vm_install_agentfs_daemon_systemd_override() {
+ah_linux_vm_install_agentharborfs_daemon_systemd_override() {
   local build_policy="${1:-build}"
   if [[ "$BASE_FLAVOR" != "nixos" ]]; then
     return 0
@@ -253,81 +429,175 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
     return 0
   fi
   if ! ah_project_can_sudo; then
-    echo "WARN: sudo unavailable; cannot repair agentfs-daemon.service" >&2
+    echo "WARN: sudo unavailable; cannot repair agentharborfs-daemon.service" >&2
     return 0
   fi
 
-  local daemon_source="${AH_HOST_AGENTFS_DAEMON_BINARY:-/tmp/ah-vm-build/host-agentfs-daemon}"
-  if [[ ! -x "$daemon_source" && -x "$SOURCE_TARGET_ROOT/debug/agentfs-daemon" ]]; then
-    daemon_source="$SOURCE_TARGET_ROOT/debug/agentfs-daemon"
+  local daemon_source="${AH_HOST_AGENTHARBORFS_DAEMON_BINARY:-/tmp/ah-vm-build/host-agentharborfs-daemon}"
+  if [[ ! -x "$daemon_source" && -x "$SOURCE_TARGET_ROOT/debug/agentharborfs-daemon" ]]; then
+    daemon_source="$SOURCE_TARGET_ROOT/debug/agentharborfs-daemon"
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
     if [[ "$build_policy" == "no-build" ]]; then
-      echo ">>> host-built agentfs-daemon missing; deferring in-VM build until after nix develop warmup" >&2
+      echo ">>> host-built agentharborfs-daemon missing; deferring in-VM build until after nix develop warmup" >&2
       return 0
     fi
-    echo ">>> building agentfs-daemon for in-VM service repair" >&2
-    ah_project_run_devshell_command cargo build -p agentfs-daemon --locked
-    daemon_source="$TARGET_ROOT/debug/agentfs-daemon"
+    echo ">>> building agentharborfs-daemon for in-VM service repair" >&2
+    ah_project_run_devshell_command cargo build -p agentharborfs-daemon --locked
+    daemon_source="$TARGET_ROOT/debug/agentharborfs-daemon"
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
-    echo "FAIL: agentfs-daemon binary unavailable after build at '$daemon_source'" >&2
+    echo "FAIL: agentharborfs-daemon binary unavailable after build at '$daemon_source'" >&2
     return 6
   fi
 
-  echo ">>> installing agentfs-daemon from $daemon_source" >&2
+  echo ">>> installing agentharborfs-daemon from $daemon_source" >&2
   local override_root=""
-  if ! override_root="$(ah_linux_vm_systemd_override_root agentfs-daemon)"; then
+  if ! override_root="$(ah_linux_vm_systemd_override_root agentharborfs-daemon)"; then
     if [[ "$build_policy" == "no-build" ]]; then
       return 0
     fi
-    echo "FAIL: no writable systemd override root for agentfs-daemon repair" >&2
+    echo "FAIL: no writable systemd override root for agentharborfs-daemon repair" >&2
     return 6
   fi
 
-  local agentfs_group=root
+  local agentharborfs_group=root
   if getent group ah-enroll-client >/dev/null 2>&1; then
-    agentfs_group=ah-enroll-client
+    agentharborfs_group=ah-enroll-client
   fi
 
-  sudo -n install -d -m 0755 /usr/local/bin
-  sudo -n install -m 0755 "$daemon_source" /usr/local/bin/agentfs-daemon
-  sudo -n install -d -o root -g "$agentfs_group" -m 2750 /var/lib/agentfs-daemon
-  sudo -n install -d -o root -g root -m 0750 /var/lib/agentfs-daemon/backstore
-  sudo -n install -d -m 0755 "$override_root/agentfs-daemon.service.d"
-  sudo -n tee "$override_root/agentfs-daemon.service.d/10-local-agentfs-daemon.conf" >/dev/null <<'UNIT'
-[Service]
-ExecStart=
-ExecStartPre=/run/current-system/sw/bin/sh -c 'agentfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentfs_group" -m 2750 /var/lib/agentfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentfs-daemon/agentfs.sock'
-ExecStart=/usr/local/bin/agentfs-daemon /var/lib/agentfs-daemon/agentfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentfs-daemon/backstore
-UMask=0007
-UNIT
+  sudo -n install -d -o root -g root -m 0755 /usr/local/bin
+  sudo -n install -o root -g root -m 0755 \
+    "$daemon_source" /usr/local/bin/agentharborfs-daemon
+  sudo -n install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon
+  sudo -n install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore
+  # The setgid state directory propagates its bit to newly created children;
+  # clear it explicitly so the root-only backstore remains exactly 0750.
+  sudo -n chmod g-s /var/lib/agentharborfs-daemon/backstore
+  sudo -n install -d -o root -g root -m 0755 "$override_root/multi-user.target.d"
 
-  ah_linux_vm_agentfs_systemctl "$build_policy" "daemon-reload" daemon-reload
-  ah_linux_vm_agentfs_systemctl "$build_policy" "reset-failed" reset-failed agentfs-daemon.service
-  ah_linux_vm_agentfs_systemctl "$build_policy" "enable/start" enable --now agentfs-daemon.service
-  ah_linux_vm_agentfs_systemctl "$build_policy" "active check" is-active --quiet agentfs-daemon.service
+  # A drop-in cannot create a unit that is absent from a stale Layer-2 image.
+  # Install a complete compatibility unit at the highest-priority mutable
+  # systemd location selected above. The target drop-in provides persistent
+  # boot activation even when NixOS keeps /etc/systemd/system immutable and
+  # systemctl can therefore only create a runtime enablement symlink.
+  local unit_path="$override_root/agentharborfs-daemon.service"
+  local unit_tmp=""
+  unit_tmp="$(mktemp)"
+  cat >"$unit_tmp" <<'UNIT'
+[Unit]
+Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
+Documentation=https://github.com/blocksense-network/agent-harbor
+After=local-fs.target
+ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
+
+[Service]
+Type=simple
+ExecStartPre=/run/current-system/sw/bin/sh -c 'agentharborfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentharborfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/chmod g-s /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock'
+ExecStart=/usr/local/bin/agentharborfs-daemon /var/lib/agentharborfs-daemon/agentharborfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentharborfs-daemon/backstore
+User=root
+Group=root
+Restart=on-failure
+RestartSec=5
+UMask=0007
+ProtectSystem=strict
+ProtectHome=false
+PrivateTmp=false
+ReadWritePaths=/var/lib/agentharborfs-daemon /run
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agentharborfs-daemon
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! sudo -n install -o root -g root -m 0644 "$unit_tmp" "$unit_path"; then
+    rm -f "$unit_tmp"
+    echo "FAIL: cannot install root-owned agentharborfs-daemon compatibility unit at '$unit_path'" >&2
+    return 6
+  fi
+  rm -f "$unit_tmp"
+
+  local target_dropin="$override_root/multi-user.target.d/50-agentharborfs-daemon.conf"
+  unit_tmp="$(mktemp)"
+  cat >"$unit_tmp" <<'UNIT'
+[Unit]
+Wants=agentharborfs-daemon.service
+UNIT
+  if ! sudo -n install -o root -g root -m 0644 "$unit_tmp" "$target_dropin"; then
+    rm -f "$unit_tmp"
+    echo "FAIL: cannot install persistent agentharborfs-daemon target dependency at '$target_dropin'" >&2
+    return 6
+  fi
+  rm -f "$unit_tmp"
+
+  # Remove the obsolete bootstrap-owned drop-in. Leaving it in place would
+  # append a second ExecStartPre to the complete compatibility unit.
+  sudo -n rm -f \
+    "$override_root/agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf"
+
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "daemon-reload" daemon-reload
+  local loaded_fragment=""
+  loaded_fragment="$(ah_linux_vm_agentharborfs_systemctl \
+    "$build_policy" \
+    "unit load check" \
+    show --property=FragmentPath --value agentharborfs-daemon.service)"
+  if [[ "$loaded_fragment" != "$unit_path" ]]; then
+    if [[ "$build_policy" == "no-build" ]]; then
+      echo "WARN: deferring strict agentharborfs-daemon unit-path verification until after nix develop warmup (loaded '$loaded_fragment', expected '$unit_path')" >&2
+      return 0
+    fi
+    echo "FAIL: systemd loaded agentharborfs-daemon.service from '$loaded_fragment', expected '$unit_path'" >&2
+    return 6
+  fi
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "reset-failed" reset-failed agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "runtime enable" enable --runtime agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "restart" restart agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "enabled check" is-enabled --quiet agentharborfs-daemon.service
+  ah_linux_vm_agentharborfs_systemctl "$build_policy" "active check" is-active --quiet agentharborfs-daemon.service
 
   if [[ "$build_policy" == "no-build" ]]; then
-    if ! sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock 2>/dev/null; then
-      echo "WARN: deferring strict agentfs-daemon socket verification until after nix develop warmup" >&2
+    if ! sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock 2>/dev/null; then
+      echo "WARN: deferring strict agentharborfs-daemon socket verification until after nix develop warmup" >&2
     fi
     return 0
   fi
 
-  sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock
-  if id ah-enroll >/dev/null 2>&1; then
-    sudo -n -u ah-enroll test -w /var/lib/agentfs-daemon/agentfs.sock
+  sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock
+  if "$id_bin" ah-enroll >/dev/null 2>&1; then
+    sudo -n -u ah-enroll test -w /var/lib/agentharborfs-daemon/agentharborfs.sock
   fi
 }
 
-if [[ "$PROJECT_ROOT" == "$SOURCE_ROOT" ]]; then
-  echo "FAIL: Linux VM project build root must not be the mounted source root" >&2
-  echo "      source/build root: $PROJECT_ROOT" >&2
+if ah_linux_vm_project_roots_are_equal; then
+  equal_root_rejection=""
+  if ! equal_root_rejection="$(ah_linux_vm_require_materialized_checkout)"; then
+    echo "FAIL: Linux VM project build root may equal the source root only for a guest-local dependency-first Layer-4 checkout" >&2
+    echo "      source/build root: $PROJECT_ROOT" >&2
+    echo "      reason: $equal_root_rejection" >&2
+    exit 2
+  fi
+fi
+
+id_bin="$(ah_linux_vm_boundary_executable id)" || {
+  echo "FAIL: trusted user identity tooling is unavailable" >&2
+  exit 2
+}
+USER_NAME="$("$id_bin" -un)" || {
+  echo "FAIL: current guest user identity cannot be resolved" >&2
+  exit 2
+}
+if [[ ! "$USER_NAME" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ || ${#USER_NAME} -gt 256 ]]; then
+  echo "FAIL: current guest user identity is malformed" >&2
   exit 2
 fi
+AH_BIN="$(ah_linux_vm_boundary_executable ah "$AH_COMMAND_PATH")" || {
+  echo "FAIL: provider-installed 'ah' executable is unavailable" >&2
+  exit 3
+}
 
 if [[ ! -r "$COMMON" ]]; then
   echo "FAIL: shared project bootstrap component missing at '$COMMON'" >&2
@@ -343,9 +613,10 @@ echo "    project root: $PROJECT_ROOT" >&2
 
 if [[ "$DEPENDENCIES_PRIMED" == "1" ]]; then
   # Dependency-first provisioning has already materialized the frozen carrier
-  # at PROJECT_ROOT. SOURCE_ROOT is intentionally still the bounded warmup
-  # context and is not a Git repository; cloning or fetching from it would
-  # either fail or destroy the carrier's exact staged/unstaged state.
+  # at PROJECT_ROOT. The source variable can still name the bounded warmup
+  # context, or the finalizer can explicitly identify PROJECT_ROOT itself as
+  # the guest-local materialized checkout. Never clone or fetch in either case:
+  # doing so would destroy the carrier's exact staged/unstaged state.
   ah_project_verify_source_root "$PROJECT_ROOT"
   if [[ ! -e "$PROJECT_ROOT/platform/.git" ]]; then
     echo "FAIL: platform submodule is not available at '$PROJECT_ROOT/platform'" >&2
@@ -361,31 +632,32 @@ if [[ "$DEPENDENCIES_PRIMED" == "1" ]] &&
   exit 2
 fi
 
-if ! command -v ah >/dev/null 2>&1; then
-  echo "FAIL: 'ah' not on PATH; Layer-2 Linux VM base must ship it" >&2
-  exit 3
-fi
-echo "    ah:     $(command -v ah || echo '(missing)')" >&2
-ah --version >&2
+echo "    ah:     $AH_BIN" >&2
+"$AH_BIN" --version >&2
 
 HOST_AH="${AH_HOST_AH_BINARY:-/tmp/ah-vm-build/host-ah}"
 if [[ ! -x "$HOST_AH" && -x "$SOURCE_TARGET_ROOT/debug/ah" ]]; then
   HOST_AH="$SOURCE_TARGET_ROOT/debug/ah"
 fi
 if [[ -x "$HOST_AH" ]]; then
-  BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"
+  BAKED_AH_VER="$("$AH_BIN" --version 2>/dev/null || echo unknown)"
   echo ">>> installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
   sudo -n install -d -m 0755 /usr/local/bin
   sudo -n install -m 0755 "$HOST_AH" /usr/local/bin/ah
   hash -r 2>/dev/null || true
-  echo "    ah:     $(command -v ah) (after host override)" >&2
-  ah --version >&2
+  AH_BIN=/usr/local/bin/ah
+  [[ -f "$AH_BIN" && -x "$AH_BIN" ]] || {
+    echo "FAIL: host ah override was not installed as an executable regular file" >&2
+    exit 3
+  }
+  echo "    ah:     $AH_BIN (after host override)" >&2
+  "$AH_BIN" --version >&2
   ah_linux_vm_install_local_ah_systemd_overrides
 else
   echo "WARN: host-built ah missing; keeping base-image binary" >&2
 fi
-ah_project_install_agentfs_interpose_shim "$SOURCE_ROOT"
-ah_linux_vm_install_agentfs_daemon_systemd_override no-build
+ah_project_install_agentharborfs_interpose_shim "$SOURCE_ROOT"
+ah_linux_vm_install_agentharborfs_daemon_systemd_override no-build
 
 if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
   if ! command -v nix >/dev/null 2>&1; then
@@ -408,7 +680,7 @@ if [[ "$BASE_FLAVOR" != "ubuntu" ]]; then
       ah_project_install_cached_devshell "$PROJECT_ROOT"
     fi
     ah_project_verify_cached_devshell_agent_clis
-    ah_linux_vm_install_agentfs_daemon_systemd_override
+    ah_linux_vm_install_agentharborfs_daemon_systemd_override
   else
     echo "FAIL: no flake.nix at $PROJECT_ROOT" >&2
     exit 5
@@ -439,4 +711,12 @@ if [[ -f package.json && -f yarn.lock ]]; then
   echo "    node_modules: populated" >&2
 fi
 
+case "$0" in
+*/*) stage_action_dir=${0%/*} ;;
+*) stage_action_dir=. ;;
+esac
+STAGE_STATE="$stage_action_dir/check.sh"
+if [[ -x "$STAGE_STATE" ]]; then
+  "$STAGE_STATE" record "$0"
+fi
 echo "==> [Linux VM bootstrap] done." >&2

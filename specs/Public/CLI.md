@@ -72,7 +72,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--non-interactive`: Fail instead of prompting when user input is required.
   - `--quiet`: Reduce output
   - `--log-level <debug|info|warn|error>`: Defaults to `info` in release builds and `debug` in debug builds.
-  - `--fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-winfsp|agentfs-interpose|agentfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentfs` value auto-selects the best AgentFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentfs-interpose` forces library injection (macOS and Linux); `agentfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentfs-fuse` is accepted as a deprecated alias for `agentfs-winfsp` since the two share the AgentFS overlay code path. With `--fs-snapshots auto` on Windows, AgentFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
+  - `--fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentharborfs` value auto-selects the best AgentHarborFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentharborfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentharborfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentharborfs-interpose` forces library injection (macOS and Linux; also implemented on Windows via Detours DLL injection, but **not recommended there** — it has materially higher per-syscall cost than WinFSP and exists primarily as a measurement instrument and parity vehicle, see [Local-Sandboxing-on-Windows.md](Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1); `agentharborfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentharborfs-fuse` is accepted as a deprecated alias for `agentharborfs-winfsp` since the two share the AgentHarborFS overlay code path. With `--fs-snapshots auto` on Windows, AgentHarborFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
   - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
   - `--static-syscall-interception-method <supervisor|hybrid>`: Mechanism used to intercept tool-command `execve`s from a static (LD_PRELOAD-immune) agent under remote command routing. `supervisor` (default) is the persistent ptrace exec-supervisor (robust, linkage-agnostic); `hybrid` injects a shim + body-patches the agent's execve sites + arms a seccomp backstop, then detaches (near-zero steady-state overhead, x86_64-linux only; falls back to supervisor if arming fails). Precedence-participating (declared as `Option<T>` with no clap default; default applied after config merge). ENV: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`; TOML: top-level `static-syscall-interception-method`. See [Configuration.md](Configuration.md#static-syscall-interception).
   - `--ah-lib <PATH>`: Replace the built-in ah-lib runtime asset directory.
@@ -274,6 +274,26 @@ For example, `ah tui --name dev` starts a "dev" dashboard that runs alongside th
 
 **Auto-naming**: when no `--name` is given and a default dashboard session already exists, the next available numeric name ("2", "3", ..., "99") is chosen automatically, falling back to `pid-<PID>` if all slots are occupied.
 
+#### Multiplexer window references
+
+A session's window and pane references are recorded when the session is created
+and used for its whole lifetime — to attach to it, to send it input, and to tear
+it down.
+
+**Invariant: a reference resolves to the same pane for as long as the session
+exists.** Creating a later session must never change which pane an earlier
+session's reference addresses.
+
+This is a correctness requirement rather than a convenience. A reference that
+silently re-points sends one session's input to another session's pane and tears
+down the wrong window on cleanup — a cross-session failure that produces no
+error at the point where it occurs.
+
+Multiplexer backends must therefore append new windows rather than inserting
+them at an index that shifts existing windows. Where a backend can only express
+positional insertion, it must resolve and store an identifier that later
+positional changes cannot invalidate.
+
 #### Arena Mode (TUI Feature)
 
 **Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Arena mode is a TUI-level feature activated from draft cards in the dashboard. It has no dedicated CLI subcommand; instead, it is controlled via the dashboard UI and configuration keys.
@@ -352,6 +372,66 @@ failing tests"`, `"repeated focused passes"`, …). Any other prompt ran locally
 and `--remote-server` was silently ignored. That heuristic has been removed
 rather than extended.
 
+##### The task branch
+
+`BRANCH_NAME` names the branch the task's work is **delivered on**. It is the
+name the caller will look for afterwards, and the name `--push-to-remote`
+publishes.
+
+Internally a task's agent works on a session branch named after the session id,
+allocated by [`ah branch create --task-id`](#ah-branch). That name is an
+implementation detail: callers are not expected to discover it, and it is not
+the contract.
+
+Invariants:
+
+- `BRANCH_NAME` **exists and contains the task's work** once the task reaches a
+  terminal state. A caller who named a branch and later finds only task
+  metadata on it has been told nothing went wrong while receiving nothing.
+- `--push-to-remote` publishes `BRANCH_NAME` **only after** it carries the
+  work. Publishing at creation time, before the agent has run, publishes an
+  empty branch and is a defect rather than a race.
+- Advancing `BRANCH_NAME` onto the session branch is a **fast-forward**. If it
+  cannot fast-forward, the command reports the divergence rather than merging
+  or force-updating: the caller's branch is never silently rewritten.
+- Omitting `BRANCH_NAME` is supported; the session branch is then the only
+  branch and no delivery step is implied.
+
+> **Status — unimplemented, and the gap is load-bearing.** As of 2026-09
+> nothing advances `BRANCH_NAME` onto the session branch, and the push path
+> runs at _create_ time, before the agent starts. Two resolutions are open, and
+> the choice spans the CLI, the daemon and the REST surface:
+>
+> 1. **Delivery-on-completion** (proposed): the session's terminal transition
+>    fast-forwards `BRANCH_NAME`, and push moves to that point. This matches
+>    what a caller typing a branch name expects and keeps one contract for both
+>    local and remote execution.
+> 2. **Session branch is the contract**: `BRANCH_NAME` becomes a base selector
+>    only, the session branch is surfaced in the CLI output and the REST
+>    payload, and `--push-to-remote` publishes that instead. Honest, but it
+>    makes the caller learn a name they did not choose.
+>
+> Until this is settled, `--push-to-remote` is unreliable for `ah task create`.
+
+##### Workspace allocation
+
+Creating a task allocates **exactly one** workspace.
+
+Determining _which_ provider and working-copy mode a task will use is a
+**query**, answered from capability detection. It must not allocate: no
+worktree, no snapshot, no mount, no daemon start, and no mutation of process
+environment. Planning that allocates is indistinguishable from a leak, because
+the caller holds no handle with which to release what it never asked for.
+
+This follows the resource discipline in
+[Task-Resource-Management](Task-Resource-Management.milestones.org): a durable
+cleanup obligation is recorded **before** a resource is allocated. A resource
+allocated by a planning step has no obligation recorded against it and is
+therefore impossible to reclaim by construction.
+
+`--fs-snapshots disable` resolves to in-place mode and keeps the caller's own
+working copy — the single case in which no workspace is allocated at all.
+
 #### ah ssh / ah winrm (SSH Remote Sessions)
 
 ```text
@@ -359,7 +439,7 @@ ah ssh <user@host[:port]> \
        [--key <PATH> | --password | --agent-auth] \
        [--os <linux|macos|windows>] \
        [--workdir <PATH>] \
-       [--agentfs | --sandbox <PROFILE>] \
+       [--agentharborfs | --sandbox <PROFILE>] \
        [--starting-point <MODE|ID> | --from-snapshot <ID>] \
        --agent <AGENT> -- "<TASK>"
 
@@ -383,21 +463,21 @@ in M6.
 the remote's real filesystem under `--workdir` (default: the remote login
 directory). No overlay, no workspace population.
 
-| Flag                            | Meaning                                                                                                         |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                |
-| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                    |
-| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                      |
-| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                       |
-| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                |
-| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                |
-| `--agentfs`                     | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
-| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                     |
-| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentFS/sandbox mode. |
-| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                 |
+| Flag                            | Meaning                                                                                                               |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                      |
+| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                          |
+| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                            |
+| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                             |
+| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                      |
+| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                      |
+| `--agentharborfs`               | Mode knob: select the AgentHarborFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
+| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                           |
+| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentHarborFS/sandbox mode. |
+| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                       |
 
-**Mode knobs (off by default).** `--agentfs` runs the remote daemon with the
-AgentFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
+**Mode knobs (off by default).** `--agentharborfs` runs the remote daemon with the
+AgentHarborFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
 mutually exclusive. NOTE: `--sandbox` currently enables the overlay backend and
 records the requested profile, but **applying the platform sandbox profile on the
 remote is not yet implemented** — the session runs in overlay mode without the
@@ -408,11 +488,11 @@ a later milestone.
 administration commands, and default in-place mode is not a managed dirty
 starting point. With no selector, in-place mode means "use the existing remote
 workdir." Supplying `--starting-point auto|clean|dirty|ID` or `--from-snapshot
-ID` in in-place mode is rejected with a typed error. In remote `--agentfs` or
+ID` in in-place mode is rejected with a typed error. In remote `--agentharborfs` or
 `--sandbox` mode, omitting a selector is accepted and recorded as an overlay
 session with no managed starting point; explicit selectors are currently
 deferred with a typed unsupported error that tells the user to omit the selector
-or use local/VM/devcontainer managed starting points until remote AgentFS
+or use local/VM/devcontainer managed starting points until remote AgentHarborFS
 provider support is wired.
 
 #### ah task --remote (alias)
@@ -505,14 +585,19 @@ remote commands.
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message <TEXT> [--as <PARTICIPANT>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message-file <FILE> [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
 `show` has alias `get`, and `logs` has alias `tail`. If neither prompt input
 flag is supplied, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+`--operation-id <ID>` supplies the stable durable operation identifier returned
+by the prompt API. Reusing it with the exact same prompt and attribution safely
+reports the existing delivery state; reusing it with any changed payload is a
+conflict.
 
 `--as <PARTICIPANT>` (alias `--on-behalf-of <USER>`) attributes the delivered
 message to a specific [participant](Multi-Participant-Sessions.md) — e.g. a bridge
@@ -760,7 +845,7 @@ ah snapshot diff <SNAPSHOT_ID> <AGAINST_SNAPSHOT_ID> [--remote-server <URL>]
 `ah branch` is the **provider-agnostic** entry point for creating, inspecting,
 and reclaiming isolated branches/workspaces. `create` provisions an isolated
 working copy (using **any** snapshot provider — ZFS, Btrfs, Git worktrees,
-AgentFS, …) and reports where the agent should run plus how to reclaim it
+AgentHarborFS, …) and reports where the agent should run plus how to reclaim it
 later; `list`/`show`/`diff`/`file`/`delete` inspect and manage existing
 branches. It works locally (against the local state DB and the selected
 snapshot provider) and, when `--remote-server` is given, against a server's
@@ -775,7 +860,7 @@ machine-readable output.
 
 ```text
 ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
-                 [--fs-snapshots <auto|git|zfs|btrfs|agentfs|agentfs-fuse|agentfs-fskit|disable>]
+                 [--fs-snapshots <auto|git|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-fskit|disable>]
                  [--working-copy <auto|cow-overlay|worktree|in-place>]
                  [--cwd <PATH>] [--task-id <ID>] [--exec <CMD>...]
                  [--session <SESSION_ID>] [--remote-server <URL>] [--json]
@@ -1036,16 +1121,16 @@ must include a note and are not treated as implemented mappings.
 | planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18                       |
 | planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18                        |
 | planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18                         |
-| implemented | GET /api/v1/agentfs/blobs/{algorithm}/{hash}            | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
-| implemented | GET /api/v1/agentfs/branches/{id}/manifest              | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/manifest             | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
-| implemented | GET /api/v1/agentfs/branches/{id}/ahr                   | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
-| implemented | GET /api/v1/agentfs/snapshots/{id}/ahr                  | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
-| implemented | GET /api/v1/agentfs/branches/{id}/status                | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
-| implemented | POST /api/v1/agentfs/imports                            | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
-| implemented | POST /api/v1/agentfs/imports/ahr                        | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
-| implemented | DELETE /api/v1/agentfs/imports/{id}                     | none                                                                        | Removes local import mount and releases CAS pins                                           |
-| implemented | POST /api/v1/agentfs/branches/{id}/prefetch             | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
+| implemented | GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}      | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/manifest        | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/manifest       | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/ahr             | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/ahr            | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/status          | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
+| implemented | POST /api/v1/agentharborfs/imports                      | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
+| implemented | POST /api/v1/agentharborfs/imports/ahr                  | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
+| implemented | DELETE /api/v1/agentharborfs/imports/{id}               | none                                                                        | Removes local import mount and releases CAS pins                                           |
+| implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch       | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
 | implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
 | implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
@@ -1081,7 +1166,7 @@ must include a note and are not treated as implemented mappings.
 | implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                                 |
 | implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                                 |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
-| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
+| planned     | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 | planned     | POST /api/v1/scheduled-tasks                            | ah task --schedule <SPEC>                                                   | Creates a ScheduledTask record; see Scheduled-Tasks.md                                     |
@@ -1180,7 +1265,7 @@ Notes:
   [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 - Alias: `--crate-metadata-commits` is accepted as a synonym for `--create-metadata-commits` for convenience.
 - Workspace selection flows through `prepare_workspace_with_fallback`, persisting the chosen provider and working-copy mode alongside session metadata. Cloud agents and any browser-automation flags (including `--browser-profile`, `--workspace`, and `--codex-workspace`) are disabled for this release and will return a clear error.
-- Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided.
+- Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided. This flag's vocabulary is `pr|branch|patch` and nothing else: it decides how a **finished** task's result is handed back. The refinement campaigns spell their own `--delivery` `commit|no-commit|branch|pr`, because a per-round checkpoint inside a running campaign is a different decision — see [`ah spec`](#ah-spec-specification-lifecycle). Same flag name, disjoint value sets, on purpose.
 - Notifications default to `yes` and propagate to spawned task managers. `--follow` triggers a monitoring hand-off (TUI/WebUI per `ui` config) focused on the newly created session.
 
 ##### Multiple Agent Support
@@ -1378,7 +1463,7 @@ flowchart TD
     %% In-place: snapshots may still be enabled
     wc_in_place -->|Yes| in_place_snapshots_disabled{fs_snapshots == disable?}
     in_place_snapshots_disabled -->|Yes| run_in_place_no_snaps["Run in-place; snapshots disabled"]
-    in_place_snapshots_disabled -->|No| run_in_place_with_snaps["Run in-place; capture snapshots per provider (Git/ZFS/Btrfs/AgentFS)"]
+    in_place_snapshots_disabled -->|No| run_in_place_with_snaps["Run in-place; capture snapshots per provider (Git/ZFS/Btrfs/AgentHarborFS)"]
 
     %% Not in-place: workspace preparation may depend on snapshots
     wc_in_place -->|No| not_in_place_snaps_disabled{fs_snapshots == disable?}
@@ -1627,10 +1712,55 @@ SESSION IDENTIFIERS:
 #### ah session attach
 
 ```text
-ah session attach <SESSION_ID>
+ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
+                               [--backlog <screen|N|none>]
 
 DESCRIPTION
-  Attach to the terminal multiplexer started for this session.
+  Attach your terminal to a running session's live terminal, wherever that
+  session is running. Works like `tmux attach`: you see the real terminal
+  output, your keystrokes go to the session, and detaching leaves it running.
+
+  Locality is not something you have to know or state. `ah session attach`
+  resolves <SESSION_ID> in this order and uses whichever matches first:
+
+    1. A session on this machine        → attaches directly over the recorder's
+                                          local session socket (no network).
+    2. A session on any machine in your → the server you are signed in to
+       fleet                              mediates: it opens a terminal stream
+                                          over that executor's enrollment
+                                          channel and pipes it to you.
+    3. A share permalink / token         → `ah session join` semantics.
+
+  Case 2 requires a server (`ah login`, or `--remote-server`); the machine
+  running the session does NOT need a public address, an SSH daemon, or an open
+  inbound port. Its executor already holds an outbound connection to the
+  server, and the terminal stream rides that.
+
+BEHAVIOR
+  - On attach the current screen is repainted from the session's scrollback
+    before live output resumes, so you never land on a blank terminal.
+    `--backlog` selects how much: `screen` (default), a byte count, or `none`.
+  - Detaching (Ctrl-b d by default, or just closing the terminal) does not stop
+    the agent, does not end the session, and does not lose output — the session
+    keeps recording. Reattaching later replays and resumes.
+  - Several people may attach at once. Output fans out to everyone; keystrokes
+    from every read-write attachment interleave into the one terminal, exactly
+    as a shared tmux window behaves.
+  - The terminal is sized to the smallest attached client so nobody sees a
+    truncated screen; detaching may grow it back.
+  - `--read-only` attaches without the ability to send input. Read-only is
+    enforced on the machine running the session, not merely in your client.
+  - A dropped network connection detaches; it never kills the session.
+
+AUTHORIZATION
+  Read-write attachment requires the `executor.attach_terminal` permission,
+  which is deliberately distinct from `executor.read_logs` — reading a
+  recording is observation, typing into a live agent is control. See
+  Executor-Enrollment.md §3.4.1.
+
+SEE ALSO
+  `ah session join` — the same runtime reached through a share permalink or
+  capability token, for people outside your organization.
 ```
 
 #### ah session run
@@ -1787,8 +1917,10 @@ For copied files outside those directories, pass `--agent` or `--from`.
 
 Defaults: REST-backed `logs`, `pause`, `resume`, `cancel`, `files`, `diff`,
 and `snapshots` require an explicit `<SESSION_ID>`. Discover recent sessions
-with `ah session list --status running`; attach/run remain local multiplexer
-ideas unless implemented by a specific launcher.
+with `ah session list --status running`. `attach` resolves a session locally
+first and falls through to the fleet when a server is configured (see
+[`ah session attach`](#ah-session-attach)); `run` remains a local-namespace
+operation unless implemented by a specific launcher.
 
 Behavior:
 
@@ -1797,8 +1929,8 @@ Behavior:
 
 Remote sessions:
 
-- When a session runs on another machine (VM or remote host), the REST service returns SSH connection details. `ah attach` uses these to open a remote multiplexer session (e.g., `ssh -t host tmux attach -t <name>`), or zellij/screen equivalents.
-- Connectivity when hosts lack public IPs: SSH over HTTP CONNECT via access points, with optional client‑side relay in hybrid fleets. See [Multi‑OS Testing](Multi-OS-Testing.md) and [Can SSH work over HTTPS?](../Research/Can-SSH-work-over-HTTPS.md).
+- When a session runs on another machine (VM or remote host), `ah session attach` does **not** shell out to SSH. The server mediates: it opens a terminal stream over the target executor's existing enrollment channel (`AttachSessionTerminal`, [Executor-Enrollment.md §6.3](Executor-Enrollment.md#63-service-definition-pattern)) and pipes it to the client over `WS /api/v1/sessions/{id}/terminal`. The remote host needs no public address, no inbound port, and no reachable `sshd` — it already dials out to the server. This is the same stream the WebUI's terminal panel consumes, so CLI and browser attachment cannot diverge.
+- SSH remains available for _shell_ access to an executor host (as opposed to attaching to a session's terminal) via HTTP CONNECT through the access point, with optional client‑side relay in hybrid fleets. See [Multi‑OS Testing](Multi-OS-Testing.md) and [Can SSH work over HTTPS?](../Research/Can-SSH-work-over-HTTPS.md).
 
 ### 5) Repositories and Projects
 
@@ -2271,7 +2403,7 @@ OPTIONS
 Behavior:
 
 - **Installation Self-Test** (`--self-test`): Runs quick verification that all installed components work correctly. This is ideal for verifying package installation. Tests include:
-  - Binary execution tests (ah, ah-fs-snapshots-daemon, agentfs-fuse, codex, codex-acp, claude-code-acp)
+  - Binary execution tests (ah, ah-fs-snapshots-daemon, agentharborfs-fuse, codex, codex-acp, claude-code-acp)
   - Node.js availability check for claude-code-acp
   - FUSE availability check (fusermount3)
   - Sandbox smoke test (verifies namespace creation and libseccomp work)
@@ -2722,9 +2854,52 @@ ah logout [--server <NAME|URL>] [--forget-device] [--wipe] [--all] [--json]
 
 DESCRIPTION
 
-`ah login` authenticates to the Agent Harbor platform, stores a local platform session, and prepares vault unlock/sync plumbing. It uses local-browser Authorization-Code + PKCE when available unless `--device-code` is specified; otherwise it falls back to device flow.
+`ah login` is how you connect this machine to a central Agent Harbor control
+plane — by default the hosted one at `https://agent-harbor.com`, or any
+self-hosted `ah server` via `--server`. It authenticates to the platform,
+stores a local platform session, and prepares vault unlock/sync plumbing. It
+uses local-browser Authorization-Code + PKCE when available unless
+`--device-code` is specified; otherwise it falls back to device flow.
 
-`ah logout` revokes the local platform session and locks the local vault. `--all` attempts best-effort remote sign-out, `--wipe` deletes local synced ciphertext objects, and `--forget-device` is currently a scaffold for platform device de-enrollment.
+**What logging in gets you.** The session is not only a credential store — it
+is what turns a single machine into a fleet:
+
+- **This machine joins your fleet automatically.** There is no enrollment step
+  to run and no bootstrap token to paste: the per-user daemon notices the new
+  platform session and enrolls the host as an owner-scoped executor for as long
+  as it runs (see
+  [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
+  `ah login` pokes the running daemon so this takes effect immediately, and
+  spawns one if none is running.
+- **Remote control of the whole fleet from one WebUI.** Every machine you sign
+  in from appears in the same dashboard; tasks you start there are placed on
+  whichever machine can run them.
+- **Attach to any session from any terminal.** `ah session attach` works across
+  machines once a server mediates — see
+  [`ah session attach`](#ah-session-attach).
+- **A fleet-wide tray icon.** The menu-bar indicator switches from "agents on
+  this laptop" to "agents I am running anywhere"
+  ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Fleet scope_).
+- **Credential sync**, as specified in
+  [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md).
+
+`--no-sync` stops after authentication (no vault enrollment). It does **not**
+disable fleet enrollment; use `ah enroll pause <name>` for that, or stay signed
+out. If the tenant's policy does not grant `executor.self_enroll`, login
+succeeds and reports that this machine cannot join the fleet — you can still
+reach the fleet's other machines.
+
+Signing in is optional. Every Agent Harbor feature that does not inherently
+require a second machine works fully signed out, and onboarding's sign-in step
+is skippable.
+
+`ah logout` revokes the local platform session and locks the local vault. It
+also tears down the automatic enrollment for that server and wipes its identity
+material, so the machine leaves the fleet; operator-installed enrollments
+(`ah enroll install`) on the same host are untouched. `--all` attempts
+best-effort remote sign-out, `--wipe` deletes local synced ciphertext objects,
+and `--forget-device` is currently a scaffold for platform device
+de-enrollment.
 
 #### ah desktop
 
@@ -3426,6 +3601,9 @@ OPTIONS (refine / consolidate)
   --until-converged     Run to the convergence (completeness) gate (default)
   --rounds <N>          Cap the number of rounds instead
   --sandbox / --working-copy  Standard workspace isolation (see `ah implement`)
+  --delivery <commit|no-commit|branch|pr>  Per-round checkpoint policy; the
+                        campaign vocabulary, identical to `ah spec refine`'s
+  --delivery-branch-suffix <SUFFIX>  Disambiguate concurrent branch campaigns
 
 SHARED
   --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
@@ -3502,10 +3680,14 @@ INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
                started from the CLI and one resumed by a loop refine the same
                units under the same names.
   record-round Append one round to the durable ledger. The ONLY writer of that
-               format; it re-derives `:convergence_verdict:` from the four-signal
-               gate, so what a caller supplies is the round's SIGNALS, never its
-               verdict. Supplying false signals by hand is the same as editing
-               the ledger file by hand, which the format has always permitted.
+               format; it re-derives `:convergence_verdict:` from the gate, so
+               what a caller supplies is the round's SIGNALS, never its verdict.
+               Each property's meaning is normative in Spec-Writing.md
+               "The round record" — notably `:reviewers:`, which is the reviewers
+               whose verdicts the round could READ, clean or dirty alike, and
+               never the ones that merely agreed. Supplying false signals by hand
+               is the same as editing the ledger file by hand, which the format
+               has always permitted.
   checkpoint   Commit one round's applied edits per `--delivery`, including the
                `no-commit` sentinel.
 
@@ -3541,6 +3723,22 @@ OPTIONS (refine / consolidate)
   --rounds <N>               Cap the number of rounds instead
   --sandbox / --working-copy Standard workspace isolation (see `ah implement`);
                              the loop is isolation-agnostic (worktree optional)
+  --delivery <commit|no-commit|branch|pr>
+                             How each round's applied edits reach you (default:
+                             commit). `commit` commits the round on the current
+                             branch; `no-commit` leaves the edits uncommitted in
+                             the working copy for review and records the
+                             `(no-commit)` sentinel as the round's
+                             `:checkpoint_commit:`; `branch` commits each round
+                             on `spec-refine/<project>`; `pr` does `branch` and
+                             then prepares a pull request (best-effort `gh`,
+                             degrading to `branch` when `gh` is absent).
+                             Orthogonal to `--working-copy`, which governs where
+                             the campaign RUNS rather than how its edits arrive.
+  --delivery-branch-suffix <SUFFIX>
+                             Disambiguate concurrent `--delivery branch|pr`
+                             campaigns: the branch becomes
+                             `spec-refine/<project>-<suffix>`.
 
 OUTPUT FILES
   specs/Public/<Project>/*.md                 Generated / refined spec suite
@@ -3553,6 +3751,19 @@ CONFIGURATION
   output-dir = "specs/Public/"
   # Subsystems are named bundles — see [bundles.*] and `ah bundle`.
 ```
+
+> **This `--delivery` is not [`ah task`'s](#ah-task).**
+> The flag names collide; the vocabularies are disjoint and stay that way. A
+> refinement campaign's `--delivery` is a **per-round checkpoint policy inside a
+> campaign that is still running** — it answers "where do the edits round 3 just
+> applied end up?" A task's `--delivery` is a **hand-off policy for a finished
+> result** — it answers "how do I receive the work?" Neither value set means
+> anything in the other's position: a campaign cannot deliver round 3 as a
+> `patch` and then continue, and a task whose whole product is the deliverable
+> has nothing to leave `no-commit`. `branch` and `pr` appear in both and mean
+> what they say in each, which is why the collision is easy to miss and worth
+> stating. `ah plan refine` and `ah research refine` are refinement campaigns and
+> take the campaign vocabulary.
 
 ```bash
 # Generate specs from scratch (shortcut for `ah spec new`)
@@ -3608,6 +3819,11 @@ OPTIONS (refine)
   --until-converged          Run to the coherence gate (default)
   --rounds <N>               Cap the number of rounds instead
   --sandbox / --working-copy Standard workspace isolation (see `ah implement`)
+  --delivery <commit|no-commit|branch|pr>
+                             Per-round checkpoint policy; the campaign
+                             vocabulary, identical to `ah spec refine`'s
+  --delivery-branch-suffix <SUFFIX>
+                             Disambiguate concurrent branch campaigns
 
   # `--iterations {1|auto|N}` is a backward-compatible shorthand spanning new+refine:
   #   1    == `new` only, no refine pass         (equivalent to `--loop rigid`, draft-only)
@@ -3758,11 +3974,21 @@ OPTIONS
                         `auto|cow-overlay|worktree|in-place` (the legacy alias
                         `isolated` decodes to `auto`). Mapped to the loop driver's
                         `--working-copy-mode`. (default: in-place)
-  --timeout <MS>        Per-session timeout in milliseconds, threaded to the loop
-                        driver's `--timeout`. The driver's own default is 10
-                        minutes, which is far too short for real milestone work, so
-                        `ah implement` defaults this to 2 hours.
-                        (default: 7200000)
+  --timeout <MS>        Optional per-session wall-clock deadline in milliseconds
+                        (integer 1..2147483647).
+                        Omit it for the default unbounded behavior: implementation,
+                        coordination, reviewer, supervisor, heartbeat, and
+                        program-authoring sessions wait for terminal lifecycle
+                        state, cancellation, or process/transport failure, with no
+                        deadline timer. An explicit deadline cancels a session that
+                        is still active when it expires. Session-based rigid, smart,
+                        and program loops support this option; agentic mode rejects
+                        it because its live supervisor is governed by process
+                        liveness and the relaunch watchdog instead. The retained
+                        native loop-driver path also honors an explicit value. In
+                        curated-backlog direct-agent mode, expiry terminates the
+                        child as an iteration cap so the outer restart can resume
+                        from the work already produced.
   --max-retries <N>     Max implement->review iterations per milestone before the
                         loop gives up on it. Threaded to the loop driver's
                         `--max-iterations`. NO CLI DEFAULT: when omitted, the loop
@@ -4269,6 +4495,79 @@ NOTE: Legacy ACP transport flags (`--acp-uds`, `--acp-ws`) that
 historically appeared on `ah server` directly are preserved on the
 access-point handler; see `ah server start` above.
 
+#### ah daemon autostart / ah daemon remote-tasks
+
+```text
+ah daemon autostart    <enable|disable|status> [--json]
+ah daemon remote-tasks <enable|disable|status> [--json]
+
+DESCRIPTION
+  The two user-facing switches for how Agent Harbor runs on this computer.
+  Onboarding presents both as checkboxes, on by default; these commands are the
+  contract the wizard and the GUI settings call, and the way to change either
+  afterwards.
+
+  Neither command installs software. Service artifacts are laid down once by
+  the installer or the OS package, with the privileges that step already has
+  (see Packaging.md). These commands activate *modes* of already-installed
+  software: `autostart` writes a per-user login registration, `remote-tasks`
+  writes a config key and reconciles a data row. Neither prompts for a
+  password. The full mode model — including the modes onboarding does not ask
+  about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
+  §"Resident modes".
+
+ah daemon autostart
+  "Start Agent Harbor automatically when this computer starts."
+
+  Activates the per-user login registration so the daemon, and the Tier-1
+  launcher and tray it hosts, come up without the user asking. With it off,
+  every `ah` command still spawns the daemon on demand — that is the floor, not
+  a degraded mode.
+
+  Registration per platform, through the same three backends
+  `crates/ah-tier1/src/autostart.rs` already implements:
+    macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
+    Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
+    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+
+  On Linux with user lingering disabled the command reports that Agent Harbor
+  will start at login rather than at boot and prints the `loginctl enable-linger`
+  command; it never runs it, because lingering is a system-level policy change.
+
+ah daemon remote-tasks
+  "Let me start tasks on this computer from anywhere."
+
+  Controls whether the daemon keeps an automatic executor enrollment live with
+  the server you are signed in to, so agent sessions can be started here from
+  the web dashboard or another machine (Executor-Enrollment.md §2.4). Sets
+  `daemon.accept-remote-tasks` and pokes the running daemon to reconcile
+  immediately.
+
+  Turning it off does NOT make the machine local-only: the platform session,
+  credential sync, the fleet view, and `ah session attach` to sessions on other
+  machines all keep working. This machine simply contributes no capacity. It
+  does not affect `ah enroll install` rows, which stay operator-managed.
+
+  `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
+  live enrollment state when there is one.
+
+SHARED NOTES
+  - No privilege escalation, ever. A platform with no non-elevating per-user
+    mechanism reports `unsupported` for `autostart`; `enable` then fails with
+    that reason rather than escalating.
+  - `enable` is idempotent and self-healing: a registration pointing at a stale
+    binary path (after an upgrade or a new Nix generation) is rewritten in
+    place on the next `enable` or daemon start.
+  - `status` reports what the platform supervisor and the daemon actually say,
+    not what AH last wrote — a registration removed behind AH's back reads
+    `disabled`, and a build whose package ships no resident unit reads
+    `unmanaged`.
+  - Both off is a supported configuration. Nothing in the product treats it as
+    an error state to nag about.
+  - `autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start
+    the daemon at login and still let it idle out.
+```
+
 #### ah server enrollment-agent
 
 ```text
@@ -4351,8 +4650,18 @@ bootstrap` target differ. The plist's `ProgramArguments` invoke
 ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
 
 DESCRIPTION
-  User-facing management of the per-host enrollment-daemon's enrollment
-  registry. All mutating subcommands write
+  Management of the per-host enrollment-daemon's enrollment registry.
+
+  NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
+  Signing in with `ah login` enrolls this host automatically for as long as the
+  daemon runs, and `ah daemon autostart enable` is the whole of the "keep it
+  enrolled across reboots" decision (Executor-Enrollment.md §2.4). `ah enroll`
+  is for the cases automatic enrollment deliberately does not cover: a shared
+  build machine or cloud VM administered on someone else's behalf, a host
+  enrolled with a server nobody is interactively signed in to, an air-gapped
+  deployment, or a machine whose enrollment must outlive any user session.
+
+  All mutating subcommands write
   `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
   and signal the running daemon over its control socket so it
   hot-reloads its connection pool. Reading subcommands prefer the live
@@ -4375,8 +4684,19 @@ SUBCOMMANDS
                        Add or update an enrollment row. Idempotent keyed by
                        --name (defaults to the URL host).
 
-  list                 Print one row per enrollment with state + remote-server.
-  status [<NAME>]      Detailed status for one or all enrollments.
+                       Running `install` against a server that already has an
+                       automatic (`source=auto`) row PROMOTES that row to
+                       `source=operator` in place, keeping its existing SVID,
+                       so the enrollment stops being daemon-managed.
+
+  list                 Print one row per enrollment with state, remote-server,
+                       and source (`auto` = daemon-managed, created by
+                       `ah login`; `operator` = created by `ah enroll install`).
+  status [<NAME>]      Detailed status for one or all enrollments, including
+                       the reason an automatic enrollment is not connected
+                       (offline, expired login, permission denied).
+  share --team <ID>    Widen an owner-scoped automatic enrollment so the named
+                       team's sessions may be placed on this machine.
   pause <NAME>         Pause an enrollment — keep config, disconnect.
   resume <NAME>        Resume a paused enrollment.
   set-default <NAME>   Mark which enrollment local sessions use by default.
@@ -4612,11 +4932,11 @@ OPTIONS
   --blacklist <PATH>...             Always denied: reads and writes both fail with access-denied
   --env <KEY=VALUE>...              Inject environment variables (policy filtered)
   --timeout <DURATION>              Auto-terminate sandbox after wall-clock timeout
-  --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>
                                     Filesystem snapshot provider (default: auto)
   --overlay-materialization <lazy|eager>
-                                    When to copy files from base layer to AgentFS overlay (default: lazy)
-  --agentfs-socket <PATH>           Use an existing AgentFS daemon socket
+                                    When to copy files from base layer to AgentHarborFS overlay (default: lazy)
+  --agentharborfs-socket <PATH>           Use an existing AgentHarborFS daemon socket
 ```
 
 BEHAVIOR:
@@ -4656,7 +4976,7 @@ This command enables safe experimentation with agent workflows while preserving 
 
 **Filesystem Path Classes:**
 
-`--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
+`--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentHarborFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
 
 | Class                     | Source                                                                                                                                         | Read                           | Write                                | Persists past teardown |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------ | ---------------------- |
@@ -4667,7 +4987,7 @@ This command enables safe experimentation with agent workflows while preserving 
 | **Blacklisted**           | `--blacklist <PATH>` + per-platform sensitive defaults (`~/.ssh`, `~/.gnupg`, `~/.aws`, gcloud, `~/.kube`, `~/.netrc`, `~/.password-store`, …) | denied                         | denied                               | n/a                    |
 | **Default-deny**          | when default-outside-policy = `deny`                                                                                                           | denied                         | denied                               | n/a                    |
 
-Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentFS-Per-process-FS-mounts.md](AgentFS/AgentFS-Per-process-FS-mounts.md).
+Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentHarborFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentHarborFS-Per-process-FS-mounts.md](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md).
 
 Example:
 
@@ -4677,7 +4997,7 @@ Example:
 #   - carve out a persistent build-output dir on D:
 #   - deny access to a sensitive secrets dir even though it's under home
 ah agent sandbox \
-  --fs-snapshots agentfs \
+  --fs-snapshots agentharborfs \
   --overlay ~/.cargo \
   --mount-rw D:/persistent-build-out \
   --blacklist ~/Documents/secrets \
@@ -4810,7 +5130,7 @@ OPTIONS
   --repo <PATH>                 Repository path (auto-detected if omitted)
   --working-copy <auto|cow-overlay|worktree|in-place>
                                  Working copy mode for isolation (default: auto)
-  --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>
                                  Filesystem snapshot provider (default: auto)
   --sandbox <local|devcontainer|vm|disabled>
                                  Sandbox profile to use (default: local)
@@ -5263,6 +5583,20 @@ BEHAVIOR
   without requiring a live agent login. For Grok Build, `ah agent models
   --agent grok` returns the catalog models `grok-build` (default) and
   `grok-composer-2.5-fast`.
+
+  The listing is NOT authoritative for account entitlement. Determinism and
+  working without a live login are the point of the catalog, and the ACP probe
+  reports what the ACP adapter advertises — neither is a query against the
+  vendor backend for the credential in use. Consequently:
+
+    - A listed model may be unavailable to the account actually in use.
+    - An unlisted model may be perfectly valid and is NOT rejected: `--model`
+      is passed through to the agent verbatim, and the agent (or its vendor
+      backend) is the authority on whether it resolves.
+
+  Treat the output as a discovery aid, not an allow-list. To confirm what a
+  given credential can reach, consult the agent's own account-scoped model
+  listing.
 ```
 
 #### ah agent workspace prepare
@@ -5550,9 +5884,9 @@ to avoid that reserved-word dispatch.
 Snapshot-carrying export modes:
 
 - `--include-snapshot=none` preserves the default non-snapshot export behavior.
-- `--include-snapshot=slim` writes AgentFS `SNAPSHOT_MANIFEST`,
+- `--include-snapshot=slim` writes AgentHarborFS `SNAPSHOT_MANIFEST`,
   `SNAPSHOT_BLOB`, and `SNAPSHOT_INDEX` AHR records for the selected/latest
-  session AgentFS branch or snapshot. Slim mode carries only VCS-tracked dirty
+  session AgentHarborFS branch or snapshot. Slim mode carries only VCS-tracked dirty
   or modified blobs after `.gitignore` and generated/cache exclusions
   (`target/`, `node_modules/`, `.cache/`, `__pycache__/`, etc.). The manifest
   still exposes omitted paths; reads of omitted blobs after import report a
@@ -5565,7 +5899,7 @@ Snapshot-carrying export modes:
   workspace payload in memory before writing.
 
 `record import` uploads an AHR to the local/remote daemon and returns the
-read-only AgentFS import mount path. Snapshot-carrying imports consult the
+read-only AgentHarborFS import mount path. Snapshot-carrying imports consult the
 embedded `SNAPSHOT_INDEX` to load carried blobs by hash and expose index
 evidence through imported branch status.
 
@@ -5748,8 +6082,8 @@ NOTES
 > **`ah branch` vs `ah agent branch`.** [`ah branch`](#ah-branch) is the
 > provider-agnostic, script-first surface for provisioning and managing branches
 > across **any** snapshot provider (and, with `--remote-server`, on a server) —
-> prefer it for task-manager/automation use and for non-AgentFS providers.
-> `ah agent branch` is the interactive, **AgentFS-specific** convenience that
+> prefer it for task-manager/automation use and for non-AgentHarborFS providers.
+> `ah agent branch` is the interactive, **AgentHarborFS-specific** convenience that
 > _enters_ a branch shell by default and is tuned for hands-on local use. Both
 > create branches through the same resource-intent ledger, both honor the
 > `[branch]` lifecycle hooks, and both stack with `ah agent sandbox`.
@@ -5758,7 +6092,7 @@ NOTES
 ah agent branch [SUBCOMMAND] [OPTIONS]
 
 DESCRIPTION
-  Interactive branch management for AgentFS filesystem branches. Creates,
+  Interactive branch management for AgentHarborFS filesystem branches. Creates,
   enters, lists, and deletes branches. When invoked without a subcommand,
   opens an interactive fuzzy selector to choose and enter an existing branch.
 
@@ -5774,7 +6108,7 @@ SUBCOMMANDS
   delete    Delete a branch and reclaim its storage
 
 GLOBAL OPTIONS
-  --mount <PATH>     AgentFS mount point (default: $XDG_RUNTIME_DIR/agentfs)
+  --mount <PATH>     AgentHarborFS mount point (default: $XDG_RUNTIME_DIR/agentharborfs)
 ```
 
 ##### ah agent branch create
@@ -5783,7 +6117,7 @@ GLOBAL OPTIONS
 ah agent branch create [SNAPSHOT_ID] [OPTIONS]
 
 DESCRIPTION
-  Create a new AgentFS branch, optionally from a specific snapshot. If no
+  Create a new AgentHarborFS branch, optionally from a specific snapshot. If no
   snapshot ID is given, the most recent snapshot is used. By default, enters
   the branch by spawning the user's $SHELL.
 
@@ -5822,7 +6156,7 @@ Exit codes:
 ah agent branch enter [BRANCH] [--] [COMMAND...]
 
 DESCRIPTION
-  Enter an existing AgentFS branch. If no branch ID or name is given, opens
+  Enter an existing AgentHarborFS branch. If no branch ID or name is given, opens
   an interactive fuzzy selector. Spawns $SHELL by default, or the specified
   command. Sets the AH_BRANCH_ID environment variable in the spawned process
   for integration with `ah agent sandbox`.
@@ -5855,7 +6189,7 @@ Exit codes:
 ah agent branch list [OPTIONS]
 
 DESCRIPTION
-  List all active AgentFS branches.
+  List all active AgentHarborFS branches.
 
 OPTIONS
   --json                     Emit machine-readable JSON output
@@ -5870,7 +6204,7 @@ ah agent branch list --json
 
 Exit codes:
 
-- 0 success; non-zero on communication errors with the AgentFS daemon.
+- 0 success; non-zero on communication errors with the AgentHarborFS daemon.
 
 ##### ah agent branch delete
 
@@ -5878,7 +6212,7 @@ Exit codes:
 ah agent branch delete [BRANCH] [OPTIONS]
 
 DESCRIPTION
-  Delete an AgentFS branch and reclaim its storage. If no branch ID or name
+  Delete an AgentHarborFS branch and reclaim its storage. If no branch ID or name
   is given, opens an interactive fuzzy selector. Prompts for confirmation
   unless --yes is given.
 
@@ -5921,7 +6255,7 @@ Branches and sandboxes are designed to be stackable. The recommended workflow is
 
 The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
 
-- Filesystem (AgentFS) snapshot/branch utilities:
+- Filesystem (AgentHarborFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.
   - `ah agent fs snapshot [--recorder-socket <PATH>]` — Create a snapshot of the enclosing repository session.
 
@@ -6270,16 +6604,47 @@ ARGUMENTS
 
 OPTIONS
   --recipe                Print only the recipe TOML embedded in the
-                          image.
+                          image's immutable provenance. Fails when the
+                          selected image predates recipe provenance.
   --cache-key             Print only the cache key.
+  --json                  Emit a versioned JSON object. Applies to the
+                          normal view and either projection.
+
+  --recipe and --cache-key are mutually exclusive.
 
 OUTPUT
-  image:   <name>
-  backend: <orchestrator-id>
-  digest:  <sha256>
+  The normal human view prints the image, owning backend, integrity
+  digest, validated catalog artifact identity, layer, recipe/cache/source
+  provenance, execution target, and complete Layer-4 -> Layer-3 ->
+  Layer-2 base lineage. An image that is not managed by the local
+  starting-point catalog still prints its backend and digest, followed by
+  an explicit "metadata: unavailable" line.
 
-  or "image '<name>' not found in any orchestrator's image store" when
-  no backend knows the image.
+  --recipe prints the exact persisted TOML bytes in human mode.
+  --cache-key prints the cache key followed by a newline in human mode.
+
+  JSON output always has schema_version, found, and image. The normal
+  found=true document also has backend, digest, metadata_source,
+  artifact (nullable), and base_lineage. Projection documents add
+  projection plus recipe_toml or cache_key. A missing image is a
+  successful found=false JSON document with null backend/digest/artifact
+  and an empty base_lineage.
+
+  The command validates the selected catalog artifact's canonical
+  identity, indexed fields, layer/type continuity, and every persisted
+  parent before rendering provenance. An ambiguous or duplicate provider
+  reference, malformed/missing lineage, backend read error, or unavailable
+  required digest is an error; these conditions are never reported as image
+  absence. File-backed VM providers may hash the complete image to produce
+  the integrity digest, so inspection cost is proportional to image size and
+  hashing failures are fatal. Current local VM/devcontainer builds persist
+  verbatim validated recipe TOML, capped at 1 MiB, in immutable catalog
+  metadata. AH never substitutes resolved host secret values into these
+  bytes, but all user-authored literals are retained and must not contain
+  secrets. Normal output does not include recipe TOML; only the explicit
+  --recipe projection returns it.
+  Reading provider-native metadata directly from images before falling
+  back to this catalog remains tracked by SC4.
 ```
 
 #### ah vm shell (SC4)
@@ -6647,6 +7012,12 @@ DESCRIPTION
 OPTIONS
   --fix                      Auto-fix issues where possible (passed to sub-linters)
   --check-tests              Only validate test name references (milestone files)
+  --check-paths              Additionally verify that every Key Source Files path
+                             exists (milestone files). Opt-in for the same reason
+                             as `--check-tests`: the pre-commit hook runs plain
+                             `ah lint`, which validates structure and vocabulary
+                             only, so a path check that walks the tree stays off
+                             the commit path and runs where it is asked for.
   --status-gate              Run ONLY the evidence-derived milestone status gate:
                              fail when a milestone whose `:status:` is `completed`
                              has any linked verification test that is not passing.
@@ -6700,7 +7071,7 @@ EXAMPLES:
 ah milestone create My-Feature
 
 # Create with custom location and milestone count
-ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
+ah milestone create --dir specs/Public/AgentHarborFS --milestones 5 Branch-Support
 ```
 
 ### 17) Manager Agent (`ah manager`)
@@ -7386,7 +7757,7 @@ EXAMPLES
 ### 24) System Configuration (`ah system`)
 
 Platform-level system configuration. These commands operate on the host
-operating system and the AgentFS FSKit extension; on non-macOS platforms
+operating system and the AgentHarborFS FSKit extension; on non-macOS platforms
 the FSKit-related subcommands return an error.
 
 #### ah system enable-extensions
@@ -7396,7 +7767,7 @@ ah system enable-extensions
 
 DESCRIPTION
   Enable platform-specific system extensions. On macOS 15.4+ this kicks
-  fskit_agent so it picks up the AgentFS FSKit extension installed in
+  fskit_agent so it picks up the AgentHarborFS FSKit extension installed in
   /Applications. Idempotent. On other platforms this is a no-op.
 
 EXIT CODES
@@ -7416,7 +7787,7 @@ DESCRIPTION
   out of kernel-offloaded I/O — without the marker, FSKit routes all I/O
   through `blockmapFile` into the DeviceAllocator, which defeats the
   in-memory backstore entirely. The marker bytes are defined by
-  `agentfs::modes::FSKIT_INMEMORY_BACKSTORE_MARKER` in Rust and the
+  `agentharborfs::modes::FSKIT_INMEMORY_BACKSTORE_MARKER` in Rust and the
   matching `inMemoryBackstoreMarker` constant in the Swift extension; the
   two MUST stay in sync.
 
@@ -7557,7 +7928,7 @@ Devcontainers:
 
 ### Runtime and Workspace Behavior
 
-- Snapshot selection (auto): ZFS → Btrfs → AgentFS → Git. See [FS-Snapshots-Overview](../Public/FS Snapshots/FS-Snapshots-Overview.md).
+- Snapshot selection (auto): ZFS → Btrfs → AgentHarborFS → Git. See [FS-Snapshots-Overview](../Public/FS Snapshots/FS-Snapshots-Overview.md).
 - In-place runs: `--working-copy in-place` (or `working-copy = "in-place"`) executes directly on the user’s working copy. Snapshots remain available when the selected provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). If `--fs-snapshots disable` is set, snapshots are off regardless of working-copy mode. The updated flow above reflects that `fs-snapshots` can still be enabled in in‑place mode.
 
 Commit step details:
@@ -7571,10 +7942,10 @@ Commit step details:
 
 Before spawning the agent process (local mode), AH writes to the local state DB:
 
-- provider (zfs|btrfs|agentfs|git|disable)
+- provider (zfs|btrfs|agentharborfs|git|disable)
 - working-copy (auto|cow-overlay|worktree|in-place) — resolved value
 - workspace_path (if prepared)
-- provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentFS, branch id; for ZFS/Btrfs, dataset/subvolume identifiers
+- provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentHarborFS, branch id; for ZFS/Btrfs, dataset/subvolume identifiers
 
 Subsequent FsSnapshots are appended to `fs_snapshots` with provider/ref/path/metadata.
 

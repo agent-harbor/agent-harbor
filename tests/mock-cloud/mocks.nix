@@ -15,7 +15,26 @@
 #
 # Build with: nix-build tests/mock-cloud/mocks.nix
 {
-  pkgs ? import <nixpkgs> { },
+  system ? builtins.currentSystem,
+  pkgs ?
+    let
+      # Resolve the repository's flake-locked nixpkgs without evaluating the
+      # root flake.  Evaluating the whole input graph here would unnecessarily
+      # touch product-only inputs (including the private platform source), while
+      # importing <nixpkgs> would make this CI fixture depend on ambient
+      # NIX_PATH state.
+      lock = builtins.fromJSON (builtins.readFile ../../flake.lock);
+      rootNixpkgsInput = lock.nodes.${lock.root}.inputs.nixpkgs;
+      nixpkgsNode =
+        if builtins.isList rootNixpkgsInput then
+          builtins.foldl' (
+            nodeName: inputName: lock.nodes.${nodeName}.inputs.${inputName}
+          ) lock.root rootNixpkgsInput
+        else
+          rootNixpkgsInput;
+      nixpkgsSource = builtins.fetchTree lock.nodes.${nixpkgsNode}.locked;
+    in
+    import nixpkgsSource { inherit system; },
 }:
 let
   motoEnv = pkgs.python3.withPackages (ps: [

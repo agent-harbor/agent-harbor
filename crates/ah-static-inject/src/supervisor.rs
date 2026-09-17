@@ -1843,6 +1843,9 @@ const SVC0_WORD: u32 = 0xD400_0001;
 /// `PTRACE_GET_SYSCALL_INFO` request (not exposed by every libc). Fills a
 /// `struct ptrace_syscall_info` whose leading `op` byte is
 /// `PTRACE_SYSCALL_INFO_ENTRY(1)` / `EXIT(2)` / `SECCOMP(3)` / `NONE(0)`.
+#[cfg(target_env = "musl")]
+const PTRACE_GET_SYSCALL_INFO: libc::c_int = 0x420e;
+#[cfg(not(target_env = "musl"))]
 const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
 
 /// `op` byte value marking a syscall-ENTRY stop.
@@ -1873,7 +1876,7 @@ fn syscall_is_entry(pid: Pid) -> Result<bool, StaticInjectError> {
     let mut info: PtraceSyscallInfo = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::ptrace(
-            PTRACE_GET_SYSCALL_INFO,
+            PTRACE_GET_SYSCALL_INFO as _,
             pid.as_raw(),
             std::mem::size_of::<PtraceSyscallInfo>() as *mut c_void,
             (&mut info as *mut PtraceSyscallInfo).cast::<c_void>(),

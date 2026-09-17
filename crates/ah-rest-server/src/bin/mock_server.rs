@@ -59,8 +59,44 @@ struct Args {
     no_default_scenarios: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Stack for the thread that drives the server future.
+///
+/// `#[tokio::main]` expands to `block_on` on the MAIN thread, so the whole
+/// server future's state machine lives on the main thread's stack. Windows
+/// gives that thread 1 MiB (the PE header default), against 8 MiB on a typical
+/// Linux, and the composed `MockServerDependencies` -> `Server::with_state` ->
+/// `run` future exceeds it: the binary died with
+///
+///     thread 'main' (55232) has overflowed its stack
+///
+/// before it could announce its port, which failed every WebUI Playwright E2E
+/// run with "mock server did not announce its port" -- a message that points at
+/// the harness rather than at the crash.
+///
+/// Driving the runtime from an explicitly-sized thread fixes it at the cause and
+/// is portable: on platforms whose default already suffices, this only makes the
+/// requirement explicit instead of implicit.
+const SERVER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn main() -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .name("mock-server-main".to_string())
+        .stack_size(SERVER_THREAD_STACK_BYTES)
+        .spawn(run_server)
+        .map_err(|error| anyhow::anyhow!("spawn mock server thread: {error}"))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("mock server thread panicked"))?
+}
+
+fn run_server() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| anyhow::anyhow!("build tokio runtime: {error}"))?
+        .block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     let args = Args::parse();
 
     // Initialize logging

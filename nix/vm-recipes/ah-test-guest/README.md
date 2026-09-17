@@ -36,7 +36,7 @@ package-selection and output/profile options because it owns the package scope
 and deterministic JUnit configuration:
 
 ```console
-just test-in-vm agentfs-fuse-host -- --features fuse \
+just test-in-vm agentharborfs-fuse-host -- --features fuse \
   --test cargo_like_concurrency_tests \
   -E 'test(negative_dentry_does_not_outlive_create)'
 ```
@@ -49,7 +49,7 @@ provisions:
 - **Rust toolchain** — `rustc`, `cargo`, `clippy`, `rustfmt`,
   `rust-analyzer`, `cargo-nextest`. AH's flake bring its own fenix-pinned
   toolchain at `nix develop` time; this is the bootstrap probe layer.
-- **Nim 2.x** — `nim2`, `nimble` for the AgentFS Nim bindings and the
+- **Nim 2.x** — `nim2`, `nimble` for the AgentHarborFS Nim bindings and the
   vm-harness library.
 - **pixi**, **just**, **mutagen**, **mutagen-compose** — the rest of the
   AH developer tooling triad referenced by `pixi.toml`, the AH `Justfile`,
@@ -102,10 +102,10 @@ consumer flake:
 
 ```nix
 {
-  inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
+  inputs.nixos-modules.url = "github:metacraft-labs/devops-modules";
 
   inputs.agent-harbor.url = "github:agent-harbor/agent-harbor";
-  inputs.nixos-modules.url = "github:metacraft-labs/nixos-modules";
+  inputs.nixos-modules.url = "github:metacraft-labs/devops-modules";
 
   outputs = { nixpkgs, agent-harbor, nixos-modules, ... }:
     let
@@ -205,7 +205,7 @@ guest, follow this update procedure:
    toolchains:
 
    ```
-   cd /Users/zahary/metacraft/nixos-modules
+   cd /path/to/devops-modules
    nix flake update nixpkgs-unstable
    nix build .#packages.aarch64-linux.nixos-ah-test-guest
    ```
@@ -342,7 +342,7 @@ exits non-zero on any toolchain installer failure, so the existence of
   invalidate the image on every AH commit — not worth it.
 
 - macFUSE on the _host_ is irrelevant to this guest: the guest uses
-  Linux `fuse3` inside, so AgentFS FUSE tests work without any
+  Linux `fuse3` inside, so AgentHarborFS FUSE tests work without any
   host-side kext.
 
 ## See also

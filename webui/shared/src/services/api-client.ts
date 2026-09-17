@@ -18,6 +18,7 @@ import type {
   LogsResponse,
   RepositoriesListResponse,
   RepositoryItem,
+  RepositoryBranchesResponse,
   AgentType,
   RuntimeType,
   ExecutorSummaryResponse,
@@ -127,11 +128,34 @@ export interface ApiClient {
   readonly getSessionLogs: (sessionId: string, tail?: number) => Effect.Effect<LogsResponse, Error>;
 
   /**
-   * Lists available repositories.
+   * Lists the repositories the service has indexed (`GET /api/v1/repos`).
    *
+   * `tenantId`/`projectId` mirror {@link listDrafts}: the scope is threaded as
+   * `org_id`/`project_id`, because an unscoped read returns the default
+   * tenant's repositories rather than the caller's.
+   *
+   * @param params - Optional tenant/project scope
    * @returns Effect that yields repositories list
    */
-  readonly listRepositories: () => Effect.Effect<RepositoriesListResponse, Error>;
+  readonly listRepositories: (params?: {
+    tenantId?: string;
+    projectId?: string;
+  }) => Effect.Effect<RepositoriesListResponse, Error>;
+
+  /**
+   * Lists a repository's branches (`GET /api/v1/repositories/{id}/branches`).
+   *
+   * Backs the branch selector's "Live autocomplete from git repository"
+   * (`specs/Public/WebUI-PRD.md` §"Branch Selector Details").
+   *
+   * @param repositoryId - Repository ID from {@link listRepositories}
+   * @param params - Optional tenant/project scope
+   * @returns Effect that yields the repository's branches
+   */
+  readonly listRepositoryBranches: (
+    repositoryId: string,
+    params?: { tenantId?: string; projectId?: string },
+  ) => Effect.Effect<RepositoryBranchesResponse, Error>;
 
   /**
    * Gets a specific repository by ID.
@@ -183,9 +207,15 @@ export interface ApiClient {
   /**
    * Lists all drafts.
    *
+   * @param params - Optional tenant/project scope, mirroring {@link listSessions}.
+   *   Omitting it reads the default tenant, which silently returns another
+   *   scope's drafts when the caller is operating inside one.
    * @returns Effect that yields object with items array of drafts
    */
-  readonly listDrafts: () => Effect.Effect<{ items: DraftTask[] }, Error>;
+  readonly listDrafts: (params?: {
+    tenantId?: string;
+    projectId?: string;
+  }) => Effect.Effect<{ items: DraftTask[] }, Error>;
 
   /**
    * Gets executor summary for dashboard badge.
@@ -499,9 +529,18 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    listRepositories: () =>
+    listRepositories: (params?: { tenantId?: string; projectId?: string }) =>
       Effect.tryPromise({
-        try: () => client.listRepositories(),
+        try: () => client.listRepositories(params),
+        catch: error => error as Error,
+      }),
+
+    listRepositoryBranches: (
+      repositoryId: string,
+      params?: { tenantId?: string; projectId?: string },
+    ) =>
+      Effect.tryPromise({
+        try: () => client.listRepositoryBranches(repositoryId, params),
         catch: error => error as Error,
       }),
 
@@ -541,9 +580,9 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    listDrafts: () =>
+    listDrafts: (params?: { tenantId?: string; projectId?: string }) =>
       Effect.tryPromise({
-        try: () => client.listDrafts(),
+        try: () => client.listDrafts(params),
         catch: error => error as Error,
       }),
 

@@ -34,8 +34,8 @@ can resume from durable state and later surface status dashboards off the same f
 
 *** Verification
 - test_name: refinement_ledger_bootstrap_created
-description: The durable refinement ledger exists in milestone-file format.
-status: pending
+  description: The durable refinement ledger exists in milestone-file format.
+  status: pending
 
 *** Implementation Details
 The generation pipeline completed and handed control to `ah spec refine`.
@@ -62,8 +62,8 @@ The generation pipeline completed and handed control to `ah spec refine`.
 
 *** Verification
 - test_name: refinement_rounds_recorded_full-suite
-description: Durable refinement ledger captures per-round review metrics for subsystem `full-suite`.
-status: pending
+  description: Durable refinement ledger captures per-round review metrics for subsystem `full-suite`.
+  status: pending
 
 *** Implementation Details
 Round history for subsystem `full-suite`.

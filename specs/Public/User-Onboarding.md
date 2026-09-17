@@ -14,7 +14,27 @@ User onboarding configures Agent Harbor for first-time use by:
 2. Configuring platform-specific components (daemon, FSKit extension on macOS)
 3. Setting up agent authentication and credentials
 4. Migrating browser credentials (AI service cookies) to the agent browser profile
-5. Persisting user preferences to configuration file
+5. **Connecting the machine to Agent Harbor** — signing in (or creating an
+   account) so this machine joins the user's fleet and becomes reachable from
+   the central WebUI
+6. **Choosing how Agent Harbor runs on this computer** — two checkboxes, both
+   on by default: whether it starts with the computer, and whether work can be
+   sent to it from anywhere
+7. Persisting user preferences to configuration file
+
+Steps 5 and 6 replace what used to be an explicit executor-enrollment ceremony.
+There is no "enroll this machine" step in onboarding and no bootstrap token to
+paste: once the user is signed in, the running daemon enrolls the host
+automatically.
+
+Note what step 6 is **not**: it does not install anything. Service artifacts are
+laid down by the installer and the OS package with the privileges that step
+already has ([Packaging.md](Packaging.md)); the wizard activates _modes_ of
+already-installed software, which is why neither checkbox costs a password
+prompt. See
+[Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)
+and [Auto-Daemonization.md](Auto-Daemonization.md) §_Automatic fleet
+enrollment_ and §_Resident modes_.
 
 Agent Harbor provides two onboarding experiences:
 
@@ -63,6 +83,15 @@ pub fn migrate_browser_cookies(source: &Path) -> Result<BrowserMigrationResult>;
 /// Check macOS LaunchDaemon installation status (macOS only)
 pub fn detect_daemon_status() -> Result<DaemonStatus>;
 
+/// Report whether a platform session exists and what fleet it connects to
+pub fn detect_platform_connection() -> Result<PlatformConnectionStatus>;
+
+/// Report the state and availability of every user-facing resident mode
+pub fn detect_modes() -> Result<ResidentModes>;
+
+/// Activate or deactivate one resident mode (never elevates)
+pub fn set_mode(mode: ResidentMode, enabled: bool) -> Result<ResidentModes>;
+
 /// Check FSKit extension activation status (macOS only)
 pub fn detect_fskit_extension() -> Result<FskitStatus>;
 ```
@@ -101,12 +130,64 @@ pub struct DaemonStatus {
 
 pub struct FskitStatus {
     pub activated: bool,           // System extension approved
-    pub extension_bundle_id: String, // com.agentharbor.AgentFSKitExtension
+    pub extension_bundle_id: String, // com.agentharbor.AgentHarborFSKitExtension
 }
 
 pub struct OnboardingConfig {
     pub multiplexer: Option<String>,  // TUI only
     pub agents: Vec<String>,          // Selected agent names
+    pub autostart: bool,              // Start Agent Harbor when the computer starts
+}
+
+pub struct PlatformConnectionStatus {
+    pub signed_in: bool,              // A platform session exists
+    pub server: String,               // Resolved server URL (default: agent-harbor.com)
+    pub account: Option<String>,      // Display name / email of the signed-in user
+    pub device_name: String,          // Human-readable name this machine advertises
+    pub enrollment: EnrollmentSummary,
+}
+
+pub struct EnrollmentSummary {
+    pub state: String,                // "connected" | "connecting" | "offline" | "denied" | "none"
+    pub executor_id: Option<String>,  // Assigned by the server once enrolled
+    pub fleet_size: Option<u32>,      // Machines currently in the user's fleet
+    pub error: Option<String>,        // Populated when state is "denied" / "offline"
+}
+
+/// The modes a user may switch on this computer. Onboarding asks about the
+/// first two; the rest are reachable from settings and the Tier-1 launcher.
+pub enum ResidentMode {
+    Autostart,          // "Start Agent Harbor automatically when this computer starts"
+    AcceptRemoteTasks,  // "Let me start tasks on this computer from anywhere"
+    QuickLaunchShortcuts,
+    AlwaysOnVoice,
+}
+
+pub struct ResidentModes {
+    pub autostart: ModeStatus,
+    pub accept_remote_tasks: ModeStatus,
+    pub quick_launch_shortcuts: ModeStatus,
+    pub always_on_voice: ModeStatus,
+}
+
+pub struct ModeStatus {
+    pub enabled: bool,
+    /// Why the mode cannot be switched right now, if it cannot. `None` means
+    /// available. Rendered as the disabled-state explanation, never as a
+    /// reason to hide the control.
+    pub unavailable_reason: Option<ModeUnavailable>,
+    /// For `Autostart`: the login registration the platform supervisor holds
+    /// (LaunchAgent plist / systemd user unit / Run key). `None` otherwise.
+    pub registration: Option<String>,
+}
+
+pub enum ModeUnavailable {
+    /// No non-elevating per-user mechanism exists on this platform.
+    UnsupportedPlatform,
+    /// Requires a platform session that does not exist yet.
+    NotSignedIn,
+    /// Tenant policy withholds the capability (e.g. `executor.self_enroll`).
+    PolicyDenied { detail: String },
 }
 
 pub struct DetectedBrowserProfile {
@@ -162,7 +243,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
   },
   "fskit_extension": {
     "activated": false,
-    "bundle_id": "com.agentharbor.AgentFSKitExtension"
+    "bundle_id": "com.agentharbor.AgentHarborFSKitExtension"
   },
 
   // Detected tools
@@ -197,15 +278,69 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 
 **Apply user selections/actions at each wizard step:**
 
-| Method | Endpoint                          | Description                                       |
-| ------ | --------------------------------- | ------------------------------------------------- |
-| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS)  |
-| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections          |
-| POST   | `/api/onboard/import-credentials` | Import credentials from system locations          |
-| POST   | `/api/onboard/reauth-provider`    | Start provider web re-auth for a credential       |
-| GET    | `/api/onboard/browser-profiles`   | Discover browser profiles with AI service cookies |
-| POST   | `/api/onboard/migrate-cookies`    | Migrate browser cookies to agent profile          |
-| POST   | `/api/onboard/complete`           | Mark onboarding as completed                      |
+| Method | Endpoint                          | Description                                         |
+| ------ | --------------------------------- | --------------------------------------------------- |
+| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS)    |
+| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections            |
+| POST   | `/api/onboard/import-credentials` | Import credentials from system locations            |
+| POST   | `/api/onboard/reauth-provider`    | Start provider web re-auth for a credential         |
+| GET    | `/api/onboard/browser-profiles`   | Discover browser profiles with AI service cookies   |
+| POST   | `/api/onboard/migrate-cookies`    | Migrate browser cookies to agent profile            |
+| POST   | `/api/onboard/sign-in`            | Start a platform login (device or browser flow)     |
+| GET    | `/api/onboard/sign-in/status`     | Poll the in-flight login + resulting enrollment     |
+| POST   | `/api/onboard/modes`              | Activate/deactivate resident modes (never elevates) |
+| POST   | `/api/onboard/complete`           | Mark onboarding as completed                        |
+
+```json
+// POST /api/onboard/sign-in
+// Request:
+{
+  "server": "https://agent-harbor.com",   // optional; defaults to the hosted platform
+  "mode": "browser",                       // "browser" | "device-code"
+  "device_name": "alice-mbp"               // optional; defaults to the hostname
+}
+// Response (device-code mode returns the user code to display):
+{
+  "flow_id": "01JB…",
+  "mode": "device-code",
+  "verification_uri": "https://agent-harbor.com/activate",
+  "user_code": "WXYZ-1234",
+  "expires_in": 900
+}
+
+// GET /api/onboard/sign-in/status?flow_id=01JB…
+// Response:
+{
+  "signed_in": true,
+  "account": "alice@example.com",
+  "enrollment": {
+    "state": "connected",
+    "executor_id": "byo-9f2c…-alice-mbp",
+    "fleet_size": 4
+  }
+}
+
+// POST /api/onboard/modes
+// Request (omitted modes are left unchanged):
+{ "autostart": true, "accept_remote_tasks": true }
+// Response — the resolved state of every mode, not an echo of the request:
+{
+  "autostart": {
+    "enabled": true,
+    "unavailable_reason": null,
+    "registration": "/Users/alice/Library/LaunchAgents/com.agent-harbor.tier1.plist"
+  },
+  "accept_remote_tasks": { "enabled": true, "unavailable_reason": null },
+  "quick_launch_shortcuts": { "enabled": true, "unavailable_reason": null },
+  "always_on_voice": { "enabled": false, "unavailable_reason": null }
+}
+```
+
+`POST /api/onboard/sign-in` does **not** carry an enrollment step of its own.
+Signing in is sufficient: the daemon's fleet reconciliation notices the new
+platform session and enrolls the host, and `sign-in/status` simply reports what
+that reconciliation produced. There is no onboarding endpoint that mints or
+redeems a bootstrap token, because onboarding never needs one.
 
 **Request/Response Examples:**
 
@@ -578,6 +713,187 @@ When the user confirms selected profiles:
 
 **Shared Backend:** `crates/ah-core/src/onboard/detection.rs` - `detect_browser_profiles()`, `migrate_browser_cookies()`
 
+#### Step 4: Connect to Agent Harbor (Optional, Strongly Suggested)
+
+**Display:**
+
+```text
+┌─ Onboarding — Step 4/5 (recommended) ───────────────┐
+│                                                      │
+│  Connect to Agent Harbor                             │
+│                                                      │
+│  Sign in to control every agent you run — on this    │
+│  machine and on every other machine you use — from   │
+│  one web dashboard. You can attach to any running    │
+│  session from any terminal.                          │
+│                                                      │
+│  ❯ Sign in / create an account                       │
+│    Use a different server…                           │
+│    Skip — stay local-only                            │
+│                                                      │
+│  ↑/↓ navigate  Enter select  Backspace back          │
+└──────────────────────────────────────────────────────┘
+```
+
+**Behavior:**
+
+- Defaults to the hosted control plane at `https://agent-harbor.com`.
+  "Use a different server…" prompts for a URL and is how self-hosted and
+  enterprise users point at their own deployment.
+- "Sign in / create an account" runs the same `ah login` flow the CLI command
+  runs — browser + PKCE when a browser and TTY are available, device code
+  otherwise. In device-code mode the wizard displays the verification URL and
+  user code and polls until approval or timeout, with Esc to cancel.
+  Account **creation** is not a separate branch: the platform sign-in page
+  offers it, so the wizard has one door.
+- On success the wizard shows what the user just gained, with real numbers
+  rather than a promise:
+
+  ```text
+  ✓ Signed in as alice@example.com
+  ✓ This machine (alice-mbp) joined your fleet — 4 machines connected
+  ```
+
+- The enrollment is **not** a user action here. It is the automatic consequence
+  of being signed in ([Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)),
+  performed by the daemon in the background. The wizard only reports its state;
+  it never asks the user to enroll, name, or tokenize anything.
+- If enrollment is refused by tenant policy (`executor.self_enroll` not
+  granted), the wizard says so plainly and continues — sign-in still succeeded
+  and the user can still reach the fleet's other machines; they simply cannot
+  contribute this one:
+
+  ```text
+  ✓ Signed in as alice@example.com
+  ⚠ Your organization does not allow personal machines in the fleet.
+    You can still view and attach to sessions on shared executors.
+  ```
+
+- "Skip" is always available and is not penalized: everything in Agent Harbor
+  works local-only. The wizard records the skip so it does not nag on the next
+  run, and the option remains reachable later via `ah login`.
+
+**Config persistence:** none here. The platform session is written to the
+credentials store (`{config-dir}/credentials/vault/session.json`, mode 0600) by
+the shared login code, and `remote-server` is set in `config.toml` only if it
+was previously unset.
+
+#### Step 5: How Agent Harbor Runs on This Computer (Two Checkboxes, Both On)
+
+**Display:**
+
+```text
+┌─ Onboarding — Step 5/5 ─────────────────────────────┐
+│                                                      │
+│  How should Agent Harbor run on this computer?       │
+│                                                      │
+│  ❯ ☑ Start Agent Harbor automatically when this      │
+│      computer starts                                 │
+│      Keeps your shortcuts, the menu-bar icon, and    │
+│      your running sessions available without         │
+│      opening a terminal first.                       │
+│                                                      │
+│    ☑ Let me start tasks on this computer from        │
+│      anywhere                                        │
+│      Adds this computer to your fleet on             │
+│      agent-harbor.com. Only you can do this, until   │
+│      you choose to share it with a team.             │
+│                                                      │
+│  Both can be changed later. ↑/↓ navigate             │
+│  Space toggle  Enter confirm  Backspace back         │
+└──────────────────────────────────────────────────────┘
+```
+
+**What these are, mechanically.** Neither checkbox installs software. The
+service artifacts were laid down by the installer or the OS package, with the
+privileges that step already had; these toggles activate _modes_ of
+already-installed software — a per-user login registration and a data row
+respectively. The full model, including the modes onboarding does **not** ask
+about (quick-launch shortcuts, always-on voice), is in
+[Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
+
+**Both are checked by default.** The first because a machine that silently stops
+being available whenever the user closes a terminal is a worse default than one
+that stays ready, and the cost is a background process the install already
+spawns on demand. The second because a fleet the user just signed in to is not
+much of a fleet if the machine they are sitting at contributes nothing to it.
+
+**Behavior — "Start Agent Harbor automatically":**
+
+- Confirming with the box checked calls `set_mode(Autostart, true)`, which
+  writes the per-user login registration (LaunchAgent / `systemd --user` unit /
+  `HKCU\…\Run` entry) through the same three backends
+  `crates/ah-tier1/src/autostart.rs` already implements for the Tier-1 launcher.
+- **No elevation, ever.** If a platform offers no non-elevating per-user
+  registration, `detect_modes()` reports it `unsupported`, the checkbox is
+  omitted, and the step counter adjusts. It is never degraded into a sudo
+  prompt.
+- On Linux, when user lingering is disabled, the step notes that Agent Harbor
+  will start at **login** rather than at **boot**, and shows the
+  `loginctl enable-linger` command as copyable text. It never runs it —
+  lingering is a system-level policy change and not this wizard's to make.
+
+**Behavior — "Let me start tasks on this computer from anywhere":**
+
+- Confirming with the box checked calls `set_mode(AcceptRemoteTasks, true)`,
+  which sets `daemon.accept-remote-tasks` and pokes the daemon to reconcile.
+  The daemon then keeps an automatic enrollment live with the signed-in server
+  ([Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
+- When the user skipped sign-in (Step 4), the checkbox is shown **disabled**
+  with "Sign in to enable" — not hidden. The capability stays discoverable and
+  the reason it is unavailable stays visible.
+- Turning it off does not reduce the machine to local-only: the platform
+  session, credential sync, the fleet view, and attaching to sessions on other
+  machines all keep working. The machine simply contributes no capacity.
+
+**Wording requirements.** The second checkbox's string is a consent surface, so
+its phrasing is normative rather than a copywriting detail:
+
+- **The user is the actor.** "Allow Agent Harbor to control this computer"
+  describes the same bytes and reads like spyware. The capability being granted
+  is the user's own ability to reach their own machine, and the string must say
+  so.
+- **Name the scope in the same breath.** "Only you, until you share it with a
+  team" is not reassurance; it is the actual authorization rule for an
+  owner-scoped self-enrolled executor
+  ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
+  and stating it is what makes the checked-by-default choice defensible.
+- **Do not name the mechanism.** No "executor", "enrollment", "SVID", or
+  "QUIC". Those are real and specified, and they belong in `ah enroll status`
+  and the fleet view — not in a consent checkbox.
+
+**Failure handling:** a failed registration or a failed reconciliation is
+non-fatal. The step reports it, leaves that box unchecked, and continues. With
+both modes off every local feature still works through on-demand spawn, so
+"off" is a supported configuration and the product must not nag about it.
+
+**Config persistence:**
+
+```toml
+[daemon]
+autostart = true
+accept-remote-tasks = true
+```
+
+Both keys record the user's **intent**. For `autostart` the platform
+supervisor's own registration is the source of truth for whether it is in
+effect, reported by `ah daemon autostart status`; for `accept-remote-tasks` the
+live enrollment state is, reported by `ah daemon remote-tasks status` and
+`ah enroll status`.
+
+#### Step Numbering
+
+Steps 1 and 2 are always shown. Step 3 (browser credentials) is shown only when
+profiles with AI-service cookies exist. Step 4 is shown unless a platform
+session already exists (a re-run after signing in skips it). Step 5 is shown
+unless **both** of its checkboxes would be unavailable — that is, autostart is
+`unsupported` on this platform _and_ the user is not signed in. A single
+unavailable checkbox is rendered in its disabled form with the reason rather
+than silently dropped, because a hidden control is indistinguishable from a
+missing feature. The counter is computed from the steps that will actually run,
+so a Linux user with no browser profiles who skipped sign-in on a platform
+without autostart support sees "1/2" and "2/2".
+
 #### Completion Screen
 
 After selections are confirmed, the wizard shows a completion screen:
@@ -599,8 +915,15 @@ After selections are confirmed, the wizard shows a completion screen:
 │     Browser Credentials                              │
 │        12 cookies migrated, 0 skipped                │
 │                                                      │
+│     Agent Harbor Account                             │
+│        alice@example.com — 4 machines in your fleet  │
+│                                                      │
+│     This Computer                                    │
+│        Starts automatically · accepts remote tasks   │
+│                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │
+│     Open https://agent-harbor.com to see your fleet  │
 │                                                      │
 │                                                      │
 │  Press any key to exit...                            │
@@ -685,13 +1008,15 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 
 The wizard adapts based on platform and existing state:
 
-| Step              | Platform | Condition                                      | Skippable |
-| ----------------- | -------- | ---------------------------------------------- | --------- |
-| 1. Welcome        | All      | Always shown                                   | No        |
-| 2. System Setup   | macOS    | If daemon not installed OR CLI symlink missing | No        |
-| 3. FSKit Activate | macOS    | If extension not activated                     | No        |
-| 4. Agent Setup    | All      | Always shown                                   | No        |
-| 5. Completion     | All      | Always shown                                   | No        |
+| Step               | Platform | Condition                                      | Skippable                 |
+| ------------------ | -------- | ---------------------------------------------- | ------------------------- |
+| 1. Welcome         | All      | Always shown                                   | No                        |
+| 2. System Setup    | macOS    | If daemon not installed OR CLI symlink missing | No                        |
+| 3. FSKit Activate  | macOS    | If extension not activated                     | No                        |
+| 4. Agent Setup     | All      | Always shown                                   | No                        |
+| 5. Connect Account | All      | If no platform session exists                  | Yes (recommended)         |
+| 6. Run Modes       | All      | If either resident-mode control is available   | Yes (both default **on**) |
+| 7. Completion      | All      | Always shown                                   | No                        |
 
 **Progress Indicator:**
 
@@ -699,9 +1024,10 @@ Displays "Step X of Y" where Y is calculated dynamically based on platform and s
 
 Example:
 
-- macOS (full flow): "Step 1 of 5", "Step 2 of 5", ..., "Step 5 of 5"
-- macOS (daemon already installed): "Step 1 of 4", "Step 2 of 4" (skips daemon), ..., "Step 4 of 4"
-- Linux: "Step 1 of 3" (skips daemon and FSKit)
+- macOS (full flow): "Step 1 of 7", "Step 2 of 7", ..., "Step 7 of 7"
+- macOS (daemon already installed): "Step 1 of 6", ..., "Step 6 of 6" (skips daemon)
+- macOS (already signed in, both modes already on): "Step 1 of 5" (skips both new steps)
+- Linux: "Step 1 of 5" (skips daemon and FSKit)
 
 ### Step-by-Step Details
 
@@ -994,7 +1320,133 @@ interactive until the native login command exits or the timeout elapses.
 }
 ```
 
-#### Step 5: Completion Screen
+#### Step 5: Connect Account
+
+**Purpose:** Sign the user in to Agent Harbor so this machine joins their fleet
+and every session they run becomes reachable from the central WebUI.
+
+**Trigger Condition:** No platform session exists
+(`GET /api/onboard/status` → `platform.signed_in == false`).
+
+**UI Elements:**
+
+- **Title:** "Control every agent from one place"
+- **Description:**
+
+  > Sign in to Agent Harbor to reach every agent you run — on this machine and
+  > on every other machine you use — from one web dashboard. You can start a
+  > task from your phone, watch it from your laptop, and attach to its terminal
+  > from anywhere.
+  >
+  > This machine joins your fleet automatically once you sign in. There is
+  > nothing to configure.
+
+- **Server selector:** collapsed by default, showing `agent-harbor.com`.
+  Expanding it reveals a URL field for self-hosted and enterprise deployments.
+- **Buttons:**
+  - "Sign in or create an account" (primary)
+  - "Not now" (secondary — proceeds local-only)
+
+**Flow:**
+
+1. User clicks the primary button.
+2. Renderer calls `POST /api/onboard/sign-in`. In `browser` mode the main
+   process opens a dedicated provider-auth `BrowserWindow` on the platform
+   sign-in page (the same primitive and profile rules as
+   §_Provider Auth Windows and Browser Profiles_); in `device-code` mode the
+   wizard displays the verification URL and user code with a copy button.
+3. Renderer polls `GET /api/onboard/sign-in/status` until `signed_in` or the
+   flow expires, showing a spinner and a "Cancel" affordance.
+4. On success, the step swaps to a confirmation panel reporting the account and
+   the fleet state the daemon's reconciliation produced:
+   `Signed in as <account> — this machine joined your fleet (N machines connected).`
+5. If `enrollment.state` is `denied`, show the policy explanation
+   (see the TUI step above) and continue; sign-in still succeeded.
+6. If `enrollment.state` is `connecting` after ~10 s, continue anyway and let
+   the main window's connection indicator carry the rest. Onboarding must not
+   block on a background network operation.
+
+**Anti-requirement:** the GUI MUST NOT display an executor id, a bootstrap
+token, a QUIC URL, or an "enroll this machine" button anywhere in this flow.
+Those are implementation details of
+[Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)
+and surfacing them reintroduces exactly the ceremony this design removes. The
+fleet view in the main window is where machines are managed after the fact.
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "signInAttempted": true,
+    "signedIn": true,
+    "signInSkipped": false
+  }
+}
+```
+
+#### Step 6: How Agent Harbor Runs on This Computer
+
+**Purpose:** Present the two resident-mode choices — whether Agent Harbor starts
+with the computer, and whether work can be sent to this computer — on one
+screen, both on by default.
+
+**Trigger Condition:** at least one of the two controls is available. That is,
+`autostart.supported == true` **or** a platform session exists. Neither control
+is silently omitted when merely unavailable; see the disabled states below.
+
+**UI Elements:**
+
+- **Title:** "How should Agent Harbor run on this computer?"
+- **Toggle 1 — on by default:** "Start Agent Harbor automatically when this
+  computer starts"
+  - Helper: "Keeps your shortcuts, the menu-bar icon, and your running sessions
+    available without opening a terminal first."
+  - Disabled state (`autostart.supported == false`): shown greyed with "Not
+    available on this system."
+- **Toggle 2 — on by default:** "Let me start tasks on this computer from
+  anywhere"
+  - Helper: "Adds this computer to your fleet on agent-harbor.com, so you can
+    start and attach to agent sessions here from the web dashboard or from
+    another machine. Only you can do this, until you choose to share the
+    computer with a team."
+  - Disabled state (not signed in): shown greyed with "Sign in to enable", plus
+    a link back to Step 5.
+- **Footer note:** "You can change both of these later in Settings."
+- **Buttons:** "Continue" (primary), "Back" (secondary)
+
+**Behavior:**
+
+1. "Continue" posts the resolved mode set once to `POST /api/onboard/modes`.
+2. **No elevation.** Neither toggle triggers an admin prompt. The privileged
+   work — system services, the snapshot daemon, the FSKit extension — already
+   happened during install or in Steps 2–3. A platform that would require
+   elevation for a per-user login registration reports `supported: false` and
+   the first toggle renders disabled rather than escalating.
+3. On Linux with lingering disabled, an inline note explains that Agent Harbor
+   will start at login rather than at boot, and shows `loginctl enable-linger`
+   as copyable text. The wizard does not run it.
+4. A failure on either mode is surfaced, leaves that toggle off, and still
+   allows "Continue". On-demand spawn keeps every local feature working, so
+   both-off is a supported configuration and no later screen may nag about it.
+
+**Anti-requirement:** this step MUST NOT describe the second toggle in terms of
+remote control of the machine, and MUST NOT surface the enrollment mechanism
+(executor id, bootstrap token, QUIC gateway, SVID). The rationale is the same
+one that governs the TUI wording — see §_Wording requirements_ under TUI Step 5.
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "autostartEnabled": true,
+    "acceptRemoteTasksEnabled": true
+  }
+}
+```
+
+#### Step 7: Completion Screen
 
 **Purpose:** Confirm setup complete and suggest next actions.
 
@@ -1103,6 +1555,11 @@ interface WizardState {
   fskitActivated: boolean;
   selectedAgents: string[];
   agentSetupComplete: boolean;
+  signInAttempted: boolean;
+  signedIn: boolean;
+  signInSkipped: boolean;
+  autostartEnabled: boolean;
+  acceptRemoteTasksEnabled: boolean;
   lastCheckTime?: string;
 }
 ```
@@ -1297,6 +1754,20 @@ In Agent Setup step, each unauthenticated agent shows:
 - `test_onboard_with_no_multiplexers_fails_gracefully`
 - `test_onboard_with_no_agents_fails_gracefully`
 - `test_onboard_config_persistence`
+- `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
+  `ah server` and a real daemon (only the LLM is mocked), completes the device
+  flow, and asserts the machine appears in `GET /api/v1/executors` without any
+  `ah enroll` invocation anywhere in the test
+- `e2e_onboard_default_modes_take_effect` — asserts that after a default-path
+  run the login registration exists and points at the current binary, that the
+  machine accepts remote tasks (it appears in `GET /api/v1/executors`), and
+  that no step requested elevation
+- `e2e_onboard_skip_sign_in_stays_local` — asserts a skipped sign-in leaves a
+  fully working local install with no enrollment rows and no network calls, and
+  that the "start tasks from anywhere" checkbox renders disabled with
+  "Sign in to enable" rather than being hidden
+- `e2e_onboard_both_modes_off_still_works` — asserts that declining both
+  checkboxes leaves every local feature working through on-demand spawn
 
 **Manual Testing:**
 
@@ -1380,6 +1851,21 @@ multiplexer = "tmux"
 # Selected AI coding agents
 agents = ["codex", "claude-code", "copilot"]
 
+# Central control plane this machine connects to. Set by onboarding / `ah login`
+# only when it was previously unset; never silently overwritten.
+remote-server = "https://agent-harbor.com"
+
+[daemon]
+# "Start Agent Harbor automatically when this computer starts." Records the
+# user's intent; the platform supervisor's own login registration is the source
+# of truth for whether it is in effect (`ah daemon autostart status`).
+autostart = true
+
+# "Let me start tasks on this computer from anywhere." When true and a platform
+# session exists, the daemon keeps an automatic executor enrollment live so work
+# can be placed here (`ah daemon remote-tasks status`).
+accept-remote-tasks = true
+
 [onboarding]
 # Metadata for tracking onboarding completion
 completed = true
@@ -1391,6 +1877,9 @@ version = "0.1.0"
 
 - `multiplexer`: String (`"tmux"`, `"zellij"`, `"screen"`) or null for GUI users
 - `agents`: Array of agent names (strings)
+- `remote-server`: String — central control plane URL; see [Configuration.md](Configuration.md)
+- `daemon.autostart`: Boolean — whether Agent Harbor starts with the computer
+- `daemon.accept-remote-tasks`: Boolean — whether work may be placed on this computer
 - `onboarding.completed`: Boolean flag (prevents re-prompting)
 - `onboarding.completed_at`: ISO 8601 timestamp
 - `onboarding.version`: Config schema version (for future migrations)

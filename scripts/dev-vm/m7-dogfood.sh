@@ -8,9 +8,9 @@
 # specs/Public/Dev-VM-Sessions.md ("Path forward" step 7). It runs
 # Claude Code inside the dev VM, tasking it with diagnosing and fixing
 # the Interpose mode_t reading bug that CV1-AWS research identified as
-# the largest single failure cluster (52 tests) in the Mac AgentFS
-# Sandbox suite — see Mac-AgentFS-Sandbox-Tests.status.md and
-# crates/agentfs-interpose-shim/src/unix/mod.rs.
+# the largest single failure cluster (52 tests) in the Mac AgentHarborFS
+# Sandbox suite — see Mac-AgentHarborFS-Sandbox-Tests.status.md and
+# crates/agentharborfs-interpose-shim/src/unix/mod.rs.
 #
 # IMPORTANT — what this script is NOT:
 #   * It is NOT autonomous. The M6 smoke procedure
@@ -97,14 +97,14 @@ read -r -d '' DOGFOOD_PROMPT <<'EOF_DOGFOOD_PROMPT_BEGIN' || true
 You are working inside the agent-harbor repo at ~/agent-harbor on the
 ah-test-runner-macos dev VM. Your task is to diagnose and fix a bug
 that causes test_basic_open::case_1_interpose to fail under
-crates/agentfs (the largest failure cluster in CV1-AWS research, 52
+crates/agentharborfs (the largest failure cluster in CV1-AWS research, 52
 tests).
 
 Required reading before you touch any code:
 
 1. specs/Public/Dev-VM-Sessions.md — explains the host-daemon-driven
    session you are running inside.
-2. crates/agentfs-interpose-shim/src/unix/mod.rs — the shim that
+2. crates/agentharborfs-interpose-shim/src/unix/mod.rs — the shim that
    defines the variadic open/openat/openat64/creat hooks.
 3. The variadic ABI documentation in the stackable_hooks crate (under
    third_party/ or vendor/, depending on how it landed). On
@@ -121,7 +121,7 @@ parameter type.
 Steps:
 
 1. Read the three files above and confirm the failure mode by running
-   `cargo nextest run -p agentfs --test shared_fs_tests
+   `cargo nextest run -p agentharborfs --test shared_fs_tests
    test_basic_open::case_1_interpose` once before changing anything.
 2. Cross-reference stackable_hooks's variadic-ABI handling so your fix
    matches the framework's contract.
@@ -132,7 +132,7 @@ Steps:
    syscall. If you discover a more correct fix, take it and explain
    why in the commit message.
 4. Re-run the targeted test until it is green:
-   `cargo nextest run -p agentfs --test shared_fs_tests
+   `cargo nextest run -p agentharborfs --test shared_fs_tests
    test_basic_open::case_1_interpose`
 5. Create a new branch `m7-dogfood-interpose-mode-t-fix` and commit
    the fix with a message that:
@@ -190,10 +190,10 @@ fi
 
 # 1d. FSKit dev-mode on (probe via systemextensionsctl).
 #     The flag lives in the host's SIP-protected NVRAM; if it's off,
-#     the in-VM AgentFSKit extension will refuse to load and the
-#     agentfs tests will all fail with "fsmodule not registered".
+#     the in-VM AgentHarborFSKit extension will refuse to load and the
+#     agentharborfs tests will all fail with "fsmodule not registered".
 if ! systemextensionsctl developer 2>&1 | grep -qi "developer mode is on"; then
-  die "FSKit dev-mode is OFF on the host. The Tart guest inherits this; the agentfs tests will not run. Enable per specs/Public/Dev-VM-Sessions.smoke-procedure.md §Prerequisites (requires csrutil + reboot)."
+  die "FSKit dev-mode is OFF on the host. The Tart guest inherits this; the agentharborfs tests will not run. Enable per specs/Public/Dev-VM-Sessions.smoke-procedure.md §Prerequisites (requires csrutil + reboot)."
 fi
 
 # 1e. Claude Code OAuth credentials present at the standard
@@ -342,7 +342,7 @@ cat <<EOF_NEXT_STEPS
   And re-run the targeted test on the host (after pulling the
   branch over) to confirm it passes outside the agent loop:
 
-      cargo nextest run -p agentfs --test shared_fs_tests \\
+      cargo nextest run -p agentharborfs --test shared_fs_tests \\
         test_basic_open::case_1_interpose
 
   A human reviewer MUST inspect the diff before merging.

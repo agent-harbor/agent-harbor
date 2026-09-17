@@ -1,0 +1,14 @@
+diff --git a/selenium-webdriver-at-spi.py b/selenium-webdriver-at-spi.py
+index 16a3a41..6aafbe9 100644
+--- a/selenium-webdriver-at-spi.py
++++ b/selenium-webdriver-at-spi.py
+@@ -494,0 +495,6 @@ def session_element_rect(session_id, element_id):
++    window_x, window_y = element.queryComponent().getPosition(pyatspi.XY_WINDOW)
++    process_id = element.get_process_id()
++    window = element
++    while window.parent and window.parent.getRole() != pyatspi.ROLE_APPLICATION:
++        window = window.parent
++    window_name = window.name or ""
+@@ -496 +502 @@ def session_element_rect(session_id, element_id):
+-    return json.dumps({'value': {'x': x, 'y': y, 'width': w, 'height': h} }), 200, {'content-type': 'application/json'}
++    return json.dumps({'value': {'x': x, 'y': y, 'width': w, 'height': h, 'ah:windowX': window_x, 'ah:windowY': window_y, 'ah:processId': process_id, 'ah:windowName': window_name} }), 200, {'content-type': 'application/json'}

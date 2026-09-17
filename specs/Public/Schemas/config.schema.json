@@ -39,7 +39,7 @@
     "UiDefault": { "type": "string", "enum": ["tui", "webui"] },
     "SnapshotProvider": {
       "type": "string",
-      "enum": ["auto", "zfs", "btrfs", "agentfs", "git", "disable"]
+      "enum": ["auto", "zfs", "btrfs", "agentharborfs", "git", "disable"]
     },
     "WorkingCopy": { "type": "string", "enum": ["auto", "cow-overlay", "worktree", "in-place"] },
     "StaticSyscallInterceptionMethod": {

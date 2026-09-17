@@ -12,9 +12,9 @@
 //! ## Local service trait
 //!
 //! Tests inject a `MockLocalServices` returning fixture responses; the
-//! production wiring (which talks to the in-VM AgentFS branch service
+//! production wiring (which talks to the in-VM AgentHarborFS branch service
 //! and the in-VM recorder) lives outside this crate so the integration
-//! test isn't dragged through a real AgentFS instance.
+//! test isn't dragged through a real AgentHarborFS instance.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -233,7 +233,7 @@ fn decode_stored_response(
 use crate::server::enrollment_pool::EnrollmentActivity;
 
 /// Side-effecting trait the dispatcher calls into. Production wires this
-/// to the in-VM AgentFS branch service + recorder; tests inject mocks.
+/// to the in-VM AgentHarborFS branch service + recorder; tests inject mocks.
 ///
 /// Each method returns the matching `PullRpcResponse::*` variant on
 /// success, or a [`PullRpcError`] envelope on failure. The dispatcher

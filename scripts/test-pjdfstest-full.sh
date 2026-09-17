@@ -11,7 +11,7 @@ TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/pjdfstest-full-$TS"
 LOG_FILE="$RUN_DIR/pjdfstest.log"
 SUMMARY_FILE="$RUN_DIR/summary.json"
-MOUNTPOINT="${1:-/tmp/agentfs}"
+MOUNTPOINT="${1:-/tmp/agentharborfs}"
 PJDFSTEST_DIR="$REPO_ROOT/resources/pjdfstest"
 SKIP_FUSE_BUILD="${SKIP_FUSE_BUILD:-}"
 HARNESS_OPTIONS="${HARNESS_OPTIONS:-j32}"
@@ -47,7 +47,7 @@ wait_for_mount_state() {
 CURRENT_MOUNT_PRIV="none"
 
 cleanup() {
-  unmount_agentfs "$CURRENT_MOUNT_PRIV"
+  unmount_agentharborfs "$CURRENT_MOUNT_PRIV"
 }
 trap cleanup EXIT
 
@@ -63,18 +63,18 @@ else
   log "SKIP_FUSE_BUILD set; skipping build"
 fi
 
-mount_agentfs() {
+mount_agentharborfs() {
   local privileged="$1"
   local log_path="$2"
-  export AGENTFS_FUSE_LOG_FILE="$log_path"
+  export AGENTHARBORFS_FUSE_LOG_FILE="$log_path"
   export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
-  log "FUSE host log: $AGENTFS_FUSE_LOG_FILE"
+  log "FUSE host log: $AGENTHARBORFS_FUSE_LOG_FILE"
   if [[ "$privileged" == "sudo" ]]; then
-    sudo env AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_LOG_FILE="$AGENTFS_FUSE_LOG_FILE" \
-      AGENTFS_FUSE_PRIVILEGED=1 AGENTFS_FUSE_SKIP_AUTO_CHOWN=1 \
+    sudo env AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_LOG_FILE="$AGENTHARBORFS_FUSE_LOG_FILE" \
+      AGENTHARBORFS_FUSE_PRIVILEGED=1 AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1 \
       just mount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
   else
-    AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_SKIP_AUTO_CHOWN=1 \
+    AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1 \
       just mount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
   fi
   if ! wait_for_mount_state "$MOUNTPOINT" "mounted"; then
@@ -83,7 +83,7 @@ mount_agentfs() {
   fi
 }
 
-unmount_agentfs() {
+unmount_agentharborfs() {
   local privileged="$1"
   if mountpoint -q "$MOUNTPOINT" 2>/dev/null; then
     if [[ "$privileged" == "sudo" ]]; then
@@ -95,8 +95,8 @@ unmount_agentfs() {
   fi
 }
 
-log "Mounting AgentFS at $MOUNTPOINT"
-mount_agentfs "user" "$RUN_DIR/fuse-host.log"
+log "Mounting AgentHarborFS at $MOUNTPOINT"
+mount_agentharborfs "user" "$RUN_DIR/fuse-host.log"
 CURRENT_MOUNT_PRIV="user"
 
 log "Selecting pjdfstest subsets"
@@ -122,7 +122,7 @@ for rel in "${ALL_TESTS[@]}"; do
 done
 
 if [[ -n ${SUDO_LOOKUP["chmod/12.t"]+x} ]]; then
-  log "NOTE: chmod/12.t stays out of the main run because the Linux kernel rejects writes to SUID files on user-mounted FUSE before AgentFS can clear the bits; it still runs in a dedicated privileged pass."
+  log "NOTE: chmod/12.t stays out of the main run because the Linux kernel rejects writes to SUID files on user-mounted FUSE before AgentHarborFS can clear the bits; it still runs in a dedicated privileged pass."
 fi
 
 run_prove_suite() {
@@ -166,15 +166,15 @@ fi
 SUDO_STATUS=0
 if ((${#SUDO_FILES[@]} > 0)); then
   log "Preparing privileged mount for sudo-only subset"
-  unmount_agentfs "$CURRENT_MOUNT_PRIV"
+  unmount_agentharborfs "$CURRENT_MOUNT_PRIV"
   CURRENT_MOUNT_PRIV="none"
-  mount_agentfs "sudo" "$RUN_DIR/fuse-host-priv.log"
+  mount_agentharborfs "sudo" "$RUN_DIR/fuse-host-priv.log"
   CURRENT_MOUNT_PRIV="sudo"
   if ! run_prove_suite "sudo-only privileged subset" "sudo" "${SUDO_FILES[@]}"; then
     SUDO_STATUS=$?
   fi
   log "Unmounting privileged mount"
-  unmount_agentfs "$CURRENT_MOUNT_PRIV"
+  unmount_agentharborfs "$CURRENT_MOUNT_PRIV"
   CURRENT_MOUNT_PRIV="none"
 else
   log "No privileged pjdfstest files configured; skipping privileged mount."
@@ -267,7 +267,7 @@ PY
 
 log "Summary written to $SUMMARY_FILE"
 
-BASELINE_PATH="${PJDFSTEST_BASELINE:-$REPO_ROOT/specs/Public/AgentFS/pjdfstest.baseline.json}"
+BASELINE_PATH="${PJDFSTEST_BASELINE:-$REPO_ROOT/specs/Public/AgentHarborFS/pjdfstest.baseline.json}"
 DIFF_FILE="$RUN_DIR/baseline_diff.json"
 BASELINE_MATCHED=0
 

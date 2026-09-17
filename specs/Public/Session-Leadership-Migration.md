@@ -152,7 +152,7 @@ exists and is reused as-is** — the migration does not introduce a new digest:
 
 - **Snapshot identity** — the content-addressed snapshot store derives a deterministic
   **BLAKE3 canonical Merkle root** over a snapshot's content and exposes it as a stable,
-  cross-machine identifier (`SnapshotId` / `AgentFsSnapshotIdentifier`, wire form
+  cross-machine identifier (`SnapshotId` / `AgentHarborFsSnapshotIdentifier`, wire form
   `ah1s:b3:<root>`). Two snapshots are provably equal iff their identities match; this is the
   same machinery used today for cross-machine snapshot/branch sharing.
 - **Presence-skip** — the import path checks the local content-addressed store first
@@ -174,23 +174,23 @@ everything already present.
 
 ## Reused Primitives
 
-| Step                              | Reused primitive                                                                                                                                                                           |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Flush AHR                         | event spool → `POST /recording/append` → ack → `finalize`; resumable uploader (`ah-daemon`)                                                                                                |
-| Provision target                  | durable instance leases + the provisioning orchestrator (`instance_leases`, `executor_orchestrator`)                                                                                       |
-| Snapshot identity & presence-skip | content-addressed snapshot store: BLAKE3 canonical Merkle `SnapshotId` / `AgentFsSnapshotIdentifier`, `BlobStore::has_blob`, verified import/prefetch (`agentfs-cas`, `agentfs_snapshots`) |
-| Working-tree transfer             | VCS workspace-delta compute/apply + `POST /api/v1/delta/apply`; clean-clone materialization (`ah-starting-point`)                                                                          |
-| Fleet fence & follower flush      | leader fence + Mutagen flush (`ah-fleet-orchestrator` leader/followers)                                                                                                                    |
-| Continue session                  | [`Session`](Session-Lifecycle.md) resume (`SessionForker` + per-agent resume flags)                                                                                                        |
+| Step                              | Reused primitive                                                                                                                                                                                             |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Flush AHR                         | event spool → `POST /recording/append` → ack → `finalize`; resumable uploader (`ah-daemon`)                                                                                                                  |
+| Provision target                  | durable instance leases + the provisioning orchestrator (`instance_leases`, `executor_orchestrator`)                                                                                                         |
+| Snapshot identity & presence-skip | content-addressed snapshot store: BLAKE3 canonical Merkle `SnapshotId` / `AgentHarborFsSnapshotIdentifier`, `BlobStore::has_blob`, verified import/prefetch (`agentharborfs-cas`, `agentharborfs_snapshots`) |
+| Working-tree transfer             | VCS workspace-delta compute/apply + `POST /api/v1/delta/apply`; clean-clone materialization (`ah-starting-point`)                                                                                            |
+| Fleet fence & follower flush      | leader fence + Mutagen flush (`ah-fleet-orchestrator` leader/followers)                                                                                                                                      |
+| Continue session                  | [`Session`](Session-Lifecycle.md) resume (`SessionForker` + per-agent resume flags)                                                                                                                          |
 
 ## Implementation Reuse (DRY)
 
 `switch-os` must compose the existing cross-machine sync machinery, **not** add a parallel
 copy. A codebase review identified the canonical seams and tests to reuse:
 
-- **Content-addressed snapshot identity & presence-skip** — `agentfs-cas` (`Snapshot::canonical_merkle_root`,
+- **Content-addressed snapshot identity & presence-skip** — `agentharborfs-cas` (`Snapshot::canonical_merkle_root`,
   `SnapshotId`, `BlobStore::has_blob`, verified-fetch) and the import service in
-  `ah-rest-server`'s `agentfs_snapshots` (`fetch_verified_blob`'s local-hit-then-fetch,
+  `ah-rest-server`'s `agentharborfs_snapshots` (`fetch_verified_blob`'s local-hit-then-fetch,
   `prefetch`'s `already_local_blobs`). This is the literal "already present ⇒ no transfer"
   behavior; the fast case must resolve to the **same** `has_blob` path, not a new one.
 - **VCS working-tree transfer** — `ah-workspace-delta` (`compute_workspace_delta` /
@@ -203,11 +203,11 @@ copy. A codebase review identified the canonical seams and tests to reuse:
 - **AHR flush & session continuation** — recorder append/ack/finalize + the
   [`Session`](Session-Lifecycle.md) resume path.
 
-**Existing tests to extend rather than duplicate:** the AgentFS import suite
-(`e2e_agentfs_import_lazy_fetch`, `e2e_agentfs_import_prefetch` — already-present ⇒ zero
-fetches, `e2e_agentfs_import_tamper_detection`), the AHR materialization tests
+**Existing tests to extend rather than duplicate:** the AgentHarborFS import suite
+(`e2e_agentharborfs_import_lazy_fetch`, `e2e_agentharborfs_import_prefetch` — already-present ⇒ zero
+fetches, `e2e_agentharborfs_import_tamper_detection`), the AHR materialization tests
 (`e2e_ahr_export_import_materializes_native_git_repo`,
-`e2e_agentfs_import_full_ahr_materialization`), the cross-env delta tests
+`e2e_agentharborfs_import_full_ahr_materialization`), the cross-env delta tests
 (`e2e_starting_points_cross_env_workflow`, `remote_delta_application`), the deterministic
 Merkle test (`test_snapshot_merkle_deterministic`), and the fleet sync test
 (`integration_multi_os_sync_mutagen_marks_slow_follower_lagging`).

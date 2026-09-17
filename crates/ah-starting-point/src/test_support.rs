@@ -13,7 +13,7 @@
 //! minimal Layer 1 stub that implements [`FsSnapshotProvider`] with
 //! deterministic, in-memory behaviour.
 //!
-//! For real integration testing with AgentFS `FsCore`, see the M2
+//! For real integration testing with AgentHarborFS `FsCore`, see the M2
 //! test infrastructure.
 
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ use async_trait::async_trait;
 
 use crate::provider::StartingPointProvider;
 
-// These imports are used by InMemoryAgentFsProvider (requires test-support feature)
+// These imports are used by InMemoryAgentHarborFsProvider (requires test-support feature)
 // and by the unit test module. They are not needed by InMemoryStartingPointProvider
 // alone, so we gate them to avoid unused-import warnings when compiling with
 // cfg(test) but without the test-support feature.
@@ -273,10 +273,10 @@ impl StartingPointProvider for InMemoryStartingPointProvider {
 pub use crate::stub_provider::{StubFsSnapshotProvider, StubSnapshotPresence};
 
 // ---------------------------------------------------------------------------
-// InMemoryAgentFsProvider — real FsCore in InMemory mode (M2)
+// InMemoryAgentHarborFsProvider — real FsCore in InMemory mode (M2)
 // ---------------------------------------------------------------------------
 
-/// A [`FsSnapshotProvider`] backed by a real `agentfs_core::FsCore` configured
+/// A [`FsSnapshotProvider`] backed by a real `agentharborfs_core::FsCore` configured
 /// with [`BackstoreMode::InMemory`].
 ///
 /// This provider gives real CoW snapshot and branch semantics without touching
@@ -287,7 +287,7 @@ pub use crate::stub_provider::{StubFsSnapshotProvider, StubSnapshotPresence};
 ///
 /// # Design
 ///
-/// - Wraps `Arc<agentfs_core::FsCore>` so the provider is `Send + Sync`.
+/// - Wraps `Arc<agentharborfs_core::FsCore>` so the provider is `Send + Sync`.
 /// - Maintains a "default" PID used for snapshot operations (registered as
 ///   pid=1, parent=1, uid=0, gid=0).
 /// - Generates unique synthetic PIDs for each branch workspace via an
@@ -305,29 +305,29 @@ pub use crate::stub_provider::{StubFsSnapshotProvider, StubSnapshotPresence};
 /// | `list_snapshots()`          | `snapshot_list()`                      |
 /// | `cleanup()`                 | `branch_delete()`                      |
 #[cfg(feature = "test-support")]
-pub struct InMemoryAgentFsProvider {
+pub struct InMemoryAgentHarborFsProvider {
     /// The in-memory FsCore instance providing real CoW snapshot semantics.
-    core: Arc<agentfs_core::FsCore>,
+    core: Arc<agentharborfs_core::FsCore>,
     /// Default PID used for snapshot/branch operations on the "main" branch.
-    default_pid: agentfs_core::PID,
+    default_pid: agentharborfs_core::PID,
     /// Counter for generating unique synthetic process IDs for branch workspaces.
     /// Starts at 1000 to avoid collisions with the default PID (1).
     next_pid: std::sync::atomic::AtomicU32,
 }
 
 #[cfg(feature = "test-support")]
-impl InMemoryAgentFsProvider {
-    /// Create a new in-memory AgentFS provider.
+impl InMemoryAgentHarborFsProvider {
+    /// Create a new in-memory AgentHarborFS provider.
     ///
     /// Initialises a `FsCore` with `BackstoreMode::InMemory` and registers
     /// a default process (pid=1) for snapshot operations.
     pub fn new() -> Self {
-        let config = agentfs_core::FsConfig {
-            backstore: agentfs_core::config::BackstoreMode::InMemory,
+        let config = agentharborfs_core::FsConfig {
+            backstore: agentharborfs_core::config::BackstoreMode::InMemory,
             ..Default::default()
         };
-        let core =
-            agentfs_core::FsCore::new(config).expect("in-memory FsCore creation should not fail");
+        let core = agentharborfs_core::FsCore::new(config)
+            .expect("in-memory FsCore creation should not fail");
         // Register a default process used for snapshot operations on the main branch.
         let default_pid = core.register_process(1, 1, 0, 0);
         Self {
@@ -341,42 +341,42 @@ impl InMemoryAgentFsProvider {
     ///
     /// Each branch workspace gets its own PID so that FsCore can track
     /// per-process branch bindings independently.
-    fn allocate_pid(&self) -> agentfs_core::PID {
+    fn allocate_pid(&self) -> agentharborfs_core::PID {
         let pid_val = self.next_pid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.core.register_process(pid_val, 1, 0, 0)
     }
 
     /// Access the underlying `FsCore` for advanced test scenarios
     /// (e.g. writing files into the VFS before snapshotting).
-    pub fn core(&self) -> &agentfs_core::FsCore {
+    pub fn core(&self) -> &agentharborfs_core::FsCore {
         &self.core
     }
 
     /// Access the default PID for direct FsCore operations in tests.
-    pub fn default_pid(&self) -> &agentfs_core::PID {
+    pub fn default_pid(&self) -> &agentharborfs_core::PID {
         &self.default_pid
     }
 }
 
 #[cfg(feature = "test-support")]
-impl Default for InMemoryAgentFsProvider {
+impl Default for InMemoryAgentHarborFsProvider {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[cfg(feature = "test-support")]
-impl FsSnapshotProvider for InMemoryAgentFsProvider {
+impl FsSnapshotProvider for InMemoryAgentHarborFsProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
 
     fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
-            notes: vec!["In-memory AgentFS FsCore for testing".to_string()],
+            notes: vec!["In-memory AgentHarborFS FsCore for testing".to_string()],
             metadata: HashMap::new(),
         }
     }
@@ -412,12 +412,12 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
 
         // The exec_path is synthetic — files live in FsCore's in-memory VFS.
         // Tests that need to verify file content should use FsCore API or export_snapshot.
-        let exec_path = std::env::temp_dir().join(format!("ah-agentfs-inmem-{branch_id}"));
+        let exec_path = std::env::temp_dir().join(format!("ah-agentharborfs-inmem-{branch_id}"));
 
         Ok(PreparedWorkspace {
             exec_path,
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: branch_id.to_string(),
         })
     }
@@ -453,25 +453,28 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
         Ok(SnapshotRef {
             id: snapshot_id.to_string(),
             label: label.map(String::from),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         })
     }
 
     fn mount_readonly(&self, snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
         // Parse the snapshot ID from its hex string representation.
-        let snapshot_id: agentfs_core::SnapshotId = snap.id.parse().map_err(|e: String| {
-            ah_fs_snapshots_traits::Error::provider(format!(
-                "invalid snapshot ID '{}': {e}",
-                snap.id
-            ))
-        })?;
+        let snapshot_id: agentharborfs_core::SnapshotId =
+            snap.id.parse().map_err(|e: String| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "invalid snapshot ID '{}': {e}",
+                    snap.id
+                ))
+            })?;
 
         // Export to a temporary directory. The tempfile crate's TempDir would
         // normally be dropped, so we use tempfile::Builder to create a named
         // temp dir that persists (the caller is responsible for cleanup).
-        let export_dir =
-            tempfile::Builder::new().prefix("ah-agentfs-readonly-").tempdir().map_err(|e| {
+        let export_dir = tempfile::Builder::new()
+            .prefix("ah-agentharborfs-readonly-")
+            .tempdir()
+            .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "failed to create temp dir for readonly mount: {e}"
                 ))
@@ -495,12 +498,13 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
         mode: WorkingCopyMode,
     ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
         // Parse the snapshot ID from its hex string representation.
-        let snapshot_id: agentfs_core::SnapshotId = snap.id.parse().map_err(|e: String| {
-            ah_fs_snapshots_traits::Error::provider(format!(
-                "invalid snapshot ID '{}': {e}",
-                snap.id
-            ))
-        })?;
+        let snapshot_id: agentharborfs_core::SnapshotId =
+            snap.id.parse().map_err(|e: String| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "invalid snapshot ID '{}': {e}",
+                    snap.id
+                ))
+            })?;
 
         let branch_id = self.core.branch_create_from_snapshot(snapshot_id, None).map_err(|e| {
             ah_fs_snapshots_traits::Error::provider(format!(
@@ -519,12 +523,12 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
             })?;
 
         // Synthetic exec_path — the files live in FsCore's in-memory VFS.
-        let exec_path = std::env::temp_dir().join(format!("ah-agentfs-inmem-{branch_id}"));
+        let exec_path = std::env::temp_dir().join(format!("ah-agentharborfs-inmem-{branch_id}"));
 
         Ok(PreparedWorkspace {
             exec_path,
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: branch_id.to_string(),
         })
     }
@@ -540,7 +544,7 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
                 snapshot: SnapshotRef {
                     id: snap_id.to_string(),
                     label: name,
-                    provider: SnapshotProviderKind::AgentFs,
+                    provider: SnapshotProviderKind::AgentHarborFs,
                     meta: HashMap::new(),
                 },
                 // In-memory FsCore does not track creation timestamps.
@@ -552,18 +556,19 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
     }
 
     fn delete_snapshot(&self, snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<()> {
-        if snap.provider != SnapshotProviderKind::AgentFs {
+        if snap.provider != SnapshotProviderKind::AgentHarborFs {
             return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                "snapshot provider {:?} does not match AgentFS",
+                "snapshot provider {:?} does not match AgentHarborFS",
                 snap.provider
             )));
         }
-        let snapshot_id: agentfs_core::SnapshotId = snap.id.parse().map_err(|e: String| {
-            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                "invalid snapshot ID for deletion '{}': {e}",
-                snap.id
-            ))
-        })?;
+        let snapshot_id: agentharborfs_core::SnapshotId =
+            snap.id.parse().map_err(|e: String| {
+                ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                    "invalid snapshot ID for deletion '{}': {e}",
+                    snap.id
+                ))
+            })?;
 
         self.core.snapshot_delete(snapshot_id).map_err(|e| {
             ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
@@ -576,15 +581,15 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
         // Workspace cleanup tokens are canonical BranchId encodings. Snapshot
         // IDs use the separate delete_snapshot path and are never accepted as
         // branch cleanup authority.
-        let branch_id: agentfs_core::BranchId = token.parse().map_err(|e: String| {
+        let branch_id: agentharborfs_core::BranchId = token.parse().map_err(|e: String| {
             ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
                 "invalid branch ID in cleanup token '{}': {e}",
                 token
             ))
         })?;
-        if branch_id == agentfs_core::BranchId::DEFAULT {
+        if branch_id == agentharborfs_core::BranchId::DEFAULT {
             return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(
-                "the default AgentFS branch is not valid workspace cleanup authority",
+                "the default AgentHarborFS branch is not valid workspace cleanup authority",
             ));
         }
 
@@ -604,7 +609,7 @@ impl FsSnapshotProvider for InMemoryAgentFsProvider {
 
 #[cfg(feature = "test-support")]
 impl crate::HostFsStartingPointProvider {
-    /// Create a `HostFsStartingPointProvider` backed by an in-memory AgentFS
+    /// Create a `HostFsStartingPointProvider` backed by an in-memory AgentHarborFS
     /// `FsCore`.
     ///
     /// This provides real CoW snapshot semantics without touching disk, making
@@ -619,7 +624,7 @@ impl crate::HostFsStartingPointProvider {
     /// let provider = HostFsStartingPointProvider::in_memory();
     /// ```
     pub fn in_memory() -> Self {
-        Self::new(Box::new(InMemoryAgentFsProvider::new()))
+        Self::new(Box::new(InMemoryAgentHarborFsProvider::new()))
     }
 }
 

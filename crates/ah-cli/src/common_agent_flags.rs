@@ -327,10 +327,10 @@ pub struct CommonAgentFlags {
     /// Defaults to `auto`, which per
     /// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
-    /// AgentFS → Git and picks the highest-scoring one. When a CoW overlay is
+    /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
     /// requested but only Git qualifies, the orchestrator falls back to a
     /// worktree and emits a diagnostic.
-    /// Accepted values: `auto|zfs|btrfs|agentfs|git|disable`.
+    /// Accepted values: `auto|zfs|btrfs|agentharborfs|git|disable`.
     #[arg(long, value_enum, default_value = "auto")]
     pub fs_snapshots: FsSnapshotsType,
 

@@ -344,8 +344,8 @@ async fn test_session_timeline_seek_round_trip() -> anyhow::Result<()> {
     );
     let session_after_seek = client.get_session(&session_id).await?;
     assert_eq!(
-        session_after_seek.agentfs_branch_id, session_before_seek.agentfs_branch_id,
-        "seeking must not retarget the active AgentFS branch"
+        session_after_seek.agentharborfs_branch_id, session_before_seek.agentharborfs_branch_id,
+        "seeking must not retarget the active AgentHarborFS branch"
     );
     assert_eq!(
         session_after_seek.head_snapshot, session_before_seek.head_snapshot,

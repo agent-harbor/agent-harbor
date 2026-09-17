@@ -10,6 +10,7 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod claude;
 pub mod config;
 pub mod crypto;
 pub mod error;
@@ -45,6 +46,7 @@ pub use types::{
 
 /// Test utilities for logging and fixtures
 pub mod test_utils {
+    use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,6 +80,49 @@ pub mod test_utils {
         }
 
         log_path
+    }
+
+    /// Unique retained test log that reports its path and size when a test panics.
+    pub struct TestLog {
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        /// Create a retained log for one test execution.
+        pub fn new(test_name: &str) -> Self {
+            Self {
+                path: setup_test_logging(test_name),
+            }
+        }
+
+        /// Append one secret-free diagnostic line to the retained log.
+        pub fn append(&self, message: impl AsRef<str>) {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("open retained test log");
+            writeln!(file, "{}", message.as_ref()).expect("append retained test log");
+        }
+
+        /// Return the retained log path.
+        pub fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
     }
 }
 

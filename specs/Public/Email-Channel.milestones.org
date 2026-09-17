@@ -268,7 +268,7 @@
       description: A DKIM-failing message from a sender whose StaticDmarcResolver returns p=quarantine is buffered in the in-memory QuarantineStore; the inner dispatcher is NOT invoked; the admin GET /chat/email/quarantine endpoint returns the buffered entry
       status: passed
     - test_name: email_e2e_real_mailbox_canary
-      file: docs/operations/email-cutover.md (manual test plan)
+      file: docs/operations/email-cutover.md
       description: Operator-driven manual cutover test: provision a real mailbox at agent@<ah-domain>; configure DKIM signing; install via /chat/email/install; send a test email from a personal account; observe the agent's reply threaded onto the original; verify chat_webhook_deliveries has the Message-ID row; revoke the install; verify chat_org_installs.revoked_at is set
       status: passed
 

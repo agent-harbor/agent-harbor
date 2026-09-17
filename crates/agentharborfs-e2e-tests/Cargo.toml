@@ -1,0 +1,67 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agentharborfs-e2e-tests"
+description = "End-to-end tests for AgentHarborFS (interpose and FUSE modes)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agentharborfs-e2e-test-helper"
+path = "src/bin/test_helper.rs"
+
+[dependencies]
+agentharborfs = { workspace = true }
+agentharborfs-core = { workspace = true }
+agentharborfs-daemon = { workspace = true }
+agentharborfs-proto = { workspace = true }
+ah-test-paths = { workspace = true }
+ethereum_ssz = { workspace = true }
+ethereum_ssz_derive = { workspace = true }
+libc = { workspace = true }
+once_cell = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+unicode-normalization = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# macOS-specific dependencies
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true }
+core-foundation-sys = { workspace = true }
+fsevent-sys = { workspace = true }
+
+# Windows also needs agentharborfs-test-helper for WinFSP E2E tests
+[target.'cfg(target_os = "windows")'.dependencies]
+agentharborfs-test-helper = { workspace = true }
+
+# Windows integration tests (under `tests/`) need the WinFSP host
+# auto-spawn helper plus the canonical mount-point lookup.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+ah-domain-types = { workspace = true }
+ah-fs-snapshots = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+agentharborfs-test-helper = { workspace = true }
+
+# SSH-Remote-Sessions M3: the remote-child-shares-agent-harbor-fs-view test drives the
+# remote-session daemon's command-exec service and the passthrough recorder
+# against the shim that this crate already builds + discovers.
+[target.'cfg(unix)'.dev-dependencies]
+ah-passthrough-protocol = { workspace = true }
+ah-recorder = { workspace = true }
+ah-remote-exec = { workspace = true, features = ["test-support"] }
+# SSH-Remote-Sessions M8 Part 1: the real-session FS-view proof drives a live
+# RemoteSession (deploy daemon + shim, forward sockets) over the loopback sshd
+# fixture, so it needs the client orchestrator and the test-support fixture.
+ah-remote-session = { workspace = true }
+ah-remote-session-daemon = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }

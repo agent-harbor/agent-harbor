@@ -48,7 +48,7 @@ use ah_cloud_bootstrap::{
 #[cfg(unix)]
 use ah_enroll_config::CURRENT_SCHEMA_VERSION;
 use ah_enroll_config::{
-    EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
+    EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, EnrollmentState, IdentityProviderKind,
 };
 
 /// Default install target for the service-owned redemption copy.
@@ -404,44 +404,33 @@ fn locate_carrier(canonical_target: &Path, test_mode: bool) -> Result<Option<Fou
     // pointing at a file the test wrote.
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_CLOUD_INIT") {
         let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(Some(read_carrier(
-                &p,
-                CarrierKind::CloudInitUserData,
-                test_mode,
-            )?));
+        if let Some(found) = read_optional_carrier(&p, CarrierKind::CloudInitUserData, test_mode)? {
+            return Ok(Some(found));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_FW_CFG") {
         let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::FwCfgRaw, test_mode)?));
+        if let Some(found) = read_optional_carrier(&p, CarrierKind::FwCfgRaw, test_mode)? {
+            return Ok(Some(found));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_TART") {
         let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(Some(read_carrier(
-                &p,
-                CarrierKind::TartVirtioFs,
-                test_mode,
-            )?));
+        if let Some(found) = read_optional_carrier(&p, CarrierKind::TartVirtioFs, test_mode)? {
+            return Ok(Some(found));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO") {
         let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::NoCloudIso, test_mode)?));
+        if let Some(found) = read_optional_carrier(&p, CarrierKind::NoCloudIso, test_mode)? {
+            return Ok(Some(found));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_WINDOWS") {
         let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(Some(read_carrier(
-                &p,
-                CarrierKind::WindowsProgramData,
-                test_mode,
-            )?));
+        if let Some(found) = read_optional_carrier(&p, CarrierKind::WindowsProgramData, test_mode)?
+        {
+            return Ok(Some(found));
         }
     }
 
@@ -451,22 +440,22 @@ fn locate_carrier(canonical_target: &Path, test_mode: bool) -> Result<Option<Fou
     let transient_handoff = std::env::var_os("AH_BOOTSTRAP_TRANSIENT_JSON_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(TRANSIENT_BOOTSTRAP_JSON_PATH));
-    if transient_handoff != canonical_target && transient_handoff.is_file() {
-        return Ok(Some(read_carrier(
-            &transient_handoff,
-            CarrierKind::TransientHandoff,
-            test_mode,
-        )?));
+    if transient_handoff != canonical_target {
+        if let Some(found) =
+            read_optional_carrier(&transient_handoff, CarrierKind::TransientHandoff, test_mode)?
+        {
+            return Ok(Some(found));
+        }
     }
     // Generic "any path" override for non-Windows tests that don't want
     // to think about which carrier kind they're using.
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_PATH") {
         let p = PathBuf::from(path);
-        if p.exists() {
+        let kind = guess_carrier_kind(&p);
+        if let Some(found) = read_optional_carrier(&p, kind, test_mode)? {
             // Best-guess: dispatch by extension. `.iso` → NoCloud ISO;
             // `.json` → plain JSON; otherwise treat as cloud-init YAML.
-            let kind = guess_carrier_kind(&p);
-            return Ok(Some(read_carrier(&p, kind, test_mode)?));
+            return Ok(Some(found));
         }
     }
 
@@ -491,26 +480,42 @@ fn locate_carrier(canonical_target: &Path, test_mode: bool) -> Result<Option<Fou
         return Ok(Some(carrier));
     }
     let fw = Path::new(CARRIER_FW_CFG_RAW);
-    if fw.exists() {
-        return Ok(Some(read_carrier(fw, CarrierKind::FwCfgRaw, test_mode)?));
+    if let Some(found) = read_optional_carrier(fw, CarrierKind::FwCfgRaw, test_mode)? {
+        return Ok(Some(found));
     }
     let tart = Path::new(CARRIER_TART_SHARE);
-    if tart.exists() {
-        return Ok(Some(read_carrier(
-            tart,
-            CarrierKind::TartVirtioFs,
-            test_mode,
-        )?));
+    if let Some(found) = read_optional_carrier(tart, CarrierKind::TartVirtioFs, test_mode)? {
+        return Ok(Some(found));
     }
     let win = Path::new(CARRIER_WINDOWS);
-    if win.exists() {
-        return Ok(Some(read_carrier(
-            win,
-            CarrierKind::WindowsProgramData,
-            test_mode,
-        )?));
+    if let Some(found) = read_optional_carrier(win, CarrierKind::WindowsProgramData, test_mode)? {
+        return Ok(Some(found));
     }
     Ok(None)
+}
+
+/// Read a candidate without a check-then-open race. Only a real `ENOENT`
+/// means "absent"; permission failures, dangling symlinks, and invalid file
+/// types are present-but-inaccessible carriers and must remain fatal even when
+/// the caller permits a genuinely missing carrier.
+fn read_optional_carrier(
+    path: &Path,
+    kind: CarrierKind,
+    test_mode: bool,
+) -> Result<Option<FoundCarrier>> {
+    match read_carrier(path, kind, test_mode) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if carrier_error_is_not_found(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn carrier_error_is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Authenticate a transient handoff left by a crash after staging.
@@ -665,17 +670,28 @@ fn decode_env_carrier(b64: &str) -> Result<FoundCarrier> {
 /// the newest file; if timestamps are unavailable we keep a stable path
 /// order for deterministic diagnostics.
 fn find_cloud_init_user_data_candidates(root: &Path) -> Result<Vec<PathBuf>> {
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("scan cloud-init root {}", root.display()));
+        }
+    };
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for entry in
-        fs::read_dir(root).with_context(|| format!("scan cloud-init root {}", root.display()))?
-    {
+    for entry in entries {
         let entry = entry?;
         let user_data = entry.path().join("user-data.txt");
-        if user_data.is_file() {
-            candidates.push(user_data);
+        match fs::symlink_metadata(&user_data) {
+            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+                candidates.push(user_data);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect cloud-init user-data {}", user_data.display())
+                });
+            }
         }
     }
     candidates.sort_by(|a, b| {
@@ -1479,6 +1495,10 @@ fn seed_enrollment(
         identity_exec_command: None,
         bootstrap_source: Some(bootstrap_json.to_path_buf()),
         state: EnrollmentState::Active,
+        // Executor-Enrollment.md §2.4.4: a carrier-seeded cloud VM was placed
+        // in the fleet by an operator (§3.7), not by a signed-in user's
+        // daemon, so the row is operator-owned.
+        source: EnrollmentSource::Operator,
     };
     let mut changed = match registry.get(&name) {
         Some(existing) if existing == &entry => false,
@@ -1795,6 +1815,21 @@ fn trigger_enrollment_daemon(_state_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carrier_probe_treats_only_not_found_as_absent() {
+        let missing = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context("open optional carrier");
+        let inaccessible =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .context("open optional carrier");
+
+        assert!(carrier_error_is_not_found(&missing));
+        assert!(
+            !carrier_error_is_not_found(&inaccessible),
+            "permission-denied carriers are present failures, not missing carriers"
+        );
+    }
 
     #[test]
     fn derive_enrollment_name_hashes_the_full_normalized_url() {

@@ -399,7 +399,7 @@ describe('Agent Harbor per-task SCM provider', () => {
           : undefined;
       },
       10_000,
-      'daemon session files to include seeded AgentFS branch diff',
+      'daemon session files to include seeded AgentHarborFS branch diff',
     );
     await addWorkspaceFolder(task.workspacePath);
     await recoverWorkbenchAfterWorkspaceOpen(task.workspacePath);
@@ -446,7 +446,7 @@ describe('Agent Harbor per-task SCM provider', () => {
     const originalUri = await quickDiffOriginal(resource!.resourceUri);
     expect(originalUri).toBe(resource!.originalUri);
     expect(originalUri).toContain(
-      `agentfs://branch-bases/${branchId}/${singleTaskScenario.expectedFile}`,
+      `agentharborfs://branch-bases/${branchId}/${singleTaskScenario.expectedFile}`,
     );
     expect(originalUri).toContain(resource!.baseSnapshotId);
     expect(decodeURIComponent(originalUri!)).toContain(resource!.baseContentId);

@@ -7,7 +7,7 @@
 //! agent sessions can be launched almost instantly. Starting points come in three
 //! flavours — clean clone, clean build, and dirty — and are managed by a
 //! [`StartingPointProvider`] trait (defined in the `ah-rest-server` crate) that
-//! abstracts over different storage backends (ZFS, Btrfs, AgentFS, Git).
+//! abstracts over different storage backends (ZFS, Btrfs, AgentHarborFS, Git).
 //!
 //! This module contains the pure data types that are shared across the REST API,
 //! the local database, the TUI, and other components. No business logic lives
@@ -126,7 +126,7 @@ impl std::fmt::Display for StartingPointArtifactId {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum StartingPointArtifactKind {
-    /// A local filesystem snapshot managed by ZFS, Btrfs, AgentFS, Git, or
+    /// A local filesystem snapshot managed by ZFS, Btrfs, AgentHarborFS, Git, or
     /// another filesystem snapshot provider.
     FilesystemSnapshot,
 
@@ -270,6 +270,27 @@ pub struct ProviderNativeArtifactRef {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Source content physically materialized in a starting-point artifact.
+///
+/// Legacy artifacts and Layer-4 starting points contain a complete checkout.
+/// Dependency-only Layer-3 artifacts contain only declared dependency inputs;
+/// their identity is therefore keyed by the recipe dependency cache key and
+/// does not vary with the Git commit from which those inputs were captured.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartingPointSourceMaterialization {
+    /// The artifact contains source associated with `resolved_source_commit`.
+    #[default]
+    FullCheckout,
+
+    /// The artifact contains declared dependency inputs but no source checkout.
+    DependencyInputsOnly,
+}
+
+fn source_materialization_is_full_checkout(value: &StartingPointSourceMaterialization) -> bool {
+    *value == StartingPointSourceMaterialization::FullCheckout
+}
+
 /// First-class artifact metadata for a starting point.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StartingPointArtifact {
@@ -287,7 +308,15 @@ pub struct StartingPointArtifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_cache_key: Option<String>,
 
-    /// Resolved source commit materialized in the artifact.
+    /// Source materialization boundary represented by this artifact.
+    #[serde(
+        default,
+        skip_serializing_if = "source_materialization_is_full_checkout"
+    )]
+    pub source_materialization: StartingPointSourceMaterialization,
+
+    /// Resolved Git commit materialized in the artifact, or the commit from
+    /// which dependency inputs were captured for a dependency-only artifact.
     pub resolved_source_commit: String,
 
     /// Source ref requested before resolution, for example `refs/heads/main`.
@@ -365,6 +394,7 @@ impl StartingPointArtifact {
             kind: StartingPointArtifactKind::FilesystemSnapshot,
             parent_layer: None,
             recipe_cache_key: None,
+            source_materialization: StartingPointSourceMaterialization::FullCheckout,
             resolved_source_commit: resolved_source_commit.into(),
             source_ref: None,
             execution_environment: StartingPointExecutionEnvironment::local_host(),
@@ -388,6 +418,7 @@ impl StartingPointArtifact {
             kind: init.kind,
             parent_layer: init.parent_layer.as_ref(),
             recipe_cache_key: init.recipe_cache_key.as_deref(),
+            source_materialization: init.source_materialization,
             resolved_source_commit: &init.resolved_source_commit,
             source_ref: init.source_ref.as_deref(),
             execution_environment: &init.execution_environment,
@@ -400,6 +431,7 @@ impl StartingPointArtifact {
             kind: init.kind,
             parent_layer: init.parent_layer,
             recipe_cache_key: init.recipe_cache_key,
+            source_materialization: init.source_materialization,
             resolved_source_commit: init.resolved_source_commit,
             source_ref: init.source_ref,
             execution_environment: init.execution_environment,
@@ -421,21 +453,45 @@ impl StartingPointArtifact {
     pub fn compute_identity(
         input: StartingPointArtifactIdentityInput<'_>,
     ) -> StartingPointArtifactId {
-        let payload = ArtifactIdentityPayload {
-            schema_version: 1,
-            kind: input.kind,
-            parent_layer: input.parent_layer,
-            recipe_cache_key: input.recipe_cache_key,
-            resolved_source_commit: input.resolved_source_commit,
-            source_ref: input.source_ref,
-            execution_environment: input.execution_environment,
-            architecture: input.architecture,
-            provider_native_artifact_ref: input.provider_native_artifact_ref,
+        let identity_version = match input.source_materialization {
+            StartingPointSourceMaterialization::FullCheckout => {
+                b"ah-starting-point-artifact/v1\0".as_slice()
+            }
+            StartingPointSourceMaterialization::DependencyInputsOnly => {
+                b"ah-starting-point-artifact/v2\0".as_slice()
+            }
         };
-        let payload = serde_json::to_vec(&payload)
-            .expect("artifact identity payload contains only serializable values");
+        let payload = match input.source_materialization {
+            StartingPointSourceMaterialization::FullCheckout => {
+                serde_json::to_vec(&ArtifactIdentityPayload {
+                    schema_version: 1,
+                    kind: input.kind,
+                    parent_layer: input.parent_layer,
+                    recipe_cache_key: input.recipe_cache_key,
+                    resolved_source_commit: input.resolved_source_commit,
+                    source_ref: input.source_ref,
+                    execution_environment: input.execution_environment,
+                    architecture: input.architecture,
+                    provider_native_artifact_ref: input.provider_native_artifact_ref,
+                })
+            }
+            StartingPointSourceMaterialization::DependencyInputsOnly => {
+                serde_json::to_vec(&DependencyArtifactIdentityPayload {
+                    schema_version: 2,
+                    kind: input.kind,
+                    parent_layer: input.parent_layer,
+                    recipe_cache_key: input.recipe_cache_key,
+                    source_materialization: input.source_materialization,
+                    execution_environment: input.execution_environment,
+                    architecture: input.architecture,
+                    provider: &input.provider_native_artifact_ref.provider,
+                    provider_reference: &input.provider_native_artifact_ref.reference,
+                })
+            }
+        };
+        let payload = payload.expect("artifact identity payload contains only serializable values");
         let mut hasher = Sha256::new();
-        hasher.update(b"ah-starting-point-artifact/v1\0");
+        hasher.update(identity_version);
         hasher.update(payload);
         StartingPointArtifactId::new(format!(
             "sp-artifact-sha256-{}",
@@ -450,6 +506,7 @@ impl StartingPointArtifact {
             kind: self.kind,
             parent_layer: self.parent_layer.as_ref(),
             recipe_cache_key: self.recipe_cache_key.as_deref(),
+            source_materialization: self.source_materialization,
             resolved_source_commit: &self.resolved_source_commit,
             source_ref: self.source_ref.as_deref(),
             execution_environment: &self.execution_environment,
@@ -465,6 +522,7 @@ pub struct StartingPointArtifactInit {
     pub kind: StartingPointArtifactKind,
     pub parent_layer: Option<StartingPointArtifactId>,
     pub recipe_cache_key: Option<String>,
+    pub source_materialization: StartingPointSourceMaterialization,
     pub resolved_source_commit: String,
     pub source_ref: Option<String>,
     pub execution_environment: StartingPointExecutionEnvironment,
@@ -508,6 +566,7 @@ pub struct StartingPointArtifactIdentityInput<'a> {
     pub kind: StartingPointArtifactKind,
     pub parent_layer: Option<&'a StartingPointArtifactId>,
     pub recipe_cache_key: Option<&'a str>,
+    pub source_materialization: StartingPointSourceMaterialization,
     pub resolved_source_commit: &'a str,
     pub source_ref: Option<&'a str>,
     pub execution_environment: &'a StartingPointExecutionEnvironment,
@@ -526,6 +585,19 @@ struct ArtifactIdentityPayload<'a> {
     execution_environment: &'a StartingPointExecutionEnvironment,
     architecture: &'a StartingPointArchitecture,
     provider_native_artifact_ref: &'a ProviderNativeArtifactRef,
+}
+
+#[derive(Serialize)]
+struct DependencyArtifactIdentityPayload<'a> {
+    schema_version: u8,
+    kind: StartingPointArtifactKind,
+    parent_layer: Option<&'a StartingPointArtifactId>,
+    recipe_cache_key: Option<&'a str>,
+    source_materialization: StartingPointSourceMaterialization,
+    execution_environment: &'a StartingPointExecutionEnvironment,
+    architecture: &'a StartingPointArchitecture,
+    provider: &'a str,
+    provider_reference: &'a str,
 }
 
 fn snapshot_provider_name(provider_kind: &crate::fs_snapshots::SnapshotProviderKind) -> String {
@@ -558,7 +630,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum StorageBackend {
-    /// Filesystem snapshot (ZFS, Btrfs, AgentFS, Git).
+    /// Filesystem snapshot (ZFS, Btrfs, AgentHarborFS, Git).
     ///
     /// The same backend is used in every execution context (local host,
     /// long-lived containers, long-lived VMs) because each environment
@@ -1218,6 +1290,7 @@ mod tests {
             kind: StartingPointArtifactKind::OciImage,
             parent_layer: Some(StartingPointArtifactId::new("sp-artifact-parent")),
             recipe_cache_key: Some("recipe-v1-linux-x86_64".to_string()),
+            source_materialization: StartingPointSourceMaterialization::FullCheckout,
             resolved_source_commit: "0123456789abcdef".to_string(),
             source_ref: Some("refs/heads/main".to_string()),
             execution_environment: StartingPointExecutionEnvironment {
@@ -1256,6 +1329,113 @@ mod tests {
     }
 
     #[test]
+    fn starting_point_source_materialization_preserves_v1_and_scopes_v2_identity() {
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-domain-types/starting-point");
+        std::fs::create_dir_all(&log_dir).expect("create starting-point identity log directory");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "source-materialization-{}-{nonce}.log",
+            std::process::id()
+        ));
+
+        let old_json = r#"{
+            "id":"sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7",
+            "kind":"oci-image",
+            "parent_layer":"sp-artifact-parent",
+            "recipe_cache_key":"recipe-v1-linux-x86_64",
+            "resolved_source_commit":"0123456789abcdef",
+            "source_ref":"refs/heads/main",
+            "execution_environment":{"kind":"devcontainer","name":"default-devcontainer"},
+            "architecture":{"os":"linux","arch":"x86_64"},
+            "provider_native_artifact_ref":{"provider":"oci","reference":"registry.example.com/repo/startingpoint:main","metadata":{"digest":"sha256:abcdef"}},
+            "size_bytes":123456,
+            "actual_size_bytes":98765,
+            "logical_size_bytes":123456,
+            "build_duration":9876,
+            "created_at":"2026-06-30T12:00:00Z",
+            "last_used_at":"2026-06-30T12:00:00Z",
+            "use_count":3,
+            "retention_class":"cache"
+        }"#;
+        let legacy: StartingPointArtifact =
+            serde_json::from_str(old_json).expect("deserialize pre-materialization artifact JSON");
+        assert_eq!(
+            legacy.source_materialization,
+            StartingPointSourceMaterialization::FullCheckout,
+            "old artifact JSON must default to FullCheckout; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            legacy.id,
+            legacy.expected_identity(),
+            "the historical v1 artifact ID changed; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            legacy.id.as_str(),
+            "sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7",
+            "the historical v1 identity bytes changed; log={}",
+            log_path.display()
+        );
+        assert!(
+            !serde_json::to_string(&legacy)
+                .expect("serialize legacy artifact")
+                .contains("source_materialization"),
+            "FullCheckout must remain absent from the legacy wire shape; log={}",
+            log_path.display()
+        );
+
+        let mut first = legacy.clone();
+        first.source_materialization = StartingPointSourceMaterialization::DependencyInputsOnly;
+        first.recipe_cache_key =
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        first.resolved_source_commit = "1111111111111111111111111111111111111111".to_string();
+        first.source_ref = Some("refs/heads/main".to_string());
+        first.provider_native_artifact_ref.reference = format!(
+            "registry.example.com/repo:layer3-{}",
+            first.recipe_cache_key.as_deref().expect("dependency key")
+        );
+        first.id = first.expected_identity();
+        let mut source_only = first.clone();
+        source_only.resolved_source_commit = "2222222222222222222222222222222222222222".to_string();
+        source_only.source_ref = Some("refs/heads/feature".to_string());
+        source_only.id = source_only.expected_identity();
+        assert_eq!(
+            first.id,
+            source_only.id,
+            "dependency-only v2 identity must omit source commit/ref; log={}",
+            log_path.display()
+        );
+        assert_ne!(
+            first.resolved_source_commit,
+            source_only.resolved_source_commit,
+            "dependency-only records must retain honest source provenance; log={}",
+            log_path.display()
+        );
+        assert_ne!(
+            first.source_ref,
+            source_only.source_ref,
+            "dependency-only records must retain the requested source ref; log={}",
+            log_path.display()
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "legacy_id={}\ndependency_id={}\nfirst_commit={}\nsource_only_commit={}\n",
+                legacy.id,
+                first.id,
+                first.resolved_source_commit,
+                source_only.resolved_source_commit
+            ),
+        )
+        .expect("write starting-point identity regression log");
+    }
+
+    #[test]
     fn test_starting_point_artifact_identity_changes_on_immutable_inputs() {
         let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T12:00:00Z")
             .unwrap()
@@ -1264,6 +1444,7 @@ mod tests {
             kind: StartingPointArtifactKind::CloudVmImage,
             parent_layer: Some(StartingPointArtifactId::new("parent-a")),
             recipe_cache_key: Some("recipe-a".to_string()),
+            source_materialization: StartingPointSourceMaterialization::FullCheckout,
             resolved_source_commit: "commit-a".to_string(),
             source_ref: Some("refs/heads/main".to_string()),
             execution_environment: StartingPointExecutionEnvironment {

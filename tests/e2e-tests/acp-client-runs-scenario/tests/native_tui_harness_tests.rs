@@ -53,7 +53,11 @@ use tempfile::TempDir;
 use tracing::info;
 use uuid::Uuid;
 
-const VERIFIED_CODEX_VERSION: &str = "0.144.1";
+/// Kept equal to `codex-default` in `nix/agent-versions.nix` by
+/// [`assert_codex_version_matches_flake_pin`]. 0.153.4 is the first pinned Codex
+/// that bootstraps a thread title beside the semantic turn, which is why
+/// [`assert_codex_responses_request`] expects two logical requests.
+const VERIFIED_CODEX_VERSION: &str = "0.153.4";
 // Gemini is the one agent whose dev-shell build is NOT pinned by
 // `nix/agent-versions.nix`: the Nix shell exposes `pkgs.gemini-cli` straight
 // from the pinned nixpkgs (see `reviewCodingAgents` in
@@ -238,7 +242,34 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
             Uuid::parse_str(&expected_session_id)
                 .context("Claude main transcript filename is not a session UUID")?;
             let mut version = None;
-            let mut semantic_messages = Vec::new();
+            // Semantic messages are collected with the record's own `timestamp`
+            // and its physical line, then ordered by that pair below rather than
+            // by file order alone.
+            //
+            // WHY: Claude Code appends a transcript in BATCHES, and the relative
+            // flush order of two batches is not stable. A prompt submission
+            // writes `file-history-snapshot` + `user` + its `attachment` rows;
+            // turn completion writes `assistant` + `system`. On 2026-09-14 (log
+            // `live-claude-current-session-captured-in-ahr-28860-b7b577cd-…`)
+            // the completion batch reached the file BEFORE the submission batch,
+            // so the bytes read `assistant` then `user` while every record's
+            // `timestamp` and `parentUuid` chain still said user-then-assistant
+            // (`user` 09:33:47.356Z, `parentUuid: null`; `assistant`
+            // 09:33:47.814Z, chained to the user through its two attachments).
+            // The same code passed on 2026-09-10 with the identical pinned
+            // Claude 2.1.220, where the batches landed the other way round.
+            //
+            // Byte order is therefore not evidence of conversational order, and
+            // asserting on it made a correct transcript fail. The record
+            // timestamp is the transcript's own statement about ordering, so it
+            // is what the assertion reads. The physical line index breaks ties
+            // so the result stays a total order and fully deterministic.
+            let mut semantic_messages: Vec<(
+                chrono::DateTime<chrono::FixedOffset>,
+                usize,
+                String,
+                String,
+            )> = Vec::new();
             let mut bootstrap_record_types = Vec::new();
             for (line_index, line) in contents.lines().enumerate() {
                 let record: serde_json::Value = serde_json::from_str(line).with_context(|| {
@@ -295,18 +326,47 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
                         );
                         let text = claude_message_text(message)?;
                         if !text.is_empty() {
-                            semantic_messages.push((role.to_string(), text));
+                            // Fail closed: a semantic record without its own
+                            // timestamp would have no orderable position, and
+                            // silently falling back to file order is exactly
+                            // the ambiguity this ordering exists to remove.
+                            let timestamp = record
+                                .get("timestamp")
+                                .and_then(serde_json::Value::as_str)
+                                .context("Claude semantic record omitted timestamp")?;
+                            let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)
+                                .with_context(|| {
+                                    format!(
+                                        "Claude semantic record timestamp {timestamp:?} is not \
+                                         RFC 3339 in {}:{}",
+                                        path.display(),
+                                        line_index + 1
+                                    )
+                                })?;
+                            semantic_messages.push((timestamp, line_index, role.to_string(), text));
                         }
                     }
                     // These are current Claude bootstrap/control artifacts, not
                     // conversational messages. Keep their exact types as evidence
                     // and do not broadly discard unknown record shapes.
+                    //
+                    // `last-prompt` joined this list when Claude Code began
+                    // emitting it. It is metadata, not conversation, and this
+                    // tree already says so independently: the watcher classifies
+                    // it as `SessionEntryType::Unknown` and
+                    // `native_session_file_metadata_is_not_uploaded_as_rest_events`
+                    // (`crates/ah-cli/src/server/in_vm_local_services.rs`) uses
+                    // `last-prompt` as its worked example of a Claude metadata row
+                    // that must NOT surface as a visible REST log event. Listing
+                    // it here keeps the fail-closed arm below intact for genuinely
+                    // new shapes rather than widening the match.
                     "mode"
                     | "permission-mode"
                     | "file-history-snapshot"
                     | "attachment"
                     | "ai-title"
                     | "system"
+                    | "last-prompt"
                     | "queue-operation" => {
                         bootstrap_record_types.push(record_type.to_string());
                     }
@@ -316,6 +376,14 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
                     ),
                 }
             }
+            // Ordering on `(timestamp, line_index)` is a total order, so the
+            // conversational sequence below is reproducible regardless of which
+            // batch the filesystem flushed first.
+            semantic_messages.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+            let semantic_messages = semantic_messages
+                .into_iter()
+                .map(|(_, _, role, text)| (role, text))
+                .collect::<Vec<_>>();
             Ok(ClaudeSessionState {
                 path,
                 session_id: expected_session_id,
@@ -326,6 +394,79 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
             })
         })
         .collect()
+}
+
+/// A Claude transcript's conversational order is its records' own order, not
+/// the order its batches happened to reach the disk.
+///
+/// Regression for the 2026-09-14 failure of
+/// `live_claude_current_session_is_captured_in_ahr`: the turn-completion batch
+/// (`assistant` + `system`) was flushed ahead of the prompt-submission batch
+/// (`file-history-snapshot` + `user` + `attachment`s), and
+/// [`read_claude_session_states`] reported the pair as assistant-then-user
+/// purely because that is the byte order. Both fixtures below carry the SAME
+/// records with the SAME timestamps and differ only in physical order, so a
+/// reader that trusts byte order must disagree with itself between them.
+#[test]
+fn claude_semantic_order_follows_record_timestamps_not_batch_flush_order() {
+    /// One `user`/`assistant` batch pair, verbatim in shape from the captured
+    /// transcript of the failing run (timestamps and UUID chain included).
+    fn transcript_lines(session_id: &str) -> (String, String, String, String, String, String) {
+        let user = format!(
+            r#"{{"type":"user","sessionId":"{session_id}","version":"2.1.220","isSidechain":false,"uuid":"f911356b-eef4-470d-a7a7-33d419451339","parentUuid":null,"timestamp":"2026-09-14T09:33:47.356Z","message":{{"role":"user","content":"What is 2+2?"}}}}"#
+        );
+        let assistant = format!(
+            r#"{{"type":"assistant","sessionId":"{session_id}","version":"2.1.220","isSidechain":false,"uuid":"371322ea-59ba-4e80-ae79-517443e58393","parentUuid":"eb0c8112-0074-4ffe-b0e2-af12c88f4aff","timestamp":"2026-09-14T09:33:47.814Z","message":{{"role":"assistant","content":[{{"type":"text","text":"The answer is 4."}}]}}}}"#
+        );
+        let system = format!(
+            r#"{{"type":"system","sessionId":"{session_id}","version":"2.1.220","timestamp":"2026-09-14T09:33:47.818Z"}}"#
+        );
+        let snapshot = format!(
+            r#"{{"type":"file-history-snapshot","sessionId":"{session_id}","version":"2.1.220","timestamp":"2026-09-14T09:33:47.356Z"}}"#
+        );
+        let attachment = format!(
+            r#"{{"type":"attachment","sessionId":"{session_id}","version":"2.1.220","timestamp":"2026-09-14T09:33:47.355Z"}}"#
+        );
+        let mode = format!(
+            r#"{{"type":"mode","sessionId":"{session_id}","version":"2.1.220","timestamp":"2026-09-14T09:33:47.300Z"}}"#
+        );
+        (user, assistant, system, snapshot, attachment, mode)
+    }
+
+    let expected = vec![
+        ("user".to_string(), "What is 2+2?".to_string()),
+        ("assistant".to_string(), "The answer is 4.".to_string()),
+    ];
+
+    for (label, completion_batch_first) in [
+        ("submission-batch-first", false),
+        ("completion-batch-first", true),
+    ] {
+        let root = tempfile::tempdir().expect("create Claude transcript fixture root");
+        let session_id = "c1376c20-0000-4000-8000-00000000abcd";
+        let (user, assistant, system, snapshot, attachment, mode) = transcript_lines(session_id);
+        let submission = [snapshot, user, attachment.clone(), attachment];
+        let completion = [assistant, system];
+        let mut lines = vec![mode];
+        if completion_batch_first {
+            lines.extend(completion);
+            lines.extend(submission);
+        } else {
+            lines.extend(submission);
+            lines.extend(completion);
+        }
+        let mut contents = lines.join("\n");
+        contents.push('\n');
+        std::fs::write(root.path().join(format!("{session_id}.jsonl")), &contents)
+            .expect("write Claude transcript fixture");
+
+        let states = read_claude_session_states(root.path()).expect("read fixture transcript");
+        assert_eq!(states.len(), 1, "{label}: one fixture transcript");
+        assert_eq!(
+            states[0].semantic_messages, expected,
+            "{label}: the conversational order must come from the records, not the byte order"
+        );
+    }
 }
 
 // ===========================================================================
@@ -2069,59 +2210,103 @@ fn assert_codex_responses_request(contents: &str, log: &PersistentTestLog) -> Re
         "parsed_codex_proxy_requests={requests:#?}\nrequest_ids={request_ids:#?}"
     ))?;
 
-    // The scenario proxy currently records the same generating request at its
-    // observation and playback boundaries. Both rows must be byte-equivalent
-    // after removing their independent capture timestamps, and must carry one
-    // shared proxy request ID. This proves one logical request without silently
-    // accepting arbitrary duplicate or retry traffic.
-    let canonical_requests = requests
+    // The scenario proxy records the same generating request at its observation
+    // and playback boundaries, so each logical request appears as a PAIR of rows
+    // that must be byte-equivalent once their independent capture timestamps are
+    // removed, and that must share one proxy request ID. Grouping by request ID
+    // (rather than comparing adjacent rows) is what keeps that proof intact when
+    // a turn issues more than one logical request: it still rejects arbitrary
+    // duplicate or retry traffic, because every ID must carry exactly two rows.
+    let mut requests_by_id = std::collections::BTreeMap::<&str, Vec<serde_json::Value>>::new();
+    for request in &requests {
+        let request_id = request["request_id"]
+            .as_str()
+            .context("Codex proxy request omitted request_id")?;
+        let mut canonical = request.clone();
+        canonical
+            .as_object_mut()
+            .context("Codex proxy request record was not an object")?
+            .remove("timestamp")
+            .context("Codex proxy request record omitted capture timestamp")?;
+        requests_by_id.entry(request_id).or_default().push(canonical);
+    }
+    log.append(format!("requests_by_id={requests_by_id:#?}"))?;
+
+    let common_contract = |request: &serde_json::Value| {
+        request["method"] == "POST"
+            && request["path"] == "/v1/responses"
+            && request["client_format"] == "OpenAIResponses"
+            && request["agent"] == "codex"
+            && request["version"] == VERIFIED_CODEX_VERSION
+            && request["wire"] == "chat"
+            && request["api_key"] == "test-session"
+            && request["body"]["model"] == CODEX_NATIVE_SMOKE_MODEL
+            && request["body"]["stream"] == true
+    };
+    // Codex bootstraps a thread title alongside the semantic turn, exactly as
+    // the packaged Claude does (see `assert_claude_messages_request`). The two
+    // are told apart by structure, not by order: the title request constrains
+    // the response to a one-property `title` JSON schema and offers NO tools,
+    // while the turn request offers the agent's tool surface and carries the
+    // user's prompt as `input_text` with no structured-output format.
+    let title_requests = requests
         .iter()
-        .cloned()
-        .map(|mut request| {
-            request
-                .as_object_mut()
-                .context("Codex proxy request record was not an object")?
-                .remove("timestamp")
-                .context("Codex proxy request record omitted capture timestamp")?;
-            Ok(request)
+        .filter(|request| {
+            request["body"]["text"]["format"]["type"] == "json_schema"
+                && request["body"]["text"]["format"]["schema"]["required"]
+                    .as_array()
+                    .is_some_and(|required| required.len() == 1 && required[0] == "title")
+                && request["body"]["tools"].as_array().is_some_and(Vec::is_empty)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let duplicates_are_one_logical_request =
-        canonical_requests.windows(2).all(|pair| pair[0] == pair[1]);
-    anyhow::ensure!(
-        requests.len() == 2
-            && request_ids.len() == 1
-            && duplicates_are_one_logical_request
-            && requests.iter().all(|request| {
-                request["request_id"].as_str().is_some()
-                    && request["method"] == "POST"
-                    && request["path"] == "/v1/responses"
-                    && request["client_format"] == "OpenAIResponses"
-                    && request["agent"] == "codex"
-                    && request["version"] == VERIFIED_CODEX_VERSION
-                    && request["wire"] == "chat"
-                    && request["api_key"] == "test-session"
-                    && request["body"]["model"] == CODEX_NATIVE_SMOKE_MODEL
-                    && request["body"]["stream"] == true
-                    && request["body"]["input"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item["role"] == "user"
-                                && item["content"].as_array().is_some_and(|content| {
-                                    content.iter().any(|part| {
-                                        part["type"] == "input_text"
-                                            && part["text"] == "What is 2+2?"
-                                    })
+        .collect::<Vec<_>>();
+    let turn_requests = requests
+        .iter()
+        .filter(|request| {
+            request["body"]["text"]["format"].is_null()
+                && request["body"]["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+                && request["body"]["input"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["role"] == "user"
+                            && item["content"].as_array().is_some_and(|content| {
+                                content.iter().any(|part| {
+                                    part["type"] == "input_text" && part["text"] == "What is 2+2?"
                                 })
-                        })
+                            })
                     })
-            }),
-        "packaged Codex did not send exactly one logical current Responses request to the mock \
-         proxy as the expected identical observation/playback trace pair; {}",
+                })
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        requests.len() == 4
+            && request_ids.len() == 2
+            && requests.iter().all(common_contract)
+            && requests_by_id
+                .values()
+                .all(|pair| { pair.len() == 2 && pair.windows(2).all(|rows| rows[0] == rows[1]) })
+            && title_requests.len() == 2
+            && title_requests[0]["request_id"] == title_requests[1]["request_id"]
+            && turn_requests.len() == 2
+            && turn_requests[0]["request_id"] == turn_requests[1]["request_id"]
+            && title_requests[0]["request_id"] != turn_requests[0]["request_id"],
+        "packaged Codex did not send exactly one title bootstrap and one semantic Responses \
+         request to the mock proxy, each as one identical observation/playback trace pair with \
+         no retry IDs; {}",
         log.failure_hint()
     );
     Ok(())
 }
 
+/// The Codex these assertions describe must be the Codex that actually ran.
+///
+/// Comparing only the flake pin against [`VERIFIED_CODEX_VERSION`] proves the
+/// two repo-side constants agree, and NOTHING about the binary on `PATH` — so
+/// when `2315a6a59` bumped `DIY_CODEX_VERSION` to 0.153.4 without moving
+/// `codex-default`, this check kept passing (0.144.1 == 0.144.1) while every
+/// live Codex test was really driving 0.153.4. The failure then surfaced as an
+/// unexplained Responses-request shape mismatch instead of "the installed Codex
+/// is not the pinned one". The Claude, Gemini and Qwen arms already close that
+/// gap (`assert_claude_path_image_is_pinned`,
+/// `assert_windows_path_tool_is_pinned_launch`); Codex now does too.
 fn assert_codex_version_matches_flake_pin(log: &PersistentTestLog) -> Result<()> {
     let pin = unique_nix_agent_version_pin("codex-default", log)?;
     log.append(format!(
@@ -2132,6 +2317,20 @@ fn assert_codex_version_matches_flake_pin(log: &PersistentTestLog) -> Result<()>
         "live Codex assertion version drifted from the unique flake pin: {pin:?}; {}",
         log.failure_hint()
     );
+    #[cfg(windows)]
+    {
+        let resolved = which::which("codex").context("resolve packaged Codex from PATH")?;
+        let image = dunce::canonicalize(&resolved)
+            .with_context(|| format!("canonicalize PATH codex {}", resolved.display()))?;
+        assert_windows_path_image_is_pinned_install(
+            "Codex",
+            "codex",
+            "AH_INSTALLED_CODEX_VERSIONS",
+            &pin,
+            &image,
+            log,
+        )?;
+    }
     Ok(())
 }
 

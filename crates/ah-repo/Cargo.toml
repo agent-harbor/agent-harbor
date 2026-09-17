@@ -13,6 +13,12 @@ repository.workspace = true
 async-trait = "0.1"
 chrono = "0.4"
 dirs = "5.0"
+# `VcsRepo::root()` is the repository identity ~107 call sites key state on
+# (starting-point records, catalogs, session paths). `std::fs::canonicalize`
+# returns the `\\?\C:\...` verbatim form on Windows, which no other producer of
+# a repo path emits — so those keys silently failed to match. `dunce` yields the
+# ordinary spelling and is identical to the std call off Windows.
+dunce = "1.0"
 futures = "0.3"
 regex = "1.10"
 serde = { workspace = true }

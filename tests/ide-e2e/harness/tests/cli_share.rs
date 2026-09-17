@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// `e2e_cli_branch_share` imports a shared branch through an AgentFS filesystem
-// mount; the REST server returns 501 on Windows because AgentFS import mounts
-// are implemented only on Linux and macOS. Remove this gate once Windows AgentFS
+// `e2e_cli_branch_share` imports a shared branch through an AgentHarborFS filesystem
+// mount; the REST server returns 501 on Windows because AgentHarborFS import mounts
+// are implemented only on Linux and macOS. Remove this gate once Windows AgentHarborFS
 // import mounts land.
 #![cfg(unix)]
 
@@ -16,8 +16,8 @@ use std::{
 };
 
 use ah_rest_api_contract::{
-    AgentFsManifestEntry, AgentFsManifestEntryKind, CreateAgentFsBranchRequest,
-    CreateAgentFsImportRequest, CreateSnapshotRequest,
+    AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind, CreateAgentHarborFsBranchRequest,
+    CreateAgentHarborFsImportRequest, CreateSnapshotRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -142,13 +142,13 @@ async fn create_shared_branch(client: &RestClient, root: &Path) -> Result<Shared
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id,
             name: Some("m45-cli-share-branch".to_string()),
             session_id: None,
         })
         .await?;
-    let manifest = client.get_agentfs_branch_manifest(&branch.id, None).await?;
+    let manifest = client.get_agentharborfs_branch_manifest(&branch.id, None).await?;
     let file_hash = file_entry(&manifest.manifest.entries, "src/shared.txt").hash.clone();
     Ok(SharedBranch {
         branch_id: branch.id,
@@ -156,10 +156,13 @@ async fn create_shared_branch(client: &RestClient, root: &Path) -> Result<Shared
     })
 }
 
-fn file_entry<'a>(entries: &'a [AgentFsManifestEntry], path: &str) -> &'a AgentFsManifestEntry {
+fn file_entry<'a>(
+    entries: &'a [AgentHarborFsManifestEntry],
+    path: &str,
+) -> &'a AgentHarborFsManifestEntry {
     entries
         .iter()
-        .find(|entry| entry.path == path && entry.kind == AgentFsManifestEntryKind::File)
+        .find(|entry| entry.path == path && entry.kind == AgentHarborFsManifestEntryKind::File)
         .unwrap_or_else(|| panic!("manifest missing file entry {path}"))
 }
 
@@ -260,8 +263,10 @@ fn run_ah_stdout(ah: &Path, ah_home: &Path, cwd: &Path, args: &[&str]) -> Result
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_cli_branch_share() -> Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
-        ci_skip_tracker::skip!("AgentFS CLI share import tests require loaded macFUSE on macOS");
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
+        ci_skip_tracker::skip!(
+            "AgentHarborFS CLI share import tests require loaded macFUSE on macOS"
+        );
     }
 
     let mut log = TestLog::new("branch-share");
@@ -298,15 +303,16 @@ async fn e2e_cli_branch_share() -> Result<()> {
     );
 
     let imported = receiver_client
-        .create_agentfs_import(&CreateAgentFsImportRequest {
+        .create_agentharborfs_import(&CreateAgentHarborFsImportRequest {
             url: share_url.clone(),
             token: None,
             materialization_mode: None,
         })
         .await
         .context("importing CLI share URL into second daemon")?;
-    let imported_manifest =
-        receiver_client.get_agentfs_branch_manifest(&imported.branch_id, None).await?;
+    let imported_manifest = receiver_client
+        .get_agentharborfs_branch_manifest(&imported.branch_id, None)
+        .await?;
     let imported_hash = &file_entry(&imported_manifest.manifest.entries, "src/shared.txt").hash;
     assert_eq!(
         imported_hash, &shared.file_hash,
@@ -333,7 +339,7 @@ async fn e2e_cli_branch_share() -> Result<()> {
     )?;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let expired = receiver_client
-        .create_agentfs_import(&CreateAgentFsImportRequest {
+        .create_agentharborfs_import(&CreateAgentHarborFsImportRequest {
             url: expiring_url.trim().to_string(),
             token: None,
             materialization_mode: None,

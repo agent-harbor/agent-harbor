@@ -253,7 +253,7 @@
   <body>
     <h1>Agent Harbor Benchmark Results</h1>
     <div class="subtitle">
-      E2E performance: sandbox + AgentFS overhead vs vanilla git-worktree baseline
+      E2E performance: sandbox + AgentHarborFS overhead vs vanilla git-worktree baseline
     </div>
 
     <div id="meta-container"></div>
@@ -358,15 +358,15 @@
           'vanilla',
           'ah-in-place',
           'ah-git',
-          'ah-agentfs-fuse',
-          'ah-agentfs-interpose',
+          'ah-agentharborfs-fuse',
+          'ah-agentharborfs-interpose',
           'ah-zfs',
           'ah-btrfs',
           'agent-vanilla',
           'agent-ah-in-place',
           'agent-ah-git',
-          'agent-ah-agentfs-fuse',
-          'agent-ah-agentfs-interpose',
+          'agent-ah-agentharborfs-fuse',
+          'agent-ah-agentharborfs-interpose',
           'agent-ah-zfs',
           'agent-ah-btrfs',
         ];
@@ -534,7 +534,7 @@
             // per-phase delta (how much *this* phase added). The delta
             // is the proxy for "how much did the snapshot cost?" when
             // snapshots are taken at phase boundaries — the per-phase
-            // logical size delta is an upper bound on the AgentFS
+            // logical size delta is an upper bound on the AgentHarborFS
             // overlay's real CoW cost, since unchanged blocks are
             // shared with the parent snapshot.
             const phaseDisk = cfg.phase_disk_bytes || {};
@@ -578,7 +578,7 @@
             // showing `<used> · ref=<ref>`. Phases without snap
             // data render blank. When every phase's
             // `captures_content` is false (metadata-only sessions,
-            // e.g. AgentFS interpose), the label gains a footnote
+            // e.g. AgentHarborFS interpose), the label gains a footnote
             // marker so the reader knows the empty cells aren't a
             // bug — there's nothing to count.
             const phaseSnap = cfg.phase_snap_usage || {};
@@ -626,7 +626,7 @@
                 const labelText = anyCaptures ? '↳ snap (used · ref)' : '↳ snap (metadata only)';
                 const labelTitle = anyCaptures
                   ? 'Per-phase snapshot byte counts reported by the provider.'
-                  : 'Session captures metadata only (e.g. AgentFS interpose) — no byte cost to report.';
+                  : 'Session captures metadata only (e.g. AgentHarborFS interpose) — no byte cost to report.';
                 rows += `<tr class="phase-snap-row">
         <td class="phase-snap-label" title="${labelTitle}">${labelText}</td>
         <td></td>

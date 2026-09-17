@@ -41,7 +41,7 @@ reject_pattern '(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)'
 reject_pattern '(^|[^[:alnum:]_])pkill([^[:alnum:]_]|$)'
 reject_pattern 'just[[:space:]]+mount-fuse'
 reject_pattern 'just[[:space:]]+umount-fuse'
-reject_pattern '/tmp/agentfs-stress'
+reject_pattern '/tmp/agentharborfs-stress'
 reject_pattern '--allow-other'
 
 require_literal 'mktemp -d'

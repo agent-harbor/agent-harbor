@@ -9,7 +9,7 @@
 //!
 //! REST API → TaskExecutor → ACP bridge → mock-agent → FS operations
 //!
-//! Based on test patterns from scripts/test-agentfs-sandbox.sh:
+//! Based on test patterns from scripts/test-agentharborfs-sandbox.sh:
 //! - T16.2: Write isolation verification
 //! - T18.3: Read-through verification
 //! - T16.10-12: Cleanup verification
@@ -637,7 +637,7 @@ fn assert_matrix_results(
 /// Uses MockAgent for focused FS isolation testing. The FS isolation behavior
 /// is independent of the agent type - what matters is the working copy mode.
 ///
-/// Reference: T16.2 from test-agentfs-sandbox.sh
+/// Reference: T16.2 from test-agentharborfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_isolation_via_rest_api() {
     init_tracing();
@@ -855,7 +855,7 @@ async fn test_antigravity_write_isolation_via_rest_api() {
 /// Uses MockAgent for focused FS isolation testing. The FS read-through behavior
 /// is independent of the agent type - what matters is the working copy mode.
 ///
-/// Reference: T18.3 from test-agentfs-sandbox.sh
+/// Reference: T18.3 from test-agentharborfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_read_through_via_rest_api() {
     init_tracing();
@@ -1000,7 +1000,7 @@ async fn test_multi_file_operations_via_rest_api() {
 ///
 /// Tests with all available agents to ensure cleanup works regardless of agent type.
 ///
-/// Reference: T16.10-12 from test-agentfs-sandbox.sh
+/// Reference: T16.10-12 from test-agentharborfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_cleanup_verification_via_rest_api() {
     init_tracing();
@@ -1285,7 +1285,7 @@ async fn test_overlay_isolation_via_rest_api() {
     init_tracing();
     let caps = TestFilesystemCapabilities::detect();
     if !caps.is_mode_available("overlay") {
-        warn!("SKIP: Overlay (AgentFS mount) not available");
+        warn!("SKIP: Overlay (AgentHarborFS mount) not available");
         return;
     }
 
@@ -1313,8 +1313,8 @@ async fn test_overlay_isolation_via_rest_api() {
 
     info!("{}", results.detailed_report());
 
-    // Overlay mode via RestApi uses AgentFS branch isolation. The executor
-    // provisions workspaces by creating an AgentFS snapshot + branch, so the
+    // Overlay mode via RestApi uses AgentHarborFS branch isolation. The executor
+    // provisions workspaces by creating an AgentHarborFS snapshot + branch, so the
     // agent process works inside `/branches/<branch-id>/...` with full CoW
     // isolation. Verify that the test passes with correct FS isolation.
     assert!(

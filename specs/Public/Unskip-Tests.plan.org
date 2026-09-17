@@ -88,39 +88,39 @@
    but callers use =warn! + return= without tracking.
 
 *** Deliverables
-    - [X] Refactor =require_fuse_or_skip()= in =crates/agentfs/src/modes/fuse.rs= (line 801): change return type to =Option<String>=, replace =panic!= on Linux and =warn! + return= on macOS with returning =Some(reason)=
+    - [X] Refactor =require_fuse_or_skip()= in =crates/agentharborfs/src/modes/fuse.rs= (line 801): change return type to =Option<String>=, replace =panic!= on Linux and =warn! + return= on macOS with returning =Some(reason)=
     - [X] Update the 4 FUSE integration tests in =fuse.rs= (=test_fuse_mode_standalone_setup_teardown= at line 845, =test_fuse_mode_execute_command= at 903, =test_fuse_mode_file_operations= at ~955, =test_fuse_mode_teardown_idempotent= at ~1023): remove =skip_in_ci_async!=, add =if let Some(reason) = require_fuse_or_skip() { skip_void!(&reason); }=
     - [X] Update =test_find_fuse_host_binary= (line 744): remove =skip_in_ci!=; the test already handles the not-built case gracefully via =Err(_) => {}=
-    - [X] Update =crates/agentfs/tests/branch_integration_tests.rs= (=test_e2e_branch_workflow= line 104, =test_multi_branch_concurrent_access= line ~354): remove =skip_in_ci!=, convert =check_daemon_binaries_available()= caller from =warn! + return= to =skip_void!= for tracked skipping
-    - [X] Update =crates/agentfs-concurrency-stress-tests/tests/smoke.rs= (=test_basic_concurrent_operations= line ~327, =test_branch_isolation= line ~445): same pattern — remove =skip_in_ci!=, use =skip_void!= with =check_daemon_binaries_available()=
-    - [X] Update =crates/ah-cli/src/sandbox.rs= tests (~lines 3463, 3719) that skip with ="filesystem snapshot providers not available in CI"= / ="AgentFS harness not available in CI"= — replace with actual daemon/binary probes using skip macros
+    - [X] Update =crates/agentharborfs/tests/branch_integration_tests.rs= (=test_e2e_branch_workflow= line 104, =test_multi_branch_concurrent_access= line ~354): remove =skip_in_ci!=, convert =check_daemon_binaries_available()= caller from =warn! + return= to =skip_void!= for tracked skipping
+    - [X] Update =crates/agentharborfs-concurrency-stress-tests/tests/smoke.rs= (=test_basic_concurrent_operations= line ~327, =test_branch_isolation= line ~445): same pattern — remove =skip_in_ci!=, use =skip_void!= with =check_daemon_binaries_available()=
+    - [X] Update =crates/ah-cli/src/sandbox.rs= tests (~lines 3463, 3719) that skip with ="filesystem snapshot providers not available in CI"= / ="AgentHarborFS harness not available in CI"= — replace with actual daemon/binary probes using skip macros
 
 *** Verification
     - test_name: test_fuse_mode_standalone_setup_teardown
-      file: crates/agentfs/src/modes/fuse.rs
+      file: crates/agentharborfs/src/modes/fuse.rs
       description: FUSE mode setup/teardown; now probes for FUSE instead of blanket CI skip
       status: passing
 
     - test_name: test_fuse_mode_execute_command
-      file: crates/agentfs/src/modes/fuse.rs
+      file: crates/agentharborfs/src/modes/fuse.rs
       description: FUSE mode command execution; probes for FUSE capability
       status: passing
 
     - test_name: test_e2e_branch_workflow
-      file: crates/agentfs/tests/branch_integration_tests.rs
+      file: crates/agentharborfs/tests/branch_integration_tests.rs
       description: Branch workflow with FUSE; probes for daemon binaries instead of CI skip
       status: passing
 
     - test_name: test_basic_concurrent_operations
-      file: crates/agentfs-concurrency-stress-tests/tests/smoke.rs
+      file: crates/agentharborfs-concurrency-stress-tests/tests/smoke.rs
       description: Concurrent FUSE operations; probes for daemon binaries instead of CI skip
       status: passing
 
 *** Key Source Files
-    - crates/agentfs/src/modes/fuse.rs - FUSE mode implementation and integration tests; =require_fuse_or_skip()= at line 801, =fuse_available()= at 777, =fuse_host_available()= at 792
-    - crates/agentfs/tests/branch_integration_tests.rs - Branch integration tests requiring FUSE
-    - crates/agentfs-concurrency-stress-tests/src/daemon_harness.rs - =check_daemon_binaries_available()= at line 449 (already returns =Option<String>=)
-    - crates/agentfs-concurrency-stress-tests/tests/smoke.rs - Stress test smoke tests
+    - crates/agentharborfs/src/modes/fuse.rs - FUSE mode implementation and integration tests; =require_fuse_or_skip()= at line 801, =fuse_available()= at 777, =fuse_host_available()= at 792
+    - crates/agentharborfs/tests/branch_integration_tests.rs - Branch integration tests requiring FUSE
+    - crates/agentharborfs-concurrency-stress-tests/src/daemon_harness.rs - =check_daemon_binaries_available()= at line 449 (already returns =Option<String>=)
+    - crates/agentharborfs-concurrency-stress-tests/tests/smoke.rs - Stress test smoke tests
     - crates/ah-cli/src/sandbox.rs - Sandbox tests with FS snapshot provider checks
 
 ** M2: Remove AH_TEST_REAL_AGENT gating
@@ -234,14 +234,14 @@
 
 ** Tests that should remain =#[ignore]= (fundamentally broken or not yet implemented)
 
-   - =test_t25_11_overlay_filesystem_semantics= (=crates/agentfs-e2e-tests/src/lib.rs:1907=) — architecturally broken in all environments: test process can't access the AgentFS overlay FS without the interposition shim. Fix requires running operations in a sandboxed child process with IPC coordination.
+   - =test_t25_11_overlay_filesystem_semantics= (=crates/agentharborfs-e2e-tests/src/lib.rs:1907=) — architecturally broken in all environments: test process can't access the AgentHarborFS overlay FS without the interposition shim. Fix requires running operations in a sandboxed child process with IPC coordination.
    - =test_sandbox_blocks_ptrace_by_default= (=crates/sandbox-core/tests/acceptance_e2e.rs:794=) — seccomp notify handler not wired into =minimal_namespace_config()= yet. The test would trivially pass (ptrace works without seccomp), making it meaningless.
    - =test_external_pty_inject_channel= (=crates/ah-recorder/src/passthrough_recorder.rs:1141=) — PTY timing coordination issue with =PassthroughRecorder= which is =!Send=. Functionality covered by =ah-cli= tests.
    - 3x =ah-rest-server= task endpoint tests (=crates/ah-rest-server/tests/mock_server.rs:120,175,212=) — task API redesigned to session-centric; these tests call stub endpoints that return =NotImplemented=. Need rewrite or deletion.
    - 3x =native_vs_agent_harbor= + 3x =strategy_selection= placeholder tests (=tests/e2e-tests/task-executor-integration/=) — pure stubs with no test logic (just =tracing::info!=). Keep =#[ignore]= until real logic is written.
    - =test_prompt_to_completed_session_returns_error= and =test_prompt_to_failed_session_returns_error= (=session_prompt_rejection_tests.rs:584,612=) — require scenario playback to drive sessions to terminal states. The paused/cancelled variants (fixed in M3) use direct API calls to set status.
    - =enter_in_draft_focuses_textarea_then_launches= (=crates/ah-tui/tests/prd_input_tests.rs:1190=) — pending implementation of Enter behavior parity with PRD.
-   - =test_sandbox_agentfs_daemon_reuse= (=crates/ah-cli/tests/sandbox_workspace_agentfs.rs:582=) — has both =#[ignore]= and redundant =skip_in_ci!= inside. The =#[ignore]= reason is correct: new sandbox design requires root privileges for chroot.
+   - =test_sandbox_agentharborfs_daemon_reuse= (=crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs:582=) — has both =#[ignore]= and redundant =skip_in_ci!= inside. The =#[ignore]= reason is correct: new sandbox design requires root privileges for chroot.
 
 ** Tests that should remain =#[ignore]= (TUI PTY limitations)
 
@@ -250,7 +250,7 @@
 
 ** Tests that should remain =#[ignore]= (legitimately slow / opt-in)
 
-   - 4x =agentfs-concurrency-stress-tests= proptests (=crates/agentfs-concurrency-stress-tests/src/proptest_tests.rs=) — 100 cases x 60s timeout each; opt-in via =--ignored=. Also =proptest!= macro expansion prevents =skip_void!= from returning from the test function.
+   - 4x =agentharborfs-concurrency-stress-tests= proptests (=crates/agentharborfs-concurrency-stress-tests/src/proptest_tests.rs=) — 100 cases x 60s timeout each; opt-in via =--ignored=. Also =proptest!= macro expansion prevents =skip_void!= from returning from the test function.
    - 4x =ah-cli/src/task.rs= manual setup tests — ="requires manual setup and can hang indefinitely"=. Interactive human setup required.
    - Benchmarks: =benchmark_extended_streaming_session=, =benchmark_memory_pressure= (=ah-cli=), =benchmark_workspace_terms_*= (=ah-core=) — long-running, opt-in.
 
@@ -258,8 +258,8 @@
 
    - VM lifecycle tests: =darwin_lifecycle=, =windows_lifecycle= (require pre-built VMs + KVM), =test_ubuntu_enrollment= (CI timeout, needs KVM-capable runner).
    - cgroup integration tests (8 tests in =ah-proc-contain=) — require cgroup v2 + root privileges.
-   - APFS snapshot test (=agentfs-backstore-macos=) — macOS APFS limitation.
-   - macOS FSKit tests (3 in =agentfs/src/modes/fskit.rs=) — require FSKit extension activated.
+   - APFS snapshot test (=agentharborfs-backstore-macos=) — macOS APFS limitation.
+   - macOS FSKit tests (3 in =agentharborfs/src/modes/fskit.rs=) — require FSKit extension activated.
 
 ** Tests that should remain =#[ignore]= (unimplemented features / real bugs)
 

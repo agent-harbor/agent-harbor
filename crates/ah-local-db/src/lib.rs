@@ -39,6 +39,8 @@ pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
+mod session_branch_compatibility;
+pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_suggestions;
@@ -176,6 +178,13 @@ pub use config_fragments::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+pub use session_delivery_operations::{
+    NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
+    SessionDeliveryProjectionEvent, SessionDeliveryState, SessionDeliveryStore,
+    SessionDeliveryStoreError, SessionDeliveryStoreResult, hosted_session_delivery_worker_role,
+    stable_session_delivery_operation_id,
+};
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
@@ -410,6 +419,7 @@ pub use models::{
     LoginRequestRecord,
     LoginRequestStore,
     LoginStatus,
+    MAX_PERSISTED_RECIPE_TOML_BYTES,
     PersistedStartingPointBacking,
     PublishZfsStartingPointClosure,
     RecordLayer3ProjectImageArtifactParams,
@@ -627,7 +637,7 @@ mod integration_tests {
             forked_from_session_id: None,
             forked_from_moment_id: None,
             forked_from_snapshot_id: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
             starting_point_selection_kind: None,
@@ -1028,15 +1038,19 @@ mod integration_tests {
 
         let params = RecordLayer3ProjectImageArtifactParams {
             repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
-            resolved_source_commit: "feedfacecafebeef".to_string(),
+            resolved_source_commit: "1111111111111111111111111111111111111111".to_string(),
             source_ref: Some("refs/heads/dev".to_string()),
-            recipe_cache_key: "recipe-cache-key-layer3".to_string(),
+            recipe_cache_key:
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             recipe_name: "agent-harbor".to_string(),
+            recipe_toml: "[recipe]\nname = \"agent-harbor\"\n".to_string(),
+            source_materialization:
+                ah_domain_types::starting_point::StartingPointSourceMaterialization::DependencyInputsOnly,
             parent_base_image: "agent-harbor-agents-base-nixos:latest".to_string(),
             parent_base_image_digest: "sha256:parent-base".to_string(),
             artifact_kind: StartingPointArtifactKind::OciImage,
             provider: "oci".to_string(),
-            provider_reference: "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            provider_reference: "ah-linux-nixos-24.11-agent-harbor:layer3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             execution_environment: StartingPointExecutionEnvironment {
                 kind: StartingPointExecutionEnvironmentKind::Devcontainer,
                 name: "default-devcontainer".to_string(),
@@ -1090,13 +1104,49 @@ mod integration_tests {
             artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image_digest"],
             "sha256:parent-base"
         );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["recipe_toml"],
+            params.recipe_toml
+        );
+        assert_eq!(
+            artifact_json["source_materialization"],
+            "dependency-inputs-only"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["immutable_reference"],
+            "content-addressed-v1"
+        );
         assert_eq!(record.artifact_size_bytes, Some(20_000));
 
-        let repeated = store.record_layer3_project_image_artifact(&params).await.unwrap();
+        let mut source_only_rebuild = params.clone();
+        source_only_rebuild.resolved_source_commit =
+            "2222222222222222222222222222222222222222".to_string();
+        source_only_rebuild.source_ref = Some("refs/heads/feature".to_string());
+        source_only_rebuild.recipe_toml =
+            "[recipe]\nname = \"agent-harbor\"\n[[layer4.stage]]\nname = \"source-only\"\nscript = \"source-only.sh\"\n"
+                .to_string();
+        let repeated =
+            store.record_layer3_project_image_artifact(&source_only_rebuild).await.unwrap();
         assert_eq!(
             repeated.id,
             record.id,
-            "recording the same immutable artifact twice must be idempotent; log={}",
+            "source-only builds must reuse one dependency artifact identity; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeated.resolved_source_commit,
+            Some(params.resolved_source_commit.clone()),
+            "idempotent recording must not overwrite the original immutable provenance; log={}",
+            log_path.display()
+        );
+        let selected = store
+            .find_by_recipe_cache_key(&params.repo_url, &params.recipe_cache_key, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec![record.id.as_str()],
+            "dependency-key lookup must be bounded to the one immutable record; log={}",
             log_path.display()
         );
     }

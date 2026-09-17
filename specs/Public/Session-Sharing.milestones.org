@@ -32,7 +32,7 @@
   *Join and finish (M8-M11).* Collaborative driving (M8) and moderated driving (M9)
   turn an invited human — or an approved suggestion, or an advisor agent — into an
   attributed participant from Track 1, so both need the Share control (Track 2) and
-  the attribution model (Track 1). M10 reconciles the existing AgentFS branch/snapshot
+  the attribution model (Track 1). M10 reconciles the existing AgentHarborFS branch/snapshot
   share. M11 adds the commercial hosted layer — managed domain, cross-org reach,
   tenant policy, metering — on top of the open-source core, per the open-core boundary.
 
@@ -855,12 +855,12 @@
    :END:
 
 *** Goal
-    Present session sharing and the existing AgentFS branch/snapshot share as distinct,
+    Present session sharing and the existing AgentHarborFS branch/snapshot share as distinct,
     clearly-labelled entries under one Share menu, and route shared links through the
     deep-link scheme. Independent of the driving milestones; needs only the Share menu.
 
 *** Deliverables
-    - [X] Top-bar Share menu surfaces "Share the session" (this initiative) and "Share the code / branch" (=POST /api/v1/agentfs/share=) as separate entries with separate links. The M7 =ShareControl= gained a "What to share" segmented toggle (=share-target-session= / =share-target-branch=) that switches the menu between the session-permalink panel (mints =/s/<id>?st== via =POST /sessions/{id}/shares=) and a new branch/snapshot panel (mints an =agent-harbor://fs/…= URL via the reused =createAgentFsShare= → =POST /api/v1/agentfs/share=). Each panel mints and copies independently, reusing its own cached link; the branch entry is disabled when the session exposes no AgentFS branch or snapshot. Wired in the task-details header with the focused session's =agentfsBranchId= / =headSnapshot.id=. (=webui/shared/src/components/task-details/ShareControl.tsx=; =webui/app/src/routes/(app)/tasks/[id].tsx=.) The branch-share endpoint (=POST /api/v1/agentfs/share=, =handlers::agentfs::create_share=) and the rest-client =createAgentFsShare= method were reused unchanged — not duplicated (Editor-Support M45).
+    - [X] Top-bar Share menu surfaces "Share the session" (this initiative) and "Share the code / branch" (=POST /api/v1/agentharborfs/share=) as separate entries with separate links. The M7 =ShareControl= gained a "What to share" segmented toggle (=share-target-session= / =share-target-branch=) that switches the menu between the session-permalink panel (mints =/s/<id>?st== via =POST /sessions/{id}/shares=) and a new branch/snapshot panel (mints an =agent-harbor://fs/…= URL via the reused =createAgentHarborFsShare= → =POST /api/v1/agentharborfs/share=). Each panel mints and copies independently, reusing its own cached link; the branch entry is disabled when the session exposes no AgentHarborFS branch or snapshot. Wired in the task-details header with the focused session's =agentharborfsBranchId= / =headSnapshot.id=. (=webui/shared/src/components/task-details/ShareControl.tsx=; =webui/app/src/routes/(app)/tasks/[id].tsx=.) The branch-share endpoint (=POST /api/v1/agentharborfs/share=, =handlers::agentharborfs::create_share=) and the rest-client =createAgentHarborFsShare= method were reused unchanged — not duplicated (Editor-Support M45).
     - [X] =agent-harbor://= deep-link form for a shared session resolves to the same view in desktop/IDE contexts. Added the =agent-harbor://shared/<session_id>?st=<token>= form to the URL-scheme resolver: =parseSharedSessionUrl= validates the session id against the existing =^[A-Za-z0-9_-]{6,128}$= pattern, carries the opaque =st= token (and optional =owner=/=scope= hints) through unchanged, and =getWebuiRoute= maps it to =/shared/<session_id>?st=<token>= — the same scoped read-only viewer the web permalink =<origin>/s/<session_id>?st== resolves to. The existing =handleDeepLink= consumes any action generically, so no navigation wiring change was needed. (=electron-app/src/main/protocol-handler.ts=.)
     - [X] Docs/help copy distinguishes the two so users hand out the right link. In-UI: the Share menu shows a =share-target-help= line explaining "session = live run + conversation" vs "code / branch = filesystem state". In specs: =Handling-AH-URL-Scheme.md= gained the =agent-harbor://shared/…= URL shape + validation + action-mapping rows, and =Session-Sharing.md= §"Relationship to Branch/Snapshot Sharing" already contrasts the two entries.
 
@@ -1109,7 +1109,7 @@
       line) for a session the server holds a recording for. Added
       =GET /api/v1/sessions/{id}/recording/moments= (a dedicated recording-scoped
       surface rather than overloading =get_session_timeline=, whose
-      =SessionMoment= models AgentFS filesystem snapshots, not terminal
+      =SessionMoment= models AgentHarborFS filesystem snapshots, not terminal
       byte-anchors / scrollback lines). The handler replays =recording.ahr=
       through a =TerminalState= (calling =record_snapshot= exactly as =replay.rs=),
       so each moment's =terminalLine=/=column= matches a local =all_snapshots()=.
@@ -1335,7 +1335,7 @@
       recorder-side gap is now closed by M16 part A:** the in-VM
       =PassthroughRecorder= emits terminal =RecSnapshot= records into =events.ahr=
       — its =run_spawned= select loop now consumes a snapshot-moment channel fed by
-      the in-VM =AgentFsSnapshotTrigger= (one correlated terminal moment per AgentFS
+      the in-VM =AgentHarborFsSnapshotTrigger= (one correlated terminal moment per AgentHarborFS
       filesystem snapshot, anchored at the current PTY byte offset, fs id encoded in
       the label). So a delegated moment-index RPC for an in-VM session returns a
       NON-empty, FS-correlated index and seek-by-moment resolves. (See M16 part A;
@@ -1359,7 +1359,7 @@
       status: passing
       file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
     - test_name: m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr
-      description: Drives the real pull_rpc_dispatcher::dispatch entry against the real InVmLocalServices with a real on-disk in-VM-layout recording (events.ahr, PTY Data + Resize records plus a correlated RecSnapshot under pick_recordings_dir). Asserts the executor renders REAL content — history returns the recording's real Data bytes at real offsets, seek renders a real terminal grid matching a local TerminalState replay oracle (not a stub echo, not empty), and (M16 part A) the moment index is NON-empty with the correlated AgentFS fs_snapshot_id. Also asserts a missing recording maps to not_found.
+      description: Drives the real pull_rpc_dispatcher::dispatch entry against the real InVmLocalServices with a real on-disk in-VM-layout recording (events.ahr, PTY Data + Resize records plus a correlated RecSnapshot under pick_recordings_dir). Asserts the executor renders REAL content — history returns the recording's real Data bytes at real offsets, seek renders a real terminal grid matching a local TerminalState replay oracle (not a stub echo, not empty), and (M16 part A) the moment index is NON-empty with the correlated AgentHarborFS fs_snapshot_id. Also asserts a missing recording maps to not_found.
       status: passing
       file: crates/ah-cli/src/server/in_vm_local_services.rs
 
@@ -1372,7 +1372,7 @@
       =pick_recordings_dir(session_id)/events.ahr=). The previously-tracked
       recorder-side gap — the in-VM =PassthroughRecorder= not emitting terminal
       =RecSnapshot= records — is **closed by M16 part A**: the recorder now writes a
-      correlated =RecSnapshot= per AgentFS filesystem snapshot, so a delegated
+      correlated =RecSnapshot= per AgentHarborFS filesystem snapshot, so a delegated
       moment-index RPC returns a NON-empty, FS-correlated index and seek-by-moment
       resolves. No remaining recorder-side gap for M15.
 
@@ -1384,28 +1384,28 @@
    :END:
 
 *** Goal
-    Tie terminal snapshot-moment scrubbing to the AgentFS filesystem-snapshot
+    Tie terminal snapshot-moment scrubbing to the AgentHarborFS filesystem-snapshot
     (=/snapshots=) surface so that seeking a moment can also preview/restore the
     filesystem state at that moment, and expose a follower **seek control** — folding
     in the M4 "completed-view seek control" follow-up. Optional / lower priority than
     M13–M15.
 
 *** Deliverables
-    - [X] In-VM terminal-moment emission correlated to AgentFS snapshots (part A —
+    - [X] In-VM terminal-moment emission correlated to AgentHarborFS snapshots (part A —
       also closes the M15 recorder-side gap). When the in-VM
-      =AgentFsSnapshotTrigger::on_file_written= captures an AgentFS filesystem
+      =AgentHarborFsSnapshotTrigger::on_file_written= captures an AgentHarborFS filesystem
       snapshot (=snapshot_now= succeeds), it now emits one correlated terminal
       =RecSnapshot= into the MAIN =events.ahr= at the current PTY byte anchor, with
-      the AgentFS snapshot id encoded in the moment label. Wiring: a
+      the AgentHarborFS snapshot id encoded in the moment label. Wiring: a
       =tokio::mpsc= channel from the trigger to the in-VM =PassthroughRecorder=
-      (=RecorderSnapshotMoment= sink on =AgentFsSnapshotTrigger=; new
+      (=RecorderSnapshotMoment= sink on =AgentHarborFsSnapshotTrigger=; new
       =PassthroughRecorder::set_snapshot_receiver= + a =run_spawned= select arm that
       calls =process_snapshot_event_with_correlation=). Granularity: one terminal
-      moment per AgentFS snapshot (same gating as the existing SC31 snapshot cadence).
+      moment per AgentHarborFS snapshot (same gating as the existing SC31 snapshot cadence).
       The host/leader recorder is unchanged (sink stays =None=). Label convention:
       =encode_fs_snapshot_moment_label= / =decode_fs_snapshot_moment_label= in
       =crates/ah-rest-api-contract/src/types.rs=.
-    - [X] Correlate a terminal moment (M13) with the AgentFS filesystem snapshot so a
+    - [X] Correlate a terminal moment (M13) with the AgentHarborFS filesystem snapshot so a
       follower seeking a moment can also browse the tree / diff at that moment via the
       existing =/sessions/{id}/snapshots= + =/diff= endpoints. The M13 moment-index
       renderer decodes the label into a new optional
@@ -1414,7 +1414,7 @@
       correlation (=SessionViewerViewModel::set_moment_fs_correlation= /
       =resolve_fs_snapshot_for_moment= / =current_fs_snapshot_id=), resolving the
       exact-anchor correlation or the nearest by anchor/timestamp so the follower's
-      browse/diff targets that AgentFS snapshot id.
+      browse/diff targets that AgentHarborFS snapshot id.
     - [X] A follower seek control (timeline scrubber) in the native follower viewer,
       consuming the M13/M14 moment index — closing the M4 deferred "completed-view
       seek control". =SessionViewerViewModel::seek_control_to_index/backward/forward=
@@ -1426,7 +1426,7 @@
 
 *** Verification
     - test_name: test_moment_correlates_with_filesystem_snapshot
-      description: A real AgentFS snapshot is created for a session; the recording's terminal moment is labeled with that id exactly as the in-VM recorder now writes it; the M13 moment-index and seek RPCs surface the correlated fs_snapshot_id, and the follower browses (GET /snapshots/{id}) and diffs (/snapshots/{id}/diff) targeting the resolved id.
+      description: A real AgentHarborFS snapshot is created for a session; the recording's terminal moment is labeled with that id exactly as the in-VM recorder now writes it; the M13 moment-index and seek RPCs surface the correlated fs_snapshot_id, and the follower browses (GET /snapshots/{id}) and diffs (/snapshots/{id}/diff) targeting the resolved id.
       status: passing
       file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
     - test_name: test_follower_seek_control_scrubs_timeline
@@ -1434,19 +1434,19 @@
       status: passing
       file: crates/ah-tui/tests/session_follow_scrubbing.rs
     - test_name: passthrough_recorder_writes_correlated_snapshot_moment
-      description: Part A recorder proof — an externally-injected snapshot-moment is written by the in-VM PassthroughRecorder into the MAIN events.ahr as a RecSnapshot correlated (via the encoded label) with its AgentFS snapshot id, anchored at the current PTY byte offset.
+      description: Part A recorder proof — an externally-injected snapshot-moment is written by the in-VM PassthroughRecorder into the MAIN events.ahr as a RecSnapshot correlated (via the encoded label) with its AgentHarborFS snapshot id, anchored at the current PTY byte offset.
       status: passing
       file: crates/ah-recorder/src/passthrough_recorder.rs
-    - test_name: agentfs_snapshot_trigger_emits_correlated_terminal_moment
-      description: Part A trigger proof — AgentFsSnapshotTrigger::on_file_written emits a correlated terminal snapshot-moment to the recorder channel with the AgentFS snapshot id encoded in the label.
+    - test_name: agentharborfs_snapshot_trigger_emits_correlated_terminal_moment
+      description: Part A trigger proof — AgentHarborFsSnapshotTrigger::on_file_written emits a correlated terminal snapshot-moment to the recorder channel with the AgentHarborFS snapshot id encoded in the label.
       status: passing
       file: crates/ah-cli/src/server/in_vm_local_services.rs
-    - test_name: test_webui_recording_moments_map_to_scrubber_timeline
-      description: WebUI parity (Option B bindings) — the hand-written recording-RPC bindings fetch the M13 moment index and map it onto the generic SessionTimelineScrubber timeline model carrying the fsSnapshotId correlation; moment→AgentFS-snapshot resolution mirrors the native viewer (exact PTY anchor first, else nearest by anchor/timestamp), and folding a seek response yields the seeked grid plus the resolved FS snapshot (and its diff base) to browse.
+    - test_name: maps the M13 moment index onto the scrubber timeline incl. fsSnapshotId
+      description: WebUI parity (Option B bindings) — the hand-written recording-RPC bindings fetch the M13 moment index and map it onto the generic SessionTimelineScrubber timeline model carrying the fsSnapshotId correlation; moment→AgentHarborFS-snapshot resolution mirrors the native viewer (exact PTY anchor first, else nearest by anchor/timestamp), and folding a seek response yields the seeked grid plus the resolved FS snapshot (and its diff base) to browse.
       status: passing
       file: webui/shared/src/viewmodel/recording-seek-vm.test.ts
-    - test_name: test_webui_follower_scrubs_and_browses_fs_moment
-      description: WebUI read-only follower interaction — scrubbing the SharedSessionTimeline to a moment issues the seek RPC (mocked at the boundary) and renders the returned terminal grid; for a moment correlated with an AgentFS filesystem snapshot the viewer exposes a browse/diff affordance targeting the correct snapshot id and diffs it (against the previous correlation) through the shared DiffViewer.
+    - test_name: scrubs to a moment and exposes the FS browse/diff affordance for the right snapshot
+      description: WebUI read-only follower interaction — scrubbing the SharedSessionTimeline to a moment issues the seek RPC (mocked at the boundary) and renders the returned terminal grid; for a moment correlated with an AgentHarborFS filesystem snapshot the viewer exposes a browse/diff affordance targeting the correct snapshot id and diffs it (against the previous correlation) through the shared DiffViewer.
       status: passing
       file: webui/app/src/components/task-details/__tests__/SharedSessionTimeline.test.tsx
 
@@ -1456,7 +1456,7 @@
       with the native follower. =SharedSessionTimeline= (webui/app) feeds the M13
       moment index into the reused =SessionTimelineScrubber=; a moment click
       raises the seek RPC and renders the returned grid; a moment correlated with
-      (or resolved to the nearest) AgentFS snapshot exposes a browse/diff
+      (or resolved to the nearest) AgentHarborFS snapshot exposes a browse/diff
       affordance that reuses the existing =/snapshots/{id}/diff= consumption via
       =DiffViewer=. Because the M13 recording RPCs are deliberately absent from
       the published OpenAPI schema (a cross-repo publication boundary), the WebUI
@@ -1489,22 +1489,22 @@
       (scrub → tree renders with the correct snapshot active and no create-branch
       /reclaim affordance reachable). Additive follow-up **completed (WS14)**: both
       viewers now populate a *real* branch side-panel. A shared mapper
-      =agentFsBranchesToBrowserBranches= (=webui/shared/src/viewmodel/snapshot-vm.ts=,
-      unit-tested) maps the =GET /branches?sessionId=…= =AgentFsBranchInfo= list
-      (=apiClient.listAgentFsBranches=) onto the =FsBranch= view model (id, name→id
+      =agentHarborFsBranchesToBrowserBranches= (=webui/shared/src/viewmodel/snapshot-vm.ts=,
+      unit-tested) maps the =GET /branches?sessionId=…= =AgentHarborFsBranchInfo= list
+      (=apiClient.listAgentHarborFsBranches=) onto the =FsBranch= view model (id, name→id
       fallback, =headSnapshot.id=, =createdAt=, and a =snapshotCount= derived from
       the base/head snapshot references). The authenticated Task Details viewer
       feeds its existing =branchOptions()= resource through the mapper into
       =branches=; the read-only shared viewer gains a =fetchBranches?= boundary
       (mirroring =fetchFsSnapshots=), wired in =shared/[id].tsx= to
-      =apiClient.listAgentFsBranches=, that 404-degrades to an empty list. Strictly
+      =apiClient.listAgentHarborFsBranches=, that 404-degrades to an empty list. Strictly
       read-only: supplying the branch list unlocks no mutation — the side-panel has
       no create/delete-branch control and the per-snapshot "Create Branch" button
       stays gated by =readOnly=. Covered by the =snapshot-vm.test.ts= mapper tests
       and =SharedSessionTimeline.test.tsx= (branch panel renders the fetched
       branches with no branch-mutation affordance; branch-fetch 404 degrades to an
       empty panel without crashing).
-    - The correlated terminal moment carries the AgentFS snapshot id via the
+    - The correlated terminal moment carries the AgentHarborFS snapshot id via the
       moment **label** (the =RecSnapshot= binary record has no dedicated string
       slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a
       future AHR format revision adds a first-class correlation field, the

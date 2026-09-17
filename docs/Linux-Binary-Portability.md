@@ -15,7 +15,7 @@ make them non-portable to standard Linux systems:
 Nix binaries use an ELF interpreter (dynamic linker) from the Nix store:
 
 ```
-$ patchelf --print-interpreter /nix/store/xxx-agentfs-fuse/bin/agentfs-fuse
+$ patchelf --print-interpreter /nix/store/xxx-agentharborfs-fuse/bin/agentharborfs-fuse
 /nix/store/abc123-glibc-2.42/lib/ld-linux-x86-64.so.2
 ```
 
@@ -23,8 +23,8 @@ On a standard Linux system without the Nix store, this path does not exist,
 causing the binary to fail immediately:
 
 ```
-$ ./agentfs-fuse
--bash: ./agentfs-fuse: No such file or directory
+$ ./agentharborfs-fuse
+-bash: ./agentharborfs-fuse: No such file or directory
 ```
 
 ### 2. RPATH References
@@ -32,7 +32,7 @@ $ ./agentfs-fuse
 The RPATH embedded in Nix binaries points to Nix store paths for shared libraries:
 
 ```
-$ patchelf --print-rpath /nix/store/xxx-agentfs-fuse/bin/agentfs-fuse
+$ patchelf --print-rpath /nix/store/xxx-agentharborfs-fuse/bin/agentharborfs-fuse
 /nix/store/abc123-glibc-2.42/lib:/nix/store/def456-openssl-3.0/lib:...
 ```
 
@@ -67,7 +67,7 @@ in larger packages (~100MB+) that include all dependencies.
 
 We have evaluated three approaches for creating portable Linux binaries:
 
-### Approach 1: Simple patchelf (agentfs-fuse)
+### Approach 1: Simple patchelf (agentharborfs-fuse)
 
 **Best for:** Binaries with minimal runtime dependencies
 
@@ -86,21 +86,21 @@ This approach works when the binary:
 **Implementation in `nix/packages.nix`:**
 
 ```nix
-agentfs-fuse-portable =
-  pkgs.runCommand "agentfs-fuse-portable"
+agentharborfs-fuse-portable =
+  pkgs.runCommand "agentharborfs-fuse-portable"
     { nativeBuildInputs = [ pkgs.patchelf ]; }
     ''
       mkdir -p $out/bin
-      cp ${agentfs-fuse-binary}/bin/agentfs-fuse $out/bin/agentfs-fuse
-      chmod +w $out/bin/agentfs-fuse
+      cp ${agentharborfs-fuse-binary}/bin/agentharborfs-fuse $out/bin/agentharborfs-fuse
+      chmod +w $out/bin/agentharborfs-fuse
 
       # Patch the interpreter to use the standard system dynamic linker
-      patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/agentfs-fuse
+      patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 $out/bin/agentharborfs-fuse
 
       # Remove rpath references to Nix store paths
-      patchelf --remove-rpath $out/bin/agentfs-fuse || true
+      patchelf --remove-rpath $out/bin/agentharborfs-fuse || true
 
-      chmod -w $out/bin/agentfs-fuse
+      chmod -w $out/bin/agentharborfs-fuse
     '';
 ```
 
@@ -108,13 +108,13 @@ agentfs-fuse-portable =
 
 ```bash
 # Build the portable binary
-just build-portable-agentfs-fuse
+just build-portable-agentharborfs-fuse
 
 # Verify it works in a standard Ubuntu container
-just verify-portable-agentfs-fuse
+just verify-portable-agentharborfs-fuse
 ```
 
-The verification script (`scripts/verify-portable-agentfs-fuse.sh`) runs the
+The verification script (`scripts/verify-portable-agentharborfs-fuse.sh`) runs the
 binary in an Ubuntu 24.04 container without Nix and confirms:
 
 - No Nix store references in `ldd` output
@@ -196,7 +196,7 @@ However, this approach has blockers:
 
 | Component              | Approach          | Status |
 | ---------------------- | ----------------- | ------ |
-| agentfs-fuse           | Simple patchelf   | Done   |
+| agentharborfs-fuse     | Simple patchelf   | Done   |
 | ah-followerd           | Simple patchelf   | Done   |
 | ah CLI                 | Bundled libraries | Done   |
 | ah-fs-snapshots-daemon | Bundled libraries | Done   |
@@ -215,7 +215,7 @@ functionality.
 
 All portable packages are implemented in `nix/packages.nix`:
 
-1. `agentfs-fuse-portable` - Simple patchelf approach (lines 404-423)
+1. `agentharborfs-fuse-portable` - Simple patchelf approach (lines 404-423)
 2. `ah-portable` - Bundled libseccomp approach (lines 442-468)
 3. `ah-fs-snapshots-daemon-portable` - Bundled libseccomp approach (lines 484-510)
 
@@ -226,8 +226,8 @@ binaries and creates a combined tarball for distribution:
 
 ```yaml
 # Build portable binaries
-- name: Build portable agentfs-fuse binary
-  run: nix develop -c just build-portable-agentfs-fuse
+- name: Build portable agentharborfs-fuse binary
+  run: nix develop -c just build-portable-agentharborfs-fuse
 
 - name: Build portable ah CLI binary
   run: nix develop -c just build-portable-ah
@@ -237,7 +237,7 @@ binaries and creates a combined tarball for distribution:
 
 - name: Verify portable binaries
   run: |
-    nix develop -c just verify-portable-agentfs-fuse
+    nix develop -c just verify-portable-agentharborfs-fuse
     nix develop -c just verify-portable-ah
     nix develop -c just verify-portable-ah-fs-snapshots-daemon
 ```
@@ -248,7 +248,7 @@ The tarball structure:
 agent-harbor-portable-<version>-x86_64-linux.tar.gz
   agent-harbor-portable-x86_64-linux/
     bin/ah
-    bin/agentfs-fuse
+    bin/agentharborfs-fuse
     bin/ah-fs-snapshots-daemon
     lib/libseccomp.so.2
 ```
@@ -257,7 +257,7 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
 
 Each portable binary has a dedicated verification script:
 
-- `scripts/verify-portable-agentfs-fuse.sh` (177 lines)
+- `scripts/verify-portable-agentharborfs-fuse.sh` (177 lines)
 - `scripts/verify-portable-ah.sh` (200 lines)
 - `scripts/verify-portable-ah-fs-snapshots-daemon.sh` (201 lines)
 
@@ -290,15 +290,15 @@ unavailable on older distributions. Strategies:
 ### Verification Commands
 
 ```bash
-# Build and verify agentfs-fuse portable binary
-just build-portable-agentfs-fuse
-just verify-portable-agentfs-fuse
+# Build and verify agentharborfs-fuse portable binary
+just build-portable-agentharborfs-fuse
+just verify-portable-agentharborfs-fuse
 
 # Check binary dependencies
-ldd result-agentfs-fuse-portable/bin/agentfs-fuse
+ldd result-agentharborfs-fuse-portable/bin/agentharborfs-fuse
 
 # Check for Nix store references
-ldd result-agentfs-fuse-portable/bin/agentfs-fuse | grep -c "/nix/store"
+ldd result-agentharborfs-fuse-portable/bin/agentharborfs-fuse | grep -c "/nix/store"
 # Should output: 0
 ```
 
@@ -308,14 +308,14 @@ The verification scripts run binaries in clean Ubuntu containers to ensure they
 work without Nix:
 
 ```bash
-docker run --rm -v ./result-agentfs-fuse-portable:/test ubuntu:24.04 \
-  /test/bin/agentfs-fuse --version
+docker run --rm -v ./result-agentharborfs-fuse-portable:/test ubuntu:24.04 \
+  /test/bin/agentharborfs-fuse --version
 ```
 
 ## References
 
 - `nix/packages.nix` - Package definitions including portable variants
-- `scripts/verify-portable-agentfs-fuse.sh` - Verification test suite
+- `scripts/verify-portable-agentharborfs-fuse.sh` - Verification test suite
 - `specs/Public/Packaging.status.org` - M15: Portable Linux Binaries milestone
 - `specs/Public/REST-Service/Tech-Stack.md` - rustls migration guidance
 - [patchelf documentation](https://github.com/NixOS/patchelf)

@@ -57,8 +57,11 @@ async fn registry_pipeline_runs_vad_asr_correction_leader_and_artifacts() {
             speech_wav_input(),
             VoicePipelineOptions {
                 correction: ah_voice::VoiceCorrectionOptions {
-                    vocabulary: vec!["AgentFS".to_string()],
-                    known_corrections: vec![("agent office".to_string(), "AgentFS".to_string())],
+                    vocabulary: vec!["AgentHarborFS".to_string()],
+                    known_corrections: vec![(
+                        "agent office".to_string(),
+                        "AgentHarborFS".to_string(),
+                    )],
                 },
                 required_leader: Some(LeaderPhraseConfig::default()),
                 artifact_dir: Some(artifact_dir.path().to_path_buf()),
@@ -72,11 +75,11 @@ async fn registry_pipeline_runs_vad_asr_correction_leader_and_artifacts() {
     assert_eq!(output.transcript.backend_id, FIXTURE_ASR_ID);
     assert_eq!(
         output.corrected_transcript,
-        "Harbor, please check AgentFS status"
+        "Harbor, please check AgentHarborFS status"
     );
     assert_eq!(
         output.command_text.as_deref(),
-        Some("check AgentFS status"),
+        Some("check AgentHarborFS status"),
         "log={}",
         log.path.display()
     );
@@ -90,7 +93,7 @@ async fn manager_audio_call_two_user_turns_and_two_tts_turns_confirm_draft() {
     let mut log = TestLog::new("manager_audio_call_two_user_turns_and_two_tts_turns_confirm_draft");
     let artifact_dir = tempfile::tempdir().expect("artifact dir");
     let asr = FixtureAsrBackend::with_default_text("unused")
-        .with_fixture_transcript("turn-1", "Harbor, please draft an AgentFS smoke test")
+        .with_fixture_transcript("turn-1", "Harbor, please draft an AgentHarborFS smoke test")
         .with_fixture_transcript("turn-2", "confirm the draft");
     let pipeline = BackendVoicePipeline::new(
         "manager-call",
@@ -113,7 +116,7 @@ async fn manager_audio_call_two_user_turns_and_two_tts_turns_confirm_draft() {
     log.record(format!("draft={draft:?}"));
 
     assert!(draft.confirmed, "log={}", log.path.display());
-    assert_eq!(draft.description, "draft an AgentFS smoke test");
+    assert_eq!(draft.description, "draft an AgentHarborFS smoke test");
     assert_eq!(draft.user_turns.len(), 2);
     assert_eq!(draft.assistant_turns.len(), 2);
     assert_eq!(draft.artifact_ids.len(), 6);

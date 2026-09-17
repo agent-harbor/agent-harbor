@@ -439,6 +439,26 @@ pub struct VmCreateOptions<'a> {
     pub cloud_init: Option<&'a Path>,
 }
 
+/// Policy for the Agent Harbor bootstrap carrier during VM creation.
+///
+/// Production VM launches require a valid carrier. The permissive variant is
+/// deliberately narrow: it exists only for a local image builder booting an AH
+/// base image before any task-specific enrollment payload exists. Backends
+/// that cannot implement that exception before the guest bootstrap service
+/// starts must reject it instead of silently weakening or ignoring it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootstrapCarrierPolicy {
+    /// Require a carrier and fail the guest bootstrap when it is absent or
+    /// malformed. This is the default for every production and task launch.
+    #[default]
+    Required,
+
+    /// Permit an absent carrier only while creating a local reusable image.
+    /// A carrier that is present but malformed remains fatal.
+    AllowMissingForLocalImageBuild,
+}
+
 /// Access mode for a [`VmMount`].
 ///
 /// Determines whether the guest may write to the mounted directory. Backends
@@ -724,7 +744,10 @@ pub trait VmOrchestrator: Send + Sync {
     ///
     /// The meaning of "image" is backend-specific: it may be an alias, a local
     /// file path, or a registry entry. The returned strings can be passed as
-    /// the `image` field of [`VmCreateOptions`].
+    /// the `image` field of [`VmCreateOptions`]. Implementations must return an
+    /// error when provider inventory cannot be inspected completely; callers
+    /// use a successful result as authoritative absence during garbage
+    /// collection.
     fn list_images(&self) -> Result<Vec<String>, VmError>;
 
     /// Import a backend-native disk/image artifact under a local image alias.
@@ -812,6 +835,26 @@ pub trait VmOrchestrator: Send + Sync {
     /// - [`VmError::NotFound`] if the specified image is not available.
     /// - [`VmError::OperationFailed`] for backend-specific creation failures.
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError>;
+
+    /// Create a VM with an explicit bootstrap-carrier policy.
+    ///
+    /// Ordinary callers should use [`VmOrchestrator::create_vm`], which always
+    /// retains the strict default. This separate method keeps the exceptional
+    /// local image-build intent visible at its only call site and avoids adding
+    /// a permissive field to every VM creation request. Backends must opt in to
+    /// the permissive policy; the default implementation fails closed.
+    fn create_vm_with_bootstrap_carrier_policy(
+        &self,
+        opts: &VmCreateOptions,
+        policy: BootstrapCarrierPolicy,
+    ) -> Result<VmId, VmError> {
+        match policy {
+            BootstrapCarrierPolicy::Required => self.create_vm(opts),
+            BootstrapCarrierPolicy::AllowMissingForLocalImageBuild => Err(VmError::NotAvailable(
+                "carrierless local image-build bootstrap",
+            )),
+        }
+    }
 
     /// Start a stopped VM.
     ///
@@ -1134,6 +1177,18 @@ pub trait VmOrchestrator: Send + Sync {
         }
     }
 
+    /// Return whether two usable provider-native references identify the same
+    /// image-store entry.
+    ///
+    /// The default is deliberately exact. Backends that expose both aliases
+    /// and canonical paths may override this method using the same resolver
+    /// they use for launch and deletion. Callers must not approximate backend
+    /// identity with basename or suffix comparisons: doing so can delete
+    /// metadata for an unrelated registry repository or image-store path.
+    fn image_references_equivalent(&self, left: &str, right: &str) -> Result<bool, VmError> {
+        Ok(left == right)
+    }
+
     /// SC22 C1a: repoint a rolling alias to an existing image.
     ///
     /// Tart: `tart clone <image> <tag>` (Tart aliases are just clones).
@@ -1331,6 +1386,44 @@ mod tests {
         let json = serde_json::to_string(&VmState::Paused).expect("VmState should serialize");
         let deser: VmState = serde_json::from_str(&json).expect("VmState should deserialize");
         assert_eq!(deser, VmState::Paused);
+    }
+
+    #[test]
+    fn unsupported_non_qemu_backend_rejects_carrierless_image_build_before_creation() {
+        use crate::backends::docker::DockerOrchestrator;
+
+        let log_path = orchestrator_test_log_path(
+            "unsupported-non-qemu-backend-rejects-carrierless-image-build",
+        );
+        let orchestrator = DockerOrchestrator::with_runtime(
+            "this-runtime-must-not-be-executed-for-an-unsupported-policy",
+        );
+        let error = orchestrator
+            .create_vm_with_bootstrap_carrier_policy(
+                &VmCreateOptions {
+                    name: Some("unsupported-policy"),
+                    image: "fixture-image",
+                    cpus: None,
+                    memory_mb: None,
+                    disk_gb: None,
+                    mounts: Vec::new(),
+                    ssh_user: None,
+                    cloud_init: None,
+                },
+                BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+            )
+            .expect_err("an unsupported backend must reject the exception before creation");
+        std::fs::write(
+            &log_path,
+            format!("backend={}\nerror={error}\n", orchestrator.id()),
+        )
+        .expect("write unsupported-backend test log");
+
+        assert!(
+            matches!(error, VmError::NotAvailable(_)),
+            "unsupported backend must fail closed without invoking its runtime: {error}; log={}",
+            log_path.display()
+        );
     }
 
     #[test]

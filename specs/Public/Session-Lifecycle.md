@@ -1,7 +1,7 @@
 ---
 title: Session Lifecycle and the Session Abstraction
 status: Draft
-last_updated: 2026-06-25
+last_updated: 2026-09-11
 ---
 
 # Session Lifecycle and the Session Abstraction
@@ -68,10 +68,10 @@ session's leadership to another executor
 - **Dormant queue** — the `.ah/instructions.md` inbox written via the Context Files API and
   read by the dispatcher at the _start of the next iteration_.
 
-The unified `POST /api/v1/sessions/{id}/input` route is currently a **stub that only logs**,
-and `respond_to_feedback` only writes the DB row (delivery happens later by polling). No
-session-state type distinguishes "live process exists" from "must be resumed." This spec
-closes that gap.
+Before the Session abstraction, the unified `POST /api/v1/sessions/{id}/input` route was a
+stub that only logged, and `respond_to_feedback` only wrote the DB row for later polling. No
+session-state type distinguished "live process exists" from "must be resumed." The contract
+below closes that gap and is implemented by the current delivery boundary.
 
 ## The `Session` Abstraction
 
@@ -112,13 +112,20 @@ surface exposes it, and `deliver()` branches on it. (This replaces today's behav
 `Session::deliver(message)` is the single way any producer (a human via the WebUI/TUI, the
 Manager Agent, a channel adapter) sends a message into a session:
 
-- **If `Live`** — push to the running agent (`RunningAgent::send_input`, i.e. the existing
-  live path), and additionally persist the message to the session's durable inbox so it is
-  not lost if the process dies before consuming it.
-- **If `Dormant`** — append the message to the durable inbox and transition to `Resuming`:
-  restore the session (snapshot + session file), launch the agent with its resume flag, and
-  the resumed process consumes the queued message on startup.
-- **If `Resuming`** — queue; the materializing process consumes it on startup.
+- **If `Live`** -- append the message to the durable inbox before pushing it through a
+  registered structured-prompt consumer. The committed input therefore survives server or
+  launcher process death before consumption. Canonical delivered history is projected only
+  after the consumer acknowledges the structured turn.
+- **If `Dormant`** -- append the message to the durable inbox and atomically transition to
+  `Resuming`: restore the session (snapshot + session file), launch the agent with its resume
+  flag, and have the resumed process consume the queued messages in order.
+- **If `Resuming`** -- append durably to that same ordered inbox; the already-running
+  projection worker consumes it. `Provisioning` uses the same durable queue and its registered
+  structured consumer drains it when the launcher becomes ready.
+
+Failed or unavailable transport attempts are not durable user-history events. A recorder or
+raw terminal connection is not a structured-prompt consumer; live capability exists only while
+an explicitly registered consumer can acknowledge a complete structured frame.
 
 This makes delivery **liveness-agnostic to the caller**. The caller does not need to know
 whether an agent process is alive; the `Session` decides whether to push or resume.

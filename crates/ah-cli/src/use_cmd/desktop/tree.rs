@@ -146,6 +146,56 @@ pub(crate) mod appium_client {
         pub app_name: Option<String>,
     }
 
+    #[derive(Debug, Clone)]
+    pub(crate) struct ElementRect {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+        pub managed_window_x: Option<f64>,
+        pub managed_window_y: Option<f64>,
+        pub managed_process_id: Option<u32>,
+        pub managed_window_name: Option<String>,
+    }
+
+    impl ElementRect {
+        pub(crate) fn center(&self) -> Result<(f64, f64)> {
+            self.center_from(self.x, self.y, "screen")
+        }
+
+        pub(crate) fn managed_output_center(
+            &self,
+            window_origin: (f64, f64),
+        ) -> Result<(f64, f64)> {
+            let x = self.managed_window_x.ok_or_else(|| {
+                anyhow::anyhow!("WebDriver did not return AH managed-window element geometry")
+            })?;
+            let y = self.managed_window_y.ok_or_else(|| {
+                anyhow::anyhow!("WebDriver did not return AH managed-window element geometry")
+            })?;
+            let (x, y) = self.center_from(x, y, "managed-window")?;
+            if !window_origin.0.is_finite() || !window_origin.1.is_finite() {
+                anyhow::bail!("managed compositor returned an invalid window origin");
+            }
+            Ok((x + window_origin.0, y + window_origin.1))
+        }
+
+        fn center_from(&self, x: f64, y: f64, coordinate_space: &str) -> Result<(f64, f64)> {
+            if !x.is_finite()
+                || !y.is_finite()
+                || !self.width.is_finite()
+                || !self.height.is_finite()
+                || self.width <= 0.0
+                || self.height <= 0.0
+            {
+                anyhow::bail!(
+                    "WebDriver returned an invalid {coordinate_space} element rectangle: {self:?}"
+                );
+            }
+            Ok((x + self.width / 2.0, y + self.height / 2.0))
+        }
+    }
+
     impl AppiumClient {
         pub fn new(base_url: &str) -> Self {
             Self {
@@ -167,19 +217,55 @@ pub(crate) mod appium_client {
             Ok(())
         }
 
-        /// POST /session — create a WebDriver session with AT-SPI capabilities.
+        /// Create a WebDriver session scoped to an already-running application.
         ///
-        /// If `app` is provided, it is passed as `appium:app` so the
-        /// AT-SPI driver attaches to that application.
+        /// The Linux AT-SPI driver interprets a non-numeric `appium:app` value
+        /// as a program to launch. CLI `--app` values are accessibility names,
+        /// so resolve them through a temporary desktop-root session and attach
+        /// the durable session by PID. Numeric targets attach without giving
+        /// the WebDriver ownership of the application process.
         pub async fn create_session(&self, app: Option<&str>) -> Result<String> {
-            Ok(self.create_session_details(app).await?.session_id)
+            let Some(app) = app else {
+                return Ok(self.create_session_details("Root").await?.session_id);
+            };
+            let app = app.trim();
+            if app.is_empty() {
+                anyhow::bail!("target application name must not be empty");
+            }
+
+            let root_session = self.create_session_details("Root").await?.session_id;
+            let resolved_pid = async {
+                let source = self.get_source(&root_session).await?;
+                let tree = super::parse_atspi_source(&source, 50)?;
+                let app_path = running_application_path(&tree, app)?;
+                let xpath = super::super::actions::path_to_xpath(&app_path);
+                let element_id = self.find_element_by_xpath(&root_session, &xpath).await?;
+                self.get_element_rect(&root_session, &element_id)
+                    .await?
+                    .managed_process_id
+                    .filter(|pid| *pid > 0)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "WebDriver did not report a process ID for running application `{app}`"
+                        )
+                    })
+            }
+            .await;
+            let _ = self.delete_session(&root_session).await;
+
+            let pid = resolved_pid?;
+            self.create_session_details(&pid.to_string())
+                .await
+                .with_context(|| {
+                    format!("attaching to running application `{app}` (process {pid})")
+                })
+                .map(|session| session.session_id)
         }
 
-        /// POST /session — create a WebDriver session and return the
-        /// implementation-provided metadata.
-        pub async fn create_session_details(&self, app: Option<&str>) -> Result<CreatedSession> {
+        /// POST /session for a driver-native target (`Root` or a numeric PID).
+        async fn create_session_details(&self, target: &str) -> Result<CreatedSession> {
             let url = format!("{}/session", self.base_url);
-            let body = create_session_payload(app);
+            let body = create_session_payload(target);
 
             let resp = self
                 .http
@@ -307,6 +393,45 @@ pub(crate) mod appium_client {
             Ok(())
         }
 
+        /// GET /session/{id}/element/{elementId}/rect — retrieve screen bounds.
+        pub async fn get_element_rect(
+            &self,
+            session_id: &str,
+            element_id: &str,
+        ) -> Result<ElementRect> {
+            let url = format!(
+                "{}/session/{}/element/{}/rect",
+                self.base_url, session_id, element_id
+            );
+            let resp = self.http.get(&url).send().await.context("getting element rectangle")?;
+            let status = resp.status();
+            let body: serde_json::Value =
+                resp.json().await.context("parsing element-rectangle response")?;
+            if !status.is_success() {
+                let message =
+                    body["value"]["message"].as_str().unwrap_or("element rectangle unavailable");
+                anyhow::bail!("Get element rect failed (HTTP {status}): {message}");
+            }
+            let value = &body["value"];
+            let number = |name: &str| {
+                value[name].as_f64().ok_or_else(|| {
+                    anyhow::anyhow!("No numeric {name} in element-rectangle response: {body}")
+                })
+            };
+            Ok(ElementRect {
+                x: number("x")?,
+                y: number("y")?,
+                width: number("width")?,
+                height: number("height")?,
+                managed_window_x: value["ah:windowX"].as_f64(),
+                managed_window_y: value["ah:windowY"].as_f64(),
+                managed_process_id: value["ah:processId"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok()),
+                managed_window_name: value["ah:windowName"].as_str().map(str::to_string),
+            })
+        }
+
         /// POST /session/{id}/element/{elementId}/value — send keys to an element.
         pub async fn send_keys_to_element(
             &self,
@@ -388,13 +513,75 @@ pub(crate) mod appium_client {
         }
     }
 
-    pub(super) fn create_session_payload(app: Option<&str>) -> serde_json::Value {
+    pub(super) fn running_application_path(
+        root: &super::AccessibilityNode,
+        requested: &str,
+    ) -> Result<String> {
+        let mut applications = Vec::new();
+        collect_applications(root, &mut applications);
+
+        let requested_lower = requested.to_lowercase();
+        let exact = applications
+            .iter()
+            .copied()
+            .filter(|node| node.name.to_lowercase() == requested_lower)
+            .collect::<Vec<_>>();
+        let candidates = if exact.is_empty() {
+            applications
+                .iter()
+                .copied()
+                .filter(|node| node.name.to_lowercase().contains(&requested_lower))
+                .collect::<Vec<_>>()
+        } else {
+            exact
+        };
+
+        match candidates.as_slice() {
+            [application] => Ok(application.path.clone()),
+            [] => {
+                let running = applications
+                    .iter()
+                    .map(|node| node.name.as_str())
+                    .filter(|name| !name.is_empty())
+                    .collect::<Vec<_>>();
+                anyhow::bail!(
+                    "no running accessibility application matches `{requested}`; running: {}",
+                    if running.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        running.join(", ")
+                    }
+                )
+            }
+            matches => {
+                let matched =
+                    matches.iter().map(|node| node.name.as_str()).collect::<Vec<_>>().join(", ");
+                anyhow::bail!(
+                    "running accessibility application name `{requested}` is ambiguous; matches: {matched}"
+                )
+            }
+        }
+    }
+
+    fn collect_applications<'a>(
+        node: &'a super::AccessibilityNode,
+        applications: &mut Vec<&'a super::AccessibilityNode>,
+    ) {
+        if node.role.eq_ignore_ascii_case("application") {
+            applications.push(node);
+        }
+        for child in &node.children {
+            collect_applications(child, applications);
+        }
+    }
+
+    pub(super) fn create_session_payload(target: &str) -> serde_json::Value {
         serde_json::json!({
             "capabilities": {
                 "alwaysMatch": {
                     "platformName": "linux",
                     "appium:automationName": "linux",
-                    "appium:app": app.unwrap_or("Root"),
+                    "appium:app": target,
                 },
             },
         })
@@ -681,6 +868,47 @@ fn parse_bounds_attr(attrs: &[(String, String)]) -> Option<[f64; 4]> {
 mod tests {
     use super::*;
 
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos();
+            let dir = std::path::PathBuf::from("target/test-logs/ah-cli/desktop-tree");
+            std::fs::create_dir_all(&dir).expect("create test log dir");
+            let path = dir.join(format!("{name}-{stamp}.log"));
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write;
+            writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write;
+                let _ = self.file.flush();
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_parse_simple_xml() {
         let xml = r#"<application name="Test" role="application">
@@ -776,17 +1004,53 @@ mod tests {
     }
 
     #[test]
-    fn create_session_payload_defaults_to_desktop_root() {
-        let payload = appium_client::create_session_payload(None);
+    fn create_session_payload_uses_only_driver_native_targets() {
+        let payload = appium_client::create_session_payload("Root");
         assert_eq!(
             payload["capabilities"]["alwaysMatch"]["appium:app"].as_str(),
             Some("Root")
         );
 
-        let payload = appium_client::create_session_payload(Some("org.example.App.desktop"));
+        let payload = appium_client::create_session_payload("4242");
         assert_eq!(
             payload["capabilities"]["alwaysMatch"]["appium:app"].as_str(),
-            Some("org.example.App.desktop")
+            Some("4242")
         );
+    }
+
+    #[test]
+    fn running_application_resolution_prefers_exact_and_rejects_unsafe_matches() {
+        let mut log =
+            TestLog::new("running_application_resolution_prefers_exact_and_rejects_unsafe_matches");
+        let source = r#"<desktop_frame name="main">
+            <application name="Browser"/>
+            <application name="Browser Beta"/>
+            <application name="Bob&apos;s &quot;Browser&quot;"/>
+        </desktop_frame>"#;
+        let tree = parse_atspi_source(source, 10).expect("parse application tree");
+
+        let exact = appium_client::running_application_path(&tree, "browser")
+            .expect("case-insensitive exact match");
+        log.record(format!("exact path: {exact}"));
+        assert_eq!(exact, "/desktop_frame/application[0]");
+
+        let quoted = appium_client::running_application_path(&tree, "Bob's \"Browser\"")
+            .expect("quoted application name");
+        log.record(format!("quoted path: {quoted}"));
+        assert_eq!(quoted, "/desktop_frame/application[2]");
+        assert!(
+            !quoted.contains("Bob") && !quoted.contains('\'') && !quoted.contains('"'),
+            "the XPath source path must not interpolate the application name"
+        );
+
+        let ambiguous = appium_client::running_application_path(&tree, "Brows")
+            .expect_err("substring matching multiple applications must fail");
+        log.record(format!("ambiguous error: {ambiguous:#}"));
+        assert!(ambiguous.to_string().contains("is ambiguous"));
+
+        let missing = appium_client::running_application_path(&tree, "Missing")
+            .expect_err("missing application must fail");
+        log.record(format!("missing error: {missing:#}"));
+        assert!(missing.to_string().contains("no running accessibility application matches"));
     }
 }

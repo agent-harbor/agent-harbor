@@ -187,13 +187,23 @@ impl UtmOrchestrator {
         run_with_timeout(Command::new(&self.utmctl_cmd).args(args), timeout)
     }
 
-    /// `utmctl list` parsed via [`parse_utm_list_output`].
+    fn try_list_utm_vms(&self) -> Result<Vec<UtmListEntry>, VmError> {
+        let out = self.run_utmctl(&["list"], Duration::from_secs(30))?;
+        if !out.status.success() {
+            return Err(VmError::OperationFailed(format!(
+                "utmctl list failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(parse_utm_list_output(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// `utmctl list` parsed via [`parse_utm_list_output`]. This legacy
+    /// convenience remains best-effort; destructive inventory callers use
+    /// the fallible [`VmOrchestrator::list_images`] path.
     pub fn list_utm_vms(&self) -> Vec<UtmListEntry> {
-        let out = match self.run_utmctl(&["list"], Duration::from_secs(30)) {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
-        parse_utm_list_output(&String::from_utf8_lossy(&out.stdout))
+        self.try_list_utm_vms().unwrap_or_default()
     }
 
     /// `utmctl status <ident>`. Returns the trimmed status string or empty.
@@ -375,7 +385,7 @@ impl VmOrchestrator for UtmOrchestrator {
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         // UTM has no OCI image concept; the "images" are the registered
         // bundles whose names start with "ah-windows-arm" or similar.
-        Ok(self.list_utm_vms().into_iter().map(|e| e.name).collect())
+        Ok(self.try_list_utm_vms()?.into_iter().map(|e| e.name).collect())
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -937,6 +947,74 @@ fn is_likely_host_reachable(ip: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn utm_image_inventory_and_probe_propagate_list_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("create UTM inventory fixture");
+        let utmctl = temp.path().join("utmctl");
+        std::fs::write(
+            &utmctl,
+            "#!/bin/sh\nprintf 'synthetic utmctl list failure\\n' >&2\nexit 17\n",
+        )
+        .expect("write failing UTM fixture");
+        let mut permissions = std::fs::metadata(&utmctl).expect("stat UTM fixture").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&utmctl, permissions).expect("make UTM fixture executable");
+        let orch = UtmOrchestrator {
+            utmctl_cmd: utmctl.to_string_lossy().into_owned(),
+            sshpass_cmd: "sshpass".to_string(),
+            ssh_cmd: "ssh".to_string(),
+            scp_cmd: "scp".to_string(),
+            golden_bundle_name: Mutex::new(DEFAULT_GOLDEN_BUNDLE_NAME.to_string()),
+            ephemeral_prefix: DEFAULT_EPHEMERAL_PREFIX.to_string(),
+            ssh_user: Mutex::new(DEFAULT_ADMIN_USER.to_string()),
+            ssh_password: Mutex::new(DEFAULT_ADMIN_PASSWORD.to_string()),
+            ssh_port: 22,
+            boot_timeout_sec: 1,
+            ssh_ready_timeout_sec: 1,
+            start_timeout_sec: 1,
+            ephemeral_ips: Mutex::new(HashMap::new()),
+        };
+
+        let inventory_error = orch
+            .list_images()
+            .expect_err("failed UTM inventory must not become an empty list");
+        let probe_error = orch
+            .image_exists("ah-project-image")
+            .expect_err("failed UTM probe must not become authoritative absence");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-utm");
+        std::fs::create_dir_all(&log_dir).expect("create UTM test log directory");
+        let log_path = log_dir.join(format!(
+            "utm-image-inventory-fails-closed-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .as_nanos()
+        ));
+        let mut log = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log_path)
+            .expect("create unique UTM test log");
+        writeln!(
+            log,
+            "inventory_error={inventory_error:#}\nprobe_error={probe_error:#}"
+        )
+        .expect("write UTM test log");
+        let log_size = log.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        assert!(
+            matches!(inventory_error, VmError::OperationFailed(_))
+                && matches!(probe_error, VmError::OperationFailed(_)),
+            "UTM inventory uncertainty must remain an error; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+    }
 
     #[test]
     fn test_parse_utm_list_output_basic() {

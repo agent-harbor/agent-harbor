@@ -43,8 +43,8 @@ def ensure_mount() -> tuple[str, str]:
         print("Failed to create mount point", file=sys.stderr)
         sys.exit(3)
 
-    # Mount AgentFS
-    mount_cmd = f"source '{setup}'; mount_agentfs '{dev}' '{mp}'"
+    # Mount AgentHarborFS
+    mount_cmd = f"source '{setup}'; mount_agentharborfs '{dev}' '{mp}'"
     rc = subprocess.call([bash, "-lc", mount_cmd], env=env)
     if rc != 0:
         print("Mount failed; skipping I/O (extension may not be active)")
@@ -75,14 +75,14 @@ def main():
         # Basic write/read
         fpath = os.path.join(mp, "hello.txt")
         with open(fpath, "wb") as f:
-            f.write(b"hello agentfs\n")
+            f.write(b"hello agentharborfs\n")
             f.flush()
             os.fsync(f.fileno())
 
         assert os.path.exists(fpath)
         with open(fpath, "rb") as f:
             data = f.read()
-        assert data == b"hello agentfs\n"
+        assert data == b"hello agentharborfs\n"
 
         # Rename within directory
         newpath = os.path.join(mp, "greeting.txt")

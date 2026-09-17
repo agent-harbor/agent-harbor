@@ -191,7 +191,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         parent_session_ids: Vec::new(),
         continues_from: None,
         forked_from: None,
-        agentfs_branch_id: None,
+        agentharborfs_branch_id: None,
         base_snapshot: None,
         starting_point_selection: None,
         starting_point_fallback_reason: None,
@@ -413,7 +413,14 @@ impl TaskController for RecordingController {
     async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected
             .lock()
             .unwrap()

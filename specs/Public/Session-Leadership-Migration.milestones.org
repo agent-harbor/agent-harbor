@@ -19,7 +19,7 @@
   with a resumable uploader, the version-controlled workspace-delta transfer
   (=ah-workspace-delta= + =/api/v1/delta/apply=), and fresh-executor clean-clone
   materialization, plus the content-addressed snapshot store (BLAKE3 =SnapshotId= /
-  =has_blob= / verified fetch in =agentfs-cas= + =agentfs_snapshots=). This initiative composes
+  =has_blob= / verified fetch in =agentharborfs-cas= + =agentharborfs_snapshots=). This initiative composes
   them into a leadership handoff. The "snapshot already here" optimization is a cache hit
   inside the one materialization path — not a separate path and not a new digest. =--executor=
   pins a machine; otherwise the server selects/provisions one, preferring a host that already
@@ -41,10 +41,12 @@
     - test_name: test_agent_command_namespace_registered
       description: ah agent command switch-os is dispatchable and resolves the active session context
       status: passing
+      file: crates/ah-cli/tests/agent_command_cli.rs
 
     - test_name: e2e_switch_os_flush_blocks_until_acked
       description: switch-os force-drains the spool and does not proceed until the server acknowledges the full recorded history
       status: passing
+      file: crates/ah-daemon/tests/uploader_flush_block.rs
 
 ** M1: Handoff Orchestration & Target Provisioning
    :PROPERTIES:
@@ -62,14 +64,17 @@
     - test_name: e2e_switch_os_provisions_target_and_retires_source
       description: switch-os provisions a fresh target-OS executor (or the pinned one) and tears down the source lease after handoff
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_handoff.rs
 
     - test_name: test_switch_os_preconfirm_failure_keeps_session_local
       description: A failure before server confirmation leaves the session on the current executor and the agent continues unaffected
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_handoff.rs
 
     - test_name: test_leadership_migration_event_emitted
       description: A handoff event records source/target executors, target OS, and the flushed sequence high-water-mark
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_handoff.rs
 
 ** M2: Working-Tree Materialization (content-addressed) & Continuation
    :PROPERTIES:
@@ -79,7 +84,7 @@
    :END:
 
 *** Deliverables
-    - [X] Capture/publish the leader's fenced filesystem state as a content-addressed snapshot, identified by the EXISTING BLAKE3 =SnapshotId= / =AgentFsSnapshotIdentifier= (no new digest)
+    - [X] Capture/publish the leader's fenced filesystem state as a content-addressed snapshot, identified by the EXISTING BLAKE3 =SnapshotId= / =AgentHarborFsSnapshotIdentifier= (no new digest)
     - [X] On the target, materialize the working tree by REUSING the existing content-addressed import: clean-clone the base commit, then fetch only content not already present (=BlobStore::has_blob= local-hit), verifying everything fetched against its hash; VCS-tracked files only
     - [X] Reuse the VCS workspace-delta path (=ah-workspace-delta= + =/api/v1/delta/apply=) for the delta layers; do NOT add a second sync mechanism
     - [X] Continue the session on the target through the Session resume path; the new agent process becomes the session's live handle, preserving history continuity across the OS boundary
@@ -88,10 +93,12 @@
     - test_name: e2e_switch_os_working_tree_transferred_vcs_only
       description: The target reconstructs the exact VCS-tracked working tree (non-VCS files not carried), fetching only missing content and verifying it against its hash
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_materialize.rs
 
     - test_name: e2e_switch_os_session_continues_on_target
       description: After migration the session continues on the target-OS executor with continuous history and serves the next turn
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_materialize.rs
 
 ** M3: Content-Addressed Presence-Skip & Fleet Placement (optimization)
    :PROPERTIES:
@@ -110,7 +117,9 @@
     - test_name: e2e_switch_os_skips_transfer_when_snapshot_present
       description: Launching the new leader on a host that already holds the fenced snapshot performs zero (or minimal) blob fetches while producing an identical, verified working tree
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_placement.rs
 
     - test_name: test_switch_os_correctness_independent_of_presence
       description: The migrated working tree and continued session are identical whether the target started with the snapshot present or absent
       status: passing
+      file: crates/ah-rest-server/tests/switch_os_placement.rs

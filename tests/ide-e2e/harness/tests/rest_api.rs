@@ -11,7 +11,7 @@ use std::{
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, EditorChangeKind,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, EditorChangeKind,
     OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SandboxRetargetRequest,
     SandboxRetargetStatus,
 };
@@ -205,14 +205,14 @@ async fn e2e_rest_sandbox_diff_two_branches() -> anyhow::Result<()> {
         })
         .await?;
     let branch_a = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("branch-a".to_string()),
             session_id: Some(session_id.clone()),
         })
         .await?;
     let branch_b = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: base.id.clone(),
             name: Some("branch-b".to_string()),
             session_id: Some(session_id.clone()),

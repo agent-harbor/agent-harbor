@@ -711,26 +711,17 @@ impl ProductionResumeMachinery {
         let timeline = reconstruct_timeline(&ctx);
         let fork_at = timeline.len();
 
-        // The message injected at the fork point: the queued inbox messages,
-        // concatenated in delivery order. Injecting the actual user message
-        // (rather than a placeholder) is what makes the resumed turn continuous
-        // with the pre-dormant history.
-        let injected = if ctx.queued_messages.is_empty() {
-            String::new()
-        } else {
-            ctx.queued_messages.join("\n")
-        };
-
         // 2. SessionForker: restore snapshot + regenerate native session file +
-        //    inject queued messages, producing the per-agent launch config with
-        //    the correct `--resume`/`--session` flag.
+        //    inject each queued turn separately in durable delivery order,
+        //    producing the per-agent launch config with the correct
+        //    `--resume`/`--session` flag.
         let snapshot_ref = starting_snapshot_ref(&ctx);
         let forked = match forker
-            .fork_session(
+            .fork_session_with_messages(
                 &snapshot_ref,
                 &timeline,
                 fork_at,
-                &injected,
+                &ctx.queued_messages,
                 ctx.agent_type.clone(),
             )
             .await
@@ -895,7 +886,7 @@ fn starting_snapshot_ref(ctx: &ResumeContext) -> SnapshotRef {
     SnapshotRef {
         id: format!("resume-{}", ctx.session_id),
         label: Some(format!("resume snapshot for {}", ctx.session_id)),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: std::collections::HashMap::new(),
     }
 }

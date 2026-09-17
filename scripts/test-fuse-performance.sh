@@ -11,14 +11,14 @@ TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$LOG_ROOT/fuse-performance-$TS"
 RESULTS_FILE="$RUN_DIR/results.jsonl"
 SUMMARY_FILE="$RUN_DIR/summary.json"
-DEFAULT_MOUNTPOINT="/tmp/agentfs-perf-$TS"
+DEFAULT_MOUNTPOINT="/tmp/agentharborfs-perf-$TS"
 MOUNTPOINT="${1:-$DEFAULT_MOUNTPOINT}"
 BASELINE_DIR="$RUN_DIR/baseline"
 SKIP_FUSE_BUILD="${SKIP_FUSE_BUILD:-}"
 SKIP_THRESHOLD_CHECK="${SKIP_THRESHOLD_CHECK:-}"
 NOFILE_LIMIT="${PERF_NOFILE_LIMIT:-8192}"
 TIME_BIN="$(command -v time || command -v /usr/bin/time || true)"
-AGENTFS_WORKDIR="$MOUNTPOINT/perf"
+AGENTHARBORFS_WORKDIR="$MOUNTPOINT/perf"
 FUSE_CONFIG="$RUN_DIR/fuse-config.json"
 BACKSTORE_DIR="$RUN_DIR/backstore"
 USER_ID="$(id -u)"
@@ -106,14 +106,14 @@ trap cleanup EXIT
 
 build_fuse_host() {
   if [[ -z "$SKIP_FUSE_BUILD" ]]; then
-    log "Building agentfs-fuse-host (performance suite)"
+    log "Building agentharborfs-fuse-host (performance suite)"
     (cd "$REPO_ROOT" && just build-fuse-host) >>"$RUN_DIR/performance.log" 2>&1
   else
     log "SKIP_FUSE_BUILD set; skipping build"
   fi
 }
 
-mount_agentfs() {
+mount_agentharborfs() {
   force_remove_dir "$MOUNTPOINT"
   mkdir -p "$MOUNTPOINT"
   cat >"$FUSE_CONFIG" <<JSON
@@ -165,22 +165,22 @@ mount_agentfs() {
   }
 }
 JSON
-  log "Mounting AgentFS at $MOUNTPOINT"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" AGENTFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/performance.log" 2>&1
+  log "Mounting AgentHarborFS at $MOUNTPOINT"
+  (cd "$REPO_ROOT" && AGENTHARBORFS_FUSE_CONFIG="$FUSE_CONFIG" AGENTHARBORFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/performance.log" 2>&1
   if ! wait_for_mount_state "$MOUNTPOINT" "mounted"; then
     log "Failed to verify mount at $MOUNTPOINT; aborting performance run."
     exit 1
   fi
 }
 
-prepare_agentfs_workspace() {
-  log "Preparing AgentFS workspace $AGENTFS_WORKDIR"
+prepare_agentharborfs_workspace() {
+  log "Preparing AgentHarborFS workspace $AGENTHARBORFS_WORKDIR"
   sleep 1
-  if ! mkdir -p "$AGENTFS_WORKDIR" 2>/dev/null; then
-    sudo mkdir -p "$AGENTFS_WORKDIR"
+  if ! mkdir -p "$AGENTHARBORFS_WORKDIR" 2>/dev/null; then
+    sudo mkdir -p "$AGENTHARBORFS_WORKDIR"
   fi
-  if ! chown "$(id -u)":"$(id -g)" "$AGENTFS_WORKDIR" 2>/dev/null; then
-    sudo chown "$(id -u)":"$(id -g)" "$AGENTFS_WORKDIR"
+  if ! chown "$(id -u)":"$(id -g)" "$AGENTHARBORFS_WORKDIR" 2>/dev/null; then
+    sudo chown "$(id -u)":"$(id -g)" "$AGENTHARBORFS_WORKDIR"
   fi
 }
 
@@ -370,11 +370,11 @@ run_throughput_tests() {
 
 run_suite() {
   build_fuse_host
-  mount_agentfs
-  prepare_agentfs_workspace
-  run_throughput_tests "agentfs" "$AGENTFS_WORKDIR"
-  run_metadata_test "agentfs" "$AGENTFS_WORKDIR/metadata" "${METADATA_ENTRIES:-2000}"
-  run_concurrent_writes "agentfs" "$AGENTFS_WORKDIR" 4 64
+  mount_agentharborfs
+  prepare_agentharborfs_workspace
+  run_throughput_tests "agentharborfs" "$AGENTHARBORFS_WORKDIR"
+  run_metadata_test "agentharborfs" "$AGENTHARBORFS_WORKDIR/metadata" "${METADATA_ENTRIES:-2000}"
+  run_concurrent_writes "agentharborfs" "$AGENTHARBORFS_WORKDIR" 4 64
   log "Preparing baseline directory $BASELINE_DIR"
   mkdir -p "$BASELINE_DIR"
   run_throughput_tests "baseline" "$BASELINE_DIR"
@@ -397,11 +397,11 @@ for entry in entries:
     grouped[entry["test"]][entry["label"]] = entry
 summary = []
 for test, data in grouped.items():
-    agent = data.get("agentfs")
+    agent = data.get("agentharborfs")
     base = data.get("baseline")
     record = {
         "test": test,
-        "agentfs": agent,
+        "agentharborfs": agent,
         "baseline": base,
     }
     if agent and base:

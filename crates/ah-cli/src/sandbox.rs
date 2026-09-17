@@ -24,7 +24,9 @@ use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
 use clap::Args;
 #[cfg(target_os = "linux")]
-use sandbox_core::{AgentFsOverlayConfig, ProcessConfig};
+use sandbox_core::{
+    AgentHarborFsOverlayConfig, CgroupConfig, CpuLimits, MemoryLimits, PidLimits, ProcessConfig,
+};
 #[cfg(target_os = "macos")]
 use signal_hook::{
     consts::{SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
@@ -36,8 +38,46 @@ use ssz::Decode;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+const DELEGATED_SCOPE_ENV: &str = "AH_INTERNAL_CGROUP_DELEGATED_SCOPE";
+#[cfg(target_os = "linux")]
+const CGROUP_SUPERVISOR: &str = "ah-supervisor";
+
 fn default_allow_kvm() -> bool {
     cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
+}
+
+/// Render an error into a `tracing` field together with EVERY underlying cause.
+///
+/// `tracing`'s `%` sigil formats the value with its plain [`std::fmt::Display`].
+/// For an [`anyhow::Error`] that renders ONLY the outermost `.context()` layer
+/// and silently discards every cause beneath it, so the single line that
+/// explains a failure never reaches the log: an AgentHarborFS interpose
+/// provider failure logged nothing but
+/// `spawning <path>\agentharborfs-winfsp-host.exe` — no OS error, nothing to
+/// diagnose. Wrapping the value forwards to the ALTERNATE `Display` (`{:#}`),
+/// which `anyhow` renders as `outermost: … : root cause`. See
+/// <https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations>.
+///
+/// Use it at every `error = %…` site, not only the `anyhow` ones:
+///
+///   * it is a no-op for leaf errors (`std::io::Error`, the `thiserror` enums in
+///     `ah-fs-snapshots-traits`), whose `Display` impls ignore the `#` flag, so
+///     there is no rendering change to review at those sites; and
+///   * it means a call whose error type LATER grows a cause chain cannot start
+///     losing it silently, which is exactly how this class of defect keeps
+///     coming back.
+///
+/// Borrowing (rather than taking by value) keeps this allocation-free and
+/// usable on an error the caller still owns and re-raises afterwards.
+/// `specs/Public/Logging-Guidelines.md:94` mandates `Display` formatting for the
+/// `error` field; this is that, with the causes the plain form drops.
+struct ErrorChain<'a, E: ?Sized>(&'a E);
+
+impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
 }
 
 struct SandboxPreparedWorkspace {
@@ -113,6 +153,466 @@ fn combine_sandbox_execution_and_workspace_cleanup<T>(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn combine_sandbox_execution_and_cgroup_cleanup<T>(
+    execution: Result<T>,
+    cleanup: Result<()>,
+) -> Result<T> {
+    match (execution, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "sandbox execution failed and mandatory cgroup cleanup also failed: {cleanup_error:#}"
+        ))),
+    }
+}
+
+/// Enter a fresh user-owned systemd scope and return its delegated cgroup root.
+///
+/// The outer invocation supervises `systemd-run`, preserving the original
+/// argv, environment, current directory, standard streams, signals, and
+/// command status. The private marker is consumed by the inner invocation, so
+/// it cannot recurse and is never inherited by the sandboxed workload.
+#[cfg(target_os = "linux")]
+pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
+    let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
+        Some(value) => {
+            std::env::remove_var(DELEGATED_SCOPE_ENV);
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
+        }
+        None => return relaunch_in_delegated_scope(),
+    };
+
+    validate_scope_leaf(&expected_scope)?;
+    let current = current_process_cgroup()?;
+    if current.file_name().and_then(|name| name.to_str()) == Some(CGROUP_SUPERVISOR) {
+        let root = current.parent().ok_or_else(|| {
+            anyhow::anyhow!("cgroup {} has no delegated parent", current.display())
+        })?;
+        require_scope_leaf(root, &expected_scope)?;
+        return Ok(root.to_path_buf());
+    }
+
+    require_scope_leaf(&current, &expected_scope)?;
+    move_only_self_to_supervisor(&current)
+}
+
+#[cfg(target_os = "linux")]
+fn relaunch_in_delegated_scope() -> Result<PathBuf> {
+    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let unit_name = format!(
+        "ah-sandbox-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let scope_leaf = format!("{unit_name}.scope");
+    let systemd_run = resolve_systemd_run()?;
+    let systemctl = resolve_systemctl(&systemd_run)?;
+    let current_exe = std::env::current_exe()
+        .context("failed to resolve the running ah executable for cgroup delegation")?;
+    let original_args: Vec<_> = std::env::args_os().skip(1).collect();
+
+    // Keep this original AH process alive as a signal/exit supervisor. A
+    // direct exec of systemd-run loses that boundary: terminal SIGINT/SIGTERM
+    // can kill the client while a namespace descendant remains live in the
+    // transient scope. The handlers do no work themselves; the synchronous
+    // loop below forwards the exact signal through systemd and verifies that
+    // the unit is collected before reproducing the signal for our caller.
+    let pending_signal = Arc::new(AtomicUsize::new(0));
+    let signal_handlers = [SIGHUP, SIGINT, SIGQUIT, SIGTERM]
+        .into_iter()
+        .map(|signal| {
+            signal_hook::flag::register_usize(signal, Arc::clone(&pending_signal), signal as usize)
+                .with_context(|| format!("failed to register delegation signal {signal}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut child = std::process::Command::new(&systemd_run)
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--unit={unit_name}"))
+        .arg("--property=Delegate=yes")
+        .arg("--property=KillMode=control-group")
+        .arg("--")
+        .arg(&current_exe)
+        .args(original_args)
+        .env(DELEGATED_SCOPE_ENV, &scope_leaf)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to launch {} for mandatory cgroup delegation",
+                systemd_run.display()
+            )
+        })?;
+
+    loop {
+        let signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        if signal != 0 {
+            terminate_delegated_scope(&systemctl, &scope_leaf, signal)?;
+
+            // systemd-run normally observes the collected scope immediately;
+            // retain a small bound so a broken client cannot strand the outer
+            // supervisor after the workload boundary is already gone.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while child.try_wait()?.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if child.try_wait()?.is_none() {
+                child.kill().context("failed to stop delegated systemd-run client")?;
+                child.wait().context("failed to reap delegated systemd-run client")?;
+            }
+            for &handler in &signal_handlers {
+                signal_hook::low_level::unregister(handler);
+            }
+            signal_hook::low_level::emulate_default_handler(signal)
+                .with_context(|| format!("failed to reproduce signal {signal}"))?;
+            unreachable!("terminating default signal handler returned");
+        }
+
+        if let Some(status) = child.try_wait().context("failed to wait for systemd-run")? {
+            if delegated_scope_is_active(&systemctl, &scope_leaf)? {
+                terminate_delegated_scope(
+                    &systemctl,
+                    &scope_leaf,
+                    status.signal().unwrap_or(SIGTERM),
+                )?;
+            } else {
+                wait_for_delegated_scope_collection(&systemctl, &scope_leaf)?;
+            }
+            for &handler in &signal_handlers {
+                signal_hook::low_level::unregister(handler);
+            }
+            if let Some(code) = status.code() {
+                std::process::exit(code);
+            }
+            if let Some(signal) = status.signal() {
+                signal_hook::low_level::emulate_default_handler(signal)
+                    .with_context(|| format!("failed to reproduce systemd-run signal {signal}"))?;
+                unreachable!("terminating default signal handler returned");
+            }
+            return Err(anyhow::anyhow!(
+                "systemd-run returned an unclassifiable process status {status}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_systemctl(systemd_run: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let candidate = systemd_run.with_file_name("systemctl");
+    let path = std::fs::canonicalize(&candidate).with_context(|| {
+        format!(
+            "mandatory delegation cleanup requires systemctl beside {}",
+            systemd_run.display()
+        )
+    })?;
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(anyhow::anyhow!(
+            "mandatory delegation cleanup tool {} is not executable",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_delegated_scope(systemctl: &Path, scope: &str, signal: libc::c_int) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    // First deliver the user's exact signal to every process in the delegated
+    // boundary. `stop` follows to apply KillMode=control-group if a process
+    // ignores it; no unrelated unit or process is ever targeted.
+    let signal_status = std::process::Command::new(systemctl)
+        .args(["--user", "kill", "--kill-whom=all"])
+        .arg(format!("--signal={signal}"))
+        .arg(scope)
+        .status()
+        .with_context(|| format!("failed to signal delegated scope {scope}"))?;
+
+    // A process that is PID 1 in AH's PID namespace ignores terminating
+    // signals with their default disposition. Give handlers a short chance to
+    // perform normal shutdown, then use SIGKILL before `systemctl stop`; the
+    // latter otherwise waits for the user manager's much longer stop timeout.
+    let graceful_deadline = Instant::now() + Duration::from_millis(250);
+    while delegated_scope_is_active(systemctl, scope)? && Instant::now() < graceful_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let kill_status = if delegated_scope_is_active(systemctl, scope)? {
+        Some(
+            std::process::Command::new(systemctl)
+                .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", scope])
+                .status()
+                .with_context(|| format!("failed to kill delegated scope {scope}"))?,
+        )
+    } else {
+        None
+    };
+    let stop_status = if delegated_scope_is_active(systemctl, scope)? {
+        Some(
+            std::process::Command::new(systemctl)
+                .args(["--user", "stop", scope])
+                .status()
+                .with_context(|| format!("failed to stop delegated scope {scope}"))?,
+        )
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if delegated_scope_is_collected(systemctl, scope)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "delegated scope {scope} was not collected after signal {signal}; signal_status={signal_status}, kill_status={kill_status:?}, stop_status={stop_status:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_delegated_scope_collection(systemctl: &Path, scope: &str) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !delegated_scope_is_collected(systemctl, scope)? {
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "delegated scope {scope} was not collected after systemd-run exited"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
+    let output = std::process::Command::new(systemctl)
+        .args(["--user", "show", "--property=LoadState", "--value", scope])
+        .output()
+        .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "failed to inspect delegated scope {scope}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(matches!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "not-found" | ""
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_scope_is_active(systemctl: &Path, scope: &str) -> Result<bool> {
+    let output = std::process::Command::new(systemctl)
+        .args(["--user", "show", "--property=ActiveState", "--value", scope])
+        .output()
+        .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "failed to inspect delegated scope {scope}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(matches!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "active" | "activating" | "deactivating" | "reloading"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_systemd_run() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let candidates = [
+        PathBuf::from("/run/current-system/sw/bin/systemd-run"),
+        PathBuf::from("/usr/bin/systemd-run"),
+        PathBuf::from("/bin/systemd-run"),
+    ];
+    for candidate in candidates {
+        let Ok(path) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+            return Ok(path);
+        }
+    }
+    Err(anyhow::anyhow!(
+        "cgroup enforcement requires an executable systemd-run and a running user systemd manager"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn validate_scope_leaf(scope: &str) -> Result<()> {
+    if !scope.starts_with("ah-sandbox-")
+        || !scope.ends_with(".scope")
+        || scope.contains('/')
+        || scope.contains("..")
+    {
+        return Err(anyhow::anyhow!(
+            "invalid delegated cgroup scope marker {scope:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_scope_leaf(path: &Path, expected_scope: &str) -> Result<()> {
+    let observed = path.file_name().and_then(|name| name.to_str());
+    if observed != Some(expected_scope) {
+        return Err(anyhow::anyhow!(
+            "delegated scope mismatch: expected {expected_scope:?}, current cgroup is {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn current_process_cgroup() -> Result<PathBuf> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup")
+        .context("failed to read the current cgroup membership")?;
+    let relative = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| anyhow::anyhow!("the host does not expose a unified cgroup v2 hierarchy"))?;
+    let relative_path = Path::new(relative);
+    if !relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(anyhow::anyhow!(
+            "invalid unified cgroup path {relative:?} in /proc/self/cgroup"
+        ));
+    }
+    std::fs::canonicalize(Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+        .with_context(|| format!("failed to resolve current cgroup {relative:?}"))
+}
+
+#[cfg(target_os = "linux")]
+fn move_only_self_to_supervisor(root: &Path) -> Result<PathBuf> {
+    let current_pid = std::process::id();
+    let root_procs = read_cgroup_pids(&root.join("cgroup.procs"))?;
+    if root_procs != [current_pid] {
+        return Err(anyhow::anyhow!(
+            "refusing to delegate populated scope {}: expected only supervisor PID {current_pid}, observed {root_procs:?}",
+            root.display()
+        ));
+    }
+
+    let supervisor = root.join(CGROUP_SUPERVISOR);
+    std::fs::create_dir(&supervisor).with_context(|| {
+        format!(
+            "failed to create supervisor cgroup below delegated scope {}",
+            root.display()
+        )
+    })?;
+    if let Err(error) = std::fs::write(supervisor.join("cgroup.procs"), current_pid.to_string()) {
+        let _ = std::fs::remove_dir(&supervisor);
+        return Err(anyhow::Error::new(error).context(format!(
+            "failed to move supervisor PID {current_pid} into {}",
+            supervisor.display()
+        )));
+    }
+
+    let observed = current_process_cgroup()?;
+    let remaining = read_cgroup_pids(&root.join("cgroup.procs"))?;
+    if observed != supervisor || !remaining.is_empty() {
+        // Roll back only our own process. Never migrate an unexpected member.
+        let _ = std::fs::write(root.join("cgroup.procs"), current_pid.to_string());
+        let _ = std::fs::remove_dir(&supervisor);
+        return Err(anyhow::anyhow!(
+            "delegation setup mismatch: supervisor={}, observed={}, root members={remaining:?}",
+            supervisor.display(),
+            observed.display()
+        ));
+    }
+    Ok(root.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_pids(path: &Path) -> Result<Vec<u32>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read cgroup membership from {}", path.display()))?;
+    raw.lines()
+        .map(|line| {
+            line.parse::<u32>().with_context(|| {
+                format!(
+                    "invalid PID {line:?} in cgroup membership file {}",
+                    path.display()
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_size(raw: &str) -> Result<u64> {
+    let (number, multiplier) = match raw.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&raw[..raw.len() - 1], 1024_u64),
+        Some(b'm' | b'M') => (&raw[..raw.len() - 1], 1024_u64.pow(2)),
+        Some(b'g' | b'G') => (&raw[..raw.len() - 1], 1024_u64.pow(3)),
+        _ => (raw, 1),
+    };
+    let value = number
+        .parse::<u64>()
+        .with_context(|| format!("invalid cgroup memory size {raw:?}"))?;
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow::anyhow!("cgroup memory size {raw:?} overflows u64"))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_config_for_limits(
+    root: PathBuf,
+    limits: &ah_config_types::sandbox::SandboxLimits,
+) -> Result<CgroupConfig> {
+    if limits.io_max.is_some() {
+        return Err(anyhow::anyhow!(
+            "sandbox.limits.io-max is configured but AH does not yet implement io.max enforcement"
+        ));
+    }
+    let memory_high = limits.memory_high.as_deref().map(parse_cgroup_size).transpose()?;
+    let memory_max = limits.memory_max.as_deref().map(parse_cgroup_size).transpose()?;
+    Ok(CgroupConfig {
+        cgroup_root: root,
+        pids: PidLimits {
+            max: limits.pids_max.map(u64::from),
+        },
+        memory: MemoryLimits {
+            high: memory_high,
+            max: memory_max,
+            // Zero swap is part of the memory boundary: otherwise anonymous
+            // memory can be swapped out below memory.max and evade the cap.
+            swap_max: (memory_high.is_some() || memory_max.is_some()).then_some(0),
+        },
+        cpu: CpuLimits {
+            max: limits.cpu_max.clone(),
+        },
+    })
+}
+
 impl std::ops::Deref for SandboxPreparedWorkspace {
     type Target = PreparedWorkspace;
 
@@ -126,14 +626,14 @@ impl std::ops::Deref for SandboxPreparedWorkspace {
 enum FsProviderArg {
     /// Auto-detect the best available snapshot provider
     Auto,
-    /// AgentFS overlay filesystem (auto-selects best mode for platform)
-    Agentfs,
-    /// AgentFS using FUSE mode (requires libfuse on Linux or macFUSE on macOS)
-    AgentfsFuse,
-    /// AgentFS using interpose mode (macOS and Windows)
-    AgentfsInterpose,
-    /// AgentFS using FSKit mode (macOS 15.4+ only)
-    AgentfsFskit,
+    /// AgentHarborFS overlay filesystem (auto-selects best mode for platform)
+    AgentHarborFs,
+    /// AgentHarborFS using FUSE mode (requires libfuse on Linux or macFUSE on macOS)
+    AgentHarborFsFuse,
+    /// AgentHarborFS using interpose mode (macOS and Windows)
+    AgentHarborFsInterpose,
+    /// AgentHarborFS using FSKit mode (macOS 15.4+ only)
+    AgentHarborFsFskit,
     /// Git shadow commits
     Git,
     /// ZFS filesystem snapshots
@@ -271,11 +771,11 @@ pub struct SandboxRunArgs {
     #[allow(unused)]
     pub blacklist: Vec<PathBuf>,
 
-    /// Path to existing AgentFS daemon socket (reuses existing daemon)
-    #[arg(long = "agentfs-socket", value_name = "PATH")]
+    /// Path to existing AgentHarborFS daemon socket (reuses existing daemon)
+    #[arg(long = "agentharborfs-socket", value_name = "PATH")]
     #[serde(skip)]
     #[allow(unused)]
-    pub agentfs_socket: Option<PathBuf>,
+    pub agentharborfs_socket: Option<PathBuf>,
 
     /// Disable the supervisor-mediated escape hatch (M22).
     ///
@@ -290,7 +790,7 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub no_escape: bool,
 
-    /// Reuse an existing AgentFS branch instead of creating a new one.
+    /// Reuse an existing AgentHarborFS branch instead of creating a new one.
     /// This allows files to persist across sandbox invocations.
     /// The branch ID can be obtained from `ah agent fs branch create`.
     #[arg(long = "branch", value_name = "BRANCH_ID")]
@@ -615,9 +1115,19 @@ impl SandboxRunArgs {
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
+        // Every Linux sandbox has default PID/CPU limits, so cgroup
+        // enforcement is mandatory even when the caller supplies no explicit
+        // limit flags. Delegation happens before preparing a writable
+        // workspace, ensuring failure is closed and side-effect free.
+        #[cfg(target_os = "linux")]
+        let cgroup_config = cgroup_config_for_limits(
+            acquire_delegated_cgroup_root()?,
+            &effective_config.effective_limits(),
+        )?;
+
         let SandboxRunArgs {
             sandbox_type,
-            agentfs_socket,
+            agentharborfs_socket,
             branch_id,
             command,
             ..
@@ -629,7 +1139,7 @@ impl SandboxRunArgs {
         // Branch stacking (M14): when we are launched *inside* an already-prepared
         // branch, `ah branch create --exec` / `ah agent branch enter` export
         // `AH_BRANCH_EXEC_PATH` pointing at that branch's isolated view. The
-        // branch view is itself the host-isolated working copy (an AgentFS
+        // branch view is itself the host-isolated working copy (an AgentHarborFS
         // CoW branch, a git worktree, …), so the sandbox must run the agent
         // *directly inside it* rather than preparing a SECOND nested workspace —
         // which previously failed because the provider tried to resolve the
@@ -738,8 +1248,8 @@ impl SandboxRunArgs {
             std::env::current_dir().context("Failed to get current working directory")?;
 
         // Compile the spec §5.2 path classes for this session.  The
-        // policy is attached to the new branch by the AgentFS provider
-        // and consulted by agentfs-core at every VFS access (workspace
+        // policy is attached to the new branch by the AgentHarborFS provider
+        // and consulted by agentharborfs-core at every VFS access (workspace
         // CoW, overlay-backed caches discarded at teardown, blacklisted
         // paths denied).  See
         // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
@@ -760,7 +1270,7 @@ impl SandboxRunArgs {
         let mut prepared_workspace = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
-            agentfs_socket.as_deref(),
+            agentharborfs_socket.as_deref(),
             branch_id.as_deref(),
             Some(session_path_policy),
         )
@@ -845,7 +1355,7 @@ impl SandboxRunArgs {
         // Propagate the snapshot provider and daemon socket as env vars so the
         // inner `ah agent fs snapshot` can pick them up without reading the
         // /run/ah/sandbox-context init-file. The init-file path is the canonical
-        // mechanism, but it's invisible to the agentfs-interpose shim:
+        // mechanism, but it's invisible to the agentharborfs-interpose shim:
         // /run is owned by host root and the shim's daemon (which lives outside
         // the sandbox's mount namespace) doesn't see the sandbox's /run tmpfs.
         // So a `cat /run/ah/sandbox-context` from inside the sandbox falls into
@@ -858,7 +1368,7 @@ impl SandboxRunArgs {
                 SnapshotProviderKind::Git => "git",
                 SnapshotProviderKind::Zfs => "zfs",
                 SnapshotProviderKind::Btrfs => "btrfs",
-                SnapshotProviderKind::AgentFs => "agentfs",
+                SnapshotProviderKind::AgentHarborFs => "agentharborfs",
                 _ => "auto",
             };
             env_vars.retain(|(k, _)| k != "AH_SNAPSHOT_PROVIDER");
@@ -876,13 +1386,13 @@ impl SandboxRunArgs {
             }
         }
 
-        // When using agentfs-interpose, inject the interpose shim into the
+        // When using agentharborfs-interpose, inject the interpose shim into the
         // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
-        // so all file I/O is intercepted through the AgentFS overlay.
-        if provider_kind == SnapshotProviderKind::AgentFs
+        // so all file I/O is intercepted through the AgentHarborFS overlay.
+        if provider_kind == SnapshotProviderKind::AgentHarborFs
             && matches!(
                 fs_snapshots,
-                FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                FsSnapshotsType::AgentHarborFsInterpose | FsSnapshotsType::AgentHarborFs
             )
         {
             // The classic POSIX preload trick — Linux LD_PRELOAD, macOS
@@ -902,7 +1412,7 @@ impl SandboxRunArgs {
             // launcher path is exercised); env-var injection is the
             // wrong tool on this platform, so we skip it here.
             #[cfg(not(target_os = "windows"))]
-            if let Some(shim_path) = find_agentfs_interpose_shim() {
+            if let Some(shim_path) = find_agentharborfs_interpose_shim() {
                 let preload_var = if cfg!(target_os = "macos") {
                     "DYLD_INSERT_LIBRARIES"
                 } else {
@@ -922,29 +1432,29 @@ impl SandboxRunArgs {
                 env_vars.retain(|(k, _)| k != preload_var);
                 env_vars.push((preload_var.to_string(), merged.clone()));
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     shim = %shim_path.display(),
                     "{preload_var}={merged}",
                 );
             } else {
                 tracing::warn!(
-                    "AgentFS interpose shim not found; file I/O interposition disabled. \
-                     Build with: cargo build -p agentfs-interpose-shim"
+                    "AgentHarborFS interpose shim not found; file I/O interposition disabled. \
+                     Build with: cargo build -p agentharborfs-interpose-shim"
                 );
             }
         }
 
-        // Sync late-bound AgentFS env vars into the child's environment.
+        // Sync late-bound AgentHarborFS env vars into the child's environment.
         // The provider may have set these after env_vars was collected (e.g.
-        // AgentFsHarness::start() sets AGENTFS_INTERPOSE_SOCKET after daemon
+        // AgentHarborFsHarness::start() sets AGENTHARBORFS_INTERPOSE_SOCKET after daemon
         // startup). Without this, the interpose shim in the child won't
         // connect to the daemon and I/O falls through to native syscalls.
         for key in [
-            "AGENTFS_INTERPOSE_SOCKET",
-            "AGENTFS_INTERPOSE_RUNTIME_DIR",
-            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
-            "AGENTFS_INTERPOSE_BACKSTORE_ROOT",
-            "AGENTFS_BRANCH_ID",
+            "AGENTHARBORFS_INTERPOSE_SOCKET",
+            "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR",
+            "AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT",
+            "AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT",
+            "AGENTHARBORFS_BRANCH_ID",
         ] {
             if let Ok(val) = std::env::var(key) {
                 env_vars.retain(|(k, _)| k != key);
@@ -957,7 +1467,7 @@ impl SandboxRunArgs {
             let exec_dir = prepared_workspace.exec_path.clone();
 
             // F18: Bind-mount approach for filesystem isolation.
-            // For all snapshot providers (AgentFS, ZFS, Btrfs, Git), when the snapshot
+            // For all snapshot providers (AgentHarborFS, ZFS, Btrfs, Git), when the snapshot
             // mount (exec_dir) is different from the original workspace (workspace_path),
             // we bind-mount the snapshot to the original workspace path inside the sandbox's
             // private mount namespace. This ensures path consistency - users see their original
@@ -965,22 +1475,23 @@ impl SandboxRunArgs {
             //
             // The key insight: if workspace_path != exec_dir, the working directory is
             // outside the snapshot mount, and we need to bind-mount the snapshot view.
-            let (sandbox_working_dir, agentfs_overlay_config) = if workspace_path != exec_dir {
-                if provider_kind == SnapshotProviderKind::AgentFs {
+            let (sandbox_working_dir, agentharborfs_overlay_config) = if workspace_path != exec_dir
+            {
+                if provider_kind == SnapshotProviderKind::AgentHarborFs {
                     tracing::info!(
-                        target: "ah::sandbox::agentfs",
+                        target: "ah::sandbox::agentharborfs",
                         fuse_mount = %exec_dir.display(),
                         working_dir = %workspace_path.display(),
-                        "Configuring AgentFS bind-mount: {} -> {}",
+                        "Configuring AgentHarborFS bind-mount: {} -> {}",
                         exec_dir.display(),
                         workspace_path.display()
                     );
 
-                    // Find the FUSE mount root by looking for .agentfs/control
-                    let fuse_mount_root =
-                        find_agentfs_mount_root(&exec_dir).unwrap_or_else(|| exec_dir.clone());
+                    // Find the FUSE mount root by looking for .agentharborfs/control
+                    let fuse_mount_root = find_agentharborfs_mount_root(&exec_dir)
+                        .unwrap_or_else(|| exec_dir.clone());
 
-                    let config = Some(AgentFsOverlayConfig {
+                    let config = Some(AgentHarborFsOverlayConfig {
                         fuse_mount_path: fuse_mount_root.to_string_lossy().to_string(),
                         branch_view_path: exec_dir.to_string_lossy().to_string(),
                         branch_id: None, // Could extract from cleanup_token if needed
@@ -1014,7 +1525,7 @@ impl SandboxRunArgs {
                     // For ZFS/Btrfs, use the bind-mount approach:
                     // The snapshot mount is treated like a "branch view" that gets
                     // bind-mounted to the original workspace path.
-                    let config = Some(AgentFsOverlayConfig {
+                    let config = Some(AgentHarborFsOverlayConfig {
                         fuse_mount_path: exec_dir.to_string_lossy().to_string(),
                         branch_view_path: exec_dir.to_string_lossy().to_string(),
                         branch_id: Some(cleanup_token.clone()),
@@ -1039,7 +1550,7 @@ impl SandboxRunArgs {
                 debug_enabled = debug_enabled,
                 mount_rw = ?mount_rw,
                 overlay = ?overlay,
-                snapshot_bind_mount = agentfs_overlay_config.is_some(),
+                snapshot_bind_mount = agentharborfs_overlay_config.is_some(),
                 "Running command inside sandbox workspace"
             );
 
@@ -1056,6 +1567,7 @@ impl SandboxRunArgs {
                 overlay: &overlay,
                 working_dir: Some(sandbox_working_dir.as_path()),
                 tmpfs_size: Some(&tmpfs_size),
+                cgroup: cgroup_config,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -1067,7 +1579,7 @@ impl SandboxRunArgs {
                         SnapshotProviderKind::Git => "git",
                         SnapshotProviderKind::Zfs => "zfs",
                         SnapshotProviderKind::Btrfs => "btrfs",
-                        SnapshotProviderKind::AgentFs => "agentfs",
+                        SnapshotProviderKind::AgentHarborFs => "agentharborfs",
                         _ => "auto",
                     };
                     let daemon_socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
@@ -1081,17 +1593,17 @@ impl SandboxRunArgs {
                     ));
                 }
 
-                // When the AgentFS interpose driver is active, its
+                // When the AgentHarborFS interpose driver is active, its
                 // per-session runtime dir (containing the daemon socket) is
-                // exported via `AGENTFS_INTERPOSE_RUNTIME_DIR`.  Forward it
+                // exported via `AGENTHARBORFS_INTERPOSE_RUNTIME_DIR`.  Forward it
                 // to sandbox-core so the directory survives any tmpfs
                 // shadowing applied to its parent (typically `/run` when
                 // `init_files` target `/run/ah/sandbox-context`).  Without
                 // this preservation step the LD_PRELOAD shim inside the
                 // sandbox cannot reach the daemon's unix socket and every
                 // path operation fails with EIO.
-                let agentfs_interpose_runtime_dir =
-                    std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
+                let agentharborfs_interpose_runtime_dir =
+                    std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
 
                 ProcessConfig {
                     command,
@@ -1100,8 +1612,8 @@ impl SandboxRunArgs {
                     tmpfs_size: Some(tmpfs_size.clone()),
                     net_isolation: true,
                     allow_internet: allow_network,
-                    agentfs_overlay: agentfs_overlay_config,
-                    agentfs_interpose_runtime_dir,
+                    agentharborfs_overlay: agentharborfs_overlay_config,
+                    agentharborfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
                     // `ah agent sandbox` does not derive an Extras egress
@@ -1139,18 +1651,19 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            if let Err(err) = sandbox.stop() {
-                tracing::warn!(error = %err, "Sandbox stop cleanup encountered an error");
-            }
+            let cgroup_cleanup = sandbox.stop().context("mandatory sandbox cgroup cleanup failed");
 
             if let Err(err) = sandbox.cleanup().await {
-                tracing::warn!(error = %err, "Sandbox filesystem cleanup encountered an error");
+                tracing::warn!(error = %ErrorChain(&err), "Sandbox filesystem cleanup encountered an error");
             }
 
-            let outcome =
-                exec_result.context("Failed to execute command inside sandbox").map(|_| {
-                    tracing::info!("Sandbox command completed successfully");
-                });
+            let outcome = combine_sandbox_execution_and_cgroup_cleanup(
+                exec_result.context("Failed to execute command inside sandbox"),
+                cgroup_cleanup,
+            )
+            .map(|_| {
+                tracing::info!("Sandbox command completed successfully");
+            });
 
             let workspace_cleanup = prepared_workspace.cleanup(&workspace_path).await;
 
@@ -1169,12 +1682,12 @@ impl SandboxRunArgs {
             use ah_macos_launcher::launch_in_sandbox;
 
             let exec_dir = prepared_workspace.exec_path.clone();
-            let is_agentfs_interpose = provider_kind == SnapshotProviderKind::AgentFs
+            let is_agentharborfs_interpose = provider_kind == SnapshotProviderKind::AgentHarborFs
                 && matches!(
                     fs_snapshots,
-                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                    FsSnapshotsType::AgentHarborFsInterpose | FsSnapshotsType::AgentHarborFs
                 );
-            let process_workdir = if is_agentfs_interpose {
+            let process_workdir = if is_agentharborfs_interpose {
                 workspace_path.clone()
             } else {
                 exec_dir.clone()
@@ -1202,7 +1715,7 @@ impl SandboxRunArgs {
                 tracing::info!("Using macOS sandbox Approach 2 (Seatbelt without chroot)");
             }
 
-            // Prefer running commands from the prepared workspace. AgentFS
+            // Prefer running commands from the prepared workspace. AgentHarborFS
             // interpose is the exception: `exec_dir` is the HostFs upper-layer
             // backstore, while lower files are visible through the shim at the
             // original workspace path. Tools that call getcwd(3), such as make,
@@ -1215,7 +1728,7 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
-            let sandbox_tmp_dir = if is_agentfs_interpose {
+            let sandbox_tmp_dir = if is_agentharborfs_interpose {
                 exec_dir.join(format!(".ah-tmp-{}", std::process::id()))
             } else {
                 process_workdir.join(format!(".ah-tmp-{}", std::process::id()))
@@ -1223,7 +1736,7 @@ impl SandboxRunArgs {
             if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
                 tracing::warn!(
                     path = %sandbox_tmp_dir.display(),
-                    error = %err,
+                    error = %ErrorChain(&err),
                     "failed to create macOS sandbox temp directory"
                 );
             } else {
@@ -1240,7 +1753,7 @@ impl SandboxRunArgs {
                     std::env::set_var(key, &sandbox_tmp_value);
                 }
             }
-            if is_agentfs_interpose {
+            if is_agentharborfs_interpose {
                 extra_rw.push(exec_dir.clone());
                 if let Ok(canonical_exec_dir) = exec_dir.canonicalize() {
                     if canonical_exec_dir != exec_dir {
@@ -1249,7 +1762,7 @@ impl SandboxRunArgs {
                 }
             }
             let mut unix_socket_allow: Vec<PathBuf> = Vec::new();
-            let socket_parent = std::env::var("AGENTFS_INTERPOSE_SOCKET")
+            let socket_parent = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET")
                 .ok()
                 .and_then(|p| PathBuf::from(p).parent().map(PathBuf::from));
             if let Some(dir) = tools_dir.as_ref() {
@@ -1268,7 +1781,7 @@ impl SandboxRunArgs {
                 // Export for child processes to discover
                 std::env::set_var("AH_SANDBOX_TOOLS_DIR", dir);
 
-                // Approach 1: Prepare a chroot that keeps the AgentFS runtime and socket
+                // Approach 1: Prepare a chroot that keeps the AgentHarborFS runtime and socket
                 // reachable while ensuring SIP-safe binaries are used from process start.
                 // Approach 2 skips chroot preparation entirely and relies on Seatbelt policies.
                 if !use_approach_2 {
@@ -1300,7 +1813,7 @@ impl SandboxRunArgs {
                                 tracing::warn!(
                                     src = %bin.display(),
                                     dst = %branch_bin.display(),
-                                    error = %err,
+                                    error = %ErrorChain(&err),
                                     "Failed to copy sandbox-tools bin into chroot"
                                 );
                             }
@@ -1315,19 +1828,20 @@ impl SandboxRunArgs {
                         // 2) mirror the absolute working path inside the chroot so absolute host paths resolve.
                         if let Ok(abs_workdir) = process_workdir.canonicalize() {
                             if let Err(err) = mirror_absolute_path(&staging_root, &abs_workdir) {
-                                tracing::warn!(error = %err, "Failed to mirror absolute workdir path inside chroot");
+                                tracing::warn!(error = %ErrorChain(&err), "Failed to mirror absolute workdir path inside chroot");
                             }
                         }
 
                         // 3) mirror the original candidate_root (workspace) inside staging
                         if let Ok(abs_workspace) = candidate_root.canonicalize() {
                             if let Err(err) = mirror_absolute_path(&staging_root, &abs_workspace) {
-                                tracing::warn!(error = %err, "Failed to mirror workspace path inside chroot staging");
+                                tracing::warn!(error = %ErrorChain(&err), "Failed to mirror workspace path inside chroot staging");
                             }
                         }
 
                         // 4) mirror the interpose socket path into chroot
-                        if let Ok(socket_path_str) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                        if let Ok(socket_path_str) = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET")
+                        {
                             let socket_path = PathBuf::from(&socket_path_str);
                             // Resolve any symlinks to get the actual socket location
                             if let Ok(canonical_socket) = socket_path.canonicalize() {
@@ -1336,7 +1850,7 @@ impl SandboxRunArgs {
                                 {
                                     tracing::warn!(
                                         socket = %canonical_socket.display(),
-                                        error = %err,
+                                        error = %ErrorChain(&err),
                                         "Failed to mirror interpose socket path inside chroot"
                                     );
                                 } else {
@@ -1404,20 +1918,20 @@ impl SandboxRunArgs {
 
             // Use the actual daemon socket path directly instead of creating a workspace-local
             // symlink. macOS has a 104-character limit on Unix domain socket paths, and
-            // workspace-local paths like `.agentfs-runtime/agentfs.sock` often exceed this limit.
+            // workspace-local paths like `.agentharborfs-runtime/agentharborfs.sock` often exceed this limit.
             // The actual socket (e.g., in /var/folders/...) is typically short enough.
-            let hinted_runtime = workspace_path.join(".agentfs-runtime");
+            let hinted_runtime = workspace_path.join(".agentharborfs-runtime");
             let _ = std::fs::create_dir_all(&hinted_runtime);
 
             // Log the actual socket path being used (no symlink needed)
-            if let Ok(existing_sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+            if let Ok(existing_sock) = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET") {
                 tracing::info!(
                     socket = %existing_sock,
                     socket_len = existing_sock.len(),
-                    "Using actual AgentFS socket path directly (no symlink, avoids 104-char limit)"
+                    "Using actual AgentHarborFS socket path directly (no symlink, avoids 104-char limit)"
                 );
             } else {
-                tracing::debug!("AGENTFS_INTERPOSE_SOCKET not set");
+                tracing::debug!("AGENTHARBORFS_INTERPOSE_SOCKET not set");
             }
 
             // Allow shim to talk to interpose socket/runtime
@@ -1442,18 +1956,18 @@ impl SandboxRunArgs {
                 }
             };
 
-            if let Ok(socket_path) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+            if let Ok(socket_path) = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET") {
                 record_socket_path(&PathBuf::from(socket_path));
             }
-            if let Ok(runtime_dir) = std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR") {
+            if let Ok(runtime_dir) = std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR") {
                 extra_rw.push(PathBuf::from(runtime_dir));
             }
 
-            // Sync env_vars with any late-bound AgentFS variables so the child sees them.
+            // Sync env_vars with any late-bound AgentHarborFS variables so the child sees them.
             for key in [
-                "AGENTFS_INTERPOSE_SOCKET",
-                "AGENTFS_INTERPOSE_RUNTIME_DIR",
-                "AGENTFS_BRANCH_ID",
+                "AGENTHARBORFS_INTERPOSE_SOCKET",
+                "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR",
+                "AGENTHARBORFS_BRANCH_ID",
             ] {
                 if let Ok(val) = std::env::var(key) {
                     env_vars.retain(|(k, _)| k != key);
@@ -1462,18 +1976,18 @@ impl SandboxRunArgs {
             }
 
             // Final guard: ensure interpose runtime dir is present even if earlier steps were skipped.
-            // Note: We do NOT override AGENTFS_INTERPOSE_SOCKET here because the actual daemon
+            // Note: We do NOT override AGENTHARBORFS_INTERPOSE_SOCKET here because the actual daemon
             // socket path is already set by the harness and must be preserved. Using a workspace-
             // local path would exceed macOS's 104-character Unix socket path limit.
-            if std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR").is_err() {
-                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
-                env_vars.retain(|(k, _)| k != "AGENTFS_INTERPOSE_RUNTIME_DIR");
+            if std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR").is_err() {
+                std::env::set_var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
+                env_vars.retain(|(k, _)| k != "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR");
                 env_vars.push((
-                    "AGENTFS_INTERPOSE_RUNTIME_DIR".into(),
+                    "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR".into(),
                     hinted_runtime.to_string_lossy().into_owned(),
                 ));
             }
-            // Note: AGENTFS_INTERPOSE_SOCKET is already added to unix_socket_allow via
+            // Note: AGENTHARBORFS_INTERPOSE_SOCKET is already added to unix_socket_allow via
             // record_socket_path() above, no need to add it again here.
 
             // Default daemon control socket for macOS interpose if not provided.
@@ -1500,21 +2014,21 @@ impl SandboxRunArgs {
                 tracing::debug!(shim = %cmdtrace_shim.display(), "Found command trace shim");
             }
 
-            // For AgentFS interpose, ensure the shim is injected so file I/O
-            // is redirected to the AgentFS daemon branch. The harness already
-            // sets AGENTFS_INTERPOSE_SOCKET and AGENTFS_BRANCH_ID; we add the
+            // For AgentHarborFS interpose, ensure the shim is injected so file I/O
+            // is redirected to the AgentHarborFS daemon branch. The harness already
+            // sets AGENTHARBORFS_INTERPOSE_SOCKET and AGENTHARBORFS_BRANCH_ID; we add the
             // dylib injection here.
-            if provider_kind == SnapshotProviderKind::AgentFs {
-                if let Some(agentfs_shim) = find_agentfs_interpose_shim() {
-                    shims_to_inject.push(agentfs_shim.to_string_lossy().into_owned());
-                    tracing::debug!(shim = %agentfs_shim.display(), "Found AgentFS interpose shim");
+            if provider_kind == SnapshotProviderKind::AgentHarborFs {
+                if let Some(agentharborfs_shim) = find_agentharborfs_interpose_shim() {
+                    shims_to_inject.push(agentharborfs_shim.to_string_lossy().into_owned());
+                    tracing::debug!(shim = %agentharborfs_shim.display(), "Found AgentHarborFS interpose shim");
                 } else {
                     tracing::warn!(
-                        "AgentFS interpose shim not found; file I/O interposition disabled"
+                        "AgentHarborFS interpose shim not found; file I/O interposition disabled"
                     );
                 }
-                env_vars.push(("AGENTFS_INTERPOSE_ENABLED".into(), "1".into()));
-                std::env::set_var("AGENTFS_INTERPOSE_ENABLED", "1");
+                env_vars.push(("AGENTHARBORFS_INTERPOSE_ENABLED".into(), "1".into()));
+                std::env::set_var("AGENTHARBORFS_INTERPOSE_ENABLED", "1");
             }
 
             // Merge with any existing DYLD_INSERT_LIBRARIES from the environment
@@ -1535,9 +2049,9 @@ impl SandboxRunArgs {
             }
 
             tracing::info!(
-                agentfs_socket_env = ?std::env::var("AGENTFS_INTERPOSE_SOCKET"),
-                agentfs_runtime_env = ?std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR"),
-                agentfs_branch_env = ?std::env::var("AGENTFS_BRANCH_ID"),
+                agentharborfs_socket_env = ?std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET"),
+                agentharborfs_runtime_env = ?std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR"),
+                agentharborfs_branch_env = ?std::env::var("AGENTHARBORFS_BRANCH_ID"),
                 dyld_env = ?std::env::var("DYLD_INSERT_LIBRARIES"),
                 "mac sandbox env before launch"
             );
@@ -1693,9 +2207,14 @@ impl SandboxRunArgs {
                     request.and_then(|req| {
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || {
-                            let res = launch_via_daemon(req, session_server).map_err(|err| {
-                                anyhow::anyhow!(format!("daemon launch failed: {err}"))
-                            });
+                            // `.context(…)` rather than `anyhow!("… {err}")`:
+                            // rebuilding the error from its own `Display`
+                            // discards `err` as a source AND flattens whatever
+                            // chain `launch_via_daemon` had already attached,
+                            // so the fallback warning below could only ever
+                            // report the outermost layer. See [`ErrorChain`].
+                            let res = launch_via_daemon(req, session_server)
+                                .context("daemon launch failed");
                             let _ = tx.send(res);
                         });
 
@@ -1707,7 +2226,7 @@ impl SandboxRunArgs {
                 match daemon_result {
                     Ok(()) => Ok(()),
                     Err(err) => {
-                        tracing::warn!(error = %err, "Daemon launch unavailable; falling back to local launcher");
+                        tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
                         launch_in_sandbox(fallback_launcher_config)
                     }
                 }
@@ -1736,37 +2255,37 @@ impl SandboxRunArgs {
         #[cfg(target_os = "windows")]
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
-            // WinFsp mode (`--fs-snapshots agentfs`, `agentfs-fuse`, or
-            // `agentfs-winfsp`): install a per-process
+            // WinFsp mode (`--fs-snapshots agentharborfs`, `agentharborfs-fuse`, or
+            // `agentharborfs-winfsp`): install a per-process
             // device map on the suspended child that redirects the
-            // workspace's drive letter (e.g. `D:`) to the AgentFS branch
+            // workspace's drive letter (e.g. `D:`) to the AgentHarborFS branch
             // root in NT-object form, then launch the child with
             // cwd = workspace_path (the ORIGINAL host path like
             // `D:\ah\dev\agent-harbor`).  The kernel resolves the child's
             // I/O through the WinFsp overlay transparently — the child
             // sees its workspace at the same path it had outside the
-            // sandbox, and every write routes through AgentFS.  See
-            // `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+            // sandbox, and every write routes through AgentHarborFS.  See
+            // `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
             // for the architectural rationale.
             //
-            // Interpose mode (`--fs-snapshots agentfs-interpose`) and
-            // every non-AgentFS provider keep the legacy
+            // Interpose mode (`--fs-snapshots agentharborfs-interpose`) and
+            // every non-AgentHarborFS provider keep the legacy
             // cwd-into-exec_dir behavior.  In interpose mode the shim's
             // hook coverage is the primary path-redirection mechanism;
             // the safety-net device map (see `build_interpose_safety_net`)
             // catches unhooked syscalls by routing the drive letter to
             // an unreachable target.
             //
-            // Both `--fs-snapshots agentfs` (auto-select) and
-            // `--fs-snapshots agentfs-fuse` / its documented
-            // `agentfs-winfsp` alias resolve to the SAME WinFsp
+            // Both `--fs-snapshots agentharborfs` (auto-select) and
+            // `--fs-snapshots agentharborfs-fuse` / its documented
+            // `agentharborfs-winfsp` alias resolve to the SAME WinFsp
             // kernel-overlay transport on this platform — see
-            // `FsSnapshotsType::AgentfsFuse`'s doc comment ("libfuse on
+            // `FsSnapshotsType::AgentHarborFsFuse`'s doc comment ("libfuse on
             // Linux, macFUSE on macOS, **WinFSP on Windows**") and the
-            // `AgentFsProvider` dispatch in `agent/workspace.rs`, which
+            // `AgentHarborFsProvider` dispatch in `agent/workspace.rs`, which
             // hands both spellings to the same provider.  Gating the
-            // device map on the `Agentfs` spelling alone left the
-            // `agentfs-winfsp`/`agentfs-fuse` spelling with NO device
+            // device map on the `AgentHarborFs` spelling alone left the
+            // `agentharborfs-winfsp`/`agentharborfs-fuse` spelling with NO device
             // map and a CWD pointing straight at the raw WinFsp backing
             // path (`<mount>\branches\<id>\<drive-relative-workspace>`).
             // A child launched there cannot resolve its own working
@@ -1774,22 +2293,22 @@ impl SandboxRunArgs {
             // "unable to get current working directory: No such file or
             // directory" — and nothing routes absolute host-path I/O
             // into the branch overlay.  That is the
-            // `sandbox-agentfs-winfsp*` bench-nim regression: the
-            // harness maps its `agentfs-winfsp` cell name onto
-            // `--fs-snapshots agentfs-fuse`, so every WinFsp cell took
+            // `sandbox-agentharborfs-winfsp*` bench-nim regression: the
+            // harness maps its `agentharborfs-winfsp` cell name onto
+            // `--fs-snapshots agentharborfs-fuse`, so every WinFsp cell took
             // the un-redirected path and died at `git init` in the
             // first phase.  See
-            // `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+            // `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
             // § "Drive-Shaped Branch Layout", which specifies the device
             // map + original-host-path CWD as a property of the WinFsp
             // transport, not of any particular CLI spelling.
             //
-            // `AgentfsInterpose` is included as well, and that is a
+            // `AgentHarborFsInterpose` is included as well, and that is a
             // deliberate change of the interpose safety net's *target*
             // (2026-07-30).  Rationale:
             //
             //   * The interpose safety net used to point the workspace's
-            //     drive letter at `\Device\AgentFsSafetyNet_<id>`, a
+            //     drive letter at `\Device\AgentHarborFsSafetyNet_<id>`, a
             //     device that intentionally does not exist.  While the
             //     per-process device map was inert (handles closed right
             //     after creation, so the object manager unlinked the
@@ -1798,7 +2317,7 @@ impl SandboxRunArgs {
             //     lifetime and thereby made it *live*, at which point the
             //     unreachable target took every path on the workspace's
             //     drive down with it — including the injected shim DLL
-            //     itself (`D:\…\target\release\agentfs_interpose_shim.dll`),
+            //     itself (`D:\…\target\release\agentharborfs_interpose_shim.dll`),
             //     so the sandboxed child died at image load with
             //     `STATUS_DLL_NOT_FOUND` (0xC0000135) before a single
             //     hook could run.
@@ -1812,10 +2331,10 @@ impl SandboxRunArgs {
             //     or `link.exe` system-lib access if the workspace drive
             //     isn't the system drive", line 180), out-of-workspace
             //     paths on the workspace's drive MUST stay readable.
-            //   * Pointing the drive at the AgentFS branch root instead
+            //   * Pointing the drive at the AgentHarborFS branch root instead
             //     satisfies both: the branch presents the drive-shaped
             //     layout (`<branch>\ah\dev\…`, see
-            //     `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+            //     `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
             //     § "Drive-Shaped Branch Layout"), so non-workspace paths
             //     pass through to the host volume while the workspace
             //     subtree is CoW-isolated.  An unhooked syscall aimed at
@@ -1833,28 +2352,28 @@ impl SandboxRunArgs {
             // production choice of target for the *workspace's* drive
             // changes here.
             //
-            // `AGENTFS_INTERPOSE_SAFETY_NET=0` still switches the device
+            // `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` still switches the device
             // map off for interpose sessions.  That override exists so the
             // leak tests can observe the shim's hook coverage *alone*
             // (`e2e_windows_sandbox_interpose_no_safety_net_still_isolates`);
             // honouring it here — not just in
             // `build_interpose_safety_net` — is what keeps that test's
             // power intact now that interpose uses the overlay target.
-            let use_winfsp_overlay_redirect = provider_kind == SnapshotProviderKind::AgentFs
+            let use_winfsp_overlay_redirect = provider_kind == SnapshotProviderKind::AgentHarborFs
                 && match fs_snapshots {
-                    FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse => true,
-                    FsSnapshotsType::AgentfsInterpose => interpose_device_map_enabled(),
+                    FsSnapshotsType::AgentHarborFs | FsSnapshotsType::AgentHarborFsFuse => true,
+                    FsSnapshotsType::AgentHarborFsInterpose => interpose_device_map_enabled(),
                     _ => false,
                 };
-            // Every AgentFS sandbox mode on Windows — WinFsp overlay or
+            // Every AgentHarborFS sandbox mode on Windows — WinFsp overlay or
             // interpose — needs the shim/daemon plumbing and a CWD at the
             // logical host workspace path.
-            let agentfs_windows_mode = provider_kind == SnapshotProviderKind::AgentFs
+            let agentharborfs_windows_mode = provider_kind == SnapshotProviderKind::AgentHarborFs
                 && matches!(
                     fs_snapshots,
-                    FsSnapshotsType::Agentfs
-                        | FsSnapshotsType::AgentfsFuse
-                        | FsSnapshotsType::AgentfsInterpose
+                    FsSnapshotsType::AgentHarborFs
+                        | FsSnapshotsType::AgentHarborFsFuse
+                        | FsSnapshotsType::AgentHarborFsInterpose
                 );
             let winfsp_overlay_map = if use_winfsp_overlay_redirect {
                 // Gather every drive letter referenced by an explicit
@@ -1877,11 +2396,11 @@ impl SandboxRunArgs {
             } else {
                 None
             };
-            // For AgentFS interpose, keep the child's CWD at the original
+            // For AgentHarborFS interpose, keep the child's CWD at the original
             // host `workspace_path` even though `exec_dir` is the branch's
             // physical location under the WinFsp mount. Two reasons:
             //   1. The shim's WORKDIR_ROOT is set from
-            //      `AGENTFS_INTERPOSE_WORKDIR` to `workspace_path`. Every
+            //      `AGENTHARBORFS_INTERPOSE_WORKDIR` to `workspace_path`. Every
             //      relative-to-CWD open in the child resolves to
             //      `<CWD>\<file>`; if CWD is `exec_dir`, the absolute path
             //      the shim sees on `NtCreateFile` is
@@ -1898,7 +2417,7 @@ impl SandboxRunArgs {
             //      the host workspace — that's the isolation invariant the
             //      shim's per-hook coverage enforces, defense-in-depth via
             //      the safety-net drive-letter redirect installed below.
-            let use_workspace_cwd = winfsp_overlay_map.is_some() || agentfs_windows_mode;
+            let use_workspace_cwd = winfsp_overlay_map.is_some() || agentharborfs_windows_mode;
             let sandbox_working_dir = if use_workspace_cwd {
                 workspace_path.clone()
             } else {
@@ -1935,33 +2454,33 @@ impl SandboxRunArgs {
             // time, which `run_in_job_object_with_dlls` performs via
             // `DetourCreateProcessWithDllsW`.
             //
-            // We inject the AgentFS interpose shim whenever the
-            // workspace was prepared by the AgentFS provider — both
-            // `--fs-snapshots agentfs` and `--fs-snapshots agentfs-interpose`
+            // We inject the AgentHarborFS interpose shim whenever the
+            // workspace was prepared by the AgentHarborFS provider — both
+            // `--fs-snapshots agentharborfs` and `--fs-snapshots agentharborfs-interpose`
             // need the shim loaded so file ops issued by the child get
-            // routed into the active AgentFS branch overlay. Without
+            // routed into the active AgentHarborFS branch overlay. Without
             // this, the sandboxed process talks straight to NTFS and
             // every write leaks to the host workspace.
             #[allow(unused_mut)]
             let mut interpose_dll_paths: Vec<std::path::PathBuf> = Vec::new();
-            if agentfs_windows_mode {
-                if let Some(shim) = find_agentfs_interpose_shim() {
+            if agentharborfs_windows_mode {
+                if let Some(shim) = find_agentharborfs_interpose_shim() {
                     tracing::info!(
-                        target: "ah::sandbox::agentfs",
+                        target: "ah::sandbox::agentharborfs",
                         shim = %shim.display(),
-                        "Injecting AgentFS interpose shim via Detours"
+                        "Injecting AgentHarborFS interpose shim via Detours"
                     );
                     interpose_dll_paths.push(shim);
-                } else if fs_snapshots == FsSnapshotsType::AgentfsInterpose {
-                    // Per AgentFS.md:127-134 ("Interpose Mode: Critical
+                } else if fs_snapshots == FsSnapshotsType::AgentHarborFsInterpose {
+                    // Per AgentHarborFS.md:127-134 ("Interpose Mode: Critical
                     // Requirements"), the shim is the ONLY thing preventing
                     // writes from leaking to the host in interpose mode.
                     // No shim → guaranteed isolation violation → fail loud.
                     let execution = Err(anyhow::anyhow!(
-                        "AgentFS interpose mode requires the shim DLL \
-                         `agentfs_interpose_shim.dll`, which was not found in \
+                        "AgentHarborFS interpose mode requires the shim DLL \
+                         `agentharborfs_interpose_shim.dll`, which was not found in \
                          target/release or target/debug.\n\
-                         Build it with: cargo build --release -p agentfs-interpose-shim"
+                         Build it with: cargo build --release -p agentharborfs-interpose-shim"
                     ));
                     return combine_sandbox_execution_and_workspace_cleanup(
                         execution,
@@ -1969,10 +2488,10 @@ impl SandboxRunArgs {
                     );
                 } else {
                     tracing::warn!(
-                        "AgentFS interpose shim not found; writes inside the \
-                         sandbox will NOT be redirected to the AgentFS branch — \
+                        "AgentHarborFS interpose shim not found; writes inside the \
+                         sandbox will NOT be redirected to the AgentHarborFS branch — \
                          file isolation is effectively disabled. Build with: \
-                         cargo build -p agentfs-interpose-shim"
+                         cargo build -p agentharborfs-interpose-shim"
                     );
                 }
             }
@@ -2058,7 +2577,7 @@ impl SandboxRunArgs {
                     // filesystem redirection" mode (see the shim's
                     // `initialize_sandbox_shim`): the path rewriter stays
                     // uninitialised — filesystem isolation on this path is
-                    // owned by AgentFS / the workspace provider — while the
+                    // owned by AgentHarborFS / the workspace provider — while the
                     // network and process hooks come up.
                     for key in [
                         "AH_SANDBOX_OVERLAY_DRIVE",
@@ -2081,7 +2600,7 @@ impl SandboxRunArgs {
                 }
                 None if !allow_network => {
                     // Network isolation was REQUESTED and we cannot enforce
-                    // it. Mirroring the AgentFS "no shim → fail loud" rule
+                    // it. Mirroring the AgentHarborFS "no shim → fail loud" rule
                     // above: silently running with the host's network would
                     // present an isolation guarantee the sandbox does not
                     // provide, which is a security hole, not a degraded mode.
@@ -2115,11 +2634,11 @@ impl SandboxRunArgs {
                 interpose_dll_paths.iter().map(|p| p.as_path()).collect();
 
             // In interpose mode we additionally need a per-session
-            // `agentfs-daemon` instance that the shim DLL can forward
+            // `agentharborfs-daemon` instance that the shim DLL can forward
             // hooked syscalls to.  The daemon owns the named pipe whose
-            // path we hand to the child via `AGENTFS_INTERPOSE_PIPE`; the
-            // shim's `init()` (crates/agentfs-interpose-shim/src/windows/mod.rs:53)
-            // reads that var AND `AGENTFS_INTERPOSE_WORKDIR` to decide
+            // path we hand to the child via `AGENTHARBORFS_INTERPOSE_PIPE`; the
+            // shim's `init()` (crates/agentharborfs-interpose-shim/src/windows/mod.rs:53)
+            // reads that var AND `AGENTHARBORFS_INTERPOSE_WORKDIR` to decide
             // which paths to interpose on.  Without these two env vars,
             // CONFIGURED stays false and every hook falls through via
             // `call_next!` — i.e. straight to NTFS and the host workspace,
@@ -2130,11 +2649,11 @@ impl SandboxRunArgs {
             // it and removes its backstore.  This intentionally does NOT
             // fall back to running the sandbox without the daemon — that
             // would silently leak writes, violating
-            // `AgentFS.md`:127-134's no-passthrough invariant.
+            // `AgentHarborFS.md`:127-134's no-passthrough invariant.
             let mut _interpose_daemon: Option<WindowsInterposeDaemon> = None;
             // Overlay-cache list forwarded to the interpose daemon (via
             // `--overlay-path` CLI args) and the shim
-            // (`AGENTFS_INTERPOSE_OVERLAY` env var).  Both consumers
+            // (`AGENTHARBORFS_INTERPOSE_OVERLAY` env var).  Both consumers
             // need the same absolute paths so `classify_path` in the
             // daemon returns `OverlayBackedCache` for exactly the
             // paths the shim reroutes through
@@ -2142,20 +2661,41 @@ impl SandboxRunArgs {
             // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
             // M2.
             let overlay_paths_for_shim: Vec<String> = effective_config.overlay_paths.clone();
-            // The interpose daemon + AGENTFS_INTERPOSE_* env vars must be
-            // set up for BOTH `--fs-snapshots agentfs` and
-            // `--fs-snapshots agentfs-interpose` whenever the workspace is
-            // outside the AgentFS mount (i.e. `workspace_path != exec_dir`).
+            // The interpose daemon + AGENTHARBORFS_INTERPOSE_* env vars must be
+            // set up for BOTH `--fs-snapshots agentharborfs` and
+            // `--fs-snapshots agentharborfs-interpose` whenever the workspace is
+            // outside the AgentHarborFS mount (i.e. `workspace_path != exec_dir`).
             // On Windows the bind-mount approach Linux uses is not
             // available, so the shim DLL — which is unconditionally
             // injected above for both modes — is the only path-redirection
             // mechanism we have.  Without the env vars the shim's `init()`
             // bails out with CONFIGURED=false and every hook falls through
-            // to NTFS (AgentFS.md:127-134 no-passthrough invariant), which
-            // is exactly the leak `windows_sandbox_agentfs_auto_does_not_leak_writes`
-            // catches when only the AgentfsInterpose branch was wired here.
-            let needs_interpose_plumbing =
-                agentfs_windows_mode && workspace_path != prepared_workspace.exec_path;
+            // to NTFS (AgentHarborFS.md:127-134 no-passthrough invariant), which
+            // is exactly the leak `windows_sandbox_agentharborfs_auto_does_not_leak_writes`
+            // catches when only the AgentHarborFsInterpose branch was wired here.
+            //
+            // The condition is the **mode**, not the shape of `exec_path`.
+            // It used to be `agentharborfs_windows_mode && workspace_path
+            // != prepared_workspace.exec_path`, using "the workspace is
+            // not where the child will run" as a proxy for "the shim has
+            // to redirect". That proxy held only by accident: the Windows
+            // provider always returned an `exec_path` inside the WinFsp
+            // mount, so the inequality was always true. The moment
+            // interpose mode stopped mounting a volume it did not need
+            // and started returning the real workspace path
+            // (`AgentHarborFsProvider::prepare_windows_interpose_workspace`),
+            // the proxy went false, the daemon was never spawned, the
+            // shim came up with `pipe=<unset> workdir=<unset>` and every
+            // hook fell through to NTFS — caught immediately by
+            // `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
+            // as a write leaking to the host workspace.
+            //
+            // The real invariant is simpler and does not depend on path
+            // shapes: on Windows the injected shim IS the redirection
+            // mechanism for every AgentHarborFS transport, so every such
+            // session needs the daemon and the `AGENTHARBORFS_INTERPOSE_*`
+            // environment, full stop.
+            let needs_interpose_plumbing = agentharborfs_windows_mode;
             // Host-side path of the workspace-scoped TMPDIR created below,
             // remembered so teardown can remove it again.  The directory is
             // created on the HOST workspace purely so the logical path
@@ -2175,10 +2715,10 @@ impl SandboxRunArgs {
                     Ok(d) => d,
                     Err(e) => {
                         let execution = Err(e.context(
-                            "failed to launch agentfs-daemon for interpose mode \
+                            "failed to launch agentharborfs-daemon for interpose mode \
                              - refusing to proceed because falling back to an \
                              unhooked syscall would leak writes to the host \
-                             workspace (AgentFS.md:127-134)",
+                             workspace (AgentHarborFS.md:127-134)",
                         ));
                         return combine_sandbox_execution_and_workspace_cleanup(
                             execution,
@@ -2196,49 +2736,67 @@ impl SandboxRunArgs {
                 // Strip `\\?\` prefix added by canonicalize — the shim's
                 // `init()` strips it too but keeping the env-var clean
                 // avoids surprises in logs and matches what
-                // `crates/agentfs/src/modes/interpose.rs:694` emits.
+                // `crates/agentharborfs/src/modes/interpose.rs:694` emits.
                 let workdir_str = workdir_abs.to_string_lossy().to_string();
                 let workdir_clean =
                     workdir_str.strip_prefix(r"\\?\").unwrap_or(&workdir_str).to_string();
 
+                // Captured BEFORE the `retain` below strips it: the
+                // pass-through respelling is opt-in, so the operator's own
+                // value is the only thing that can switch it on, and it is
+                // also the ablation lever for the §5.10 measurements.  See the
+                // push site further down.
+                let inherited_passthrough_respell: Option<String> = env_vars
+                    .iter()
+                    .find(|(k, _)| k == "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL")
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var("AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL").ok());
+
                 // Insert (overriding any inherited values).
                 env_vars.retain(|(k, _)| {
-                    k != "AGENTFS_INTERPOSE_PIPE"
-                        && k != "AGENTFS_INTERPOSE_WORKDIR"
-                        && k != "AGENTFS_INTERPOSE_BACKSTORE"
-                        && k != "AGENTFS_INTERPOSE_LOGICAL_CWD"
-                        && k != "AGENTFS_INTERPOSE_FAIL_FAST"
-                        && k != "AGENTFS_INTERPOSE_BLACKLIST"
-                        && k != "AGENTFS_INTERPOSE_CARVEOUT"
-                        && k != "AGENTFS_INTERPOSE_OVERLAY"
+                    k != "AGENTHARBORFS_INTERPOSE_PIPE"
+                        && k != "AGENTHARBORFS_INTERPOSE_WORKDIR"
+                        && k != "AGENTHARBORFS_INTERPOSE_BACKSTORE"
+                        && k != "AGENTHARBORFS_INTERPOSE_LOGICAL_CWD"
+                        && k != "AGENTHARBORFS_INTERPOSE_FAIL_FAST"
+                        && k != "AGENTHARBORFS_INTERPOSE_BLACKLIST"
+                        && k != "AGENTHARBORFS_INTERPOSE_CARVEOUT"
+                        && k != "AGENTHARBORFS_INTERPOSE_OVERLAY"
+                        && k != "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL"
                 });
-                env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
-                    "AGENTFS_INTERPOSE_WORKDIR".to_string(),
+                    "AGENTHARBORFS_INTERPOSE_PIPE".to_string(),
+                    pipe_name.clone(),
+                ));
+                env_vars.push((
+                    "AGENTHARBORFS_INTERPOSE_WORKDIR".to_string(),
                     workdir_clean.clone(),
                 ));
                 env_vars.push((
-                    "AGENTFS_INTERPOSE_BACKSTORE".to_string(),
+                    "AGENTHARBORFS_INTERPOSE_BACKSTORE".to_string(),
                     backstore_root.to_string_lossy().into_owned(),
                 ));
                 // Fail closed when the shim cannot reach the daemon — see
-                // `crates/agentfs-interpose-shim/src/windows/mod.rs`
-                // `ensure_connected`'s AGENTFS_INTERPOSE_FAIL_FAST branch.
+                // `crates/agentharborfs-interpose-shim/src/windows/mod.rs`
+                // `ensure_connected`'s AGENTHARBORFS_INTERPOSE_FAIL_FAST branch.
                 // Without this, a connect failure would log a warning and
                 // every hook would then `call_next!` to NTFS.
-                env_vars.push(("AGENTFS_INTERPOSE_FAIL_FAST".to_string(), "1".to_string()));
+                env_vars.push((
+                    "AGENTHARBORFS_INTERPOSE_FAIL_FAST".to_string(),
+                    "1".to_string(),
+                ));
 
                 // Milestone M3 (spec §5.2 row 5, `Blacklisted`): forward
                 // the effective blacklist to the shim so its NT-API
                 // hooks (`NtCreateFile` / `NtOpenFile` in
-                // `crates/agentfs-interpose-shim/src/windows/nt_hooks.rs`)
+                // `crates/agentharborfs-interpose-shim/src/windows/nt_hooks.rs`)
                 // can deny out-of-workspace reads before they reach real
                 // NTFS.  Semicolon-separated (NOT colon) because Windows
                 // drive letters use `:` — a colon separator would split
                 // `C:\Users\...` into `C` + `\Users\...`.
                 if !effective_config.blacklist_paths.is_empty() {
                     let joined = effective_config.blacklist_paths.join(";");
-                    env_vars.push(("AGENTFS_INTERPOSE_BLACKLIST".to_string(), joined));
+                    env_vars.push(("AGENTHARBORFS_INTERPOSE_BLACKLIST".to_string(), joined));
                 }
 
                 // Milestone M4 (spec §5.2 row 4, `WritableCarveout`):
@@ -2249,7 +2807,7 @@ impl SandboxRunArgs {
                 // the same reason — colons collide with drive letters).
                 if !effective_config.rw_paths.is_empty() {
                     let joined = effective_config.rw_paths.join(";");
-                    env_vars.push(("AGENTFS_INTERPOSE_CARVEOUT".to_string(), joined));
+                    env_vars.push(("AGENTHARBORFS_INTERPOSE_CARVEOUT".to_string(), joined));
                 }
 
                 // Milestone M2 (spec §5.2 row 2, `OverlayBackedCache`):
@@ -2264,15 +2822,98 @@ impl SandboxRunArgs {
                 // opens always land in `nt_fd_open_via_daemon`.
                 if !effective_config.overlay_paths.is_empty() {
                     let joined = effective_config.overlay_paths.join(";");
-                    env_vars.push(("AGENTFS_INTERPOSE_OVERLAY".to_string(), joined));
+                    env_vars.push(("AGENTHARBORFS_INTERPOSE_OVERLAY".to_string(), joined));
+                }
+
+                // Spec §5.10 (`Local-Sandboxing-on-Windows.md`): let the shim
+                // respell out-of-workspace pass-through paths so the kernel
+                // resolves them without walking the per-process device map.
+                //
+                // **Opt-in, not default.** The variable must be explicitly
+                // present and not an off-value. §5.10 records why: measured on
+                // the `csources_v3` build, the respelling moves the wall clock
+                // by at most ~6 % and by nothing at all in a contention-matched
+                // micro-benchmark, because the traffic the whole-drive redirect
+                // actually taxes is overwhelmingly traffic no path hook sees
+                // (the kernel's own image open / section / page-ins inside
+                // `NtCreateUserProcess`, and Cygwin's multi-call stat path).
+                // Turning a mechanism on by default for an effect inside the
+                // noise would be shipping on a hypothesis.
+                //
+                // Two further gates, both about not leaking the permission
+                // where it would be unsafe or meaningless:
+                //
+                //   * Interpose transport ONLY. In interpose mode "`subst` is
+                //     NOT the primary isolation mechanism … the shim's hook
+                //     coverage is" (§5.8, first paragraph), so bypassing the
+                //     map for an already-classified read-only path costs no
+                //     isolation. In the WinFsp transport the opposite holds —
+                //     "here the device map **is** the isolation mechanism"
+                //     (`AgentHarborFS-Per-process-FS-mounts.md`:186-196) — and
+                //     the same shim DLL is injected there
+                //     (`agentharborfs_windows_mode` above covers both modes).
+                //   * A device map must actually be installed, or there is
+                //     nothing to bypass. Leaving the variable off in that case
+                //     keeps
+                //     `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
+                //     exercising the untouched pass-through path.
+                let respell_allowed = fs_snapshots == FsSnapshotsType::AgentHarborFsInterpose
+                    && interpose_device_map_enabled()
+                    && inherited_passthrough_respell.is_some()
+                    && !env_value_is_disabled(&inherited_passthrough_respell);
+                env_vars.push((
+                    "AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL".to_string(),
+                    if respell_allowed { "1" } else { "0" }.to_string(),
+                ));
+
+                // T8's per-file KBP fallback
+                // (`AgentHarborFS-Core-Testing.md`:19,
+                // `AgentHarborFS-Core.md:54`): when `fd_open` declines
+                // forwarding for one file with `FORWARDING_UNAVAILABLE`,
+                // the shim opens that file through the mounted
+                // AgentHarborFS volume instead of failing.
+                //
+                // On Windows the shim reaches the mount by letting the
+                // ORIGINAL path through to the unhooked API: with the
+                // §5.8 device map installed, `D:\ws\big.bin` resolves via
+                // `\??\D:` into the branch, i.e. into AgentHarborFS. With
+                // the map absent, that same call reaches the HOST
+                // workspace — a sandbox escape. So the permission is
+                // handed over only when we actually installed the map for
+                // the workspace's own drive, and we hand over the NT
+                // target as well so the shim can *verify* the redirect is
+                // live in its own process (`QueryDosDeviceW`) rather than
+                // trusting this variable. See the shim's
+                // `windows::kbp_fallback` module for the gate.
+                if let Some(ref overlay) = winfsp_overlay_map {
+                    // Same spelling rule `build_winfsp_overlay_device_map`
+                    // uses to key the map, so the two cannot disagree about
+                    // which drive the workspace is on. A disagreement would
+                    // either withhold the permission from a session that
+                    // has a map or — worse — hand it to one that does not.
+                    if let Some(ws_drive) = workspace_drive_letter(&workspace_path) {
+                        if let Some(redirect) =
+                            overlay.drives.iter().find(|d| d.drive.eq_ignore_ascii_case(&ws_drive))
+                        {
+                            env_vars.push((
+                                "AGENTHARBORFS_INTERPOSE_KBP_DRIVE".to_string(),
+                                redirect.drive.clone(),
+                            ));
+                            env_vars.push((
+                                "AGENTHARBORFS_INTERPOSE_KBP_DEVICE".to_string(),
+                                redirect.overlay_target.clone(),
+                            ));
+                        }
+                    }
                 }
 
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     pipe = %pipe_name,
                     workdir = %workdir_clean,
                     backstore = %backstore_root.display(),
-                    "Configured AGENTFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
+                    passthrough_respell = respell_allowed,
+                    "Configured AGENTHARBORFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
 
                 // Milestone M4 follow-up: scope TMPDIR/TEMP/TMP into a
@@ -2291,10 +2932,10 @@ impl SandboxRunArgs {
                 // Guard 2: use `workspace_path` (the logical host path the
                 // child sees through the shim), NOT `exec_dir` (the WinFsp
                 // backstore path).  Writes under `workspace_path` are
-                // routed through the shim to the AgentFS branch — same as
+                // routed through the shim to the AgentHarborFS branch — same as
                 // any other in-workspace file — and are therefore exempt
                 // from the M4 outside-workspace deny.  A path under
-                // `exec_dir` would be OUTSIDE `AGENTFS_INTERPOSE_WORKDIR`
+                // `exec_dir` would be OUTSIDE `AGENTHARBORFS_INTERPOSE_WORKDIR`
                 // as far as the shim is concerned, which would defeat the
                 // whole point of this scoping.
                 let scoped_tmp = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
@@ -2307,7 +2948,7 @@ impl SandboxRunArgs {
                         }
                         scoped_tmp_to_cleanup = Some(scoped_tmp.clone());
                         tracing::debug!(
-                            target: "ah::sandbox::agentfs",
+                            target: "ah::sandbox::agentharborfs",
                             tmp = %tmp_value,
                             "Scoped TMPDIR/TEMP/TMP into workspace subdir for interpose child"
                         );
@@ -2315,7 +2956,7 @@ impl SandboxRunArgs {
                     Err(err) => {
                         tracing::warn!(
                             path = %scoped_tmp.display(),
-                            error = %err,
+                            error = %ErrorChain(&err),
                             "failed to create workspace-scoped temp directory; \
                              leaving TMPDIR/TEMP/TMP inherited from parent \
                              (may trigger M4 outside-workspace write-deny for \
@@ -2328,27 +2969,54 @@ impl SandboxRunArgs {
             }
 
             // Optional per-process device map installed on the child
-            // before resume.  Two mutually-exclusive variants:
+            // before resume.  Two variants, and at most one is installed:
             //
-            // - **WinFsp overlay redirect** (active when
+            // - **Branch-overlay redirect** (active when
             //   `winfsp_overlay_map.is_some()`): redirects the workspace
-            //   drive to the AgentFS branch root.  Subst IS the primary
-            //   isolation mechanism here; without it the child would see
-            //   the WinFsp backing path as its CWD (the spec violation
-            //   the user described).
+            //   drive — and every other drive named by a policy entry —
+            //   to the AgentHarborFS branch root.
             //
-            // - **Interpose safety-net** (active when interpose plumbing
-            //   is set up AND we're NOT in WinFsp mode): redirects the
-            //   workspace drive to an unreachable NT target so unhooked
-            //   syscalls fail closed.  Defaults ON for `agentfs-interpose`
-            //   sessions; tests disable it via `AGENTFS_INTERPOSE_SAFETY_NET=0`.
+            //   In the **WinFsp transport** this redirect IS the isolation
+            //   mechanism and the data path
+            //   (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196,
+            //   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:303);
+            //   without it the child would see the WinFsp backing path as
+            //   its CWD.
             //
-            // Both can never be active simultaneously: the WinFsp overlay
-            // map is only built for the WinFsp-transport spellings
-            // (`FsSnapshotsType::Agentfs` and `FsSnapshotsType::AgentfsFuse`,
-            // the latter also reachable as `agentfs-winfsp`), and the
-            // safety net is only built for `AgentfsInterpose` (gated by
-            // `needs_interpose_plumbing` AND `winfsp_overlay_map.is_none()`).
+            //   In the **interpose transport** it is defense in depth, NOT
+            //   the mechanism — there the shim's hook coverage is
+            //   (§5.8, first paragraph).  Interpose sessions install it
+            //   too, at the same target, per the 2026-07-30 decision
+            //   record in
+            //   `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`:182-224;
+            //   see the long rationale on `use_winfsp_overlay_redirect`
+            //   above.
+            //
+            // - **Interpose safety-net** (active only when the redirect
+            //   above was NOT built): redirects the workspace drive to an
+            //   unreachable NT target so unhooked syscalls fail closed.
+            //   Superseded in production by the branch-overlay target for
+            //   the reasons the decision record gives (an unreachable
+            //   whole-drive target also severs `bash.exe`, its MSYS DLLs
+            //   and the injected shim itself), and retained because
+            //   `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap`
+            //   still pins the primitive against an *unused* drive letter,
+            //   where a whole-drive redirect has no legitimate paths to
+            //   sever.
+            //
+            // The two are mutually exclusive by construction — the `else`
+            // on the `winfsp_overlay_map.is_none()` guard below — NOT
+            // because the redirect is limited to the WinFsp-transport
+            // spellings.  It is not: `use_winfsp_overlay_redirect` above
+            // covers `AgentHarborFsInterpose` as well (gated only by
+            // `interpose_device_map_enabled()`, i.e. on by default), so in
+            // practice production interpose sessions take the FIRST branch
+            // and the safety net is reached only when
+            // `AGENTHARBORFS_INTERPOSE_SAFETY_NET` is off — in which case
+            // `build_interpose_safety_net` also returns `None`.  The
+            // previous wording here claimed the opposite and predates that
+            // change; see `docs/AgentHarborFS-Overhead-Research-Log.md`
+            // (2026-09-16, H1 assessment).
             let safety_net = if needs_interpose_plumbing && winfsp_overlay_map.is_none() {
                 build_interpose_safety_net(&workspace_path, &cleanup_token)
             } else {
@@ -2361,20 +3029,20 @@ impl SandboxRunArgs {
                     .map(|d| format!("{}→{}", d.drive, d.overlay_target))
                     .collect();
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     drives = ?drives,
                     sandbox_cwd = %sandbox_working_dir.display(),
-                    "Installing AgentFS WinFsp overlay device map (drive \
+                    "Installing AgentHarborFS WinFsp overlay device map (drive \
                      letters → branch root); child will see workspace at \
                      its original host path"
                 );
             }
             if let Some(ref plan) = safety_net {
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     drive = %plan.drive,
                     target = %plan.unreachable_target,
-                    "Installing AgentFS interpose safety-net device map \
+                    "Installing AgentHarborFS interpose safety-net device map \
                      (defense-in-depth; shim hook coverage is the primary \
                      isolation mechanism)"
                 );
@@ -2405,15 +3073,15 @@ impl SandboxRunArgs {
             if let Some(ref scoped_tmp) = scoped_tmp_to_cleanup {
                 match std::fs::remove_dir_all(scoped_tmp) {
                     Ok(()) => tracing::debug!(
-                        target: "ah::sandbox::agentfs",
+                        target: "ah::sandbox::agentharborfs",
                         path = %scoped_tmp.display(),
                         "Removed workspace-scoped temp directory"
                     ),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => tracing::warn!(
-                        target: "ah::sandbox::agentfs",
+                        target: "ah::sandbox::agentharborfs",
                         path = %scoped_tmp.display(),
-                        error = %err,
+                        error = %ErrorChain(&err),
                         "failed to remove workspace-scoped temp directory; it \
                          will show up as an untracked entry in the host workspace"
                     ),
@@ -2470,10 +3138,10 @@ impl SandboxRunArgs {
 fn convert_fs_snapshots_type(fs_snapshots: FsSnapshotsType) -> FsProviderArg {
     match fs_snapshots {
         FsSnapshotsType::Auto => FsProviderArg::Auto,
-        FsSnapshotsType::Agentfs => FsProviderArg::Agentfs,
-        FsSnapshotsType::AgentfsFuse => FsProviderArg::AgentfsFuse,
-        FsSnapshotsType::AgentfsInterpose => FsProviderArg::AgentfsInterpose,
-        FsSnapshotsType::AgentfsFskit => FsProviderArg::AgentfsFskit,
+        FsSnapshotsType::AgentHarborFs => FsProviderArg::AgentHarborFs,
+        FsSnapshotsType::AgentHarborFsFuse => FsProviderArg::AgentHarborFsFuse,
+        FsSnapshotsType::AgentHarborFsInterpose => FsProviderArg::AgentHarborFsInterpose,
+        FsSnapshotsType::AgentHarborFsFskit => FsProviderArg::AgentHarborFsFskit,
         FsSnapshotsType::Git => FsProviderArg::Git,
         FsSnapshotsType::Zfs => FsProviderArg::Zfs,
         FsSnapshotsType::Btrfs => FsProviderArg::Btrfs,
@@ -2486,18 +3154,18 @@ fn convert_fs_snapshots_type(fs_snapshots: FsSnapshotsType) -> FsProviderArg {
 /// # Arguments
 /// * `workspace_path` - The path to the workspace directory
 /// * `fs_snapshots` - The filesystem snapshot provider type to use
-/// * `agentfs_socket` - Optional path to an existing AgentFS daemon socket
+/// * `agentharborfs_socket` - Optional path to an existing AgentHarborFS daemon socket
 /// * `branch_id` - Optional branch ID to reuse instead of creating a new branch
 pub async fn prepare_workspace_with_fallback(
     workspace_path: &std::path::Path,
     fs_snapshots: FsSnapshotsType,
-    agentfs_socket: Option<&std::path::Path>,
+    agentharborfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
 ) -> Result<PreparedWorkspace> {
     Ok(prepare_workspace_with_fallback_owned(
         workspace_path,
         fs_snapshots,
-        agentfs_socket,
+        agentharborfs_socket,
         branch_id,
         None,
     )
@@ -2568,9 +3236,9 @@ async fn prepare_durable_zfs_workspace(
 async fn prepare_workspace_with_fallback_owned(
     workspace_path: &std::path::Path,
     fs_snapshots: FsSnapshotsType,
-    agentfs_socket: Option<&std::path::Path>,
+    agentharborfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
-    path_policy: Option<agentfs_core::PathPolicyConfig>,
+    path_policy: Option<agentharborfs_core::PathPolicyConfig>,
 ) -> Result<SandboxPreparedWorkspace> {
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
@@ -2586,18 +3254,18 @@ async fn prepare_workspace_with_fallback_owned(
                 },
             ));
         }
-        FsProviderArg::Agentfs => {
-            // F16: Enhanced telemetry for AgentFS provider selection
+        FsProviderArg::AgentHarborFs => {
+            // F16: Enhanced telemetry for AgentHarborFS provider selection
             tracing::info!(
-                target: "ah::sandbox::agentfs",
-                provider_requested = "agentfs",
+                target: "ah::sandbox::agentharborfs",
+                provider_requested = "agentharborfs",
                 workspace_path = %workspace_path.display(),
                 platform = std::env::consts::OS,
-                "AgentFS provider explicitly requested for sandbox"
+                "AgentHarborFS provider explicitly requested for sandbox"
             );
 
             let provider = {
-                let p = ah_fs_snapshots::AgentFsProvider::new();
+                let p = ah_fs_snapshots::AgentHarborFsProvider::new();
                 match path_policy.clone() {
                     Some(policy) => p.with_path_policy(policy),
                     None => p,
@@ -2606,23 +3274,23 @@ async fn prepare_workspace_with_fallback_owned(
 
             // Hint the interpose daemon to place its runtime/socket inside the prepared
             // Create a workspace-local runtime directory for any auxiliary files, but do NOT
-            // create a symlink for the socket or override AGENTFS_INTERPOSE_SOCKET.
+            // create a symlink for the socket or override AGENTHARBORFS_INTERPOSE_SOCKET.
             // macOS has a 104-character limit on Unix domain socket paths, and workspace-
             // local paths often exceed this limit. We preserve the actual daemon socket path.
             #[cfg(target_os = "macos")]
             {
                 use std::fs;
-                let hinted_runtime = workspace_path.join(".agentfs-runtime");
+                let hinted_runtime = workspace_path.join(".agentharborfs-runtime");
                 if let Err(err) = fs::create_dir_all(&hinted_runtime) {
                     tracing::warn!(
-                        error = %err,
+                        error = %ErrorChain(&err),
                         path = %hinted_runtime.display(),
-                        "Failed to create AgentFS runtime directory"
+                        "Failed to create AgentHarborFS runtime directory"
                     );
                 } else {
                     // Only set runtime dir, NOT socket path (preserve actual daemon socket)
-                    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
-                    if let Ok(socket) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                    std::env::set_var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
+                    if let Ok(socket) = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET") {
                         tracing::info!(
                             runtime_dir = %hinted_runtime.display(),
                             socket = %socket,
@@ -2633,28 +3301,28 @@ async fn prepare_workspace_with_fallback_owned(
                 }
             }
 
-            if let Some(socket_path) = agentfs_socket {
+            if let Some(socket_path) = agentharborfs_socket {
                 let effective_socket: PathBuf = socket_path.to_path_buf();
 
                 #[cfg(not(target_os = "windows"))]
                 {
                     // Export the supplied socket so downstream steps (hints, shim) see it.
-                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                    std::env::set_var("AGENTHARBORFS_INTERPOSE_SOCKET", &effective_socket);
                     if let Some(parent) = effective_socket.parent() {
-                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                        std::env::set_var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", parent);
                     }
                 }
                 let effective_socket =
-                    normalize_agentfs_control_endpoint(workspace_path, &effective_socket);
+                    normalize_agentharborfs_control_endpoint(workspace_path, &effective_socket);
 
                 #[cfg(target_os = "windows")]
                 {
-                    std::env::set_var("AGENTFS_CONTROL_PATH", &effective_socket);
+                    std::env::set_var("AGENTHARBORFS_CONTROL_PATH", &effective_socket);
                 }
 
                 // Use existing daemon socket
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     socket = %effective_socket.display(),
                     transport = if cfg!(target_os = "linux") {
                         "fuse"
@@ -2663,7 +3331,7 @@ async fn prepare_workspace_with_fallback_owned(
                     } else {
                         "interpose"
                     },
-                    "Connecting to existing AgentFS control endpoint"
+                    "Connecting to existing AgentHarborFS control endpoint"
                 );
                 let mode = WorkingCopyMode::CowOverlay; // Default for socket reuse
                 match provider.prepare_writable_workspace_with_socket(
@@ -2677,17 +3345,20 @@ async fn prepare_workspace_with_fallback_owned(
                         #[cfg(not(target_os = "windows"))]
                         {
                             if effective_socket != socket_path {
-                                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                                std::env::set_var(
+                                    "AGENTHARBORFS_INTERPOSE_SOCKET",
+                                    &effective_socket,
+                                );
                             }
                             if let Some(parent) = effective_socket.parent() {
-                                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                                std::env::set_var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", parent);
                             }
                         }
                         tracing::info!(
-                            target: "ah::sandbox::agentfs",
-                            provider = "AgentFS",
+                            target: "ah::sandbox::agentharborfs",
+                            provider = "AgentHarborFS",
                             mode = ?mode,
-                            agentfs_socket = %socket_path.display(),
+                            agentharborfs_socket = %socket_path.display(),
                             exec_path = %workspace.exec_path.display(),
                             cleanup_token = %workspace.cleanup_token,
                             transport = if cfg!(target_os = "linux") {
@@ -2697,50 +3368,50 @@ async fn prepare_workspace_with_fallback_owned(
                             } else {
                                 "interpose"
                             },
-                            "Successfully prepared AgentFS workspace with existing control endpoint"
+                            "Successfully prepared AgentHarborFS workspace with existing control endpoint"
                         );
                         return Ok(SandboxPreparedWorkspace::with_provider(workspace, provider));
                     }
                     Err(e) => {
                         tracing::warn!(
-                            target: "ah::sandbox::agentfs",
+                            target: "ah::sandbox::agentharborfs",
                             socket = %socket_path.display(),
-                            error = %e,
-                            "Failed to prepare AgentFS workspace with existing daemon"
+                            error = %ErrorChain(&e),
+                            "Failed to prepare AgentHarborFS workspace with existing daemon"
                         );
                     }
                 }
             } else {
                 // Auto-discover daemon or start new one
                 tracing::debug!(
-                    target: "ah::sandbox::agentfs",
-                    "Detecting AgentFS capabilities for workspace"
+                    target: "ah::sandbox::agentharborfs",
+                    "Detecting AgentHarborFS capabilities for workspace"
                 );
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     capability_score = capabilities.score,
                     supports_cow_overlay = capabilities.supports_cow_overlay,
                     notes = ?capabilities.notes,
-                    "AgentFS capability detection completed"
+                    "AgentHarborFS capability detection completed"
                 );
 
                 if capabilities.score > 0 {
                     let mode = WorkingCopyMode::Isolated;
                     tracing::debug!(
-                        target: "ah::sandbox::agentfs",
+                        target: "ah::sandbox::agentharborfs",
                         mode = ?mode,
                         branch_id = ?branch_id,
-                        "Trying AgentFS workspace preparation mode"
+                        "Trying AgentHarborFS workspace preparation mode"
                     );
 
                     // Use branch reuse if a branch_id was provided
                     let result = if let Some(existing_branch) = branch_id {
                         tracing::info!(
-                            target: "ah::sandbox::agentfs",
+                            target: "ah::sandbox::agentharborfs",
                             branch_id = %existing_branch,
-                            "Reusing existing AgentFS branch for persistence"
+                            "Reusing existing AgentHarborFS branch for persistence"
                         );
                         provider.prepare_writable_workspace_with_branch(
                             workspace_path,
@@ -2754,8 +3425,8 @@ async fn prepare_workspace_with_fallback_owned(
                     match result {
                         Ok(workspace) => {
                             tracing::info!(
-                                target: "ah::sandbox::agentfs",
-                                provider = "AgentFS",
+                                target: "ah::sandbox::agentharborfs",
+                                provider = "AgentHarborFS",
                                 mode = ?workspace.working_copy,
                                 exec_path = %workspace.exec_path.display(),
                                 cleanup_token = %workspace.cleanup_token,
@@ -2767,27 +3438,27 @@ async fn prepare_workspace_with_fallback_owned(
                                     "interpose"
                                 },
                                 branch_reused = branch_id.is_some(),
-                                "Successfully prepared AgentFS sandbox workspace"
+                                "Successfully prepared AgentHarborFS sandbox workspace"
                             );
                             return Ok(SandboxPreparedWorkspace::with_provider(
                                 workspace, provider,
                             ));
                         }
                         Err(err) => {
-                            return Err(anyhow::anyhow!("AgentFS provider failed: {err}"));
+                            return Err(anyhow::anyhow!("AgentHarborFS provider failed: {err}"));
                         }
                     }
                 }
             }
             return Err(anyhow::anyhow!(
-                "AgentFS provider explicitly requested but not available or failed to initialize. \
-                     Check that an AgentFS control endpoint is available for this platform \
-                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentfs\\control)."
+                "AgentHarborFS provider explicitly requested but not available or failed to initialize. \
+                     Check that an AgentHarborFS control endpoint is available for this platform \
+                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentharborfs\\control)."
             ));
         }
-        FsProviderArg::AgentfsFuse => {
-            // The `agentfs-fuse` provider name is intentionally cross-platform — it
-            // refers to "AgentFS using the kernel-mount overlay backend", which is
+        FsProviderArg::AgentHarborFsFuse => {
+            // The `agentharborfs-fuse` provider name is intentionally cross-platform — it
+            // refers to "AgentHarborFS using the kernel-mount overlay backend", which is
             // libfuse on Linux, macFUSE on macOS, and **WinFSP on Windows**. Use a
             // platform-specific label in user-facing log messages so the operator
             // sees the actual transport, not the cross-platform shorthand.
@@ -2799,23 +3470,23 @@ async fn prepare_workspace_with_fallback_owned(
             let transport_label = "FUSE";
 
             tracing::info!(
-                target: "ah::sandbox::agentfs",
-                provider_requested = "agentfs-fuse",
+                target: "ah::sandbox::agentharborfs",
+                provider_requested = "agentharborfs-fuse",
                 workspace_path = %workspace_path.display(),
                 platform = std::env::consts::OS,
                 transport = transport_label,
-                "AgentFS {} mode explicitly requested for sandbox", transport_label
+                "AgentHarborFS {} mode explicitly requested for sandbox", transport_label
             );
 
             // Fail fast with an actionable diagnostic when the host can't mount
-            // AgentFS in its default `allow_other` configuration. The user
+            // AgentHarborFS in its default `allow_other` configuration. The user
             // explicitly asked for the FUSE backend, so a clear error beats an
             // opaque mount failure deep inside the daemon. Mirrors the probe
             // surfaced by `ah health --fuse-preflight`.
-            let preflight = agentfs_proto::fuse_preflight::probe();
+            let preflight = agentharborfs_proto::fuse_preflight::probe();
             if !preflight.usable {
                 return Err(anyhow::anyhow!(
-                    "AgentFS FUSE backend was requested (--fs-provider agentfs-fuse) but is not usable on this host: {}{}",
+                    "AgentHarborFS FUSE backend was requested (--fs-provider agentharborfs-fuse) but is not usable on this host: {}{}",
                     preflight.reason.as_deref().unwrap_or("FUSE unavailable"),
                     preflight
                         .remediation
@@ -2826,8 +3497,8 @@ async fn prepare_workspace_with_fallback_owned(
             }
 
             // The compiled §5.2 path-class policy must be attached for the
-            // `agentfs-fuse` / `agentfs-winfsp` spelling too, not only for
-            // the `agentfs` auto-select spelling.  Two reasons, both
+            // `agentharborfs-fuse` / `agentharborfs-winfsp` spelling too, not only for
+            // the `agentharborfs` auto-select spelling.  Two reasons, both
             // load-bearing on Windows:
             //
             //   1. It is the policy the branch enforces per-session
@@ -2840,15 +3511,16 @@ async fn prepare_workspace_with_fallback_owned(
             //      path, and the WinFsp host needs it to derive the
             //      redirected drive's root for read-only passthrough (see
             //      `drive_root_from_workspace_roots` in
-            //      `crates/agentfs-winfsp-host/src/main.rs`).  A single
+            //      `crates/agentharborfs-winfsp-host/src/main.rs`).  A single
             //      host process serves branches for many workspaces, so
             //      its process-wide `overlay.lower_root` cannot stand in:
             //      when it does not match, passthrough fails closed and
             //      the sandboxed child cannot even load its own image off
             //      the redirected drive (`STATUS_DLL_NOT_FOUND`).
             let provider = {
-                let p =
-                    ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+                let p = ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                    ah_fs_snapshots::AgentHarborFsMode::Fuse,
+                );
                 match path_policy.clone() {
                     Some(policy) => p.with_path_policy(policy),
                     None => p,
@@ -2870,44 +3542,44 @@ async fn prepare_workspace_with_fallback_owned(
 
                 match result {
                     Ok(workspace) => {
-                        let provider_label = format!("AgentFS-{}", transport_label);
+                        let provider_label = format!("AgentHarborFS-{}", transport_label);
                         tracing::info!(
-                            target: "ah::sandbox::agentfs",
+                            target: "ah::sandbox::agentharborfs",
                             provider = %provider_label,
                             mode = ?mode,
                             exec_path = %workspace.exec_path.display(),
-                            "Successfully prepared AgentFS {} workspace", transport_label
+                            "Successfully prepared AgentHarborFS {} workspace", transport_label
                         );
                         return Ok(SandboxPreparedWorkspace::with_provider(workspace, provider));
                     }
                     Err(err) => {
                         tracing::error!(
-                            target: "ah::sandbox::agentfs",
-                            error = %err,
-                            "AgentFS {} mode failed", transport_label
+                            target: "ah::sandbox::agentharborfs",
+                            error = %ErrorChain(&err),
+                            "AgentHarborFS {} mode failed", transport_label
                         );
                     }
                 }
             }
             return Err(anyhow::anyhow!(
-                "AgentFS {} mode explicitly requested but failed. \
+                "AgentHarborFS {} mode explicitly requested but failed. \
                      On macOS, ensure macFUSE is installed and a FUSE mount is active. \
                      On Linux, ensure libfuse is available. \
-                     On Windows, ensure WinFSP is installed and the agentfs-winfsp-host binary is present.",
+                     On Windows, ensure WinFSP is installed and the agentharborfs-winfsp-host binary is present.",
                 transport_label
             ));
         }
-        FsProviderArg::AgentfsInterpose => {
+        FsProviderArg::AgentHarborFsInterpose => {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
-                    provider_requested = "agentfs-interpose",
+                    target: "ah::sandbox::agentharborfs",
+                    provider_requested = "agentharborfs-interpose",
                     workspace_path = %workspace_path.display(),
-                    "AgentFS interpose mode explicitly requested for sandbox"
+                    "AgentHarborFS interpose mode explicitly requested for sandbox"
                 );
 
-                // Same reasoning as the `AgentfsFuse` arm above: the
+                // Same reasoning as the `AgentHarborFsFuse` arm above: the
                 // per-branch §5.2 policy carries both the path classes the
                 // branch enforces and the workspace's absolute host path,
                 // which the WinFsp host needs to derive the redirected
@@ -2917,8 +3589,8 @@ async fn prepare_workspace_with_fallback_owned(
                 // here breaks the child's own image load exactly as it did
                 // for the WinFsp spelling.
                 let provider = {
-                    let p = ah_fs_snapshots::AgentFsProvider::with_mode(
-                        ah_fs_snapshots::AgentFsMode::Interpose,
+                    let p = ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                        ah_fs_snapshots::AgentHarborFsMode::Interpose,
                     );
                     match path_policy.clone() {
                         Some(policy) => p.with_path_policy(policy),
@@ -2927,6 +3599,10 @@ async fn prepare_workspace_with_fallback_owned(
                 };
                 let capabilities = provider.detect_capabilities(workspace_path);
 
+                // Carries the provider's own error out of the attempt block so
+                // the returned error can chain it instead of discarding it.
+                let mut interpose_failure: Option<anyhow::Error> = None;
+
                 if capabilities.score > 0 {
                     let mode = WorkingCopyMode::CowOverlay;
                     let result = if let Some(existing_branch) = branch_id {
@@ -2942,49 +3618,62 @@ async fn prepare_workspace_with_fallback_owned(
                     match result {
                         Ok(workspace) => {
                             tracing::info!(
-                                target: "ah::sandbox::agentfs",
-                                provider = "AgentFS-Interpose",
+                                target: "ah::sandbox::agentharborfs",
+                                provider = "AgentHarborFS-Interpose",
                                 mode = ?mode,
                                 exec_path = %workspace.exec_path.display(),
-                                "Successfully prepared AgentFS interpose workspace"
+                                "Successfully prepared AgentHarborFS interpose workspace"
                             );
                             return Ok(SandboxPreparedWorkspace::with_provider(
                                 workspace, provider,
                             ));
                         }
                         Err(err) => {
+                            // This is the site the whole [`ErrorChain`] sweep
+                            // came from: plain `%err` printed only the
+                            // OUTERMOST context, so a bench cell reported
+                            // `spawning <path>\agentharborfs-winfsp-host.exe`
+                            // with no OS error at all and there was nothing to
+                            // diagnose from. See [`ErrorChain`] for why every
+                            // `error = %…` site in this module now wraps.
                             tracing::error!(
-                                target: "ah::sandbox::agentfs",
-                                error = %err,
-                                "AgentFS interpose mode failed"
+                                target: "ah::sandbox::agentharborfs",
+                                error = %ErrorChain(&err),
+                                "AgentHarborFS interpose mode failed"
                             );
+                            interpose_failure = Some(err.into());
                         }
                     }
                 }
-                return Err(anyhow::anyhow!(
-                    "AgentFS interpose mode explicitly requested but failed. \
-                     Ensure the AgentFS daemon is running: just start-ah-fs-snapshots-daemon"
-                ));
+                // Chain the provider's own error as the source rather than
+                // replacing it with advice. `Ensure the daemon is running` is
+                // a guess; the provider already knows what actually broke.
+                let advice = "AgentHarborFS interpose mode explicitly requested but failed. \
+                     Ensure the AgentHarborFS daemon is running: just start-ah-fs-snapshots-daemon";
+                return Err(match interpose_failure {
+                    Some(err) => err.context(advice),
+                    None => anyhow::anyhow!(advice),
+                });
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
                 return Err(anyhow::anyhow!(
-                    "AgentFS interpose mode is not supported on this platform."
+                    "AgentHarborFS interpose mode is not supported on this platform."
                 ));
             }
         }
-        FsProviderArg::AgentfsFskit => {
+        FsProviderArg::AgentHarborFsFskit => {
             #[cfg(target_os = "macos")]
             {
                 tracing::info!(
-                    target: "ah::sandbox::agentfs",
-                    provider_requested = "agentfs-fskit",
+                    target: "ah::sandbox::agentharborfs",
+                    provider_requested = "agentharborfs-fskit",
                     workspace_path = %workspace_path.display(),
-                    "AgentFS FSKit mode explicitly requested for sandbox"
+                    "AgentHarborFS FSKit mode explicitly requested for sandbox"
                 );
 
-                let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
-                    ah_fs_snapshots::AgentFsMode::FSKit,
+                let provider = ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                    ah_fs_snapshots::AgentHarborFsMode::FSKit,
                 );
                 let capabilities = provider.detect_capabilities(workspace_path);
 
@@ -3003,11 +3692,11 @@ async fn prepare_workspace_with_fallback_owned(
                     match result {
                         Ok(workspace) => {
                             tracing::info!(
-                                target: "ah::sandbox::agentfs",
-                                provider = "AgentFS-FSKit",
+                                target: "ah::sandbox::agentharborfs",
+                                provider = "AgentHarborFS-FSKit",
                                 mode = ?mode,
                                 exec_path = %workspace.exec_path.display(),
-                                "Successfully prepared AgentFS FSKit workspace"
+                                "Successfully prepared AgentHarborFS FSKit workspace"
                             );
                             return Ok(SandboxPreparedWorkspace::with_provider(
                                 workspace, provider,
@@ -3015,24 +3704,24 @@ async fn prepare_workspace_with_fallback_owned(
                         }
                         Err(err) => {
                             tracing::error!(
-                                target: "ah::sandbox::agentfs",
-                                error = %err,
-                                "AgentFS FSKit mode failed"
+                                target: "ah::sandbox::agentharborfs",
+                                error = %ErrorChain(&err),
+                                "AgentHarborFS FSKit mode failed"
                             );
                         }
                     }
                 }
                 return Err(anyhow::anyhow!(
-                    "AgentFS FSKit mode explicitly requested but failed. \
-                     Ensure macOS 15.4+ and the AgentFS FSKit extension is activated \
+                    "AgentHarborFS FSKit mode explicitly requested but failed. \
+                     Ensure macOS 15.4+ and the AgentHarborFS FSKit extension is activated \
                      in System Settings → General → Login Items & Extensions → File System Extensions."
                 ));
             }
             #[cfg(not(target_os = "macos"))]
             {
                 return Err(anyhow::anyhow!(
-                    "AgentFS FSKit mode is only supported on macOS 15.4+. \
-                     Use --fs-snapshots=agentfs-fuse on Linux."
+                    "AgentHarborFS FSKit mode is only supported on macOS 15.4+. \
+                     Use --fs-snapshots=agentharborfs-fuse on Linux."
                 ));
             }
         }
@@ -3176,7 +3865,7 @@ async fn prepare_workspace_with_fallback_owned(
             ));
         }
         FsProviderArg::Auto => {
-            // Auto mode: Try providers in order of preference: AgentFS -> ZFS -> Btrfs -> Git
+            // Auto mode: Try providers in order of preference: AgentHarborFS -> ZFS -> Btrfs -> Git
             tracing::info!(
                 target: "ah::sandbox::provider",
                 workspace_path = %workspace_path.display(),
@@ -3185,37 +3874,37 @@ async fn prepare_workspace_with_fallback_owned(
 
             {
                 tracing::debug!(
-                    target: "ah::sandbox::agentfs",
-                    "Probing AgentFS provider availability (auto mode)"
+                    target: "ah::sandbox::agentharborfs",
+                    "Probing AgentHarborFS provider availability (auto mode)"
                 );
-                let provider = ah_fs_snapshots::AgentFsProvider::new();
+                let provider = ah_fs_snapshots::AgentHarborFsProvider::new();
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 tracing::debug!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     capability_score = capabilities.score,
                     supports_cow_overlay = capabilities.supports_cow_overlay,
-                    "AgentFS capability probe result"
+                    "AgentHarborFS capability probe result"
                 );
 
                 if capabilities.score > 0 {
                     let mode = WorkingCopyMode::Isolated;
                     tracing::debug!(
-                        target: "ah::sandbox::agentfs",
+                        target: "ah::sandbox::agentharborfs",
                         mode = ?mode,
-                        "Trying AgentFS workspace preparation mode"
+                        "Trying AgentHarborFS workspace preparation mode"
                     );
                     match provider.prepare_writable_workspace(workspace_path, mode) {
                         Ok(workspace) => {
                             tracing::info!(
-                                target: "ah::sandbox::agentfs",
-                                provider = "AgentFS",
+                                target: "ah::sandbox::agentharborfs",
+                                provider = "AgentHarborFS",
                                 mode = ?workspace.working_copy,
                                 exec_path = %workspace.exec_path.display(),
                                 cleanup_token = %workspace.cleanup_token,
                                 transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                                agentfs_socket = ?agentfs_socket,
-                                "Successfully auto-selected AgentFS provider for sandbox"
+                                agentharborfs_socket = ?agentharborfs_socket,
+                                "Successfully auto-selected AgentHarborFS provider for sandbox"
                             );
                             return Ok(SandboxPreparedWorkspace::with_provider(
                                 workspace, provider,
@@ -3223,9 +3912,9 @@ async fn prepare_workspace_with_fallback_owned(
                         }
                         Err(err) => {
                             tracing::debug!(
-                                target: "ah::sandbox::agentfs",
-                                error = %err,
-                                "AgentFS provider failed (auto-detect will try next provider)"
+                                target: "ah::sandbox::agentharborfs",
+                                error = %ErrorChain(&err),
+                                "AgentHarborFS provider failed (auto-detect will try next provider)"
                             );
                         }
                     }
@@ -3341,6 +4030,9 @@ pub struct SandboxArgs<'a> {
     /// Set to "0" to disable /tmp isolation entirely.
     /// Default: "256m"
     pub tmpfs_size: Option<&'a str>,
+    /// Writable cgroup-v2 root delegated exclusively to this invocation and
+    /// the exact effective resource limits to enforce below it.
+    pub cgroup: CgroupConfig,
 }
 
 // New API with single config struct to reduce argument count
@@ -3399,7 +4091,7 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     #[cfg(not(feature = "seccomp"))]
     let _ = (args.seccomp, args.seccomp_debug);
 
-    sandbox = sandbox.with_default_cgroups();
+    sandbox = sandbox.with_cgroups(args.cgroup);
 
     // If allow_network is true, configure network manager for internet access via slirp4netns
     // If false (default), network is isolated (loopback only)
@@ -3479,6 +4171,42 @@ pub fn create_sandbox_from_args(
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
+    create_sandbox_from_args_with_cgroup_root(
+        allow_network,
+        allow_containers,
+        allow_kvm,
+        seccomp,
+        seccomp_debug,
+        mount_rw,
+        overlay,
+        working_dir,
+        acquire_delegated_cgroup_root()?,
+    )
+}
+
+/// Build the local namespace sandbox from an already-acquired delegated cgroup.
+///
+/// `ah agent start` acquires delegation before it scrubs recorder-owned
+/// environment variables. Passing the root through avoids re-executing the
+/// command after those values have been removed while retaining the same
+/// mandatory cgroup policy as [`create_sandbox_from_args`].
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_sandbox_from_args_with_cgroup_root(
+    allow_network: bool,
+    allow_containers: bool,
+    allow_kvm: bool,
+    seccomp: bool,
+    seccomp_debug: bool,
+    mount_rw: &[PathBuf],
+    overlay: &[PathBuf],
+    working_dir: Option<&Path>,
+    delegated_cgroup_root: PathBuf,
+) -> Result<sandbox_core::Sandbox> {
+    let cgroup = cgroup_config_for_limits(
+        delegated_cgroup_root,
+        &ah_config_types::sandbox::SandboxLimits::default(),
+    )?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -3488,7 +4216,8 @@ pub fn create_sandbox_from_args(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: None, // Use default
+        tmpfs_size: None,
+        cgroup,
     })
 }
 
@@ -4305,7 +5034,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             Err(err) => {
                 tracing::warn!(
                     target: "ah_cli::sandbox",
-                    error = %err,
+                    error = %ErrorChain(&err),
                     "Failed to create PTY pair; falling back to stdin forwarding"
                 );
                 None
@@ -4428,7 +5157,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                             Err(e) => {
                                 tracing::error!(
                                     target: "ah_cli::sandbox",
-                                    error = %e,
+                                    error = %ErrorChain(&e),
                                     "PassthroughRecorder run error"
                                 );
                             }
@@ -4437,7 +5166,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                     Err(e) => {
                         tracing::error!(
                             target: "ah_cli::sandbox",
-                            error = %e,
+                            error = %ErrorChain(&e),
                             "Failed to create PassthroughRecorder"
                         );
                     }
@@ -4505,7 +5234,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                 Err(e) => {
                     tracing::error!(
                         target: "ah_cli::sandbox",
-                        error = %e,
+                        error = %ErrorChain(&e),
                         "Failed to connect to session socket for stdin"
                     );
                 }
@@ -4620,6 +5349,12 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                                 }
                             }
                             Err(e) => {
+                                // Deliberately `?` (Debug), not [`ErrorChain`]:
+                                // `ssz::DecodeError` is a leaf enum with no
+                                // `source()` and no `Display`, so its Debug —
+                                // which names the variant and its byte
+                                // lengths — is the complete diagnostic. There
+                                // is no cause chain here to lose.
                                 tracing::warn!(
                                     target: "ah_cli::sandbox",
                                     error = ?e,
@@ -4638,7 +5373,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
                 Err(e) => {
                     tracing::error!(
                         target: "ah_cli::sandbox",
-                        error = %e,
+                        error = %ErrorChain(&e),
                         "Failed to connect to session socket"
                     );
                 }
@@ -4672,17 +5407,17 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
     let result = if let Some(ref pty_pair) = pty_pair_opt {
         // stdio_mode == 3: Send the slave FD to the daemon
         let slave_fd = pty_pair.slave.as_raw_fd();
-        client.launch_agentfs_sandbox_with_fds(request, &[slave_fd])?
+        client.launch_agentharborfs_sandbox_with_fds(request, &[slave_fd])?
     } else if stdio_mode == 1 {
         let fds: [std::os::unix::io::RawFd; 3] = [
             unsafe { libc::dup(std::io::stdin().as_raw_fd()) },
             unsafe { libc::dup(std::io::stdout().as_raw_fd()) },
             unsafe { libc::dup(std::io::stderr().as_raw_fd()) },
         ];
-        client.launch_agentfs_sandbox_with_fds(request, &fds)?
+        client.launch_agentharborfs_sandbox_with_fds(request, &fds)?
     } else {
         // stdio_mode == 2: Daemon creates PTY locally
-        client.launch_agentfs_sandbox(request)?
+        client.launch_agentharborfs_sandbox(request)?
     };
 
     // For PTY mode, stdout/stderr are relayed through the PTY master, not via result.
@@ -4847,7 +5582,7 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
             Err(e) => {
                 tracing::warn!(
                     path = %src_path.display(),
-                    error = %e,
+                    error = %ErrorChain(&e),
                     "Failed to canonicalize path, skipping"
                 );
                 continue;
@@ -4859,7 +5594,7 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
             Err(e) => {
                 tracing::warn!(
                     path = %real_src.display(),
-                    error = %e,
+                    error = %ErrorChain(&e),
                     "Failed to read metadata, skipping"
                 );
                 continue;
@@ -4932,7 +5667,7 @@ fn find_shim_library_in_dir(dir: &std::path::Path, crate_stem: &str) -> Option<s
 /// Locate an interpose shim cdylib produced by the workspace build.
 ///
 /// `crate_stem` is the Cargo crate name with `-` replaced by `_` (e.g.
-/// `agentfs_interpose_shim`). `env_override` names an environment variable
+/// `agentharborfs_interpose_shim`). `env_override` names an environment variable
 /// holding an explicit path, which wins over every search location.
 ///
 /// The search order below is shared by every shim so that a packaged
@@ -4996,18 +5731,21 @@ fn find_shim_library(crate_stem: &str, env_override: &str) -> Option<std::path::
     None
 }
 
-/// Locate the AgentFS interpose shim library produced by the workspace build.
+/// Locate the AgentHarborFS interpose shim library produced by the workspace build.
 ///
-/// On macOS: looks for `libagentfs_interpose_shim.dylib`
-/// On Windows: looks for `agentfs_interpose_shim.dll`
-pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
-    find_shim_library("agentfs_interpose_shim", "AGENTFS_INTERPOSE_SHIM_PATH")
+/// On macOS: looks for `libagentharborfs_interpose_shim.dylib`
+/// On Windows: looks for `agentharborfs_interpose_shim.dll`
+pub(crate) fn find_agentharborfs_interpose_shim() -> Option<std::path::PathBuf> {
+    find_shim_library(
+        "agentharborfs_interpose_shim",
+        "AGENTHARBORFS_INTERPOSE_SHIM_PATH",
+    )
 }
 
 /// Locate the **sandbox** interpose shim library (`ah-sandbox-interpose-shim`).
 ///
-/// This is a different DLL from [`find_agentfs_interpose_shim`]: the AgentFS
-/// shim redirects filesystem paths into an AgentFS branch, whereas this one
+/// This is a different DLL from [`find_agentharborfs_interpose_shim`]: the AgentHarborFS
+/// shim redirects filesystem paths into an AgentHarborFS branch, whereas this one
 /// carries the sandbox's network policy (`hooks_net.rs`), process-visibility
 /// filtering (`hooks_proc.rs`) and path policy (`hooks_fs.rs`). Both can be
 /// injected into the same child; they hook disjoint API families.
@@ -5122,7 +5860,7 @@ pub(crate) fn sandbox_shim_injection_blocker(program: &str) -> Option<String> {
     }
 }
 
-/// RAII wrapper for a Windows interpose mode `agentfs-daemon` instance.
+/// RAII wrapper for a Windows interpose mode `agentharborfs-daemon` instance.
 ///
 /// Owns the spawned child process and its scratch backstore directory.  On
 /// drop the daemon is killed (the named-pipe instance dies with it) and the
@@ -5134,7 +5872,7 @@ pub(crate) fn sandbox_shim_injection_blocker(program: &str) -> Option<String> {
 struct WindowsInterposeDaemon {
     child: std::process::Child,
     stderr_drain: Option<std::thread::JoinHandle<()>>,
-    /// The named-pipe path the daemon listens on (in `\\.\pipe\agentfs-...`
+    /// The named-pipe path the daemon listens on (in `\\.\pipe\agentharborfs-...`
     /// form).  Kept for diagnostics and for the env var we hand to the child.
     pipe_name: String,
     /// HostFs root used by the daemon for upper-layer materialization.
@@ -5153,7 +5891,7 @@ impl Drop for WindowsInterposeDaemon {
     fn drop(&mut self) {
         // Best-effort terminate.  The daemon doesn't currently support a
         // graceful-shutdown signal on Windows; kill+wait is the cleanest path
-        // and matches what `crates/agentfs-daemon/tests/windows_fd_open.rs`
+        // and matches what `crates/agentharborfs-daemon/tests/windows_fd_open.rs`
         // does for its `DaemonProcess` RAII type.
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -5193,16 +5931,16 @@ fn spawn_stderr_drain(
     })
 }
 
-/// Spawn an `agentfs-daemon` for an interpose-mode sandbox session.
+/// Spawn an `agentharborfs-daemon` for an interpose-mode sandbox session.
 ///
 /// `workspace_path` is used as the daemon's `--lower-dir`.  The backstore is
 /// a `HostFs` root under a freshly-created tempdir.  A unique named pipe
-/// (`\\.\pipe\agentfs-interpose-<token>-<pid>`) is selected from
+/// (`\\.\pipe\agentharborfs-interpose-<token>-<pid>`) is selected from
 /// `cleanup_token` so concurrent sandbox sessions never collide.
 ///
 /// Returns an error (NOT a passthrough) on every failure mode: daemon binary
 /// missing, spawn fail, daemon exited before pipe came up.  This matches the
-/// `AgentFS.md`:127-134 "no fallback to unhooked syscall" invariant — without
+/// `AgentHarborFS.md`:127-134 "no fallback to unhooked syscall" invariant — without
 /// the daemon, the shim has nothing to forward to, and a passthrough would
 /// silently leak writes to the host.
 #[cfg(target_os = "windows")]
@@ -5211,11 +5949,11 @@ fn spawn_windows_interpose_daemon(
     cleanup_token: &str,
     overlay_paths: &[String],
 ) -> anyhow::Result<WindowsInterposeDaemon> {
-    let daemon_path = find_agentfs_daemon_binary().ok_or_else(|| {
+    let daemon_path = find_agentharborfs_daemon_binary().ok_or_else(|| {
         anyhow::anyhow!(
-            "AgentFS interpose mode requires `agentfs-daemon.exe`, which was not \
+            "AgentHarborFS interpose mode requires `agentharborfs-daemon.exe`, which was not \
              found in target/release, target/debug, or on PATH.\n\
-             Build it with: cargo build --release -p agentfs-daemon\n\
+             Build it with: cargo build --release -p agentharborfs-daemon\n\
              (Production builds via `cargo build --release -p ah-cli` do NOT \
              produce the daemon binary by themselves.)"
         )
@@ -5235,24 +5973,71 @@ fn spawn_windows_interpose_daemon(
         })
         .collect::<String>();
     let pid = std::process::id();
-    let pipe_name = format!(r"\\.\pipe\agentfs-interpose-{}-{}", token, pid);
+    let pipe_name = format!(r"\\.\pipe\agentharborfs-interpose-{}-{}", token, pid);
 
     // Backstore root for HostFs mode.  TempDir is dropped with the
     // WindowsInterposeDaemon struct, so it survives until the sandbox child
     // exits and is cleaned up afterwards.
-    let backstore_dir = tempfile::Builder::new()
-        .prefix("agentfs-interpose-backstore-")
-        .tempdir()
-        .context("create AgentFS interpose backstore tempdir")?;
+    //
+    // **Placement matters, and used not to be considered.** This was a bare
+    // `tempdir()`, i.e. `%TEMP%` — the user-profile volume. Every clone
+    // primitive is intra-volume (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` returns
+    // `ERROR_NOT_SAME_DEVICE` across volumes:
+    // <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file>),
+    // so on any host whose workspace is on a different volume from
+    // `%TEMP%` — the normal shape of a Windows dev box, and doubly so with
+    // a ReFS Dev Drive — the first rung of the copy-up ladder specified in
+    // `AgentHarborFS-Core.md` § "Interpose / FD forwarding control-plane"
+    // was unreachable by construction. Every interposed first open paid
+    // O(bytes).
+    //
+    // `backstore_placement_for_workspace` picks the workspace's own volume
+    // when that volume supports block cloning, and reports which it chose;
+    // the session's own backstore is then a tempdir *inside* that base, so
+    // teardown/GC semantics are unchanged (`TempDir` still owns it) while
+    // the volume is now the one that can clone.
+    let placement = agentharborfs_core::config::backstore_placement_for_workspace(workspace_path);
+    let session_base = placement.base.join("interpose-sessions");
+    let backstore_dir = match std::fs::create_dir_all(&session_base).and_then(|()| {
+        tempfile::Builder::new()
+            .prefix("agentharborfs-interpose-backstore-")
+            .tempdir_in(&session_base)
+    }) {
+        Ok(dir) => dir,
+        Err(e) => {
+            // Never fail the session over backstore *placement*: fall back
+            // to the historical `%TEMP%` location and say loudly that
+            // copy-up will byte-copy. A silent fallback here is precisely
+            // how the original defect stayed invisible.
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                session_base = %session_base.display(),
+                error = %e,
+                "Could not create the interpose backstore under the selected \
+                 base; falling back to %TEMP% (copy-up will byte-copy, not clone)"
+            );
+            tempfile::Builder::new()
+                .prefix("agentharborfs-interpose-backstore-")
+                .tempdir()
+                .context("create AgentHarborFS interpose backstore tempdir")?
+        }
+    };
     let backstore_root = backstore_dir.path();
+    tracing::info!(
+        target: "ah::sandbox::agentharborfs",
+        backstore = %backstore_root.display(),
+        clone_capable = placement.clone_capable,
+        placement_reason = placement.reason.as_str(),
+        "AgentHarborFS interpose backstore placement"
+    );
 
     tracing::info!(
-        target: "ah::sandbox::agentfs",
+        target: "ah::sandbox::agentharborfs",
         daemon = %daemon_path.display(),
         pipe = %pipe_name,
         lower_dir = %workspace_path.display(),
         backstore = %backstore_root.display(),
-        "Spawning agentfs-daemon for interpose sandbox session"
+        "Spawning agentharborfs-daemon for interpose sandbox session"
     );
 
     let mut cmd = std::process::Command::new(&daemon_path);
@@ -5272,17 +6057,17 @@ fn spawn_windows_interpose_daemon(
     for overlay in overlay_paths {
         cmd.arg("--overlay-path").arg(overlay);
     }
-    // When AH_AGENTFS_DAEMON_DEBUG_LOG is set to a directory path, enable
+    // When AH_AGENTHARBORFS_DAEMON_DEBUG_LOG is set to a directory path, enable
     // verbose daemon logging into that directory.  This is a diagnostic-only
     // knob — production runs leave it unset and the daemon stays quiet.
-    if let Ok(log_dir) = std::env::var("AH_AGENTFS_DAEMON_DEBUG_LOG") {
+    if let Ok(log_dir) = std::env::var("AH_AGENTHARBORFS_DAEMON_DEBUG_LOG") {
         cmd.arg("--log-level").arg("debug").arg("--log-dir").arg(log_dir);
     }
     cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().with_context(|| {
         format!(
-            "failed to spawn agentfs-daemon at {}",
+            "failed to spawn agentharborfs-daemon at {}",
             daemon_path.display()
         )
     })?;
@@ -5310,7 +6095,7 @@ fn spawn_windows_interpose_daemon(
                     .map(|buf| String::from_utf8_lossy(&buf).into_owned())
                     .unwrap_or_default();
                 anyhow::bail!(
-                    "agentfs-daemon exited with status {} before its named pipe came up.\n\
+                    "agentharborfs-daemon exited with status {} before its named pipe came up.\n\
                      stderr:\n{}",
                     status,
                     stderr
@@ -5318,15 +6103,15 @@ fn spawn_windows_interpose_daemon(
             }
             Ok(None) => { /* still running */ }
             Err(e) => {
-                anyhow::bail!("failed to poll agentfs-daemon status: {}", e);
+                anyhow::bail!("failed to poll agentharborfs-daemon status: {}", e);
             }
         }
 
         if wait_named_pipe(&pipe_name, std::time::Duration::from_millis(50)) {
             tracing::debug!(
-                target: "ah::sandbox::agentfs",
+                target: "ah::sandbox::agentharborfs",
                 pipe = %pipe_name,
-                "agentfs-daemon pipe is accepting connections"
+                "agentharborfs-daemon pipe is accepting connections"
             );
             break;
         }
@@ -5335,9 +6120,9 @@ fn spawn_windows_interpose_daemon(
             let _ = child.kill();
             let _ = child.wait();
             anyhow::bail!(
-                "Timed out after 5s waiting for agentfs-daemon's named pipe `{}` \
+                "Timed out after 5s waiting for agentharborfs-daemon's named pipe `{}` \
                  to come up.  The daemon process did not exit; it may be stuck. \
-                 Check the daemon binary or rebuild with `cargo build --release -p agentfs-daemon`.",
+                 Check the daemon binary or rebuild with `cargo build --release -p agentharborfs-daemon`.",
                 pipe_name
             );
         }
@@ -5378,12 +6163,12 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
 }
 
 /// Build the per-session [`InterposeSafetyNet`] plan for the
-/// `agentfs-interpose` sandbox launch path, honouring the
-/// `AGENTFS_INTERPOSE_SAFETY_NET` env-var override.
+/// `agentharborfs-interpose` sandbox launch path, honouring the
+/// `AGENTHARBORFS_INTERPOSE_SAFETY_NET` env-var override.
 ///
-/// In `agentfs-interpose` mode the shim's hook coverage IS the primary
+/// In `agentharborfs-interpose` mode the shim's hook coverage IS the primary
 /// isolation mechanism — every path-level Win32/NT call is intercepted
-/// and forwarded to the AgentFS daemon (see `AgentFS.md`:127-134 and
+/// and forwarded to the AgentHarborFS daemon (see `AgentHarborFS.md`:127-134 and
 /// `Windows-FS-Hooks.md`).  This safety net only exists as defense
 /// in depth: if some future hook-coverage regression lets an unhooked
 /// syscall through, the per-process device map redirects the
@@ -5392,56 +6177,80 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
 ///
 /// **Subst is NOT the primary mechanism in interpose mode** — the
 /// shim's hook coverage is.  If subst were primary, we'd be in WinFsp
-/// mode (`--fs-snapshots agentfs` on Windows), where the WinFsp adapter
+/// mode (`--fs-snapshots agentharborfs` on Windows), where the WinFsp adapter
 /// is the kernel-enforced mount and the safety-net subst is the
 /// actual data path.
 ///
-/// Defaults ON for every `agentfs-interpose` session.  Tests can
-/// disable it by exporting `AGENTFS_INTERPOSE_SAFETY_NET=0` (or
+/// Defaults ON for every `agentharborfs-interpose` session.  Tests can
+/// disable it by exporting `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` (or
 /// `false`/`off`/`no`), which causes the leak-test invariants to
 /// surface real hook-coverage regressions instead of being masked by
 /// the safety net.  See M4 of
-/// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org`.
+/// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
 ///
 /// Returns `None` when the safety net is explicitly disabled or when
 /// the workspace path lacks a usable drive letter (e.g. UNC root,
 /// `\\?\` extended-length with no drive component) — in the latter
 /// case the device map has nothing to redirect and the hook coverage
 /// still applies.
-/// Whether an `agentfs-interpose` session may install a per-process
+/// Whether an `agentharborfs-interpose` session may install a per-process
 /// device map at all.
 ///
-/// Defaults ON.  `AGENTFS_INTERPOSE_SAFETY_NET=0` (or
+/// Defaults ON.  `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` (or
 /// `false`/`off`/`no`/`disabled`) switches it OFF so the shim's hook
 /// coverage becomes the sole isolation mechanism for that session — which
 /// is what makes the leak tests able to surface a real hook-coverage
 /// regression instead of having it absorbed by the device map.  See M4 of
-/// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` and
+/// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org` and
 /// `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`.
 ///
-/// Consulted by BOTH interpose device-map variants — the AgentFS-overlay
+/// Consulted by BOTH interpose device-map variants — the AgentHarborFS-overlay
 /// redirect (the production default) and the legacy unreachable-target
 /// safety net — so the override cannot be bypassed by whichever variant
 /// happens to be selected.
+/// Is `value` one of the conventional "switched off" spellings this codebase
+/// accepts for a boolean environment variable?
+///
+/// Shared by [`interpose_device_map_enabled`] and the
+/// `AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL` producer so the two overrides
+/// cannot drift apart on, say, whether `disabled` counts. `None` (variable
+/// absent) is NOT disabled — each caller decides its own default.
+#[cfg(target_os = "windows")]
+fn env_value_is_disabled(value: &Option<String>) -> bool {
+    match value {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "disabled"
+        ),
+        None => false,
+    }
+}
+
+/// Delegates to the provider's
+/// [`ah_fs_snapshots::agentharborfs::windows_interpose_safety_net_enabled`],
+/// which is the single source of truth for this decision.
+///
+/// It has to be shared rather than duplicated: the provider uses the same
+/// answer to decide whether to **mount a WinFsp volume at all** (the
+/// device map's redirect target, and the T8 per-file fallback target),
+/// and the launcher uses it to decide whether to **install the map**. A
+/// launcher that installs no map against a provider that mounted anyway
+/// pays for a host process, a second `FsCore` with a disjoint upper
+/// layer, and a branch nothing resolves through — which is exactly the
+/// state `docs/AgentHarborFS-Overhead-Research-Log.md` recorded, because
+/// the two decisions used to live in different files.
 #[cfg(target_os = "windows")]
 fn interpose_device_map_enabled() -> bool {
-    match std::env::var("AGENTFS_INTERPOSE_SAFETY_NET") {
-        Ok(v) => {
-            let trimmed = v.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "0" | "false" | "off" | "no" | "disabled") {
-                tracing::info!(
-                    target: "ah::sandbox::agentfs",
-                    "AGENTFS_INTERPOSE_SAFETY_NET is disabled (env override); \
-                     the shim's hook coverage is the sole isolation mechanism \
-                     for this session — leak tests will catch any regression."
-                );
-                false
-            } else {
-                true
-            }
-        }
-        Err(_) => true,
+    let enabled = ah_fs_snapshots::windows_interpose_safety_net_enabled();
+    if !enabled {
+        tracing::info!(
+            target: "ah::sandbox::agentharborfs",
+            "AGENTHARBORFS_INTERPOSE_SAFETY_NET is disabled (env override); \
+             the shim's hook coverage is the sole isolation mechanism \
+             for this session — leak tests will catch any regression."
+        );
     }
+    enabled
 }
 
 #[cfg(target_os = "windows")]
@@ -5463,7 +6272,7 @@ fn build_interpose_safety_net(
     let bytes = stripped.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         tracing::warn!(
-            target: "ah::sandbox::agentfs",
+            target: "ah::sandbox::agentharborfs",
             workspace = %workspace_path.display(),
             "Workspace path has no DOS drive letter; skipping safety-net \
              device map (interpose hook coverage remains in effect)."
@@ -5493,13 +6302,35 @@ fn build_interpose_safety_net(
     })
 }
 
-/// Build the per-process WinFsp overlay device-map plan for an AgentFS
+/// The uppercase DOS drive spelling (`"D:"`) of `p`, or `None` when `p`
+/// has no drive-letter prefix — a UNC path, or a `\\?\` extended-length
+/// path whose next component is not a drive.
+///
+/// Shared by the device-map builder and the T8 KBP-fallback permission
+/// hand-over so the two cannot disagree about which drive the workspace
+/// is on. A disagreement would either withhold the permission from a
+/// session that has a map or, worse, hand it to one that does not — and
+/// the second case is a sandbox escape, which is why this is one function
+/// rather than two similar expressions.
+#[cfg(target_os = "windows")]
+fn workspace_drive_letter(p: &std::path::Path) -> Option<String> {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        None
+    } else {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    }
+}
+
+/// Build the per-process WinFsp overlay device-map plan for an AgentHarborFS
 /// WinFsp sandbox launch.
 ///
 /// Computes:
 /// - `drive`: the workspace's DOS drive letter (e.g. `"D:"`)
-/// - `overlay_target`: the AgentFS branch root in NT-object form
-///   (e.g. `\??\C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\<id>`).
+/// - `overlay_target`: the AgentHarborFS branch root in NT-object form
+///   (e.g. `\??\C:\Users\u\AppData\Local\AgentHarbor\agentharborfs\branches\<id>`).
 ///   This is derived by walking up `exec_path` by the same number of
 ///   path components as the workspace's drive-relative components.
 /// - `session_id`: unique per-launch identifier for the device-map
@@ -5509,7 +6340,7 @@ fn build_interpose_safety_net(
 /// `\\?\` extended-length without drive) or if the branch root cannot
 /// be derived from the exec_path / workspace_path pair.
 ///
-/// See `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` for the
+/// See `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
 /// architectural rationale: with the workspace-prefix layout active
 /// in the WinFsp host, the branch contains the workspace at its drive-
 /// shaped path (e.g. `<branch-root>\ah\dev\agent-harbor\foo.txt`), so
@@ -5522,22 +6353,11 @@ fn build_winfsp_overlay_device_map(
     cleanup_token: &str,
     extra_policy_paths: &[std::path::PathBuf],
 ) -> Option<ah_sandbox_windows::WinFspOverlayDeviceMap> {
-    fn drive_letter_for(p: &std::path::Path) -> Option<String> {
-        let raw = p.to_string_lossy();
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
-        let bytes = stripped.as_bytes();
-        if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-            None
-        } else {
-            Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
-        }
-    }
-
-    let drive = match drive_letter_for(workspace_path) {
+    let drive = match workspace_drive_letter(workspace_path) {
         Some(d) => d,
         None => {
             tracing::warn!(
-                target: "ah::sandbox::agentfs",
+                target: "ah::sandbox::agentharborfs",
                 workspace = %workspace_path.display(),
                 "Workspace path has no DOS drive letter; skipping WinFsp overlay \
                  device map.  The child will be launched at the WinFsp backing \
@@ -5563,7 +6383,7 @@ fn build_winfsp_overlay_device_map(
             Some(p) => branch_root = p.to_path_buf(),
             None => {
                 tracing::warn!(
-                    target: "ah::sandbox::agentfs",
+                    target: "ah::sandbox::agentharborfs",
                     workspace = %workspace_path.display(),
                     exec_path = %exec_path.display(),
                     step = i,
@@ -5583,8 +6403,8 @@ fn build_winfsp_overlay_device_map(
     // redirect whenever the workspace drive and the mount drive are the
     // same letter.  See `nt_device_target_for_win32_path`.
     let overlay_target = ah_sandbox_windows::nt_device_target_for_win32_path(&branch_root);
-    // The AgentFS `cleanup_token` on Windows takes the form
-    // `agentfs:fuse:<branch-id>:<mount-root>` (see `ah_fs_snapshots::agentfs`),
+    // The AgentHarborFS `cleanup_token` on Windows takes the form
+    // `agentharborfs:fuse:<branch-id>:<mount-root>` (see `ah_fs_snapshots::agentharborfs`),
     // which embeds the drive letter `C:` and its `\` separators. Feeding it
     // verbatim into `sandbox_device_map_directory` trips the
     // "session_id must not contain path separators or NUL bytes" guard the
@@ -5611,7 +6431,7 @@ fn build_winfsp_overlay_device_map(
     // map so the kernel's recursive `\??\<path>` resolution finds the
     // target's underlying NT volume.  All drives point at the same
     // branch root — per-path policy enforcement happens inside the
-    // AgentFS branch via `agentfs_core::PathPolicyConfig`.
+    // AgentHarborFS branch via `agentharborfs_core::PathPolicyConfig`.
     let mut drives: Vec<ah_sandbox_windows::WinFspOverlayDriveRedirect> = Vec::new();
     drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
         drive: drive.clone(),
@@ -5620,7 +6440,7 @@ fn build_winfsp_overlay_device_map(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(drive.clone());
     for path in extra_policy_paths {
-        if let Some(d) = drive_letter_for(path) {
+        if let Some(d) = workspace_drive_letter(path) {
             if seen.insert(d.clone()) {
                 drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
                     drive: d,
@@ -5633,20 +6453,20 @@ fn build_winfsp_overlay_device_map(
     Some(ah_sandbox_windows::WinFspOverlayDeviceMap { drives, session_id })
 }
 
-/// Locate the `agentfs-daemon` executable produced by the workspace build.
+/// Locate the `agentharborfs-daemon` executable produced by the workspace build.
 ///
 /// Windows interpose mode spawns a per-session daemon that owns the named pipe
 /// the shim DLL connects to.  We search:
-///   1. `target/release/agentfs-daemon[.exe]`
-///   2. `target/debug/agentfs-daemon[.exe]`
-///   3. `agentfs-daemon` on `PATH` (via `which`).
+///   1. `target/release/agentharborfs-daemon[.exe]`
+///   2. `target/debug/agentharborfs-daemon[.exe]`
+///   3. `agentharborfs-daemon` on `PATH` (via `which`).
 ///
 /// Returns `None` when the binary is not present.  The CLI fails loudly in
 /// that case rather than degrading to an unhooked passthrough, per the
-/// `AgentFS.md` "no fallback to unhooked syscall" invariant.
+/// `AgentHarborFS.md` "no fallback to unhooked syscall" invariant.
 #[cfg(target_os = "windows")]
-pub(crate) fn find_agentfs_daemon_binary() -> Option<std::path::PathBuf> {
-    let exe_name = "agentfs-daemon.exe";
+pub(crate) fn find_agentharborfs_daemon_binary() -> Option<std::path::PathBuf> {
+    let exe_name = "agentharborfs-daemon.exe";
 
     // Honors CARGO_TARGET_DIR; see crate::workspace_artifacts.
     for root in crate::workspace_artifacts::profile_roots(&["release", "debug"]) {
@@ -5657,7 +6477,7 @@ pub(crate) fn find_agentfs_daemon_binary() -> Option<std::path::PathBuf> {
     }
 
     // Fall back to PATH lookup.
-    if let Ok(path) = which::which("agentfs-daemon") {
+    if let Ok(path) = which::which("agentharborfs-daemon") {
         return Some(path);
     }
     None
@@ -5750,13 +6570,15 @@ fn cleanup_prepared_workspace(
 
     // Select provider based on provider_kind (set at workspace preparation time).
     // Don't use filesystem auto-detection — on ZFS hosts, provider_for() would
-    // always return ZFS even for git/btrfs/agentfs workspaces.
+    // always return ZFS even for git/btrfs/agentharborfs workspaces.
     let provider: Result<Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>, _> =
         match provider_kind {
             SnapshotProviderKind::Git => Ok(Box::new(ah_fs_snapshots::GitProvider::new())),
             SnapshotProviderKind::Zfs => Ok(Box::new(ah_fs_snapshots::ZfsProvider::new())),
             SnapshotProviderKind::Btrfs => Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new())),
-            SnapshotProviderKind::AgentFs => Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new())),
+            SnapshotProviderKind::AgentHarborFs => {
+                Ok(Box::new(ah_fs_snapshots::AgentHarborFsProvider::new()))
+            }
             _ => {
                 // Unknown provider — fall back to token prefix, then auto-detection.
                 if cleanup_token.starts_with("git:") {
@@ -5765,8 +6587,8 @@ fn cleanup_prepared_workspace(
                     Ok(Box::new(ah_fs_snapshots::ZfsProvider::new()))
                 } else if cleanup_token.starts_with("btrfs:") {
                     Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new()))
-                } else if cleanup_token.starts_with("agentfs:") {
-                    Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+                } else if cleanup_token.starts_with("agentharborfs:") {
+                    Ok(Box::new(ah_fs_snapshots::AgentHarborFsProvider::new()))
                 } else {
                     ah_fs_snapshots::provider_for(workspace_path)
                         .map(|p| p as Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>)
@@ -5779,14 +6601,14 @@ fn cleanup_prepared_workspace(
             if let Err(err) = provider.cleanup(cleanup_token) {
                 tracing::warn!(
                     cleanup_token = cleanup_token,
-                    error = %err,
+                    error = %ErrorChain(&err),
                     "Failed to cleanup sandbox workspace"
                 );
             }
         }
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                error = %ErrorChain(&err),
                 "Unable to clean up sandbox workspace (provider lookup failed)"
             );
         }
@@ -5795,7 +6617,7 @@ fn cleanup_prepared_workspace(
 
 #[cfg(any(test, target_os = "linux"))]
 fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_dir: &Path) {
-    // The Unix AgentFS interpose shim initializes AT_FDCWD tracking from
+    // The Unix AgentHarborFS interpose shim initializes AT_FDCWD tracking from
     // PWD to avoid reentrant getcwd/stat calls while hooks are active.
     // Keep that logical cwd aligned with the sandbox launcher cwd.
     //
@@ -5816,66 +6638,66 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
     }
 }
 
-/// Derive the FUSE mount point from an AgentFS daemon socket path.
+/// Derive the FUSE mount point from an AgentHarborFS daemon socket path.
 ///
 /// When `AH_DEV_MODE` is not set in the current process but the daemon was started
 /// with worktree isolation, `get_default_mount_point()` returns the non-isolated
-/// path (e.g. `/run/user/1018/agentfs`). This function extracts the worktree suffix
+/// path (e.g. `/run/user/1018/agentharborfs`). This function extracts the worktree suffix
 /// directly from the socket path to find the correct mount point.
 ///
 /// Socket path structure (with worktree isolation):
-///   `{runtime_dir}/agentfsd/{worktree_suffix}/{socket_name}`
-///   → mount: `{runtime_dir}/agentfs-{worktree_suffix}`
+///   `{runtime_dir}/agentharborfsd/{worktree_suffix}/{socket_name}`
+///   → mount: `{runtime_dir}/agentharborfs-{worktree_suffix}`
 ///
 /// Socket path structure (without isolation):
-///   `{runtime_dir}/agentfsd/{socket_name}`
-///   → mount: `{runtime_dir}/agentfs`
+///   `{runtime_dir}/agentharborfsd/{socket_name}`
+///   → mount: `{runtime_dir}/agentharborfs`
 #[cfg(target_os = "linux")]
 fn derive_mount_point_from_socket(socket: &Path) -> Option<std::path::PathBuf> {
-    // socket  = /run/user/1018/agentfsd/agent-harbor-4-c8b5deda/ah-fs-snapshots-daemon
-    // parent  = /run/user/1018/agentfsd/agent-harbor-4-c8b5deda
+    // socket  = /run/user/1018/agentharborfsd/agent-harbor-4-c8b5deda/ah-fs-snapshots-daemon
+    // parent  = /run/user/1018/agentharborfsd/agent-harbor-4-c8b5deda
     let parent = socket.parent()?;
     let parent_name = parent.file_name()?.to_str()?;
 
-    // grandparent = /run/user/1018/agentfsd
+    // grandparent = /run/user/1018/agentharborfsd
     let grandparent = parent.parent()?;
     let gp_name = grandparent.file_name()?.to_str()?;
 
-    if gp_name == "agentfsd" {
+    if gp_name == "agentharborfsd" {
         // Worktree-isolated: the intermediate directory is the suffix.
         // runtime_dir = /run/user/1018
         let runtime_dir = grandparent.parent()?;
-        Some(runtime_dir.join(format!("agentfs-{}", parent_name)))
-    } else if parent_name == "agentfsd" {
-        // No worktree suffix — socket is directly in agentfsd/.
+        Some(runtime_dir.join(format!("agentharborfs-{}", parent_name)))
+    } else if parent_name == "agentharborfsd" {
+        // No worktree suffix — socket is directly in agentharborfsd/.
         let runtime_dir = parent.parent()?;
-        Some(runtime_dir.join("agentfs"))
+        Some(runtime_dir.join("agentharborfs"))
     } else {
         None
     }
 }
 
-/// Normalize an AgentFS control endpoint path for the current platform.
-fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
+/// Normalize an AgentHarborFS control endpoint path for the current platform.
+fn normalize_agentharborfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         // First check if the workspace itself has a control file (workspace inside FUSE mount)
-        let workspace_control = workspace_path.join(".agentfs/control");
+        let workspace_control = workspace_path.join(".agentharborfs/control");
         if workspace_control.exists() {
             return workspace_control;
         }
 
         // Walk up from workspace_path to find the FUSE mount root. This handles the common
         // case where the workspace is a subdirectory of the mount (e.g., workspace at
-        // /run/user/1003/agentfs-xxx/my-project while control is at
-        // /run/user/1003/agentfs-xxx/.agentfs/control). This is more robust than relying
+        // /run/user/1003/agentharborfs-xxx/my-project while control is at
+        // /run/user/1003/agentharborfs-xxx/.agentharborfs/control). This is more robust than relying
         // on environment variables (AH_DEV_MODE) which may not be set in subprocesses.
-        if let Some(mount_root) = find_agentfs_mount_root(workspace_path) {
-            let control = mount_root.join(".agentfs").join("control");
+        if let Some(mount_root) = find_agentharborfs_mount_root(workspace_path) {
+            let control = mount_root.join(".agentharborfs").join("control");
             tracing::debug!(
-                target: "ah::sandbox::agentfs",
+                target: "ah::sandbox::agentharborfs",
                 control = %control.display(),
-                "Found AgentFS control file by walking up from workspace"
+                "Found AgentHarborFS control file by walking up from workspace"
             );
             return control;
         }
@@ -5883,14 +6705,14 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
         // Use DaemonPaths to get the correct FUSE mount point (respects AH_DEV_MODE for
         // worktree isolation). This is more robust than parsing the socket path structure.
         let mount_point = ah_domain_types::get_default_mount_point();
-        let fuse_control = mount_point.join(".agentfs/control");
+        let fuse_control = mount_point.join(".agentharborfs/control");
 
         tracing::debug!(
-            target: "ah::sandbox::agentfs",
+            target: "ah::sandbox::agentharborfs",
             endpoint = %endpoint.display(),
             mount_point = %mount_point.display(),
             fuse_control = %fuse_control.display(),
-            "Normalizing AgentFS control endpoint"
+            "Normalizing AgentHarborFS control endpoint"
         );
 
         if fuse_control.exists() {
@@ -5905,9 +6727,9 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
         // returns the non-isolated path. We can still find the correct mount by
         // extracting the worktree suffix embedded in the socket path.
         if let Some(derived_mount) = derive_mount_point_from_socket(endpoint) {
-            let derived_control = derived_mount.join(".agentfs/control");
+            let derived_control = derived_mount.join(".agentharborfs/control");
             tracing::debug!(
-                target: "ah::sandbox::agentfs",
+                target: "ah::sandbox::agentharborfs",
                 derived_mount = %derived_mount.display(),
                 derived_control = %derived_control.display(),
                 "Trying derived mount point from socket path structure"
@@ -5924,13 +6746,13 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
     #[cfg(target_os = "windows")]
     {
         let endpoint_str = endpoint.to_string_lossy();
-        if endpoint_str.ends_with("\\.agentfs\\control")
-            || endpoint_str.ends_with("/.agentfs/control")
+        if endpoint_str.ends_with("\\.agentharborfs\\control")
+            || endpoint_str.ends_with("/.agentharborfs/control")
         {
             return endpoint.to_path_buf();
         }
 
-        let workspace_control = workspace_path.join(".agentfs").join("control");
+        let workspace_control = workspace_path.join(".agentharborfs").join("control");
         if workspace_control.exists() {
             return workspace_control;
         }
@@ -5940,12 +6762,12 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
         if drive.len() == 1 {
             let mut chars = drive.chars();
             if chars.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
-                return PathBuf::from(format!("{}:\\.agentfs\\control", drive));
+                return PathBuf::from(format!("{}:\\.agentharborfs\\control", drive));
             }
         }
 
         if endpoint.is_dir() {
-            let candidate = endpoint.join(".agentfs").join("control");
+            let candidate = endpoint.join(".agentharborfs").join("control");
             if candidate.exists() {
                 return candidate;
             }
@@ -5960,18 +6782,18 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
     }
 }
 
-/// Find the AgentFS FUSE mount root by walking up from a path looking for `.agentfs/control`.
+/// Find the AgentHarborFS FUSE mount root by walking up from a path looking for `.agentharborfs/control`.
 ///
 /// This is used for the bind-mount approach (F18) to determine the mount root when
-/// configuring the AgentFS overlay. The mount root is needed to validate that the
+/// configuring the AgentHarborFS overlay. The mount root is needed to validate that the
 /// FUSE mount is accessible and to set up the bind mount correctly.
 ///
-/// Returns `None` if no AgentFS control file is found.
+/// Returns `None` if no AgentHarborFS control file is found.
 #[cfg(target_os = "linux")]
-fn find_agentfs_mount_root(start_path: &Path) -> Option<PathBuf> {
+fn find_agentharborfs_mount_root(start_path: &Path) -> Option<PathBuf> {
     let mut cursor = start_path;
     loop {
-        let control_path = cursor.join(".agentfs").join("control");
+        let control_path = cursor.join(".agentharborfs").join("control");
         if control_path.exists() {
             return Some(cursor.to_path_buf());
         }
@@ -5987,6 +6809,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)] // tests use println!/eprintln! for diagnostics
     use super::*;
     use ah_fs_snapshots::{ProviderCapabilities, SnapshotInfo, SnapshotRef};
+    #[cfg(target_os = "macos")]
     use ci_skip_tracker::skip_void;
     use clap::Parser;
     use std::collections::HashMap;
@@ -6029,7 +6852,7 @@ mod tests {
             mount_rw: Vec::new(),
             overlay: Vec::new(),
             blacklist: Vec::new(),
-            agentfs_socket: None,
+            agentharborfs_socket: None,
             no_escape: false,
             branch_id: None,
             command: vec!["true".to_string()],
@@ -6045,17 +6868,50 @@ mod tests {
         );
     }
 
+    /// The two Windows sandbox env-var overrides —
+    /// `AGENTHARBORFS_INTERPOSE_SAFETY_NET` and
+    /// `AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL` — share one predicate so
+    /// they cannot drift apart on which spellings count as "off".  A value
+    /// this predicate mis-reads as disabled would silently switch off a
+    /// defense-in-depth mechanism; one it mis-reads as enabled would ignore an
+    /// operator's explicit opt-out (and, for the respell, quietly invalidate an
+    /// ablation measurement).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn env_value_is_disabled_accepts_exactly_the_documented_off_spellings() {
+        for off in [
+            "0", "false", "off", "no", "disabled", "FALSE", " Off ", "DISABLED",
+        ] {
+            assert!(
+                env_value_is_disabled(&Some(off.to_string())),
+                "`{off}` is a documented off-value"
+            );
+        }
+        for on in ["1", "true", "yes", "on", "enabled", "", "  ", "2", "maybe"] {
+            assert!(
+                !env_value_is_disabled(&Some(on.to_string())),
+                "`{on}` must not be read as an opt-out"
+            );
+        }
+        // Absent is NOT disabled — each caller owns its own default. The safety
+        // net defaults ON (absent → enabled); the pass-through respell defaults
+        // OFF by additionally requiring `is_some()` at its call site, so this
+        // predicate must NOT report `None` as disabled or the two callers could
+        // not have opposite defaults from one helper.
+        assert!(!env_value_is_disabled(&None));
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn interpose_safety_net_sanitizes_cleanup_token_with_path_separators() {
-        // `cleanup_token` from ah-fs-snapshots agentfs paths on Windows commonly
-        // contains `:` and `\` (e.g. `agentfs:fuse:branch-xyz:D:\Users\...`).
+        // `cleanup_token` from ah-fs-snapshots agentharborfs paths on Windows commonly
+        // contains `:` and `\` (e.g. `agentharborfs:fuse:branch-xyz:D:\Users\...`).
         // The safety-net session_id must reject those characters — see
         // ah_sandbox_windows::device_map_per_process::sandbox_device_map_directory.
-        // Regression coverage for the bench-nim-bootstrap sandbox-agentfs-interpose
+        // Regression coverage for the bench-nim-bootstrap sandbox-agentharborfs-interpose
         // path that failed with "session_id must not contain path separators
         // or NUL bytes".
-        let raw = r"agentfs:fuse:branch-abc:D:\Users\zahary\AppData\Local\workdir";
+        let raw = r"agentharborfs:fuse:branch-abc:D:\Users\zahary\AppData\Local\workdir";
         let plan = build_interpose_safety_net(Path::new(r"D:\ah\dev\agent-harbor"), raw)
             .expect("safety-net plan must be built for a drive-letter workspace");
         assert!(
@@ -6074,26 +6930,26 @@ mod tests {
     }
 
     #[test]
-    fn agentfs_interpose_shim_lookup_accepts_package_lib_dir() {
+    fn agentharborfs_interpose_shim_lookup_accepts_package_lib_dir() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
         std::fs::create_dir_all(&lib).expect("create package lib dir");
-        let (prefix, suffix) = shim_library_parts("agentfs_interpose_shim");
+        let (prefix, suffix) = shim_library_parts("agentharborfs_interpose_shim");
         let shim = lib.join(format!("{prefix}{suffix}"));
         std::fs::write(&shim, b"shim").expect("write fake shim");
 
         assert_eq!(
-            find_shim_library_in_dir(&lib, "agentfs_interpose_shim").as_deref(),
+            find_shim_library_in_dir(&lib, "agentharborfs_interpose_shim").as_deref(),
             Some(shim.as_path()),
-            "AgentFS interpose lookup must find production package /usr/local/lib and Nix $out/lib layouts"
+            "AgentHarborFS interpose lookup must find production package /usr/local/lib and Nix $out/lib layouts"
         );
     }
 
     /// The sandbox interpose shim (which carries the network policy) must
-    /// resolve through the same package layout as the AgentFS shim, and must
+    /// resolve through the same package layout as the AgentHarborFS shim, and must
     /// NOT be confused with it — they are separate DLLs with disjoint hooks.
     #[test]
-    fn sandbox_interpose_shim_lookup_is_distinct_from_agentfs_shim() {
+    fn sandbox_interpose_shim_lookup_is_distinct_from_agentharborfs_shim() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
         std::fs::create_dir_all(&lib).expect("create package lib dir");
@@ -6102,9 +6958,10 @@ mod tests {
         let sandbox_shim = lib.join(format!("{sandbox_prefix}{suffix}"));
         std::fs::write(&sandbox_shim, b"sandbox shim").expect("write fake sandbox shim");
 
-        let (agentfs_prefix, _) = shim_library_parts("agentfs_interpose_shim");
-        let agentfs_shim = lib.join(format!("{agentfs_prefix}{suffix}"));
-        std::fs::write(&agentfs_shim, b"agentfs shim").expect("write fake agentfs shim");
+        let (agentharborfs_prefix, _) = shim_library_parts("agentharborfs_interpose_shim");
+        let agentharborfs_shim = lib.join(format!("{agentharborfs_prefix}{suffix}"));
+        std::fs::write(&agentharborfs_shim, b"agentharborfs shim")
+            .expect("write fake agentharborfs shim");
 
         assert_eq!(
             find_shim_library_in_dir(&lib, "ah_sandbox_interpose_shim").as_deref(),
@@ -6112,9 +6969,9 @@ mod tests {
             "sandbox interpose lookup must return the sandbox shim"
         );
         assert_eq!(
-            find_shim_library_in_dir(&lib, "agentfs_interpose_shim").as_deref(),
-            Some(agentfs_shim.as_path()),
-            "AgentFS interpose lookup must not be captured by the sandbox shim"
+            find_shim_library_in_dir(&lib, "agentharborfs_interpose_shim").as_deref(),
+            Some(agentharborfs_shim.as_path()),
+            "AgentHarborFS interpose lookup must not be captured by the sandbox shim"
         );
     }
 
@@ -6239,12 +7096,12 @@ mod tests {
 
     impl FsSnapshotProvider for RecordingProvider {
         fn kind(&self) -> SnapshotProviderKind {
-            SnapshotProviderKind::AgentFs
+            SnapshotProviderKind::AgentHarborFs
         }
 
         fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
             ProviderCapabilities {
-                kind: SnapshotProviderKind::AgentFs,
+                kind: SnapshotProviderKind::AgentHarborFs,
                 score: 100,
                 supports_cow_overlay: true,
                 notes: Vec::new(),
@@ -6260,7 +7117,7 @@ mod tests {
             Ok(PreparedWorkspace {
                 exec_path: repo.to_path_buf(),
                 working_copy: mode,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "recording-token".to_string(),
             })
         }
@@ -6296,6 +7153,85 @@ mod tests {
         }
     }
 
+    /// `error = %err` on an [`anyhow::Error`] renders ONLY the outermost
+    /// `.context()` layer, so the root cause never reaches the log. That is the
+    /// defect [`ErrorChain`] exists to close, and this pins BOTH directions:
+    /// the plain form must still be missing the cause (otherwise this test
+    /// would pass for the wrong reason and prove nothing), and the wrapped form
+    /// must contain every layer, innermost included.
+    ///
+    /// Ablation: change `ErrorChain`'s `write!(f, "{:#}", …)` back to `"{}"` and
+    /// the `wrapped.contains(...)` assertions below fail immediately.
+    #[test]
+    fn error_chain_renders_every_cause_that_plain_display_drops() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-sandbox-error-chain-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+
+        // A faithful stand-in for the real failure: an OS error at the bottom,
+        // two `.context()` layers above it, exactly like the WinFsp host-spawn
+        // path that logged `spawning <exe>` and nothing else.
+        let root = std::io::Error::new(std::io::ErrorKind::NotFound, "The system cannot find X");
+        let chained = anyhow::Error::new(root)
+            .context("spawning agentharborfs-winfsp-host.exe")
+            .context("preparing AgentHarborFS interpose workspace");
+
+        let plain = format!("{chained}");
+        let wrapped = format!("{}", ErrorChain(&chained));
+        std::fs::write(
+            &log,
+            format!("ErrorChain cause-chain fidelity\nplain={plain}\nwrapped={wrapped}\n"),
+        )
+        .expect("create sandbox test log");
+
+        // The defect, pinned: plain Display shows the outermost layer only.
+        assert_eq!(
+            plain,
+            "preparing AgentHarborFS interpose workspace",
+            "plain Display must still be the outermost context only, or this \
+             test is not exercising the defect; log={}",
+            log.display()
+        );
+        assert!(
+            !plain.contains("The system cannot find X"),
+            "plain Display must NOT contain the root cause, or this test is \
+             not exercising the defect; log={}",
+            log.display()
+        );
+
+        // The fix: every layer, root cause included, on one line.
+        for expected in [
+            "preparing AgentHarborFS interpose workspace",
+            "spawning agentharborfs-winfsp-host.exe",
+            "The system cannot find X",
+        ] {
+            assert!(
+                wrapped.contains(expected),
+                "ErrorChain must render `{expected}`; got {wrapped:?}; log={}",
+                log.display()
+            );
+        }
+        assert!(
+            !wrapped.contains('\n'),
+            "the `error` field must stay single-line for structured logs; got \
+             {wrapped:?}; log={}",
+            log.display()
+        );
+
+        // A leaf error must render identically through the wrapper, so applying
+        // it uniformly cannot change any non-`anyhow` site's output.
+        let leaf = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied");
+        assert_eq!(
+            format!("{}", ErrorChain(&leaf)),
+            format!("{leaf}"),
+            "wrapping a leaf error must be a no-op; log={}",
+            log.display()
+        );
+    }
+
     #[tokio::test]
     async fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
         let log = std::env::temp_dir().join(format!(
@@ -6312,9 +7248,9 @@ mod tests {
         };
         let mut prepared = SandboxPreparedWorkspace::with_provider(
             PreparedWorkspace {
-                exec_path: PathBuf::from("/tmp/agentfs-fskit/mount/branches/test"),
+                exec_path: PathBuf::from("/tmp/agentharborfs-fskit/mount/branches/test"),
                 working_copy: WorkingCopyMode::CowOverlay,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "recording-token".to_string(),
             },
             provider,
@@ -6323,7 +7259,7 @@ mod tests {
         let command_workdir = prepared.exec_path.clone();
         assert_eq!(
             command_workdir,
-            PathBuf::from("/tmp/agentfs-fskit/mount/branches/test")
+            PathBuf::from("/tmp/agentharborfs-fskit/mount/branches/test")
         );
         assert!(
             events.lock().unwrap().is_empty(),
@@ -6389,122 +7325,55 @@ mod tests {
         assert!(parse_bool_flag("invalid").is_err());
     }
 
-    /// Tests sandbox CLI command accepts parameters and attempts execution.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_sandbox_filesystem_isolation_cli_integration() {
-        // Integration test for `ah agent sandbox` command CLI functionality
-        // This tests that the sandbox command accepts parameters and attempts execution
-        use std::process::Command;
+    fn cgroup_limit_translation_is_exact_and_disables_swap() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-cgroup-limit-translation-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+        let limits = ah_config_types::sandbox::SandboxLimits {
+            pids_max: Some(37),
+            memory_high: Some("96M".to_string()),
+            memory_max: Some("1g".to_string()),
+            cpu_max: Some("25000 100000".to_string()),
+            io_max: None,
+        };
+        let config = cgroup_config_for_limits(PathBuf::from("/delegated"), &limits)
+            .expect("translate validated sandbox limits");
+        std::fs::write(&log, format!("config={config:?}\n")).expect("write cgroup test log");
 
-        // Build path to the ah binary using the workspace root.
-        // CARGO_MANIFEST_DIR is the crate directory (e.g., .../crates/ah-cli);
-        // navigate up to the workspace root for the target directory.
-        let binary_path = crate::task::get_ah_binary_path();
-        if !binary_path.exists() {
-            skip_void!("ah binary not built; run: cargo build -p ah-cli");
-        }
+        assert_eq!(config.cgroup_root, Path::new("/delegated"));
+        assert_eq!(config.pids.max, Some(37));
+        assert_eq!(config.memory.high, Some(96 * 1024 * 1024));
+        assert_eq!(config.memory.max, Some(1024 * 1024 * 1024));
+        assert_eq!(config.memory.swap_max, Some(0));
+        assert_eq!(config.cpu.max.as_deref(), Some("25000 100000"));
+    }
 
-        // Test 1: Basic sandbox command parsing and execution attempt
-        let mut cmd = Command::new(&binary_path);
-        cmd.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
-        cmd.args([
-            "agent",
-            "sandbox",
-            "--type",
-            "local",
-            "--allow-network",
-            "no",
-            "--fs-snapshots",
-            "auto",
-            "--",
-            "echo",
-            "sandbox test",
-        ]);
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_delegation_marker_rejects_forged_paths() {
+        let log = std::env::temp_dir().join(format!(
+            "ah-cgroup-marker-validation-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _failure_log = FailureLog(log.clone());
+        let accepted = validate_scope_leaf("ah-sandbox-123-deadbeef.scope");
+        let traversal = validate_scope_leaf("ah-sandbox-../escape.scope");
+        let unrelated = validate_scope_leaf("session.scope");
+        std::fs::write(
+            &log,
+            format!("accepted={accepted:?}\ntraversal={traversal:?}\nunrelated={unrelated:?}\n"),
+        )
+        .expect("write cgroup marker test log");
 
-        let output = cmd.output().expect("Failed to run ah agent sandbox command");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        println!("Sandbox command stdout: {}", stdout);
-        if !stderr.is_empty() {
-            println!("Sandbox command stderr: {}", stderr);
-        }
-
-        // The command should attempt to run (may fail due to missing FS providers or permissions)
-        // We're testing that the CLI accepts the parameters and attempts execution
-        if !output.status.success() {
-            // Common expected failures in test environments:
-            // - No filesystem snapshot providers available
-            // - Insufficient permissions for sandboxing
-            // - Missing kernel features
-            // - Windows: the naked `echo` is a cmd.exe built-in, not an
-            //   executable, so `CreateProcessW` fails with os error 267
-            //   (`The directory name is invalid.`) once the sandbox reaches
-            //   the launch phase. That surface still proves the CLI parsed
-            //   the args and reached execution, which is what this test
-            //   asserts.
-            assert!(
-                stderr.contains("Failed to prepare sandbox workspace")
-                    || stderr.contains("No filesystem snapshot provider")
-                    || stderr.contains("permission denied")
-                    || stderr.contains("Operation not permitted")
-                    || stderr
-                        .contains("Sandbox functionality is only available on Linux and macOS")
-                    || stderr.contains("CreateProcessW failed")
-                    || stderr.contains("os error 267"),
-                "Unexpected failure: stdout={}, stderr={}",
-                stdout,
-                stderr
-            );
-            println!(
-                "⚠️  Sandbox command failed as expected in test environment (missing providers/permissions)"
-            );
-        } else {
-            println!("✅ Sandbox command executed successfully");
-            // Verify the expected output from the echo command
-            assert!(
-                stdout.contains("sandbox test"),
-                "Expected 'sandbox test' in output, got: {}",
-                stdout
-            );
-        }
-
-        // Test 2: Invalid sandbox type rejection
-        let mut cmd_invalid = Command::new(&binary_path);
-        cmd_invalid.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
-        cmd_invalid.args([
-            "agent",
-            "sandbox",
-            "--type",
-            "invalid-type",
-            "--fs-snapshots",
-            "auto",
-            "--",
-            "echo",
-            "test",
-        ]);
-
-        let output_invalid = cmd_invalid.output().expect("Failed to run invalid sandbox command");
-        assert!(
-            !output_invalid.status.success(),
-            "Invalid sandbox type should be rejected"
-        );
-
-        let stderr_invalid = String::from_utf8_lossy(&output_invalid.stderr);
-        assert!(
-            stderr_invalid.contains("Only 'local' sandbox type is currently supported"),
-            "Should reject invalid sandbox type: {}",
-            stderr_invalid
-        );
-
-        println!("✅ CLI integration test for `ah agent sandbox` command completed");
-        println!("   This test verifies that:");
-        println!("   1. `ah agent sandbox` accepts CLI parameters");
-        println!("   2. Invalid sandbox types are properly rejected");
-        println!("   3. Command attempts execution (may fail in test environments)");
-        println!(
-            "   Note: Full sandbox execution requires ZFS/Btrfs/AgentFS providers and proper permissions"
-        );
+        assert!(accepted.is_ok());
+        assert!(traversal.is_err());
+        assert!(unrelated.is_err());
     }
 
     /// Tests session server forwards PTY resize and signal frames.
@@ -6650,12 +7519,12 @@ mod tests {
         );
     }
 
-    /// Tests AgentFS sandbox provider flags and execution on macOS.
+    /// Tests AgentHarborFS sandbox provider flags and execution on macOS.
     ///
     /// macOS uses the Interpose provider which doesn't require the test
     /// to run from inside a pre-mounted FUSE filesystem.  Linux uses the
     /// FUSE provider, which requires the working directory to be inside
-    /// the AgentFS mount before `ah agent sandbox --fs-snapshots agentfs`
+    /// the AgentHarborFS mount before `ah agent sandbox --fs-snapshots agentharborfs`
     /// will accept it — that's covered separately by the bench-self-host
     /// suite (`just bench-ah-self-host-all`) which sets the working dir
     /// inside the daemon-managed mount.  Keeping this test macOS-only
@@ -6663,9 +7532,9 @@ mod tests {
     /// crate source dir.
     #[cfg(target_os = "macos")]
     #[test]
-    fn test_sandbox_workspace_agentfs() {
-        // Test the new --fs-provider and --agentfs-socket flags
-        // This test exercises the end-to-end sandbox command with AgentFS provider
+    fn test_sandbox_workspace_agentharborfs() {
+        // Test the new --fs-provider and --agentharborfs-socket flags
+        // This test exercises the end-to-end sandbox command with AgentHarborFS provider
         use std::process::Command;
 
         // Build path to the ah binary
@@ -6693,54 +7562,55 @@ mod tests {
             skip_void!("ah binary not built; run: cargo build -p ah-cli");
         }
 
-        // Test 1: AgentFS provider explicitly requested (may fail if not available)
+        // Test 1: AgentHarborFS provider explicitly requested (may fail if not available)
         let mut cmd = Command::new(&binary_path);
         cmd.args([
             "agent",
             "sandbox",
             "--fs-snapshots",
-            "agentfs",
+            "agentharborfs",
             "--",
             "echo",
-            "agentfs test",
+            "agentharborfs test",
         ]);
 
-        let output = cmd.output().expect("Failed to run ah agent sandbox with agentfs command");
+        let output =
+            cmd.output().expect("Failed to run ah agent sandbox with agentharborfs command");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        println!("AgentFS sandbox stdout: {}", stdout);
+        println!("AgentHarborFS sandbox stdout: {}", stdout);
         if !stderr.is_empty() {
-            println!("AgentFS sandbox stderr: {}", stderr);
+            println!("AgentHarborFS sandbox stderr: {}", stderr);
         }
 
-        // The command should attempt to run (may fail due to missing AgentFS support or permissions)
+        // The command should attempt to run (may fail due to missing AgentHarborFS support or permissions)
         if !output.status.success() {
             // Common expected failures in test environments:
-            // - AgentFS provider not available or not compiled
+            // - AgentHarborFS provider not available or not compiled
             // - Insufficient permissions for sandboxing
             // - Missing kernel features
             assert!(
-                stderr.contains("AgentFS provider explicitly requested but not available")
-                    || stderr.contains("AgentFS provider requested but not compiled")
+                stderr.contains("AgentHarborFS provider explicitly requested but not available")
+                    || stderr.contains("AgentHarborFS provider requested but not compiled")
                     || stderr.contains("permission denied")
                     || stderr.contains("Operation not permitted")
                     || stderr
                         .contains("Sandbox functionality is only available on Linux and macOS")
-                    || stderr.contains("Failed to prepare AgentFS workspace"),
+                    || stderr.contains("Failed to prepare AgentHarborFS workspace"),
                 "Unexpected failure: stdout={}, stderr={}",
                 stdout,
                 stderr
             );
             println!(
-                "⚠️  AgentFS sandbox command failed as expected in test environment (missing provider/permissions)"
+                "⚠️  AgentHarborFS sandbox command failed as expected in test environment (missing provider/permissions)"
             );
         } else {
-            println!("✅ AgentFS sandbox command executed successfully");
+            println!("✅ AgentHarborFS sandbox command executed successfully");
             // Verify the expected output from the echo command
             assert!(
-                stdout.contains("agentfs test"),
-                "Expected 'agentfs test' in output, got: {}",
+                stdout.contains("agentharborfs test"),
+                "Expected 'agentharborfs test' in output, got: {}",
                 stdout
             );
         }
@@ -6788,13 +7658,13 @@ mod tests {
             );
         }
 
-        println!("✅ AgentFS provider CLI integration test completed");
+        println!("✅ AgentHarborFS provider CLI integration test completed");
         println!("   This test verifies that:");
-        println!("   1. `--fs-provider agentfs` flag is accepted");
+        println!("   1. `--fs-provider agentharborfs` flag is accepted");
         println!("   2. `--fs-provider disable` flag works");
         println!("   3. Provider selection logic routes correctly");
         println!(
-            "   Note: Full AgentFS execution requires compiled agentfs feature and proper permissions"
+            "   Note: Full AgentHarborFS execution requires compiled agentharborfs feature and proper permissions"
         );
     }
 }

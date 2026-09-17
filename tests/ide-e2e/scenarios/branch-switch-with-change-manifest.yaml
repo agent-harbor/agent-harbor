@@ -166,7 +166,7 @@ editorAssertions:
   branches:
     - id: branch-switch-a
       taskId: ide-task-branch-a
-      mountPath: /agentfs/branches/branch-switch-a
+      mountPath: /agentharborfs/branches/branch-switch-a
       expectedFiles:
         - path: src/theme.ts
           hashAlgorithm: sha256
@@ -175,7 +175,7 @@ editorAssertions:
           contentSha256: d1dc54994f675d80c28336443e50c69d6bd3ddd58351a4a4d95abcf9f6adb451
     - id: branch-switch-b
       taskId: ide-task-branch-b
-      mountPath: /agentfs/branches/branch-switch-b
+      mountPath: /agentharborfs/branches/branch-switch-b
       expectedFiles:
         - path: src/theme.ts
           hashAlgorithm: sha256

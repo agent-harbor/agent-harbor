@@ -4,7 +4,7 @@
 //! Dependency wiring for the REST server
 
 use crate::{
-    agentfs_snapshots::AgentFsSnapshotService,
+    agentharborfs_snapshots::AgentHarborFsSnapshotService,
     ahr_events::{self, AhrEventWriterRegistry},
     config::ServerConfig,
     executor::TaskExecutor,
@@ -21,6 +21,7 @@ use ah_bot_manager::{
 use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
+use ah_core::structured_prompt::StructuredPromptDeliveryError;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::{
     Database, RecordingsIndexStore, TenantContext, TenantId, TenantTransactionContext,
@@ -34,6 +35,9 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::broadcast;
+
+/// Boolean columns returned by the exact audit-table posture probe.
+type AuditTablePosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
@@ -164,10 +168,47 @@ pub trait TaskController: Send + Sync {
         self.stop_task(session_id).await
     }
 
-    /// Inject a user/system message into a running task (best-effort, may noop if backend
-    /// does not support live message delivery yet).
+    /// Inject newline-terminated bytes into a running task's PTY.
+    ///
+    /// This is terminal input, not structured follow-up delivery. Callers that
+    /// need a new agent turn must use [`Self::send_prompt`].
     async fn inject_message(&self, _session_id: &str, _message: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Snapshot whether a dedicated structured-prompt consumer is registered.
+    /// [`Self::send_prompt`] revalidates this at the write boundary.
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Revoke the current structured-prompt readiness lease. Reconciliation
+    /// uses this before a known-not-delivered operation can be retried so a
+    /// launcher's stale replay cache cannot acknowledge it without dispatch.
+    async fn revoke_structured_prompt(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Deliver a structured follow-up to a consumer that turns it into a new
+    /// agent turn. Recorder/PTY queues are deliberately not a fallback.
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        _message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        Err(StructuredPromptDeliveryError::unavailable(session_id))
+    }
+
+    /// Deliver a durable prompt operation. Existing synthetic/test controllers
+    /// retain compatibility through `send_prompt`; the production executor
+    /// overrides this to carry the stable id through the launcher protocol.
+    async fn send_prompt_operation(
+        &self,
+        session_id: &str,
+        _operation_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.send_prompt(session_id, message).await
     }
 
     /// Inject raw bytes into the PTY (no newline).
@@ -246,6 +287,31 @@ impl TaskController for TaskExecutor {
         self.inject_message(session_id, message).await
     }
 
+    async fn structured_prompt_ready(&self, session_id: &str) -> bool {
+        self.structured_prompt_ready(session_id).await
+    }
+
+    async fn revoke_structured_prompt(&self, session_id: &str) -> bool {
+        self.revoke_structured_prompt(session_id).await
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.send_prompt(session_id, message).await
+    }
+
+    async fn send_prompt_operation(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.send_prompt_operation(session_id, operation_id, message).await
+    }
+
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
     }
@@ -287,6 +353,399 @@ const REAL_HOSTED_PORTED_WORKER_RLS_TABLES: &[&str] =
 // recording indexes. They still require concrete worker grants and existence.
 const REAL_HOSTED_PORTED_WORKER_NON_RLS_TABLES: &[&str] =
     ah_platform_api::schema::OPTIONAL_WORKER_DIRECT_TABLES;
+
+type HostedSessionDeliveryPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
+
+/// The product delivery role is a deliberately narrow child of the pinned
+/// platform worker. Reject arbitrary inherited authority. PostgreSQL 16 may
+/// retain one inert creator edge (`ADMIN`, but neither `INHERIT` nor `SET`),
+/// granted by a bootstrap superuser; that edge conveys no serving authority
+/// and is required by a constrained creator to administer the role. No other
+/// role may assume or inherit the delivery identity.
+async fn validate_real_hosted_delivery_worker_role(
+    pool: &sqlx::AnyPool,
+    platform_worker_role: &str,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    let safe: bool = sqlx::query_scalar(
+        "SELECT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolbypassrls \
+                AND NOT role.rolcreatedb AND NOT role.rolcreaterole \
+                AND role.rolinherit AND NOT role.rolreplication \
+                AND (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                     WHERE membership.member = role.oid) = 1 \
+                AND EXISTS ( \
+                  SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                  JOIN pg_catalog.pg_roles parent ON parent.oid = membership.roleid \
+                  WHERE membership.member = role.oid AND parent.rolname = $2 \
+                    AND NOT membership.admin_option \
+                    AND membership.inherit_option AND membership.set_option) \
+                AND ( \
+                  NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                              WHERE membership.roleid = role.oid) \
+                  OR ( \
+                    (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                     WHERE membership.roleid = role.oid) = 1 \
+                    AND EXISTS ( \
+                      SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                      JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                      WHERE membership.roleid = role.oid \
+                        AND membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper))) \
+         FROM pg_catalog.pg_roles role WHERE role.rolname = $1",
+    )
+    .bind(delivery_worker_role)
+    .bind(platform_worker_role)
+    .fetch_optional(pool)
+    .await
+    .context("inspect durable-delivery worker role posture")?
+    .unwrap_or(false);
+    if !safe {
+        anyhow::bail!(
+            "real-hosted durable-delivery worker role has unsafe attributes or memberships; refusing production startup"
+        );
+    }
+    Ok(())
+}
+
+/// Product-owned durable inbox added after the pinned platform registry.
+/// Until the platform submodule advances, the product boot path must validate
+/// this relation explicitly so a dropped policy cannot evade the otherwise
+/// authoritative hosted catalog assertion.
+async fn validate_real_hosted_session_delivery_posture(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    let posture: Option<HostedSessionDeliveryPosture> = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+                relation_owner.rolname NOT IN ($2, $3), \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                  WHERE policy.polrelid = relation.oid \
+                    AND policy.polname = 'ah_tenant_isolation' \
+                    AND policy.polcmd = '*' AND policy.polpermissive \
+                    AND policy.polroles = '{0}'::oid[] \
+                    AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                        IN (format('org_id::text=%s.current_org_id', $4), \
+                            format('org_id=%s.current_org_id', $4)) \
+                    AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                        IN (format('org_id::text=%s.current_org_id', $4), \
+                            format('org_id=%s.current_org_id', $4))), \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                  WHERE policy.polrelid = relation.oid \
+                    AND policy.polname = 'ah_worker_cross_org' \
+                    AND policy.polcmd = '*' AND policy.polpermissive \
+                    AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
+                    AND COALESCE(pg_get_expr(policy.polqual, policy.polrelid), '') IN ('true', '(true)') \
+                    AND COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '') IN ('true', '(true)')), \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                  WHERE policy.polrelid = relation.oid \
+                    AND policy.polname = 'ah_maintenance_read' \
+                    AND policy.polcmd = 'r' AND policy.polpermissive \
+                    AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+                    AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                        = 'current_setting''ah.maintenance''::text,true=''on''::text'), \
+                (SELECT COUNT(*) = 3 FROM pg_catalog.pg_policy policy \
+                  WHERE policy.polrelid = relation.oid), \
+                has_table_privilege($2, relation.oid, 'SELECT') \
+                  AND has_table_privilege($2, relation.oid, 'INSERT') \
+                  AND has_table_privilege($2, relation.oid, 'UPDATE') \
+                  AND NOT has_table_privilege($2, relation.oid, 'DELETE') \
+                  AND has_table_privilege($3, relation.oid, 'SELECT') \
+                  AND has_table_privilege($3, relation.oid, 'UPDATE') \
+                  AND NOT has_table_privilege($3, relation.oid, 'INSERT') \
+                  AND NOT has_table_privilege($3, relation.oid, 'DELETE') \
+                  AND NOT has_table_privilege($2, relation.oid, 'TRUNCATE') \
+                  AND NOT has_table_privilege($2, relation.oid, 'REFERENCES') \
+                  AND NOT has_table_privilege($2, relation.oid, 'TRIGGER') \
+                  AND NOT has_table_privilege($3, relation.oid, 'TRUNCATE') \
+                  AND NOT has_table_privilege($3, relation.oid, 'REFERENCES') \
+                  AND NOT has_table_privilege($3, relation.oid, 'TRIGGER') \
+                  AND has_table_privilege($5, relation.oid, 'SELECT') \
+                  AND NOT has_table_privilege($5, relation.oid, 'INSERT') \
+                  AND NOT has_table_privilege($5, relation.oid, 'UPDATE') \
+                  AND NOT has_table_privilege($5, relation.oid, 'DELETE') \
+                  AND NOT has_table_privilege($5, relation.oid, 'TRUNCATE') \
+                  AND NOT has_table_privilege($5, relation.oid, 'REFERENCES') \
+                  AND NOT has_table_privilege($5, relation.oid, 'TRIGGER') \
+                  AND NOT has_table_privilege($6, relation.oid, 'SELECT') \
+                  AND NOT has_table_privilege($6, relation.oid, 'INSERT') \
+                  AND NOT has_table_privilege($6, relation.oid, 'UPDATE') \
+                  AND NOT has_table_privilege($6, relation.oid, 'DELETE') \
+                  AND NOT EXISTS ( \
+                    SELECT 1 \
+                    FROM aclexplode(COALESCE( \
+                      relation.relacl, acldefault('r', relation.relowner))) privilege \
+                    WHERE privilege.grantee <> relation.relowner \
+                      AND (privilege.grantee NOT IN ( \
+                             ($2::name)::regrole::oid, \
+                             ($3::name)::regrole::oid, \
+                             ($5::name)::regrole::oid) \
+                           OR privilege.is_grantable)) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+         WHERE namespace.nspname = $1 \
+           AND relation.relname = 'session_delivery_operations' \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind("public")
+    .bind(&names.request)
+    .bind(delivery_worker_role)
+    .bind(&names.sec_schema)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .fetch_optional(pool)
+    .await
+    .context("inspect durable session-delivery hosted posture")?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        tenant_policy,
+        worker_policy,
+        maintenance_policy,
+        exact_policy_set,
+        grants,
+    )) = posture
+    else {
+        anyhow::bail!(
+            "real-hosted durable session-delivery table is absent; refusing production startup"
+        );
+    };
+    if !(rls
+        && forced
+        && owner_safe
+        && tenant_policy
+        && worker_policy
+        && maintenance_policy
+        && exact_policy_set
+        && grants)
+    {
+        anyhow::bail!(
+            "real-hosted durable session-delivery posture is unsafe \
+             (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
+              tenant_policy={tenant_policy}, worker_policy={worker_policy}, \
+              maintenance_policy={maintenance_policy}, \
+              exact_policy_set={exact_policy_set}, grants={grants}); \
+             refusing production startup"
+        );
+    }
+    for source_table in ["session_suggestions", "feedback_requests"] {
+        let source_safe: Option<(bool, bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+            "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+               relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_tenant_isolation' \
+                   AND policy.polcmd = '*' AND policy.polpermissive \
+                   AND policy.polroles = '{0}'::oid[] \
+                   AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                       IN (format('org_id::text=%s.current_org_id', $4), \
+                           format('org_id=%s.current_org_id', $4)) \
+                   AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                       IN (format('org_id::text=%s.current_org_id', $4), \
+                           format('org_id=%s.current_org_id', $4))), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_session_delivery_worker' \
+                   AND policy.polcmd = '*' AND policy.polpermissive \
+                   AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
+                   AND COALESCE(pg_get_expr(policy.polqual, policy.polrelid), '') IN ('true', '(true)') \
+                   AND COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '') IN ('true', '(true)')), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_maintenance_read' \
+                   AND policy.polcmd = 'r' AND policy.polpermissive \
+                   AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+                   AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                       = 'current_setting''ah.maintenance''::text,true=''on''::text'), \
+               (SELECT COUNT(*) = 3 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid), \
+               has_table_privilege($2, relation.oid, 'SELECT') \
+                 AND has_table_privilege($2, relation.oid, 'INSERT') \
+                 AND has_table_privilege($2, relation.oid, 'UPDATE') \
+                 AND has_table_privilege($2, relation.oid, 'DELETE') \
+                 AND has_table_privilege($3, relation.oid, 'SELECT') \
+                 AND has_table_privilege($3, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($3, relation.oid, 'INSERT') \
+                 AND NOT has_table_privilege($3, relation.oid, 'DELETE') \
+                 AND NOT has_table_privilege($2, relation.oid, 'TRUNCATE') \
+                 AND NOT has_table_privilege($2, relation.oid, 'REFERENCES') \
+                 AND NOT has_table_privilege($2, relation.oid, 'TRIGGER') \
+                 AND NOT has_table_privilege($3, relation.oid, 'TRUNCATE') \
+                 AND NOT has_table_privilege($3, relation.oid, 'REFERENCES') \
+                 AND NOT has_table_privilege($3, relation.oid, 'TRIGGER') \
+                 AND has_table_privilege($5, relation.oid, 'SELECT') \
+                 AND NOT has_table_privilege($5, relation.oid, 'INSERT') \
+                 AND NOT has_table_privilege($5, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($5, relation.oid, 'DELETE') \
+                 AND NOT has_table_privilege($6, relation.oid, 'SELECT') \
+                 AND NOT has_table_privilege($6, relation.oid, 'INSERT') \
+                 AND NOT has_table_privilege($6, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($6, relation.oid, 'DELETE') \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM aclexplode(COALESCE( \
+                     relation.relacl, acldefault('r', relation.relowner))) privilege \
+                   WHERE privilege.grantee <> relation.relowner \
+                     AND (privilege.grantee NOT IN ( \
+                            ($2::name)::regrole::oid, \
+                            ($3::name)::regrole::oid, \
+                            ($5::name)::regrole::oid) \
+                          OR privilege.is_grantable)) \
+             FROM pg_catalog.pg_class relation \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+             JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+             WHERE namespace.nspname = 'public' AND relation.relname = $1 \
+               AND relation.relkind IN ('r', 'p')",
+        )
+        .bind(source_table)
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.sec_schema)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("inspect durable delivery source posture for {source_table}"))?;
+        if !matches!(
+            source_safe,
+            Some((true, true, true, true, true, true, true))
+        ) {
+            anyhow::bail!(
+                "real-hosted durable delivery source `{source_table}` lacks exact forced-RLS policies/grants; refusing production startup"
+            );
+        }
+    }
+
+    // Finalizing a suggestion writes its approval audit in the same database
+    // transaction. Keep this authority write-only and specific to the direct
+    // delivery login; the inherited platform worker must not gain it.
+    let audit_safe: Option<AuditTablePosture> = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+           relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+           (SELECT COUNT(*) = 3 FROM pg_catalog.pg_policy policy \
+              WHERE policy.polrelid = relation.oid) \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = 'ah_tenant_isolation' \
+                 AND policy.polcmd = '*' AND policy.polpermissive \
+                 AND policy.polroles = '{0}'::oid[] \
+                 AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                     IN (format('org_id::text=%s.current_org_id', $4), \
+                         format('org_id=%s.current_org_id', $4)) \
+                 AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                     IN (format('org_id::text=%s.current_org_id', $4), \
+                         format('org_id=%s.current_org_id', $4))) \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = 'ah_maintenance_read' \
+                 AND policy.polcmd = 'r' AND policy.polpermissive \
+                 AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+                 AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                     = 'current_setting''ah.maintenance''::text,true=''on''::text' \
+                 AND policy.polwithcheck IS NULL) \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+               WHERE policy.polrelid = relation.oid \
+                 AND policy.polname = 'ah_session_delivery_worker' \
+                 AND policy.polcmd = 'a' AND policy.polpermissive \
+                 AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
+                 AND policy.polqual IS NULL \
+                 AND COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '') \
+                     IN ('true', '(true)')), \
+           has_table_privilege($2, relation.oid, 'SELECT') \
+             AND has_table_privilege($2, relation.oid, 'INSERT') \
+             AND has_table_privilege($2, relation.oid, 'UPDATE') \
+             AND has_table_privilege($2, relation.oid, 'DELETE') \
+             AND NOT has_table_privilege($2, relation.oid, 'TRUNCATE') \
+             AND NOT has_table_privilege($2, relation.oid, 'REFERENCES') \
+             AND NOT has_table_privilege($2, relation.oid, 'TRIGGER') \
+             AND has_table_privilege($5, relation.oid, 'SELECT') \
+             AND NOT has_table_privilege($5, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($5, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($5, relation.oid, 'DELETE') \
+             AND has_table_privilege($3, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($3, relation.oid, 'SELECT') \
+             AND NOT has_table_privilege($3, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($3, relation.oid, 'DELETE') \
+             AND NOT has_table_privilege($3, relation.oid, 'TRUNCATE') \
+             AND NOT has_table_privilege($3, relation.oid, 'REFERENCES') \
+             AND NOT has_table_privilege($3, relation.oid, 'TRIGGER') \
+             AND NOT has_table_privilege($6, relation.oid, 'SELECT') \
+             AND NOT has_table_privilege($6, relation.oid, 'INSERT') \
+             AND NOT has_table_privilege($6, relation.oid, 'UPDATE') \
+             AND NOT has_table_privilege($6, relation.oid, 'DELETE'), \
+           (SELECT COUNT(*) = 6 \
+              FROM aclexplode(COALESCE( \
+                relation.relacl, acldefault('r', relation.relowner))) privilege \
+              WHERE privilege.grantee <> relation.relowner) \
+             AND NOT EXISTS (SELECT 1 \
+               FROM aclexplode(COALESCE( \
+                 relation.relacl, acldefault('r', relation.relowner))) privilege \
+               WHERE privilege.grantee <> relation.relowner \
+                 AND (privilege.grantee NOT IN (($2::name)::regrole::oid, \
+                                                ($3::name)::regrole::oid, \
+                                                ($5::name)::regrole::oid) \
+                      OR privilege.is_grantable)), \
+           COALESCE(has_sequence_privilege( \
+             $2, pg_get_serial_sequence('public.audit_events', 'id'), 'USAGE'), FALSE) \
+             AND COALESCE(has_sequence_privilege( \
+               $2, pg_get_serial_sequence('public.audit_events', 'id'), 'SELECT'), FALSE) \
+             AND NOT COALESCE(has_sequence_privilege( \
+               $2, pg_get_serial_sequence('public.audit_events', 'id'), 'UPDATE'), FALSE) \
+             AND COALESCE(has_sequence_privilege( \
+               $3, pg_get_serial_sequence('public.audit_events', 'id'), 'USAGE'), FALSE) \
+             AND NOT COALESCE(has_sequence_privilege( \
+               $3, pg_get_serial_sequence('public.audit_events', 'id'), 'SELECT'), FALSE) \
+             AND NOT COALESCE(has_sequence_privilege( \
+               $3, pg_get_serial_sequence('public.audit_events', 'id'), 'UPDATE'), FALSE) \
+             AND NOT COALESCE(has_sequence_privilege( \
+               $5, pg_get_serial_sequence('public.audit_events', 'id'), 'USAGE'), FALSE) \
+             AND NOT COALESCE(has_sequence_privilege( \
+               $6, pg_get_serial_sequence('public.audit_events', 'id'), 'USAGE'), FALSE), \
+           (SELECT COUNT(*) = 3 \
+              FROM pg_catalog.pg_class sequence \
+              CROSS JOIN LATERAL aclexplode(COALESCE( \
+                sequence.relacl, acldefault('S', sequence.relowner))) privilege \
+              WHERE sequence.oid = pg_get_serial_sequence( \
+                      'public.audit_events', 'id')::regclass \
+                AND privilege.grantee <> sequence.relowner) \
+             AND NOT EXISTS (SELECT 1 \
+               FROM pg_catalog.pg_class sequence \
+               CROSS JOIN LATERAL aclexplode(COALESCE( \
+                 sequence.relacl, acldefault('S', sequence.relowner))) privilege \
+               WHERE sequence.oid = pg_get_serial_sequence( \
+                       'public.audit_events', 'id')::regclass \
+                 AND privilege.grantee <> sequence.relowner \
+                 AND (privilege.grantee NOT IN (($2::name)::regrole::oid, \
+                                                ($3::name)::regrole::oid) \
+                      OR privilege.is_grantable)) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+         WHERE namespace.nspname = $1 AND relation.relname = 'audit_events' \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind("public")
+    .bind(&names.request)
+    .bind(delivery_worker_role)
+    .bind(&names.sec_schema)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .fetch_optional(pool)
+    .await
+    .context("inspect durable suggestion-audit worker posture")?;
+    if !matches!(
+        audit_safe,
+        Some((true, true, true, true, true, true, true, true))
+    ) {
+        anyhow::bail!(
+            "real-hosted durable suggestion-audit relation lacks exact write-only worker authority; refusing production startup"
+        );
+    }
+    Ok(())
+}
 
 /// Prove that the prepared worker catalog grants an explicit, auditable
 /// cross-org path for the tenant-global loops ported in this slice.
@@ -504,6 +963,23 @@ impl DefaultServerDependencies {
             };
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
+        if real_hosted {
+            let names = config
+                .hosted_pg_names
+                .clone()
+                .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let delivery_worker_role =
+                ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+                    .context("derive hosted durable-delivery worker role")?;
+            validate_real_hosted_delivery_worker_role(
+                db.pool(),
+                &names.worker,
+                &delivery_worker_role,
+            )
+            .await?;
+            validate_real_hosted_session_delivery_posture(db.pool(), &names, &delivery_worker_role)
+                .await?;
+        }
         let background_db = if real_hosted {
             let worker_url = config.platform.worker_database_url.as_deref().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -517,10 +993,15 @@ impl DefaultServerDependencies {
                 .hosted_pg_names
                 .clone()
                 .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let delivery_worker_role =
+                ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+                    .context("derive hosted durable-delivery worker role")?;
+            let mut delivery_names = names.clone();
+            delivery_names.worker = delivery_worker_role.clone();
             let principal = ah_platform_api::security::assert_connected_principal_safe_in(
                 worker.pool(),
-                &names,
-                &names.worker,
+                &delivery_names,
+                &delivery_worker_role,
             )
             .await
             .context("inspect real-hosted worker database principal")?;
@@ -714,6 +1195,54 @@ impl DefaultServerDependencies {
             Arc::clone(&session_store)
         };
 
+        // Recover the DB -> AHR/cache projection checkpoint before accepting
+        // new delivery work. Transport is never repeated: only operations that
+        // already committed `delivered` are replayed here.
+        let recovery_store: Arc<dyn SessionStore> = background_session_store.clone();
+        let recovered_delivery_projections =
+            crate::session_delivery::recover_unprojected_delivery_history(&recovery_store)
+                .await
+                .context("recover durable session delivery projections")?;
+        if recovered_delivery_projections > 0 {
+            tracing::info!(
+                recovered_delivery_projections,
+                "Recovered durable session delivery projections"
+            );
+        }
+        if start_executor {
+            // A projection can fail after the SQL finalization commit while the
+            // server keeps running (for example, a temporarily unavailable
+            // recordings path). Startup replay alone would leave AHR-only
+            // deployments without visible history until the next restart.
+            // Retry only DB-terminal `delivered` rows; this worker never calls
+            // transport and the SQL cursor makes every projection idempotent.
+            let projection_store = Arc::clone(&recovery_store);
+            let projection_recovery = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    match crate::session_delivery::recover_unprojected_delivery_history(
+                        &projection_store,
+                    )
+                    .await
+                    {
+                        Ok(0) => {}
+                        Ok(recovered) => tracing::info!(
+                            recovered_delivery_projections = recovered,
+                            "Recovered durable session delivery projections after startup"
+                        ),
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "Durable session delivery projection recovery will retry"
+                        ),
+                    }
+                }
+            });
+            background_abort_handles.push(projection_recovery.abort_handle());
+        }
+
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
@@ -739,7 +1268,7 @@ impl DefaultServerDependencies {
         // For now, use the baked-in default catalog; once remote discovery is wired,
         // this can be constructed from configuration.
         let agent_catalog = Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog());
-        let agentfs_snapshots = Arc::new(AgentFsSnapshotService::for_config(&config)?);
+        let agentharborfs_snapshots = Arc::new(AgentHarborFsSnapshotService::for_config(&config)?);
 
         // Build the bot-manager primitives (master KEK, per-tenant DEK
         // manager, and the DB-backed channel store).
@@ -909,7 +1438,7 @@ impl DefaultServerDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,
-            agentfs_snapshots,
+            agentharborfs_snapshots,
             task_controller,
             agent_catalog,
             mock_control_state: None,

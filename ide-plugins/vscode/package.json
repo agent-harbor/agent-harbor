@@ -38,7 +38,7 @@
     "onCommand:agentHarbor.openDocumentation",
     "onCommand:agentHarbor.uri.open",
     "onCommand:agentHarbor.sidebar.focus",
-    "onFileSystem:agentfs",
+    "onFileSystem:agentharborfs",
     "onView:agentHarbor.sidebar"
   ],
   "main": "./dist/extension.js",
@@ -174,7 +174,7 @@
             "single-window-live-retarget"
           ],
           "scope": "machine-overridable",
-          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders. `protocol-branch-workspace` keeps one window rooted at `agentfs://branches/<id>/`. `single-window-live-retarget` is deprecated and aliases to `protocol-branch-workspace`."
+          "markdownDescription": "Workspace coupling mode. `window-per-task` opens or focuses a task-specific VS Code window. `multi-root-worktrees` keeps one VS Code window and adds focused task branches as workspace folders. `protocol-branch-workspace` keeps one window rooted at `agentharborfs://branches/<id>/`. `single-window-live-retarget` is deprecated and aliases to `protocol-branch-workspace`."
         },
         "agentHarbor.sidebar.surface": {
           "type": "string",
@@ -276,7 +276,7 @@
   "capabilities": {
     "virtualWorkspaces": {
       "supported": "limited",
-      "description": "Agent Harbor supports editing BranchFS resources in agentfs:// virtual workspaces. Commands that require local disk paths, terminals, debugger launches, and disk-only extensions may be unavailable; use Open real branch path when a daemon mount is available."
+      "description": "Agent Harbor supports editing BranchFS resources in agentharborfs:// virtual workspaces. Commands that require local disk paths, terminals, debugger launches, and disk-only extensions may be unavailable; use Open real branch path when a daemon mount is available."
     }
   },
   "dependencies": {

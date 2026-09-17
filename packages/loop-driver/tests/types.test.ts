@@ -26,7 +26,7 @@ describe('LoopConfigSchema', () => {
     expect(result.model).toBeUndefined();
     expect(result.workingCopyMode).toBe('in_place');
     expect(result.maxIterations).toBe(10);
-    expect(result.sessionTimeoutMs).toBe(600000);
+    expect(result.sessionTimeoutMs).toBeUndefined();
     expect(result.parallelReviews).toBe(false);
   });
 
@@ -57,6 +57,21 @@ describe('LoopConfigSchema', () => {
     expect(result.parallelReviews).toBe(true);
     expect(result.statusFilePath).toBe('/path/to/status.org');
     expect(result.forceStrategy).toBe('PLANNING');
+  });
+
+  it('accepts the operator session timeout as a bounded positive integer', () => {
+    const base = {
+      apiBaseUrl: 'http://localhost:8080/api/v1',
+      workspace: '/path/to/workspace',
+      prompt: 'Test prompt',
+    };
+
+    expect(LoopConfigSchema.parse({ ...base, sessionTimeoutMs: 2_147_483_647 })).toMatchObject({
+      sessionTimeoutMs: 2_147_483_647,
+    });
+    for (const sessionTimeoutMs of [0, -1, 1.5, 2_147_483_648]) {
+      expect(() => LoopConfigSchema.parse({ ...base, sessionTimeoutMs })).toThrow();
+    }
   });
 
   it('rejects invalid API URL', () => {

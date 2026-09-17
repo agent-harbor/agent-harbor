@@ -209,7 +209,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer.c"))
-        .arg(csrc.join("agentfs_fs_client.c"))
+        .arg(csrc.join("agentharborfs_fs_client.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
         .output();

@@ -32,8 +32,8 @@ import type {
   MintShareResponse,
   ShareListResponse,
   SessionParticipantsResponse,
-  CreateAgentFsShareRequest,
-  CreateAgentFsShareResponse,
+  CreateAgentHarborFsShareRequest,
+  CreateAgentHarborFsShareResponse,
 } from '@agent-harbor/rest-client';
 
 const SESSION_ID = '01J0SESSIONSHARINGM7XXXXXXX';
@@ -74,7 +74,7 @@ function mockClient(initial?: {
   revokeShare: ReturnType<typeof vi.fn>;
   removeParticipant: ReturnType<typeof vi.fn>;
   downgradeParticipant: ReturnType<typeof vi.fn>;
-  createAgentFsShare: ReturnType<typeof vi.fn>;
+  createAgentHarborFsShare: ReturnType<typeof vi.fn>;
 } {
   let shares: ShareGrant[] = [...(initial?.shares ?? [])];
   let participants: RosterEntry[] = [...(initial?.participants ?? [])];
@@ -135,8 +135,8 @@ function mockClient(initial?: {
 
   // The branch/snapshot (code-state) share mints an `agent-harbor://fs/...` URL
   // — a distinct link from the `/s/<id>` session permalink.
-  const createAgentFsShare = vi.fn(
-    async (request: CreateAgentFsShareRequest): Promise<CreateAgentFsShareResponse> => {
+  const createAgentHarborFsShare = vi.fn(
+    async (request: CreateAgentHarborFsShareRequest): Promise<CreateAgentHarborFsShareResponse> => {
       branchMintCount += 1;
       const tokenId = `fs-token-${branchMintCount}`;
       const token = `fs-share-token-${branchMintCount}`;
@@ -156,7 +156,7 @@ function mockClient(initial?: {
     revokeShare,
     removeParticipant,
     downgradeParticipant,
-    createAgentFsShare,
+    createAgentHarborFsShare,
     listShares: vi.fn(async (): Promise<ShareListResponse> => ({ shares })),
     listParticipants: vi.fn(
       async (): Promise<SessionParticipantsResponse> => ({
@@ -326,7 +326,7 @@ describe('ShareControl (Session-Sharing M7)', () => {
   // code / branch" as two distinct entries. Each mints and copies independently:
   // the session entry mints a `/s/<id>` permalink via `POST /sessions/{id}/shares`;
   // the branch entry mints an `agent-harbor://fs/...` URL via `POST
-  // /api/v1/agentfs/share`. The two links are different.
+  // /api/v1/agentharborfs/share`. The two links are different.
   it('test_share_menu_lists_session_and_branch_entries', async () => {
     const client = mockClient();
     const clipboard: string[] = [];
@@ -360,16 +360,16 @@ describe('ShareControl (Session-Sharing M7)', () => {
     const sessionLink = clipboard[0]!;
     expect(sessionLink).toContain(`/s/${SESSION_ID}?st=`);
     // The branch endpoint was NOT hit by the session action.
-    expect(client.createAgentFsShare).not.toHaveBeenCalled();
+    expect(client.createAgentHarborFsShare).not.toHaveBeenCalled();
 
     // Switch to the branch entry and mint the code/branch link independently.
     await fireEvent.click(branchEntry);
     await waitFor(() => expect(screen.getByTestId('share-branch-panel')).toBeTruthy());
 
     await fireEvent.click(screen.getByTestId('share-branch-copy-link'));
-    await waitFor(() => expect(client.createAgentFsShare).toHaveBeenCalledTimes(1));
-    // It targets the branch identifier via the AgentFS share endpoint.
-    const branchRequest = client.createAgentFsShare.mock.calls[0]![0];
+    await waitFor(() => expect(client.createAgentHarborFsShare).toHaveBeenCalledTimes(1));
+    // It targets the branch identifier via the AgentHarborFS share endpoint.
+    const branchRequest = client.createAgentHarborFsShare.mock.calls[0]![0];
     expect(branchRequest.identifier).toBe('branch-xyz-123');
     expect(branchRequest.scope).toBe('branch');
 
@@ -384,7 +384,7 @@ describe('ShareControl (Session-Sharing M7)', () => {
     expect(client.mintShare).toHaveBeenCalledTimes(1);
   });
 
-  it('disables the branch entry when the session exposes no AgentFS branch or snapshot', async () => {
+  it('disables the branch entry when the session exposes no AgentHarborFS branch or snapshot', async () => {
     const client = mockClient();
     render(() => (
       <ShareControl

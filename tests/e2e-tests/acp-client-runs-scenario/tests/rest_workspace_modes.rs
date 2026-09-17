@@ -5,7 +5,7 @@
 //!
 //! This module tests all workspace isolation modes via REST API:
 //! - Git worktree mode
-//! - OverlayFS mode (via AgentFS daemon)
+//! - OverlayFS mode (via AgentHarborFS daemon)
 //! - ZFS/Btrfs snapshot modes
 //! - Devcontainer mode
 //!
@@ -28,7 +28,7 @@
 //! |---------------|--------------------------------|-------------------------------------|
 //! | InPlace       | None                            | -                                   |
 //! | GitWorktree   | Git repository                  | git init                            |
-//! | OverlayFS     | AgentFS daemon                  | just start-ah-fs-snapshots-daemon   |
+//! | OverlayFS     | AgentHarborFS daemon                  | just start-ah-fs-snapshots-daemon   |
 //! | ZFS           | ZFS test pool                   | just create-test-filesystems        |
 //! | Btrfs         | Btrfs test filesystem           | just create-test-filesystems        |
 //! | Devcontainer  | Docker/Podman available         | Install container runtime           |
@@ -142,7 +142,7 @@ fn init_git_repo(path: &Path) -> Result<()> {
 
 /// Return an overlay working-copy mode available to the REST harness.
 ///
-/// Generic `overlay` maps to the AgentFS daemon transport. On modern macOS
+/// Generic `overlay` maps to the AgentHarborFS daemon transport. On modern macOS
 /// package runs may only have FSKit available, so tests that validate REST
 /// overlay wiring must use the explicit transport-specific mode.
 fn available_rest_overlay_mode() -> Option<&'static str> {
@@ -428,11 +428,11 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 
 /// Test REST copy-on-write overlay workspace mode.
 ///
-/// This mode uses the best available AgentFS or native filesystem transport to
+/// This mode uses the best available AgentHarborFS or native filesystem transport to
 /// provide copy-on-write isolation.
 ///
 /// # Requirements
-/// - At least one ready CoW transport (AgentFS, FSKit, interpose, ZFS, or Btrfs)
+/// - At least one ready CoW transport (AgentHarborFS, FSKit, interpose, ZFS, or Btrfs)
 ///
 /// For comprehensive overlay isolation testing via REST API, see:
 /// `sandboxed_matrix_fs_isolation.rs::test_overlay_isolation_via_rest_api`
@@ -440,13 +440,13 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires AgentFS overlay (Linux/macOS)");
+        ci_skip_tracker::skip!("Requires AgentHarborFS overlay (Linux/macOS)");
     }
 
     // Fail fast if no overlay transport is available
     let overlay_mode = available_rest_overlay_mode().unwrap_or_else(|| {
         panic!(
-            "REST overlay mode not available. Start AgentFS (`just start-ah-fs-snapshots-daemon`) \
+            "REST overlay mode not available. Start AgentHarborFS (`just start-ah-fs-snapshots-daemon`) \
              or enable a supported native overlay transport, then re-run the tests."
         )
     });
@@ -697,7 +697,7 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     // unprivileged auto-spawned daemon (dropped by the overlay-test bootstrap)
     // here, since Btrfs subvolume snapshot needs CAP_SYS_ADMIN which an
     // auto-spawned daemon cannot reach without passwordless `sudo`.
-    let Some(daemon_socket) = acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_socket_path() else {
+    let Some(daemon_socket) = acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentharborfs_daemon_socket_path() else {
         skip!(
             "ah-fs-snapshots-daemon not running with privileges - run 'just start-ah-fs-snapshots-daemon' to start it"
         );

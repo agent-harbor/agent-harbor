@@ -1,197 +1,51 @@
-// Copyright 2025 Schelling Point Labs Inc
+// Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Test orchestrator for cgroup enforcement E2E tests
-//! This program launches the sandbox with abusive processes and verifies
-//! that cgroup limits are actually enforced.
+//! Platform dispatch for the strict cgroup enforcement E2E orchestrator.
+//!
+//! The orchestrator drives `systemd-run --user --scope`, inspects
+//! `/sys/fs/cgroup`, owns a `setsid(2)` process boundary and reads POSIX signal
+//! exit statuses — all Unix-only. The implementation therefore lives in
+//! `test_orchestrator_unix.rs` behind `#[cfg(unix)]` (the `#[cfg]` + `#[path]`
+//! module idiom already used at `crates/ah-recorder/src/lib.rs:22`), while
+//! `main` stays unconditional so the `[[bin]]` target links on every host the
+//! repo-wide Clippy hook runs on (`.pre-commit-config.yaml:177` lints
+//! `--workspace`).
+//!
+//! The gate is `unix` rather than `target_os = "linux"` on purpose: macOS
+//! compiles this code today, and the *runtime* Linux requirement is already
+//! enforced by `run()`, which refuses with "cgroup enforcement E2E is
+//! Linux-only". Narrowing the compile-time gate would silently drop ~1000
+//! lines out of the macOS lint run.
+//!
+//! The non-Unix arm fails loudly. It must never exit 0: `enforcement_e2e.rs`
+//! treats this process's exit status as the verdict for the whole E2E, so a
+//! silently-successful stub would report enforcement that was never observed.
 
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn};
+use std::process::ExitCode;
 
-#[derive(Debug)]
-enum TestType {
-    ForkBomb,
-    MemoryHog,
-    CpuBurner,
-}
+// `eprintln!` is disallowed repo-wide (`specs/Public/Logging-Guidelines.md`);
+// the direct-to-stderr form is what the Unix body already uses.
+#[cfg(not(unix))]
+use std::io::Write as _;
 
-impl TestType {
-    fn binary_name(&self) -> &'static str {
-        match self {
-            TestType::ForkBomb => "fork_bomb",
-            TestType::MemoryHog => "memory_hog",
-            TestType::CpuBurner => "cpu_burner",
-        }
+#[cfg(unix)]
+#[path = "test_orchestrator_unix.rs"]
+mod implementation;
+
+fn main() -> ExitCode {
+    #[cfg(unix)]
+    {
+        implementation::run_all_cases()
     }
-
-    fn description(&self) -> &'static str {
-        match self {
-            TestType::ForkBomb => "fork bomb (PID limit test)",
-            TestType::MemoryHog => "memory hog (OOM kill test)",
-            TestType::CpuBurner => "CPU burner (throttling test)",
-        }
-    }
-
-    fn timeout(&self) -> Duration {
-        match self {
-            TestType::ForkBomb => Duration::from_secs(10),
-            TestType::MemoryHog => Duration::from_secs(15),
-            TestType::CpuBurner => Duration::from_secs(5), // Shorter for CPU test
-        }
-    }
-}
-
-fn run_enforcement_test(
-    test_type: TestType,
-    sbx_helper_path: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    info!(
-        test = test_type.description(),
-        binary = test_type.binary_name(),
-        timeout_secs = test_type.timeout().as_secs_f64(),
-        "starting enforcement test"
-    );
-
-    let start_time = Instant::now();
-
-    // Build the full path to the test binary. It is built alongside
-    // sbx-helper in `<target>/debug`, so resolve it from that directory
-    // instead of a CWD-relative `./target/debug` path (which breaks when
-    // CARGO_TARGET_DIR relocates the build output).
-    let binary_path = sbx_helper_path
-        .parent()
-        .map(|dir| dir.join(test_type.binary_name()))
-        .unwrap_or_else(|| std::path::PathBuf::from(test_type.binary_name()));
-    let binary_path = binary_path.to_string_lossy().to_string();
-
-    // Build the command to run sbx-helper with the test binary
-    let mut cmd = Command::new(sbx_helper_path);
-    cmd.arg("--debug") // Enable debug logging
-        .arg(&binary_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    debug!(?cmd, "constructed sandbox command");
-
-    match cmd.spawn() {
-        Ok(mut child) => {
-            info!(pid = child.id(), "sandbox process started");
-
-            // Monitor the process
-            let timeout = test_type.timeout();
-            let mut last_check = Instant::now();
-
-            loop {
-                // Check if process is still running
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let elapsed = start_time.elapsed();
-                        info!(
-                            elapsed_secs = elapsed.as_secs_f64(),
-                            exit_code = status.code().unwrap_or(-1),
-                            "process completed"
-                        );
-
-                        if status.success() {
-                            info!("test passed - process completed normally");
-                        } else {
-                            warn!(
-                                "test unclear - process exited with error (may indicate limits enforced)"
-                            );
-                        }
-                        return Ok(());
-                    }
-                    Ok(None) => {
-                        // Process still running, check timeout
-                        if start_time.elapsed() > timeout {
-                            warn!(
-                                timeout_secs = timeout.as_secs_f64(),
-                                "process timeout reached - terminating"
-                            );
-                            let _ = child.kill();
-                            info!("test passed - process was contained (did not run indefinitely)");
-                            return Ok(());
-                        }
-
-                        // Periodic monitoring
-                        if last_check.elapsed() > Duration::from_secs(1) {
-                            debug!(
-                                elapsed_secs = start_time.elapsed().as_secs_f64(),
-                                "process still running"
-                            );
-                            last_check = Instant::now();
-                        }
-
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(e) => {
-                        error!(error = %e, "error checking process status");
-                        return Err(e.into());
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            error!(error = %e, "failed to start sandbox process");
-            Err(e.into())
-        }
-    }
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize tracing once; ignore re-init errors silently.
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = tracing_subscriber::fmt::try_init();
-    });
-
-    info!("cgroup enforcement test orchestrator starting");
-
-    // Get the directory where this executable is located. This orchestrator is
-    // built into `<target>/debug`, so its sibling binaries (sbx-helper and the
-    // per-test binaries) live in the same directory regardless of where
-    // CARGO_TARGET_DIR relocates the build output.
-    let exe_path = std::env::current_exe()?;
-    let exe_dir = exe_path.parent().unwrap_or(exe_path.as_path()).to_path_buf();
-
-    let sbx_helper_path = exe_dir.join("sbx-helper");
-
-    // Check if sbx-helper exists
-    if !sbx_helper_path.exists() {
-        error!(path = ?sbx_helper_path, "sbx-helper binary not found");
-        warn!("build it first with: cargo build --bin sbx-helper");
-        std::process::exit(1);
-    }
-
-    info!(path = ?sbx_helper_path, "found sbx-helper binary");
-
-    // Run tests
-    let tests = vec![TestType::ForkBomb, TestType::MemoryHog, TestType::CpuBurner];
-
-    let mut passed = 0;
-    let mut failed = 0;
-
-    for test in tests {
-        match run_enforcement_test(test, &sbx_helper_path) {
-            Ok(()) => {
-                passed += 1;
-            }
-            Err(e) => {
-                error!(error = %e, "test failed");
-                failed += 1;
-            }
-        }
-    }
-
-    info!(passed, failed, "test results summary");
-
-    if failed == 0 {
-        info!("all tests passed");
-        std::process::exit(0);
-    } else {
-        error!("some tests failed");
-        std::process::exit(1);
+    #[cfg(not(unix))]
+    {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "test_orchestrator (cgroup-enforcement-tests) is Unix-only: cgroup v2 \
+             delegation, systemd transient scopes and setsid(2) process \
+             boundaries do not exist on this target"
+        );
+        ExitCode::FAILURE
     }
 }

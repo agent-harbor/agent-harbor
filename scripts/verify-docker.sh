@@ -114,10 +114,11 @@ run_webui_smoke() {
   local net_args="$1"
   local rest_host="$2"
   local url="$3"
+  local rest_port="${4:-3000}"
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086 # net_args is intentionally word-split
-  if ! docker run -d --rm --name "${CONTAINER_NAME}" ${net_args} \
-    "${IMAGE}" server start --no-access-point-loop --rest-host "${rest_host}" --rest-port 3000 \
+  if ! docker run -d --name "${CONTAINER_NAME}" ${net_args} \
+    "${IMAGE}" server start --no-access-point-loop --rest-host "${rest_host}" --rest-port "${rest_port}" \
     >/dev/null 2>"${CONTAINER_NAME}.runerr"; then
     echo "      docker run failed (${net_args}):" >&2
     sed 's/^/        /' "${CONTAINER_NAME}.runerr" >&2 || true
@@ -140,6 +141,7 @@ run_webui_smoke() {
     sleep 2
   done
   docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   echo "${code}"
   [[ "${code}" == "200" ]]
 }
@@ -153,7 +155,8 @@ run_webui_smoke() {
 #      iptables/nftables NAT-chain state (which previously broke it on the
 #      nftables CI runners).
 echo "      Waiting for webui server to start..."
-HTTP_CODE=$(run_webui_smoke "--network host" "127.0.0.1" "http://127.0.0.1:3000/") && SMOKE_OK=1 || SMOKE_OK=0
+TEST_PORT="${AH_DOCKER_VERIFY_PORT:-$((18000 + RANDOM % 30000))}"
+HTTP_CODE=$(run_webui_smoke "--network host" "127.0.0.1" "http://127.0.0.1:${TEST_PORT}/" "${TEST_PORT}") && SMOKE_OK=1 || SMOKE_OK=0
 
 if [[ "${SMOKE_OK}" == "1" ]]; then
   echo "      PASSED: ah webui serves content (HTTP 200)."

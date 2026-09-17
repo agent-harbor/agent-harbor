@@ -2,16 +2,16 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Minimal reproducer for the AgentFS-FUSE HostFs + passthrough
+# Minimal reproducer for the AgentHarborFS-FUSE HostFs + passthrough
 # cross-process EIO race documented in
 # `docs/contributors/how-to-debug-fuse-passthrough.md`.
 #
-# Same workload as `crates/agentfs-fuse-host/tests/daemon_passthrough_tests.rs`
+# Same workload as `crates/agentharborfs-fuse-host/tests/daemon_passthrough_tests.rs`
 # but driven from shell so each `cat` can be wrapped in `strace` for
 # kernel-side debugging.
 #
 # Prerequisites:
-#   1. AgentFS snapshots daemon running with passthrough enabled:
+#   1. AgentHarborFS snapshots daemon running with passthrough enabled:
 #        touch /tmp/ah-fuse-enable-passthrough
 #        sudo scripts/stop-ah-fs-snapshots-daemon.sh
 #        sudo scripts/start-ah-fs-snapshots-daemon.sh

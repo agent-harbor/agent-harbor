@@ -9,7 +9,7 @@
 //! opens the link and steers the agent through the M0 attributed-delivery path
 //! (`Session::deliver_as`), and the co-driver's message reaches the live agent
 //! framed `[from: Bob (guest)]` and is recorded. Only the live-delivery backend
-//! (the recorder-socket `TaskController`) is a recording test double so the test
+//! (the structured-prompt `TaskController`) is a recording test double so the test
 //! can observe that a co-driver message actually reaches the agent path.
 //!
 //! Verifies:
@@ -51,7 +51,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{Extension, Json};
 use serde_json::Value;
 
-/// A recording live-delivery backend: captures every `inject_message` per
+/// A recording live-delivery backend: captures every structured prompt per
 /// session id so the test can prove a co-driver message actually reached the
 /// agent-delivery path, and in what order.
 #[derive(Default)]
@@ -73,7 +73,14 @@ impl TaskController for RecordingController {
     async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected
             .lock()
             .unwrap()

@@ -25,7 +25,7 @@ use ah_running_agent::mock::MockRunningAgent;
 use ah_running_agent::{
     AgentInput, Participant, ParticipantKind, ParticipantState, ParticipantTrust, RunningAgent,
     RunningAgentResult, Session, SessionDeliverer, SessionDeliveryOutcome, SessionInbox,
-    SessionLifecycleSink, SessionResumer, SharedRunningAgent,
+    SessionLifecycleSink, SessionLiveness, SessionResumer, SharedRunningAgent,
 };
 
 #[derive(Default)]
@@ -45,12 +45,18 @@ impl RecordingInbox {
     }
 }
 
+#[async_trait]
 impl SessionInbox for RecordingInbox {
-    fn enqueue(&self, session_id: &str, message: &str) {
+    async fn enqueue(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> RunningAgentResult<Option<SessionLiveness>> {
         self.messages
             .lock()
             .unwrap()
             .push((session_id.to_string(), message.to_string()));
+        Ok(None)
     }
 }
 

@@ -15,7 +15,7 @@ name = "ah"
 path = "src/main.rs"
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_get_final_path_returns_original`
 # to pin the M3.6 `GetFinalPathNameByHandleW` rewrite end-to-end.
 # The integration test launches this binary INSIDE the `ah agent
@@ -26,7 +26,7 @@ name = "get_final_path_probe"
 path = "src/bin/get_final_path_probe.rs"
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts`
 # to pin the M3.7 `NtQueryDirectoryFile` overlay-aware enumeration
 # end-to-end.  Opens a workspace directory via `NtCreateFile(
@@ -39,7 +39,7 @@ name = "nt_query_dir_probe"
 path = "src/bin/nt_query_dir_probe.rs"
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_deferred_delete_on_close`
 # to pin the M3.9 deferred-delete-on-close timing semantics
 # end-to-end.  Opens a file, duplicates the HANDLE, marks
@@ -53,13 +53,13 @@ name = "deferred_delete_probe"
 path = "src/bin/deferred_delete_probe.rs"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+signal-hook = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-agentfs = { workspace = true }
+agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
-signal-hook = "0.3"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 aes = "0.8"
@@ -117,10 +117,16 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_RemoteDesktop",
   "Win32_System_Threading",
   "Win32_UI_Shell",
+  # T4 ("Interpose zero-overhead",
+  # `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15) requires
+  # the probe to exercise the *mmap* leg of open→write→read→mmap.  On
+  # Windows that is `CreateFileMappingW` + `MapViewOfFile`, which live in
+  # `Win32_System_Memory`.  See `src/bin/t4_zero_overhead_probe.rs`.
+  "Win32_System_Memory",
 ] }
 
 # Windows-only test helper used by
-# `crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs::
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
 # to pin the M3.10 cross-process DuplicateHandle tracking.  The
 # parent process opens a workspace file, marks it delete-on-close,
@@ -130,6 +136,17 @@ windows-sys = { version = "0.60", features = [
 [[bin]]
 name = "cross_proc_dup_probe"
 path = "src/bin/cross_proc_dup_probe.rs"
+
+# Windows-only test helper implementing the T4 "Interpose zero-overhead"
+# acceptance workload from
+# `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —
+# "Under shim, open→write→read→mmap large file; assert no adapter
+# read/write callbacks; contents correct."  Run inside an
+# `ah agent sandbox --fs-snapshots agentharborfs-interpose` child by
+# `e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks`.
+[[bin]]
+name = "t4_zero_overhead_probe"
+path = "src/bin/t4_zero_overhead_probe.rs"
 
 # Rename test target so the produced .exe filename does not contain
 # `installed` — Windows' loader applies an installer-detection UAC
@@ -163,19 +180,19 @@ path = "tests/milestone_lint_installed_version_activation_docs.rs"
 # All snapshot providers enabled by default. Runtime availability checks
 # determine which providers can actually be used on each platform:
 # - git: all platforms
-# - agentfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
+# - agentharborfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
 default = ["zfs", "btrfs", "embeddings"]
 zfs = ["ah-fs-snapshots/zfs", "ah-snapshot-service/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
-# Opt-in AgentFS lazy import-mounts over FUSE. OFF by default: on macOS this pulls
+# Opt-in AgentHarborFS lazy import-mounts over FUSE. OFF by default: on macOS this pulls
 # `fuser`, which hard-links macFUSE (libfuse.2.dylib) — unshippable in the
-# hardened-runtime app (see ah-rest-server's `agentfs-import-fuse`). Enable for dev
-# builds that need macOS FUSE import mounts: `cargo build -p ah-cli --features agentfs-import-fuse`.
+# hardened-runtime app (see ah-rest-server's `agentharborfs-import-fuse`). Enable for dev
+# builds that need macOS FUSE import mounts: `cargo build -p ah-cli --features agentharborfs-import-fuse`.
 # On Linux `fuser` is always linked regardless of this feature.
-agentfs-import-fuse = ["ah-rest-server/agentfs-import-fuse"]
+agentharborfs-import-fuse = ["ah-rest-server/agentharborfs-import-fuse"]
 test-support = []
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
@@ -230,9 +247,9 @@ agent-client-protocol = { workspace = true }
 ah-browser-detect = { workspace = true }
 rookie = { workspace = true }
 
-# AgentFS dependencies
-agentfs-core = { workspace = true }
-agentfs-proto = { workspace = true }
+# AgentHarborFS dependencies
+agentharborfs-core = { workspace = true }
+agentharborfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
@@ -259,6 +276,9 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-daemon = { workspace = true }
 ah-devcontainer = { workspace = true }
+# Fleet Connect M0: `ah login --device-name` defaults to the hostname via
+# `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
+ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
 ah-enroll-config = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
@@ -365,7 +385,7 @@ dunce = "1.0"
 # session keystore under the isolated home.
 keyring-core = "1.0"
 
-# SSZ serialization (matching agentfs-proto)
+# SSZ serialization (matching agentharborfs-proto)
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 fs2 = { workspace = true }
@@ -374,7 +394,15 @@ gethostname = { workspace = true }
 glob = { workspace = true }
 nucleo-matcher = "0.3"
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
-orgize = "0.10.0-alpha.10"
+# Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
+# implementation and its go/no-go rests on a property of this build: `to_org()`
+# is `self.green.to_string()`, so byte-identical round-trip falls out of rowan's
+# green tree rather than from serializer code anyone maintains. A caret
+# requirement (`"0.10.0-alpha.10"`) admits any later `0.10.x`, and the upstream
+# is dormant and permanently pre-release — so a version bump is exactly where
+# that property would silently change. `specs/Public/orgq.milestones.org` names
+# pinning as the mitigation for that risk; this is the pin.
+orgize = "=0.10.0-alpha.10"
 quinn = { workspace = true }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.
@@ -463,13 +491,16 @@ dockerfile-parser = { workspace = true }
 # `dunce` (used by tests to compute the expected repo path spelling, avoiding
 # the Windows \\?\ extended-length prefix) now lives in [dependencies], which
 # test targets inherit — see the comment there.
-# T15.3 Schema validation tests - agentfs-proto already in main dependencies
+# T15.3 Schema validation tests - agentharborfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
 futures-core = "0.3"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client"] }
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+] }
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
@@ -493,7 +524,7 @@ tui-testing = { workspace = true }
 x509-parser = "0.16"
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
-# `FsSnapshotsType::AgentfsFuse` that only matters for downstream re-export
+# `FsSnapshotsType::AgentHarborFsFuse` that only matters for downstream re-export
 # users; the ah-cli build itself does not toggle this feature, so register it
 # here to keep `unexpected_cfgs` (a check-cfg lint) quiet without weakening
 # the rest of the workspace's lint posture.

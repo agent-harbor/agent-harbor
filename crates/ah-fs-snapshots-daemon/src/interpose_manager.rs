@@ -21,12 +21,12 @@ mod platform {
         terminate_and_reap,
     };
     use crate::types::{
-        AgentfsFuseState, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-        AgentfsInterposeStatusData,
+        AgentHarborFsFuseState, AgentHarborFsInterposeMountHints,
+        AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData,
     };
 
-    const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentfs-interpose";
-    const DEFAULT_DAEMON_BIN: &str = "agentfs-daemon";
+    const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentharborfs-interpose";
+    const DEFAULT_DAEMON_BIN: &str = "agentharborfs-daemon";
     const DEFAULT_TIMEOUT_MS: u32 = 5_000;
     const BACKOFF_MIN: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -38,7 +38,7 @@ mod platform {
     pub enum InterposeError {
         #[error("failed to prepare runtime: {0}")]
         Runtime(String),
-        #[error("failed to spawn agentfs-daemon: {0}")]
+        #[error("failed to spawn agentharborfs-daemon: {0}")]
         Spawn(String),
         #[error("daemon did not become ready within {0:?}")]
         ReadyTimeout(Duration),
@@ -54,7 +54,7 @@ mod platform {
         }
     }
 
-    pub struct AgentfsInterposeManager {
+    pub struct AgentHarborFsInterposeManager {
         /// Serializes lifecycle transitions without making status calls wait for
         /// a transport to start or stop.
         lifecycle: Mutex<()>,
@@ -71,11 +71,11 @@ mod platform {
         pending: Option<Arc<ManagedInterposeSession>>,
     }
 
-    impl AgentfsInterposeManager {
+    impl AgentHarborFsInterposeManager {
         pub fn new() -> Self {
             debug!(
                 operation = "interpose_manager_new",
-                "Creating new AgentfsInterposeManager"
+                "Creating new AgentHarborFsInterposeManager"
             );
             let manager = Self {
                 lifecycle: Mutex::new(()),
@@ -86,20 +86,20 @@ mod platform {
             };
             debug!(
                 operation = "interpose_manager_created",
-                "AgentfsInterposeManager created successfully"
+                "AgentHarborFsInterposeManager created successfully"
             );
             manager
         }
 
         pub async fn mount(
             &self,
-            mut request: AgentfsInterposeMountRequest,
-            hints: Option<AgentfsInterposeMountHints>,
+            mut request: AgentHarborFsInterposeMountRequest,
+            hints: Option<AgentHarborFsInterposeMountHints>,
             log_level: &str,
             log_to_file: bool,
             log_dir: &std::path::Path,
             session_id: &str,
-        ) -> Result<AgentfsInterposeStatusData, InterposeError> {
+        ) -> Result<AgentHarborFsInterposeStatusData, InterposeError> {
             debug!(operation = "interpose_mount_start", repo_root_len = %request.repo_root.len(), has_hints = %hints.is_some(), "Starting interpose mount operation");
 
             if request.mount_timeout_ms == 0 {
@@ -172,7 +172,7 @@ mod platform {
                 info!(
                     old_repo = %existing.repo_root_string(),
                     new_repo = %normalized_root.display(),
-                    "AgentFS interpose mount request differs; preparing transactional replacement"
+                    "AgentHarborFS interpose mount request differs; preparing transactional replacement"
                 );
             }
 
@@ -289,7 +289,7 @@ mod platform {
             combine_cleanup_results(current_result, pending_result)
         }
 
-        pub async fn status(&self) -> AgentfsInterposeStatusData {
+        pub async fn status(&self) -> AgentHarborFsInterposeStatusData {
             let session = {
                 let state = self.state.lock().await;
                 state.current.clone().or_else(|| state.pending.clone())
@@ -297,13 +297,13 @@ mod platform {
             if let Some(session) = session {
                 session.snapshot().await
             } else {
-                AgentfsInterposeStatusData {
-                    state: AgentfsFuseState::Unmounted.as_code(),
+                AgentHarborFsInterposeStatusData {
+                    state: AgentHarborFsFuseState::Unmounted.as_code(),
                     socket_path: Vec::new(),
                     pid: 0,
                     restart_count: 0,
                     log_path: runtime_dir_from_env()
-                        .join("agentfs-daemon.log")
+                        .join("agentharborfs-daemon.log")
                         .to_string_lossy()
                         .into_owned()
                         .into_bytes(),
@@ -356,7 +356,7 @@ mod platform {
         }
     }
 
-    impl Default for AgentfsInterposeManager {
+    impl Default for AgentHarborFsInterposeManager {
         fn default() -> Self {
             Self::new()
         }
@@ -419,7 +419,7 @@ mod platform {
     }
 
     struct ManagedInterposeSession {
-        spec: AgentfsInterposeMountRequest,
+        spec: AgentHarborFsInterposeMountRequest,
         hint_signature: MountHintSignature,
         runtime: Arc<InterposeRuntimePaths>,
         status: Arc<Mutex<InterposeSupervisorSnapshot>>,
@@ -429,7 +429,7 @@ mod platform {
 
     impl ManagedInterposeSession {
         fn start(
-            spec: AgentfsInterposeMountRequest,
+            spec: AgentHarborFsInterposeMountRequest,
             runtime: Arc<InterposeRuntimePaths>,
             hint_signature: MountHintSignature,
             log_config: LogConfig,
@@ -458,7 +458,7 @@ mod platform {
 
         fn matches(
             &self,
-            other: &AgentfsInterposeMountRequest,
+            other: &AgentHarborFsInterposeMountRequest,
             other_hints: &MountHintSignature,
         ) -> bool {
             let left = path_from_bytes(&self.spec.repo_root).map(|p| normalize_repo_root(&p));
@@ -470,7 +470,7 @@ mod platform {
             String::from_utf8_lossy(&self.spec.repo_root).to_string()
         }
 
-        async fn snapshot(&self) -> AgentfsInterposeStatusData {
+        async fn snapshot(&self) -> AgentHarborFsInterposeStatusData {
             let snapshot = self.status.lock().await.clone();
             snapshot.to_status(&self.runtime)
         }
@@ -478,15 +478,15 @@ mod platform {
         async fn wait_until_ready(
             self: &Arc<Self>,
             timeout: Duration,
-        ) -> Result<AgentfsInterposeStatusData, InterposeError> {
+        ) -> Result<AgentHarborFsInterposeStatusData, InterposeError> {
             let start = Instant::now();
             loop {
                 let snapshot = self.status.lock().await.clone();
                 match snapshot.state {
-                    AgentfsFuseState::Running => {
+                    AgentHarborFsFuseState::Running => {
                         return Ok(snapshot.to_status(&self.runtime));
                     }
-                    AgentfsFuseState::Failed => {
+                    AgentHarborFsFuseState::Failed => {
                         return Err(InterposeError::runtime(
                             String::from_utf8_lossy(&snapshot.last_error).to_string(),
                         ));
@@ -528,7 +528,7 @@ mod platform {
 
     #[derive(Clone)]
     struct InterposeSupervisorSnapshot {
-        state: AgentfsFuseState,
+        state: AgentHarborFsFuseState,
         pid: u64,
         restart_count: u32,
         last_error: Vec<u8>,
@@ -536,9 +536,9 @@ mod platform {
     }
 
     impl InterposeSupervisorSnapshot {
-        fn new(spec: &AgentfsInterposeMountRequest) -> Self {
+        fn new(spec: &AgentHarborFsInterposeMountRequest) -> Self {
             Self {
-                state: AgentfsFuseState::Starting,
+                state: AgentHarborFsFuseState::Starting,
                 pid: 0,
                 restart_count: 0,
                 last_error: Vec::new(),
@@ -546,8 +546,8 @@ mod platform {
             }
         }
 
-        fn to_status(&self, runtime: &InterposeRuntimePaths) -> AgentfsInterposeStatusData {
-            AgentfsInterposeStatusData {
+        fn to_status(&self, runtime: &InterposeRuntimePaths) -> AgentHarborFsInterposeStatusData {
+            AgentHarborFsInterposeStatusData {
                 state: self.state.as_code(),
                 socket_path: runtime.socket_path.to_string_lossy().into_owned().into_bytes(),
                 pid: self.pid,
@@ -594,8 +594,9 @@ mod platform {
                 }
             }
 
-            let socket_path =
-                socket_hint.map(PathBuf::from).unwrap_or_else(|| root.join("agentfs.sock"));
+            let socket_path = socket_hint
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join("agentharborfs.sock"));
             Self { root, socket_path }
         }
     }
@@ -619,9 +620,9 @@ mod platform {
                 root: root.clone(),
                 socket_path,
                 backstore_root,
-                pid_path: root.join("agentfs-daemon.pid"),
+                pid_path: root.join("agentharborfs-daemon.pid"),
                 status_path: root.join("status.json"),
-                log_path: root.join("agentfs-daemon.log"),
+                log_path: root.join("agentharborfs-daemon.log"),
                 owner_uid: uid,
                 owner_gid: gid,
             };
@@ -646,9 +647,9 @@ mod platform {
             self.fix_path_perms(&path);
         }
 
-        fn persist_status(&self, status: &AgentfsInterposeStatusData) {
+        fn persist_status(&self, status: &AgentHarborFsInterposeStatusData) {
             let doc = json!({
-                "state": state_label(AgentfsFuseState::from_code(status.state)),
+                "state": state_label(AgentHarborFsFuseState::from_code(status.state)),
                 "socket_path": String::from_utf8_lossy(&status.socket_path),
                 "pid": status.pid,
                 "restart_count": status.restart_count,
@@ -745,7 +746,9 @@ mod platform {
     }
 
     impl MountHintPaths {
-        fn from_option(hints: Option<&AgentfsInterposeMountHints>) -> Result<Self, InterposeError> {
+        fn from_option(
+            hints: Option<&AgentHarborFsInterposeMountHints>,
+        ) -> Result<Self, InterposeError> {
             let mut socket_path = None;
             let mut runtime_dir = None;
 
@@ -765,19 +768,19 @@ mod platform {
         }
     }
 
-    fn state_label(state: AgentfsFuseState) -> &'static str {
+    fn state_label(state: AgentHarborFsFuseState) -> &'static str {
         match state {
-            AgentfsFuseState::Starting => "starting",
-            AgentfsFuseState::Running => "running",
-            AgentfsFuseState::BackingOff => "backing_off",
-            AgentfsFuseState::Unmounted => "unmounted",
-            AgentfsFuseState::Failed => "failed",
-            AgentfsFuseState::Unknown => "unknown",
+            AgentHarborFsFuseState::Starting => "starting",
+            AgentHarborFsFuseState::Running => "running",
+            AgentHarborFsFuseState::BackingOff => "backing_off",
+            AgentHarborFsFuseState::Unmounted => "unmounted",
+            AgentHarborFsFuseState::Failed => "failed",
+            AgentHarborFsFuseState::Unknown => "unknown",
         }
     }
 
     async fn supervisor_loop(
-        spec: AgentfsInterposeMountRequest,
+        spec: AgentHarborFsInterposeMountRequest,
         runtime: Arc<InterposeRuntimePaths>,
         status: Arc<Mutex<InterposeSupervisorSnapshot>>,
         shutdown: CancellationToken,
@@ -788,11 +791,11 @@ mod platform {
         let repo_root = match path_from_bytes(&spec.repo_root) {
             Ok(path) => normalize_repo_root(&path),
             Err(err) => {
-                warn!(error = %err, "invalid repo root passed to AgentFS interpose manager");
+                warn!(error = %err, "invalid repo root passed to AgentHarborFS interpose manager");
                 update_status(
                     &status,
                     &runtime,
-                    AgentfsFuseState::Failed,
+                    AgentHarborFsFuseState::Failed,
                     0,
                     0,
                     Some(err.to_string()),
@@ -812,7 +815,7 @@ mod platform {
                 break;
             }
 
-            match spawn_agentfs_daemon(
+            match spawn_agentharborfs_daemon(
                 &daemon_bin,
                 &runtime,
                 &repo_root,
@@ -840,7 +843,7 @@ mod platform {
                             update_status(
                                 &status,
                                 &runtime,
-                                AgentfsFuseState::Running,
+                                AgentHarborFsFuseState::Running,
                                 pid as u64,
                                 restart_count,
                                 None,
@@ -848,7 +851,7 @@ mod platform {
                             .await;
                         }
                         Err(err) => {
-                            warn!(error = %err, "agentfs-daemon socket not ready");
+                            warn!(error = %err, "agentharborfs-daemon socket not ready");
                             terminate_transport_until_done(
                                 &mut transport,
                                 &status,
@@ -866,7 +869,7 @@ mod platform {
                             update_status(
                                 &status,
                                 &runtime,
-                                AgentfsFuseState::BackingOff,
+                                AgentHarborFsFuseState::BackingOff,
                                 0,
                                 restart_count,
                                 Some(err.to_string()),
@@ -886,8 +889,8 @@ mod platform {
                     };
 
                     let exit_message = child_exit.as_ref().map(|result| match result {
-                        Ok(exit) => format!("agentfs-daemon exited: {exit}"),
-                        Err(error) => format!("failed waiting on agentfs-daemon: {error}"),
+                        Ok(exit) => format!("agentharborfs-daemon exited: {exit}"),
+                        Err(error) => format!("failed waiting on agentharborfs-daemon: {error}"),
                     });
                     let cleanup_context = if shutdown.is_cancelled() {
                         "during shutdown"
@@ -909,14 +912,14 @@ mod platform {
                     }
 
                     let exit_message = exit_message.unwrap_or_else(|| {
-                        "agentfs-daemon stopped before shutdown was observed".to_string()
+                        "agentharborfs-daemon stopped before shutdown was observed".to_string()
                     });
-                    warn!(message = %exit_message, "agentfs-daemon crashed; restarting");
+                    warn!(message = %exit_message, "agentharborfs-daemon crashed; restarting");
                     restart_count += 1;
                     update_status(
                         &status,
                         &runtime,
-                        AgentfsFuseState::BackingOff,
+                        AgentHarborFsFuseState::BackingOff,
                         0,
                         restart_count,
                         Some(exit_message),
@@ -928,12 +931,12 @@ mod platform {
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
                 Err(err) => {
-                    warn!(error = %err, "failed to spawn agentfs-daemon");
+                    warn!(error = %err, "failed to spawn agentharborfs-daemon");
                     restart_count += 1;
                     update_status(
                         &status,
                         &runtime,
-                        AgentfsFuseState::BackingOff,
+                        AgentHarborFsFuseState::BackingOff,
                         0,
                         restart_count,
                         Some(err.to_string()),
@@ -952,7 +955,7 @@ mod platform {
         update_status(
             &status,
             &runtime,
-            AgentfsFuseState::Unmounted,
+            AgentHarborFsFuseState::Unmounted,
             0,
             restart_count,
             None,
@@ -984,7 +987,7 @@ mod platform {
                 Ok(()) => return,
                 Err(error) => {
                     let message = format!(
-                        "agentfs-daemon process-group cleanup remains unresolved {context}: \
+                        "agentharborfs-daemon process-group cleanup remains unresolved {context}: \
                          {error}"
                     );
                     warn!(
@@ -996,7 +999,7 @@ mod platform {
                     update_status(
                         status,
                         runtime,
-                        AgentfsFuseState::Failed,
+                        AgentHarborFsFuseState::Failed,
                         transport.pid as u64,
                         restart_count,
                         Some(message),
@@ -1036,7 +1039,7 @@ mod platform {
             update_status(
                 status,
                 runtime,
-                AgentfsFuseState::Failed,
+                AgentHarborFsFuseState::Failed,
                 0,
                 restart_count,
                 Some(message),
@@ -1065,7 +1068,7 @@ mod platform {
                     update_status(
                         status,
                         runtime,
-                        AgentfsFuseState::Failed,
+                        AgentHarborFsFuseState::Failed,
                         0,
                         restart_count,
                         Some(message),
@@ -1083,7 +1086,7 @@ mod platform {
                     update_status(
                         status,
                         runtime,
-                        AgentfsFuseState::Failed,
+                        AgentHarborFsFuseState::Failed,
                         0,
                         restart_count,
                         Some(message),
@@ -1103,7 +1106,7 @@ mod platform {
                     update_status(
                         status,
                         runtime,
-                        AgentfsFuseState::Failed,
+                        AgentHarborFsFuseState::Failed,
                         0,
                         restart_count,
                         Some(message),
@@ -1118,7 +1121,7 @@ mod platform {
         tokio::task::spawn_blocking(move || remove_dir_all_if_exists(&path))
     }
 
-    async fn spawn_agentfs_daemon(
+    async fn spawn_agentharborfs_daemon(
         binary: &Path,
         runtime: &InterposeRuntimePaths,
         repo_root: &Path,
@@ -1145,8 +1148,8 @@ mod platform {
         if log_config.to_file() {
             // Pass the log directory
             cmd.arg("--log-dir").arg(log_config.dir());
-            // Pass the filename for agentfs-daemon
-            cmd.arg("--log-file").arg("agentfs-daemon.log");
+            // Pass the filename for agentharborfs-daemon
+            cmd.arg("--log-file").arg("agentharborfs-daemon.log");
         }
 
         // For debugging, inherit stdout/stderr so we can see logs in test output
@@ -1158,17 +1161,17 @@ mod platform {
             socket = %runtime.socket_path.display(),
             backstore = %runtime.backstore_root.display(),
             binary = %binary.display(),
-            "spawning agentfs-daemon via supervisor",
+            "spawning agentharborfs-daemon via supervisor",
         );
 
         let child = cmd.spawn().map_err(|err| InterposeError::Spawn(err.to_string()))?;
         let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
             InterposeError::runtime(format!(
-                "failed to retain spawned agentfs-daemon process group: {error}"
+                "failed to retain spawned agentharborfs-daemon process group: {error}"
             ))
         })?;
         let pid = child.id().ok_or_else(|| {
-            InterposeError::runtime("spawned agentfs-daemon has no process identifier")
+            InterposeError::runtime("spawned agentharborfs-daemon has no process identifier")
         })?;
         Ok(SupervisedInterposeChild {
             child,
@@ -1193,7 +1196,7 @@ mod platform {
     async fn update_status(
         shared: &Arc<Mutex<InterposeSupervisorSnapshot>>,
         runtime: &Arc<InterposeRuntimePaths>,
-        state: AgentfsFuseState,
+        state: AgentHarborFsFuseState,
         pid: u64,
         restart_count: u32,
         last_error: Option<String>,
@@ -1209,13 +1212,13 @@ mod platform {
     }
 
     fn runtime_dir_from_env() -> PathBuf {
-        std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR")
+        std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(DEFAULT_RUNTIME_DIR))
     }
 
     fn daemon_bin_from_env() -> PathBuf {
-        std::env::var("AGENTFS_INTERPOSE_DAEMON_BIN")
+        std::env::var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(DEFAULT_DAEMON_BIN))
     }
@@ -1344,7 +1347,7 @@ mod platform {
         }
 
         fn make_stub_daemon(dir: &Path) -> PathBuf {
-            let script = dir.join("stub-agentfs-daemon.sh");
+            let script = dir.join("stub-agentharborfs-daemon.sh");
             let contents = r#"#!/usr/bin/env bash
 set -euo pipefail
 socket="$1"
@@ -1379,7 +1382,7 @@ if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
   echo "expected --backstore-root to name an existing directory, got '$backstore_root'" >&2
   exit 43
 fi
-if [[ -e "$lower_dir/.agentfs-never-ready" ]]; then
+if [[ -e "$lower_dir/.agentharborfs-never-ready" ]]; then
   printf '%s' "$$" > "$backstore_root/transport.pid"
   trap 'exit 0' SIGTERM SIGINT
   while true; do sleep 1; done
@@ -1400,8 +1403,8 @@ while true; do sleep 1; done
             script
         }
 
-        fn sample_request(repo: &Path) -> AgentfsInterposeMountRequest {
-            AgentfsInterposeMountRequest {
+        fn sample_request(repo: &Path) -> AgentHarborFsInterposeMountRequest {
+            AgentHarborFsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
                 uid: 0,
                 gid: 0,
@@ -1409,10 +1412,10 @@ while true; do sleep 1; done
             }
         }
 
-        fn hints_for(runtime: &Path) -> AgentfsInterposeMountHints {
-            AgentfsInterposeMountHints {
+        fn hints_for(runtime: &Path) -> AgentHarborFsInterposeMountHints {
+            AgentHarborFsInterposeMountHints {
                 socket_path: runtime
-                    .join("agentfs.sock")
+                    .join("agentharborfs.sock")
                     .to_string_lossy()
                     .into_owned()
                     .into_bytes(),
@@ -1464,10 +1467,10 @@ while true; do sleep 1; done
             let repo_dir = tempdir().unwrap();
 
             let stub = make_stub_daemon(stub_dir.path());
-            std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", runtime_dir.path());
-            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.path());
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
 
-            let manager = AgentfsInterposeManager::new();
+            let manager = AgentHarborFsInterposeManager::new();
             let req = sample_request(repo_dir.path());
             let status = manager
                 .mount(
@@ -1481,8 +1484,8 @@ while true; do sleep 1; done
                 .await
                 .expect("mount works");
             assert_eq!(
-                AgentfsFuseState::from_code(status.state),
-                AgentfsFuseState::Running
+                AgentHarborFsFuseState::from_code(status.state),
+                AgentHarborFsFuseState::Running
             );
             assert!(status.pid > 0);
             assert!(!status.socket_path.is_empty());
@@ -1490,8 +1493,8 @@ while true; do sleep 1; done
             manager.unmount().await.expect("unmounted");
             let status = manager.status().await;
             assert_eq!(
-                AgentfsFuseState::from_code(status.state),
-                AgentfsFuseState::Unmounted
+                AgentHarborFsFuseState::from_code(status.state),
+                AgentHarborFsFuseState::Unmounted
             );
         }
 
@@ -1505,16 +1508,16 @@ while true; do sleep 1; done
             let repo_dir = tempdir().unwrap();
 
             let stub = make_stub_daemon(stub_dir.path());
-            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
 
-            let socket_path = socket_dir.path().join("agentfs.sock");
+            let socket_path = socket_dir.path().join("agentharborfs.sock");
             let req = sample_request(repo_dir.path());
-            let hints = AgentfsInterposeMountHints {
+            let hints = AgentHarborFsInterposeMountHints {
                 socket_path: socket_path.to_string_lossy().into_owned().into_bytes(),
                 runtime_dir: runtime_dir.path().to_string_lossy().into_owned().into_bytes(),
             };
 
-            let manager = AgentfsInterposeManager::new();
+            let manager = AgentHarborFsInterposeManager::new();
             let status = manager
                 .mount(
                     req,
@@ -1551,14 +1554,14 @@ while true; do sleep 1; done
             let first_repo = tempdir().expect("create first repository");
             let candidate_repo = tempdir().expect("create candidate repository");
             std::fs::write(
-                candidate_repo.path().join(".agentfs-never-ready"),
+                candidate_repo.path().join(".agentharborfs-never-ready"),
                 b"test marker",
             )
             .expect("mark never-ready candidate");
 
             let stub = make_stub_daemon(stub_dir.path());
-            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
-            let manager = AgentfsInterposeManager::new();
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
+            let manager = AgentHarborFsInterposeManager::new();
             let first_status = manager
                 .mount(
                     sample_request(first_repo.path()),
@@ -1602,8 +1605,8 @@ while true; do sleep 1; done
                 "replacement changed the committed PID; {failure_context}"
             );
             assert_eq!(
-                AgentfsFuseState::from_code(status_after.state),
-                AgentfsFuseState::Running,
+                AgentHarborFsFuseState::from_code(status_after.state),
+                AgentHarborFsFuseState::Running,
                 "current session stopped after replacement failure; {failure_context}"
             );
             assert!(
@@ -1611,7 +1614,7 @@ while true; do sleep 1; done
                 "current process exited after replacement failure; {failure_context}"
             );
             assert!(
-                first_runtime.path().join("agentfs.sock").exists(),
+                first_runtime.path().join("agentharborfs.sock").exists(),
                 "current socket disappeared after replacement failure; {failure_context}"
             );
             assert!(
@@ -1636,9 +1639,9 @@ while true; do sleep 1; done
             let first_repo = tempdir().expect("create first repository");
             let second_repo = tempdir().expect("create second repository");
             let stub = make_stub_daemon(stub_dir.path());
-            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
 
-            let manager = AgentfsInterposeManager::new();
+            let manager = AgentHarborFsInterposeManager::new();
             let hints = hints_for(runtime.path());
             let first_status = manager
                 .mount(
@@ -1682,7 +1685,7 @@ while true; do sleep 1; done
                 "aliasing request changed the committed PID; {failure_context}"
             );
             assert!(
-                runtime.path().join("agentfs.sock").exists(),
+                runtime.path().join("agentharborfs.sock").exists(),
                 "aliasing request unlinked the current socket; {failure_context}"
             );
             assert_eq!(
@@ -1709,14 +1712,14 @@ while true; do sleep 1; done
             let first_repo = tempdir().expect("create first repository");
             let candidate_repo = tempdir().expect("create candidate repository");
             std::fs::write(
-                candidate_repo.path().join(".agentfs-never-ready"),
+                candidate_repo.path().join(".agentharborfs-never-ready"),
                 b"test marker",
             )
             .expect("mark never-ready candidate");
             let stub = make_stub_daemon(stub_dir.path());
-            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
 
-            let manager = Arc::new(AgentfsInterposeManager::new());
+            let manager = Arc::new(AgentHarborFsInterposeManager::new());
             let first_status = manager
                 .mount(
                     sample_request(first_repo.path()),
@@ -1806,32 +1809,32 @@ mod platform {
     use std::path::Path;
 
     use crate::types::{
-        AgentfsFuseState, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-        AgentfsInterposeStatusData,
+        AgentHarborFsFuseState, AgentHarborFsInterposeMountHints,
+        AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData,
     };
 
     #[derive(Debug, thiserror::Error)]
     pub enum InterposeError {
-        #[error("AgentFS interpose mounts are only supported on macOS and Linux")]
+        #[error("AgentHarborFS interpose mounts are only supported on macOS and Linux")]
         Unsupported,
     }
 
-    pub struct AgentfsInterposeManager;
+    pub struct AgentHarborFsInterposeManager;
 
-    impl AgentfsInterposeManager {
+    impl AgentHarborFsInterposeManager {
         pub fn new() -> Self {
             Self
         }
 
         pub async fn mount(
             &self,
-            _request: AgentfsInterposeMountRequest,
-            _hints: Option<AgentfsInterposeMountHints>,
+            _request: AgentHarborFsInterposeMountRequest,
+            _hints: Option<AgentHarborFsInterposeMountHints>,
             _log_level: &str,
             _log_to_file: bool,
             _log_dir: &Path,
             _session_id: &str,
-        ) -> Result<AgentfsInterposeStatusData, InterposeError> {
+        ) -> Result<AgentHarborFsInterposeStatusData, InterposeError> {
             Err(InterposeError::Unsupported)
         }
 
@@ -1842,15 +1845,15 @@ mod platform {
             Ok(())
         }
 
-        pub async fn status(&self) -> AgentfsInterposeStatusData {
-            AgentfsInterposeStatusData {
-                state: AgentfsFuseState::Failed.as_code(),
+        pub async fn status(&self) -> AgentHarborFsInterposeStatusData {
+            AgentHarborFsInterposeStatusData {
+                state: AgentHarborFsFuseState::Failed.as_code(),
                 socket_path: Vec::new(),
                 pid: 0,
                 restart_count: 0,
                 log_path: Vec::new(),
                 runtime_dir: Vec::new(),
-                last_error: b"AgentFS interpose mounts are only supported on macOS and Linux"
+                last_error: b"AgentHarborFS interpose mounts are only supported on macOS and Linux"
                     .to_vec(),
                 repo_root: Vec::new(),
                 backstore_root: Vec::new(),
@@ -1858,7 +1861,7 @@ mod platform {
         }
     }
 
-    impl Default for AgentfsInterposeManager {
+    impl Default for AgentHarborFsInterposeManager {
         fn default() -> Self {
             Self::new()
         }
@@ -1866,4 +1869,4 @@ mod platform {
 }
 
 #[allow(unused_imports)]
-pub use platform::{AgentfsInterposeManager, InterposeError};
+pub use platform::{AgentHarborFsInterposeManager, InterposeError};

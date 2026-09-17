@@ -29,6 +29,8 @@ const HOSTED_CURRENT_ADDITIVE_SQL: &[&str] = &[
     include_str!("../migrations/postgres/20260728000002_add_support_tickets.up.sql"),
     HOSTED_CATALOG_PARITY_SQL,
 ];
+const SESSION_DELIVERY_ADDITIVE_SQL: &str =
+    include_str!("../migrations/postgres/20260909000001_add_session_delivery_operations.up.sql");
 
 // These fingerprints authenticate the parts of the released PostgreSQL
 // catalog that this module reads or changes. They intentionally use catalog
@@ -1469,6 +1471,20 @@ async fn prepare_hosted_current_additive_catalog(
             "hosted current-additive catalog was not created",
         ));
     }
+    // This journal post-dates the authenticated OT8 compatibility catalog.
+    // Apply its idempotent structural migration without recording newer SQLx
+    // metadata, preserving restart by the exact pre-rename binary while making
+    // the schema usable by current serving replicas during the rollout window.
+    Executor::execute(
+        &mut *connection,
+        sqlx::raw_sql(SESSION_DELIVERY_ADDITIVE_SQL),
+    )
+    .await
+    .map_err(|error| {
+        migration_error(format!(
+            "cannot prepare durable session-delivery catalog: {error}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -1920,6 +1936,7 @@ pub(crate) async fn expand_legacy_org_schema(
     }
     if mode == ExpandMode::SchemaOnly {
         prepare_hosted_current_additive_catalog(&mut transaction).await?;
+        crate::session_branch_compatibility::prepare_schema_only(&mut transaction).await?;
     }
     if mode == ExpandMode::RecordRename
         && matches!(

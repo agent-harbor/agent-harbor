@@ -5,7 +5,7 @@
 # Companion to scripts/winfsp-rebaseall.bat -- checks whether the
 # developer's Git-Bash msys-2.0.dll has been rebased away from the
 # Cygwin factory ImageBase that collides with WinFsp's kernel-side
-# per-IRP allocations.  See specs/Public/AgentFS/Cygwin-Binary-Rebasing.md.
+# per-IRP allocations.  See specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md.
 #
 # Exit codes:
 #   0 -- msys-2.0.dll is rebased (or not at factory ImageBase)

@@ -73,7 +73,7 @@
 
   - Additional team/project‑specific paths as required.
 
-- **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
+- **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
 
 - **Smart tmpfs mounting**: Conditional tmpfs mounting on `/tmp` to prevent shadowing of snapshot provider mounts that may exist under `/tmp` (e.g., `/tmp/ah_zfs_mount_*`).
 
@@ -169,6 +169,13 @@
   - `memory.max`/`memory.high` to contain runaway builds. When a REST task omits memory limits, resolve `memory.max` at task creation as 80% of the executor host's physical memory and `memory.high` as half of the resolved `memory.max`. If host capacity is unknown, use a conservative bounded fallback rather than leaving memory unlimited.
 
   - `cpu.max` and optional IO throttling for fairness.
+
+- A local unprivileged launch obtains a fresh writable delegation from the
+  user's systemd manager (`Delegate=yes`). AH fails closed before starting the
+  workload when delegation or any requested controller is unavailable; it
+  never falls back to an unconstrained process. When a memory boundary is
+  configured, set `memory.swap.max=0` so swapping cannot bypass it. Until
+  `io.max` wiring is implemented, an explicit I/O limit is rejected.
 
 - Expose session metrics to the supervisor for observability.
 
@@ -266,7 +273,7 @@
 
 10. **Writable carve‑outs** (executed within user namespace context): bind‑mount project dirs and caches **read‑write**; create optional **overlayfs** upperdirs for paths that need in‑place writes (e.g., `/usr/local`, `~/.local/share`).
 
-11. **Cgroup v2** (executed within user namespace context): create a per‑session subtree; set `pids.max`, `memory.high/max`, `cpu.max`, optional IO throttles. If `--containers`, delegate controllers to allow rootless runtimes to create children.
+11. **Cgroup v2** (prepared by the host supervisor before namespace creation): enter a fresh delegated user-systemd scope, move only the current AH supervisor out of the otherwise-empty unit root, create a distinct `sbx-<id>` child, set and read back `pids.max`, `memory.high/max`, `memory.swap.max`, and `cpu.max`, then attach the supervisor so every forked workload descendant inherits the boundary. Any setup or verification failure aborts the launch.
 
 12. **Drop privileges**: clear ambient caps; tighten bounding set; set securebits (keep caps off across exec); remain root‑in‑ns only if needed.
 
@@ -358,13 +365,33 @@
 
 ## 21) Cgroups v2 layout
 
-- Create `/sys/fs/cgroup/sbx/<id>/` as the session root.
+- Create a fresh `ah-sandbox-<pid>-<uuid>.scope` through the user systemd
+  manager with `Delegate=yes`. The unit root must contain only the current AH
+  process before AH moves that one process into `ah-supervisor/`; a populated
+  pre-existing scope is rejected without migrating any member.
 
-- Set `pids.max`, `memory.max`/`memory.high`, `cpu.max`; optional `io.max` for image/VM directories.
+- Retain the original CLI process as a minimal relaunch supervisor so command
+  arguments, environment, working directory, standard streams, exit status,
+  and terminal signals retain their normal semantics across `systemd-run`.
+  On a terminating signal, forward that exact signal to the delegated unit,
+  bound graceful shutdown, kill only the remaining unit members, verify unit
+  collection, and reproduce the original signal status for the caller.
 
-- If `--containers`, enable delegation by writing `+pids +cpu +memory` to `cgroup.subtree_control` and chowning the subtree to the mapped UID.
+- Enable the required controllers at the now-empty unit root and create one
+  distinct direct `sbx-<uuid>/` child. Set and verify `pids.max`,
+  `memory.max`/`memory.high`, `memory.swap.max`, and `cpu.max` on this child.
+  Limits or counters from the outer systemd scope are not AH enforcement
+  evidence.
 
-- Expose usage metrics via procfs/cgroupfs to the supervisor for live charts and kill thresholds.
+- Attach the AH supervisor before it forks the namespace workload. On normal
+  teardown restore only that explicitly attached supervisor to
+  `ah-supervisor/`, use recursive `cgroup.kill` for any remaining workload
+  descendants, wait for `populated 0`, remove descendant cgroups and the AH
+  child, and let systemd collect the transient scope.
+
+- Expose usage metrics via procfs/cgroupfs to the supervisor for live charts
+  and kill thresholds. Explicit `io.max` policy currently fails closed until
+  its production wiring is implemented.
 
 ---
 

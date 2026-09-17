@@ -5,9 +5,10 @@ use crate::mock_control::MockControlState;
 use crate::mock_control_store::MockControlSessionStore;
 use crate::{
     AcpAgentSpawnConfig, AcpBridge, auto_snapshot,
-    config::ServerConfig,
+    config::{DeploymentMode, ServerConfig},
     dependencies::TaskController,
     models::{InternalSession, SessionStore},
+    session_status_mirror::DurableSessionStatusMirror,
     state::AppState,
 };
 use ah_domain_types::WorkspacePrepareOutput;
@@ -94,12 +95,12 @@ async fn provision_workspace(
     //
     // Mode-to-provider mapping:
     //   git_worktree → git (Git provider handles worktrees on any filesystem)
-    //   overlay      → agentfs (AgentFS FUSE branch directory model)
+    //   overlay      → agentharborfs (AgentHarborFS FUSE branch directory model)
     //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-    //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
+    //   cow-overlay  → auto (ZFS/Btrfs or AgentHarborFS auto-detection)
     let fs_snapshots = match working_copy_mode {
         "git_worktree" => Some("git"),
-        "overlay" => Some("agentfs"),
+        "overlay" => Some("agentharborfs"),
         _ => None, // Use auto-detection for snapshot and other modes
     };
 
@@ -215,7 +216,11 @@ impl MockServerDependencies {
 
         let mock_control_state = MockControlState::new();
         let session_store: Arc<dyn SessionStore> = if options.scenario_files.is_empty() {
-            Arc::new(MockControlSessionStore::new(mock_control_state.clone()))
+            Arc::new(MockControlSessionStore::new(
+                mock_control_state.clone(),
+                config.deployment_mode,
+                Arc::clone(&db),
+            ))
         } else {
             let sources = options
                 .scenario_files
@@ -237,12 +242,20 @@ impl MockServerDependencies {
                     loader,
                     options.speed_multiplier,
                     options.linger_after_timeline_secs,
+                    // Same `Arc<Database>` that becomes `AppState::db`: the
+                    // scenario store needs it for the durable session-delivery
+                    // inbox its session-bound endpoints require.
+                    Arc::clone(&db),
                 )?),
                 Err(err) => {
                     tracing::warn!(
                         "Falling back to in-memory session store; failed to load scenarios: {err}"
                     );
-                    Arc::new(MockControlSessionStore::new(mock_control_state.clone()))
+                    Arc::new(MockControlSessionStore::new(
+                        mock_control_state.clone(),
+                        config.deployment_mode,
+                        Arc::clone(&db),
+                    ))
                 }
             }
         };
@@ -281,7 +294,9 @@ impl MockServerDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
-            agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
+            agentharborfs_snapshots: Arc::new(
+                crate::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
+            ),
             task_controller: Some(Arc::new(MockTaskController::with_terminal_bridge(
                 mock_control_state.terminal_bridge(),
             ))),
@@ -561,6 +576,23 @@ impl TaskController for MockTaskController {
         Ok(())
     }
 
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        let mut guard = self.injected_messages.lock().await;
+        guard
+            .entry(session_id.to_string())
+            .or_default()
+            .push(message.as_bytes().to_vec());
+        Ok(())
+    }
+
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         {
             let mut guard = self.injected_messages.lock().await;
@@ -618,6 +650,16 @@ struct ScenarioSessionStoreInner {
     scenarios: Vec<ScenarioRecord>,
     speed_multiplier: f64,
     linger_after_timeline_secs: Option<f64>,
+    /// Bridge to the surrounding `AppState`'s database, giving this store the
+    /// durable session-delivery inbox that session-bound delivery requires and
+    /// the `sessions.status` reconciliation that makes the inbox's resume
+    /// reservations visible to [`SessionStore::get_session`].
+    ///
+    /// Session *visibility* stays owned by the [`DashMap`] above: it is what
+    /// pairs each session with its scenario playback task and its broadcaster,
+    /// and swapping in a `DatabaseSessionStore` wholesale would discard both.
+    /// Only `status` crosses into SQL. See [`crate::session_status_mirror`].
+    durable: DurableSessionStatusMirror,
 }
 
 /// Combined session data with its broadcast channel.
@@ -641,6 +683,32 @@ struct ActiveTool {
 
 #[async_trait]
 impl SessionStore for ScenarioSessionStore {
+    // The scenario mock server runs against a real (in-memory) database, so it
+    // owns a real durable session-delivery inbox. Session-Lifecycle makes that
+    // inbox a *precondition* of session-bound delivery: without these
+    // accessors, `POST /tasks/{id}/feedback/{fid}/respond`,
+    // `POST /sessions/{id}/prompt` and the suggestion-approval path all fail
+    // closed with `501 Not Implemented`. That 501 is a harness capability gap,
+    // not a product limitation (`DatabaseSessionStore` always returns `Some`),
+    // so the fix belongs here — never in a "no inbox -> record directly"
+    // fallback, which would reopen the non-atomic finalization hole
+    // `specs/Public/Session-Lifecycle.md:115` and
+    // `specs/Public/Session-Lifecycle.milestones.org:92` exist to close.
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        self.inner.durable.session_delivery_pool()
+    }
+
+    fn session_delivery_store(
+        &self,
+        org_id: &str,
+    ) -> Option<ah_local_db::SessionDeliveryStore<'_>> {
+        self.inner.durable.session_delivery_store(org_id)
+    }
+
+    fn session_delivery_worker_store(&self) -> Option<ah_local_db::SessionDeliveryStore<'_>> {
+        self.inner.durable.session_delivery_worker_store()
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         let mut session_ids = Vec::new();
         let now = Utc::now();
@@ -708,7 +776,7 @@ impl SessionStore for ScenarioSessionStore {
                     parent_session_ids: vec![],
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot: None,
                     starting_point_selection: None,
                     starting_point_fallback_reason: None,
@@ -766,8 +834,52 @@ impl SessionStore for ScenarioSessionStore {
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
-        // DashMap provides lock-free read access
-        Ok(self.inner.sessions.get(session_id).map(|e| e.session.internal.clone()))
+        // DashMap provides lock-free read access. Clone out (dropping the guard)
+        // before any await: the reconciliation below hits the database.
+        let Some(mut internal) =
+            self.inner.sessions.get(session_id).map(|e| e.session.internal.clone())
+        else {
+            return Ok(None);
+        };
+
+        // This read is the delivery router's and the resume materializer's
+        // routing authority, so it has to report a resume the durable inbox
+        // reserved directly in SQL. See [`crate::session_status_mirror`].
+        //
+        // Adoption is deliberately narrower than the mock control store's:
+        // there, every status transition arrives through `update_session`, so a
+        // difference can only mean SQL is ahead. Here, scenario timeline
+        // playback drives `status` from a spawned task (`spawn_playback`) whose
+        // write-through races `create_task`'s session-row UPSERT
+        // (`handlers/tasks.rs`, "Create minimal session record in the
+        // database", `ON CONFLICT(id) DO UPDATE SET ... status =
+        // excluded.status`). That UPSERT can therefore legitimately put a stale
+        // `queued` in SQL just after playback advanced the session, and adopting
+        // it would drag the cache backwards and broadcast a bogus status event.
+        //
+        // What SQL *does* unambiguously own is the resume window: the inbox
+        // writes `status = 'resuming'` when it reserves, and
+        // `status = 'running' WHERE status = 'resuming'` when it activates.
+        // Neither value is ever produced by playback's reservation-free path, so
+        // restricting adoption to "either side says `Resuming`" takes exactly
+        // the inbox's two writes and nothing else.
+        if let Some(persisted) = self
+            .inner
+            .durable
+            .persisted_status(session_id, internal.session.org_id.as_deref())
+            .await
+        {
+            let inside_resume_window = persisted == SessionStatus::Resuming
+                || internal.session.status == SessionStatus::Resuming;
+            if persisted != internal.session.status && inside_resume_window {
+                // Adopt it into the cache too, so every other read path
+                // (listings, SSE subscribers) agrees with this one.
+                self.adopt_persisted_status(session_id, persisted.clone())?;
+                internal.session.status = persisted;
+            }
+        }
+
+        Ok(Some(internal))
     }
 
     async fn update_session(
@@ -789,6 +901,12 @@ impl SessionStore for ScenarioSessionStore {
             entry.session.tool_counter = 0;
             entry.session.active_tool = None;
         }
+
+        // Mirror the status into the durable row. `sessions.status` is what the
+        // durable inbox reads to decide live-vs-dormant routing
+        // (`SessionDeliveryOperation::enqueued_status`), so a cache-only status
+        // update would route delivery on a status the session already left.
+        self.inner.durable.persist_status(session_id, &session.session).await;
 
         self.push_event(
             session_id,
@@ -892,10 +1010,16 @@ impl SessionStore for ScenarioSessionStore {
     }
 }
 impl ScenarioSessionStore {
+    /// Build the scenario playback store.
+    ///
+    /// `db` must be the same database the surrounding [`AppState`] uses, because
+    /// the session rows this store reconciles `status` against and the delivery
+    /// journal it exposes are rows in that database.
     fn new(
         loader: ScenarioLoader,
         speed_multiplier: f64,
         linger_after_timeline_secs: Option<f64>,
+        db: Arc<Database>,
     ) -> Result<Self> {
         let scenarios = loader.into_records();
         if scenarios.is_empty() {
@@ -910,8 +1034,32 @@ impl ScenarioSessionStore {
                 scenarios,
                 speed_multiplier,
                 linger_after_timeline_secs,
+                durable: DurableSessionStatusMirror::new(db, "scenario playback store"),
             }),
         })
+    }
+
+    /// Adopt an authoritative persisted status into the cached session and
+    /// publish the transition, so SSE subscribers see a resume the durable
+    /// inbox performed behind this store's back.
+    ///
+    /// The `DashMap` guard is dropped before broadcasting: `push_event` takes
+    /// the same shard, so holding it across the call would self-deadlock.
+    fn adopt_persisted_status(&self, session_id: &str, persisted: SessionStatus) -> Result<()> {
+        let adopted = match self.inner.sessions.get_mut(session_id) {
+            Some(mut entry) if entry.session.internal.session.status != persisted => {
+                entry.session.internal.session.status = persisted.clone();
+                true
+            }
+            _ => false,
+        };
+        if !adopted {
+            return Ok(());
+        }
+        self.push_event(
+            session_id,
+            SessionEvent::status(persisted, current_timestamp()),
+        )
     }
 
     fn spawn_playback(&self, session_id: String, scenario: Scenario) {
@@ -944,7 +1092,7 @@ impl ScenarioSessionStore {
             if delay > 0 {
                 sleep(Duration::from_millis(delay)).await;
             }
-            self.apply_playback_event(&session_id, scheduled.kind, scheduled.at_ms)?;
+            self.apply_playback_event(&session_id, scheduled.kind, scheduled.at_ms).await?;
         }
 
         if let Some(linger) = self.inner.linger_after_timeline_secs {
@@ -955,30 +1103,49 @@ impl ScenarioSessionStore {
     }
 
     /// Update session status using DashMap's fine-grained locking.
-    fn update_status(
+    async fn update_status(
         &self,
         session_id: &str,
         status: SessionStatus,
         timestamp_ms: u64,
     ) -> Result<()> {
-        if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
-            entry.session.internal.session.status = status.clone();
-            if status == SessionStatus::Running
-                && entry.session.internal.session.started_at.is_none()
-            {
-                entry.session.internal.session.started_at = Some(Utc::now());
+        // Take a snapshot under the shard guard and drop it before awaiting:
+        // the durable write below must not hold a `DashMap` guard across an
+        // await point, and `push_event` needs the same shard afterwards.
+        let updated = match self.inner.sessions.get_mut(session_id) {
+            Some(mut entry) => {
+                entry.session.internal.session.status = status.clone();
+                if status == SessionStatus::Running
+                    && entry.session.internal.session.started_at.is_none()
+                {
+                    entry.session.internal.session.started_at = Some(Utc::now());
+                }
+                if matches!(status, SessionStatus::Completed | SessionStatus::Failed) {
+                    entry.session.internal.session.ended_at = Some(Utc::now());
+                }
+                Some(entry.session.internal.session.clone())
             }
-            if matches!(status, SessionStatus::Completed | SessionStatus::Failed) {
-                entry.session.internal.session.ended_at = Some(Utc::now());
-            }
+            None => None,
+        };
+
+        // Timeline playback is this store's status producer, so it writes
+        // through for the same reason `update_session` does: `sessions.status`
+        // is the durable inbox's live-vs-dormant routing input. Without it every
+        // scenario session would look `queued` to the inbox no matter how far
+        // its timeline had advanced.
+        if let Some(session) = updated {
+            self.inner.durable.persist_status(session_id, &session).await;
         }
 
         self.push_event(session_id, SessionEvent::status(status, timestamp_ms))
     }
 
     /// Apply a playback event to a session.
-    /// Uses synchronous DashMap operations for lock-free access.
-    fn apply_playback_event(
+    ///
+    /// Event/log application uses synchronous DashMap operations for lock-free
+    /// access; only the status arms await, because a status transition is also
+    /// written through to the durable `sessions` row (see [`Self::update_status`]).
+    async fn apply_playback_event(
         &self,
         session_id: &str,
         kind: PlaybackEventKind,
@@ -999,7 +1166,7 @@ impl ScenarioSessionStore {
                     "failed" => SessionStatus::Failed,
                     _ => SessionStatus::Running,
                 };
-                self.update_status(session_id, status, timestamp_ms)?;
+                self.update_status(session_id, status, timestamp_ms).await?;
             }
             PlaybackEventKind::Thinking { text } => {
                 self.push_event(
@@ -1177,7 +1344,7 @@ impl ScenarioSessionStore {
                 )?;
             }
             PlaybackEventKind::Complete => {
-                self.update_status(session_id, SessionStatus::Completed, timestamp_ms)?;
+                self.update_status(session_id, SessionStatus::Completed, timestamp_ms).await?;
             }
             PlaybackEventKind::Error(error) => {
                 self.push_event(
@@ -1187,7 +1354,7 @@ impl ScenarioSessionStore {
                         timestamp_ms,
                     ),
                 )?;
-                self.update_status(session_id, SessionStatus::Failed, timestamp_ms)?;
+                self.update_status(session_id, SessionStatus::Failed, timestamp_ms).await?;
             }
             PlaybackEventKind::PlanUpdate(plan) => {
                 // Convert scenario PlanEntry to API SessionPlanEntry
@@ -1429,7 +1596,7 @@ fn current_timestamp() -> u64 {
 /// # Usage
 ///
 /// ```rust,ignore
-/// let store = AcpBridgeSessionStore::new(working_dir);
+/// let store = AcpBridgeSessionStore::new(working_dir, DeploymentMode::SingleUser, db);
 /// let deps = RealAgentDependencies::new(config, store).await?;
 /// let server = Server::with_state(config, deps.into_state()).await?;
 /// ```
@@ -1450,16 +1617,24 @@ struct AcpBridgeSessionStoreInner {
 }
 
 impl AcpBridgeSessionStore {
-    /// Create a new AcpBridgeSessionStore with the given working directory.
+    /// Create a new AcpBridgeSessionStore with explicit namespace semantics.
     ///
     /// The working directory is where agent sessions will operate - file reads/writes
-    /// will be scoped to this directory for security.
-    pub fn new(working_dir: PathBuf) -> Self {
+    /// will be scoped to this directory for security. The deployment mode is
+    /// forwarded to the underlying mock store so MultiTenant callers cannot
+    /// accidentally enable SingleUser fixture namespaces. `db` must be the same
+    /// database the surrounding `AppState` uses, because the inner mock store
+    /// reconciles session status against its `sessions` rows and exposes its
+    /// durable session-delivery inbox.
+    pub fn new(working_dir: PathBuf, deployment_mode: DeploymentMode, db: Arc<Database>) -> Self {
         // Create a mock control state for this store
         let mock_control_state = MockControlState::new();
         // Create the store in an Arc so we can share it with the bridge
-        let store: Arc<dyn SessionStore> =
-            Arc::new(MockControlSessionStore::new(mock_control_state));
+        let store: Arc<dyn SessionStore> = Arc::new(MockControlSessionStore::new(
+            mock_control_state,
+            deployment_mode,
+            db,
+        ));
         // The bridge needs a reference to the session store to emit events
         let bridge = AcpBridge::new(Arc::clone(&store));
 
@@ -1647,7 +1822,7 @@ impl SessionStore for AcpBridgeSessionStore {
                                     .map(|c| c.working_copy_mode.as_str())
                                     .unwrap_or("in_place");
                                 let provider = match mode {
-                                    "overlay" => "agentfs",
+                                    "overlay" => "agentharborfs",
                                     "snapshot" => "zfs", // or btrfs, but we don't know here
                                     "git_worktree" => "git",
                                     _ => "none",
@@ -1720,6 +1895,22 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.get_session(session_id).await
     }
 
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        // Preserve the underlying store's deployment-mode guard. Relying on
+        // the trait default here would apply the caller's `allow_unscoped`
+        // value directly and bypass MockControlSessionStore's fail-closed
+        // MultiTenant behavior.
+        self.inner
+            .store
+            .get_session_for_tenant(session_id, org_id, allow_unscoped)
+            .await
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -1765,6 +1956,19 @@ impl SessionStore for AcpBridgeSessionStore {
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
         self.inner.store.list_sessions(filters).await
+    }
+
+    async fn list_sessions_for_tenant(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        // The trait default clears `filters.org_id` before calling
+        // `list_sessions`. That both bypasses the inner mode-specific policy
+        // and forces this bucketed store back to tenant zero. Delegate the
+        // complete tenant-aware operation instead.
+        self.inner.store.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
     }
 
     async fn associate_session_with_task(
@@ -1837,7 +2041,8 @@ impl RealAgentDependencies {
     /// * `working_dir` - Working directory for agent sessions
     pub async fn new(config: ServerConfig, working_dir: PathBuf) -> Result<Self> {
         let db = Arc::new(Database::open_in_memory().await?);
-        let session_store = AcpBridgeSessionStore::new(working_dir);
+        let session_store =
+            AcpBridgeSessionStore::new(working_dir, config.deployment_mode, Arc::clone(&db));
 
         let token_cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
@@ -1866,7 +2071,9 @@ impl RealAgentDependencies {
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             background_session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
-            agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
+            agentharborfs_snapshots: Arc::new(
+                crate::agentharborfs_snapshots::AgentHarborFsSnapshotService::new(),
+            ),
             task_controller: Some(Arc::new(MockTaskController::default())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,

@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ah_domain_types::starting_point::{
@@ -46,8 +47,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::durable_session_inspection::{DurableSessionInspectionStore, MAX_ROUTE_ALIASES};
 use crate::enrollment::tokens::BootstrapTokenScope;
 use crate::executor_presence::ExecutorPresence;
+use crate::executor_routing::ExecutorRoute;
 use crate::handlers::sessions::legacy_session_material_exists;
 use crate::models::InternalSession;
 use crate::state::AppState;
@@ -69,6 +72,9 @@ const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// registered by the local recorder while a VM launch starts.
 const PARENT_SESSION_LOCAL_MATERIAL_WAIT: Duration = Duration::from_secs(1);
 const PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Final inspection is best-effort relative to resource safety. A wedged or
+/// hostile executor must not retain a cost-bearing VM/container forever.
+const TERMINAL_INSPECTION_CAPTURE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default tenant id stamped onto a minted bootstrap token when the
 /// request body doesn't pin one.
@@ -170,7 +176,7 @@ pub struct VmSessionLaunchRequest {
     pub acp_agent_cmd: Option<String>,
     /// Snapshot provider requested for the executor-side workspace. `auto`
     /// lets the executor choose its best in-guest provider, which currently
-    /// means trying AgentFS and falling back when the daemon is unavailable.
+    /// means trying AgentHarborFS and falling back when the daemon is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_snapshots: Option<String>,
     /// Base URL the in-VM daemon will dial back to for REST JWT
@@ -688,9 +694,16 @@ pub async fn launch(
             // pull-RPC dispatcher attached to its QUIC connection.
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
-            let response =
-                dispatch_execute_agent(&state, &vm_id, &session_id, &org_id, &req, &minted.jti)
-                    .await;
+            let response = dispatch_execute_agent(
+                &state,
+                &vm_id,
+                &session_id,
+                tenant_ctx.org_id().as_str(),
+                &org_id,
+                &req,
+                &minted.jti,
+            )
+            .await;
             record_vm_session_response(
                 &state,
                 &req,
@@ -756,9 +769,16 @@ pub async fn launch(
         }
     };
     if vm_session_launch_response_is_terminal(&response) {
-        if let Err(detail) =
-            teardown_terminal_vm_session_launch(&state, &session_id, "terminal VM session response")
-                .await
+        if let Err(detail) = finalize_terminal_vm_session_launch(
+            &state,
+            tenant_ctx.org_id().as_str(),
+            &org_id,
+            &session_id,
+            &vm_id,
+            &req,
+            "terminal VM session response",
+        )
+        .await
         {
             warn!(
                 vm_id = %vm_id,
@@ -788,139 +808,327 @@ pub(crate) async fn teardown_active_vm_session_launch(
     session_id: &str,
     reason: &str,
 ) -> Result<bool, String> {
-    teardown_active_vm_session_launch_with_route_cleanup(state, session_id, reason, true).await
+    teardown_active_vm_session_launch_with_capture_timeout(
+        state,
+        session_id,
+        reason,
+        TERMINAL_INSPECTION_CAPTURE_TIMEOUT,
+    )
+    .await
 }
 
-async fn teardown_terminal_vm_session_launch(
+async fn teardown_active_vm_session_launch_with_capture_timeout(
     state: &AppState,
     session_id: &str,
     reason: &str,
+    capture_timeout: Duration,
 ) -> Result<bool, String> {
-    teardown_active_vm_session_launch_with_route_cleanup(state, session_id, reason, false).await
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let reason = reason.to_string();
+    await_lifecycle_task(tokio::spawn(async move {
+        let _lifecycle_guard = vm_session_lifecycle_lock(&state, &session_id).lock_owned().await;
+        let spec = claim_active_vm_session_launch(&state, &session_id).await;
+        if let Err(detail) =
+            capture_active_vm_session_inspection(&state, &session_id, capture_timeout).await
+        {
+            warn!(
+                session_id,
+                reason,
+                error = %detail,
+                "active VM session inspection capture failed; proceeding with teardown"
+            );
+        }
+        let Some(spec) = spec else {
+            // Route-only sessions predate the launch registry and can also be
+            // produced by integrations that own their runtime elsewhere. Stop
+            // still has to reap their canonical route, but only while it is
+            // self-bound; an alias rebound to another child must survive.
+            forget_self_bound_executor_session_route(&state, &session_id, &reason).await;
+            return Ok(false);
+        };
+        teardown_claimed_vm_session_launch(&state, &session_id, &reason, spec).await
+    }))
+    .await
 }
 
-async fn teardown_active_vm_session_launch_with_route_cleanup(
+async fn finalize_terminal_vm_session_launch(
     state: &AppState,
+    storage_tenant_id: &str,
+    route_tenant_id: &str,
     session_id: &str,
+    expected_executor_id: &str,
+    req: &VmSessionLaunchRequest,
     reason: &str,
-    forget_routes: bool,
 ) -> Result<bool, String> {
-    let spec = state.active_vm_session_launches.lock().await.remove(session_id);
-    let expected_executor_id = spec.as_ref().map(|spec| spec.vm_name.clone());
-    if forget_routes {
-        forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason)
-            .await;
-    } else {
-        forget_own_executor_session_route(
-            state,
-            session_id,
-            expected_executor_id.as_deref(),
-            reason,
+    let state = state.clone();
+    let storage_tenant_id = storage_tenant_id.to_string();
+    let route_tenant_id = route_tenant_id.to_string();
+    let session_id = session_id.to_string();
+    let expected_executor_id = expected_executor_id.to_string();
+    let req = req.clone();
+    let reason = reason.to_string();
+    await_lifecycle_task(tokio::spawn(async move {
+        let _lifecycle_guard = vm_session_lifecycle_lock(&state, &session_id).lock_owned().await;
+        let Some(spec) = claim_active_vm_session_launch(&state, &session_id).await else {
+            return Ok(false);
+        };
+        if spec.vm_name != expected_executor_id {
+            restore_active_vm_session_launch(&state, &session_id, spec).await;
+            return Err(format!(
+                "active VM session '{session_id}' is bound to an unexpected executor"
+            ));
+        }
+        if let Err(detail) = capture_terminal_vm_session_inspection(
+            &state,
+            &storage_tenant_id,
+            &route_tenant_id,
+            &session_id,
+            &req,
         )
-        .await;
-        tracing::debug!(
-            session_id,
-            expected_executor_id,
-            reason,
-            "preserving executor parent-alias routes during terminal VM session cleanup"
-        );
-    }
-    let Some(spec) = spec else {
-        return Ok(false);
-    };
-    state.vm_session_launcher.teardown(&spec).await.map_err(|detail| {
-        format!("teardown active VM session '{session_id}' during {reason} failed: {detail}")
-    })?;
-    Ok(true)
+        .await
+        {
+            // Capture is all-or-nothing, but resource safety is authoritative:
+            // malformed, oversized, unavailable, or timed-out executors must
+            // never retain a cost-bearing runtime.
+            warn!(
+                expected_executor_id,
+                session_id,
+                error = %detail,
+                "terminal VM session inspection capture failed; proceeding with teardown"
+            );
+        }
+        let result = teardown_claimed_vm_session_launch(&state, &session_id, &reason, spec).await;
+        if result.is_ok() {
+            forget_executor_parent_aliases_from_request(
+                &state,
+                &session_id,
+                &expected_executor_id,
+                &req,
+                &reason,
+            )
+            .await;
+        }
+        result
+    }))
+    .await
 }
 
-async fn forget_own_executor_session_route(
+async fn forget_executor_parent_aliases_from_request(
     state: &AppState,
     session_id: &str,
-    expected_executor_id: Option<&str>,
+    expected_executor_id: &str,
+    req: &VmSessionLaunchRequest,
     reason: &str,
 ) {
     let Some(router) = state.executor_session_router.as_ref() else {
         return;
     };
-    router.forget_session_route(session_id).await;
+    let route_session_ids = match executor_route_session_ids_for_request(session_id, req) {
+        Ok(route_session_ids) => route_session_ids,
+        Err(error) => {
+            tracing::warn!(session_id, reason, %error, "request-declared route aliases are invalid");
+            return;
+        }
+    };
+    for route_session_id in route_session_ids {
+        if route_session_id == session_id {
+            continue;
+        }
+        let removed = router
+            .forget_session_route_if_executor_binding_matches(
+                &route_session_id,
+                expected_executor_id,
+                session_id,
+            )
+            .await;
+        tracing::debug!(
+            session_id = %route_session_id,
+            launch_session_id = %session_id,
+            expected_executor_id,
+            removed,
+            reason,
+            "forgot request-declared executor parent alias during terminal teardown"
+        );
+    }
+}
+
+async fn claim_active_vm_session_launch(
+    state: &AppState,
+    session_id: &str,
+) -> Option<VmLaunchSpec> {
+    state.active_vm_session_launches.lock().await.remove(session_id)
+}
+
+fn vm_session_lifecycle_lock(
+    state: &AppState,
+    session_id: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    type LifecycleKey = (usize, String);
+    type LifecycleLock = tokio::sync::Mutex<()>;
+    static LOCKS: OnceLock<
+        std::sync::Mutex<HashMap<LifecycleKey, std::sync::Weak<LifecycleLock>>>,
+    > = OnceLock::new();
+
+    let state_id = std::sync::Arc::as_ptr(&state.active_vm_session_launches) as usize;
+    let registry = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut locks = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Completed sessions leave only weak entries. Pruning on every lifecycle
+    // operation keeps attacker-selected session ids from growing this process
+    // registry without bound.
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let key = (state_id, session_id.to_string());
+    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = std::sync::Arc::new(LifecycleLock::new(()));
+    locks.insert(key, std::sync::Arc::downgrade(&lock));
+    lock
+}
+
+async fn restore_active_vm_session_launch(state: &AppState, session_id: &str, spec: VmLaunchSpec) {
+    state
+        .active_vm_session_launches
+        .lock()
+        .await
+        .entry(session_id.to_string())
+        .or_insert(spec);
+}
+
+async fn teardown_claimed_vm_session_launch(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+    spec: VmLaunchSpec,
+) -> Result<bool, String> {
+    if let Err(detail) = state.vm_session_launcher.teardown(&spec).await {
+        restore_active_vm_session_launch(state, session_id, spec).await;
+        return Err(format!(
+            "teardown active VM session '{session_id}' during {reason} failed: {detail}"
+        ));
+    }
+    // Keep the exact live binding available when provider teardown fails so a
+    // later stop/delete can retry safely. Once the cost-bearing resource is
+    // gone, binding-checked parent cleanup prevents this child from deleting a
+    // route that has already been rebound.
+    forget_executor_session_route(state, session_id, &spec.vm_name, reason).await;
+    Ok(true)
+}
+
+async fn await_lifecycle_task(
+    task: tokio::task::JoinHandle<Result<bool, String>>,
+) -> Result<bool, String> {
+    task.await
+        .map_err(|error| format!("VM session lifecycle task failed: {error}"))?
+}
+
+async fn forget_self_bound_executor_session_route(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+) {
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return;
+    };
+    let Some(ExecutorRoute::Executor {
+        executor_id,
+        executor_session_id,
+        ..
+    }) = router.route_session(session_id).await
+    else {
+        return;
+    };
+    if executor_session_id != session_id {
+        tracing::debug!(
+            session_id,
+            executor_session_id,
+            reason,
+            "preserving canonical route rebound to another executor session"
+        );
+        return;
+    }
+
+    let removed = router
+        .forget_session_route_if_executor_binding_matches(
+            session_id,
+            &executor_id,
+            &executor_session_id,
+        )
+        .await;
     tracing::debug!(
         session_id,
-        launch_session_id = %session_id,
-        expected_executor_id,
+        expected_executor_id = %executor_id,
+        removed,
         reason,
-        "forgot own executor session route during VM session launch teardown"
+        "forgot self-bound executor session route without an active launch spec"
     );
 }
 
 async fn forget_executor_session_route(
     state: &AppState,
     session_id: &str,
-    expected_executor_id: Option<&str>,
+    expected_executor_id: &str,
     reason: &str,
 ) {
     let Some(router) = state.executor_session_router.as_ref() else {
         return;
     };
-    let parent_route_session_ids: Vec<String> =
-        match state.background_session_store.get_session(session_id).await {
-            Ok(Some(internal)) => {
-                let mut parents: Vec<String> = Vec::new();
-                for parent_session_id in &internal.session.parent_session_ids {
-                    push_unique_non_blank(&mut parents, parent_session_id);
+    let parent_route_session_ids: Vec<String> = match state
+        .background_session_store
+        .get_session(session_id)
+        .await
+    {
+        Ok(Some(internal)) => {
+            let mut candidates = vec![session_id.to_string()];
+            for parent_session_id in &internal.session.parent_session_ids {
+                if let Err(error) =
+                    push_unique_inspection_route_id(&mut candidates, parent_session_id)
+                {
+                    tracing::warn!(session_id, reason, %error, "invalid VM session parent alias ignored during route cleanup");
+                    if candidates.len() >= MAX_ROUTE_ALIASES {
+                        break;
+                    }
                 }
-                // The own session id is handled separately and must not be
-                // treated as a parent alias.
-                parents.retain(|id| id != session_id);
-                parents
             }
-            Ok(None) => Vec::new(),
-            Err(err) => {
-                tracing::warn!(
-                    session_id,
-                    reason,
-                    error = %err,
-                    "failed to load VM session metadata while forgetting executor routes"
-                );
-                Vec::new()
-            }
-        };
+            // The own session id is handled separately and must not be
+            // treated as a parent alias.
+            candidates.retain(|id| id != session_id);
+            candidates
+        }
+        Ok(None) => Vec::new(),
+        Err(err) => {
+            tracing::warn!(
+                session_id,
+                reason,
+                error = %err,
+                "failed to load VM session metadata while forgetting executor routes"
+            );
+            Vec::new()
+        }
+    };
 
-    // The session's own route is keyed by its own session id and can only
-    // have been registered by this session's launch — `launch_session_id`
-    // builds the key from the launch's per-VM bootstrap_jti, which is
-    // unique per launch. Unconditional removal is therefore safe and acts
-    // as a defense-in-depth sweep even when `expected_executor_id` is
-    // missing because the launch spec was already drained by an earlier
-    // teardown.
-    router.forget_session_route(session_id).await;
+    // Launch ids are designed to be unique, but cleanup still verifies the
+    // exact executor + child binding. A corrupted registration or unexpected
+    // key reuse must not let an older lifecycle task erase a newer live route.
+    let removed = router
+        .forget_session_route_if_executor_binding_matches(
+            session_id,
+            expected_executor_id,
+            session_id,
+        )
+        .await;
     tracing::debug!(
         session_id,
         launch_session_id = %session_id,
         expected_executor_id,
+        removed,
         reason,
         "forgot executor session route during VM session launch teardown"
     );
 
-    // Parent-alias routes can be rebound by a different live session that
-    // shares the same parent_session_id. When the launch spec is missing
-    // we cannot prove this teardown still owns the alias, so we MUST NOT
-    // remove it. Unconditional removal here would silently de-route the
-    // current owner's `/api/v1/sessions/{parent}/diff` dispatch and force
-    // it through the host-local fallback, exposing stale or wrong
-    // workspace state to subsequent reads.
-    let Some(expected_executor_id) = expected_executor_id else {
-        if !parent_route_session_ids.is_empty() {
-            tracing::debug!(
-                session_id,
-                reason,
-                parent_count = parent_route_session_ids.len(),
-                "executor parent-alias cleanup skipped: spec already drained by an earlier \
-                 teardown; surviving aliases belong to a different live session"
-            );
-        }
-        return;
-    };
+    // Parent aliases can be rebound by a different live child, including on
+    // the same executor. Exact binding checks prevent this teardown from
+    // silently de-routing the current owner's session inspection.
 
     for route_session_id in parent_route_session_ids {
         let removed = router
@@ -939,6 +1147,267 @@ async fn forget_executor_session_route(
             "forgot executor session route during VM session launch teardown"
         );
     }
+}
+
+async fn capture_terminal_vm_session_inspection(
+    state: &AppState,
+    storage_tenant_id: &str,
+    route_tenant_id: &str,
+    session_id: &str,
+    req: &VmSessionLaunchRequest,
+) -> Result<(), String> {
+    let route_session_ids = executor_route_session_ids_for_request(session_id, req)?;
+    capture_terminal_vm_session_inspection_for_routes(
+        state,
+        storage_tenant_id,
+        route_tenant_id,
+        session_id,
+        route_session_ids,
+    )
+    .await
+}
+
+async fn capture_active_vm_session_inspection(
+    state: &AppState,
+    session_id: &str,
+    capture_timeout: Duration,
+) -> Result<(), String> {
+    crate::durable_session_inspection::validate_identifier("canonical session id", session_id)
+        .map_err(|error| error.to_string())?;
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return Ok(());
+    };
+    let Some(route_tenant_id) = router.route_tenant_id(session_id).await else {
+        // No tenant-bound canonical executor route means this is an early,
+        // local, legacy, or already-drained teardown with nothing remote to
+        // capture.
+        return Ok(());
+    };
+    let internal = state
+        .background_session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| format!("load active VM session metadata before capture: {error}"))?
+        .ok_or_else(|| format!("active VM session '{session_id}' has no durable metadata"))?;
+    let metadata_tenant_id = internal.session.org_id.as_deref().unwrap_or(&route_tenant_id);
+    if metadata_tenant_id != route_tenant_id {
+        return Err(format!(
+            "active VM session '{session_id}' metadata and route tenants disagree"
+        ));
+    }
+    // Single-user middleware always resolves REST requests to tenant zero, even
+    // when a legacy launch supplied a non-UUID org label for executor routing.
+    // Persist under the tenant that later inspection handlers will actually use.
+    let storage_tenant_id = if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::SingleUser
+    ) {
+        DEFAULT_TENANT_ID
+    } else {
+        metadata_tenant_id
+    };
+    let mut route_session_ids = vec![session_id.to_string()];
+    for parent_session_id in &internal.session.parent_session_ids {
+        push_unique_inspection_route_id(&mut route_session_ids, parent_session_id)?;
+    }
+    capture_terminal_vm_session_inspection_for_routes_with_timeout(
+        state,
+        storage_tenant_id,
+        &route_tenant_id,
+        session_id,
+        route_session_ids,
+        capture_timeout,
+    )
+    .await
+}
+
+async fn capture_terminal_vm_session_inspection_for_routes(
+    state: &AppState,
+    storage_tenant_id: &str,
+    route_tenant_id: &str,
+    session_id: &str,
+    candidate_route_session_ids: Vec<String>,
+) -> Result<(), String> {
+    capture_terminal_vm_session_inspection_for_routes_with_timeout(
+        state,
+        storage_tenant_id,
+        route_tenant_id,
+        session_id,
+        candidate_route_session_ids,
+        TERMINAL_INSPECTION_CAPTURE_TIMEOUT,
+    )
+    .await
+}
+
+async fn capture_terminal_vm_session_inspection_for_routes_with_timeout(
+    state: &AppState,
+    storage_tenant_id: &str,
+    route_tenant_id: &str,
+    session_id: &str,
+    candidate_route_session_ids: Vec<String>,
+    capture_timeout: Duration,
+) -> Result<(), String> {
+    if candidate_route_session_ids.len() > MAX_ROUTE_ALIASES {
+        return Err(format!(
+            "terminal inspection supplied {} route aliases; maximum is {MAX_ROUTE_ALIASES}",
+            candidate_route_session_ids.len()
+        ));
+    }
+    crate::durable_session_inspection::validate_identifier("storage tenant id", storage_tenant_id)
+        .map_err(|error| error.to_string())?;
+    crate::durable_session_inspection::validate_identifier("route tenant id", route_tenant_id)
+        .map_err(|error| error.to_string())?;
+    crate::durable_session_inspection::validate_identifier("canonical session id", session_id)
+        .map_err(|error| error.to_string())?;
+    for route_session_id in &candidate_route_session_ids {
+        crate::durable_session_inspection::validate_identifier(
+            "route session id",
+            route_session_id,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
+        "recordings directory is not configured; durable inspection storage is unavailable"
+            .to_string()
+    })?;
+    let router = state
+        .executor_session_router
+        .as_ref()
+        .ok_or_else(|| "executor session router is not configured".to_string())?;
+
+    let owner_before = router
+        .route_tenant_id(session_id)
+        .await
+        .ok_or_else(|| format!("canonical executor route '{session_id}' has no tenant binding"))?;
+    if owner_before != route_tenant_id {
+        return Err(format!(
+            "canonical executor route '{session_id}' belongs to a different tenant"
+        ));
+    }
+    let (executor_id, executor_session_id, client) = match router.route_session(session_id).await {
+        Some(ExecutorRoute::Executor {
+            executor_id,
+            executor_session_id,
+            client,
+        }) => (executor_id, executor_session_id, client),
+        Some(ExecutorRoute::Local) => {
+            return Err(format!(
+                "canonical session '{session_id}' is not executor-resident"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "canonical executor route '{session_id}' is missing"
+            ));
+        }
+    };
+    if router.route_tenant_id(session_id).await.as_deref() != Some(route_tenant_id) {
+        return Err(format!(
+            "canonical executor route '{session_id}' changed tenant ownership during capture setup"
+        ));
+    }
+    if executor_session_id != session_id {
+        return Err(format!(
+            "canonical route '{session_id}' points at unexpected executor session '{executor_session_id}'"
+        ));
+    }
+
+    // Parent aliases may have been rebound while this child was completing.
+    // Publish only aliases that still identify this exact executor binding;
+    // the canonical child key is always included by the store.
+    let mut route_session_ids = vec![session_id.to_string()];
+    for candidate in candidate_route_session_ids {
+        if candidate == session_id {
+            continue;
+        }
+        let tenant_before = router.route_tenant_id(&candidate).await;
+        let route = router.route_session(&candidate).await;
+        let tenant_after = router.route_tenant_id(&candidate).await;
+        if tenant_before.as_deref() == Some(route_tenant_id)
+            && tenant_after.as_deref() == Some(route_tenant_id)
+            && matches!(
+                route,
+                Some(ExecutorRoute::Executor {
+                    executor_id: ref candidate_executor_id,
+                    executor_session_id: ref candidate_executor_session_id,
+                    ..
+                }) if candidate_executor_id == &executor_id
+                    && candidate_executor_session_id == session_id
+            )
+        {
+            push_unique_inspection_route_id(&mut route_session_ids, &candidate)?;
+        }
+    }
+
+    let store = DurableSessionInspectionStore::new(recordings_dir);
+    // Reusing a parent recording id supersedes its prior terminal child. A
+    // fail-closed reservation makes the previous bundle unreadable before any
+    // remote RPC and prevents an older concurrent capture from overwriting a
+    // newer binding.
+    let reservation = store
+        .reserve_capture_aliases_if_binding_matches(
+            storage_tenant_id,
+            session_id,
+            &route_session_ids,
+            &executor_id,
+        )
+        .await
+        .map_err(|error| format!("reserve durable aliases before capture: {error}"))?;
+
+    let captured =
+        tokio::time::timeout(capture_timeout, store.capture_reserved(reservation, client))
+            .await
+            .map_err(|_| {
+                format!(
+                    "terminal inspection capture exceeded {} seconds",
+                    capture_timeout.as_secs_f64()
+                )
+            })?
+            .map_err(|error| error.to_string())?;
+    // Publication is bounded by the validated bundle limits and runs on the
+    // blocking pool, but it is deliberately outside the executor deadline.
+    // Dropping a timed-out future must never leave an unabortable writer that
+    // can publish after route cleanup or alias rebinding.
+    store.persist_captured(captured).await.map_err(|error| error.to_string())?;
+
+    // Any route can be rebound while the executor RPCs are in flight. Remove
+    // only this child's durable publication when that happened; a
+    // concurrently completed replacement is protected by the canonical-id
+    // comparison inside the store lock.
+    for route_session_id in &route_session_ids {
+        let tenant_before = router.route_tenant_id(route_session_id).await;
+        let route = router.route_session(route_session_id).await;
+        let tenant_after = router.route_tenant_id(route_session_id).await;
+        let still_owned = tenant_before.as_deref() == Some(route_tenant_id)
+            && tenant_after.as_deref() == Some(route_tenant_id)
+            && match route {
+                Some(ExecutorRoute::Executor {
+                    executor_id: ref candidate_executor_id,
+                    executor_session_id: ref candidate_executor_session_id,
+                    ..
+                }) => {
+                    candidate_executor_id == &executor_id
+                        && candidate_executor_session_id == session_id
+                }
+                Some(ExecutorRoute::Local) | None => false,
+            };
+        if !still_owned {
+            store
+                .remove_session_if_binding_matches_async(
+                    storage_tenant_id,
+                    route_session_id,
+                    session_id,
+                    &executor_id,
+                )
+                .await
+                .map_err(|error| {
+                    format!(
+                        "remove rebound durable alias '{route_session_id}' after capture: {error}"
+                    )
+                })?;
+        }
+    }
+    Ok(())
 }
 
 fn vm_session_launch_response_is_terminal(response: &VmSessionLaunchResponse) -> bool {
@@ -1150,7 +1619,7 @@ async fn record_vm_session_state(
                     parent_session_ids: parent_session_ids_for_request(req),
                     continues_from: None,
                     forked_from: None,
-                    agentfs_branch_id: None,
+                    agentharborfs_branch_id: None,
                     base_snapshot: starting_point_base_snapshot_for_request(req),
                     starting_point_selection: req.starting_point_selection.clone(),
                     starting_point_fallback_reason: req
@@ -1456,41 +1925,72 @@ fn parent_session_ids_for_request(req: &VmSessionLaunchRequest) -> Vec<String> {
 fn executor_route_session_ids_for_request(
     session_id: &str,
     req: &VmSessionLaunchRequest,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
+    crate::durable_session_inspection::validate_identifier("canonical session id", session_id)
+        .map_err(|error| error.to_string())?;
     let mut route_session_ids = vec![session_id.to_string()];
-    if let Some(parent_session_id) = non_blank_string(&req.parent_session_id) {
-        push_unique_non_blank(&mut route_session_ids, &parent_session_id);
+    if let Some(parent_session_id) = req.parent_session_id.as_deref() {
+        push_unique_inspection_route_id(&mut route_session_ids, parent_session_id)?;
     }
-    route_session_ids
+    Ok(route_session_ids)
 }
 
-fn push_unique_non_blank(route_session_ids: &mut Vec<String>, value: &str) {
+fn push_unique_inspection_route_id(
+    route_session_ids: &mut Vec<String>,
+    value: &str,
+) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() || route_session_ids.iter().any(|id| id == value) {
-        return;
+        return Ok(());
+    }
+    crate::durable_session_inspection::validate_identifier("route session id", value)
+        .map_err(|error| error.to_string())?;
+    if route_session_ids.len() >= MAX_ROUTE_ALIASES {
+        return Err(format!(
+            "terminal inspection supplied more than {MAX_ROUTE_ALIASES} route aliases"
+        ));
     }
     route_session_ids.push(value.to_string());
+    Ok(())
 }
 
 async fn register_executor_session_routes(
     state: &AppState,
     vm_id: &str,
     session_id: &str,
-    org_id: &str,
+    storage_tenant_id: &str,
+    route_tenant_id: &str,
     req: &VmSessionLaunchRequest,
     client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient>,
-) {
+) -> Result<(), String> {
     let Some(router) = state.executor_session_router.as_ref() else {
-        return;
+        return Ok(());
     };
+    let route_session_ids = executor_route_session_ids_for_request(session_id, req)?;
 
-    for route_session_id in executor_route_session_ids_for_request(session_id, req) {
+    // A newly live binding must hide any terminal bundle retained under a
+    // reused parent alias before the route itself becomes observable. The
+    // pending reservation also prevents a superseded capture from publishing
+    // after this launch has taken ownership of the alias.
+    if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+        DurableSessionInspectionStore::new(recordings_dir)
+            .reserve_capture_aliases_for_binding(
+                storage_tenant_id,
+                session_id,
+                &route_session_ids,
+                vm_id,
+            )
+            .await
+            .map_err(|error| format!("reserve durable aliases for live executor route: {error}"))?;
+    }
+
+    for route_session_id in route_session_ids {
         router
             .register_executor_route_alias_with_tenant(
                 &route_session_id,
                 session_id,
                 vm_id,
-                org_id,
+                route_tenant_id,
                 client.clone(),
             )
             .await;
@@ -1498,10 +1998,11 @@ async fn register_executor_session_routes(
             vm_id = %vm_id,
             session_id = %route_session_id,
             launch_session_id = %session_id,
-            org_id,
+            org_id = route_tenant_id,
             "SC9: registered session in executor router for pull-RPC dispatch"
         );
     }
+    Ok(())
 }
 
 /// Lifecycle security gate: refuse a launch whose `parent_session_id` is not
@@ -1812,7 +2313,8 @@ async fn dispatch_execute_agent(
     state: &AppState,
     vm_id: &str,
     session_id: &str,
-    org_id: &str,
+    storage_tenant_id: &str,
+    route_tenant_id: &str,
     req: &VmSessionLaunchRequest,
     bootstrap_jti: &str,
 ) -> VmSessionLaunchResponse {
@@ -1842,14 +2344,37 @@ async fn dispatch_execute_agent(
     // SC9: register the session in the executor-session router so subsequent
     // pull-RPC-backed REST endpoints (notably
     // `GET /api/v1/sessions/{id}/diff`) route the request over THIS QUIC
-    // connection instead of falling back to the host's local AgentFS state.
-    // The route stays installed for the lifetime of the session id; on
-    // executor disconnect the connection drops and any in-flight RPC will
-    // surface a transport error, which the REST handler maps to the
+    // connection instead of falling back to the host's local AgentHarborFS state.
+    // The route stays installed while the executor owns the live session. A
+    // terminal response captures inspection state before lifecycle teardown
+    // removes the route; an earlier disconnect instead surfaces the
     // `503 executor_unreachable` envelope via the presence check.
     let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
         std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
-    register_executor_session_routes(state, vm_id, session_id, org_id, req, client).await;
+    if let Err(detail) = register_executor_session_routes(
+        state,
+        vm_id,
+        session_id,
+        storage_tenant_id,
+        route_tenant_id,
+        req,
+        client,
+    )
+    .await
+    {
+        warn!(vm_id, session_id, error = %detail, "vm-sessions/launch: route registration failed");
+        return VmSessionLaunchResponse {
+            session_id: session_id.to_string(),
+            executor_id: vm_id.to_string(),
+            status: "error".to_string(),
+            bootstrap_jti: bootstrap_jti.to_string(),
+            detail,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            output_files: Vec::new(),
+        };
+    }
 
     let rpc_request = execute_agent_request_for_launch(req, session_id);
 
@@ -2113,6 +2638,7 @@ mod tests {
     use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
     use std::fs;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn create_test_log(test_name: &str) -> std::path::PathBuf {
         let dir = std::env::current_dir()
@@ -2122,8 +2648,44 @@ mod tests {
             .join("ah-rest-vm-sessions");
         fs::create_dir_all(&dir).expect("create vm_sessions test log dir");
         let path = dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4()));
-        fs::write(&path, format!("test={test_name}\n")).expect("write vm_sessions test log");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).expect("create private vm_sessions test log");
+        use std::io::Write as _;
+        writeln!(file, "test={test_name}").expect("write vm_sessions test log");
         path
+    }
+
+    struct FailureLog(std::path::PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    fn append_test_log(path: &std::path::Path, message: &str) {
+        use std::io::Write as _;
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open vm_sessions test log");
+        writeln!(file, "{message}").expect("append vm_sessions test log");
     }
 
     struct RouteCleanupStubClient;
@@ -2137,6 +2699,123 @@ mod tests {
             Err(crate::executor_routing::PullClientError::Transport(
                 "route cleanup test client should not be called".to_string(),
             ))
+        }
+    }
+
+    struct InspectionCaptureStubClient {
+        session_id: String,
+    }
+
+    struct HangingInspectionClient;
+
+    struct PausingInspectionClient {
+        inner: InspectionCaptureStubClient,
+        reached_diff: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_diff: tokio::sync::Notify,
+    }
+
+    struct FailOnceTeardownLauncher {
+        teardown_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::executor_routing::ExecutorPullClient for HangingInspectionClient {
+        async fn call(
+            &self,
+            _request: PullRpcRequest,
+        ) -> Result<PullRpcResponse, crate::executor_routing::PullClientError> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::executor_routing::ExecutorPullClient for PausingInspectionClient {
+        async fn call(
+            &self,
+            request: PullRpcRequest,
+        ) -> Result<PullRpcResponse, crate::executor_routing::PullClientError> {
+            if matches!(&request, PullRpcRequest::GetSessionDiff { .. }) {
+                if let Some(sender) = self.reached_diff.lock().expect("diff barrier mutex").take() {
+                    let _ = sender.send(());
+                }
+                self.release_diff.notified().await;
+            }
+            self.inner.call(request).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::vm_session_launcher::VmSessionLauncher for FailOnceTeardownLauncher {
+        async fn launch(&self, _spec: &VmLaunchSpec) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn teardown(&self, _spec: &VmLaunchSpec) -> Result<(), String> {
+            let attempt = self.teardown_calls.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                Err("injected provider teardown failure".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::executor_routing::ExecutorPullClient for InspectionCaptureStubClient {
+        async fn call(
+            &self,
+            request: PullRpcRequest,
+        ) -> Result<PullRpcResponse, crate::executor_routing::PullClientError> {
+            use ah_executor_control_proto::{
+                SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload,
+            };
+            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+
+            let file_diff = "diff --git a/src/lib.rs b/src/lib.rs\n-old\n+new\n";
+            match request {
+                PullRpcRequest::GetSessionDiff { session_id } => {
+                    assert_eq!(session_id, self.session_id);
+                    Ok(PullRpcResponse::SessionDiff(SessionDiffPayload {
+                        session_id,
+                        from_snapshot_id: "stop-before".to_string(),
+                        to_snapshot_id: "stop-after".to_string(),
+                        diff: file_diff.to_string(),
+                        stat: " src/lib.rs | 2 +-".to_string(),
+                        files_changed: 1,
+                        lines_added: 1,
+                        lines_removed: 1,
+                        files: vec![serde_json::json!({
+                            "path": "src/lib.rs",
+                            "status": "modified",
+                            "linesAdded": 1,
+                            "linesRemoved": 1,
+                            "binary": false
+                        })],
+                    }))
+                }
+                PullRpcRequest::GetSessionDiffPath { session_id, path } => {
+                    assert_eq!(session_id, self.session_id);
+                    assert_eq!(path, "src/lib.rs");
+                    Ok(PullRpcResponse::SessionDiffPath(SessionDiffPathPayload {
+                        session_id,
+                        path,
+                        diff: file_diff.to_string(),
+                    }))
+                }
+                PullRpcRequest::ReadSessionFile { session_id, path } => {
+                    assert_eq!(session_id, self.session_id);
+                    assert_eq!(path, "src/lib.rs");
+                    Ok(PullRpcResponse::SessionFile(SessionFilePayload {
+                        session_id,
+                        path,
+                        snapshot_id: "stop-after".to_string(),
+                        content_type: "text/plain".to_string(),
+                        size_bytes: 4,
+                        bytes_b64: B64.encode(b"new\n"),
+                    }))
+                }
+                _ => unreachable!("inspection fixture received unrelated pull RPC"),
+            }
         }
     }
 
@@ -2312,6 +2991,8 @@ mod tests {
 
     #[tokio::test]
     async fn vm_session_creation_preserves_selected_team_and_task_scope() {
+        let log = create_test_log("vm-session-selected-team-and-task-scope");
+        let _failure_log = FailureLog(log.clone());
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
                 .await
@@ -2354,6 +3035,50 @@ mod tests {
             .await
             .unwrap();
 
+        let mut foreground_request = sample_request(Some("foreground review session"));
+        foreground_request.parent_session_id = Some("foreground-review-session".to_string());
+        assert_eq!(
+            verified_task_id_for_request(
+                &state,
+                tenant.org_id().as_str(),
+                &foreground_request,
+                Some(&team_a),
+            )
+            .await
+            .unwrap(),
+            None,
+            "a foreground session with no task_id must not require or invent a persisted task link; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            "foreground task_id=None accepted without inventing a task link",
+        );
+
+        let mut missing_task_request = sample_request(Some("missing task must fail closed"));
+        missing_task_request.task_id = Some("missing-persisted-task".to_string());
+        let missing_task = verified_task_id_for_request(
+            &state,
+            tenant.org_id().as_str(),
+            &missing_task_request,
+            Some(&team_a),
+        )
+        .await
+        .expect_err("an arbitrary missing task id must be rejected");
+        assert_eq!(
+            missing_task.status(),
+            StatusCode::FORBIDDEN,
+            "a nonexistent task_id must fail closed; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            &format!(
+                "missing task_id rejected with status={}",
+                missing_task.status()
+            ),
+        );
+
         let session_id = "vm-team-a-session";
         let mut request = sample_request(Some("run in Team A"));
         request.task_id = Some(task_id.to_string());
@@ -2378,7 +3103,8 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(team_a.as_str()),
-            "the VM session row must be stamped with the selected team"
+            "the VM session row must be stamped with the selected team; log={}",
+            log.display()
         );
         assert_eq!(
             DbSessionStore::for_database(state.db.as_ref(), &tenant)
@@ -2388,7 +3114,8 @@ mod tests {
                 .and_then(|record| record.task_id)
                 .as_deref(),
             Some(task_id),
-            "the VM session must retain its verified same-team task link"
+            "the VM session must retain its verified same-team task link; log={}",
+            log.display()
         );
         assert!(
             parent_session_ownership_visible(
@@ -2400,7 +3127,8 @@ mod tests {
             )
             .await
             .unwrap(),
-            "the owning team must be allowed to reuse the session as a parent"
+            "the owning team must be allowed to reuse the session as a parent; log={}",
+            log.display()
         );
         assert!(
             !parent_session_ownership_visible(
@@ -2412,14 +3140,31 @@ mod tests {
             )
             .await
             .unwrap(),
-            "a same-org foreign team must not reuse the VM session as a parent"
+            "a same-org foreign team must not reuse the VM session as a parent; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            &format!("same-team task_id={task_id} persisted on session_id={session_id}"),
         );
 
         let forbidden =
             verified_task_id_for_request(&state, tenant.org_id().as_str(), &request, Some(&team_b))
                 .await
                 .expect_err("Team B must not attach a VM session to Team A's task");
-        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            forbidden.status(),
+            StatusCode::FORBIDDEN,
+            "an explicit task_id must remain scoped to its selected team; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            &format!(
+                "cross-team task reuse rejected with status={}",
+                forbidden.status()
+            ),
+        );
     }
 
     #[tokio::test]
@@ -2484,10 +3229,12 @@ mod tests {
             "executor-parent-alias",
             "vm-launch-session",
             DEFAULT_TENANT_ID,
+            DEFAULT_TENANT_ID,
             &request,
             client,
         )
-        .await;
+        .await
+        .expect("route registration");
 
         assert!(
             router.route_session("vm-launch-session").await.is_some(),
@@ -2506,6 +3253,74 @@ mod tests {
             router.route_tenant_id("parent-recording-session").await.as_deref(),
             Some(DEFAULT_TENANT_ID),
             "the parent alias must be bound to the authenticated tenant"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_inspection_live_route_registration_invalidates_stale_parent_bundle() {
+        let log = create_test_log("live-route-invalidates-stale-durable-parent");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("inspection tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            ..crate::ServerConfig::default()
+        };
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock deps");
+        let mut state = deps.into_state();
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let store = DurableSessionInspectionStore::new(&recordings_dir);
+        let prior_child = "vm-session-prior-live-alias";
+        let replacement_child = "vm-session-replacement-live-alias";
+        let parent = "parent-recording-reused-live-alias";
+        store
+            .capture_and_persist(
+                DEFAULT_TENANT_ID,
+                prior_child,
+                &[parent.to_string()],
+                Arc::new(InspectionCaptureStubClient {
+                    session_id: prior_child.to_string(),
+                }),
+            )
+            .await
+            .expect("capture prior terminal parent binding");
+
+        let mut request = sample_request(Some("replacement live session"));
+        request.parent_session_id = Some(parent.to_string());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        register_executor_session_routes(
+            &state,
+            "replacement-executor",
+            replacement_child,
+            DEFAULT_TENANT_ID,
+            DEFAULT_TENANT_ID,
+            &request,
+            client,
+        )
+        .await
+        .expect("reserve aliases and register replacement route");
+
+        assert!(router.route_session(parent).await.is_some());
+        let error = store
+            .load(DEFAULT_TENANT_ID, parent)
+            .expect_err("live parent reservation must hide the prior terminal bundle");
+        assert!(error.to_string().contains("did not publish a complete bundle"));
+        assert!(
+            store
+                .load(DEFAULT_TENANT_ID, prior_child)
+                .expect("load prior canonical child")
+                .is_some(),
+            "reusing a parent alias must not destroy the prior canonical child's inspection"
+        );
+        append_test_log(
+            &log,
+            "live route became visible only after stale durable parent invalidation",
         );
     }
 
@@ -2579,7 +3394,521 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_vm_session_cleanup_preserves_parent_route_alias_for_inspection() {
+    async fn teardown_active_vm_session_launch_captures_before_stop_or_delete_cleanup() {
+        let log = create_test_log("teardown-active-captures-before-stop-delete");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("inspection tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            ..crate::ServerConfig::default()
+        };
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let session_id = "vm-session-stopped-before-launch-return";
+        let parent_session_id = "parent-recording-stopped-session";
+        let executor_id = "vm-stopped-session";
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(InspectionCaptureStubClient {
+                session_id: session_id.to_string(),
+            });
+        router
+            .set_executor_route_alias_with_tenant(
+                session_id,
+                session_id,
+                executor_id,
+                DEFAULT_TENANT_ID,
+                client.clone(),
+            )
+            .await;
+        router
+            .set_executor_route_alias_with_tenant(
+                parent_session_id,
+                session_id,
+                executor_id,
+                DEFAULT_TENANT_ID,
+                client,
+            )
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("capture stopped session"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        assert!(
+            teardown_active_vm_session_launch(&state, session_id, "stop/delete lifecycle")
+                .await
+                .expect("capture then teardown"),
+            "active runtime must be torn down; log={} ",
+            log.display()
+        );
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![executor_id.to_string()],
+            "provider teardown follows capture; log={}",
+            log.display()
+        );
+        assert!(router.route_session(session_id).await.is_none());
+        assert!(router.route_session(parent_session_id).await.is_none());
+
+        let store = DurableSessionInspectionStore::new(&recordings_dir);
+        let child = store
+            .load(DEFAULT_TENANT_ID, session_id)
+            .expect("load child after teardown")
+            .expect("child capture exists");
+        assert_eq!(child.diff().to_snapshot_id, "stop-after");
+        let parent = store
+            .load(DEFAULT_TENANT_ID, parent_session_id)
+            .expect("load parent after teardown")
+            .expect("parent capture exists");
+        assert_eq!(parent.canonical_session_id(), session_id);
+        assert_eq!(
+            parent
+                .file("src/lib.rs")
+                .expect("captured file")
+                .content()
+                .expect("decode captured content")
+                .expect("non-deleted content")
+                .bytes,
+            b"new\n"
+        );
+        append_test_log(
+            &log,
+            "stop/delete teardown captured child and parent before cleanup",
+        );
+    }
+
+    #[tokio::test]
+    async fn single_user_stop_capture_uses_default_tenant_storage_scope() {
+        let log = create_test_log("single-user-stop-capture-default-tenant");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("inspection tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            deployment_mode: crate::config::DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let session_id = "vm-session-single-user-legacy-org";
+        let parent_session_id = "parent-recording-single-user-legacy-org";
+        let executor_id = "vm-single-user-legacy-org";
+        let legacy_route_tenant = "legacy-local-org";
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(InspectionCaptureStubClient {
+                session_id: session_id.to_string(),
+            });
+        for route_session_id in [session_id, parent_session_id] {
+            router
+                .set_executor_route_alias_with_tenant(
+                    route_session_id,
+                    session_id,
+                    executor_id,
+                    legacy_route_tenant,
+                    client.clone(),
+                )
+                .await;
+        }
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("capture legacy single-user tenant"));
+        request.org_id = Some(legacy_route_tenant.to_string());
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            legacy_route_tenant,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        assert!(
+            state
+                .background_session_store
+                .get_session_for_tenant(session_id, DEFAULT_TENANT_ID, true)
+                .await
+                .expect("read legacy single-user session")
+                .is_some(),
+            "single-user REST scope must own the legacy-labeled session; log={}",
+            log.display()
+        );
+        assert!(
+            teardown_active_vm_session_launch(&state, session_id, "single-user stop")
+                .await
+                .expect("capture then teardown"),
+            "single-user runtime must be torn down; log={}",
+            log.display()
+        );
+
+        let store = DurableSessionInspectionStore::new(&recordings_dir);
+        for route_session_id in [session_id, parent_session_id] {
+            let inspection = store
+                .load(DEFAULT_TENANT_ID, route_session_id)
+                .expect("load through single-user REST tenant")
+                .expect("single-user terminal inspection exists");
+            assert_eq!(inspection.canonical_session_id(), session_id);
+            assert!(
+                store
+                    .load(legacy_route_tenant, route_session_id)
+                    .expect("legacy route tenant lookup")
+                    .is_none(),
+                "capture must not be stranded under a tenant REST cannot resolve; log={}",
+                log.display()
+            );
+        }
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![executor_id.to_string()]
+        );
+        assert!(router.route_session(session_id).await.is_none());
+        assert!(router.route_session(parent_session_id).await.is_none());
+        append_test_log(
+            &log,
+            "legacy single-user route tenant captured under the default REST tenant before teardown",
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_inspection_teardown_failure_restores_spec_and_live_route_for_retry() {
+        let log = create_test_log("teardown-failure-restores-live-binding");
+        let _failure_log = FailureLog(log.clone());
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let launcher = Arc::new(FailOnceTeardownLauncher {
+            teardown_calls: AtomicUsize::new(0),
+        });
+        state.vm_session_launcher = launcher.clone();
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let session_id = "vm-session-provider-retry";
+        let parent_session_id = "parent-recording-provider-retry";
+        let executor_id = "vm-provider-retry";
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        router
+            .set_executor_route_with_tenant(
+                session_id,
+                executor_id,
+                DEFAULT_TENANT_ID,
+                client.clone(),
+            )
+            .await;
+        router
+            .set_executor_route_alias_with_tenant(
+                parent_session_id,
+                session_id,
+                executor_id,
+                DEFAULT_TENANT_ID,
+                client,
+            )
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+        let mut request = sample_request(Some("provider retry"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        let error = teardown_active_vm_session_launch(&state, session_id, "first stop")
+            .await
+            .expect_err("first provider teardown is injected to fail");
+        assert!(error.contains("injected provider teardown failure"));
+        assert!(
+            state.active_vm_session_launches.lock().await.contains_key(session_id),
+            "failed teardown must restore the launch spec for retry; log={}",
+            log.display()
+        );
+        assert!(
+            router.route_session(session_id).await.is_some(),
+            "failed teardown must preserve the exact live route for retry; log={}",
+            log.display()
+        );
+        assert!(router.route_session(parent_session_id).await.is_some());
+
+        assert!(
+            teardown_active_vm_session_launch(&state, session_id, "retry stop")
+                .await
+                .expect("retry provider teardown"),
+            "retry must consume the restored launch spec; log={}",
+            log.display()
+        );
+        assert_eq!(launcher.teardown_calls.load(Ordering::SeqCst), 2);
+        assert!(router.route_session(session_id).await.is_none());
+        assert!(router.route_session(parent_session_id).await.is_none());
+        append_test_log(
+            &log,
+            "provider failure retained spec/route and the next stop reaped both",
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_inspection_cancelled_teardown_continues_and_redundant_teardown_waits() {
+        let log = create_test_log("cancelled-teardown-continues");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("inspection tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            ..crate::ServerConfig::default()
+        };
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let session_id = "vm-session-cancelled-teardown";
+        let parent_session_id = "parent-recording-cancelled-teardown";
+        let executor_id = "vm-cancelled-teardown";
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let client = Arc::new(PausingInspectionClient {
+            inner: InspectionCaptureStubClient {
+                session_id: session_id.to_string(),
+            },
+            reached_diff: std::sync::Mutex::new(Some(reached_tx)),
+            release_diff: tokio::sync::Notify::new(),
+        });
+        for route_session_id in [session_id, parent_session_id] {
+            router
+                .set_executor_route_alias_with_tenant(
+                    route_session_id,
+                    session_id,
+                    executor_id,
+                    DEFAULT_TENANT_ID,
+                    client.clone(),
+                )
+                .await;
+        }
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+        let mut request = sample_request(Some("cancel teardown caller"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        let first_state = state.clone();
+        let first = tokio::spawn(async move {
+            teardown_active_vm_session_launch(&first_state, session_id, "cancelled caller").await
+        });
+        reached_rx.await.expect("capture reached executor diff RPC");
+        let second_state = state.clone();
+        let second = tokio::spawn(async move {
+            teardown_active_vm_session_launch(&second_state, session_id, "redundant caller").await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !second.is_finished(),
+            "redundant lifecycle call must wait for the capture owner; log={}",
+            log.display()
+        );
+        first.abort();
+        assert!(first.await.expect_err("outer teardown caller is cancelled").is_cancelled());
+        client.release_diff.notify_waiters();
+        assert!(
+            !second
+                .await
+                .expect("join redundant teardown caller")
+                .expect("redundant teardown result"),
+            "the detached owner must consume the spec exactly once; log={}",
+            log.display()
+        );
+
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![executor_id.to_string()]
+        );
+        assert!(router.route_session(session_id).await.is_none());
+        assert!(router.route_session(parent_session_id).await.is_none());
+        assert!(
+            DurableSessionInspectionStore::new(&recordings_dir)
+                .load(DEFAULT_TENANT_ID, parent_session_id)
+                .expect("load capture after caller cancellation")
+                .is_some(),
+            "capture/publication and teardown must outlive the cancelled HTTP caller"
+        );
+        append_test_log(
+            &log,
+            "cancelled caller detached safely; redundant caller waited; capture and teardown completed once",
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_terminal_inspection_still_tears_down_runtime() {
+        let log = create_test_log("timed-out-terminal-inspection-teardown");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("inspection tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            ..crate::ServerConfig::default()
+        };
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let session_id = "vm-session-wedged-inspection";
+        let parent_session_id = "parent-recording-wedged-inspection";
+        let executor_id = "vm-wedged-inspection";
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(HangingInspectionClient);
+        for route_session_id in [session_id, parent_session_id] {
+            router
+                .set_executor_route_alias_with_tenant(
+                    route_session_id,
+                    session_id,
+                    executor_id,
+                    DEFAULT_TENANT_ID,
+                    client.clone(),
+                )
+                .await;
+        }
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+        let mut request = sample_request(Some("wedged inspection"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        let started = Instant::now();
+        assert!(
+            teardown_active_vm_session_launch_with_capture_timeout(
+                &state,
+                session_id,
+                "timed-out inspection",
+                Duration::from_millis(25),
+            )
+            .await
+            .expect("teardown after timed-out capture"),
+            "active provider resource must still be reaped; log={}",
+            log.display()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "capture deadline did not bound the real teardown path; log={}",
+            log.display()
+        );
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![executor_id.to_string()]
+        );
+        assert!(router.route_session(session_id).await.is_none());
+        assert!(router.route_session(parent_session_id).await.is_none());
+        let store = DurableSessionInspectionStore::new(&recordings_dir);
+        assert!(
+            store.load(DEFAULT_TENANT_ID, session_id).is_err(),
+            "timed-out capture reservation must prevent host-local fallback"
+        );
+        assert!(
+            store.load(DEFAULT_TENANT_ID, parent_session_id).is_err(),
+            "timed-out parent reservation must prevent stale fallback"
+        );
+        append_test_log(
+            &log,
+            "capture deadline fired before unconditional route/provider cleanup",
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_vm_session_cleanup_removes_parent_route_after_capture_boundary() {
+        let log = create_test_log("terminal-cleanup-request-parent-fallback");
+        let _failure_log = FailureLog(log.clone());
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
                 .await
@@ -2621,11 +3950,23 @@ mod tests {
         .await;
         remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
             .await;
+        state
+            .background_session_store
+            .delete_session(session_id)
+            .await
+            .expect("remove persisted metadata to exercise request-owned alias cleanup");
 
-        let tore_down =
-            teardown_terminal_vm_session_launch(&state, session_id, "terminal VM session response")
-                .await
-                .expect("teardown should succeed");
+        let tore_down = finalize_terminal_vm_session_launch(
+            &state,
+            DEFAULT_TENANT_ID,
+            DEFAULT_TENANT_ID,
+            session_id,
+            executor_id,
+            &request,
+            "terminal VM session response",
+        )
+        .await
+        .expect("teardown should succeed");
 
         assert!(tore_down, "active launch spec should be torn down");
         assert_eq!(
@@ -2637,20 +3978,15 @@ mod tests {
             router.route_session(session_id).await.is_none(),
             "terminal cleanup must remove the child route because the VM/container was torn down"
         );
-        match router.route_session(parent_session_id).await {
-            Some(crate::executor_routing::ExecutorRoute::Executor {
-                executor_id: routed_executor_id,
-                executor_session_id,
-                ..
-            }) => {
-                assert_eq!(routed_executor_id, executor_id);
-                assert_eq!(
-                    executor_session_id, session_id,
-                    "parent recording alias must keep forwarding inspection RPCs to the VM child session"
-                );
-            }
-            other => panic!("parent route alias should survive terminal cleanup: {other:?}"),
-        }
+        assert!(
+            router.route_session(parent_session_id).await.is_none(),
+            "terminal cleanup must remove the request-owned parent alias even when persisted metadata is unavailable; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            "request-declared parent fallback cleaned both terminal routes",
+        );
     }
 
     #[tokio::test]
@@ -2818,6 +4154,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn teardown_active_vm_session_launch_preserves_rebound_canonical_route() {
+        let log = create_test_log("teardown-preserves-rebound-canonical-route");
+        let _failure_log = FailureLog(log.clone());
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let route_key = "vm-session-rebound-canonical-key";
+        let replacement_child = "vm-session-replacement-canonical-owner";
+        let old_executor = "vm-old-canonical-executor";
+        let replacement_executor = "vm-new-canonical-executor";
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        router
+            .set_executor_route_alias_with_tenant(
+                route_key,
+                replacement_child,
+                replacement_executor,
+                DEFAULT_TENANT_ID,
+                client,
+            )
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+        remember_active_vm_session_launch(&state, route_key, sample_launch_spec(old_executor))
+            .await;
+
+        assert!(
+            teardown_active_vm_session_launch(&state, route_key, "rebound canonical cleanup")
+                .await
+                .expect("old provider teardown succeeds"),
+            "old launch must still release its provider resource; log={}",
+            log.display()
+        );
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![old_executor.to_string()]
+        );
+        match router.route_session(route_key).await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, replacement_executor);
+                assert_eq!(executor_session_id, replacement_child);
+            }
+            other => panic!(
+                "replacement canonical binding must survive old teardown: {other:?}; log={}",
+                log.display()
+            ),
+        }
+        append_test_log(
+            &log,
+            "old provider was reaped without deleting the rebound canonical route",
+        );
+    }
+
     /// Lifecycle regression: a second teardown for the same session id MUST
     /// NOT unconditionally forget executor routes that have since been
     /// re-registered by a different live session.
@@ -2837,7 +4240,7 @@ mod tests {
     /// session B's freshly-registered alias, breaking executor dispatch for
     /// session B's `/api/v1/sessions/{parent}/diff` reads and forcing them
     /// through the host-local fallback — which can expose the wrong tenant's
-    /// AgentFS state if the host happens to hold a stale local mirror under
+    /// AgentHarborFS state if the host happens to hold a stale local mirror under
     /// the same parent id.
     #[tokio::test]
     async fn redundant_teardown_after_spec_drained_preserves_new_owner_parent_alias() {
@@ -2922,6 +4325,75 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn route_only_teardown_forgets_self_binding_but_preserves_rebound_child() {
+        let log = create_test_log("route-only-teardown-binding-check");
+        let _failure_log = FailureLog(log.clone());
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let route_key = "route-only-canonical-session";
+
+        router
+            .set_executor_route(route_key, "route-only-executor", client.clone())
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        assert!(
+            !teardown_active_vm_session_launch(&state, route_key, "route-only stop")
+                .await
+                .expect("route-only teardown succeeds"),
+            "route-only teardown must not report a provider resource; log={}",
+            log.display()
+        );
+        assert!(
+            router.route_session(route_key).await.is_none(),
+            "a self-bound route without a launch spec must be reaped; log={}",
+            log.display()
+        );
+
+        router
+            .set_executor_route_alias(
+                route_key,
+                "replacement-child",
+                "replacement-executor",
+                client,
+            )
+            .await;
+        assert!(
+            !teardown_active_vm_session_launch(&state, route_key, "redundant route-only stop")
+                .await
+                .expect("redundant route-only teardown succeeds"),
+            "redundant teardown must still report no provider resource; log={}",
+            log.display()
+        );
+        match router.route_session(route_key).await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(executor_id, "replacement-executor");
+                assert_eq!(executor_session_id, "replacement-child");
+            }
+            other => panic!(
+                "a route rebound to another child must survive route-only teardown: {other:?}; \
+                 log={}",
+                log.display()
+            ),
+        }
+        append_test_log(
+            &log,
+            "route-only cleanup removed the self binding and preserved the rebound child",
+        );
+    }
+
     #[test]
     fn task_launch_params_preserve_vm_session_prompt() {
         let mut request = sample_request(Some("full review prompt"));
@@ -3004,24 +4476,46 @@ mod tests {
 
     #[test]
     fn executor_route_session_ids_trim_and_dedupe_parent_alias() {
+        let log = create_test_log("executor-route-id-bounds");
+        let _failure_log = FailureLog(log.clone());
         let mut request = sample_request(Some("review focus"));
         request.parent_session_id = Some(" parent-session ".to_string());
 
         assert_eq!(
             executor_route_session_ids_for_request("vm-session", &request),
-            vec!["vm-session", "parent-session"]
+            Ok(vec!["vm-session".to_string(), "parent-session".to_string()])
         );
 
         request.parent_session_id = Some(" vm-session ".to_string());
         assert_eq!(
             executor_route_session_ids_for_request("vm-session", &request),
-            vec!["vm-session"]
+            Ok(vec!["vm-session".to_string()])
         );
 
         request.parent_session_id = Some("   ".to_string());
         assert_eq!(
             executor_route_session_ids_for_request("vm-session", &request),
-            vec!["vm-session"]
+            Ok(vec!["vm-session".to_string()])
+        );
+
+        request.parent_session_id = Some("x".repeat(1_025));
+        assert!(
+            executor_route_session_ids_for_request("vm-session", &request).is_err(),
+            "oversized parent aliases must fail before cloning into the route set"
+        );
+
+        let mut bounded = vec!["vm-session".to_string()];
+        for index in 1..MAX_ROUTE_ALIASES {
+            push_unique_inspection_route_id(&mut bounded, &format!("parent-{index}"))
+                .expect("aliases through the hard ceiling are accepted");
+        }
+        assert!(
+            push_unique_inspection_route_id(&mut bounded, "one-parent-too-many").is_err(),
+            "the route set must reject an alias before cloning beyond its hard ceiling"
+        );
+        append_test_log(
+            &log,
+            "route aliases were trimmed, deduplicated, and bounded before cloning",
         );
     }
 
@@ -3049,12 +4543,12 @@ mod tests {
             cwd,
             output_files,
             ..
-        } = execute_agent_request_for_launch(&req, "vm-session-agentfs")
+        } = execute_agent_request_for_launch(&req, "vm-session-agentharborfs")
         else {
             panic!("expected ExecuteAgent request");
         };
 
-        assert_eq!(session_id.as_deref(), Some("vm-session-agentfs"));
+        assert_eq!(session_id.as_deref(), Some("vm-session-agentharborfs"));
         assert_eq!(fs_snapshots.as_deref(), Some("auto"));
         assert_eq!(cwd.as_deref(), Some("/home/agent/agent-harbor"));
         assert!(output_files.is_empty());

@@ -319,9 +319,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // is an unknown name, and the whole point of the milestone is that the
   // campaign must never start without one.
   if (!campaignAgent) {
-    throw new Error(
-      'internal: a deep run reached the refinement handoff without a campaign agent',
-    );
+    throw new Error('internal: a deep run reached the refinement handoff without a campaign agent');
   }
   // The ledger root travels explicitly. `getLedgerPath` reads `--output-dir` as
   // the PROJECT directory and takes its parent, but what this loop forwards is

@@ -545,8 +545,8 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
  *   - ah_h5_file_policy: a body-patched file-write syscall (openat with
  *     O_WRONLY/O_CREAT/O_RDWR, unlinkat, renameat/renameat2, mkdirat) whose
  *     target path is under an env-configured interpose PREFIX is REDIRECTED —
- *     the op is forwarded to a remote-FS / AgentFS interpose socket
- *     (AH_H5_FS_INTERPOSE_SOCKET), mirroring how the agentfs-interpose-shim
+ *     the op is forwarded to a remote-FS / AgentHarborFS interpose socket
+ *     (AH_H5_FS_INTERPOSE_SOCKET), mirroring how the agentharborfs-interpose-shim
  *     forwards an FsRequest, and the LOCAL syscall is SKIPPED (a synthetic
  *     success rc is returned). A path NOT under the prefix passes through to the
  *     local FS unchanged.
@@ -585,10 +585,10 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
 #define AH_NR_mkdirat  258
 #define AH_NR_renameat2 316
 
-/* SBI-F1 AgentFS FsRequest client (agentfs_fs_client.c). These forward the file
+/* SBI-F1 AgentHarborFS FsRequest client (agentharborfs_fs_client.c). These forward the file
  * lifecycle (openat with write intent → Create/Open; write → Write; close →
- * Close; read → Read best-effort) to a REAL AgentFS interpose daemon over the
- * authoritative agentfs-proto SSZ wire, so file BYTES land in the overlay by
+ * Close; read → Read best-effort) to a REAL AgentHarborFS interpose daemon over the
+ * authoritative agentharborfs-proto SSZ wire, so file BYTES land in the overlay by
  * handle. `*skip`/`*rc` mirror ah_h5_ctl: skip!=0 → do not re-issue the local
  * syscall, use `rc` as the result. */
 extern void fsc_openat_forward(const char *sock, const char *path, long flags,
@@ -731,7 +731,7 @@ struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
     pathop_sel = 0x07;                    /* FsRequest::Unlink */
     is_open = 0;
   } else if (nr == AH_NR_renameat || nr == AH_NR_renameat2) {
-    /* No FsRequest rename verb exists in agentfs-proto; a prefix-scoped rename
+    /* No FsRequest rename verb exists in agentharborfs-proto; a prefix-scoped rename
      * is passed through to the local FS (documented deferral). */
     return pass;
   } else {
@@ -752,8 +752,8 @@ struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
 
   long skip = 0, rc = 0;
   if (is_open) {
-    /* Forward the open to the REAL AgentFS daemon (Create/Open over the
-     * agentfs-proto SSZ wire), record the fd→handle mapping, and return the
+    /* Forward the open to the REAL AgentHarborFS daemon (Create/Open over the
+     * agentharborfs-proto SSZ wire), record the fd→handle mapping, and return the
      * synthetic fd so the agent's subsequent write(fd)/close(fd) name it. */
     fsc_openat_forward(sock, path, a3, &skip, &rc);
   } else {
@@ -1284,7 +1284,7 @@ long ah_h1_install(unsigned long req_addr) {
                nr == AH_NR_write || nr == AH_NR_close) {
       /* SBI-F1: read/write/close route to the SAME H5 file policy — it
        * fast-passes any fd not in the synthetic fd→handle table, and forwards
-       * the byte lifecycle (Write/Read/Close over agentfs-proto) for the fds it
+       * the byte lifecycle (Write/Read/Close over agentharborfs-proto) for the fds it
        * minted at a forwarded openat. */
       policy_fn = (unsigned long)(uintptr_t)&ah_h5_file_policy;
       policy_kind = AH_HOOK_H5_NONEXEC;

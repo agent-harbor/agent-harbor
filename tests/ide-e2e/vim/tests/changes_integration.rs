@@ -286,7 +286,7 @@ os.exit(0)
     )
     .await?;
     assert_eq!(
-        session["agentfsBranchId"].as_str(),
+        session["agentharborfsBranchId"].as_str(),
         Some(setup.branch_b.branch_id.as_str()),
         "daemon session metadata should record checkpoint branch id: {session}"
     );

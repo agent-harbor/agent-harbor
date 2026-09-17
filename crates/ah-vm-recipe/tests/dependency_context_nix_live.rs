@@ -100,6 +100,13 @@ fn production_dependency_context_supports_noninteractive_ci_devshell_commands() 
         }
         fs::write(interactive_root.join("Justfile"), "interactive-fixture:\n    true\n")
             .context("write interactive Justfile fixture")?;
+        fs::create_dir_all(interactive_root.join("scripts"))
+            .context("create interactive workspace scripts fixture")?;
+        fs::copy(
+            dependency_root.join("scripts/rustc-workspace-wrapper.sh"),
+            interactive_root.join("scripts/rustc-workspace-wrapper.sh"),
+        )
+        .context("copy materialized workspace compiler wrapper into interactive fixture")?;
         let interactive_side_effects = root.join("interactive-side-effects.log");
         let cached_side_effects = root.join("cached-side-effects.log");
         let cached_commands = root.join("cached-commands.log");

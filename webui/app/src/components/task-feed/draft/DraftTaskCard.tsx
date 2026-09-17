@@ -12,7 +12,7 @@
  * monolithic component.
  */
 
-import { createMemo } from 'solid-js';
+import { createEffect, createMemo } from 'solid-js';
 
 import { type DraftTask } from '../../../lib/api.js';
 import { DraftCardStateProvider, useDraftCardState } from '../../../contexts/DraftContext';
@@ -26,6 +26,16 @@ export type DraftTaskCardProps = {
   availableRepositories?: DraftRepository[];
   /** Available branch names to choose from (from API) */
   availableBranches?: string[];
+  /**
+   * The selected repository's default branch, once known.
+   *
+   * `specs/Public/WebUI-PRD.md` §"Branch Selector Details" specifies
+   * "**Default**: Current branch or main/master — applies once a repository is
+   * selected, not to the repository-free default." A draft that already carries
+   * a branch keeps it (that IS its current branch); this value only fills the
+   * gap for a repo-backed draft whose branch is still unset.
+   */
+  defaultBranch?: string | null;
   /** Available model names to choose from (from API) */
   availableModels?: string[];
 };
@@ -42,6 +52,7 @@ export const DraftTaskCard = (props: DraftTaskCardProps) => (
     <DraftTaskCardContent
       availableRepositories={props.availableRepositories ?? []}
       availableBranches={props.availableBranches ?? []}
+      defaultBranch={props.defaultBranch ?? null}
       availableModels={props.availableModels ?? []}
     />
   </DraftCardStateProvider>
@@ -54,9 +65,32 @@ export const DraftTaskCard = (props: DraftTaskCardProps) => (
 const DraftTaskCardContent = (props: {
   availableRepositories: DraftRepository[];
   availableBranches: string[];
+  defaultBranch: string | null;
   availableModels: string[];
 }) => {
   const state = useDraftCardState();
+
+  // PRD §"Branch Selector Details" — "**Default**: Current branch or
+  // main/master — applies once a repository is selected, not to the
+  // repository-free default."
+  //
+  // A repository selection carries its default branch through
+  // `buildRepositoryUpdate`, so this effect only covers the remaining case: a
+  // repo-backed draft that reaches us with no branch (e.g. persisted before its
+  // repository was indexed, or from a server that reports no `defaultBranch`).
+  // Once the live branch list resolves, adopt the detected default so the draft
+  // becomes launchable instead of sitting on an unsatisfiable `canSubmit`.
+  createEffect(() => {
+    const repository = state.selectedRepository();
+    if (!repository || repository.mode === 'none') return;
+    // Never override the draft's own current branch.
+    if (state.selectedBranch()) return;
+    const fallback = props.defaultBranch;
+    // Only adopt a branch the live list actually contains, so a stale default
+    // can never write a non-existent branch onto the draft.
+    if (!fallback || !props.availableBranches.includes(fallback)) return;
+    state.changeBranch(fallback);
+  });
 
   // Build the VM reactively -- SolidJS will re-run this memo when any
   // upstream signal changes, producing fresh view props.

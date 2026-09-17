@@ -114,7 +114,10 @@ async function main() {
       // `runAh` is the REAL one: it spawns `$AH_BIN`. That is deliberate — the
       // plan loop's own `ah milestone check` gate has to be the gate, not a
       // stand-in for it.
-      await executeLoop({ ask: scriptedAsk(step.answers || [], prompts), runAh: ask.runAh }, step.argv);
+      await executeLoop(
+        { ask: scriptedAsk(step.answers || [], prompts), runAh: ask.runAh },
+        step.argv,
+      );
     } catch (err) {
       ok = false;
       error = err && err.message ? err.message : String(err);

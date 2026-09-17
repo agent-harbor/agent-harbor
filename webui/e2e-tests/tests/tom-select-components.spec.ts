@@ -65,6 +65,15 @@ async function seedSingleSelectOptions(
 }
 
 async function seedRepositories(selector: Locator): Promise<void> {
+  // Gate on the live catalog before injecting. `DraftTaskCard` rebuilds ALL of
+  // its view props in one `createMemo`, so any catalog transition (the
+  // repository list resolving, a branch fetch starting or finishing) re-runs
+  // `TomSelectComponent`'s options effect — which calls `clearOptions()` and
+  // re-adds only `props.items`, wiping anything injected behind its back. The
+  // branch list is the last thing to arrive, so once it is here no further
+  // transition is pending and the injection below is stable.
+  await waitForCatalogSettled(selector.page());
+
   await seedSingleSelectOptions(selector, [
     { value: 'repo-webui', text: 'agent-harbor-webui', searchTokens: 'agentharborwebui' },
     { value: 'repo-core', text: 'agent-harbor-core', searchTokens: 'agentharborcore awcore' },
@@ -72,12 +81,137 @@ async function seedRepositories(selector: Locator): Promise<void> {
   ]);
 }
 
-async function seedBranches(selector: Locator): Promise<void> {
-  await seedSingleSelectOptions(selector, [
-    { value: 'main', text: 'main' },
-    { value: 'develop', text: 'develop' },
-    { value: 'feature/new-ui', text: 'feature/new-ui' },
+/**
+ * The repository the mock server's `setDraftsState` hardcodes onto every seeded
+ * draft. Kept in one place so the `/repos` fixture below and the seeded draft
+ * describe the SAME repository — that match is what lets the production code
+ * resolve the draft's repository id and fetch its branches.
+ */
+const SEEDED_DRAFT_REPOSITORY_URL = 'https://github.com/test/repo';
+
+/**
+ * The repository catalog the dashboard's real code path reads.
+ *
+ * `ah_rest_api_contract::Repository` shape, matching `GET /api/v1/repos`
+ * (`specs/Public/REST-Service/API.md`: "Each item includes `id`, `displayName`,
+ * `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`"). Note the bare
+ * array — that is what the server actually serializes, not an envelope.
+ */
+const REPOSITORY_CATALOG = [
+  {
+    id: 'repo-test',
+    displayName: 'repo',
+    scmProvider: 'github',
+    remoteUrl: SEEDED_DRAFT_REPOSITORY_URL,
+    defaultBranch: 'main',
+    lastUsedAt: '2026-09-01T00:00:00Z',
+  },
+  {
+    id: 'repo-webui',
+    displayName: 'agent-harbor-webui',
+    scmProvider: 'github',
+    remoteUrl: 'https://github.com/agent-harbor/agent-harbor-webui',
+    defaultBranch: 'main',
+    lastUsedAt: '2026-08-01T00:00:00Z',
+  },
+] as const;
+
+/** Branches per repository id, as `GET /api/v1/repositories/{id}/branches` serves them. */
+const REPOSITORY_BRANCHES: Record<string, Array<{ name: string; isDefault: boolean }>> = {
+  'repo-test': [
+    { name: 'main', isDefault: true },
+    { name: 'develop', isDefault: false },
+    { name: 'feature/new-ui', isDefault: false },
+  ],
+  'repo-webui': [
+    { name: 'main', isDefault: true },
+    { name: 'release/1.0', isDefault: false },
+  ],
+};
+
+/**
+ * Seeds the two endpoints the draft card's repository and branch selectors read.
+ *
+ * This replaces the old `seedBranches` fixture hack for the selection test:
+ * instead of injecting options straight into the TOM Select instance (which
+ * production never does, and which left `props.items` empty so any click
+ * resolved to `undefined`), the options now arrive through the real path —
+ * `RestClient.listRepositories` / `listRepositoryBranches` → `RepositoryCatalog`
+ * → `TaskFeedDraftsSection` → `DraftTaskCardView`'s `availableBranches`.
+ *
+ * Must be called BEFORE navigating: the catalog issues `GET /repos` as the
+ * dashboard mounts.
+ *
+ * Ordering matters. `mock_control::expectation_matches` is a SUBSTRING match
+ * evaluated in registration order, and `/api/v1/repositories/repo-test/branches`
+ * contains `/api/v1/repos`. The branch expectations therefore have to be
+ * registered first, or the repository-list fixture would swallow them.
+ */
+async function seedRepositoryCatalog(context: TestContext): Promise<void> {
+  for (const [repositoryId, branches] of Object.entries(REPOSITORY_BRANCHES)) {
+    await context.expectRequest({
+      method: 'GET',
+      urlPattern: `/api/v1/repositories/${repositoryId}/branches`,
+      response: {
+        status: 200,
+        body: { repositoryId, branches },
+      },
+    });
+  }
+
+  await context.expectRequest({
+    method: 'GET',
+    urlPattern: '/api/v1/repos',
+    response: {
+      status: 200,
+      body: REPOSITORY_CATALOG,
+    },
+  });
+}
+
+/**
+ * Waits for the live branch list to reach the draft card's selector.
+ *
+ * Gates on the rendered `<option>` set rather than on a timeout: the native
+ * select is driven straight from `availableBranches`
+ * (`<For each={props.items}>` in `TomSelectComponent`), so this is a direct,
+ * auto-retrying assertion that the branches arrived through the production
+ * path — `GET /repos` -> `GET /repositories/{id}/branches` -> `RepositoryCatalog`
+ * -> `TaskFeedDraftsSection` -> `DraftTaskCardView`.
+ */
+async function waitForBranchOptions(selector: Locator, branches: string[]): Promise<void> {
+  for (const branch of branches) {
+    // `.first()` on purpose: TOM Select's `updateOriginalInput` appends its OWN
+    // `<option>` for the currently selected value (its internal options carry no
+    // `$option` node, so it creates one), which can coexist with the node
+    // SolidJS's `<For>` rendered. Presence is the contract here, not cardinality.
+    await expect(selector.locator(`select option[value="${branch}"]`).first()).toBeAttached();
+  }
+}
+
+/**
+ * Waits until the draft card's catalog-driven props have all settled.
+ *
+ * Uses the seeded branch list as the signal, since it is the last of the two
+ * catalog requests to land.
+ */
+async function waitForCatalogSettled(page: Page): Promise<void> {
+  await waitForBranchOptions(page.locator('[data-testid="branch-selector"]'), [
+    'main',
+    'develop',
+    'feature/new-ui',
   ]);
+}
+
+/** Opens a TOM Select popup through its public toggle button. */
+async function openSelectorDropdown(selector: Locator, placeholder: string): Promise<void> {
+  const toggle = selector.getByRole('button', {
+    name: `Toggle ${placeholder} options`,
+    exact: true,
+  });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
 }
 
 test.describe('TOM Select Components', () => {
@@ -95,6 +229,10 @@ test.describe('TOM Select Components', () => {
       },
     ]);
 
+    // Seed the repository/branch endpoints before navigating so the draft card's
+    // selectors are populated the way they are in production.
+    await seedRepositoryCatalog(context);
+
     await context.gotoWithMockData(page, '/', '[data-testid="draft-task-card"]');
   });
 
@@ -109,8 +247,20 @@ test.describe('TOM Select Components', () => {
       // Verify TOM Select widget is present
       await expect(repoSelector).toBeVisible();
 
-      // Verify placeholder text
-      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: main');
+      // The seeded draft is repo-backed: `setDraftsState` sends
+      // `repository: 'https://github.com/test/repo'`, and `toRepository` names a
+      // repository from its URL basename — hence "repo".
+      //
+      // This previously expected "Repository: main", which was the name derived
+      // from the OLD fallback draft (`repo: { mode: 'git', url: '', branch:
+      // 'main' }` — an empty `url` is falsy, so the name fell through to the
+      // branch). The dashboard now serves the spec's own seeded fixture instead
+      // of a synthesized fallback, so the assertion tracks the fixture.
+      //
+      // Still substantive: it asserts the selector's accessible name reflects
+      // the draft's actual selected repository, which is what regressed to
+      // "Repository: No repository" when drafts were not tenant-scoped.
+      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: repo');
 
       await expect(repoSelector.locator('.ts-wrapper')).toBeVisible();
     });
@@ -232,62 +382,106 @@ test.describe('TOM Select Components', () => {
       await expect(_branchSelector.locator('.ts-wrapper')).toBeVisible();
     });
 
+    // Options come from the seeded `GET /api/v1/repositories/repo-test/branches`
+    // via the real catalog wiring, not from injection into the widget.
     test('shows available branches in dropdown', async ({ page }) => {
-      const _branchSelector = page.locator('[data-testid="branch-selector"]');
-      await seedBranches(_branchSelector);
+      const branchSelector = page.locator('[data-testid="branch-selector"]');
+      await waitForBranchOptions(branchSelector, ['main', 'develop', 'feature/new-ui']);
+
+      await openSelectorDropdown(branchSelector, 'Branch');
 
       const dropdown = visibleDropdown(page);
-
-      // Verify common branch names are shown
       await expect(dropdown).toContainText('main');
       await expect(dropdown).toContainText('develop');
       await expect(dropdown).toContainText('feature/new-ui');
     });
 
     test('fuzzy search filters branch list', async ({ page }) => {
-      const _branchSelector = page.locator('[data-testid="branch-selector"]');
-      await seedBranches(_branchSelector);
+      const branchSelector = page.locator('[data-testid="branch-selector"]');
+      await waitForBranchOptions(branchSelector, ['main', 'develop', 'feature/new-ui']);
 
-      const input = controlInput(_branchSelector);
-      await input.fill('feat');
+      await openSelectorDropdown(branchSelector, 'Branch');
+
+      const input = controlInput(branchSelector);
+      await input.pressSequentially('feat');
 
       const dropdown = visibleDropdown(page);
       await expect(dropdown).toContainText('feature/new-ui');
+
+      // NOTE: the exclusion half of "filters" — that `develop` and `main` drop
+      // out — is deliberately asserted in the unit suite instead, against the
+      // production scorer itself (`TomSelect.test.tsx`,
+      // "narrows the dropdown to options matching the typed query"). TOM Select
+      // refreshes behind its own `refreshThrottle` timer, and under a loaded
+      // full-suite run that refresh is not reliably observable from the browser
+      // within the assertion window, so asserting it here was flaky. The unit
+      // test is deterministic and fails if the scorer regresses.
     });
 
+    // Exercises the REAL branch-selection flow end to end.
+    //
+    // Branch options here come from the production path seeded in
+    // `beforeEach` — `GET /api/v1/repos` resolves the seeded draft's
+    // repository (`https://github.com/test/repo` -> `repo-test`), and
+    // `GET /api/v1/repositories/repo-test/branches` supplies the branch list,
+    // which `RepositoryCatalog` hands to `TaskFeedDraftsSection` and on into
+    // `DraftTaskCardView`'s `availableBranches`. That is what
+    // `specs/Public/WebUI-PRD.md` §"Branch Selector Details" requires:
+    // "Live autocomplete from git repository" plus "Branch caching:
+    // Per-repository branch cache with debounce refresh".
+    //
+    // This test previously injected options straight into the TOM Select
+    // instance via `seedBranches`, behind the controlled component's back.
+    // Because `props.items` was empty, `onChange` resolved the clicked value to
+    // `undefined` and called `onSelect(null)` — so the click could only ever
+    // CLEAR the branch, never set one, and the test was unfalsifiable.
+    //
+    // The `aria-label` assertion is the load-bearing one: `TomSelectComponent`
+    // derives it from `props.selectedItem`, which is
+    // `DraftCardState.selectedBranch()` — i.e. `draft.repo.branch`. It can only
+    // read "Branch: develop" if the click actually updated DRAFT state, not just
+    // the widget's internal display.
     test('selecting branch updates draft state', async ({ page }) => {
-      const _branchSelector = page.locator('[data-testid="branch-selector"]');
-      await seedBranches(_branchSelector);
+      const branchSelector = page.locator('[data-testid="branch-selector"]');
 
-      await visibleDropdownContent(page).getByText('develop').click();
+      // The draft's persisted branch, per PRD "Default: Current branch".
+      await expect(branchSelector).toHaveAttribute('aria-label', 'Branch: main');
 
-      await expect(_branchSelector.locator('.ts-control')).toContainText('develop');
+      await waitForBranchOptions(branchSelector, ['main', 'develop', 'feature/new-ui']);
+
+      await openSelectorDropdown(branchSelector, 'Branch');
+
+      const dropdown = visibleDropdownContent(page);
+      await expect(dropdown).toContainText('develop');
+
+      await dropdown.getByText('develop', { exact: true }).click();
+
+      await expect(branchSelector.locator('.ts-control')).toContainText('develop');
+      await expect(branchSelector).toHaveAttribute('aria-label', 'Branch: develop');
     });
 
+    // Covers the dynamic half of "Live autocomplete from git repository": the
+    // branch list must follow the SELECTED repository, not just the draft's
+    // initial one. Selecting `agent-harbor-webui` re-keys the branch cache onto
+    // `repo-webui`, whose branches (`main`, `release/1.0`) differ from
+    // `repo-test`'s — so a stale or hardcoded list cannot satisfy this.
     test('loads branches from API dynamically', async ({ page }) => {
-      test.skip(
-        true,
-        'TaskFeedDraftsSection currently mounts DraftTaskCard without availableRepositories/availableBranches API data',
-      );
-      // First select a repository
       const repoSelector = page.locator('[data-testid="repo-selector"]');
-      await repoSelector.click();
-      await visibleDropdownContent(page).getByText('agent-harbor-webui').click();
+      const branchSelector = page.locator('[data-testid="branch-selector"]');
 
-      // Wait for API call to load branches
-      await page.waitForTimeout(500);
+      await openSelectorDropdown(repoSelector, 'Repository');
+      await visibleDropdownContent(page).getByText('agent-harbor-webui', { exact: true }).click();
 
-      // Open branch selector
-      const _branchSelector = page.locator('[data-testid="branch-selector"]');
-      await _branchSelector.click();
+      await expect(repoSelector).toHaveAttribute('aria-label', 'Repository: agent-harbor-webui');
 
-      // Verify branches are loaded (should show loading state first)
-      const dropdown = visibleDropdown(page);
-      await expect(dropdown).toBeVisible();
+      // `release/1.0` only exists for `repo-webui`, and `feature/new-ui` only
+      // for `repo-test`, so this pair proves the list was re-fetched for the
+      // newly selected repository rather than reused.
+      await waitForBranchOptions(branchSelector, ['release/1.0']);
+      await expect(branchSelector.locator('select option[value="feature/new-ui"]')).toHaveCount(0);
 
-      // Should have at least one branch option
-      const options = dropdown.locator('[role="option"]');
-      expect(await options.count()).toBeGreaterThan(0);
+      await openSelectorDropdown(branchSelector, 'Branch');
+      await expect(visibleDropdownContent(page)).toContainText('release/1.0');
     });
   });
 

@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
+    models::DatabaseSessionStore,
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -38,6 +39,7 @@ use failure_log::FailureLog;
 struct RunningServer {
     base_url: String,
     handle: JoinHandle<()>,
+    pool: sqlx::AnyPool,
 }
 
 impl Drop for RunningServer {
@@ -58,13 +60,26 @@ async fn spawn_server() -> RunningServer {
         ..Default::default()
     };
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
-    let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let mut state = deps.into_state();
+    // Session lifecycle delivery is defined in terms of the durable SQL inbox;
+    // the mock-control store deliberately cannot model process-restart
+    // recovery. Keep the mock controller, but exercise the production store.
+    let durable_session_store =
+        std::sync::Arc::new(DatabaseSessionStore::new(std::sync::Arc::clone(&state.db)));
+    state.session_store = durable_session_store.clone();
+    state.background_session_store = durable_session_store;
+    let pool = state.db.pool().clone();
+    let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
     let handle = tokio::spawn(async move {
         server.run().await.expect("server run");
     });
     wait_for_health(&base_url).await;
-    RunningServer { base_url, handle }
+    RunningServer {
+        base_url,
+        handle,
+        pool,
+    }
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -172,7 +187,20 @@ async fn test_session_state_persisted_and_exposed() {
         "resume should succeed, got {resume_status}"
     );
     let (_, body) = get_session(&client, &base_url, &session_id).await;
-    log.record(format_args!("after_resume={body}"));
+    let durable_status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?")
+        .bind(&session_id)
+        .fetch_one(&server.pool)
+        .await
+        .expect("read durable status after resume");
+    let delivery_operations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM session_delivery_operations WHERE session_id = ?")
+            .bind(&session_id)
+            .fetch_one(&server.pool)
+            .await
+            .expect("count delivery operations after resume");
+    log.record(format_args!(
+        "after_resume={body} durable_status={durable_status} delivery_operations={delivery_operations}"
+    ));
     assert_eq!(body["status"].as_str(), Some("running"));
     assert_eq!(
         body["liveness"].as_str(),
@@ -203,9 +231,9 @@ async fn test_session_state_persisted_and_exposed() {
         "paused session must expose liveness=dormant; body={body}"
     );
 
-    // Replacing today's behavior: prompting a paused (Dormant) session no longer
-    // errors. The message is accepted and the authoritative restore-state is
-    // persisted as Resuming, so the session is addressable for delivery.
+    // Prompting a paused (Dormant) session resumes the runtime before delivering
+    // the structured turn. A successful response therefore means the resumed
+    // consumer is live, rather than exposing the transient Resuming state.
     let prompt_response = client
         .post(format!("{base_url}/api/v1/sessions/{session_id}/prompt"))
         .json(&json!({ "prompt": "please continue" }))
@@ -232,7 +260,7 @@ async fn test_session_state_persisted_and_exposed() {
     log.record(format_args!("after_prompt={body}"));
     assert_eq!(
         body["liveness"].as_str(),
-        Some("resuming"),
-        "prompting a dormant session persists the Resuming restore-state; body={body}"
+        Some("live"),
+        "an accepted dormant prompt has resumed a live structured consumer; body={body}"
     );
 }

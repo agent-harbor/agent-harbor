@@ -151,3 +151,74 @@ fn test_openapi_spec_has_tags() {
     assert!(tag_names.contains(&"tasks"), "Should have tasks tag");
     assert!(tag_names.contains(&"sessions"), "Should have sessions tag");
 }
+
+#[test]
+fn test_openapi_spec_includes_session_delivery_reconciliation_contract() {
+    let document =
+        serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI document should serialize");
+    let route = document["paths"]
+        ["/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile"]
+        ["post"]
+        .as_object()
+        .expect("reconciliation POST operation should be documented");
+
+    assert_eq!(route["tags"], serde_json::json!(["sessions"]));
+    assert_eq!(
+        route["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SessionDeliveryReconciliationRequest"
+    );
+    assert_eq!(route["requestBody"]["required"], true);
+    assert_eq!(
+        route["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SessionDeliveryReconciliationResponse"
+    );
+    for status in ["400", "401", "403", "404", "409", "500", "501"] {
+        assert!(
+            route["responses"].get(status).is_some(),
+            "reconciliation contract should document HTTP {status}"
+        );
+    }
+
+    let parameters = route["parameters"]
+        .as_array()
+        .expect("reconciliation path parameters should be documented");
+    for name in ["session_id", "operation_id"] {
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == name)
+            .unwrap_or_else(|| panic!("missing reconciliation path parameter {name}"));
+        assert_eq!(parameter["in"], "path");
+        assert_eq!(parameter["required"], true);
+    }
+
+    let security = route["security"]
+        .as_array()
+        .expect("deployment-dependent authentication should be documented");
+    assert!(
+        security.iter().any(|requirement| requirement == &serde_json::json!({})),
+        "single-user mode should remain unauthenticated"
+    );
+    assert!(
+        security
+            .iter()
+            .any(|requirement| requirement == &serde_json::json!({"bearer_jwt": []})),
+        "multi-tenant mode should advertise bearer authentication"
+    );
+
+    let schemas = document["components"]["schemas"]
+        .as_object()
+        .expect("OpenAPI component schemas should exist");
+    let outcome = &schemas["SessionDeliveryReconciliationOutcome"];
+    assert_eq!(
+        outcome["enum"],
+        serde_json::json!(["delivered", "not_delivered"])
+    );
+    assert_eq!(
+        schemas["SessionDeliveryReconciliationRequest"]["required"],
+        serde_json::json!(["outcome", "evidence"])
+    );
+    assert_eq!(
+        schemas["SessionDeliveryReconciliationResponse"]["required"],
+        serde_json::json!(["sessionId", "operationId", "state", "outcome", "finalized"])
+    );
+}

@@ -26,6 +26,9 @@ use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use ah_domain_types::WorkspacePrepareOutput;
+use ah_domain_types::starting_point::{
+    StartingPointArtifactKind, StartingPointExecutionEnvironmentKind, StartingPointMode,
+};
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Deserialize;
@@ -37,6 +40,10 @@ use tokio::task::JoinHandle;
 use ah_domain_types::AgentSoftware;
 use ah_fs_snapshots::WorkingCopyMode;
 use ah_lib_loader::{AhLib, AhLibError};
+use ah_local_db::starting_point_selection::{
+    StartingPointImageSelectionMode, StartingPointRuntimeSelector,
+};
+use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 use ah_rest_api_contract::{FilterQuery, Session, SessionStatus};
 use ah_rest_client::{RestClient, auth::AuthConfig};
@@ -594,6 +601,8 @@ impl ReviewInvocation {
 
         let review_result = async {
             if !self.common.dry_run {
+                prepare_review_starting_point_provenance(&self.common, &repo_root, &run_dir)
+                    .await?;
                 validate_live_review_launch(&self.common, execution, &run_dir).await?;
                 recording_daemon_guard
                     .as_mut()
@@ -792,7 +801,7 @@ impl ReviewInvocation {
         }
         let executable = review_launcher_executable(&recording_env)
             .context("failed to resolve review launcher ah binary")?;
-        let mut command = Command::new(executable);
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
         command
             .args(&args)
             .stdin(Stdio::inherit())
@@ -887,6 +896,7 @@ impl ReviewInvocation {
             if let Err(cleanup_error) = cleanup_review_workspaces(
                 &review_cleanup_targets_from_plans(&plans),
                 repo_root,
+                run_dir,
                 self.common.keep_workspaces,
                 false,
             )
@@ -1127,7 +1137,8 @@ impl ReviewInvocation {
             .await
             .with_context(|| format!("preparing credentials for {reviewer} reviewer"))?;
             let workspace =
-                prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
+                prepare_review_workspace(&self.common, repo_root, run_dir, reviewer, working_copy)
+                    .await?;
             let workspace_run_dir = if matches!(working_copy, WorkingCopyMode::InPlace) {
                 run_dir.to_path_buf()
             } else {
@@ -1760,6 +1771,181 @@ fn validate_review_completion_policy(
     Ok(())
 }
 
+/// Seed the review-owned daemon with only the Layer-4 image provenance that
+/// the nested launcher can select from the caller's store.
+///
+/// The daemon database remains private to the review run. Cache misses and
+/// dirty starting points are intentionally not copied: the nested launcher
+/// materializes them directly into this same private database through
+/// `AH_STARTING_POINT_DB_URL`, after which the REST server can validate the
+/// newly written canonical record normally.
+async fn prepare_review_starting_point_provenance(
+    common: &ReviewCommonArgs,
+    repo_root: &Path,
+    run_dir: &Path,
+) -> anyhow::Result<()> {
+    if !uses_remote_review_sandbox(common) {
+        return Ok(());
+    }
+
+    let source_db = crate::vm::recipe::open_starting_point_database()
+        .await
+        .context("opening caller starting-point store for review provenance projection")?;
+    prepare_review_starting_point_provenance_from_database(common, repo_root, run_dir, &source_db)
+        .await
+}
+
+async fn prepare_review_starting_point_provenance_from_database(
+    common: &ReviewCommonArgs,
+    repo_root: &Path,
+    run_dir: &Path,
+    source_db: &Database,
+) -> anyhow::Result<()> {
+    let Some(record) =
+        review_starting_point_record_for_projection(common, repo_root, source_db).await?
+    else {
+        return Ok(());
+    };
+
+    let database_path = review_recording_daemon_database_path(run_dir);
+    let database_home = database_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review starting-point database path {} has no parent",
+            database_path.display()
+        )
+    })?;
+    let daemon_state_dir = database_home.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "review starting-point database home {} has no parent",
+            database_home.display()
+        )
+    })?;
+    ensure_private_review_directory(daemon_state_dir, "recording-daemon state directory")?;
+    ensure_private_review_directory(database_home, "starting-point store")?;
+
+    let target_db = Database::open(
+        &review_recording_daemon_database_url(run_dir),
+        &Default::default(),
+    )
+    .await
+    .context("opening private review starting-point store")?;
+
+    let tenant = TenantContext::default();
+    let target_store = StartingPointStore::for_database(&target_db, &tenant);
+    let projected =
+        target_store.project_layer4_image_provenance(&record).await.with_context(|| {
+            format!(
+                "projecting starting point '{}' into private review store",
+                record.id
+            )
+        })?;
+    tracing::info!(
+        starting_point_id = %projected.id,
+        artifact_identity = ?projected.artifact_identity,
+        database = %database_path.display(),
+        "projected selected starting-point provenance into private review daemon"
+    );
+    Ok(())
+}
+
+fn ensure_private_review_directory(path: &Path, label: &str) -> anyhow::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("creating private review {label} {}", path.display()));
+        }
+    }
+
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting private review {label} {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "private review {label} {} is not a non-symlink directory",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting private review {label} {}", path.display()))?;
+    }
+    Ok(())
+}
+
+async fn review_starting_point_record_for_projection(
+    common: &ReviewCommonArgs,
+    repo_root: &Path,
+    source_db: &Database,
+) -> anyhow::Result<Option<StartingPointRecord>> {
+    let sandbox_type = review_launcher_sandbox_type(common);
+    let (runtime, accepted_providers) = match sandbox_type {
+        "devcontainer" => (
+            StartingPointRuntimeSelector::new(
+                StartingPointArtifactKind::OciImage,
+                StartingPointExecutionEnvironmentKind::Devcontainer,
+            ),
+            &["oci"][..],
+        ),
+        "vm" => {
+            if common.vm_name.is_some()
+                || !crate::agent::start::supports_legacy_linux_vm_starting_points(
+                    &common.vm_orchestrator,
+                    &common.vm_guest_os,
+                )
+            {
+                return Ok(None);
+            }
+            let providers = crate::agent::start::legacy_linux_vm_starting_point_providers(
+                &common.vm_orchestrator,
+            );
+            anyhow::ensure!(
+                !providers.is_empty(),
+                "no production starting-point provider is configured for VM orchestrator '{}'",
+                common.vm_orchestrator
+            );
+            (
+                StartingPointRuntimeSelector::new(
+                    StartingPointArtifactKind::LocalVmImage,
+                    StartingPointExecutionEnvironmentKind::LocalVm,
+                ),
+                providers,
+            )
+        }
+        _ => return Ok(None),
+    };
+
+    match common.starting_point.as_ref() {
+        Some(StartingPointMode::Dirty) => Ok(None),
+        Some(StartingPointMode::Specific(id)) => {
+            crate::agent::start::select_exact_remote_starting_point_record_from_database(
+                source_db,
+                id.as_str(),
+                runtime,
+                accepted_providers,
+            )
+            .await
+            .map(Some)
+        }
+        mode => {
+            let selection_mode = if matches!(mode, Some(StartingPointMode::Clean)) {
+                StartingPointImageSelectionMode::Clean
+            } else {
+                StartingPointImageSelectionMode::Auto
+            };
+            crate::agent::start::select_remote_starting_point_record_from_database(
+                source_db,
+                repo_root,
+                selection_mode,
+                runtime,
+                accepted_providers,
+            )
+            .await
+        }
+    }
+}
+
 async fn validate_live_review_launch(
     common: &ReviewCommonArgs,
     execution: ReviewExecution,
@@ -2303,7 +2489,59 @@ fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
             Err(std::io::Error::last_os_error()).context("kill(SIGTERM) failed")
         }
     }
-    #[cfg(not(unix))]
+    // Windows has no SIGTERM, but leaving this unimplemented is not a neutral
+    // choice: the review recording daemon is spawned detached, so a `bail!`
+    // here means EVERY review run leaks its daemon permanently. Those daemons
+    // hold `\\.\pipe\agent-harbor-task-manager`, and Windows rejects a second
+    // first-instance bind of a live name — so the next run's daemon dies with
+    // `Access is denied` and the test reports "daemon exited during
+    // initialisation before signalling readiness". This host had accumulated
+    // three such daemons over nine days, one from a different worktree.
+    //
+    // `TerminateProcess` is the documented equivalent for a bare pid. It is
+    // abrupt (no unwinding), which is correct here: the caller is discarding an
+    // *incompatible* daemon, and the recording it owns is already unusable.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+
+        // SAFETY: `OpenProcess` takes no pointers; a failed open returns null,
+        // which is checked before use.
+        #[allow(unsafe_code)]
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            // The daemon is already gone. That is the desired end state, so
+            // report success rather than failing a teardown that has nothing
+            // left to do — `ERROR_INVALID_PARAMETER` here means "no such pid".
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(87) {
+                return Ok(());
+            }
+            return Err(error)
+                .with_context(|| format!("OpenProcess(PROCESS_TERMINATE) for pid {pid}"));
+        }
+
+        // SAFETY: `handle` is a live handle opened with PROCESS_TERMINATE
+        // immediately above, and is closed on both paths below.
+        #[allow(unsafe_code)]
+        let terminated = unsafe { TerminateProcess(handle, 1) };
+        let result = if terminated == 0 {
+            Err(std::io::Error::last_os_error())
+                .with_context(|| format!("TerminateProcess for pid {pid}"))
+        } else {
+            Ok(())
+        };
+        // SAFETY: `handle` is live and not used after this point.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(handle);
+        }
+        result
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         anyhow::bail!(
@@ -2563,6 +2801,12 @@ fn review_recording_vm_launch_env(
             OsString::from("AH_FLEET_URL"),
             OsString::from(local_review_endpoint_url("https", pid_file_path, fleet)?),
         ),
+        (
+            OsString::from(crate::vm::recipe::STARTING_POINT_DB_URL_ENV),
+            OsString::from(review_recording_daemon_database_url_for_pid_file(
+                pid_file_path,
+            )),
+        ),
     ])
 }
 
@@ -2649,11 +2893,46 @@ fn review_recording_ah_binary_path(run_dir: &Path) -> PathBuf {
     run_dir.join("recording-daemon").join(REVIEW_RECORDING_AH_BINARY_NAME)
 }
 
+fn review_run_ah_command(run_dir: &Path) -> anyhow::Result<Command> {
+    let private_executable = review_recording_ah_binary_path(run_dir);
+    let executable = match fs::symlink_metadata(&private_executable) {
+        Ok(metadata) if metadata.file_type().is_file() => private_executable,
+        Ok(_) => {
+            anyhow::bail!(
+                "private review ah executable is not a regular file: {}",
+                private_executable.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Cleanup commands must remain usable for runs created before the
+            // private executable was introduced. Active reviews always take
+            // the regular-file branch because their daemon guard publishes
+            // the executable before workspace preparation starts.
+            std::env::current_exe().context("locating current ah executable")?
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspecting private review ah executable {}",
+                    private_executable.display()
+                )
+            });
+        }
+    };
+    Ok(Command::from(crate::agent_launchers::owned_ah_command(
+        &executable,
+    )))
+}
+
 fn prepare_review_recording_ah_binary(run_dir: &Path) -> anyhow::Result<PathBuf> {
-    let source = std::env::var_os(REVIEW_RECORDING_AH_BIN_ENV)
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
+    // `AH_BIN` is a child-launch contract, not an authority for identifying
+    // this process. It can legitimately name an installed activation wrapper
+    // inherited by a developer running `target/debug/ah`, and may therefore
+    // select a different Agent Harbor version. Anchor the private review copy
+    // to the payload that is actually executing this review. Every recursive
+    // reviewer, retry, and recording-daemon launch receives that private copy
+    // as its own `AH_BIN` below, so the version stays fixed for the full run.
+    let source = std::env::current_exe().context("locating current ah executable")?;
     prepare_review_recording_ah_binary_from_source(&source, run_dir)
 }
 
@@ -2687,8 +2966,30 @@ fn prepare_review_recording_ah_binary_from_source(
         .with_context(|| format!("reading review ah binary metadata {}", source.display()))?;
     fs::set_permissions(&temp, metadata.permissions())
         .with_context(|| format!("setting review ah binary permissions on {}", temp.display()))?;
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
+    match fs::symlink_metadata(&dest) {
+        Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+            fs::remove_file(&dest).with_context(|| {
+                format!(
+                    "removing previous private review ah binary {}",
+                    dest.display()
+                )
+            })?;
+        }
+        Ok(_) => {
+            anyhow::bail!(
+                "private review ah binary destination is not a file: {}",
+                dest.display()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspecting private review ah binary destination {}",
+                    dest.display()
+                )
+            });
+        }
     }
     fs::rename(&temp, &dest)
         .with_context(|| format!("publishing private review ah binary at {}", dest.display()))?;
@@ -2762,6 +3063,12 @@ fn review_recording_daemon_options_for(
         "AH_DAEMON_DB_PATH",
         daemon_db_path.as_os_str(),
     );
+    let starting_point_db_url = review_recording_daemon_database_url_for_pid_file(&pid_file_path);
+    set_spawn_env_override(
+        &mut spawn_env,
+        crate::vm::recipe::STARTING_POINT_DB_URL_ENV,
+        OsStr::new(&starting_point_db_url),
+    );
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     set_spawn_env_override(
         &mut spawn_env,
@@ -2812,6 +3119,27 @@ fn review_launcher_executable(env: &[(OsString, OsString)]) -> anyhow::Result<Pa
 fn review_recording_daemon_home_path(pid_file_path: &Path) -> PathBuf {
     let parent = pid_file_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join("review-recording-daemon")
+}
+
+fn review_recording_daemon_database_path_for_pid_file(pid_file_path: &Path) -> PathBuf {
+    review_recording_daemon_home_path(pid_file_path).join("daemon.sqlite")
+}
+
+fn review_recording_daemon_database_path(run_dir: &Path) -> PathBuf {
+    let paths = review_recording_daemon_paths(run_dir);
+    review_recording_daemon_database_path_for_pid_file(&paths.pid_file_path)
+}
+
+fn review_recording_daemon_database_url_for_pid_file(pid_file_path: &Path) -> String {
+    format!(
+        "sqlite:{}",
+        review_recording_daemon_database_path_for_pid_file(pid_file_path).display()
+    )
+}
+
+fn review_recording_daemon_database_url(run_dir: &Path) -> String {
+    let paths = review_recording_daemon_paths(run_dir);
+    review_recording_daemon_database_url_for_pid_file(&paths.pid_file_path)
 }
 
 fn validate_review_recording_daemon_pid_file(
@@ -3474,6 +3802,7 @@ fn display_arg(arg: &str) -> String {
 async fn prepare_review_workspace(
     common: &ReviewCommonArgs,
     repo_root: &Path,
+    run_dir: &Path,
     reviewer: &str,
     working_copy: WorkingCopyMode,
 ) -> anyhow::Result<PreparedReviewWorkspace> {
@@ -3506,8 +3835,7 @@ async fn prepare_review_workspace(
         reviewer,
         uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()
     );
-    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
-    let mut command = Command::new(executable);
+    let mut command = review_run_ah_command(run_dir)?;
     command
         .args(["branch", "create", "--json"])
         .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
@@ -3840,7 +4168,7 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
 
         let executable = review_launcher_executable(&plan.recording_env)
             .context("failed to resolve review launcher ah binary")?;
-        let mut command = Command::new(&executable);
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
         command
             .args(&plan.args)
             .current_dir(&plan.workspace.exec_path)
@@ -5042,7 +5370,7 @@ async fn cleanup_review_run_resources(
     }
 
     cleanup_review_multiplexer_windows(run_dir, dry_run).await?;
-    cleanup_review_workspaces(targets, repo_root, false, dry_run).await
+    cleanup_review_workspaces(targets, repo_root, run_dir, false, dry_run).await
 }
 
 fn review_window_title(run_dir: &Path) -> String {
@@ -5099,6 +5427,7 @@ async fn cleanup_review_multiplexer_windows(run_dir: &Path, dry_run: bool) -> an
 async fn cleanup_review_workspaces(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
+    run_dir: &Path,
     keep_workspaces: bool,
     dry_run: bool,
 ) -> anyhow::Result<()> {
@@ -5107,7 +5436,6 @@ async fn cleanup_review_workspaces(
         return Ok(());
     }
 
-    let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let mut failures = Vec::new();
     for target in targets {
         if let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) {
@@ -5119,7 +5447,7 @@ async fn cleanup_review_workspaces(
                     target.exec_path.display()
                 );
             } else {
-                let output = Command::new(&executable)
+                let output = review_run_ah_command(run_dir)?
                     .args([
                         "agent",
                         "workspace",
@@ -5927,15 +6255,22 @@ fn build_review_shell_command(
 ) -> anyhow::Result<String> {
     let executable = review_launcher_executable(recording_env)
         .context("failed to resolve review shell ah binary")?;
-    let command = format_executable_command(&executable, args);
+    let command = format_executable_command(&executable, args)?;
+    let mut recording_env = recording_env.to_vec();
+    set_spawn_env_override(
+        &mut recording_env,
+        REVIEW_RECORDING_AH_BIN_ENV,
+        executable.as_os_str(),
+    );
+    let env_prelude = review_shell_env_prelude(agent, &recording_env)?;
     let script = build_review_shell_script(
         &command,
         cwd,
         output_file,
         status_file,
         return_cwd,
-        &review_shell_env_prelude(agent, recording_env),
-    );
+        &env_prelude,
+    )?;
     Ok(format!("sh -lc {}", shell_escape(&script)))
 }
 
@@ -5946,9 +6281,9 @@ fn build_review_shell_script(
     status_file: &Path,
     return_cwd: &Path,
     env_prelude: &str,
-) -> String {
+) -> anyhow::Result<String> {
     let status_tmp = status_file.with_extension("status.tmp");
-    format!(
+    Ok(format!(
         r#"cd {cwd}
 {env_prelude}export {report_env}={output_file}
 {command} &
@@ -5978,15 +6313,18 @@ unset {report_env}
 cd {return_cwd}
 echo 'ah review finished with status' "$status"
 exec ${{SHELL:-sh}}"#,
-        cwd = shell_escape(&cwd.display().to_string()),
+        cwd = shell_escape(review_shell_path(cwd, "review workspace")?),
         env_prelude = env_prelude,
         report_env = REVIEW_ACCEPTED_REPORT_FILE_ENV,
         command = command,
-        output_file = shell_escape(&output_file.display().to_string()),
-        status_tmp = shell_escape(&status_tmp.display().to_string()),
-        status_file = shell_escape(&status_file.display().to_string()),
-        return_cwd = shell_escape(&return_cwd.display().to_string()),
-    )
+        output_file = shell_escape(review_shell_path(output_file, "review report")?),
+        status_tmp = shell_escape(review_shell_path(
+            &status_tmp,
+            "review status temporary file"
+        )?),
+        status_file = shell_escape(review_shell_path(status_file, "review status file")?),
+        return_cwd = shell_escape(review_shell_path(return_cwd, "review return directory")?),
+    ))
 }
 
 fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
@@ -6000,22 +6338,53 @@ fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
 fn review_shell_env_prelude(
     agent: AgentSoftware,
     recording_env: &[(OsString, OsString)],
-) -> String {
+) -> anyhow::Result<String> {
     let mut prelude = review_shell_env_unset_prelude(agent);
-    prelude.push_str(&review_shell_env_export_prelude(recording_env));
-    prelude
+    prelude.push_str(&review_shell_env_export_prelude(recording_env)?);
+    Ok(prelude)
 }
 
-fn review_shell_env_export_prelude(recording_env: &[(OsString, OsString)]) -> String {
+fn review_shell_env_export_prelude(
+    recording_env: &[(OsString, OsString)],
+) -> anyhow::Result<String> {
     let mut prelude = String::new();
     for (key, value) in recording_env {
+        let key = key.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "review environment name is not valid UTF-8 for the multiplexer command boundary: {:?}",
+                key.as_os_str()
+            )
+        })?;
+        if !is_shell_environment_name(key) {
+            anyhow::bail!("review environment name is not a valid shell identifier: {key:?}");
+        }
+        let value = value.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "review environment value for {key} is not valid UTF-8 for the multiplexer command boundary"
+            )
+        })?;
         prelude.push_str("export ");
-        prelude.push_str(&key.to_string_lossy());
+        prelude.push_str(key);
         prelude.push('=');
-        prelude.push_str(&shell_escape(&value.to_string_lossy()));
+        prelude.push_str(&shell_escape(value));
         prelude.push('\n');
     }
-    prelude
+    Ok(prelude)
+}
+
+fn is_shell_environment_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+}
+
+fn review_shell_path<'a>(path: &'a Path, description: &str) -> anyhow::Result<&'a str> {
+    path.to_str().with_context(|| {
+        format!(
+            "{description} path is not valid UTF-8 for the multiplexer command boundary: {:?}",
+            path.as_os_str()
+        )
+    })
 }
 
 fn review_shell_env_unset_prelude_for(
@@ -6070,13 +6439,23 @@ fn review_preserved_credential_env_vars(agent: AgentSoftware) -> &'static [&'sta
     }
 }
 
-fn format_executable_command(executable: &Path, args: &[String]) -> String {
-    let mut rendered = shell_escape(&executable.display().to_string());
+fn format_executable_command(executable: &Path, args: &[String]) -> anyhow::Result<String> {
+    // Direct `Command` launches preserve an arbitrary platform path as an
+    // `OsStr`. Multiplexer backends currently accept a UTF-8 shell command,
+    // however, so fail closed here rather than use `Path::display()` and risk
+    // executing a lossy, different path (or falling through to ambient PATH).
+    let executable = executable.to_str().with_context(|| {
+        format!(
+            "review launcher executable path is not valid UTF-8 for the multiplexer command boundary: {:?}",
+            executable.as_os_str()
+        )
+    })?;
+    let mut rendered = shell_escape(executable);
     for arg in args {
         rendered.push(' ');
         rendered.push_str(&shell_escape(arg));
     }
-    rendered
+    Ok(rendered)
 }
 
 fn shell_escape(value: &str) -> String {
@@ -6600,7 +6979,7 @@ fn validate_or_apply_reviewer_fix_artifacts(
 /// `base_commit` is the snapshot HEAD recorded at workspace-prepare time
 /// (see `read_workspace_head`). When it is `None` we cannot enforce the
 /// guard (no git provider, or the prepare step failed to record the commit)
-/// — fall back to a no-op so non-git working-copy modes (e.g. agentfs CoW
+/// — fall back to a no-op so non-git working-copy modes (e.g. agentharborfs CoW
 /// without an attached git branch) keep working.
 ///
 /// Returns `Ok(())` when:
@@ -7478,7 +7857,7 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
         );
         println!("{}", format_command_for_display(&args));
 
-        let mut command = Command::new(executable);
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
         command
             .args(&args)
             .current_dir(&self.cwd)
@@ -7622,6 +8001,52 @@ mod tests {
         }
     }
 
+    fn review_projection_layer4_params(
+        repo_url: &str,
+        commit: &str,
+        suffix: &str,
+        artifact_kind: StartingPointArtifactKind,
+        environment_kind: StartingPointExecutionEnvironmentKind,
+        provider: &str,
+    ) -> ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointExecutionEnvironment,
+        };
+
+        ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: repo_url.to_string(),
+            resolved_source_commit: commit.to_string(),
+            source_ref: Some("refs/heads/dev".to_string()),
+            recipe_cache_key: format!("review-projection-{suffix}"),
+            recipe_name: "review-projection-test".to_string(),
+            mode: "clean".to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind,
+            provider: provider.to_string(),
+            provider_reference: format!("ah-review-projection-{suffix}"),
+            provider_metadata: std::collections::BTreeMap::from([(
+                "targetWorkspaceIdentity".to_string(),
+                "/workspace".to_string(),
+            )]),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: environment_kind,
+                name: provider.to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 64 * 1024,
+            actual_size_bytes: Some(48 * 1024),
+            logical_size_bytes: Some(64 * 1024),
+            build_duration: Duration::from_millis(750),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-08-31T13:00:00Z")
+                .expect("valid timestamp")
+                .with_timezone(&chrono::Utc),
+        }
+    }
+
     fn review_session_for_status(
         id: &str,
         reviewer: &str,
@@ -7681,7 +8106,7 @@ mod tests {
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -7860,7 +8285,11 @@ mod tests {
         );
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_DAEMON_DB_PATH"),
-            expected_db.into_os_string()
+            expected_db.clone().into_os_string()
+        )));
+        assert!(opts.spawn_env.contains(&(
+            OsString::from(crate::vm::recipe::STARTING_POINT_DB_URL_ENV),
+            OsString::from(format!("sqlite:{}", expected_db.display()))
         )));
 
         let args: Vec<&OsStr> = opts.spawn_args.iter().map(OsString::as_os_str).collect();
@@ -7882,6 +8311,495 @@ mod tests {
             ],
             "review launches must start the recording daemon shape with fleet enabled"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_review_projects_only_selected_provenance_into_private_child_store() {
+        use ah_domain_types::starting_point::StartingPointId;
+
+        let log = write_test_log(
+            "remote-review-private-starting-point-provenance",
+            "starting private provenance handoff regression\n",
+        );
+        let temp = tempfile::tempdir().expect("create test directory");
+        let source_db = Database::open_in_memory().await.expect("open parent starting-point DB");
+        let tenant = TenantContext::default();
+        let source_store = StartingPointStore::for_database(&source_db, &tenant);
+        let repo_url = "https://example.invalid/review-projection.git";
+        let fixture_nonce = uuid::Uuid::new_v4().simple().to_string();
+        let (sandbox_type, orchestrator, artifact_kind, environment_kind, provider) =
+            if cfg!(target_os = "linux") {
+                (
+                    "vm",
+                    "qemu",
+                    StartingPointArtifactKind::LocalVmImage,
+                    StartingPointExecutionEnvironmentKind::LocalVm,
+                    "qemu",
+                )
+            } else if cfg!(target_os = "macos") {
+                (
+                    "vm",
+                    "tart",
+                    StartingPointArtifactKind::LocalVmImage,
+                    StartingPointExecutionEnvironmentKind::LocalVm,
+                    "tart",
+                )
+            } else {
+                (
+                    "devcontainer",
+                    "devcontainer",
+                    StartingPointArtifactKind::OciImage,
+                    StartingPointExecutionEnvironmentKind::Devcontainer,
+                    "oci",
+                )
+            };
+        let selected = source_store
+            .record_layer4_branch_starting_point_artifact(&review_projection_layer4_params(
+                repo_url,
+                "commit-explicit",
+                &format!("explicit-{fixture_nonce}"),
+                artifact_kind,
+                environment_kind,
+                provider,
+            ))
+            .await
+            .expect("record selected parent artifact");
+        let unrelated = source_store
+            .record_layer4_branch_starting_point_artifact(&review_projection_layer4_params(
+                repo_url,
+                "commit-unrelated",
+                &format!("unrelated-{fixture_nonce}"),
+                artifact_kind,
+                environment_kind,
+                provider,
+            ))
+            .await
+            .expect("record unrelated parent artifact");
+
+        let mut common = common_args();
+        common.sandbox_type = sandbox_type.to_string();
+        common.vm_orchestrator = orchestrator.to_string();
+        common.vm_guest_os = "linux".to_string();
+        common.starting_point = Some(StartingPointMode::Specific(StartingPointId::new(
+            selected.id.clone(),
+        )));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_run_dir = temp.path().join("target/ah-review/symlinked-store");
+            let external_state_dir = temp.path().join("external-recording-state");
+            fs::create_dir_all(&symlink_run_dir).expect("create symlink review run directory");
+            fs::create_dir_all(&external_state_dir).expect("create external state directory");
+            symlink(
+                &external_state_dir,
+                symlink_run_dir.join("recording-daemon"),
+            )
+            .expect("install pre-existing recording-state symlink");
+            let symlink_error = prepare_review_starting_point_provenance_from_database(
+                &common,
+                temp.path(),
+                &symlink_run_dir,
+                &source_db,
+            )
+            .await
+            .expect_err("private provenance projection must reject a symlinked state directory");
+            assert!(
+                format!("{symlink_error:#}").contains("not a non-symlink directory"),
+                "unexpected symlink rejection: {symlink_error:#}; {}",
+                log_failure_hint(&log)
+            );
+            assert!(
+                !external_state_dir.join("review-recording-daemon/daemon.sqlite").exists(),
+                "projection followed a symlink outside the review run; {}",
+                log_failure_hint(&log)
+            );
+        }
+        let run_dir = temp.path().join("target/ah-review/explicit");
+        fs::create_dir_all(&run_dir).expect("create explicit review run directory");
+        let mut recording_daemon_guard =
+            ReviewRecordingDaemonGuard::new(&run_dir, AgentSoftware::Claude)
+                .expect("open private review daemon cleanup boundary");
+        prepare_review_starting_point_provenance_from_database(
+            &common,
+            temp.path(),
+            &run_dir,
+            &source_db,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "project explicit starting point: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        let private_db_url = review_recording_daemon_database_url(&run_dir);
+        let private_db = Database::open(&private_db_url, &Default::default())
+            .await
+            .expect("open review-owned starting-point DB");
+        let private_store = StartingPointStore::for_database(&private_db, &tenant);
+        let private_records =
+            private_store.list_by_repo(repo_url).await.expect("list projected records");
+        assert_eq!(
+            private_records.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec![selected.id.as_str()],
+            "private daemon must receive only selected provenance, not {}; {}",
+            unrelated.id,
+            log_failure_hint(&log)
+        );
+
+        let runtime = StartingPointRuntimeSelector::new(artifact_kind, environment_kind);
+        let accepted_providers: &[&str] = if provider == "oci" {
+            &["oci"]
+        } else {
+            crate::agent::start::legacy_linux_vm_starting_point_providers(orchestrator)
+        };
+        let child_selected =
+            crate::agent::start::select_exact_remote_starting_point_record_from_database(
+                &private_db,
+                &selected.id,
+                runtime,
+                accepted_providers,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "nested child must recognize projected parent artifact: {error:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+        assert_eq!(child_selected.id, selected.id, "{}", log_failure_hint(&log));
+
+        let paths = review_recording_daemon_paths(&run_dir);
+        let ah_binary = std::env::var_os("AH_CLI_BINARY")
+            .map(PathBuf::from)
+            .expect("just test targets must publish the production ah binary as AH_CLI_BINARY");
+        let private_ah = prepare_review_recording_ah_binary_from_source(&ah_binary, &run_dir)
+            .expect("copy production ah binary into private review run");
+        let daemon_log = log.with_extension("daemon.log");
+        let daemon_options = review_recording_daemon_options_for(
+            private_ah,
+            daemon_log.clone(),
+            paths.pid_file_path.clone(),
+            paths.control_sock_path.clone(),
+            paths.acp_sock_path.clone(),
+            paths.task_manager_sock_path.clone(),
+            scrub_review_daemon_spawn_env(std::env::vars_os().collect()),
+        );
+        assert!(
+            daemon_options.spawn_env.contains(&(
+                OsString::from(crate::vm::recipe::STARTING_POINT_DB_URL_ENV),
+                OsString::from(&private_db_url),
+            )),
+            "private daemon and nested child must share only the review-owned DB; {}",
+            log_failure_hint(&log)
+        );
+        ensure_review_recording_daemon_once(daemon_options)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "start production review-owned daemon: {error:#}; daemon log: {}; {}",
+                    daemon_log.display(),
+                    log_failure_hint(&log)
+                )
+            });
+        recording_daemon_guard.capture_daemon_pid().unwrap_or_else(|error| {
+            panic!(
+                "capture production review-owned daemon: {error:#}; daemon log: {}; {}",
+                daemon_log.display(),
+                log_failure_hint(&log)
+            )
+        });
+
+        let child_env = review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+            &run_dir,
+            "security-auth",
+            Some(if sandbox_type == "vm" {
+                "remote-vm"
+            } else {
+                "remote-devcontainer"
+            }),
+        )
+        .expect("build nested reviewer environment from live daemon");
+        assert!(
+            child_env.contains(&(
+                OsString::from(crate::vm::recipe::STARTING_POINT_DB_URL_ENV),
+                OsString::from(&private_db_url),
+            )),
+            "nested child must use the review-owned starting-point DB; {}",
+            log_failure_hint(&log)
+        );
+        let launch_base_url = child_env
+            .iter()
+            .find(|(key, _)| key == OsStr::new("AH_VM_SESSION_LAUNCH_URL"))
+            .map(|(_, value)| value.to_string_lossy().into_owned())
+            .expect("live child environment publishes VM launch URL");
+        let image_ref =
+            ah_local_db::starting_point_selection::provider_native_artifact_ref(&selected)
+                .expect("selected record has provider-native image reference")
+                .reference;
+        let selected_identity = selected
+            .artifact_identity
+            .as_deref()
+            .expect("selected record has artifact identity");
+        let request = |starting_point_id: &str, artifact_identity: &str, vm_name: &str| {
+            serde_json::json!({
+                "vm_orchestrator": orchestrator,
+                "vm_name": if sandbox_type == "vm" { vm_name } else { image_ref.as_str() },
+                "base_image": if sandbox_type == "vm" { Some(image_ref.as_str()) } else { None },
+                "starting_point_selection": {
+                    "kind": "image-backed",
+                    "startingPointId": starting_point_id,
+                    "selectedArtifactIdentity": artifact_identity
+                },
+                "agent": "claude",
+                "prompt": "exercise private review provenance boundary",
+                "server_url": "https://127.0.0.1:9443",
+                "enrollment_timeout_ms": 100
+            })
+        };
+        let client = reqwest::Client::new();
+        for (case, body) in [
+            (
+                "unknown ID",
+                request(
+                    "sp-artifact-sha256-unknown",
+                    selected_identity,
+                    "review-provenance-unknown",
+                ),
+            ),
+            (
+                "unselected parent ID",
+                request(
+                    &unrelated.id,
+                    unrelated
+                        .artifact_identity
+                        .as_deref()
+                        .expect("unrelated record has artifact identity"),
+                    "review-provenance-unselected",
+                ),
+            ),
+            (
+                "tampered identity",
+                request(
+                    &selected.id,
+                    "sp-artifact-sha256-tampered",
+                    "review-provenance-tampered",
+                ),
+            ),
+        ] {
+            let response = client
+                .post(format!(
+                    "{}/api/v1/vm-sessions/launch",
+                    launch_base_url.trim_end_matches('/')
+                ))
+                .json(&body)
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("post {case} to live review daemon: {error}"));
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{case} must fail closed in the live review daemon; {}",
+                log_failure_hint(&log)
+            );
+            let payload: serde_json::Value = response.json().await.expect("rejection JSON");
+            assert_eq!(
+                payload["error"],
+                "invalid_starting_point_provenance",
+                "unexpected {case} rejection: {payload}; {}",
+                log_failure_hint(&log)
+            );
+        }
+
+        let accepted = client
+            .post(format!(
+                "{}/api/v1/vm-sessions/launch",
+                launch_base_url.trim_end_matches('/')
+            ))
+            .json(&request(
+                &selected.id,
+                selected_identity,
+                "review-provenance-selected",
+            ))
+            .send()
+            .await
+            .expect("post selected provenance to live review daemon");
+        assert_eq!(
+            accepted.status(),
+            reqwest::StatusCode::OK,
+            "selected provenance must pass live REST validation; {}",
+            log_failure_hint(&log)
+        );
+        let accepted_payload: serde_json::Value = accepted.json().await.expect("accepted JSON");
+        assert_eq!(
+            accepted_payload["status"],
+            "error",
+            "the deliberately absent provider image must reach and fail in the launcher; payload={accepted_payload}; {}",
+            log_failure_hint(&log)
+        );
+        let used = private_store
+            .get(&selected.id)
+            .await
+            .expect("query selected private provenance usage")
+            .expect("selected private provenance remains active");
+        assert_eq!(
+            (used.use_count, used.artifact_use_count),
+            (1, Some(1)),
+            "only the accepted launch may record usage; {}",
+            log_failure_hint(&log)
+        );
+        recording_daemon_guard.cleanup().unwrap_or_else(|error| {
+            panic!(
+                "stop production review-owned daemon: {error:#}; daemon log: {}; {}",
+                daemon_log.display(),
+                log_failure_hint(&log)
+            )
+        });
+
+        let mut unknown = common.clone();
+        unknown.starting_point = Some(StartingPointMode::Specific(StartingPointId::new(
+            "sp-artifact-sha256-unknown",
+        )));
+        let unknown_error = prepare_review_starting_point_provenance_from_database(
+            &unknown,
+            temp.path(),
+            &run_dir,
+            &source_db,
+        )
+        .await
+        .expect_err("unknown explicit ID must fail before child launch");
+        assert!(
+            format!("{unknown_error:#}").contains("not found"),
+            "unexpected unknown-ID error: {unknown_error:#}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            private_store
+                .list_by_repo(repo_url)
+                .await
+                .expect("re-list private records")
+                .len(),
+            1,
+            "unknown selection must not mutate private provenance; {}",
+            log_failure_hint(&log)
+        );
+
+        sqlx::query("UPDATE starting_points SET artifact_identity = ? WHERE id = ?")
+            .bind("sp-artifact-sha256-tampered")
+            .bind(&selected.id)
+            .execute(source_db.pool())
+            .await
+            .expect("tamper parent catalog fixture");
+        let tamper_error = prepare_review_starting_point_provenance_from_database(
+            &common,
+            temp.path(),
+            &run_dir,
+            &source_db,
+        )
+        .await
+        .expect_err("tampered selected record must fail before child launch");
+        assert!(
+            format!("{tamper_error:#}").contains("inconsistent image artifact identity"),
+            "unexpected tamper error: {tamper_error:#}; {}",
+            log_failure_hint(&log)
+        );
+
+        let auto_repo = temp.path().join("auto-repo");
+        init_orphan_repo(&auto_repo);
+        let commit_output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&auto_repo)
+            .output()
+            .expect("read auto repo commit");
+        assert!(commit_output.status.success(), "{}", log_failure_hint(&log));
+        let auto_commit = String::from_utf8(commit_output.stdout)
+            .expect("UTF-8 commit")
+            .trim()
+            .to_string();
+        let auto_record = source_store
+            .record_layer4_branch_starting_point_artifact(&review_projection_layer4_params(
+                &auto_repo.display().to_string(),
+                &auto_commit,
+                "auto",
+                artifact_kind,
+                environment_kind,
+                provider,
+            ))
+            .await
+            .expect("record automatic parent artifact");
+        let mut automatic = common.clone();
+        automatic.starting_point = Some(StartingPointMode::Auto);
+        let auto_run_dir = temp.path().join("target/ah-review/automatic");
+        fs::create_dir_all(&auto_run_dir).expect("create automatic review run directory");
+        prepare_review_starting_point_provenance_from_database(
+            &automatic,
+            &auto_repo,
+            &auto_run_dir,
+            &source_db,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "project automatic starting point: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        let auto_db = Database::open(
+            &review_recording_daemon_database_url(&auto_run_dir),
+            &Default::default(),
+        )
+        .await
+        .expect("open automatic private DB");
+        let auto_child = crate::agent::start::select_remote_starting_point_record_from_database(
+            &auto_db,
+            &auto_repo,
+            StartingPointImageSelectionMode::Auto,
+            runtime,
+            accepted_providers,
+        )
+        .await
+        .expect("select automatic child record")
+        .expect("automatic child record projected");
+        assert_eq!(auto_child.id, auto_record.id, "{}", log_failure_hint(&log));
+
+        let mut dirty = common;
+        dirty.starting_point = Some(StartingPointMode::Dirty);
+        let dirty_run_dir = temp.path().join("target/ah-review/dirty");
+        fs::create_dir_all(&dirty_run_dir).expect("create dirty review run directory");
+        prepare_review_starting_point_provenance_from_database(
+            &dirty,
+            &auto_repo,
+            &dirty_run_dir,
+            &source_db,
+        )
+        .await
+        .expect("prepare dirty review-owned store");
+        let dirty_db = Database::open(
+            &review_recording_daemon_database_url(&dirty_run_dir),
+            &Default::default(),
+        )
+        .await
+        .expect("open dirty private DB");
+        assert!(
+            StartingPointStore::for_database(&dirty_db, &tenant)
+                .list_by_repo(&auto_repo.display().to_string())
+                .await
+                .expect("list dirty private records")
+                .is_empty(),
+            "dirty mode must materialize directly in the child-owned DB, not copy a parent row; {}",
+            log_failure_hint(&log)
+        );
+
+        fs::write(
+            &log,
+            format!(
+                "explicit={}\nautomatic={}\nprivate_db={}\nunknown=failed-closed\ntampered=failed-closed\ndirty=empty-private-store\n",
+                selected.id, auto_record.id, private_db_url
+            ),
+        )
+        .expect("write final provenance evidence log");
     }
 
     #[test]
@@ -8549,6 +9467,148 @@ mod tests {
     }
 
     #[test]
+    fn review_run_command_pins_private_executable_for_recursive_children() {
+        let log = write_test_log(
+            "review-run-command-pins-private-executable",
+            "verifies workspace create and cleanup inherit the run-private AH_BIN\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("review run with spaces");
+        let executable = review_recording_ah_binary_path(&run_dir);
+        fs::create_dir_all(executable.parent().expect("private executable parent"))
+            .expect("create private executable parent");
+        fs::write(&executable, b"private ah fixture").expect("write private executable fixture");
+
+        let command = review_run_ah_command(&run_dir).unwrap_or_else(|error| {
+            panic!(
+                "private review command should be constructed: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        assert_eq!(
+            command.as_std().get_program(),
+            executable.as_os_str(),
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            command.as_std().get_envs().any(|(key, value)| {
+                key == OsStr::new(REVIEW_RECORDING_AH_BIN_ENV)
+                    && value == Some(executable.as_os_str())
+            }),
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn review_run_command_falls_back_to_current_executable_for_legacy_runs() {
+        let log = write_test_log(
+            "review-run-command-legacy-fallback",
+            "verifies old review artifacts without a private binary remain cleanable\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let expected = std::env::current_exe().expect("locate current test executable");
+
+        let command = review_run_ah_command(temp.path()).unwrap_or_else(|error| {
+            panic!(
+                "legacy review command should fall back safely: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+        assert_eq!(
+            command.as_std().get_program(),
+            expected.as_os_str(),
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            command.as_std().get_envs().any(|(key, value)| {
+                key == OsStr::new(REVIEW_RECORDING_AH_BIN_ENV)
+                    && value == Some(expected.as_os_str())
+            }),
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_run_command_rejects_a_symlinked_private_executable() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_test_log(
+            "review-run-command-rejects-private-symlink",
+            "verifies recursive launches cannot follow a substituted private executable link\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("review run");
+        let executable = review_recording_ah_binary_path(&run_dir);
+        let target = temp.path().join("substituted ah");
+        fs::create_dir_all(executable.parent().expect("private executable parent"))
+            .expect("create private executable parent");
+        fs::write(&target, b"substituted executable").expect("write symlink target");
+        symlink(&target, &executable).expect("plant private executable symlink");
+
+        let error = review_run_ah_command(&run_dir)
+            .expect_err("a symlinked private executable must be rejected");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected private-symlink error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_review_binary_replaces_destination_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_test_log(
+            "private-review-binary-replaces-symlink",
+            "verifies publication replaces a destination link rather than its target\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source = temp.path().join("source ah");
+        let victim = temp.path().join("unrelated-target");
+        let run_dir = temp.path().join("review run");
+        let destination = review_recording_ah_binary_path(&run_dir);
+        fs::write(&source, b"current executable bytes").expect("write source fixture");
+        fs::write(&victim, b"must remain unchanged").expect("write symlink target");
+        fs::create_dir_all(destination.parent().expect("destination parent"))
+            .expect("create destination parent");
+        symlink(&victim, &destination).expect("plant destination symlink");
+
+        prepare_review_recording_ah_binary_from_source(&source, &run_dir).unwrap_or_else(|error| {
+            panic!(
+                "private binary publication should replace the symlink: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert_eq!(
+            fs::read(&victim).expect("read symlink target"),
+            b"must remain unchanged",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            fs::symlink_metadata(&destination)
+                .expect("destination metadata")
+                .file_type()
+                .is_file(),
+            "published executable must be a regular file; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            fs::read(&destination).expect("read published executable"),
+            b"current executable bytes",
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
     fn review_launcher_executable_prefers_recording_ah_bin() {
         let log = write_test_log(
             "review-launcher-executable-ah-bin",
@@ -8701,8 +9761,18 @@ mod tests {
             "remote review env must pin VM fleet callbacks to the private review daemon fleet endpoint; {}",
             log_failure_hint(&log)
         );
+        let expected_starting_point_db_url = review_recording_daemon_database_url(&run_dir);
+        assert!(
+            recording_env.contains(&(
+                OsString::from(crate::vm::recipe::STARTING_POINT_DB_URL_ENV),
+                OsString::from(&expected_starting_point_db_url),
+            )),
+            "remote review env must use the private daemon's starting-point store; {}",
+            log_failure_hint(&log)
+        );
 
-        let prelude = review_shell_env_export_prelude(&recording_env);
+        let prelude = review_shell_env_export_prelude(&recording_env)
+            .expect("remote review environment should render for the shell wrapper");
         assert!(
             prelude.contains("export AH_VM_SESSION_LAUNCH_URL='http://127.0.0.1:3001'\n"),
             "shell wrapper must export the VM launch URL override; {}",
@@ -8711,6 +9781,15 @@ mod tests {
         assert!(
             prelude.contains("export AH_FLEET_URL='https://127.0.0.1:3002'\n"),
             "shell wrapper must export the fleet URL override; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            prelude.contains(&format!(
+                "export {}='{}'\n",
+                crate::vm::recipe::STARTING_POINT_DB_URL_ENV,
+                expected_starting_point_db_url
+            )),
+            "shell wrapper must export the private starting-point DB URL; {}",
             log_failure_hint(&log)
         );
     }
@@ -10020,6 +11099,7 @@ mod tests {
         let workspace = prepare_review_workspace(
             &args,
             repo.path(),
+            repo.path(),
             "security-execution-boundaries",
             WorkingCopyMode::Isolated,
         )
@@ -10043,6 +11123,7 @@ mod tests {
         let workspace = prepare_review_workspace(
             &args,
             repo.path(),
+            repo.path(),
             "security-lifecycle",
             WorkingCopyMode::Isolated,
         )
@@ -10057,6 +11138,10 @@ mod tests {
 
     #[test]
     fn executable_command_shell_escapes_every_argument() {
+        let log = write_test_log(
+            "executable-command-shell-escaping",
+            "verifies executable and argument text cannot inject multiplexer shell commands\n",
+        );
         let args = vec![
             "claude".to_string(),
             "--prompt-file".to_string(),
@@ -10064,8 +11149,99 @@ mod tests {
         ];
 
         assert_eq!(
-            format_executable_command(Path::new("/tmp/ah binary"), &args),
-            "'/tmp/ah binary' 'claude' '--prompt-file' '/tmp/review'\\''s prompt; touch nope'"
+            format_executable_command(Path::new("/tmp/ah binary"), &args)
+                .expect("UTF-8 executable path should render"),
+            "'/tmp/ah binary' 'claude' '--prompt-file' '/tmp/review'\\''s prompt; touch nope'",
+            "{}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexer_command_rejects_non_utf8_executable_without_lossy_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "multiplexer-command-rejects-non-utf8-executable",
+            "verifies executable paths are never rendered lossily for a shell backend\n",
+        );
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/ah-\xff".to_vec()));
+        let error = format_executable_command(&path, &["codex".to_string()])
+            .expect_err("non-UTF-8 executable must fail closed at a UTF-8 shell boundary");
+
+        assert!(
+            error.to_string().contains("not valid UTF-8"),
+            "unexpected non-UTF-8 path error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn multiplexer_environment_rejects_shell_identifier_injection() {
+        let log = write_test_log(
+            "multiplexer-environment-rejects-name-injection",
+            "verifies environment names cannot inject shell syntax\n",
+        );
+        let error = review_shell_env_export_prelude(&[(
+            OsString::from("AH_OK; touch injected"),
+            OsString::from("value"),
+        )])
+        .expect_err("a hostile environment name must not reach the shell command");
+
+        assert!(
+            error.to_string().contains("not a valid shell identifier"),
+            "unexpected invalid-name error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexer_environment_rejects_non_utf8_values_without_lossy_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "multiplexer-environment-rejects-non-utf8-value",
+            "verifies shell environment rendering fails closed on native non-UTF-8 bytes\n",
+        );
+        let error = review_shell_env_export_prelude(&[(
+            OsString::from("AH_BIN"),
+            OsString::from_vec(b"/tmp/ah-\xff".to_vec()),
+        )])
+        .expect_err("a non-UTF-8 environment value must not be rendered lossily");
+
+        assert!(
+            error.to_string().contains("not valid UTF-8"),
+            "unexpected non-UTF-8 value error: {error:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexer_script_rejects_non_utf8_paths_without_lossy_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let log = write_test_log(
+            "multiplexer-script-rejects-non-utf8-path",
+            "verifies shell path rendering fails closed on native non-UTF-8 bytes\n",
+        );
+        let cwd = PathBuf::from(OsString::from_vec(b"/tmp/review-\xff".to_vec()));
+        let error = build_review_shell_script(
+            "true",
+            &cwd,
+            Path::new("/tmp/report"),
+            Path::new("/tmp/status"),
+            Path::new("/tmp/return"),
+            "",
+        )
+        .expect_err("a non-UTF-8 shell path must not be rendered lossily");
+
+        assert!(
+            error.to_string().contains("not valid UTF-8"),
+            "unexpected non-UTF-8 path error: {error:#}; {}",
+            log_failure_hint(&log)
         );
     }
 
@@ -10136,7 +11312,8 @@ mod tests {
         )];
 
         assert_eq!(
-            review_shell_env_export_prelude(&recording_env),
+            review_shell_env_export_prelude(&recording_env)
+                .expect("recording daemon environment should render"),
             "export AH_DAEMON_PID_FILE='/tmp/ah-review/run/recording-daemon/server.pid'\n"
         );
     }
@@ -10178,6 +11355,47 @@ mod tests {
         assert!(command.contains("ah-review-security.json"));
     }
 
+    #[test]
+    fn review_shell_command_pins_ah_bin_when_recording_environment_omits_it() {
+        let log = write_test_log(
+            "review-shell-command-pins-ah-bin-fallback",
+            "verifies a multiplexer child cannot inherit a stale ambient AH_BIN\n",
+        );
+        let command = build_review_shell_command(
+            &["codex".to_string(), "--no-record".to_string()],
+            AgentSoftware::Codex,
+            Path::new("/workspace/repo"),
+            Path::new("/tmp/report.json"),
+            Path::new("/tmp/report.status"),
+            Path::new("/workspace/repo"),
+            &[],
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "fallback review shell command should render: {error:#}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        assert!(
+            command.contains("export AH_BIN="),
+            "multiplexer command must override ambient AH_BIN; {}",
+            log_failure_hint(&log)
+        );
+        let executable_name = std::env::current_exe()
+            .expect("locate current test executable")
+            .file_name()
+            .expect("test executable filename")
+            .to_str()
+            .expect("current test executable filename must be UTF-8")
+            .to_owned();
+        assert!(
+            command.contains(&executable_name),
+            "multiplexer command must name the current executable; {}",
+            log_failure_hint(&log)
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn review_shell_script_accepts_stable_report_without_killing_recorded_launcher() {
@@ -10213,7 +11431,8 @@ mod tests {
             &status_file,
             dir.path(),
             "",
-        );
+        )
+        .expect("UTF-8 review shell paths should render");
 
         let log = fs::OpenOptions::new().append(true).open(&log_file).expect("open log");
         let mut child = Command::new("sh")
@@ -10308,7 +11527,8 @@ mod tests {
             &status_file,
             dir.path(),
             "",
-        );
+        )
+        .expect("UTF-8 review shell paths should render");
 
         let status = Command::new("sh")
             .arg("-c")
@@ -11614,7 +12834,7 @@ mod tests {
             base_commit: None,
         };
 
-        cleanup_review_workspaces(&[target], Path::new("."), false, false)
+        cleanup_review_workspaces(&[target], Path::new("."), dir.path(), false, false)
             .await
             .expect("missing review branch should be treated as already clean");
     }
@@ -11635,7 +12855,7 @@ mod tests {
             base_commit: None,
         };
 
-        cleanup_review_workspaces(&[target], &repo, false, false)
+        cleanup_review_workspaces(&[target], &repo, dir.path(), false, false)
             .await
             .expect("zfs review branch should be cleaned");
 
@@ -14119,7 +15339,8 @@ mod tests {
 
         let mut recording_env = review_recording_daemon_reviewer_env(private_daemon_home.path());
         projection.append_to_env(&mut recording_env);
-        let shell_prelude = review_shell_env_prelude(AgentSoftware::Claude, &recording_env);
+        let shell_prelude = review_shell_env_prelude(AgentSoftware::Claude, &recording_env)
+            .expect("credential projection environment should render");
         assert!(
             shell_prelude.contains(CREDENTIALS_STORAGE_OVERRIDE_ENV)
                 && !shell_prelude.contains("selected-secret-marker")

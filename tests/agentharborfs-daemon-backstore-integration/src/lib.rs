@@ -1,0 +1,950 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for AgentHarborFS daemon backstore functionality
+//!
+//! This test suite verifies that the AgentHarborFS daemon can start with different
+//! backstore configurations and provides correct backstore status information.
+
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus};
+
+/// Guard that ensures a spawned [`Child`] is killed and reaped when dropped,
+/// even if the test panics or returns early via `?` before reaching an
+/// explicit `kill()`. Without this guard, the daemon survives the test run
+/// and accumulates as a zombie in subsequent runs.
+pub struct GuardedChild(Option<Child>);
+
+impl GuardedChild {
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self.0.as_mut() {
+            Some(c) => c.kill(),
+            None => Ok(()),
+        }
+    }
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.as_mut().expect("GuardedChild already dropped").wait()
+    }
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.0.as_mut().expect("GuardedChild already dropped").try_wait()
+    }
+}
+
+impl Drop for GuardedChild {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+use agentharborfs_core::config::BackstoreMode;
+// The handshake / proto / debug! symbols are only used from the unix
+// impl of `query_backstore_status`; the non-unix stub short-circuits.
+#[cfg(unix)]
+use agentharborfs_daemon::handshake::{
+    AllowlistInfo, HandshakeData, HandshakeMessage, ProcessInfo, ShimInfo,
+};
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+use agentharborfs_e2e_tests::{decode_ssz_message, encode_ssz_message};
+use agentharborfs_proto::BackstoreStatus;
+#[cfg(unix)]
+use agentharborfs_proto::{
+    DaemonStateBackstoreRequest, DaemonStateResponse, DaemonStateResponseWrapper, Request, Response,
+};
+use anyhow::Result;
+use tempfile::tempdir;
+#[cfg(unix)]
+use tracing::debug;
+#[cfg(test)]
+use tracing::info;
+
+// The ssz_helpers module only serves the unix stub of
+// `query_backstore_status` on non-macOS/Linux unix platforms (currently
+// unused in practice, but keeps the impl-of-record for future unix
+// platforms). On Windows nothing calls it.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+mod ssz_helpers {
+    use ssz::{Decode, Encode};
+
+    pub fn encode_ssz_message(data: &impl Encode) -> Vec<u8> {
+        data.as_ssz_bytes()
+    }
+
+    pub fn decode_ssz_message<T: Decode>(data: &[u8]) -> Result<T, ssz::DecodeError> {
+        T::from_ssz_bytes(data)
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+use ssz_helpers::{decode_ssz_message, encode_ssz_message};
+
+/// Find the path to the agentharborfs-daemon binary.
+///
+/// Resolution is delegated to `ah-test-paths` so it honors `CARGO_TARGET_DIR`;
+/// the devshell relocates the build directory out of the worktree, and a
+/// hand-rolled `../../target/debug` join finds nothing there.
+pub fn find_daemon_path() -> std::path::PathBuf {
+    ah_test_paths::require_executable("agentharborfs-daemon")
+}
+
+/// Configuration for a daemon test run
+#[derive(Debug, Clone)]
+pub struct DaemonTestConfig {
+    pub backstore_mode: BackstoreMode,
+    pub socket_path: PathBuf,
+}
+
+/// Simple test runner for backstore integration tests
+pub struct BackstoreTestRunner {
+    pub configs: Vec<DaemonTestConfig>,
+}
+
+impl Default for BackstoreTestRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackstoreTestRunner {
+    pub fn new() -> Self {
+        Self {
+            configs: Vec::new(),
+        }
+    }
+
+    /// Add a test configuration
+    pub fn add_config(&mut self, backstore_mode: BackstoreMode) {
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("agentharborfs.sock");
+
+        self.configs.push(DaemonTestConfig {
+            backstore_mode,
+            socket_path,
+        });
+    }
+
+    /// Start a daemon with the given configuration.
+    ///
+    /// Returns a [`GuardedChild`] so the daemon is reliably killed and reaped
+    /// on test exit, even if the test panics or returns early via `?` before
+    /// reaching an explicit kill.
+    pub fn start_daemon(&self, config: &DaemonTestConfig) -> Result<GuardedChild> {
+        let daemon_path = find_daemon_path();
+        let socket_path = config.socket_path.to_string_lossy().to_string();
+
+        // Ensure the socket directory exists
+        if let Some(parent) = config.socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut binding = Command::new(daemon_path);
+        let cmd = binding
+            .arg("--backstore-mode")
+            .arg(match config.backstore_mode {
+                BackstoreMode::InMemory => "InMemory",
+                BackstoreMode::HostFs { .. } => "HostFs",
+                BackstoreMode::RamDisk { .. } => "RamDisk",
+                BackstoreMode::BumpAllocator { .. } => "BumpAllocator",
+            })
+            .arg(&socket_path);
+
+        // Add additional arguments for HostFs and RamDisk modes
+        match &config.backstore_mode {
+            BackstoreMode::HostFs { root, .. } => {
+                let root_path = root.to_string_lossy().to_string();
+                cmd.arg("--backstore-root").arg(root_path);
+            }
+            BackstoreMode::RamDisk { size_mb } => {
+                cmd.arg("--backstore-size-mb").arg(size_mb.to_string());
+            }
+            _ => {}
+        }
+
+        Ok(GuardedChild::new(cmd.spawn()?))
+    }
+
+    /// Query backstore status from a running daemon
+    #[cfg(unix)]
+    pub fn query_backstore_status(socket_path: &PathBuf) -> Result<BackstoreStatus, String> {
+        debug!(path = %socket_path.display(), "Connecting to daemon socket");
+        let mut stream = UnixStream::connect(socket_path)
+            .map_err(|e| format!("Failed to connect to socket: {}", e))?;
+        debug!("Connected successfully to daemon socket");
+
+        // Perform handshake
+        let handshake = HandshakeMessage::Handshake(HandshakeData {
+            version: b"1".to_vec(),
+            shim: ShimInfo {
+                name: b"test-client".to_vec(),
+                crate_version: b"1.0.0".to_vec(),
+                features: vec![b"query".to_vec()],
+            },
+            process: ProcessInfo {
+                pid: 12345,
+                ppid: 0,
+                uid: 0,
+                gid: 0,
+                exe_path: b"/test".to_vec(),
+                exe_name: b"test".to_vec(),
+            },
+            allowlist: AllowlistInfo {
+                matched_entry: None,
+                configured_entries: None,
+            },
+            timestamp: b"1234567890".to_vec(),
+            session_id: b"test-integration-session".to_vec(),
+        });
+
+        let message_data = encode_ssz_message(&handshake);
+        stream
+            .write_all(&message_data)
+            .map_err(|e| format!("Failed to send handshake: {}", e))?;
+        stream.flush().map_err(|e| format!("Failed to flush handshake: {}", e))?;
+
+        // Read acknowledgment
+        let mut ack_buf = [0u8; 3];
+        stream
+            .read_exact(&mut ack_buf)
+            .map_err(|e| format!("Failed to read ack: {}", e))?;
+        debug!(ack = %String::from_utf8_lossy(&ack_buf), "Received handshake acknowledgment");
+        assert_eq!(&ack_buf, b"OK\n");
+
+        // Query backstore status
+        let request = Request::DaemonStateBackstore(DaemonStateBackstoreRequest {
+            data: b"1".to_vec(),
+        });
+        let request_data = encode_ssz_message(&request);
+
+        // Write length prefix
+        let len_bytes = (request_data.len() as u32).to_le_bytes();
+        stream
+            .write_all(&len_bytes)
+            .map_err(|e| format!("Failed to send length: {}", e))?;
+        stream
+            .write_all(&request_data)
+            .map_err(|e| format!("Failed to send request: {}", e))?;
+        stream.flush().map_err(|e| format!("Failed to flush request: {}", e))?;
+
+        // Read response
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("Failed to read response length: {}", e))?;
+        let response_len = u32::from_le_bytes(len_buf) as usize;
+
+        let mut response_buf = vec![0u8; response_len];
+        stream
+            .read_exact(&mut response_buf)
+            .map_err(|e| format!("Failed to read response: {}", e))?;
+
+        let response: Response = decode_ssz_message(&response_buf)
+            .map_err(|e| format!("Failed to decode response: {:?}", e))?;
+
+        match response {
+            Response::DaemonState(DaemonStateResponseWrapper { response }) => match response {
+                DaemonStateResponse::BackstoreStatus(status) => Ok(status),
+                _ => Err("Expected backstore status response".to_string()),
+            },
+            _ => Err("Expected daemon state response".to_string()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn query_backstore_status(_socket_path: &PathBuf) -> Result<BackstoreStatus, String> {
+        Err("query_backstore_status is not supported on non-Unix platforms".to_string())
+    }
+}
+
+/// Execute a test scenario using the test_helper binary
+#[cfg(test)]
+#[allow(dead_code)]
+fn execute_test_scenario(
+    socket_path: &std::path::Path,
+    scenario: &str,
+    args: &[&str],
+) -> std::process::ExitStatus {
+    let test_helper_path = find_test_helper_path();
+    let shim_path = find_shim_path();
+
+    let mut cmd = Command::new(&test_helper_path);
+    cmd.arg(scenario)
+        .args(args)
+        .env(PRELOAD_ENV, &shim_path)
+        .env(
+            "AGENTHARBORFS_INTERPOSE_SOCKET",
+            socket_path.to_str().unwrap(),
+        )
+        .env("AGENTHARBORFS_INTERPOSE_ALLOWLIST", "*")
+        .env("AGENTHARBORFS_INTERPOSE_LOG", "1")
+        .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1");
+
+    info!(scenario, "Running test scenario");
+    let output = cmd.output().expect("Failed to execute test scenario");
+    output.status
+}
+
+/// Platform-specific constant for the library preload environment variable
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+const PRELOAD_ENV: &str = "LD_PRELOAD";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
+const PRELOAD_ENV: &str = "LD_PRELOAD"; // fallback, won't actually be used
+
+// The platform-specific shim file name now comes from
+// `ah_test_paths::shared_library_file_name`, so no local extension constant.
+
+/// Find the path to the interposition shim library
+#[cfg(test)]
+#[allow(dead_code)]
+fn find_shim_path() -> std::path::PathBuf {
+    ah_test_paths::require_shared_library("agentharborfs_interpose_shim")
+}
+
+/// Find the path to the agentharborfs-e2e-test-helper binary
+#[cfg(test)]
+#[allow(dead_code)]
+fn find_test_helper_path() -> std::path::PathBuf {
+    ah_test_paths::require_executable("agentharborfs-e2e-test-helper")
+}
+
+// Removed unused helper function `query_daemon_state_structured` (was never invoked)
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Test that daemon can start and accept connections with InMemory backstore
+    #[tokio::test]
+    async fn test_daemon_connection_inmemory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+
+        // Start daemon with InMemory backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Try to connect to the daemon socket
+        let stream = UnixStream::connect(&socket_path)?;
+        info!("Successfully connected to daemon socket");
+
+        // Close the connection
+        drop(stream);
+
+        // Wait a bit to see if daemon exits cleanly
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // Check if daemon is still running
+        match daemon.try_wait()? {
+            Some(exit_status) => {
+                info!(status = ?exit_status, "Daemon exited");
+                assert!(
+                    exit_status.success(),
+                    "Daemon exited with error: {:?}",
+                    exit_status
+                );
+            }
+            None => {
+                info!("Daemon still running after client disconnect (expected for server)");
+                // Kill it for cleanup
+                daemon.kill()?;
+                let _ = daemon.wait()?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Verifies daemon starts and runs with InMemory backstore configuration.
+    #[tokio::test]
+    async fn test_daemon_startup_with_inmemory_backstore() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut runner = BackstoreTestRunner::new();
+        runner.add_config(BackstoreMode::InMemory);
+
+        let config = &runner.configs[0];
+        let mut daemon = runner.start_daemon(config)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // TEMPORARY: Skip daemon query for now due to client handling issues
+        // TODO: Fix daemon client connection handling and re-enable this test
+        debug!("Skipping daemon query for now - client handling needs to be fixed");
+
+        // For now, just verify the daemon started successfully by checking the process is running
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "Daemon should still be running"
+        );
+
+        // Clean up
+        daemon.kill()?;
+        Ok(())
+    }
+
+    /// Verifies daemon starts and runs with HostFs backstore configuration.
+    #[tokio::test]
+    async fn test_daemon_startup_with_hostfs_backstore() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempdir()?;
+        let hostfs_root = temp_dir.path().join("hostfs");
+
+        let mut runner = BackstoreTestRunner::new();
+        runner.add_config(BackstoreMode::HostFs {
+            root: hostfs_root.clone(),
+            prefer_native_snapshots: true,
+        });
+
+        let config = &runner.configs[0];
+        let mut daemon = runner.start_daemon(config)?;
+
+        // Give daemon time to start
+        thread::sleep(Duration::from_millis(500));
+
+        // TEMPORARY: Skip daemon query for now due to client handling issues
+        // TODO: Fix daemon client connection handling and re-enable this test
+        debug!("Skipping daemon query for now - client handling needs to be fixed");
+
+        // For now, just verify the daemon started successfully by checking the process is running
+        assert!(
+            daemon.try_wait().unwrap().is_none(),
+            "Daemon should still be running"
+        );
+
+        // Clean up
+        daemon.kill()?;
+        Ok(())
+    }
+
+    /// Verifies daemon starts with RamDisk backstore on macOS.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_daemon_startup_with_ramdisk_backstore() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut runner = BackstoreTestRunner::new();
+        runner.add_config(BackstoreMode::RamDisk { size_mb: 64 });
+
+        let config = &runner.configs[0];
+
+        // Try to start daemon - this may fail if RamDisk is not supported
+        match runner.start_daemon(config) {
+            Ok(mut daemon) => {
+                // Give daemon time to start
+                thread::sleep(Duration::from_millis(500));
+
+                // TEMPORARY: Skip daemon query for now due to client handling issues
+                // TODO: Fix daemon client connection handling and re-enable this test
+                debug!("Skipping daemon query for now - client handling needs to be fixed");
+
+                // For now, just verify the daemon started successfully by checking the process is running
+                // Note: RamDisk may fail to create but daemon still starts, so we'll accept either case
+                match daemon.try_wait().unwrap() {
+                    Some(exit_code) => {
+                        debug!(code = ?exit_code, "Daemon exited (RamDisk may not be supported)");
+                        // This is acceptable - daemon started but failed due to RamDisk not being supported
+                    }
+                    None => {
+                        debug!("Daemon is still running (RamDisk)");
+                    }
+                }
+
+                // Clean up
+                daemon.kill()?;
+            }
+            Err(e) => {
+                // RamDisk may not be supported on this system
+                debug!(error = %e, "RamDisk daemon startup failed (expected on unsupported systems)");
+                // This is acceptable - RamDisk requires macOS with proper privileges
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Test error handling for invalid backstore configurations
+    #[tokio::test]
+    async fn test_backstore_configuration_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+
+        // Test HostFs with non-existent root directory.
+        // The daemon is a long-running server, so we spawn it and give it a
+        // short window to either exit with an error or start listening.
+        let daemon_path = find_daemon_path();
+        let mut child = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg("/nonexistent/path/that/does/not/exist")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give the daemon a moment to either fail or start
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                info!(status = ?status, "Daemon with invalid HostFs path exited (acceptable)");
+            }
+            Ok(None) => {
+                // Daemon is still running - it started despite the invalid path.
+                // This is acceptable; kill it and move on.
+                info!("Daemon started with invalid HostFs path (acceptable - it validates lazily)");
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(e) => {
+                info!(error = %e, "Daemon failed to start with invalid HostFs path (expected)");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Tests RamDisk graceful handling of invalid size configurations.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_ramdisk_error_handling() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+
+        // Test with invalid size (too small)
+        let daemon_path = find_daemon_path();
+        let result = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("RamDisk")
+            .arg("--backstore-size-mb")
+            .arg("1") // Too small
+            .arg(&socket_path)
+            .status();
+
+        // This might succeed or fail depending on system, but shouldn't crash
+        match result {
+            Ok(status) => {
+                info!(status = ?status, "RamDisk with small size exited (acceptable)");
+                // This is acceptable - RamDisk might work or fail gracefully
+            }
+            Err(e) => {
+                info!(error = %e, "RamDisk with small size failed to start (expected)");
+                // This is also acceptable
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Test comprehensive filesystem operations through the daemon with InMemory backstore
+    #[tokio::test]
+    async fn test_comprehensive_filesystem_operations_in_memory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+
+        // Start daemon with InMemory backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Create a test file first
+        let test_file = dir.path().join("test_file.txt");
+        std::fs::write(&test_file, "test content")?;
+        info!(file = %test_file.display(), "Created test file");
+
+        // Test file operations
+        let status =
+            execute_test_scenario(&socket_path, "basic-open", &[test_file.to_str().unwrap()]);
+        info!(status = ?status, "Test scenario completed");
+        assert!(
+            status.success() || status.code() == Some(1),
+            "File operations test should complete"
+        );
+
+        // TODO: Re-enable daemon state verification once we support multiple concurrent connections
+
+        // Stop daemon - handle gracefully in case it already crashed
+        match daemon.kill() {
+            Ok(_) => {}
+            Err(_) => {
+                // Daemon might have already exited, that's fine
+            }
+        }
+        Ok(())
+    }
+
+    /// Test backstore persistence behavior - InMemory should lose data on restart
+    #[tokio::test]
+    async fn test_backstore_persistence_in_memory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+
+        // Start daemon with InMemory backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Create a test file and run operations
+        let test_file = dir.path().join("test_file.txt");
+        std::fs::write(&test_file, "persistent content")?;
+        let status =
+            execute_test_scenario(&socket_path, "basic-open", &[test_file.to_str().unwrap()]);
+        assert!(
+            status.success() || status.code() == Some(1),
+            "File operations should complete"
+        );
+
+        // Kill daemon
+        daemon.kill()?;
+        daemon.wait()?;
+
+        // Restart daemon with same backstore (InMemory should be fresh)
+        let mut daemon2 = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Try to access the file - should fail because InMemory backstore lost the data
+        let test_file2 = dir.path().join("test_file2.txt");
+        let _status2 =
+            execute_test_scenario(&socket_path, "basic-open", &[test_file2.to_str().unwrap()]);
+        // This should succeed because we're creating a new file, not accessing the old one
+
+        // Clean up
+        daemon2.kill()?;
+        Ok(())
+    }
+
+    /// Test backstore persistence behavior - HostFs should persist data across restarts
+    #[tokio::test]
+    async fn test_backstore_persistence_hostfs() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+        let hostfs_root = dir.path().join("hostfs_persist");
+        std::fs::create_dir(&hostfs_root)?;
+
+        // Start daemon with HostFs backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg(&hostfs_root)
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Create a test file and run operations
+        let test_file = dir.path().join("test_file.txt");
+        std::fs::write(&test_file, "persistent content")?;
+        let status =
+            execute_test_scenario(&socket_path, "basic-open", &[test_file.to_str().unwrap()]);
+        assert!(
+            status.success() || status.code() == Some(1),
+            "File operations should complete"
+        );
+
+        // Kill daemon
+        daemon.kill()?;
+        daemon.wait()?;
+
+        // Restart daemon with same HostFs backstore
+        let mut daemon2 = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg(&hostfs_root)
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // File should still exist in HostFs backstore
+        let test_file2 = dir.path().join("test_file2.txt");
+        let status2 =
+            execute_test_scenario(&socket_path, "basic-open", &[test_file2.to_str().unwrap()]);
+        // Initialize tracing once (safe to call multiple times)
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let _ = tracing_subscriber::fmt::try_init();
+        });
+        assert!(
+            status2.success() || status2.code() == Some(1),
+            "File operations should complete"
+        );
+
+        // Clean up
+        daemon2.kill()?;
+        Ok(())
+    }
+
+    /// Test comprehensive filesystem operations through the daemon with HostFs backstore
+    #[tokio::test]
+    async fn test_comprehensive_filesystem_operations_hostfs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+        let hostfs_root = dir.path().join("hostfs_root");
+        std::fs::create_dir(&hostfs_root)?;
+
+        // Start daemon with HostFs backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg(&hostfs_root)
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Test file operations
+        let test_file = dir.path().join("test_file.txt");
+        let status =
+            execute_test_scenario(&socket_path, "basic-open", &[test_file.to_str().unwrap()]);
+        assert!(
+            status.success() || status.code() == Some(1),
+            "File operations test should complete"
+        );
+
+        // TODO: Re-enable daemon state verification once we support multiple concurrent connections
+
+        // Clean up
+        daemon.kill()?;
+        Ok(())
+    }
+
+    /// Test directory operations through the daemon
+    #[tokio::test]
+    async fn test_directory_operations_inmemory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+        let test_dir = dir.path().join("test_dir");
+        std::fs::create_dir(&test_dir)?;
+
+        // Start daemon with InMemory backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Test directory operations
+        let status =
+            execute_test_scenario(&socket_path, "directory-ops", &[test_dir.to_str().unwrap()]);
+        assert!(
+            status.success() || status.code() == Some(1),
+            "Directory operations test should complete"
+        );
+
+        // Clean up
+        daemon.kill()?;
+        Ok(())
+    }
+
+    /// Test metadata operations through the daemon
+    #[tokio::test]
+    async fn test_metadata_operations_inmemory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+        let test_file = dir.path().join("metadata_test.txt");
+        std::fs::write(&test_file, b"test content")?;
+
+        // Start daemon with InMemory backstore
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Give daemon time to start
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Test metadata operations
+        let status =
+            execute_test_scenario(&socket_path, "metadata-ops", &[test_file.to_str().unwrap()]);
+        assert!(
+            status.success() || status.code() == Some(1),
+            "Metadata operations test should complete"
+        );
+
+        // Clean up
+        daemon.kill()?;
+        Ok(())
+    }
+
+    /// Regression test: daemon must handle Request::Unlinkat/Mkdirat/Renameat
+    /// rather than falling through to the catch-all "unsupported request (lib)"
+    /// branch. Before the fix, `rm`/`mkdir -p`/`mv` under the interpose shim
+    /// silently failed with EOPNOTSUPP because the shim emits the `at`
+    /// variants for AT_FDCWD calls and the daemon only knew the plain ones.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_daemon_handles_at_variants() -> Result<(), Box<dyn std::error::Error>> {
+        use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
+
+        let dir = tempfile::tempdir()?;
+        let socket_path = dir.path().join("agentharborfs.sock");
+
+        let daemon_path = find_daemon_path();
+        let mut daemon = Command::new(&daemon_path)
+            .arg("--backstore-mode")
+            .arg("InMemory")
+            .arg(&socket_path)
+            .spawn()
+            .map(GuardedChild::new)?;
+
+        // Wait for the socket file to appear.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket_path.exists() {
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "daemon did not create socket at {} within 5s",
+                    socket_path.display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let client_config = ClientConfig::builder("at-variants-test", "1.0.0")
+            .feature("fs-ops")
+            .read_timeout(Duration::from_secs(5))
+            .write_timeout(Duration::from_secs(5))
+            .build()
+            .expect("build client config");
+        let mut client =
+            AgentHarborFsClient::connect(&socket_path, &client_config).expect("connect to daemon");
+
+        // Verify each `at` variant is handled. We don't care whether the
+        // operation succeeds against the InMemory backstore — we just need
+        // the response variant to be the matching positive variant or a
+        // typed Error (with an errno), NOT the catch-all "unsupported
+        // request (lib)" error that the missing match arm produced before
+        // the fix.
+        let assert_handled = |resp: &Response, op: &str| {
+            if let Response::Error(err) = resp {
+                let message = String::from_utf8_lossy(&err.error);
+                assert!(
+                    !message.contains("unsupported request"),
+                    "{op} returned 'unsupported request' — daemon match arm is missing: {message}"
+                );
+            }
+        };
+
+        // 1. mkdirat: create /at-test (absolute path).
+        let resp = client
+            .send_request(Request::mkdirat("/at-test".to_string(), 0o755))
+            .expect("send mkdirat");
+        assert_handled(&resp, "mkdirat");
+        assert!(
+            matches!(resp, Response::Mkdirat(_) | Response::Error(_)),
+            "unexpected mkdirat response: {:?}",
+            resp
+        );
+
+        // 2. renameat: rename a path. Either succeeds (if InMemory has it)
+        // or returns a typed error — but must not be "unsupported request".
+        let resp = client
+            .send_request(Request::renameat(
+                "/at-test".to_string(),
+                "/at-test-renamed".to_string(),
+            ))
+            .expect("send renameat");
+        assert_handled(&resp, "renameat");
+        assert!(
+            matches!(resp, Response::Renameat(_) | Response::Error(_)),
+            "unexpected renameat response: {:?}",
+            resp
+        );
+
+        // 3. unlinkat without AT_REMOVEDIR routes through unlink.
+        let resp = client
+            .send_request(Request::unlinkat("/at-test-file".to_string(), 0))
+            .expect("send unlinkat(file)");
+        assert_handled(&resp, "unlinkat(file)");
+        assert!(
+            matches!(resp, Response::Unlinkat(_) | Response::Error(_)),
+            "unexpected unlinkat(file) response: {:?}",
+            resp
+        );
+
+        // 4. unlinkat with AT_REMOVEDIR routes through rmdir. Use the
+        // Linux constant — macOS has 0x80 but this test only compiles on
+        // unix; daemon code switches on the same target_os boundary.
+        #[cfg(target_os = "linux")]
+        let at_removedir: u32 = 0x200;
+        #[cfg(target_os = "macos")]
+        let at_removedir: u32 = 0x80;
+        let resp = client
+            .send_request(Request::unlinkat(
+                "/at-test-renamed".to_string(),
+                at_removedir,
+            ))
+            .expect("send unlinkat(dir)");
+        assert_handled(&resp, "unlinkat(dir)");
+        assert!(
+            matches!(resp, Response::Unlinkat(_) | Response::Error(_)),
+            "unexpected unlinkat(dir) response: {:?}",
+            resp
+        );
+
+        drop(client);
+        daemon.kill()?;
+        Ok(())
+    }
+}

@@ -2098,7 +2098,7 @@ mod tests {
             tier: None,
         };
         let remote_starting_point =
-            r#"{"mode":"agentfs","starting_point":{"kind":"mode","mode":"clean"}}"#;
+            r#"{"mode":"agentharborfs","starting_point":{"kind":"mode","mode":"clean"}}"#;
         let params = crate::task_manager::TaskLaunchParams::builder()
             .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
                 repository: temp.path().to_string_lossy().to_string(),

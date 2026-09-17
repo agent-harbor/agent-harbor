@@ -118,3 +118,71 @@ describe('the campaign agent', () => {
     expect(sessionAgentOf(ctx)).toEqual({});
   });
 });
+
+/**
+ * The campaign's thinking modality: decided ONCE, and not the same default the
+ * `ah ask` CLI uses.
+ *
+ * `ask.test.ts` covers the translation of a modality onto the wire. What it
+ * cannot cover is which modality a refinement campaign resolves when the
+ * operator names none — and that is not an idle question, because there are TWO
+ * defaults for the one concept:
+ *
+ *   - `askOptionsFromFlags` (`ah-lib/loops/ask.js`), which serves `ah ask`,
+ *     defaults to `deep-research` and takes `--deep-think` as the override;
+ *   - `campaignContextFromArgs` (here), which serves every refinement campaign,
+ *     defaults to `deep-think` and takes `--deep-research` as the override.
+ *
+ * They are mirror images, and the divergence is deliberate: a one-shot question
+ * is worth a research budget, while a campaign spends its modality once per
+ * dispatch across every reviewer of every round. Nothing asserted either default
+ * before, so a "tidy-up" that unified them on the `ah ask` value would have
+ * silently multiplied the cost of every campaign and changed the evidence every
+ * convergence claim rests on.
+ */
+describe('the campaign thinking modality', () => {
+  const ctxArgs = (flags: Record<string, string>) => ({ flags, positional: [] as string[] });
+
+  it('defaults a refinement campaign to deep-think', () => {
+    expect(campaignContextFromArgs(ctxArgs({}), 'spec').ask.modality).toBe('deep-think');
+  });
+
+  it('takes --deep-research and --instant as the overrides, in that precedence', () => {
+    expect(campaignContextFromArgs(ctxArgs({ 'deep-research': 'true' }), 'spec').ask.modality).toBe(
+      'deep-research',
+    );
+    expect(campaignContextFromArgs(ctxArgs({ instant: 'true' }), 'spec').ask.modality).toBe(
+      'instant',
+    );
+    // `--instant` wins over `--deep-research`: the cheapest modality an operator
+    // asked for is the one they meant, and a campaign that resolved the more
+    // expensive of two named flags would surprise the operator paying for it.
+    expect(
+      campaignContextFromArgs(ctxArgs({ instant: 'true', 'deep-research': 'true' }), 'spec').ask
+        .modality,
+    ).toBe('instant');
+  });
+
+  it('resolves the modality once per campaign, not once per domain', () => {
+    for (const domain of ['spec', 'research', 'plan'] as const) {
+      expect(campaignContextFromArgs(ctxArgs({}), domain).ask.modality).toBe('deep-think');
+    }
+  });
+
+  it('is deliberately NOT the default `ah ask` resolves', async () => {
+    // Asserted against the real `askOptionsFromFlags` rather than against a
+    // remembered constant, so the day someone unifies the two this fails on the
+    // side that was changed rather than passing on a stale copy of the rule.
+    const { askOptionsFromFlags } =
+      await vi.importActual<typeof import('../loops/ask.js')>('../loops/ask.js');
+    const askDefault = askOptionsFromFlags(
+      (_name, fallback) => fallback,
+      () => undefined,
+      () => false,
+      () => [],
+    ).modality;
+
+    expect(askDefault).toBe('deep-research');
+    expect(campaignContextFromArgs(ctxArgs({}), 'spec').ask.modality).not.toBe(askDefault);
+  });
+});

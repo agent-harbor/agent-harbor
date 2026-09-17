@@ -122,7 +122,19 @@ Validates TOM Select widgets for repository, branch, and model selection:
 
 #### Branch Selector
 
-- [ ] TOM Select widget renders with placeholder "Branch"
+A new draft is **repository-free** by default (`repo.mode = "none"`), and the
+branch selector is deliberately **not rendered** in that state — see the
+decision note in [WebUI-PRD.md](WebUI-PRD.md) under "Branch Selector Details"
+(commit `0d3a9a45f`; the previous `repo: { mode: 'git', url: '', branch:
+'main' }` default was unpersistable because an empty `url` fails
+`url::Url::parse`). The scenarios below therefore apply **only once a
+repository is selected**, and a suite must select one first rather than
+assuming the widget is present on a fresh draft.
+
+- [ ] Branch selector is absent while the draft is repository-free
+      (`repo.mode = "none"`)
+- [ ] After selecting a repository, TOM Select widget renders with
+      placeholder "Branch"
 - [ ] Dropdown shows available branches
 - [ ] Fuzzy search filters branch list
 - [ ] Selecting branch updates draft state
@@ -152,7 +164,8 @@ Updated for TOM Select integration:
 
 - ✅ Draft task card renders with text area
 - ✅ Repository selector (TOM Select) displays
-- ✅ Branch selector (TOM Select) displays
+- ✅ Branch selector (TOM Select) displays **once a repository is selected**
+  (absent while the draft is repository-free — see "Branch Selector" above)
 - ✅ Model selector (TOM Select multi-select) displays
 - ✅ Go button disabled until all fields valid
 - ✅ Form validation shows errors

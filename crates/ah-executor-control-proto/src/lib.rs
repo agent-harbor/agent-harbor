@@ -138,7 +138,7 @@ pub enum PullRpcRequest {
     ReadSessionFile { session_id: String, path: String },
 
     /// `ListBranches(workspace_path?)` → list of branches the executor's
-    /// AgentFS knows about, optionally scoped by workspace.
+    /// AgentHarborFS knows about, optionally scoped by workspace.
     ListBranches {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_path: Option<String>,

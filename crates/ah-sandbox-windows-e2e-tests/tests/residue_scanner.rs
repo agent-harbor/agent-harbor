@@ -20,7 +20,7 @@ mod residue_tests {
     // ── Drive substitution residue ──────────────────────────────────────
 
     /// Verify no drive letters remain that are substituted to sandbox overlay
-    /// targets (paths containing "branches" which is the AgentFS overlay pattern).
+    /// targets (paths containing "branches" which is the AgentHarborFS overlay pattern).
     ///
     /// Uses `QueryDosDeviceW` to inspect each drive letter A:-Z:.
     #[test]
@@ -177,9 +177,31 @@ mod residue_tests {
     // ── Temp directory residue ──────────────────────────────────────────
 
     /// Verify no `ah-sandbox-*` directories remain in %TEMP%.
+    ///
+    /// One `ah-sandbox-*` directory in the suite temp root is NOT residue: the
+    /// harness pre-creates the chroot staging root it advertises through
+    /// `AH_SANDBOX_CHROOT_STAGING` (`scripts/run-test-suite.sh`, alongside
+    /// `AH_HOME` and `AH_SOCKET_DIR`), so children can rely on it existing. It is
+    /// created empty before any test runs and is owned by the harness, not by a
+    /// sandbox launch.
+    ///
+    /// This scan therefore exempts exactly that one path, and only while it is
+    /// still EMPTY -- anything staged inside it *is* residue and still fails, as
+    /// does any other `ah-sandbox-*` directory. The exemption is deliberately
+    /// path-equality against the environment variable rather than a name pattern,
+    /// so it cannot silently swallow a real leak that happens to be named alike.
+    ///
+    /// (This only started mattering once the Windows harness began exporting
+    /// `TEMP`/`TMP` alongside `TMPDIR`. Before that, `std::env::temp_dir()` -- which
+    /// reads `TMP`/`TEMP` on Windows and never `TMPDIR` -- pointed at the developer's
+    /// own `%TEMP%`, so this scan never looked at the suite temp root at all and
+    /// passed vacuously.)
     #[test]
     fn verify_no_sandbox_temp_dirs() {
         let temp_dir = std::env::temp_dir();
+        let harness_staging_root = std::env::var_os("AH_SANDBOX_CHROOT_STAGING")
+            .map(std::path::PathBuf::from)
+            .and_then(|path| path.canonicalize().ok());
         let mut residue_dirs = Vec::new();
 
         if let Ok(entries) = std::fs::read_dir(&temp_dir) {
@@ -188,7 +210,16 @@ mod residue_tests {
                     if (name.starts_with("ah-sandbox-") || name.starts_with("ah_sandbox_"))
                         && entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
                     {
-                        residue_dirs.push(entry.path());
+                        let path = entry.path();
+                        let is_empty_harness_staging_root = harness_staging_root
+                            .as_ref()
+                            .is_some_and(|root| path.canonicalize().is_ok_and(|p| &p == root))
+                            && std::fs::read_dir(&path)
+                                .map(|mut dir| dir.next().is_none())
+                                .unwrap_or(false);
+                        if !is_empty_harness_staging_root {
+                            residue_dirs.push(path);
+                        }
                     }
                 }
             }

@@ -251,7 +251,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
     // A reclaimable-leak resource: matched to an intent whose owner is gone
     // WAY past the salvage window.
     let leak = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "clone",
         "pool/leak",
         Some("b-leak"),
@@ -271,7 +271,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 
     // An abandoned-branch resource: owner idle 10h (> 7h abandonment) but < 24h salvage.
     let aband = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "clone",
         "pool/aband",
         Some("b-aband"),
@@ -291,7 +291,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 
     // A live, recent branch: owner idle only 1h — NOT a candidate.
     let live = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "clone",
         "pool/live",
         Some("b-live"),
@@ -311,7 +311,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 
     // A quarantined orphan: no intent, created 2h ago (> 1h age guard), seen in 2 scans.
     let orphan = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/orphan",
         None,
@@ -320,7 +320,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
     );
 
     let inputs = vec![CandidateProviderInput {
-        kind: ResourceProviderKind::AgentfsFuse,
+        kind: ResourceProviderKind::AgentHarborFsFuse,
         discovered: vec![leak.clone(), aband.clone(), live.clone(), orphan.clone()],
         intents: vec![leak_intent, aband_intent, live_intent],
         scan_counts: [("pool/orphan".to_string(), 2u32)].into_iter().collect(),
@@ -405,7 +405,7 @@ fn compute_candidates_respects_quarantine_age_guard_and_markers() {
     let cfg = CleanupConfig::new("dep");
     // Under-age orphan (created 5 min ago; age guard 1h) → not a candidate.
     let young = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/young",
         None,
@@ -414,7 +414,7 @@ fn compute_candidates_respects_quarantine_age_guard_and_markers() {
     );
     // Old orphan but a restore marker is set → held, not surfaced.
     let marked = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/marked",
         None,
@@ -422,7 +422,7 @@ fn compute_candidates_respects_quarantine_age_guard_and_markers() {
         Some(now - Duration::from_secs(7200)),
     );
     let inputs = vec![CandidateProviderInput {
-        kind: ResourceProviderKind::AgentfsFuse,
+        kind: ResourceProviderKind::AgentHarborFsFuse,
         discovered: vec![young, marked],
         intents: vec![],
         scan_counts: [
@@ -592,20 +592,23 @@ async fn collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger() {
 
     // An AH-owned orphan created 2h ago (past the 1h age guard), no intent.
     let orphan = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool@orphan",
         None,
         1,
         Some(now - Duration::from_secs(7200)),
     );
-    let provider = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![orphan.clone()]);
+    let provider = FakeProvider::new(
+        ResourceProviderKind::AgentHarborFsFuse,
+        vec![orphan.clone()],
+    );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider)];
 
     // Record it as seen across two DISTINCT scans so scan_count reaches 2.
     let qstore = QuarantineStore::new(db.pool());
     let obs = ObservedUnknown {
-        orchestrator: ResourceProviderKind::AgentfsFuse.as_tag().to_string(),
+        orchestrator: ResourceProviderKind::AgentHarborFsFuse.as_tag().to_string(),
         vm_id: "pool@orphan".to_string(),
         owner: "dep".to_string(),
         lease_id: None,
@@ -627,7 +630,7 @@ async fn collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger() {
     let db2 = Database::open_in_memory().await.expect("open db2");
     let q2 = QuarantineStore::new(db2.pool());
     q2.record_seen(&obs, "scan-1").await.expect("seen once");
-    let provider2 = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![orphan]);
+    let provider2 = FakeProvider::new(ResourceProviderKind::AgentHarborFsFuse, vec![orphan]);
     let providers2: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider2)];
     let cands2 = collect_cleanup_candidates(db2.pool(), &providers2, &cfg, now)
         .await
@@ -652,7 +655,7 @@ async fn e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item() {
 
     // Pass 1: one candidate → CREATE a fresh level-triggered item.
     let c1 = candidate(
-        ResourceProviderKind::AgentfsFskit,
+        ResourceProviderKind::AgentHarborFsFskit,
         "img-1",
         0,
         CleanupReason::ReclaimableLeak,
@@ -681,7 +684,7 @@ async fn e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item() {
 
     // Pass 2: the condition changed — now TWO candidates. UPDATE IN PLACE.
     let c2 = candidate(
-        ResourceProviderKind::AgentfsFskit,
+        ResourceProviderKind::AgentHarborFsFskit,
         "img-2",
         0,
         CleanupReason::QuarantinedOrphan,
@@ -758,7 +761,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
     // Three candidates across a generic provider: a child (rank 0) + its
     // parent (rank 1) for branch A, and an unrelated resource for branch B.
     let clone_a = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "clone",
         "pool/a-clone",
         Some("A"),
@@ -766,7 +769,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
         None,
     );
     let snap_a = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/a@snap",
         Some("A"),
@@ -774,7 +777,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
         None,
     );
     let orphan_b = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/b@snap",
         Some("B"),
@@ -782,7 +785,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
         None,
     );
     let provider = FakeProvider::new(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         vec![clone_a.clone(), snap_a.clone(), orphan_b.clone()],
     );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
@@ -881,7 +884,7 @@ async fn inbox_cleanup_rejects_zfs_before_any_mutation() {
         "A mixed candidate list must fail before the first generic resource is destroyed.\n",
     );
     let generic = candidate(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "generic-first",
         0,
         CleanupReason::ReclaimableLeak,
@@ -893,7 +896,7 @@ async fn inbox_cleanup_rejects_zfs_before_any_mutation() {
         CleanupReason::ReclaimableLeak,
     );
     let generic_provider = FakeProvider::new(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         vec![generic.resource.clone()],
     );
     let zfs_provider = FakeProvider::new(ResourceProviderKind::Zfs, vec![zfs.resource.clone()]);
@@ -931,10 +934,10 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
     //   * ZFS:   a clone (rank 0), its snapshot (rank 1)
     // Plus resources of an UNRELATED branch that must be untouched.
     let fskit = FakeProvider::new(
-        ResourceProviderKind::AgentfsFskit,
+        ResourceProviderKind::AgentHarborFsFskit,
         vec![
             mk_res(
-                ResourceProviderKind::AgentfsFskit,
+                ResourceProviderKind::AgentHarborFsFskit,
                 "backing",
                 "img-feat1",
                 Some("feat-1"),
@@ -942,7 +945,7 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
                 None,
             ),
             mk_res(
-                ResourceProviderKind::AgentfsFskit,
+                ResourceProviderKind::AgentHarborFsFskit,
                 "mount",
                 "mnt-feat1",
                 Some("feat-1"),
@@ -950,7 +953,7 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
                 None,
             ),
             mk_res(
-                ResourceProviderKind::AgentfsFskit,
+                ResourceProviderKind::AgentHarborFsFskit,
                 "attachment",
                 "att-feat1",
                 Some("feat-1"),
@@ -958,7 +961,7 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
                 None,
             ),
             mk_res(
-                ResourceProviderKind::AgentfsFskit,
+                ResourceProviderKind::AgentHarborFsFskit,
                 "mount",
                 "mnt-other",
                 Some("other"),
@@ -1027,9 +1030,9 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
     let ranks: Vec<u8> = executed
         .iter()
         .map(|e| match (e.provider, e.identity.as_str()) {
-            (ResourceProviderKind::AgentfsFskit, "mnt-feat1") => 0,
-            (ResourceProviderKind::AgentfsFskit, "att-feat1") => 1,
-            (ResourceProviderKind::AgentfsFskit, "img-feat1") => 2,
+            (ResourceProviderKind::AgentHarborFsFskit, "mnt-feat1") => 0,
+            (ResourceProviderKind::AgentHarborFsFskit, "att-feat1") => 1,
+            (ResourceProviderKind::AgentHarborFsFskit, "img-feat1") => 2,
             (ResourceProviderKind::Zfs, "pool/feat1") => 0,
             (ResourceProviderKind::Zfs, "pool@feat1") => 1,
             _ => unreachable!(),
@@ -1049,7 +1052,7 @@ async fn branch_rm_rejects_incomplete_zfs_closure_before_any_mutation() {
         "An incomplete ZFS closure must prevent all branch cleanup mutation.\n",
     );
     let generic_resource = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "attachment",
         "generic-resource",
         Some("feat-1"),
@@ -1068,7 +1071,10 @@ async fn branch_rm_rejects_incomplete_zfs_closure_before_any_mutation() {
         "lease-feat1",
         2_000_000_000,
     );
-    let generic = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![generic_resource]);
+    let generic = FakeProvider::new(
+        ResourceProviderKind::AgentHarborFsFuse,
+        vec![generic_resource],
+    );
     let zfs = FakeProvider::new(ResourceProviderKind::Zfs, vec![incomplete_clone]);
     let providers: Vec<Box<dyn ResourceProvider>> =
         vec![Box::new(generic.clone()), Box::new(zfs.clone())];
@@ -1098,7 +1104,7 @@ async fn branch_rm_rejects_cross_deployment_resource_before_any_mutation() {
         "A same-named branch from another deployment must stop cleanup before mutation.\n",
     );
     let local = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "attachment",
         "local-resource",
         Some("feat-1"),
@@ -1106,7 +1112,7 @@ async fn branch_rm_rejects_cross_deployment_resource_before_any_mutation() {
         None,
     );
     let mut foreign = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "attachment",
         "foreign-resource",
         Some("feat-1"),
@@ -1114,7 +1120,10 @@ async fn branch_rm_rejects_cross_deployment_resource_before_any_mutation() {
         None,
     );
     foreign.deployment_id = Some("other-deployment".to_string());
-    let provider = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![local, foreign]);
+    let provider = FakeProvider::new(
+        ResourceProviderKind::AgentHarborFsFuse,
+        vec![local, foreign],
+    );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
 
     let error = reap_branch_closure("feat-1", "dep", &providers)
@@ -1147,7 +1156,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
 
     // old: 3h old (deletable); young: 5m old (protected); unknown: no creation time (protected).
     let old = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool@old",
         None,
@@ -1155,7 +1164,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
         Some(now - 3 * hour),
     );
     let young = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool@young",
         None,
@@ -1163,7 +1172,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
         Some(now - Duration::from_secs(300)),
     );
     let unknown = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool@unknown",
         None,
@@ -1171,7 +1180,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
         None,
     );
     let provider = FakeProvider::new(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         vec![old.clone(), young.clone(), unknown.clone()],
     );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
@@ -1262,11 +1271,11 @@ async fn unified_gc_never_mutates_zfs_without_closure_authority() {
 // ---------------------------------------------------------------------------
 
 /// Seed the quarantine store so `identity` is a surfaced orphan: two DISTINCT
-/// scans (reaches the scan threshold) for the generic AgentFS FUSE provider.
+/// scans (reaches the scan threshold) for the generic AgentHarborFS FUSE provider.
 async fn seed_orphan_scans(qstore: &ah_local_db::quarantine::QuarantineStore<'_>, identity: &str) {
     use ah_local_db::quarantine::ObservedUnknown;
     let obs = ObservedUnknown {
-        orchestrator: ResourceProviderKind::AgentfsFuse.as_tag().to_string(),
+        orchestrator: ResourceProviderKind::AgentHarborFsFuse.as_tag().to_string(),
         vm_id: identity.to_string(),
         owner: "dep".to_string(),
         lease_id: None,
@@ -1305,7 +1314,7 @@ async fn e2e_daemon_publishes_cleanup_candidates_to_live_inbox() {
 
     // Fake substrate provider; inventory starts with orphan1 only.
     let orphan1 = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool@orphan1",
         None,
@@ -1313,14 +1322,14 @@ async fn e2e_daemon_publishes_cleanup_candidates_to_live_inbox() {
         Some(now - Duration::from_secs(7200)),
     );
     let orphan2 = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool@orphan2",
         None,
         1,
         Some(now - Duration::from_secs(7200)),
     );
-    let provider = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![orphan1]);
+    let provider = FakeProvider::new(ResourceProviderKind::AgentHarborFsFuse, vec![orphan1]);
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
 
     let cfg = CleanupConfig::new("dep");
@@ -1439,7 +1448,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
     // and an unrelated branch B orphan (rank 1). All past the age guard + scan
     // threshold, so `collect_cleanup_candidates` surfaces all three.
     let child = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "clone",
         "pool/a-clone",
         Some("A"),
@@ -1447,7 +1456,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
         Some(now - Duration::from_secs(7200)),
     );
     let parent = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/a@snap",
         Some("A"),
@@ -1455,7 +1464,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
         Some(now - Duration::from_secs(7200)),
     );
     let orphan_b = mk_res(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         "snapshot",
         "pool/b@snap",
         Some("B"),
@@ -1466,7 +1475,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
         seed_orphan_scans(&qstore, id).await;
     }
     let provider = FakeProvider::new(
-        ResourceProviderKind::AgentfsFuse,
+        ResourceProviderKind::AgentHarborFsFuse,
         vec![child.clone(), parent.clone(), orphan_b.clone()],
     );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
@@ -1501,7 +1510,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
     // parent (the daemon-side consumer picks it up and executes it).
     let selection_value = serde_json::json!({
         "action": "cleanup_selected",
-        "selected_item_ids": ["agentfs-fuse:pool/a-clone", "agentfs-fuse:pool/a@snap"],
+        "selected_item_ids": ["agentharborfs-fuse:pool/a-clone", "agentharborfs-fuse:pool/a@snap"],
     });
     let resolved = record_level_triggered_response(
         &store,

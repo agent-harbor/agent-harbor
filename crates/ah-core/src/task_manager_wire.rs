@@ -6,8 +6,16 @@
 //! The task manager IPC endpoint is a bidirectional stream used by
 //! `ah agent record` to stream live session events back to the task manager
 //! and to receive interactive control messages (e.g. injected user input)
-//! while the agent is running. Messages are length‑prefixed SSZ payloads
+//! while the agent is running. Messages are length-prefixed SSZ payloads
 //! using the union below.
+//!
+//! ## Socket path allocation
+//!
+//! Use [`portable_socket_path`] for stable, discoverable endpoint names whose
+//! lifetime is managed elsewhere. Use [`ScopedSocketPath`] when an endpoint can
+//! live in a private randomized directory. The scoped form budgets and creates
+//! the directory and final socket path together, so callers cannot accidentally
+//! omit a generated pathname component from the Unix socket-length check.
 
 use ah_rest_api_contract::types::SessionEvent;
 use ssz::{Decode, Encode};
@@ -19,6 +27,24 @@ pub const RUNNER_PROTOCOL_VERSION_CURRENT: u16 = 2;
 
 /// Oldest recorder/runner protocol version this daemon may adopt.
 pub const RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED: u16 = 1;
+
+/// Maximum accepted size of the opening task-manager socket registration.
+///
+/// Registrations contain only a session identifier and small fixed metadata;
+/// bounding the caller-declared frame length prevents an unauthenticated local
+/// peer from forcing an arbitrary allocation before it is classified.
+pub const MAX_TASK_MANAGER_REGISTRATION_BYTES: usize = 64 * 1024;
+
+/// Maximum time an accepted local peer may hold a task-manager connection
+/// before completing its opening registration frame.
+pub const TASK_MANAGER_REGISTRATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Defensible upper bound for every task-manager frame, checked before payload
+/// allocation. Session events and PTY chunks are expected to be substantially
+/// smaller; 16 MiB leaves headroom while preventing a peer-controlled `u32`
+/// declaration from forcing a multi-gigabyte allocation.
+pub const MAX_TASK_MANAGER_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Return whether a runner protocol version is inside the bounded adoption
 /// compatibility window.
@@ -116,6 +142,78 @@ pub enum TaskManagerMessage {
     /// been evicted (the whole session is buffered locally). Appended last to keep
     /// every prior SSZ union selector stable.
     BacklogFloor(u64),
+    /// ACP launcher -> task manager: opening handshake for a dedicated
+    /// structured-prompt reverse channel.
+    ///
+    /// This is intentionally distinct from recorder/runner registration. A
+    /// recorder whose ordinary session id happens to share a string prefix
+    /// must never be reclassified as a prompt consumer. The payload is the
+    /// UTF-8 session id and must be non-empty. Appended last to preserve every
+    /// existing union selector.
+    RegisterPromptSubscriber(Vec<u8>),
+    /// Task manager -> ACP launcher: a durable structured prompt with the stable
+    /// operation identity used for deduplication and acknowledgement.
+    SendPromptOperation(PromptOperationPayload),
+    /// ACP launcher -> task manager: the actual interactive consumer accepted or
+    /// explicitly rejected a stable prompt operation.
+    PromptDeliveryAck(PromptDeliveryAckPayload),
+    /// Task manager -> ACP launcher: registration was validated and the reverse
+    /// channel is ready. A launcher must receive this before waiting for prompts.
+    PromptSubscriberReady(u8),
+    /// Task manager -> ACP launcher: a terminal session status has reached the
+    /// task manager's authoritative lifecycle state. The launcher keeps its
+    /// structured-prompt subscriber registered until this acknowledgement so
+    /// clients cannot observe a live session after its only prompt consumer was
+    /// removed. `0` advertises support for this publication barrier and `1`
+    /// acknowledges that terminal publication completed.
+    TerminalStatusPublished(u8),
+    /// Recorder/runner/ACP launcher → task manager: the producer has flushed
+    /// every event it will ever send on this connection. It is the explicit,
+    /// in-band spelling of a clean producer half-close, and the task manager
+    /// treats it exactly like one: the last status frame received before it is
+    /// the authoritative process-exit status rather than a turn-level failure.
+    ///
+    /// A producer that half-closes its write side conveys the same thing and the
+    /// task manager still honors that. This explicit frame exists because
+    /// half-close is **not portable**: on Windows the task-manager socket is a
+    /// named pipe, and a named pipe has no half-close at all. Tokio implements
+    /// `NamedPipeClient`'s `AsyncWrite::poll_shutdown` as a plain `poll_flush`,
+    /// so a `shutdown().await` there is a no-op with respect to EOF and the task
+    /// manager would never observe the barrier — it would keep the session
+    /// `Running` forever and never send the publication acknowledgement the
+    /// launcher is waiting for. A named-pipe instance can only be torn down
+    /// wholesale (`DisconnectNamedPipe`/`CloseHandle`), which destroys the
+    /// reverse direction the acknowledgement travels on. See
+    /// <https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-operations>
+    /// and
+    /// <https://docs.rs/tokio/latest/tokio/net/windows/named_pipe/struct.NamedPipeClient.html>.
+    ///
+    /// The value is a version byte; [`PRODUCER_DRAINED_VERSION_CURRENT`] is the
+    /// only value defined today. A peer that predates this frame fails to decode
+    /// it, logs it as an unknown payload, and falls back to the legacy EOF
+    /// barrier — so producers may send it unconditionally. Appended last to keep
+    /// every prior SSZ union selector stable.
+    ProducerDrained(u8),
+}
+
+/// The only [`TaskManagerMessage::ProducerDrained`] version defined today.
+pub const PRODUCER_DRAINED_VERSION_CURRENT: u8 = 1;
+
+/// Stable structured-prompt operation carried across the launcher socket.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PromptOperationPayload {
+    pub operation_id: Vec<u8>,
+    pub prompt: Vec<u8>,
+}
+
+/// Consumer acknowledgement for one stable prompt operation.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PromptDeliveryAckPayload {
+    pub operation_id: Vec<u8>,
+    /// `1` accepted, `0` explicitly rejected before dispatch, `2` ambiguous
+    /// after dispatch may have begun.
+    pub accepted: u8,
+    pub detail: Vec<u8>,
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
@@ -206,9 +304,24 @@ impl TaskManagerMessage {
     where
         R: AsyncReadExt + Unpin,
     {
+        Self::read_from_bounded(reader, MAX_TASK_MANAGER_FRAME_BYTES).await
+    }
+
+    /// Decode one frame while rejecting an oversized peer declaration before
+    /// allocating its payload buffer.
+    pub async fn read_from_bounded<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<Self>
+    where
+        R: AsyncReadExt + Unpin,
+    {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf).await?;
         let len = u32::from_le_bytes(len_buf) as usize;
+        if len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("task-manager frame length {len} exceeds maximum {max_bytes}"),
+            ));
+        }
 
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).await?;
@@ -222,27 +335,87 @@ impl TaskManagerMessage {
     where
         W: AsyncWriteExt + Unpin,
     {
-        let framed = self.to_length_prefixed_bytes();
-        writer.write_all(&framed).await
+        let payload = self.as_ssz_bytes();
+        if payload.len() > MAX_TASK_MANAGER_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "task-manager frame length {} exceeds maximum {}",
+                    payload.len(),
+                    MAX_TASK_MANAGER_FRAME_BYTES
+                ),
+            ));
+        }
+        writer.write_all(&(payload.len() as u32).to_le_bytes()).await?;
+        writer.write_all(&payload).await
     }
 }
 
-/// Get the base directory for AH sockets following OS conventions
+/// Close a task-manager producer stream so that *every* supported transport
+/// reaches the task manager's terminal publication barrier.
+///
+/// The steps are ordered so the barrier is unambiguous on both a modern and a
+/// legacy peer:
+///
+/// 1. flush every buffered event — the barrier must come strictly after the
+///    final status frame, or the task manager would publish a stale status;
+/// 2. announce [`TaskManagerMessage::ProducerDrained`], the portable barrier a
+///    modern task manager acts on;
+/// 3. flush again so the frame is on the wire before we stop writing;
+/// 4. attempt the transport half-close, which is the *only* barrier a task
+///    manager predating [`TaskManagerMessage::ProducerDrained`] understands. On
+///    Unix domain sockets this is a real `shutdown(SHUT_WR)`. On Windows named
+///    pipes tokio implements `poll_shutdown` as a plain flush, so it is a no-op
+///    for EOF purposes — which is precisely why step 2 exists.
+///
+/// Sending both is safe: the task manager stops reading at whichever barrier it
+/// sees first, so the terminal status is published exactly once.
+pub async fn finish_producer_stream<W>(writer: &mut W) -> std::io::Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    writer.flush().await?;
+    TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT)
+        .write_to(writer)
+        .await?;
+    writer.flush().await?;
+    writer.shutdown().await
+}
+
+/// Return the configured base directory for Agent Harbor IPC endpoints.
+///
+/// `AH_SOCKET_DIR` takes precedence. Otherwise this uses `XDG_RUNTIME_DIR/ah`
+/// on Linux, `TMPDIR/ah` on macOS, and the platform temporary directory on
+/// Windows. The directory is created if necessary and, on Unix, its permissions
+/// are tightened to `0700` on a best-effort basis.
 pub fn socket_dir() -> std::path::PathBuf {
+    let base_dir = configured_socket_dir();
+
+    ensure_socket_dir(&base_dir);
+
+    base_dir
+}
+
+/// Resolve the configured socket directory without creating or modifying it.
+///
+/// Scoped socket allocation needs this side-effect-free form so it can decide
+/// whether the complete eventual path fits before touching a long preferred
+/// directory or selecting its fallback.
+fn configured_socket_dir() -> std::path::PathBuf {
     // Prefer explicit override for tests or custom deployments
-    let base_dir = if let Ok(dir) = std::env::var("AH_SOCKET_DIR") {
+    if let Some(dir) = std::env::var_os("AH_SOCKET_DIR") {
         std::path::PathBuf::from(dir)
     } else if cfg!(target_os = "linux") {
         // Linux: prefer XDG_RUNTIME_DIR, fallback to /tmp
-        std::env::var("XDG_RUNTIME_DIR")
+        std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
             .join("ah")
     } else if cfg!(target_os = "macos") {
-        // macOS: use TMPDIR
-        std::env::var("TMPDIR")
+        // macOS: use TMPDIR, fallback to /private/tmp
+        std::env::var_os("TMPDIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/private/tmp"))
             .join("ah")
     } else if cfg!(windows) {
         // Windows: keep a temp base for generated IPC identifiers.
@@ -250,15 +423,428 @@ pub fn socket_dir() -> std::path::PathBuf {
     } else {
         // Other Unix-like systems: /tmp
         std::path::PathBuf::from("/tmp").join("ah")
-    };
-
-    ensure_socket_dir(&base_dir);
-
-    base_dir
+    }
 }
 
 #[cfg(unix)]
 const PORTABLE_UNIX_SOCKET_PATH_LIMIT: usize = 100;
+
+/// Number of random ASCII characters in a [`ScopedSocketPath`] directory.
+///
+/// This is deliberately fixed here instead of relying on `tempfile`'s default:
+/// the complete worst-case path budget and the generated path must not drift
+/// apart if that dependency changes its default random-name length.
+const SCOPED_SOCKET_RANDOM_CHARS: usize = 12;
+
+/// A complete IPC endpoint path inside a unique, automatically cleaned-up directory.
+///
+/// Constructing the directory and final socket path together ensures the
+/// conservative Unix pathname budget includes both the random directory name
+/// and the socket filename. The directory remains alive until this value is
+/// dropped, allowing concurrent users to request the same prefix without
+/// sharing a socket path.
+///
+/// On Unix, path lengths are measured in raw pathname bytes. A preferred
+/// `AH_SOCKET_DIR` or platform runtime directory is retained when the complete
+/// generated path is shorter than the 100-byte portable bound. Otherwise, the
+/// private directory is allocated directly beneath canonical `/tmp`.
+/// Every component of the absolute base path must be a real directory owned by
+/// root or the effective user. Group- or world-writable components are accepted
+/// only when sticky, preserving the canonical `/tmp` case without trusting a
+/// non-sticky writable ancestor. An effective-user-owned final base is
+/// tightened to mode `0700` unless it is a shared sticky directory. The
+/// generated child directory is always mode `0700`. Current-directory
+/// components are normalized away; parent-directory components are rejected so
+/// validation and later creation traverse the same lexical path.
+///
+/// These checks exclude substitution by other Unix users after validation.
+/// Processes running as root or with the same effective user ID remain inside
+/// the allocator's trust boundary.
+///
+/// This value allocates the directory and exposes the path; it does not bind an
+/// IPC listener. Keep it alive until the listener has shut down. Dropping it
+/// removes the private directory and any endpoint within it.
+#[derive(Debug)]
+#[must_use = "dropping the scoped socket path removes its directory"]
+pub struct ScopedSocketPath {
+    _temp_dir: tempfile::TempDir,
+    socket_path: std::path::PathBuf,
+}
+
+impl ScopedSocketPath {
+    /// Allocate a collision-resistant scoped path for `socket_file_name`.
+    ///
+    /// Both arguments must be single path components. On Unix, the preferred
+    /// socket directory is used only when the complete generated path is below
+    /// the portable limit; otherwise a short owner-only directory under `/tmp`
+    /// is used.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either argument is empty, contains an embedded NUL,
+    /// or is not a single path component. Allocation also fails when the chosen
+    /// base cannot be created or secured, contains a symlink or untrusted
+    /// directory component, or the complete generated path cannot satisfy the
+    /// portable Unix bound.
+    pub fn new(directory_prefix: &str, socket_file_name: &str) -> std::io::Result<Self> {
+        validate_socket_path_component(directory_prefix, "socket directory prefix")?;
+        validate_socket_path_component(socket_file_name, "socket file name")?;
+
+        let worst_case_relative_path =
+            scoped_socket_relative_path(directory_prefix, socket_file_name);
+        let base_dir = scoped_socket_base_dir(&worst_case_relative_path)?;
+
+        #[cfg(unix)]
+        {
+            let worst_case_path = base_dir.join(&worst_case_relative_path);
+            let worst_case_path_len = unix_socket_path_len(&worst_case_path);
+            if worst_case_path_len >= PORTABLE_UNIX_SOCKET_PATH_LIMIT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "scoped socket path exceeds the portable Unix pathname limit: {} bytes",
+                        worst_case_path_len
+                    ),
+                ));
+            }
+        }
+
+        let temp_dir =
+            create_scoped_socket_temp_dir(&base_dir, directory_prefix, SCOPED_SOCKET_RANDOM_CHARS)?;
+        let socket_path = temp_dir.path().join(socket_file_name);
+
+        #[cfg(unix)]
+        if unix_socket_path_len(&socket_path) >= PORTABLE_UNIX_SOCKET_PATH_LIMIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "allocated scoped socket path exceeds the portable Unix pathname limit: {} bytes",
+                    unix_socket_path_len(&socket_path)
+                ),
+            ));
+        }
+
+        Ok(Self {
+            _temp_dir: temp_dir,
+            socket_path,
+        })
+    }
+
+    /// Return the complete path at which the caller should bind its endpoint.
+    ///
+    /// The returned path is owned by this value and is removed when this value
+    /// is dropped.
+    pub fn path(&self) -> &std::path::Path {
+        &self.socket_path
+    }
+}
+
+// `relative_path` is consumed only by the `#[cfg(unix)]` arm below, which
+// nests the socket under it; the non-unix arm uses the base directly. Naming
+// it `_relative_path` would be wrong -- it IS used on unix -- so silence the
+// warning only where the parameter is genuinely dead. `prek` runs clippy with
+// `-D warnings`, so an unused parameter fails the lint gate on Windows.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn scoped_socket_base_dir(relative_path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let configured_base = configured_socket_dir();
+    let preferred_base = absolute_scoped_socket_base(&configured_base)?;
+
+    #[cfg(unix)]
+    let selected_base = {
+        let preferred_candidate = preferred_base.join(relative_path);
+        if unix_socket_path_len(&preferred_candidate) < PORTABLE_UNIX_SOCKET_PATH_LIMIT {
+            preferred_base
+        } else {
+            // A scoped socket already has a collision-resistant private child.
+            // Creating that child directly below the canonical system temp
+            // directory avoids the predictable shared fallback parent used by
+            // stable, discoverable sockets and its pre-creation/symlink risks.
+            std::fs::canonicalize("/tmp")?
+        }
+    };
+
+    #[cfg(not(unix))]
+    let selected_base = preferred_base;
+
+    validate_scoped_socket_base(&selected_base)?;
+    Ok(selected_base)
+}
+
+/// Return the lexical absolute path that allocation and validation will both use.
+fn absolute_scoped_socket_base(
+    configured_base: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    if configured_base.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "configured socket directory must not be empty",
+        ));
+    }
+
+    // `tempfile::Builder::tempdir_in` turns relative bases into absolute paths
+    // before returning them. Budget that same representation so a relative
+    // AH_SOCKET_DIR cannot hide the current-directory prefix from the limit.
+    let absolute = if configured_base.is_absolute() {
+        configured_base.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(configured_base)
+    };
+
+    #[cfg(unix)]
+    {
+        normalize_absolute_scoped_socket_base_unix(&absolute)
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok(absolute)
+    }
+}
+
+#[cfg(unix)]
+fn normalize_absolute_scoped_socket_base_unix(
+    absolute: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let mut normalized = std::path::PathBuf::new();
+
+    for component in absolute.components() {
+        match component {
+            std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "scoped socket base has an invalid Unix prefix: {}",
+                        absolute.display()
+                    ),
+                ));
+            }
+            std::path::Component::RootDir | std::path::Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "scoped socket base must not contain a parent-directory component: {}",
+                        absolute.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !normalized.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("scoped socket base is not absolute: {}", absolute.display()),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    let normalized = {
+        if let Ok(rest) = normalized.strip_prefix("/tmp") {
+            std::path::Path::new("/private/tmp").join(rest)
+        } else if let Ok(rest) = normalized.strip_prefix("/var") {
+            std::path::Path::new("/private/var").join(rest)
+        } else if let Ok(rest) = normalized.strip_prefix("/etc") {
+            std::path::Path::new("/private/etc").join(rest)
+        } else {
+            normalized
+        }
+    };
+
+    Ok(normalized)
+}
+
+fn create_scoped_socket_temp_dir(
+    base_dir: &std::path::Path,
+    directory_prefix: &str,
+    random_chars: usize,
+) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(directory_prefix).rand_bytes(random_chars);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(base_dir)
+}
+
+fn validate_scoped_socket_base(base_dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        validate_scoped_socket_base_unix(base_dir)
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(base_dir)
+    }
+}
+
+#[cfg(unix)]
+fn validate_scoped_socket_base_unix(base_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !base_dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("scoped socket base is not absolute: {}", base_dir.display()),
+        ));
+    }
+
+    let effective_uid = unsafe { libc::geteuid() };
+    let mut current = std::path::PathBuf::new();
+    let mut final_metadata = None;
+
+    // Validate top-down. Once a component passes, its ownership and mode stop
+    // any uid other than root or our effective uid from replacing the next
+    // entry during later pathname lookups. Sticky writable directories protect
+    // root/euid-owned entries; non-writable directories deny replacement
+    // outright. Root and processes sharing our effective uid are the explicit
+    // trust boundary, so this does not claim protection from either.
+    for component in base_dir.components() {
+        match component {
+            std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "scoped socket base has an invalid Unix prefix: {}",
+                        base_dir.display()
+                    ),
+                ));
+            }
+            std::path::Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "scoped socket base must not contain a parent-directory component: {}",
+                        base_dir.display()
+                    ),
+                ));
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::RootDir | std::path::Component::Normal(_) => {
+                current.push(component.as_os_str());
+            }
+        }
+
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_and_validate_scoped_socket_directory(&current, effective_uid)?
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = validate_scoped_socket_directory(&current, metadata, effective_uid)?;
+        final_metadata = Some(metadata);
+    }
+
+    let metadata = final_metadata.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "scoped socket base has no directory components",
+        )
+    })?;
+
+    // Tighten only the final directory when the effective user owns it; trusted
+    // root-owned ancestors are never modified by a non-root process. A writable
+    // sticky final directory intentionally retains shared-temp semantics.
+    if metadata.uid() == effective_uid && !is_shared_sticky_directory(&metadata) {
+        std::fs::set_permissions(base_dir, std::fs::Permissions::from_mode(0o700))?;
+        let verified = validate_scoped_socket_directory(
+            base_dir,
+            std::fs::symlink_metadata(base_dir)?,
+            effective_uid,
+        )?;
+        if verified.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "scoped socket base could not be made owner-only: {}",
+                    base_dir.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_and_validate_scoped_socket_directory(
+    path: &std::path::Path,
+    effective_uid: u32,
+) -> std::io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(path) {
+        Ok(()) => {}
+        // Another process may have won creation. Treat the winner exactly like
+        // any pre-existing component: inspect the directory entry itself and
+        // apply every ownership and mode check before continuing.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    validate_scoped_socket_directory(path, metadata, effective_uid)
+}
+
+#[cfg(unix)]
+fn validate_scoped_socket_directory(
+    path: &std::path::Path,
+    metadata: std::fs::Metadata,
+    effective_uid: u32,
+) -> std::io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !metadata.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "scoped socket path component is not a real directory: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let owner = metadata.uid();
+    if owner != 0 && owner != effective_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "scoped socket path component is not owned by root or the current user: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "scoped socket path component is writable without the sticky bit: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    Ok(metadata)
+}
+
+#[cfg(unix)]
+fn is_shared_sticky_directory(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode();
+    mode & 0o022 != 0 && mode & 0o1000 != 0
+}
 
 /// Build a Unix-domain-socket path for `file_name` that fits the conservative
 /// cross-platform socket path budget.
@@ -266,26 +852,110 @@ const PORTABLE_UNIX_SOCKET_PATH_LIMIT: usize = 100;
 /// `AH_SOCKET_DIR` and platform runtime dirs are still preferred when the final
 /// path fits. When they are too deep, the socket is relocated to a short
 /// per-user/per-base fallback under `/tmp` so tests and nested daemons can bind
-/// sockets even when their checkout or harness temp roots are long.
+/// sockets even when their checkout or harness temp roots are long. On Unix,
+/// configured bases are made absolute, current-directory components are
+/// normalized, and parent-directory components are rejected. Selected bases
+/// receive top-down component, ownership, and mode validation. A shared sticky
+/// preferred base is relocated so the predictable endpoint lives in the
+/// owner-only deterministic fallback. That fallback is hardened and
+/// revalidated. Invalid names, an overlong fallback, or an unsafe selected base
+/// fail closed at bind/connect rather than being followed.
 pub fn portable_socket_path(file_name: &str) -> std::path::PathBuf {
-    let base_dir = socket_dir();
+    #[cfg(unix)]
+    if let Err(error) = validate_socket_path_component(file_name, "socket file name") {
+        tracing::warn!(%error, "Refusing invalid portable socket file name");
+        return fail_closed_portable_socket_path_unix();
+    }
+
+    let relative_path = std::path::Path::new(file_name);
+    portable_socket_base_dir(relative_path).join(relative_path)
+}
+
+// `relative_path` is consumed only by the `#[cfg(unix)]` arm below, which
+// nests the socket under it; the non-unix arm uses the base directly. Naming
+// it `_relative_path` would be wrong -- it IS used on unix -- so silence the
+// warning only where the parameter is genuinely dead. `prek` runs clippy with
+// `-D warnings`, so an unused parameter fails the lint gate on Windows.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn portable_socket_base_dir(relative_path: &std::path::Path) -> std::path::PathBuf {
+    let configured_base = configured_socket_dir();
 
     #[cfg(unix)]
     {
-        let candidate = base_dir.join(file_name);
+        let base_dir = match absolute_scoped_socket_base(&configured_base) {
+            Ok(base_dir) => base_dir,
+            Err(error) => {
+                return reject_portable_socket_base_unix(
+                    &configured_base,
+                    error,
+                    "configured portable socket base is invalid",
+                );
+            }
+        };
+        let candidate = base_dir.join(relative_path);
         if unix_socket_path_len(&candidate) < PORTABLE_UNIX_SOCKET_PATH_LIMIT {
-            return candidate;
+            if let Err(error) = validate_scoped_socket_base_unix(&base_dir) {
+                return reject_portable_socket_base_unix(
+                    &base_dir,
+                    error,
+                    "configured portable socket base is unsafe",
+                );
+            }
+
+            // A predictable socket name must not live directly in a directory
+            // where unrelated users can create entries, even when sticky-bit
+            // semantics make that directory safe as an ancestor. Relocate to
+            // the private deterministic child used by the length fallback.
+            match std::fs::symlink_metadata(&base_dir) {
+                Ok(metadata) if is_shared_sticky_directory(&metadata) => {
+                    return portable_socket_fallback_base_unix(&base_dir, relative_path);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return reject_portable_socket_base_unix(
+                        &base_dir,
+                        error,
+                        "configured portable socket base could not be revalidated",
+                    );
+                }
+            }
+            return base_dir;
         }
 
-        let fallback_dir = short_socket_dir_for_base(&base_dir);
-        ensure_socket_dir(&fallback_dir);
-        fallback_dir.join(file_name)
+        portable_socket_fallback_base_unix(&base_dir, relative_path)
     }
 
     #[cfg(not(unix))]
     {
-        base_dir.join(file_name)
+        ensure_socket_dir(&configured_base);
+        configured_base
     }
+}
+
+fn validate_socket_path_component(component: &str, description: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(component);
+    if component.is_empty()
+        || component.as_bytes().contains(&0)
+        || path.file_name() != Some(std::ffi::OsStr::new(component))
+        || path.components().count() != 1
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{description} must be one non-empty path component"),
+        ));
+    }
+    Ok(())
+}
+
+fn scoped_socket_relative_path(
+    directory_prefix: &str,
+    socket_file_name: &str,
+) -> std::path::PathBuf {
+    let directory_name = format!(
+        "{directory_prefix}{}",
+        "X".repeat(SCOPED_SOCKET_RANDOM_CHARS)
+    );
+    std::path::PathBuf::from(directory_name).join(socket_file_name)
 }
 
 #[cfg(unix)]
@@ -303,7 +973,110 @@ fn short_socket_dir_for_base(base_dir: &std::path::Path) -> std::path::PathBuf {
     base_dir.hash(&mut hasher);
     let base_hash = hasher.finish();
     let uid = unsafe { libc::geteuid() };
-    std::path::PathBuf::from("/tmp").join(format!("ah-uds-{uid}-{base_hash:08x}"))
+    let tmp_base = if cfg!(target_os = "macos") {
+        std::path::Path::new("/private/tmp")
+    } else {
+        std::path::Path::new("/tmp")
+    };
+    tmp_base.join(format!("ah-uds-{uid}-{base_hash:08x}"))
+}
+
+#[cfg(unix)]
+fn portable_socket_fallback_base_unix(
+    base_dir: &std::path::Path,
+    relative_path: &std::path::Path,
+) -> std::path::PathBuf {
+    let fallback_dir = short_socket_dir_for_base(base_dir);
+    let fallback_path = fallback_dir.join(relative_path);
+    if unix_socket_path_len(&fallback_path) >= PORTABLE_UNIX_SOCKET_PATH_LIMIT {
+        return reject_portable_socket_base_unix(
+            &fallback_dir,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "portable socket fallback exceeds the pathname limit: {} bytes",
+                    unix_socket_path_len(&fallback_path)
+                ),
+            ),
+            "portable socket fallback is overlong",
+        );
+    }
+    if let Err(error) = validate_portable_socket_fallback_dir_unix(&fallback_dir) {
+        return reject_portable_socket_base_unix(
+            &fallback_dir,
+            error,
+            "portable socket fallback is unsafe",
+        );
+    }
+    fallback_dir
+}
+
+#[cfg(unix)]
+fn reject_portable_socket_base_unix(
+    rejected_base: &std::path::Path,
+    error: std::io::Error,
+    reason: &'static str,
+) -> std::path::PathBuf {
+    tracing::warn!(
+        rejected_base = %rejected_base.display(),
+        %error,
+        "Refusing {reason}"
+    );
+    // This deliberately resolves through the non-directory /dev/null. Callers
+    // retain an infallible path API, but bind/connect fails closed instead of
+    // traversing an untrusted entry.
+    std::path::PathBuf::from("/dev/null")
+}
+
+#[cfg(unix)]
+fn fail_closed_portable_socket_path_unix() -> std::path::PathBuf {
+    std::path::PathBuf::from("/dev/null/agent-harbor-invalid-socket")
+}
+
+#[cfg(unix)]
+fn validate_portable_socket_fallback_dir_unix(
+    fallback_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    validate_scoped_socket_base_unix(fallback_dir)?;
+
+    let effective_uid = unsafe { libc::geteuid() };
+    let metadata = validate_scoped_socket_directory(
+        fallback_dir,
+        std::fs::symlink_metadata(fallback_dir)?,
+        effective_uid,
+    )?;
+    if metadata.uid() != effective_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "portable socket fallback is not owned by the current user: {}",
+                fallback_dir.display()
+            ),
+        ));
+    }
+
+    // Unlike canonical /tmp, this deterministic child is never intended to be
+    // shared. Harden even a sticky writable instance, then inspect the entry
+    // itself again so a failed or raced chmod is never treated as success.
+    std::fs::set_permissions(fallback_dir, std::fs::Permissions::from_mode(0o700))?;
+    let verified = validate_scoped_socket_directory(
+        fallback_dir,
+        std::fs::symlink_metadata(fallback_dir)?,
+        effective_uid,
+    )?;
+    if verified.uid() != effective_uid || verified.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "portable socket fallback could not be made owner-only: {}",
+                fallback_dir.display()
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 fn ensure_socket_dir(base_dir: &std::path::Path) {
@@ -351,8 +1124,29 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         // Windows: use named pipes instead of Unix sockets.
-        let endpoint = std::env::var("AH_TASK_MANAGER_PIPE")
-            .unwrap_or_else(|_| r"\\.\pipe\agent-harbor-task-manager".into());
+        //
+        // The default name carries the dev-mode worktree suffix, for the same
+        // reason `socket_dir()` below routes through a per-worktree base: a
+        // named pipe lives in a MACHINE-GLOBAL namespace, and Windows rejects a
+        // second first-instance bind of a name a live process already owns. So
+        // two worktrees running tests at once had the second daemon die with
+        //
+        //   named pipe \\.\pipe\agent-harbor-task-manager is already owned by a
+        //   live process ... Access is denied. (os error 5)
+        //
+        // surfacing as "daemon exited during initialisation before signalling
+        // readiness" — the Windows analogue of the shared-tmux-socket
+        // cross-fire that `scripts/run-test-suite.sh` exists to prevent, and
+        // indistinguishable from a product bug at the call site.
+        //
+        // `get_worktree_suffix()` returns `None` outside dev mode, so a
+        // production daemon keeps the well-known name that clients discover.
+        let endpoint = std::env::var("AH_TASK_MANAGER_PIPE").unwrap_or_else(|_| {
+            match ah_domain_types::workspace::get_worktree_suffix() {
+                Some(suffix) => format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
+                None => r"\\.\pipe\agent-harbor-task-manager".to_string(),
+            }
+        });
         std::path::PathBuf::from(endpoint)
     }
     #[cfg(not(windows))]
@@ -364,11 +1158,236 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    struct WireFailureLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl WireFailureLog {
+        fn new(test_name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-core-task-manager-wire-{test_name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let file = std::fs::File::create(&path).expect("create task-manager wire test log");
+            Self { file, path }
+        }
+
+        fn record(&mut self, value: impl std::fmt::Display) {
+            writeln!(self.file, "{value}").expect("write task-manager wire test log");
+        }
+    }
+
+    impl Drop for WireFailureLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stable_prompt_operation_and_ack_round_trip() {
+        let mut log = WireFailureLog::new("stable-prompt-round-trip");
+        let frames = [
+            TaskManagerMessage::PromptSubscriberReady(1),
+            TaskManagerMessage::TerminalStatusPublished(1),
+            TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT),
+            TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
+                operation_id: b"operation-123".to_vec(),
+                prompt: b"continue".to_vec(),
+            }),
+            TaskManagerMessage::PromptDeliveryAck(PromptDeliveryAckPayload {
+                operation_id: b"operation-123".to_vec(),
+                accepted: 1,
+                detail: Vec::new(),
+            }),
+        ];
+        for frame in frames {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write prompt protocol frame");
+            let decoded = TaskManagerMessage::read_from(&mut reader)
+                .await
+                .expect("read prompt protocol frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
+    }
+
+    /// The publication barrier must be announced *in band* and strictly after
+    /// the producer's last event, and the legacy EOF barrier must still follow
+    /// it. A producer that only half-closed would be invisible to the task
+    /// manager on Windows, where a named pipe's `poll_shutdown` is a flush.
+    #[tokio::test]
+    async fn finishing_a_producer_stream_announces_the_drain_before_eof() {
+        let mut log = WireFailureLog::new("finish-producer-stream");
+        let (mut producer, mut consumer) = tokio::io::duplex(1024);
+
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            ah_rest_api_contract::SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut producer)
+        .await
+        .expect("write the producer's final event");
+        finish_producer_stream(&mut producer).await.expect("finish the producer stream");
+
+        let event = TaskManagerMessage::read_from(&mut consumer)
+            .await
+            .expect("read the producer's final event");
+        let barrier = TaskManagerMessage::read_from(&mut consumer)
+            .await
+            .expect("read the producer's drain announcement");
+        let after_barrier = TaskManagerMessage::read_from(&mut consumer).await;
+        log.record(format!(
+            "event={event:?} barrier={barrier:?} after_barrier={after_barrier:?}"
+        ));
+
+        assert!(matches!(event, TaskManagerMessage::SessionEvent(_)));
+        assert_eq!(
+            barrier,
+            TaskManagerMessage::ProducerDrained(PRODUCER_DRAINED_VERSION_CURRENT)
+        );
+        assert_eq!(
+            after_barrier.expect_err("the legacy EOF barrier must follow the frame").kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_oversized_frame_is_rejected_before_payload_read() {
+        let mut log = WireFailureLog::new("oversized-frame");
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer
+            .write_all(&((MAX_TASK_MANAGER_FRAME_BYTES as u32) + 1).to_le_bytes())
+            .await
+            .expect("write oversized length declaration");
+        let result = TaskManagerMessage::read_from(&mut reader).await;
+        log.record(format!("result={result:?}"));
+        let error = result.expect_err("oversized declaration must fail before payload read");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exceeds maximum"));
+    }
+
+    #[tokio::test]
+    async fn oversized_outbound_prompt_is_rejected_before_socket_write() {
+        let mut log = WireFailureLog::new("oversized-outbound-prompt");
+        let frame = TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
+            operation_id: b"oversized-operation".to_vec(),
+            prompt: vec![b'x'; MAX_TASK_MANAGER_FRAME_BYTES],
+        });
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let result = frame.write_to(&mut writer).await;
+        let unread = tokio::time::timeout(std::time::Duration::from_millis(10), async {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte).await
+        })
+        .await;
+        log.record(format!("result={result:?} unread={unread:?}"));
+
+        let error = result.expect_err("oversized outbound frame must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("exceeds maximum"));
+        assert!(unread.is_err(), "rejected frame wrote bytes to the socket");
+    }
+
+    #[cfg(unix)]
+    struct SocketTestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl SocketTestLog {
+        fn new(test_name: &str) -> Self {
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/task-manager-wire");
+            std::fs::create_dir_all(&dir).expect("create socket test log directory");
+            let named = tempfile::Builder::new()
+                .prefix(&format!("{test_name}-"))
+                .suffix(".log")
+                .tempfile_in(&dir)
+                .expect("create unique socket test log");
+            let (file, path) = named.keep().expect("persist socket test log");
+            Self { file, path }
+        }
+
+        fn write_line(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write socket test log");
+        }
+
+        fn failure_hint(&self) -> String {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            format!("full test log: {} ({size} bytes)", self.path.display())
+        }
+    }
+
+    #[cfg(unix)]
+    struct SocketDirEnvGuard(Option<std::ffi::OsString>);
+
+    #[cfg(unix)]
+    impl SocketDirEnvGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let old_value = std::env::var_os("AH_SOCKET_DIR");
+            std::env::set_var("AH_SOCKET_DIR", path);
+            Self(old_value)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SocketDirEnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.as_ref() {
+                std::env::set_var("AH_SOCKET_DIR", value);
+            } else {
+                std::env::remove_var("AH_SOCKET_DIR");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct PermissionRestoreGuard {
+        path: std::path::PathBuf,
+        permissions: std::fs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl PermissionRestoreGuard {
+        fn set_mode(path: &std::path::Path, mode: u32) -> Self {
+            let permissions = std::fs::symlink_metadata(path)
+                .expect("read permissions before test mode change")
+                .permissions();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set test directory mode");
+            Self {
+                path: path.to_path_buf(),
+                permissions,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PermissionRestoreGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.permissions.clone());
+        }
+    }
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
     #[tokio::test]
@@ -445,6 +1464,17 @@ mod tests {
         register_resume.write_to(&mut a).await.expect("write register resume");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read register resume");
         assert_eq!(decoded, register_resume);
+
+        let prompt_subscriber = TaskManagerMessage::RegisterPromptSubscriber(b"sess-7".to_vec());
+        let (mut a, mut b) = duplex(1024);
+        prompt_subscriber
+            .write_to(&mut a)
+            .await
+            .expect("write prompt subscriber registration");
+        let decoded = TaskManagerMessage::read_from(&mut b)
+            .await
+            .expect("read prompt subscriber registration");
+        assert_eq!(decoded, prompt_subscriber);
 
         let versioned_register = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
             session_id: b"sess-7".to_vec(),
@@ -607,16 +1637,1197 @@ mod tests {
         );
     }
 
+    /// Verifies the deterministic stable-path fallback never follows a
+    /// pre-created symlink and instead returns an endpoint that cannot bind.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_rejects_precreated_fallback_symlink() {
+        struct SymlinkCleanup(std::path::PathBuf);
+
+        impl Drop for SymlinkCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("portable_socket_path_rejects_precreated_fallback_symlink");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-portable-symlink-")
+            .tempdir_in("/tmp")
+            .expect("create portable symlink test root");
+        let socket_base = root.path().join("long-socket-base-".repeat(8));
+        let fallback_dir = short_socket_dir_for_base(&socket_base);
+        let hostile_target = root.path().join("hostile-target");
+        std::fs::create_dir(&hostile_target).expect("create hostile fallback target");
+        let target_mode_before = std::fs::symlink_metadata(&hostile_target)
+            .expect("hostile target metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert!(
+            std::fs::symlink_metadata(&fallback_dir).is_err(),
+            "unique fallback fixture must not already exist; {}",
+            log.failure_hint()
+        );
+        std::os::unix::fs::symlink(&hostile_target, &fallback_dir)
+            .expect("pre-create fallback symlink");
+        let _fallback_cleanup = SymlinkCleanup(fallback_dir.clone());
+        log.write_line(format!("socket_base={}", socket_base.display()));
+        log.write_line(format!("fallback_dir={}", fallback_dir.display()));
+        log.write_line(format!("hostile_target={}", hostile_target.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let path = portable_socket_path("task-manager.sock");
+        log.write_line(format!("portable_path={}", path.display()));
+
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/dev/null/task-manager.sock"),
+            "an untrusted fallback must select the fail-closed endpoint; {}",
+            log.failure_hint()
+        );
+        assert!(
+            std::os::unix::net::UnixListener::bind(&path).is_err(),
+            "the fail-closed endpoint must not be bindable; {}",
+            log.failure_hint()
+        );
+        let target_mode_after = std::fs::symlink_metadata(&hostile_target)
+            .expect("hostile target metadata after rejection")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            target_mode_after,
+            target_mode_before,
+            "fallback validation must not follow or chmod the symlink target; {}",
+            log.failure_hint()
+        );
+        assert!(
+            !socket_base.exists(),
+            "fallback selection must not create the rejected overlong base; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies a deterministic fallback that is writable only because of
+    /// sticky shared-directory semantics is still hardened to owner-only mode.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_hardens_sticky_writable_fallback() {
+        struct DirectoryCleanup(std::path::PathBuf);
+
+        impl Drop for DirectoryCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("portable_socket_path_hardens_sticky_writable_fallback");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-portable-sticky-")
+            .tempdir_in("/tmp")
+            .expect("create portable sticky test root");
+        let socket_base = root.path().join("long-socket-base-".repeat(8));
+        let fallback_dir = short_socket_dir_for_base(&socket_base);
+        assert!(
+            std::fs::symlink_metadata(&fallback_dir).is_err(),
+            "unique fallback fixture must not already exist; {}",
+            log.failure_hint()
+        );
+        std::fs::create_dir(&fallback_dir).expect("create sticky fallback directory");
+        let _fallback_cleanup = DirectoryCleanup(fallback_dir.clone());
+        std::fs::set_permissions(&fallback_dir, std::fs::Permissions::from_mode(0o1777))
+            .expect("make fallback sticky and writable");
+        log.write_line(format!("socket_base={}", socket_base.display()));
+        log.write_line(format!("fallback_dir={}", fallback_dir.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let path = portable_socket_path("task-manager.sock");
+        let fallback_mode = std::fs::symlink_metadata(&fallback_dir)
+            .expect("hardened fallback metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        log.write_line(format!("portable_path={}", path.display()));
+        log.write_line(format!("fallback_mode={fallback_mode:o}"));
+
+        assert_eq!(
+            path,
+            fallback_dir.join("task-manager.sock"),
+            "a validated fallback must retain its stable path; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            fallback_mode,
+            0o700,
+            "the deterministic fallback must be owner-only after revalidation; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies a shared sticky preferred directory remains a valid ancestor,
+    /// but a predictable endpoint is placed in its owner-only fallback child.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_relocates_shared_sticky_preferred_base() {
+        struct DirectoryCleanup(std::path::PathBuf);
+
+        impl Drop for DirectoryCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("portable_socket_path_relocates_shared_sticky_preferred_base");
+        let socket_base = tempfile::Builder::new()
+            .prefix("ah-core-portable-shared-sticky-")
+            .tempdir_in("/tmp")
+            .expect("create shared sticky preferred base");
+        std::fs::set_permissions(socket_base.path(), std::fs::Permissions::from_mode(0o1777))
+            .expect("make preferred base shared and sticky");
+        let fallback_dir = short_socket_dir_for_base(socket_base.path());
+        assert!(
+            std::fs::symlink_metadata(&fallback_dir).is_err(),
+            "unique fallback fixture must not already exist; {}",
+            log.failure_hint()
+        );
+        let _fallback_cleanup = DirectoryCleanup(fallback_dir.clone());
+        log.write_line(format!("socket_base={}", socket_base.path().display()));
+        log.write_line(format!("fallback_dir={}", fallback_dir.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(socket_base.path());
+        let path = portable_socket_path("tm.sock");
+        let preferred_mode = std::fs::symlink_metadata(socket_base.path())
+            .expect("preferred base metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        let fallback_mode = std::fs::symlink_metadata(&fallback_dir)
+            .expect("fallback metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        log.write_line(format!("portable_path={}", path.display()));
+        log.write_line(format!("preferred_mode={preferred_mode:o}"));
+        log.write_line(format!("fallback_mode={fallback_mode:o}"));
+
+        assert_eq!(
+            path,
+            fallback_dir.join("tm.sock"),
+            "a shared sticky preferred base must relocate the stable endpoint; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            preferred_mode,
+            0o1777,
+            "shared sticky ancestor semantics must remain intact; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            fallback_mode,
+            0o700,
+            "the relocated stable endpoint base must be owner-only; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies a short configured portable base is validated before creation
+    /// and a symlink is rejected without changing its target.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_rejects_symlink_preferred_base() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("portable_socket_path_rejects_symlink_preferred_base");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-portable-preferred-symlink-")
+            .tempdir_in("/tmp")
+            .expect("create preferred symlink test root");
+        let real_base = root.path().join("real-base");
+        let socket_base = root.path().join("socket-base-link");
+        std::fs::create_dir(&real_base).expect("create preferred symlink target");
+        let target_mode_before = std::fs::symlink_metadata(&real_base)
+            .expect("preferred target metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        std::os::unix::fs::symlink(&real_base, &socket_base)
+            .expect("create preferred base symlink");
+        log.write_line(format!("socket_base={}", socket_base.display()));
+        log.write_line(format!("real_base={}", real_base.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let path = portable_socket_path("tm.sock");
+        log.write_line(format!("portable_path={}", path.display()));
+
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/dev/null/tm.sock"),
+            "an untrusted preferred base must select the fail-closed endpoint; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&real_base)
+                .expect("preferred target metadata after rejection")
+                .permissions()
+                .mode()
+                & 0o7777,
+            target_mode_before,
+            "preferred-base validation must not follow or chmod the symlink target; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies portable stable paths reject unsafe file-name components
+    /// before consulting or modifying their configured directory.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_rejects_invalid_components() {
+        let mut log = SocketTestLog::new("portable_socket_path_rejects_invalid_components");
+
+        for invalid_name in ["", ".", "..", "nested/tm.sock", "/tmp/tm.sock"] {
+            let path = portable_socket_path(invalid_name);
+            log.write_line(format!(
+                "invalid_name={invalid_name:?} portable_path={path:?}"
+            ));
+            assert_eq!(
+                path,
+                std::path::PathBuf::from("/dev/null/agent-harbor-invalid-socket"),
+                "invalid component must fail closed; {}",
+                log.failure_hint()
+            );
+            assert!(
+                std::os::unix::net::UnixListener::bind(&path).is_err(),
+                "fail-closed invalid endpoint must not be bindable; {}",
+                log.failure_hint()
+            );
+        }
+    }
+
+    /// Verifies a valid but exceptionally long file name cannot overflow the
+    /// deterministic fallback path budget.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_rejects_overlong_fallback() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("portable_socket_path_rejects_overlong_fallback");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-portable-overlong-")
+            .tempdir_in("/tmp")
+            .expect("create overlong portable test root");
+        let socket_file_name = "s".repeat(128);
+        let fallback_dir = short_socket_dir_for_base(root.path());
+        assert!(
+            std::fs::symlink_metadata(&fallback_dir).is_err(),
+            "unique fallback fixture must not already exist; {}",
+            log.failure_hint()
+        );
+        log.write_line(format!("socket_base={}", root.path().display()));
+        log.write_line(format!("fallback_dir={}", fallback_dir.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(root.path());
+        let path = portable_socket_path(&socket_file_name);
+        log.write_line(format!("portable_path={}", path.display()));
+
+        assert!(
+            path.starts_with("/dev/null"),
+            "an overlong fallback must use the fail-closed base; {}",
+            log.failure_hint()
+        );
+        assert!(
+            std::os::unix::net::UnixListener::bind(&path).is_err(),
+            "the overlong fail-closed endpoint must not be bindable; {}",
+            log.failure_hint()
+        );
+        assert!(
+            std::fs::symlink_metadata(&fallback_dir).is_err(),
+            "an overlong fallback must be rejected before directory creation; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies portable stable paths budget a relative configured base as the
+    /// absolute pathname the kernel will use for a Unix socket bind.
+    ///
+    /// @tag ipc
+    /// @tag regression
+    #[cfg(unix)]
+    #[test]
+    fn portable_socket_path_budgets_relative_socket_dir_as_absolute() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("portable_socket_path_budgets_relative_socket_dir_as_absolute");
+        let current_dir = std::env::current_dir().expect("current directory");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-portable-relative-")
+            .tempdir_in(&current_dir)
+            .expect("create portable relative test root");
+        let relative_root = root
+            .path()
+            .strip_prefix(&current_dir)
+            .expect("tempfile returns a child of the current directory");
+        let socket_file_name = "tm.sock";
+        let component_len = (PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1)
+            .checked_sub(unix_socket_path_len(relative_root) + socket_file_name.len() + 2)
+            .expect("relative test root leaves room for a path component");
+        let relative_socket_base = relative_root.join("p".repeat(component_len));
+        std::fs::create_dir(current_dir.join(&relative_socket_base))
+            .expect("create relative portable socket base");
+        let relative_candidate = relative_socket_base.join(socket_file_name);
+        let absolute_candidate = current_dir.join(&relative_candidate);
+        log.write_line(format!(
+            "relative_candidate={}",
+            relative_candidate.display()
+        ));
+        log.write_line(format!(
+            "absolute_candidate={}",
+            absolute_candidate.display()
+        ));
+        assert_eq!(
+            unix_socket_path_len(&relative_candidate),
+            PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1,
+            "fixture must fit when incorrectly measured as relative; {}",
+            log.failure_hint()
+        );
+        assert!(
+            unix_socket_path_len(&absolute_candidate) >= PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "fixture's absolute stable path must require relocation; {}",
+            log.failure_hint()
+        );
+
+        let _socket_dir = SocketDirEnvGuard::set(&relative_socket_base);
+        let path = portable_socket_path(socket_file_name);
+        log.write_line(format!("portable_path={}", path.display()));
+
+        assert!(
+            path.is_absolute(),
+            "portable path must stabilize a relative base as absolute; {}",
+            log.failure_hint()
+        );
+        assert!(
+            !path.starts_with(current_dir.join(&relative_socket_base)),
+            "absolute over-limit stable path must relocate; {}",
+            log.failure_hint()
+        );
+        assert!(
+            unix_socket_path_len(&path) < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "relocated stable path must fit the byte budget; {}",
+            log.failure_hint()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_preserves_short_socket_dir_and_cleans_up() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_preserves_short_socket_dir_and_cleans_up");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-scoped-")
+            .tempdir_in("/tmp")
+            .expect("create short test root");
+        let socket_base = root.path().join("sockets");
+        std::fs::create_dir(&socket_base).expect("create short socket base");
+        log.write_line(format!("socket_base={}", socket_base.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let first = ScopedSocketPath::new("rec-", "recorder.sock").unwrap_or_else(|error| {
+            panic!(
+                "allocate first scoped path: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        let second = ScopedSocketPath::new("rec-", "recorder.sock").unwrap_or_else(|error| {
+            panic!(
+                "allocate second scoped path: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        log.write_line(format!("first_path={}", first.path().display()));
+        log.write_line(format!("second_path={}", second.path().display()));
+
+        assert!(
+            first.path().starts_with(&socket_base),
+            "short complete path should preserve AH_SOCKET_DIR; {}",
+            log.failure_hint()
+        );
+        assert_ne!(
+            first.path(),
+            second.path(),
+            "concurrent scoped allocations must be unique; {}",
+            log.failure_hint()
+        );
+        assert!(
+            unix_socket_path_len(first.path()) < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "scoped path should fit portable byte budget; {}",
+            log.failure_hint()
+        );
+        let first_directory =
+            first.path().parent().expect("scoped socket path parent").to_path_buf();
+        let first_mode = std::fs::metadata(&first_directory)
+            .expect("scoped directory metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            first_mode,
+            0o700,
+            "scoped directory must be owner-only; {}",
+            log.failure_hint()
+        );
+        let socket_base_mode = std::fs::metadata(&socket_base)
+            .expect("configured socket base metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            socket_base_mode,
+            0o700,
+            "configured socket base must be tightened to owner-only; {}",
+            log.failure_hint()
+        );
+
+        drop(first);
+        assert!(
+            !first_directory.exists(),
+            "dropping the scoped path should clean its directory; {}",
+            log.failure_hint()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_rejects_invalid_components() {
+        let mut log = SocketTestLog::new("scoped_socket_path_rejects_invalid_components");
+        let invalid_components = [
+            ("", "recorder.sock"),
+            (".", "recorder.sock"),
+            ("..", "recorder.sock"),
+            ("nested/rec-", "recorder.sock"),
+            ("rec-", "nested/recorder.sock"),
+            ("rec-", "."),
+            ("rec-", ".."),
+            ("rec-", "recorder\0.sock"),
+        ];
+
+        for (directory_prefix, socket_file_name) in invalid_components {
+            log.write_line(format!(
+                "directory_prefix={directory_prefix:?} socket_file_name={socket_file_name:?}"
+            ));
+            let error = ScopedSocketPath::new(directory_prefix, socket_file_name)
+                .expect_err("invalid path component should be rejected");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "invalid component should return InvalidInput; {}",
+                log.failure_hint()
+            );
+        }
+    }
+
+    /// Verifies an occupied generated directory name is never reused as the
+    /// scope, even when no random suffix is available to select another name.
+    /// Production uses twelve random characters and `tempfile` retries a
+    /// collision; the zero-character case deterministically exercises its
+    /// fail-closed terminal collision behavior.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_refuses_to_reuse_colliding_directory() {
+        let mut log = SocketTestLog::new("scoped_socket_path_refuses_to_reuse_colliding_directory");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-collision-")
+            .tempdir_in("/tmp")
+            .expect("create collision test root");
+        let occupied = root.path().join("rec-");
+        std::fs::create_dir(&occupied).expect("create colliding directory");
+        let sentinel = occupied.join("sentinel");
+        std::fs::write(&sentinel, b"owned by the existing directory")
+            .expect("write collision sentinel");
+        log.write_line(format!("occupied={}", occupied.display()));
+
+        let error = create_scoped_socket_temp_dir(root.path(), "rec-", 0)
+            .expect_err("an existing generated directory must not be reused");
+        log.write_line(format!("allocation_error={error}"));
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "a terminal collision must remain an explicit error; {}",
+            log.failure_hint()
+        );
+        assert!(
+            sentinel.exists(),
+            "collision handling must not alter the existing directory; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies current-directory components are normalized before budgeting,
+    /// validation, and allocation all use the resulting absolute path.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_normalizes_current_directory_components() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_normalizes_current_directory_components");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-curdir-")
+            .tempdir_in("/tmp")
+            .expect("create current-directory test root");
+        let socket_base = root.path().join("sockets");
+        let configured_base = socket_base.join(".");
+        log.write_line(format!("configured_base={}", configured_base.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&configured_base);
+        let scoped = ScopedSocketPath::new("rec-", "recorder.sock").unwrap_or_else(|error| {
+            panic!(
+                "allocate through normalized current-directory component: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        log.write_line(format!("scoped_path={}", scoped.path().display()));
+
+        assert_eq!(
+            scoped.path().parent().and_then(std::path::Path::parent),
+            Some(socket_base.as_path()),
+            "allocation must use the normalized base; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies parent-directory components are rejected before their leading
+    /// path can cause directories to be created outside the lexical base.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_rejects_parent_directory_components_without_side_effects() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new(
+            "scoped_socket_path_rejects_parent_directory_components_without_side_effects",
+        );
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-parentdir-")
+            .tempdir_in("/tmp")
+            .expect("create parent-directory test root");
+        let unwanted = root.path().join("must-not-be-created");
+        let configured_base = unwanted.join("..").join("sockets");
+        log.write_line(format!("configured_base={}", configured_base.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&configured_base);
+        let error = ScopedSocketPath::new("rec-", "recorder.sock")
+            .expect_err("parent-directory component must be rejected");
+        log.write_line(format!("allocation_error={error}"));
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "parent-directory rejection should be explicit; {}",
+            log.failure_hint()
+        );
+        assert!(
+            !unwanted.exists(),
+            "rejected path must not create its leading component; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies the preferred socket base is used for a 99-byte complete path,
+    /// while a complete path at the conservative 100-byte bound is relocated.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_honors_exact_portable_boundary() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("scoped_socket_path_honors_exact_portable_boundary");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-boundary-")
+            .tempdir_in("/tmp")
+            .expect("create boundary test root");
+        let eventual_relative = scoped_socket_relative_path("rec-", "recorder.sock");
+
+        for (complete_path_len, expect_preferred_base) in [
+            (PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1, true),
+            (PORTABLE_UNIX_SOCKET_PATH_LIMIT, false),
+        ] {
+            let component_len = complete_path_len
+                .checked_sub(
+                    unix_socket_path_len(root.path())
+                        + unix_socket_path_len(&eventual_relative)
+                        + 2,
+                )
+                .expect("short /tmp test root leaves room for a boundary component");
+            let socket_base = root.path().join("b".repeat(component_len));
+            std::fs::create_dir(&socket_base).expect("create boundary socket base");
+            let complete_candidate = socket_base.join(&eventual_relative);
+            log.write_line(format!(
+                "complete_path_len={complete_path_len} complete_candidate={}",
+                complete_candidate.display()
+            ));
+            assert_eq!(
+                unix_socket_path_len(&complete_candidate),
+                complete_path_len,
+                "fixture must reach the requested complete path length; {}",
+                log.failure_hint()
+            );
+
+            let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+            let scoped = ScopedSocketPath::new("rec-", "recorder.sock").unwrap_or_else(|error| {
+                panic!(
+                    "allocate exact-boundary scoped path: {error}; {}",
+                    log.failure_hint()
+                )
+            });
+            log.write_line(format!("scoped_path={}", scoped.path().display()));
+
+            assert_eq!(
+                scoped.path().starts_with(&socket_base),
+                expect_preferred_base,
+                "incorrect base selection at {complete_path_len} bytes; {}",
+                log.failure_hint()
+            );
+            assert!(
+                unix_socket_path_len(scoped.path()) < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+                "allocated path must remain below the portable bound; {}",
+                log.failure_hint()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_relocates_near_limit_socket_dir_by_raw_bytes() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_relocates_near_limit_socket_dir_by_raw_bytes");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-near-")
+            .tempdir_in("/tmp")
+            .expect("create near-limit test root");
+        let socket_file_name = "recorder.sock";
+        let component_byte_len = (PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1)
+            .checked_sub(unix_socket_path_len(root.path()) + socket_file_name.len() + 2)
+            .expect("short /tmp test root leaves room for a path component");
+        let mut component = "é".repeat(component_byte_len / 2);
+        if !component_byte_len.is_multiple_of(2) {
+            component.push('x');
+        }
+        assert_eq!(component.len(), component_byte_len);
+        let socket_base = root.path().join(component);
+        std::fs::create_dir(&socket_base).expect("create near-limit socket base");
+        let direct_candidate = socket_base.join(socket_file_name);
+        log.write_line(format!("socket_base={}", socket_base.display()));
+        log.write_line(format!("direct_candidate={}", direct_candidate.display()));
+        log.write_line(format!(
+            "direct_candidate_bytes={}",
+            direct_candidate.as_os_str().as_bytes().len()
+        ));
+        assert_eq!(
+            unix_socket_path_len(&direct_candidate),
+            PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1,
+            "fixture must put the direct candidate just below the byte limit; {}",
+            log.failure_hint()
+        );
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let scoped = ScopedSocketPath::new("rec-", socket_file_name).unwrap_or_else(|error| {
+            panic!(
+                "allocate near-limit scoped path: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        log.write_line(format!("scoped_path={}", scoped.path().display()));
+
+        assert!(
+            !scoped.path().starts_with(&socket_base),
+            "the complete nested path should relocate even though the direct candidate fits; {}",
+            log.failure_hint()
+        );
+        assert!(
+            unix_socket_path_len(scoped.path()) < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "relocated scoped path should fit the portable byte budget; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies a non-UTF-8 `AH_SOCKET_DIR` is retained as an OS path rather
+    /// than being discarded or passed through a lossy string conversion.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    #[cfg(unix)]
+    #[test]
+    fn configured_socket_dir_preserves_non_utf8_path_bytes() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("configured_socket_dir_preserves_non_utf8_path_bytes");
+        let component = std::ffi::OsString::from_vec(vec![b's', b'o', b'c', b'k', b'-', 0xff]);
+        let socket_base = std::path::PathBuf::from("/tmp").join(component);
+        log.write_line(format!("socket_base={}", socket_base.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let configured = configured_socket_dir();
+        log.write_line(format!("configured={}", configured.display()));
+
+        assert_eq!(
+            configured,
+            socket_base,
+            "configured socket path bytes must be preserved exactly; {}",
+            log.failure_hint()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_budgets_relative_socket_dir_as_absolute() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_budgets_relative_socket_dir_as_absolute");
+        let current_dir = std::env::current_dir().expect("current directory");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-relative-")
+            .tempdir_in(&current_dir)
+            .expect("create relative test root");
+        let relative_root = root
+            .path()
+            .strip_prefix(&current_dir)
+            .expect("tempfile returns a child of the current directory");
+        let eventual_relative = scoped_socket_relative_path("rec-", "recorder.sock");
+        let component_len = (PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1)
+            .checked_sub(
+                unix_socket_path_len(relative_root) + unix_socket_path_len(&eventual_relative) + 2,
+            )
+            .expect("relative test root leaves room for a path component");
+        let relative_socket_base = relative_root.join("r".repeat(component_len));
+        std::fs::create_dir(current_dir.join(&relative_socket_base))
+            .expect("create relative socket base");
+        let relative_candidate = relative_socket_base.join(&eventual_relative);
+        let absolute_candidate = current_dir.join(&relative_candidate);
+        log.write_line(format!(
+            "relative_candidate={}",
+            relative_candidate.display()
+        ));
+        log.write_line(format!(
+            "absolute_candidate={}",
+            absolute_candidate.display()
+        ));
+        assert_eq!(
+            unix_socket_path_len(&relative_candidate),
+            PORTABLE_UNIX_SOCKET_PATH_LIMIT - 1,
+            "fixture must fit when incorrectly measured as relative; {}",
+            log.failure_hint()
+        );
+        assert!(
+            unix_socket_path_len(&absolute_candidate) >= PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "fixture's actual absolute path must require relocation; {}",
+            log.failure_hint()
+        );
+
+        let _socket_dir = SocketDirEnvGuard::set(&relative_socket_base);
+        let scoped = ScopedSocketPath::new("rec-", "recorder.sock").unwrap_or_else(|error| {
+            panic!(
+                "allocate relative scoped path: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        log.write_line(format!("scoped_path={}", scoped.path().display()));
+
+        assert!(
+            !scoped.path().starts_with(current_dir.join(&relative_socket_base)),
+            "absolute over-limit path must relocate; {}",
+            log.failure_hint()
+        );
+        assert!(
+            unix_socket_path_len(scoped.path()) < PORTABLE_UNIX_SOCKET_PATH_LIMIT,
+            "relocated absolute path must fit the byte budget; {}",
+            log.failure_hint()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_does_not_use_predictable_shared_fallback() {
+        struct SymlinkCleanup(std::path::PathBuf);
+
+        impl Drop for SymlinkCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_does_not_use_predictable_shared_fallback");
+        let root = tempfile::tempdir().expect("create long-base test root");
+        let socket_base = root.path().join("long-socket-base-".repeat(8));
+        let predictable_fallback = short_socket_dir_for_base(&socket_base);
+        let hostile_target = root.path().join("hostile-fallback-target");
+        std::fs::create_dir(&hostile_target).expect("create hostile fallback target");
+        if std::fs::symlink_metadata(&predictable_fallback).is_ok() {
+            panic!(
+                "unique fallback fixture unexpectedly exists: {}; {}",
+                predictable_fallback.display(),
+                log.failure_hint()
+            );
+        }
+        std::os::unix::fs::symlink(&hostile_target, &predictable_fallback)
+            .expect("pre-create predictable fallback symlink");
+        let _symlink_cleanup = SymlinkCleanup(predictable_fallback.clone());
+        log.write_line(format!("socket_base={}", socket_base.display()));
+        log.write_line(format!(
+            "predictable_fallback={}",
+            predictable_fallback.display()
+        ));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let scoped = ScopedSocketPath::new("rec-", "recorder.sock").unwrap_or_else(|error| {
+            panic!(
+                "allocate securely relocated scoped path: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        log.write_line(format!("scoped_path={}", scoped.path().display()));
+
+        assert_ne!(
+            scoped.path().parent().and_then(|parent| parent.parent()),
+            Some(predictable_fallback.as_path()),
+            "scoped sockets must not traverse the predictable shared fallback; {}",
+            log.failure_hint()
+        );
+        let canonical_temp_dir =
+            std::fs::canonicalize("/tmp").expect("canonical system temp directory");
+        let canonical_temp_mode_before = std::fs::symlink_metadata(&canonical_temp_dir)
+            .expect("canonical temp directory metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            scoped.path().parent().and_then(|parent| parent.parent()),
+            Some(canonical_temp_dir.as_path()),
+            "relocation should atomically create the private child directly under /tmp; {}",
+            log.failure_hint()
+        );
+        let canonical_temp_metadata = std::fs::symlink_metadata(&canonical_temp_dir)
+            .expect("canonical temp directory metadata after allocation");
+        assert!(
+            is_shared_sticky_directory(&canonical_temp_metadata),
+            "canonical /tmp must remain an accepted shared sticky base; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            canonical_temp_metadata.permissions().mode() & 0o7777,
+            canonical_temp_mode_before,
+            "scoped allocation must not harden canonical /tmp itself; {}",
+            log.failure_hint()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_rejects_symlink_socket_base() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("scoped_socket_path_rejects_symlink_socket_base");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-symlink-")
+            .tempdir_in("/tmp")
+            .expect("create symlink-base test root");
+        let real_base = root.path().join("real-base");
+        let symlink_component = root.path().join("socket-base-link");
+        let socket_base = symlink_component.join("nested-base");
+        std::fs::create_dir(&real_base).expect("create real socket base");
+        std::os::unix::fs::symlink(&real_base, &symlink_component)
+            .expect("create socket-base symlink");
+        log.write_line(format!("real_base={}", real_base.display()));
+        log.write_line(format!("symlink_component={}", symlink_component.display()));
+        log.write_line(format!("socket_base={}", socket_base.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let error = ScopedSocketPath::new("rec-", "recorder.sock")
+            .expect_err("symlink socket base component must be rejected");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "symlink rejection should be explicit; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies an `AlreadyExists` result is followed by inspection of the
+    /// winning entry and never treated as proof that a directory was created.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_revalidates_already_exists_race_winner() {
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_revalidates_already_exists_race_winner");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-create-race-")
+            .tempdir_in("/tmp")
+            .expect("create race test root");
+        let real_directory = root.path().join("real-directory");
+        let raced_path = root.path().join("raced-directory");
+        std::fs::create_dir(&real_directory).expect("create race symlink target");
+        std::os::unix::fs::symlink(&real_directory, &raced_path)
+            .expect("install race-winning symlink");
+        log.write_line(format!("raced_path={}", raced_path.display()));
+
+        let error =
+            create_and_validate_scoped_socket_directory(&raced_path, unsafe { libc::geteuid() })
+                .expect_err("an AlreadyExists symlink winner must be rejected");
+        log.write_line(format!("validation_error={error}"));
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "race winner must be revalidated as the directory entry itself; {}",
+            log.failure_hint()
+        );
+        assert!(
+            std::fs::symlink_metadata(&raced_path)
+                .expect("race-winning entry metadata")
+                .file_type()
+                .is_symlink(),
+            "race validation must not follow or replace the symlink; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies a regular file in the selected base path is rejected rather
+    /// than trusted or replaced during top-down validation.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_rejects_non_directory_ancestor() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log = SocketTestLog::new("scoped_socket_path_rejects_non_directory_ancestor");
+        let root = tempfile::Builder::new()
+            .prefix("ah-core-file-ancestor-")
+            .tempdir_in("/tmp")
+            .expect("create file-ancestor test root");
+        let file_ancestor = root.path().join("not-a-directory");
+        let socket_base = file_ancestor.join("sockets");
+        std::fs::write(&file_ancestor, b"regular file").expect("create regular-file ancestor");
+        log.write_line(format!("file_ancestor={}", file_ancestor.display()));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let error = ScopedSocketPath::new("rec-", "recorder.sock")
+            .expect_err("regular-file ancestor must be rejected");
+        log.write_line(format!("allocation_error={error}"));
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "non-directory rejection should be explicit; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies group writability is rejected independently of world
+    /// writability when the sticky bit is absent.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_rejects_non_sticky_group_writable_ancestor() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_rejects_non_sticky_group_writable_ancestor");
+        let writable_ancestor = tempfile::Builder::new()
+            .prefix("ah-core-group-writable-")
+            .tempdir_in("/tmp")
+            .expect("create group-writable test root");
+        let socket_base = writable_ancestor.path().join("sockets");
+        std::fs::create_dir(&socket_base).expect("create protected socket base");
+        let _permissions = PermissionRestoreGuard::set_mode(writable_ancestor.path(), 0o770);
+        let ancestor_metadata = std::fs::symlink_metadata(writable_ancestor.path())
+            .expect("read group-writable ancestor metadata");
+        log.write_line(format!(
+            "writable_ancestor={} uid={} mode={:o}",
+            writable_ancestor.path().display(),
+            ancestor_metadata.uid(),
+            ancestor_metadata.permissions().mode() & 0o7777
+        ));
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let error = ScopedSocketPath::new("rec-", "recorder.sock")
+            .expect_err("non-sticky group-writable ancestor must be rejected");
+        log.write_line(format!("allocation_error={error}"));
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe group-writable ancestor must return PermissionDenied; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies a current-user-owned writable ancestor cannot be made trusted
+    /// merely by securing the final configured socket directory.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    /// @tag security
+    #[cfg(unix)]
+    #[test]
+    fn scoped_socket_path_rejects_non_sticky_world_writable_ancestor() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let mut log =
+            SocketTestLog::new("scoped_socket_path_rejects_non_sticky_world_writable_ancestor");
+        let writable_ancestor = tempfile::Builder::new()
+            .prefix("ah-core-writable-ancestor-")
+            .tempdir_in("/tmp")
+            .expect("create writable-ancestor test root");
+        let socket_base = writable_ancestor.path().join("sockets");
+        std::fs::create_dir(&socket_base).expect("create protected socket base");
+        let _permissions = PermissionRestoreGuard::set_mode(writable_ancestor.path(), 0o777);
+        let ancestor_metadata = std::fs::symlink_metadata(writable_ancestor.path())
+            .expect("read writable ancestor metadata");
+        log.write_line(format!(
+            "writable_ancestor={} uid={} mode={:o}",
+            writable_ancestor.path().display(),
+            ancestor_metadata.uid(),
+            ancestor_metadata.permissions().mode() & 0o7777
+        ));
+        log.write_line(format!("socket_base={}", socket_base.display()));
+        assert_eq!(
+            ancestor_metadata.uid(),
+            unsafe { libc::geteuid() },
+            "fixture ancestor must be owned by the effective user; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            ancestor_metadata.permissions().mode() & 0o1777,
+            0o777,
+            "fixture ancestor must be non-sticky and world-writable; {}",
+            log.failure_hint()
+        );
+
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base);
+        let error = match ScopedSocketPath::new("rec-", "recorder.sock") {
+            Ok(scoped) => panic!(
+                "non-sticky world-writable ancestor was accepted at {}; {}",
+                scoped.path().display(),
+                log.failure_hint()
+            ),
+            Err(error) => error,
+        };
+        log.write_line(format!("allocation_error={error}"));
+
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe ancestor must be rejected with PermissionDenied; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Production keeps the well-known pipe name, because that is the name
+    /// clients discover. Only dev mode adds the worktree suffix.
     #[cfg(windows)]
     #[test]
     fn task_manager_socket_path_uses_windows_default_pipe() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        std::env::remove_var("AH_DEV_MODE");
         let path = task_manager_socket_path();
         assert_eq!(
             path.to_string_lossy(),
             r"\\.\pipe\agent-harbor-task-manager"
         );
+    }
+
+    /// Regression: a named pipe lives in a MACHINE-GLOBAL namespace, so two
+    /// worktrees running tests concurrently fought over one name and the second
+    /// daemon died with `already owned by a live process ... Access is denied`,
+    /// surfacing as "daemon exited during initialisation before signalling
+    /// readiness". In dev mode the name must therefore carry the worktree
+    /// suffix, exactly as `socket_dir()` isolates the unix socket directory.
+    ///
+    /// Meaningful on unix too: the assertion is that the dev-mode path differs
+    /// from the production one and is worktree-derived, which the old
+    /// unconditional constant fails on any platform.
+    #[cfg(windows)]
+    #[test]
+    fn task_manager_pipe_is_worktree_isolated_in_dev_mode() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("AH_TASK_MANAGER_PIPE");
+        std::env::set_var("AH_DEV_MODE", "1");
+
+        let path = task_manager_socket_path();
+        let rendered = path.to_string_lossy().into_owned();
+        // Read the suffix while AH_DEV_MODE is still set — `get_worktree_suffix`
+        // returns `None` without it, which would make the check below vacuous.
+        let suffix = ah_domain_types::workspace::get_worktree_suffix();
+
+        std::env::remove_var("AH_DEV_MODE");
+
+        // Only assert isolation when this checkout actually resolves a worktree
+        // identifier; otherwise `get_worktree_suffix()` legitimately returns
+        // `None` and the production name is correct.
+        if let Some(suffix) = suffix {
+            assert_eq!(
+                rendered,
+                format!(r"\\.\pipe\agent-harbor-task-manager-{suffix}"),
+                "dev-mode pipe must be worktree-scoped so two checkouts cannot \
+                 collide in the global pipe namespace"
+            );
+            assert_ne!(
+                rendered, r"\\.\pipe\agent-harbor-task-manager",
+                "dev-mode pipe must not reuse the production name"
+            );
+        }
     }
 
     #[cfg(windows)]

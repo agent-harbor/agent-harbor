@@ -8,7 +8,7 @@
 //! materialization LOGIC end-to-end:
 //!
 //! - a **real git repo** provides the base commit + the VCS delta,
-//! - a **real content-addressed store** ([`agentfs_cas::DiskBlobStore`]) provides
+//! - a **real content-addressed store** ([`agentharborfs_cas::DiskBlobStore`]) provides
 //!   the `has_blob` presence-skip and verified import,
 //! - the **real `ah-workspace-delta` apply** path carries the delta layers, and
 //! - the **real [`ProductionResumeMachinery`]** continues the session on the
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use agentfs_cas::{BlobOrigin, BlobStore, DiskBlobStore};
+use agentharborfs_cas::{BlobOrigin, BlobStore, DiskBlobStore};
 use ah_core::AgentLaunchConfig;
 use ah_core::observed_events::{
     AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata,
@@ -340,11 +340,11 @@ struct TempWorkspaceProvider {
 
 impl FsSnapshotProvider for TempWorkspaceProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
     fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec![],
@@ -360,7 +360,7 @@ impl FsSnapshotProvider for TempWorkspaceProvider {
         Ok(PreparedWorkspace {
             exec_path: self.root.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "temp-token".to_string(),
         })
     }
@@ -372,7 +372,7 @@ impl FsSnapshotProvider for TempWorkspaceProvider {
         Ok(SnapshotRef {
             id: "temp-snap".to_string(),
             label: label.map(String::from),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: std::collections::HashMap::new(),
         })
     }
@@ -388,7 +388,7 @@ impl FsSnapshotProvider for TempWorkspaceProvider {
         Ok(PreparedWorkspace {
             exec_path: self.root.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "temp-token".to_string(),
         })
     }

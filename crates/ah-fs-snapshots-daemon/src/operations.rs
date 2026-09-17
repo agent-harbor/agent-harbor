@@ -3,15 +3,19 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::fuse_manager::AgentfsFuseManager;
-use crate::interpose_manager::AgentfsInterposeManager;
+use crate::fuse_manager::AgentHarborFsFuseManager;
+use crate::interpose_manager::AgentHarborFsInterposeManager;
 use crate::server::{PeerCred, authorize_zfs_mountpoint};
 use crate::types::{
-    AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Response,
-    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsExactResourcePolicy, ZfsLeaseRenewalRequest,
-    ZfsResourceIdentity, ZfsResourcePolicy,
+    AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, Response, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+    ZfsExactResourcePolicy, ZfsLeaseRenewalRequest, ZfsResourceIdentity, ZfsResourcePolicy,
 };
 use libc::geteuid;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use tokio::process::Command;
@@ -20,67 +24,541 @@ use tracing::info;
 use tracing::{debug, error, warn};
 
 fn sanitize_mount_dir_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            out.push(c);
-        } else {
-            out.push('_');
+    ah_domain_types::zfs_clone_mount_component(value)
+}
+
+fn zfs_mount_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("ah-zfs-clones-daemon-tests-{}", std::process::id()))
+    }
+    #[cfg(not(test))]
+    PathBuf::from("/tmp/ah-zfs-clones")
+}
+
+fn open_directory_nofollow(path: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("failed to open directory {path:?} without symlinks: {error}"))
+}
+
+fn verify_opened_directory(path: &Path, directory: &std::fs::File) -> Result<(), String> {
+    let opened = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat opened directory {path:?}: {error}"))?;
+    let linked = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to revalidate directory {path:?}: {error}"))?;
+    if linked.file_type().is_symlink()
+        || !linked.is_dir()
+        || opened.dev() != linked.dev()
+        || opened.ino() != linked.ino()
+    {
+        return Err(format!("directory {path:?} changed while it was secured"));
+    }
+    Ok(())
+}
+
+fn validate_zfs_mount_root(root: &Path, directory: &std::fs::File) -> Result<(), String> {
+    verify_opened_directory(root, directory)?;
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("failed to restat ZFS mount root {root:?}: {error}"))?;
+    let uid = unsafe { libc::geteuid() };
+    // The property this guard must establish is that *no principal other than
+    // the daemon can modify the contents of the mount root* — creating,
+    // renaming, or removing entries inside a directory requires write
+    // permission on that directory. Two conditions are necessary and together
+    // sufficient for that:
+    //
+    //   * `st_uid == geteuid()` — the daemon is the owner, so it is the only
+    //     non-root principal that can `chmod`/`chown` the root back open, and
+    //     the owner-write bit belongs to the daemon itself. A local attacker
+    //     cannot fabricate this: only root may `chown` a directory to another
+    //     uid, and the sticky bit on the world-writable parents this root
+    //     lives under (`/tmp`) stops the root itself from being swapped.
+    //   * `mode & 0o022 == 0` — neither the owning group nor other may write.
+    //
+    // The group *identity* is deliberately not constrained. Once the
+    // group-write bit is clear, no member of the owning group gains the
+    // ability to plant or remove entries, so which group owns the root cannot
+    // affect this guard's property — and the read/execute bits it does leave
+    // available (`0o055`) are unaffected by the gid either way. A previous
+    // `st_gid == getegid()` conjunct was therefore redundant for the stated
+    // invariant while being actively wrong in portability terms: directory
+    // group ownership is *inherited from the parent* under BSD semantics
+    // (macOS always, and on Linux under any setgid parent, which is the norm
+    // for shared project and scratch trees), so a root the daemon legitimately
+    // owns routinely carries the parent's group rather than the daemon's egid.
+    // That made the check fail closed on directories it was never meant to
+    // reject. See `open(2)`/`mkdir(2)` group-inheritance rules:
+    // https://man.freebsd.org/cgi/man.cgi?query=mkdir&sektion=2
+    //
+    // A setgid root is likewise harmless here: it can only propagate its group
+    // to newly created children, and every child staged by
+    // `prepare_created_temporary_zfs_mountpoint_in` is explicitly `fchown`ed to
+    // the daemon's (euid, egid) and `fchmod`ed to 0o755 before it is used.
+    if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "ZFS mount root {root:?} is not owned by the daemon with non-writable group/other permissions"
+        ));
+    }
+    Ok(())
+}
+
+fn harden_zfs_mount_root(root: &Path) -> Result<std::fs::File, String> {
+    let created = match std::fs::create_dir(root) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(format!("failed to create ZFS mount root {root:?}: {error}")),
+    };
+    let directory = open_directory_nofollow(root)?;
+    if created {
+        let fd = directory.as_raw_fd();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        if unsafe { libc::fchown(fd, uid, gid) } != 0 {
+            return Err(format!(
+                "failed to secure ZFS mount root {root:?} ownership: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if unsafe { libc::fchmod(fd, 0o755) } != 0 {
+            return Err(format!(
+                "failed to secure ZFS mount root {root:?} permissions: {}",
+                std::io::Error::last_os_error()
+            ));
         }
     }
-    out.truncate(128);
-    out
+    validate_zfs_mount_root(root, &directory)?;
+    Ok(directory)
+}
+
+fn open_existing_zfs_mount_root(root: &Path) -> Result<Option<std::fs::File>, String> {
+    let directory = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "failed to open directory {root:?} without symlinks: {error}"
+            ));
+        }
+    };
+    validate_zfs_mount_root(root, &directory)?;
+    Ok(Some(directory))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+}
+
+fn directory_identity_at(
+    parent: &std::fs::File,
+    component: &CString,
+) -> Result<DirectoryIdentity, String> {
+    // SAFETY: `status` is initialized by a successful `fstatat`, and the
+    // component is a live NUL-terminated string without path separators.
+    let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            component.as_ptr(),
+            status.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "failed to stat protected temporary ZFS mountpoint: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: the successful call above initialized every field.
+    let status = unsafe { status.assume_init() };
+    if status.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err("protected temporary ZFS mountpoint is no longer a directory".to_string());
+    }
+    // `libc::stat::st_dev` is `dev_t`, whose width is platform-specific: it is
+    // `i32` on Apple platforms and `u64` on Linux/glibc. The *expected* identity
+    // this value is compared against is produced by
+    // `CreatedTemporaryZfsMountpoint::identity()`, which goes through
+    // `std::os::unix::fs::MetadataExt::dev()`. That accessor is defined as
+    // `st_dev as u64` on every unix target, so performing the identical widening
+    // cast here keeps the two code paths numerically identical (including the
+    // sign extension Apple's signed `dev_t` implies). Anything else would let
+    // the TOCTOU guard in `remove_created_temporary_zfs_mountpoint` compare two
+    // different encodings of the same device and silently stop guarding a
+    // privileged `unlinkat(AT_REMOVEDIR)`.
+    //
+    // On Linux the cast is a no-op, which clippy flags as `unnecessary_cast`;
+    // the allow is scoped to this one binding because the cast is load-bearing
+    // on Apple targets and value-defining on all of them.
+    #[allow(clippy::unnecessary_cast)]
+    let device = status.st_dev as u64;
+    Ok(DirectoryIdentity {
+        device,
+        inode: status.st_ino,
+    })
+}
+
+fn remove_created_temporary_zfs_mountpoint(
+    parent: &std::fs::File,
+    component: &CString,
+    expected: DirectoryIdentity,
+    dataset: &str,
+) -> Result<(), String> {
+    let current = directory_identity_at(parent, component)?;
+    if current != expected {
+        return Err(format!(
+            "refusing to remove protected temporary ZFS mountpoint for {dataset}: directory identity changed"
+        ));
+    }
+    let result =
+        unsafe { libc::unlinkat(parent.as_raw_fd(), component.as_ptr(), libc::AT_REMOVEDIR) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to remove exact protected temporary ZFS mountpoint for {dataset}: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+struct CreatedTemporaryZfsMountpoint {
+    path: PathBuf,
+    parent: std::fs::File,
+    directory: std::fs::File,
+    component: CString,
+    dataset: String,
+}
+
+impl CreatedTemporaryZfsMountpoint {
+    fn identity(&self) -> Result<DirectoryIdentity, String> {
+        let metadata = self
+            .directory
+            .metadata()
+            .map_err(|error| format!("failed to stat opened temporary ZFS mountpoint: {error}"))?;
+        Ok(DirectoryIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn remove(self) -> Result<(), String> {
+        remove_created_temporary_zfs_mountpoint(
+            &self.parent,
+            &self.component,
+            self.identity()?,
+            &self.dataset,
+        )
+    }
+
+    fn error_after_cleanup(self, error: String) -> String {
+        match self.remove() {
+            Ok(()) => error,
+            Err(cleanup_error) => {
+                format!(
+                    "{error}; additionally failed to clean up the exact staging directory: {cleanup_error}"
+                )
+            }
+        }
+    }
+}
+
+fn prepare_created_temporary_zfs_mountpoint_in(
+    root: &Path,
+    dataset: &str,
+) -> Result<CreatedTemporaryZfsMountpoint, String> {
+    let root_directory = harden_zfs_mount_root(root)?;
+    let component = sanitize_mount_dir_component(dataset);
+    let component_c = CString::new(component.as_bytes())
+        .map_err(|_| "sanitized ZFS mountpoint contains an interior NUL".to_string())?;
+    let create_result =
+        unsafe { libc::mkdirat(root_directory.as_raw_fd(), component_c.as_ptr(), 0o755) };
+    if create_result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(format!(
+                "temporary ZFS mountpoint already exists; refusing preplanted path for {dataset}"
+            ));
+        }
+        return Err(format!(
+            "failed to create temporary ZFS mountpoint: {error}"
+        ));
+    }
+
+    let created_identity = match directory_identity_at(&root_directory, &component_c) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Err(format!(
+                "{error}; cleanup was refused because the newly created directory identity could not be established"
+            ));
+        }
+    };
+
+    let fd = unsafe {
+        libc::openat(
+            root_directory.as_raw_fd(),
+            component_c.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        let error = format!(
+            "failed to open temporary ZFS mountpoint without symlinks: {}",
+            std::io::Error::last_os_error()
+        );
+        return Err(
+            match remove_created_temporary_zfs_mountpoint(
+                &root_directory,
+                &component_c,
+                created_identity,
+                dataset,
+            ) {
+                Ok(()) => error,
+                Err(cleanup_error) => format!(
+                    "{error}; additionally failed to clean up the exact staging directory: {cleanup_error}"
+                ),
+            },
+        );
+    }
+    // SAFETY: `openat` returned a new owned descriptor.
+    let mount_directory = unsafe { std::fs::File::from_raw_fd(fd) };
+    let path = root.join(&component);
+    let staging = CreatedTemporaryZfsMountpoint {
+        path,
+        parent: root_directory,
+        directory: mount_directory,
+        component: component_c,
+        dataset: dataset.to_string(),
+    };
+    let root_metadata = match staging.parent.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Err(
+                staging.error_after_cleanup(format!("failed to stat ZFS mount root: {error}"))
+            );
+        }
+    };
+    let mount_metadata = match staging.directory.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Err(staging
+                .error_after_cleanup(format!("failed to stat temporary ZFS mountpoint: {error}")));
+        }
+    };
+    if mount_metadata.dev() != root_metadata.dev() {
+        return Err(staging.error_after_cleanup(
+            "temporary ZFS mountpoint is already a different mounted filesystem".to_string(),
+        ));
+    }
+
+    let mount_fd = staging.directory.as_raw_fd();
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    if unsafe { libc::fchown(mount_fd, uid, gid) } != 0
+        || unsafe { libc::fchmod(mount_fd, 0o755) } != 0
+    {
+        return Err(staging.error_after_cleanup(format!(
+            "failed to secure temporary ZFS mountpoint: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    if let Err(error) = verify_opened_directory(&staging.path, &staging.directory) {
+        return Err(staging.error_after_cleanup(error));
+    }
+    let mut entries = match std::fs::read_dir(&staging.path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Err(staging.error_after_cleanup(format!(
+                "failed to inspect temporary ZFS mountpoint: {error}"
+            )));
+        }
+    };
+    let first_entry = entries.next().transpose();
+    drop(entries);
+    let first_entry = match first_entry {
+        Ok(entry) => entry,
+        Err(error) => {
+            return Err(staging.error_after_cleanup(format!(
+                "failed to inspect temporary ZFS mountpoint entry: {error}"
+            )));
+        }
+    };
+    if first_entry.is_some() {
+        return Err(
+            staging.error_after_cleanup("temporary ZFS mountpoint is not empty".to_string())
+        );
+    }
+    Ok(staging)
+}
+
+fn prepare_temporary_zfs_mountpoint_in(root: &Path, dataset: &str) -> Result<PathBuf, String> {
+    prepare_created_temporary_zfs_mountpoint_in(root, dataset).map(|staging| staging.path)
+}
+
+fn remove_temporary_zfs_mountpoint_in(root: &Path, dataset: &str) -> Result<(), String> {
+    let Some(root_directory) = open_existing_zfs_mount_root(root)? else {
+        return Ok(());
+    };
+    let component = sanitize_mount_dir_component(dataset);
+    let component_c = CString::new(component.as_bytes())
+        .map_err(|_| "sanitized ZFS mountpoint contains an interior NUL".to_string())?;
+    let result = unsafe {
+        libc::unlinkat(
+            root_directory.as_raw_fd(),
+            component_c.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to remove protected temporary ZFS mountpoint for {dataset}: {error}"
+        ))
+    }
+}
+
+fn temporary_zfs_mountpoint(dataset: &str) -> Result<PathBuf, String> {
+    prepare_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)
+}
+
+fn remove_temporary_zfs_mountpoint(dataset: &str) -> Result<(), String> {
+    remove_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)
+}
+
+fn inspect_temporary_zfs_mountpoint(dataset: &str) -> Result<PathBuf, String> {
+    let root = zfs_mount_root();
+    let root_directory = open_existing_zfs_mount_root(&root)?
+        .ok_or_else(|| format!("protected ZFS mount root {root:?} does not exist"))?;
+    let component = sanitize_mount_dir_component(dataset);
+    let component_c = CString::new(component.as_bytes())
+        .map_err(|_| "sanitized ZFS mountpoint contains an interior NUL".to_string())?;
+    let fd = unsafe {
+        libc::openat(
+            root_directory.as_raw_fd(),
+            component_c.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "failed to inspect protected temporary ZFS mountpoint for {dataset}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `openat` returned a new owned descriptor.
+    let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+    let path = root.join(component);
+    verify_opened_directory(&path, &directory)?;
+    Ok(path)
+}
+
+async fn ensure_zfs_dataset_mounted_at(
+    dataset: &str,
+    expected_mountpoint: &Path,
+) -> Result<String, String> {
+    let configured = get_zfs_mountpoint(dataset).await?;
+    if Path::new(configured.trim()) != expected_mountpoint {
+        return Err(format!(
+            "ZFS clone {dataset} has unauthorized mountpoint {:?}; expected {:?}",
+            configured.trim(),
+            expected_mountpoint
+        ));
+    }
+
+    let mounted =
+        run_privileged_command("zfs", &["get", "-H", "-o", "value", "mounted", dataset]).await?;
+    let mounted = String::from_utf8(mounted.stdout)
+        .map_err(|_| format!("ZFS clone {dataset} returned non-UTF-8 mounted state"))?;
+    if mounted.trim() != "yes" {
+        run_privileged_command("zfs", &["set", "canmount=on", dataset]).await?;
+        run_privileged_command("zfs", &["mount", dataset]).await?;
+    }
+
+    let configured = get_zfs_mountpoint(dataset).await?;
+    if Path::new(configured.trim()) != expected_mountpoint {
+        return Err(format!(
+            "ZFS clone {dataset} mountpoint changed to {:?} while mounting; expected {:?}",
+            configured.trim(),
+            expected_mountpoint
+        ));
+    }
+    let mounted =
+        run_privileged_command("zfs", &["get", "-H", "-o", "value", "mounted", dataset]).await?;
+    let mounted = String::from_utf8(mounted.stdout)
+        .map_err(|_| format!("ZFS clone {dataset} returned non-UTF-8 mounted state"))?;
+    if mounted.trim() != "yes" {
+        return Err(format!(
+            "ZFS clone {dataset} is not mounted after mount request"
+        ));
+    }
+    let inspected = inspect_temporary_zfs_mountpoint(dataset)?;
+    if inspected != expected_mountpoint {
+        return Err(format!(
+            "protected mountpoint for {dataset} changed from {expected_mountpoint:?} to {inspected:?}"
+        ));
+    }
+    Ok(inspected.to_string_lossy().into_owned())
 }
 
 async fn mount_zfs_dataset_at_temporary_mountpoint(dataset: &str) -> Result<String, String> {
-    let mount_root = "/tmp/ah-zfs-clones";
-    let mountpoint = format!("{}/{}", mount_root, sanitize_mount_dir_component(dataset));
-
-    run_privileged_command("mkdir", &["-p", mount_root]).await?;
-    run_privileged_command("mkdir", &["-p", &mountpoint]).await?;
-
-    let mountpoint_arg = format!("mountpoint={}", mountpoint);
-    run_privileged_command("zfs", &["set", &mountpoint_arg, dataset]).await?;
-
-    // Clones that inherit mountpoint=legacy/none won't mount automatically. Ensure the clone
-    // is mountable, then mount it at the configured mountpoint.
-    let _ = run_privileged_command("zfs", &["set", "canmount=on", dataset]).await;
-    if let Err(err) = run_privileged_command("zfs", &["mount", dataset]).await {
-        if !err.to_ascii_lowercase().contains("already mounted") {
-            return Err(err);
-        }
+    let staging = prepare_created_temporary_zfs_mountpoint_in(&zfs_mount_root(), dataset)?;
+    let mountpoint = staging.path.clone();
+    let mountpoint_text = mountpoint.to_string_lossy().into_owned();
+    let mountpoint_arg = format!("mountpoint={mountpoint_text}");
+    let result = async {
+        run_privileged_command("zfs", &["set", &mountpoint_arg, dataset]).await?;
+        ensure_zfs_dataset_mounted_at(dataset, &mountpoint).await
     }
-
-    Ok(mountpoint)
+    .await;
+    match result {
+        Ok(mountpoint) => Ok(mountpoint),
+        Err(error) => Err(staging.error_after_cleanup(error)),
+    }
 }
 
-pub async fn handle_mount_agentfs_fuse(
-    manager: &AgentfsFuseManager,
-    request: AgentfsFuseMountRequest,
+pub async fn handle_mount_agentharborfs_fuse(
+    manager: &AgentHarborFsFuseManager,
+    request: AgentHarborFsFuseMountRequest,
     session_id: &str,
 ) -> Response {
-    debug!(operation = "handle_mount_agentfs_fuse", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&request.mount_point), timeout_ms = %request.mount_timeout_ms, "Handling FUSE mount request");
+    debug!(operation = "handle_mount_agentharborfs_fuse", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&request.mount_point), timeout_ms = %request.mount_timeout_ms, "Handling FUSE mount request");
 
     match manager.mount(request).await {
         Ok(status) => {
-            debug!(operation = "handle_mount_agentfs_fuse_success", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE mount request completed successfully");
-            Response::agentfs_fuse_status(status)
+            debug!(operation = "handle_mount_agentharborfs_fuse_success", session_id = %session_id, mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE mount request completed successfully");
+            Response::agentharborfs_fuse_status(status)
         }
         Err(err) => {
-            debug!(operation = "handle_mount_agentfs_fuse_error", session_id = %session_id, error = %err, "FUSE mount request failed");
+            debug!(operation = "handle_mount_agentharborfs_fuse_error", session_id = %session_id, error = %err, "FUSE mount request failed");
             Response::error(err.to_string())
         }
     }
 }
 
-pub async fn handle_mount_agentfs_interpose(
+pub async fn handle_mount_agentharborfs_interpose(
     state: &Arc<crate::server::DaemonState>,
-    request: AgentfsInterposeMountRequest,
-    hints: Option<AgentfsInterposeMountHints>,
+    request: AgentHarborFsInterposeMountRequest,
+    hints: Option<AgentHarborFsInterposeMountHints>,
     session_id: &str,
 ) -> Response {
     let manager = state.interpose_manager();
-    debug!(operation = "handle_mount_agentfs_interpose", session_id = %session_id, repo_root_len = %request.repo_root.len(), timeout_ms = %request.mount_timeout_ms, has_hints = %hints.is_some(), "Handling interpose mount request");
+    debug!(operation = "handle_mount_agentharborfs_interpose", session_id = %session_id, repo_root_len = %request.repo_root.len(), timeout_ms = %request.mount_timeout_ms, has_hints = %hints.is_some(), "Handling interpose mount request");
 
     match manager
         .mount(
@@ -94,57 +572,61 @@ pub async fn handle_mount_agentfs_interpose(
         .await
     {
         Ok(status) => {
-            debug!(operation = "handle_mount_agentfs_interpose_success", session_id = %session_id, socket_path = ?status.socket_path, runtime_dir = ?status.runtime_dir, state = ?status.state, "Interpose mount request completed successfully");
-            Response::agentfs_interpose_status(status)
+            debug!(operation = "handle_mount_agentharborfs_interpose_success", session_id = %session_id, socket_path = ?status.socket_path, runtime_dir = ?status.runtime_dir, state = ?status.state, "Interpose mount request completed successfully");
+            Response::agentharborfs_interpose_status(status)
         }
         Err(err) => {
-            debug!(operation = "handle_mount_agentfs_interpose_error", session_id = %session_id, error = %err, "Interpose mount request failed");
+            debug!(operation = "handle_mount_agentharborfs_interpose_error", session_id = %session_id, error = %err, "Interpose mount request failed");
             Response::error(err.to_string())
         }
     }
 }
 
-pub async fn handle_unmount_agentfs_interpose(manager: &AgentfsInterposeManager) -> Response {
+pub async fn handle_unmount_agentharborfs_interpose(
+    manager: &AgentHarborFsInterposeManager,
+) -> Response {
     match manager.unmount().await {
         Ok(()) => Response::success(),
         Err(err) => Response::error(err.to_string()),
     }
 }
 
-pub async fn handle_status_agentfs_interpose(manager: &AgentfsInterposeManager) -> Response {
+pub async fn handle_status_agentharborfs_interpose(
+    manager: &AgentHarborFsInterposeManager,
+) -> Response {
     let status = manager.status().await;
-    Response::agentfs_interpose_status(status)
+    Response::agentharborfs_interpose_status(status)
 }
 
-pub async fn handle_unmount_agentfs_fuse(manager: &AgentfsFuseManager) -> Response {
+pub async fn handle_unmount_agentharborfs_fuse(manager: &AgentHarborFsFuseManager) -> Response {
     debug!(
-        operation = "handle_unmount_agentfs_fuse",
+        operation = "handle_unmount_agentharborfs_fuse",
         "Handling FUSE unmount request"
     );
 
     match manager.unmount().await {
         Ok(()) => {
             debug!(
-                operation = "handle_unmount_agentfs_fuse_success",
+                operation = "handle_unmount_agentharborfs_fuse_success",
                 "FUSE unmount request completed successfully"
             );
             Response::success()
         }
         Err(err) => {
-            debug!(operation = "handle_unmount_agentfs_fuse_error", error = %err, "FUSE unmount request failed");
+            debug!(operation = "handle_unmount_agentharborfs_fuse_error", error = %err, "FUSE unmount request failed");
             Response::error(err.to_string())
         }
     }
 }
 
-pub async fn handle_status_agentfs_fuse(manager: &AgentfsFuseManager) -> Response {
+pub async fn handle_status_agentharborfs_fuse(manager: &AgentHarborFsFuseManager) -> Response {
     debug!(
-        operation = "handle_status_agentfs_fuse",
+        operation = "handle_status_agentharborfs_fuse",
         "Handling FUSE status request"
     );
     let status = manager.status().await;
-    debug!(operation = "handle_status_agentfs_fuse_response", mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE status request completed");
-    Response::agentfs_fuse_status(status)
+    debug!(operation = "handle_status_agentharborfs_fuse_response", mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE status request completed");
+    Response::agentharborfs_fuse_status(status)
 }
 
 pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
@@ -245,71 +727,51 @@ async fn handle_zfs_clone_inner(
         }
     }
 
-    let args = zfs_clone_create_args(&snapshot, &clone, properties.as_ref());
-
-    // The owner/branch/lease properties are arguments to `zfs clone`, not
-    // follow-up `zfs set` calls. A killed daemon therefore cannot leave an
-    // allocated clone in the unidentifiable create-before-tag gap.
-    match run_privileged_command("zfs", &args).await {
-        Ok(_) => {
-            // Get the mountpoint of the cloned dataset. When the dataset inherits mountpoint
-            // values like "legacy" or "none" it won't be mounted automatically, so we mount it
-            // at a temporary location and return that path.
-            let mountpoint = match get_zfs_mountpoint(&clone).await {
-                Ok(mountpoint) => {
-                    let mp = mountpoint.trim();
-                    if mp.is_empty() || matches!(mp, "none" | "legacy") {
-                        None
-                    } else {
-                        Some(mp.to_string())
-                    }
-                }
-                Err(e) => {
-                    warn!(operation = "zfs_clone", clone = %clone, error = %e, "Failed to get mountpoint for clone");
-                    None
-                }
-            };
-
-            if let Some(mountpoint) = mountpoint {
-                debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted (preserving original ownership)");
-                Response::success_with_mountpoint(mountpoint)
-            } else {
-                match mount_zfs_dataset_at_temporary_mountpoint(&clone).await {
-                    Ok(mountpoint) => {
-                        debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted at temporary mountpoint");
-                        Response::success_with_mountpoint(mountpoint)
-                    }
-                    Err(e) => {
-                        error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to mount ZFS clone");
-                        let provenance = identity.as_ref().map_or(
-                            ZfsAllocationProvenance::UnownedRequest,
-                            ZfsAllocationProvenance::OwnedRequest,
-                        );
-                        zfs_allocation_error_with_cleanup(
-                            "ZFS clone was created but could not be mounted",
-                            &clone,
-                            e,
-                            provenance,
-                        )
-                        .await
-                    }
-                }
-            }
+    let staging = match prepare_created_temporary_zfs_mountpoint_in(&zfs_mount_root(), &clone) {
+        Ok(staging) => staging,
+        Err(error) => {
+            return Response::error(format!(
+                "refusing to create ZFS clone {clone} without an exclusive protected mountpoint: {error}"
+            ));
         }
+    };
+    let mountpoint = staging.path.clone();
+    let mountpoint_property = format!("mountpoint={}", mountpoint.to_string_lossy());
+    let args = zfs_clone_create_args(&snapshot, &clone, &mountpoint_property, properties.as_ref());
+
+    // Identity and the daemon-owned mountpoint are arguments to `zfs clone`,
+    // closing both the create-before-tag and inherited-mountpoint windows.
+    match run_privileged_command("zfs", &args).await {
+        Ok(_) => match ensure_zfs_dataset_mounted_at(&clone, &mountpoint).await {
+            Ok(mountpoint) => {
+                debug!(operation = "zfs_clone", clone = %clone, mountpoint = %mountpoint, "Clone mounted at protected temporary mountpoint");
+                Response::success_with_mountpoint(mountpoint)
+            }
+            Err(e) => {
+                error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to validate or mount ZFS clone");
+                let provenance = identity.as_ref().map_or(
+                    ZfsAllocationProvenance::UnownedRequest,
+                    ZfsAllocationProvenance::OwnedRequest,
+                );
+                zfs_allocation_error_with_cleanup(
+                    "ZFS clone was created without a usable authorized mountpoint",
+                    &clone,
+                    e,
+                    provenance,
+                    Some(staging),
+                )
+                .await
+            }
+        },
         Err(e) => {
             error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to create ZFS clone");
             debug!(operation = "zfs_clone", clone = %clone, error = %e, "Returning error to client for clone");
-            let provenance = identity.as_ref().map_or(
-                ZfsAllocationProvenance::UnownedRequest,
-                ZfsAllocationProvenance::OwnedRequest,
-            );
-            zfs_allocation_error_with_cleanup(
-                &format!("Failed to create ZFS clone {clone} from {snapshot}"),
-                &clone,
-                e,
-                provenance,
-            )
-            .await
+            // A failed allocating command does not prove that this attempt
+            // created a same-name resource. Preserve any pre-existing clone
+            // and remove only the exact staging inode allocated above.
+            Response::error(staging.error_after_cleanup(format!(
+                "Failed to create ZFS clone {clone} from {snapshot}: {e}"
+            )))
         }
     }
 }
@@ -366,6 +828,7 @@ pub async fn handle_zfs_create_owned(
             &dataset,
             error,
             ZfsAllocationProvenance::OwnedRequest(&identity),
+            None,
         )
         .await;
     }
@@ -378,6 +841,7 @@ pub async fn handle_zfs_create_owned(
                 &dataset,
                 error,
                 ZfsAllocationProvenance::OwnedRequest(&identity),
+                None,
             )
             .await;
         }
@@ -390,6 +854,7 @@ pub async fn handle_zfs_create_owned(
                 &dataset,
                 error,
                 ZfsAllocationProvenance::OwnedRequest(&identity),
+                None,
             )
             .await;
         }
@@ -436,14 +901,51 @@ enum ZfsAllocationProvenance<'a> {
     UnownedRequest,
 }
 
+fn allocation_error_after_staging_cleanup(
+    message: String,
+    staging: Option<CreatedTemporaryZfsMountpoint>,
+) -> Response {
+    let cleanup = match staging {
+        Some(staging) => staging.remove(),
+        None => Ok(()),
+    };
+    match cleanup {
+        Ok(()) => Response::error(message),
+        Err(cleanup_error) => Response::error(format!(
+            "{message}; additionally failed to clean up the exact staging directory: {cleanup_error}"
+        )),
+    }
+}
+
 async fn zfs_allocation_error_with_cleanup(
     context: &str,
     target: &str,
     error: String,
     provenance: ZfsAllocationProvenance<'_>,
+    staging: Option<CreatedTemporaryZfsMountpoint>,
 ) -> Response {
-    if !zfs_resource_exists(target).await {
-        return Response::error(format!("{context}: {error}"));
+    let remove_mountpoint = |staging: Option<CreatedTemporaryZfsMountpoint>| match staging {
+        Some(staging) => staging.remove(),
+        None => remove_partial_zfs_mountpoint(target),
+    };
+    match zfs_resource_presence(target).await {
+        Ok(false) => {
+            return match remove_mountpoint(staging) {
+                Ok(()) => Response::error(format!("{context}: {error}")),
+                Err(cleanup_error) => Response::error(format!(
+                    "{context}: {error}; additionally failed to remove the protected partial mountpoint: {cleanup_error}"
+                )),
+            };
+        }
+        Ok(true) => {}
+        Err(presence_error) => {
+            return allocation_error_after_staging_cleanup(
+                format!(
+                    "{context}: {error}; partial ZFS resource presence could not be verified, so resource cleanup was refused: {presence_error}"
+                ),
+                staging,
+            );
+        }
     }
 
     match provenance {
@@ -451,34 +953,61 @@ async fn zfs_allocation_error_with_cleanup(
             match zfs_resource_matches_identity(target, identity).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    return Response::error(format!(
-                        "{context}: {error}; a same-name ZFS resource exists but its complete local AH identity does not match this request, so cleanup was refused"
-                    ));
+                    return allocation_error_after_staging_cleanup(
+                        format!(
+                            "{context}: {error}; a same-name ZFS resource exists but its complete local AH identity does not match this request, so resource cleanup was refused"
+                        ),
+                        staging,
+                    );
                 }
                 Err(identity_error) => {
-                    return Response::error(format!(
-                        "{context}: {error}; a same-name ZFS resource exists but its AH identity could not be verified, so cleanup was refused: {identity_error}"
-                    ));
+                    return allocation_error_after_staging_cleanup(
+                        format!(
+                            "{context}: {error}; a same-name ZFS resource exists but its AH identity could not be verified, so resource cleanup was refused: {identity_error}"
+                        ),
+                        staging,
+                    );
                 }
             }
         }
         ZfsAllocationProvenance::UnownedRequest => {
-            return Response::error(format!(
-                "{context}: {error}; a same-name ZFS resource exists but this legacy request has no identity with which to prove ownership, so cleanup was refused"
-            ));
+            return allocation_error_after_staging_cleanup(
+                format!(
+                    "{context}: {error}; a same-name ZFS resource exists but this legacy request has no identity with which to prove ownership, so resource cleanup was refused"
+                ),
+                staging,
+            );
         }
     }
 
-    match run_privileged_command("zfs", &["destroy", target]).await {
-        Ok(_) if !zfs_resource_exists(target).await => Response::error(format!(
-            "{context}: {error}; partial allocation was reclaimed"
-        )),
-        Ok(_) => Response::error(format!(
+    if let Err(cleanup_error) = run_privileged_command("zfs", &["destroy", target]).await {
+        return Response::error(format!(
+            "{context}: {error}; additionally failed to destroy partial ZFS resource {target}: {cleanup_error}"
+        ));
+    }
+    match zfs_resource_presence(target).await {
+        Ok(false) => match remove_mountpoint(staging) {
+            Ok(()) => Response::error(format!(
+                "{context}: {error}; partial allocation was reclaimed"
+            )),
+            Err(cleanup_error) => Response::error(format!(
+                "{context}: {error}; partial allocation was destroyed but its protected mountpoint cleanup failed: {cleanup_error}"
+            )),
+        },
+        Ok(true) => Response::error(format!(
             "{context}: {error}; exact cleanup reported success but ZFS resource {target} remains"
         )),
-        Err(cleanup_error) => Response::error(format!(
-            "{context}: {error}; additionally failed to destroy partial ZFS resource {target}: {cleanup_error}"
+        Err(presence_error) => Response::error(format!(
+            "{context}: {error}; partial allocation was destroyed but authoritative absence could not be confirmed: {presence_error}"
         )),
+    }
+}
+
+fn remove_partial_zfs_mountpoint(target: &str) -> Result<(), String> {
+    if target.contains('@') {
+        Ok(())
+    } else {
+        remove_temporary_zfs_mountpoint(target)
     }
 }
 
@@ -606,6 +1135,7 @@ async fn handle_zfs_snapshot_inner(
                 &snapshot,
                 e,
                 provenance,
+                None,
             )
             .await
         }
@@ -882,19 +1412,35 @@ async fn read_zfs_origin(clone: &str) -> Result<String, String> {
 }
 
 async fn usable_clone_response(clone: &str) -> Response {
+    let expected = zfs_mount_root().join(sanitize_mount_dir_component(clone));
     match get_zfs_mountpoint(clone).await {
-        Ok(mountpoint) if !matches!(mountpoint.trim(), "" | "none" | "legacy") => {
-            Response::success_with_mountpoint(mountpoint.trim().to_string())
+        Ok(mountpoint) if Path::new(mountpoint.trim()) == expected => {
+            match ensure_zfs_dataset_mounted_at(clone, &expected).await {
+                Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
+                Err(error) => Response::error(format!(
+                    "matching ZFS clone replay has an unusable protected mountpoint: {error}"
+                )),
+            }
         }
-        _ => match mount_zfs_dataset_at_temporary_mountpoint(clone).await {
-            Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
-            // This resource pre-existed the replay. A mount/control-plane
-            // failure is not authority to destroy it; leave it discoverable
-            // under the durable intent for a later retry/reconciler pass.
-            Err(error) => Response::error(format!(
-                "matching ZFS clone replay could not be mounted: {error}"
-            )),
-        },
+        Ok(mountpoint) if matches!(mountpoint.trim(), "" | "-" | "none" | "legacy") => {
+            match mount_zfs_dataset_at_temporary_mountpoint(clone).await {
+                Ok(mountpoint) => Response::success_with_mountpoint(mountpoint),
+                // This resource pre-existed the replay. A mount/control-plane
+                // failure is not authority to destroy it; leave it discoverable
+                // under the durable intent for a later retry/reconciler pass.
+                Err(error) => Response::error(format!(
+                    "matching ZFS clone replay could not be mounted: {error}"
+                )),
+            }
+        }
+        Ok(mountpoint) => Response::error(format!(
+            "matching ZFS clone replay has unauthorized mountpoint {:?}; expected {:?}",
+            mountpoint.trim(),
+            expected
+        )),
+        Err(error) => Response::error(format!(
+            "matching ZFS clone replay mountpoint could not be verified: {error}"
+        )),
     }
 }
 
@@ -999,6 +1545,7 @@ fn zfs_snapshot_create_args<'a>(
 fn zfs_clone_create_args<'a>(
     snapshot: &'a str,
     clone: &'a str,
+    mountpoint_property: &'a str,
     properties: Option<&'a [String; 5]>,
 ) -> Vec<&'a str> {
     let mut args = vec!["clone"];
@@ -1007,6 +1554,7 @@ fn zfs_clone_create_args<'a>(
             args.extend(["-o", property.as_str()]);
         }
     }
+    args.extend(["-o", mountpoint_property]);
     args.extend([snapshot, clone]);
     args
 }
@@ -1114,7 +1662,12 @@ pub async fn handle_zfs_delete_exact(target: String, policy: ZfsExactResourcePol
         return Response::error(error);
     }
     match zfs_resource_presence(&target).await {
-        Ok(false) => return Response::success(),
+        Ok(false) => {
+            return match remove_partial_zfs_mountpoint(&target) {
+                Ok(()) => Response::success(),
+                Err(error) => Response::error(error),
+            };
+        }
         Ok(true) => {}
         Err(error) => return Response::error(error),
     }
@@ -1166,8 +1719,16 @@ async fn handle_zfs_delete_inner(target: String, absent_is_success: bool) -> Res
     // Delete exactly the object whose identity and policy were validated by the
     // owned handler. Recursive destroy could remove unvalidated descendants.
     match run_privileged_command("zfs", &["destroy", &target]).await {
-        Ok(_) => Response::success(),
-        Err(e) if absent_is_success && is_absent_zfs_error(&e) => Response::success(),
+        Ok(_) => match remove_partial_zfs_mountpoint(&target) {
+            Ok(()) => Response::success(),
+            Err(error) => Response::error(error),
+        },
+        Err(e) if absent_is_success && is_absent_zfs_error(&e) => {
+            match remove_partial_zfs_mountpoint(&target) {
+                Ok(()) => Response::success(),
+                Err(error) => Response::error(error),
+            }
+        }
         Err(e) => {
             error!(operation = "zfs_delete", target = %target, error = %e, "Failed to delete ZFS dataset");
             Response::error(format!("Failed to delete ZFS dataset {}: {}", target, e))
@@ -1298,7 +1859,12 @@ pub async fn handle_zfs_unmount_exact(dataset: String, policy: ZfsExactResourceP
         return Response::error(error);
     }
     match zfs_resource_presence(&dataset).await {
-        Ok(false) => return Response::success(),
+        Ok(false) => {
+            return match remove_temporary_zfs_mountpoint(&dataset) {
+                Ok(()) => Response::success(),
+                Err(error) => Response::error(error),
+            };
+        }
         Ok(true) => {}
         Err(error) => return Response::error(error),
     }
@@ -1322,7 +1888,12 @@ async fn handle_zfs_unmount_inner(dataset: String, absent_is_success: bool) -> R
             let mounted_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
             mounted_str == "yes"
         }
-        Err(e) if absent_is_success && is_absent_zfs_error(&e) => return Response::success(),
+        Err(e) if absent_is_success && is_absent_zfs_error(&e) => {
+            return match remove_temporary_zfs_mountpoint(&dataset) {
+                Ok(()) => Response::success(),
+                Err(cleanup_error) => Response::error(cleanup_error),
+            };
+        }
         Err(e) => {
             error!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Could not determine whether ZFS dataset is mounted");
             return Response::error(format!(
@@ -1333,16 +1904,27 @@ async fn handle_zfs_unmount_inner(dataset: String, absent_is_success: bool) -> R
 
     if !mounted {
         debug!(operation = "zfs_unmount", dataset = %dataset, "Dataset is not mounted, nothing to do");
-        return Response::success();
+        return match remove_temporary_zfs_mountpoint(&dataset) {
+            Ok(()) => Response::success(),
+            Err(error) => Response::error(error),
+        };
     }
 
     // Unmount the dataset
     match run_privileged_command("zfs", &["unmount", &dataset]).await {
         Ok(_) => {
             debug!(operation = "zfs_unmount", dataset = %dataset, "Dataset unmounted successfully");
-            Response::success()
+            match remove_temporary_zfs_mountpoint(&dataset) {
+                Ok(()) => Response::success(),
+                Err(error) => Response::error(error),
+            }
         }
-        Err(e) if absent_is_success && is_absent_zfs_error(&e) => Response::success(),
+        Err(e) if absent_is_success && is_absent_zfs_error(&e) => {
+            match remove_temporary_zfs_mountpoint(&dataset) {
+                Ok(()) => Response::success(),
+                Err(error) => Response::error(error),
+            }
+        }
         Err(e) => {
             error!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Failed to unmount ZFS dataset");
             Response::error(format!("Failed to unmount ZFS dataset {}: {}", dataset, e))
@@ -1436,7 +2018,7 @@ pub async fn handle_btrfs_delete(target: String) -> Response {
 /// Marker fragment in [`Response::Error`] returned by
 /// [`handle_btrfs_qgroup_show`] when btrfs reports that qgroups aren't
 /// enabled on the parent filesystem. Stable string the client matches on so
-/// `AgentFsProvider::snapshot_usage` can degrade gracefully (return
+/// `AgentHarborFsProvider::snapshot_usage` can degrade gracefully (return
 /// `None` + a note) instead of surfacing the error.
 pub const BTRFS_QGROUP_DISABLED_MARKER: &str = "btrfs_qgroup_disabled";
 
@@ -1874,6 +2456,7 @@ mod security_regression_tests {
         let clone_args = zfs_clone_create_args(
             "pool/work@ah_snapshot_1",
             "pool/work-ah_clone_1",
+            "mountpoint=/tmp/ah-zfs-clones/exact",
             Some(&properties),
         );
         let create_args = zfs_dataset_create_args("pool/work/child", &properties);
@@ -1907,6 +2490,13 @@ mod security_regression_tests {
                 .windows(2)
                 .any(|args| args == ["-o", "ah:lifecycle=ephemeral-workspace"]),
             "clone lifecycle must be passed to the allocating command; log={}",
+            log.display()
+        );
+        assert!(
+            clone_args
+                .windows(2)
+                .any(|args| args == ["-o", "mountpoint=/tmp/ah-zfs-clones/exact"]),
+            "clone mountpoint must be passed to the allocating command; log={}",
             log.display()
         );
         assert_eq!(
@@ -2118,9 +2708,14 @@ for arg in "$@"; do
   printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
 done
 printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
-if [ "$1" = "list" ] && [ "$2" = "pool/work/child" ]; then
-  [ ! -e "$AH_FAKE_ZFS_ALLOCATION_STATE" ]
-  exit
+if [ "$1" = "list" ]; then
+  target=
+  for arg in "$@"; do target=$arg; done
+  if [ "$target" = "pool/work/child" ]; then
+    if [ ! -e "$AH_FAKE_ZFS_ALLOCATION_STATE" ]; then exit 0; fi
+    printf 'dataset does not exist\n' >&2
+    exit 1
+  fi
 fi
 if [ "$1" = "get" ]; then
   printf 'ah:owner\t%s\tlocal\n' "$AH_FAKE_ZFS_OWNER"
@@ -2171,6 +2766,7 @@ exit 1
             "pool/work/child",
             "simulated create failure".to_string(),
             ZfsAllocationProvenance::OwnedRequest(&identity),
+            None,
         ));
         let Response::Error(foreign_message) = foreign_response else {
             panic!(
@@ -2196,6 +2792,7 @@ exit 1
             "pool/work/child",
             "simulated partial create".to_string(),
             ZfsAllocationProvenance::OwnedRequest(&identity),
+            None,
         ));
         let Response::Error(matching_message) = matching_response else {
             panic!(
@@ -2227,22 +2824,32 @@ exit 1
     fn zfs_mountpoint_ownership_rejects_symlink_redirect() {
         use std::os::unix::fs::{MetadataExt, symlink};
 
+        let log = write_zfs_operation_test_log(
+            "zfs-mountpoint-fchown-no-symlink",
+            "verifies descriptor-based ownership rejects a symlink mountpoint\n",
+        );
+        let _failure_log = FailureLog(&log);
         let temp = tempfile::tempdir().expect("tempdir");
         let target = temp.path().join("unrelated-target");
         let redirect = temp.path().join("reported-zfs-mountpoint");
         std::fs::create_dir(&target).expect("create unrelated target");
         symlink(&target, &redirect).expect("create mountpoint redirect");
         let before = std::fs::metadata(&target).expect("stat unrelated target");
-        let log = write_zfs_operation_test_log(
-            "zfs-mountpoint-fchown-no-symlink",
-            &format!(
-                "redirect={}\ntarget={}\ntarget_uid={}\ntarget_gid={}\n",
-                redirect.display(),
-                target.display(),
-                before.uid(),
-                before.gid()
-            ),
-        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "redirect={}\ntarget={}\ntarget_uid={}\ntarget_gid={}",
+                    redirect.display(),
+                    target.display(),
+                    before.uid(),
+                    before.gid()
+                )
+            })
+            .expect("append mountpoint ownership test log");
 
         let error = chown_mounted_directory(
             redirect.to_str().expect("UTF-8 temp path"),
@@ -2265,6 +2872,573 @@ exit 1
     }
 
     #[test]
+    fn temporary_zfs_mountpoint_rejects_preplanted_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let log = write_zfs_operation_test_log(
+            "temporary-zfs-mountpoint-rejects-symlink-escape",
+            "verifies a preplanted mountpoint symlink cannot escape the protected root\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let test_id = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        );
+        let dataset = format!("pool/work-ah_branch_symlink-{test_id}");
+        let temp = tempfile::tempdir().expect("create temporary ZFS root parent");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir_all(&mount_root).expect("create temporary ZFS mount root");
+        let redirect = mount_root.join(sanitize_mount_dir_component(&dataset));
+        let outside = tempfile::tempdir().expect("create outside redirect target");
+        symlink(outside.path(), &redirect).expect("plant temporary mountpoint symlink");
+        let result = prepare_temporary_zfs_mountpoint_in(&mount_root, &dataset);
+        std::fs::remove_file(&redirect).expect("remove temporary mountpoint symlink");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "dataset={dataset}\nredirect={}\noutside={}\nresult={result:#?}",
+                    redirect.display(),
+                    outside.path().display()
+                )
+            })
+            .expect("append symlink escape test log");
+        let error = result.expect_err("temporary mountpoint symlink must fail closed");
+        assert!(
+            error.contains("refusing preplanted path"),
+            "unexpected mountpoint authorization error: {error}; log={}",
+            log.display()
+        );
+    }
+
+    /// Returns a gid the process is a member of but which is *not* its
+    /// effective gid, or `None` when the process has no such supplementary
+    /// group. A non-root owner may `chown` a file's group to any gid in its own
+    /// group set, so such a gid is the portable way to build a directory the
+    /// daemon owns under a group that is not its egid.
+    fn supplementary_gid_other_than_egid() -> Option<libc::gid_t> {
+        let egid = unsafe { libc::getegid() };
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count <= 0 {
+            return None;
+        }
+        let mut groups = vec![0 as libc::gid_t; count as usize];
+        // SAFETY: the buffer holds exactly the `count` entries the kernel just
+        // reported, and `getgroups` writes at most that many.
+        let written = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if written < 0 {
+            return None;
+        }
+        groups.truncate(written as usize);
+        groups.into_iter().find(|gid| *gid != egid)
+    }
+
+    /// The mount-root guard must key on *write authority* — daemon ownership
+    /// plus a non-group/other-writable mode — and must not additionally demand
+    /// that the root's group equal the daemon's effective gid. Directory group
+    /// ownership is inherited from the parent under BSD semantics (always on
+    /// macOS, and on Linux beneath any setgid parent), so a legitimately
+    /// daemon-owned root routinely carries a foreign group. Demanding equality
+    /// made the daemon fail closed on its own mount roots.
+    #[test]
+    fn protected_zfs_mount_root_accepts_a_foreign_group_but_never_group_write() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let log = write_zfs_operation_test_log(
+            "zfs-mount-root-group-policy",
+            "verifies mount-root acceptance keys on write authority, not on group identity\n",
+        );
+        let _failure_log = FailureLog(&log);
+
+        let Some(foreign_gid) = supplementary_gid_other_than_egid() else {
+            // Nothing to assert on a host where the test user has no
+            // supplementary group; the guard is unchanged in that case.
+            return;
+        };
+        let egid = unsafe { libc::getegid() };
+        let temp = tempfile::tempdir().expect("create temporary ZFS root parent");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o755))
+            .expect("protect mount root");
+        let root_c = CString::new(mount_root.as_os_str().as_encoded_bytes())
+            .expect("mount root path without interior NUL");
+        // `chown(-1, gid)` leaves the owner untouched, so the root stays
+        // daemon-owned while acquiring a group the daemon's egid is not.
+        assert_eq!(
+            unsafe { libc::chown(root_c.as_ptr(), libc::uid_t::MAX, foreign_gid) },
+            0,
+            "failed to regroup mount root: {}; log={}",
+            std::io::Error::last_os_error(),
+            log.display()
+        );
+        let regrouped = std::fs::symlink_metadata(&mount_root).expect("stat regrouped mount root");
+        assert_eq!(
+            regrouped.gid(),
+            foreign_gid,
+            "fixture failed to install a foreign group; log={}",
+            log.display()
+        );
+        assert_ne!(
+            regrouped.gid(),
+            egid,
+            "fixture group must differ from the daemon egid; log={}",
+            log.display()
+        );
+
+        let dataset = "pool/work-ah_foreign_group";
+        let accepted = prepare_temporary_zfs_mountpoint_in(&mount_root, dataset);
+
+        // Same foreign group, but now group-writable: members of that group
+        // could plant or remove entries, so the root must be refused.
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o775))
+            .expect("make regrouped mount root group-writable");
+        let group_writable = prepare_temporary_zfs_mountpoint_in(&mount_root, "pool/work-ah_gw");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "egid={egid}\nforeign_gid={foreign_gid}\naccepted={accepted:?}\ngroup_writable={group_writable:?}"
+                )
+            })
+            .expect("append mount-root group policy log");
+
+        let accepted = accepted.unwrap_or_else(|error| {
+            panic!(
+                "daemon-owned, non-group-writable mount root with an inherited group must be accepted: {error}; log={}",
+                log.display()
+            )
+        });
+        assert!(
+            accepted.starts_with(&mount_root),
+            "staged mountpoint escaped the mount root; log={}",
+            log.display()
+        );
+        let error = group_writable.expect_err("group-writable mount root must still fail closed");
+        assert!(
+            error.contains("not owned by the daemon with non-writable group/other permissions"),
+            "unexpected group-writable rejection: {error}; log={}",
+            log.display()
+        );
+
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore mount root mode for cleanup");
+        remove_temporary_zfs_mountpoint_in(&mount_root, dataset)
+            .expect("remove staged mountpoint through protected parent");
+    }
+
+    /// `DirectoryIdentity` is produced by two different syscall paths that are
+    /// compared against each other in the TOCTOU guard protecting a privileged
+    /// `unlinkat(AT_REMOVEDIR)`: `directory_identity_at` reads a raw
+    /// `libc::stat`, while `CreatedTemporaryZfsMountpoint::identity` reads
+    /// `std::os::unix::fs::MetadataExt`. `libc::stat::st_dev` is a
+    /// platform-width `dev_t` (`i32` on Apple, `u64` on Linux), so the two
+    /// paths only agree if the raw value is widened exactly the way std widens
+    /// it. If they ever disagree the guard silently stops guarding, because
+    /// every comparison reports "identity changed" — or, worse under a future
+    /// refactor, fails to notice a real change.
+    #[test]
+    fn directory_identity_agrees_between_the_raw_stat_and_std_metadata_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = write_zfs_operation_test_log(
+            "directory-identity-path-agreement",
+            "verifies fstatat-derived and MetadataExt-derived directory identities are equal\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create identity agreement tempdir");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
+            .expect("protect mount root");
+        let dataset = "pool/work-ah_identity_agreement";
+        let staging = prepare_created_temporary_zfs_mountpoint_in(&mount_root, dataset)
+            .expect("prepare exact staging directory");
+
+        let from_std = staging.identity().expect("std metadata identity");
+        let from_raw_stat = directory_identity_at(&staging.parent, &staging.component)
+            .expect("raw fstatat identity");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "from_std={from_std:?}\nfrom_raw_stat={from_raw_stat:?}"
+                )
+            })
+            .expect("append identity agreement log");
+
+        assert_eq!(
+            from_raw_stat,
+            from_std,
+            "the two directory identity paths disagree, disabling the pre-unlinkat TOCTOU guard; log={}",
+            log.display()
+        );
+        // The guard itself must therefore accept the directory it just staged.
+        staging.remove().expect("identity-guarded removal of the staged directory");
+    }
+
+    #[test]
+    fn temporary_zfs_mountpoint_rejects_preplants_and_separates_legacy_hash_collisions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let log = write_zfs_operation_test_log(
+            "temporary-zfs-mountpoint-protected-unique",
+            "verifies protected roots, exclusive children, and collision-resistant names\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create temporary ZFS root parent");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("preplant writable ZFS mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o777))
+            .expect("make preplanted ZFS mount root writable");
+        let shared_prefix = "x".repeat(140);
+        let first_dataset = format!("pool/{shared_prefix}-50007");
+        let second_dataset = format!("pool/{shared_prefix}-55626");
+        assert_eq!(
+            ah_domain_types::path_hash(Path::new(&first_dataset)),
+            ah_domain_types::path_hash(Path::new(&second_dataset)),
+            "fixtures must exercise the legacy 32-bit collision domain"
+        );
+        let insecure_root = prepare_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
+            .expect_err("writable preplanted mount root must fail closed");
+        let insecure_metadata =
+            std::fs::symlink_metadata(&mount_root).expect("stat rejected mount root");
+        assert_eq!(
+            insecure_metadata.permissions().mode() & 0o777,
+            0o777,
+            "daemon must not mutate a rejected mount root"
+        );
+        std::fs::remove_dir(&mount_root).expect("remove rejected mount root");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
+            .expect("protect mount root");
+        let preplanted = mount_root.join(sanitize_mount_dir_component(&first_dataset));
+        std::fs::create_dir(&preplanted).expect("preplant real mountpoint directory");
+        let preplant_error = prepare_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
+            .expect_err("empty preplanted mountpoint must fail closed");
+        std::fs::remove_dir(&preplanted).expect("remove rejected preplant");
+        let first = prepare_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
+            .expect("prepare first protected mountpoint");
+        let second = prepare_temporary_zfs_mountpoint_in(&mount_root, &second_dataset)
+            .expect("prepare second protected mountpoint");
+        let metadata = std::fs::symlink_metadata(&mount_root).expect("stat hardened mount root");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "root={}\nmode={:o}\nuid={}\ninsecure_root={insecure_root}\npreplant_error={preplant_error}\nfirst={}\nsecond={}",
+                    mount_root.display(),
+                    metadata.permissions().mode() & 0o777,
+                    metadata.uid(),
+                    first.display(),
+                    second.display()
+                )
+            })
+            .expect("append protected mountpoint test log");
+
+        assert_eq!(
+            metadata.permissions().mode() & 0o022,
+            0,
+            "mount root must not remain group/other writable; log={}",
+            log.display()
+        );
+        assert_eq!(
+            metadata.uid(),
+            unsafe { libc::geteuid() },
+            "mount root must be owned by daemon identity; log={}",
+            log.display()
+        );
+        assert_ne!(
+            first,
+            second,
+            "full SHA-256 suffixes must separate equal prefixes and legacy hashes; log={}",
+            log.display()
+        );
+        assert!(
+            preplant_error.contains("refusing preplanted path"),
+            "unexpected preplant rejection: {preplant_error}; log={}",
+            log.display()
+        );
+        remove_temporary_zfs_mountpoint_in(&mount_root, &first_dataset)
+            .expect("remove first mountpoint through protected parent");
+        remove_temporary_zfs_mountpoint_in(&mount_root, &second_dataset)
+            .expect("remove second mountpoint through protected parent");
+        assert!(
+            !first.exists() && !second.exists(),
+            "mountpoints remain; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn failed_mount_attempt_cleanup_is_exact_and_requires_an_empty_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = write_zfs_operation_test_log(
+            "temporary-zfs-mountpoint-exact-failure-cleanup",
+            "failed mount cleanup must preserve nonempty and replacement paths\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let temp = tempfile::tempdir().expect("create mountpoint cleanup tempdir");
+        let mount_root = temp.path().join("ah-zfs-clones");
+        std::fs::create_dir(&mount_root).expect("create protected mount root");
+        std::fs::set_permissions(&mount_root, std::fs::Permissions::from_mode(0o700))
+            .expect("protect mount root");
+
+        let nonempty_dataset = "pool/nonempty-clone";
+        let nonempty = prepare_created_temporary_zfs_mountpoint_in(&mount_root, nonempty_dataset)
+            .expect("prepare exact nonempty staging directory");
+        let nonempty_path = nonempty.path.clone();
+        let marker = nonempty_path.join("attacker-marker");
+        std::fs::write(&marker, b"preserve me").expect("make staging directory nonempty");
+        let nonempty_error =
+            nonempty.remove().expect_err("nonempty staging directory must be preserved");
+        assert_eq!(
+            std::fs::read(&marker).expect("read preserved marker"),
+            b"preserve me"
+        );
+
+        let replaced_dataset = "pool/replaced-clone";
+        let replaced = prepare_created_temporary_zfs_mountpoint_in(&mount_root, replaced_dataset)
+            .expect("prepare exact replaceable staging directory");
+        let replaced_path = replaced.path.clone();
+        let original_path = mount_root.join("relocated-original");
+        std::fs::rename(&replaced_path, &original_path).expect("relocate original directory");
+        std::fs::create_dir(&replaced_path).expect("plant replacement directory");
+        let replacement_marker = replaced_path.join("replacement-marker");
+        std::fs::write(&replacement_marker, b"unrelated").expect("populate replacement");
+        let replaced_error =
+            replaced.remove().expect_err("replacement directory identity must be rejected");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "nonempty_error={nonempty_error}\nreplaced_error={replaced_error}\nnonempty={}\nreplacement={}\noriginal={}",
+                    nonempty_path.display(),
+                    replaced_path.display(),
+                    original_path.display()
+                )
+            })
+            .expect("append exact cleanup test log");
+
+        assert!(
+            nonempty_error.contains("Directory not empty")
+                || nonempty_error.contains("directory not empty"),
+            "unexpected nonempty cleanup error: {nonempty_error}; log={}",
+            log.display()
+        );
+        assert!(
+            replaced_error.contains("directory identity changed"),
+            "unexpected replacement cleanup error: {replaced_error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            std::fs::read(&replacement_marker).expect("read replacement marker"),
+            b"unrelated",
+            "replacement path was modified; log={}",
+            log.display()
+        );
+        assert!(
+            original_path.is_dir(),
+            "the exact original inode was not confused with its replacement; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn matching_clone_mount_failure_leaves_replay_retryable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let clone = "pool/work-ah_branch_mount-retry";
+        let _ = remove_temporary_zfs_mountpoint(clone);
+        let expected = zfs_mount_root().join(sanitize_mount_dir_component(clone));
+        let temp = tempfile::tempdir().expect("create replay test tempdir");
+        let fake_bin = temp.path().join("bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let state = temp.path().join("set-failed-once");
+        std::fs::create_dir(&fake_bin).expect("create fake binary directory");
+        let log = write_zfs_operation_test_log(
+            "matching-clone-mount-failure-retry",
+            "the first legacy clone adoption fails and the second succeeds\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "set" ] && [ "$2" != "canmount=on" ]; then
+  if [ ! -e "$AH_FAKE_ZFS_STATE" ]; then touch "$AH_FAKE_ZFS_STATE"; exit 17; fi
+  touch "$AH_FAKE_ZFS_SUCCESS"
+  exit 0
+fi
+case " $* " in
+  *" mountpoint "*)
+    if [ -e "$AH_FAKE_ZFS_SUCCESS" ]; then printf '%s\n' "$AH_EXPECTED_ZFS_MOUNTPOINT"; else printf 'legacy\n'; fi
+    exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
+esac
+if [ "$1" = "set" ]; then exit 0; fi
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        let success = temp.path().join("set-succeeded");
+        let mut permissions = std::fs::metadata(&fake_zfs).expect("stat fake zfs").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("make fake zfs executable");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _state_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_STATE", &state);
+        let _success_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_SUCCESS", &success);
+        let _mountpoint_guard = EnvVarGuard::set_path("AH_EXPECTED_ZFS_MOUNTPOINT", &expected);
+
+        let first = tokio_test::block_on(usable_clone_response(clone));
+        assert!(
+            matches!(first, Response::Error(_)),
+            "first adoption must fail"
+        );
+        assert!(
+            !expected.exists(),
+            "failed adoption left its staging directory and made replay non-retryable; log={}",
+            log.display()
+        );
+        let second = tokio_test::block_on(usable_clone_response(clone));
+        assert!(
+            matches!(second, Response::SuccessWithMountpoint(_)),
+            "second adoption did not succeed: {second:?}; log={}",
+            log.display()
+        );
+        let argv = std::fs::read_to_string(&log).expect("read replay argv log");
+        assert!(
+            !argv.lines().any(|line| line.starts_with("zfs\tdestroy\t")),
+            "adoption failure must never destroy the pre-existing clone; argv:\n{argv}\nlog={}",
+            log.display()
+        );
+        remove_temporary_zfs_mountpoint(clone).expect("remove successful replay mountpoint");
+    }
+
+    #[test]
+    fn failed_clone_command_preserves_same_name_resource_and_removes_exact_staging_inode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let test_id = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
+        );
+        let snapshot = format!("pool/work@command-failure-{test_id}");
+        let clone = format!("pool/work-ah_branch_command-failure-{test_id}");
+        let expected_mountpoint = zfs_mount_root().join(sanitize_mount_dir_component(&clone));
+        let _ = remove_temporary_zfs_mountpoint(&clone);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let fake_sudo = fake_bin.join("sudo");
+        let log = write_zfs_operation_test_log(
+            "failed-clone-command-preserves-resource",
+            "a failed clone command has no authority to destroy a concurrently created clone\n",
+        );
+        let _failure_log = FailureLog(&log);
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"; done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ] && [ "$2" = "-t" ]; then exit 0; fi
+if [ "$1" = "list" ]; then exit 1; fi
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tother-owner\tlocal\n'
+  printf 'ah:branch\tother-branch\tlocal\n'
+  printf 'ah:lease-id\tother-lease\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "clone" ]; then printf 'dataset already exists\n' >&2; exit 1; fi
+exit 99
+"#,
+        )
+        .expect("write fake zfs");
+        std::fs::write(
+            &fake_sudo,
+            "#!/bin/sh\nprintf 'sudo' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nfor arg in \"$@\"; do printf '\\t%s' \"$arg\" >> \"$AH_FAKE_ZFS_ARGV_LOG\"; done\nprintf '\\n' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nexit 1\n",
+        )
+        .expect("write fake sudo");
+        for executable in [&fake_zfs, &fake_sudo] {
+            let mut permissions = std::fs::metadata(executable).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(executable, permissions).expect("chmod fake executable");
+        }
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let response = tokio_test::block_on(handle_zfs_clone_owned(
+            snapshot,
+            clone.clone(),
+            ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"command-failure".to_vec(),
+                lease_id: b"lease-command-failure".to_vec(),
+                lease_expires_epoch: 1_700_000_000,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        ));
+        let argv = std::fs::read_to_string(&log).expect("read full argv log");
+        assert!(
+            matches!(response, Response::Error(_)),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !expected_mountpoint.exists(),
+            "failed allocation left exact staging inode behind; log={}",
+            log.display()
+        );
+        assert!(
+            argv.lines().all(|line| !line.contains("\tdestroy\t")),
+            "failed allocating command attempted to destroy a same-name resource: {argv}; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
     fn zfs_owned_creation_passes_complete_exact_argv_to_allocating_commands() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2277,6 +3451,7 @@ exit 1
             "owned-creation-exact-argv",
             "captures every fake ZFS argv for owned snapshot and clone creation\n",
         );
+        let _failure_log = FailureLog(&argv_log);
         std::fs::write(
             &fake_zfs,
             r#"#!/bin/sh
@@ -2291,7 +3466,20 @@ if [ "$1" = "list" ] && [ "$2" = "-t" ] && [ "$3" = "snapshot" ]; then
   exit 0
 fi
 if [ "$1" = "list" ] && [ "$2" = "pool/work-owned-clone" ]; then exit 1; fi
-if [ "$1" = "get" ]; then printf '/mnt/owned\n'; exit 0; fi
+if [ "$1" = "get" ]; then
+  case " $* " in
+    *" ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle "*)
+      printf 'ah:owner\tother-owner\tlocal\n'
+      printf 'ah:branch\tother-branch\tlocal\n'
+      printf 'ah:lease-id\tother-lease\tlocal\n'
+      printf 'ah:lease-expires\t1700000000\tlocal\n'
+      printf 'ah:lifecycle\tephemeral-workspace\tlocal\n' ;;
+    *" mountpoint "*) printf '%s\n' "$AH_EXPECTED_ZFS_MOUNTPOINT" ;;
+    *" mounted "*) printf 'yes\n' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 if [ "$1" = "snapshot" ] || [ "$1" = "clone" ]; then exit 0; fi
 exit 1
 "#,
@@ -2306,6 +3494,10 @@ exit 1
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let _path_guard = EnvVarGuard::set_os("PATH", path);
         let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+        let expected_mountpoint =
+            zfs_mount_root().join(sanitize_mount_dir_component("pool/work-owned-clone"));
+        let _mountpoint_guard =
+            EnvVarGuard::set_path("AH_EXPECTED_ZFS_MOUNTPOINT", &expected_mountpoint);
         let snapshot_identity = ZfsResourceIdentity {
             owner: b"ah-local".to_vec(),
             branch: b"session-42".to_vec(),
@@ -2323,14 +3515,24 @@ exit 1
             )),
             Response::Success(_)
         ));
-        assert!(matches!(
-            tokio_test::block_on(handle_zfs_clone_owned(
-                "pool/work@owned-clone-source".to_string(),
-                "pool/work-owned-clone".to_string(),
-                clone_identity,
-            )),
-            Response::SuccessWithMountpoint(_)
+        let clone_response = tokio_test::block_on(handle_zfs_clone_owned(
+            "pool/work@owned-clone-source".to_string(),
+            "pool/work-owned-clone".to_string(),
+            clone_identity,
         ));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&argv_log)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                writeln!(file, "clone_response={clone_response:?}")
+            })
+            .expect("append owned clone response");
+        assert!(
+            matches!(clone_response, Response::SuccessWithMountpoint(_)),
+            "owned clone failed: {clone_response:?}; log={}",
+            argv_log.display()
+        );
 
         let argv = std::fs::read_to_string(&argv_log).expect("read fake zfs argv");
         let commands: Vec<_> = argv.lines().filter(|line| line.starts_with("zfs\t")).collect();
@@ -2339,8 +3541,12 @@ exit 1
             "owned snapshot argv was not exact; argv:\n{argv}\nlog={}",
             argv_log.display()
         );
+        let expected_clone_command = format!(
+            "zfs\tclone\t-o\tah:owner=ah-local\t-o\tah:branch=session-42\t-o\tah:lease-id=lease-42\t-o\tah:lease-expires=1700000000\t-o\tah:lifecycle=ephemeral-workspace\t-o\tmountpoint={}\tpool/work@owned-clone-source\tpool/work-owned-clone",
+            expected_mountpoint.display()
+        );
         assert!(
-            commands.contains(&"zfs\tclone\t-o\tah:owner=ah-local\t-o\tah:branch=session-42\t-o\tah:lease-id=lease-42\t-o\tah:lease-expires=1700000000\t-o\tah:lifecycle=ephemeral-workspace\tpool/work@owned-clone-source\tpool/work-owned-clone"),
+            commands.contains(&expected_clone_command.as_str()),
             "owned clone argv was not exact; argv:\n{argv}\nlog={}",
             argv_log.display()
         );
@@ -2349,6 +3555,8 @@ exit 1
             "owned creation performed a forbidden post-create zfs set; argv:\n{argv}\nlog={}",
             argv_log.display()
         );
+        remove_temporary_zfs_mountpoint("pool/work-owned-clone")
+            .expect("remove exact-argv mountpoint");
     }
 
     #[test]
@@ -2365,6 +3573,10 @@ exit 1
             "matching snapshot and clone already exist after uncertain allocation outcomes\n",
         );
         let _failure_log = FailureLog(&log);
+        let clone = "pool/work-ah_branch_branch-replay";
+        let _ = remove_temporary_zfs_mountpoint(clone);
+        let expected_mountpoint =
+            temporary_zfs_mountpoint(clone).expect("prepare replay mountpoint");
         std::fs::write(
             &fake_zfs,
             r#"#!/bin/sh
@@ -2374,7 +3586,8 @@ printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
 if [ "$1" = "list" ]; then exit 0; fi
 case " $* " in
   *" origin "*) printf 'pool/work@planned\n'; exit 0 ;;
-  *" mountpoint "*) printf '/mnt/replayed\n'; exit 0 ;;
+  *" mountpoint "*) printf '%s\n' "$AH_EXPECTED_ZFS_MOUNTPOINT"; exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
 esac
 if [ "$1" = "get" ]; then
   printf 'ah:owner\tah-local\tlocal\n'
@@ -2396,6 +3609,8 @@ exit 1
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let _path_guard = EnvVarGuard::set_os("PATH", path);
         let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _mountpoint_guard =
+            EnvVarGuard::set_path("AH_EXPECTED_ZFS_MOUNTPOINT", &expected_mountpoint);
         let identity = ZfsResourceIdentity {
             owner: b"ah-local".to_vec(),
             branch: b"branch-replay".to_vec(),
@@ -2415,7 +3630,7 @@ exit 1
         assert!(matches!(
             tokio_test::block_on(handle_zfs_clone_owned(
                 "pool/work@planned".to_string(),
-                "pool/work-ah_branch_branch-replay".to_string(),
+                clone.to_string(),
                 identity,
             )),
             Response::SuccessWithMountpoint(_)
@@ -2428,6 +3643,7 @@ exit 1
             "replay must adopt without a second allocation; argv:\n{argv}\nlog={}",
             log.display()
         );
+        remove_temporary_zfs_mountpoint(clone).expect("remove replay mountpoint");
     }
 
     #[test]
@@ -2509,6 +3725,8 @@ exit 99
         use std::os::unix::fs::PermissionsExt;
 
         let _guard = ZFS_TEST_ENV_LOCK.blocking_lock();
+        let clone = "pool/work-ah_branch_branch-partial";
+        let expected_mountpoint = zfs_mount_root().join(sanitize_mount_dir_component(clone));
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
@@ -2534,7 +3752,8 @@ case " $* " in
     printf 'ah:lease-expires\t3000000000\tlocal\n'
     printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
     exit 0 ;;
-  *" mountpoint "*) printf '/mnt/partial-replay\n'; exit 0 ;;
+  *" mountpoint "*) printf '%s\n' "$AH_EXPECTED_ZFS_MOUNTPOINT"; exit 0 ;;
+  *" mounted "*) printf 'yes\n'; exit 0 ;;
 esac
 if [ "$1" = "clone" ]; then exit 0; fi
 exit 1
@@ -2549,10 +3768,12 @@ exit 1
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let _path_guard = EnvVarGuard::set_os("PATH", path);
         let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &log);
+        let _mountpoint_guard =
+            EnvVarGuard::set_path("AH_EXPECTED_ZFS_MOUNTPOINT", &expected_mountpoint);
 
         let response = tokio_test::block_on(handle_zfs_clone_owned(
             "pool/work@ah_snapshot_branch-partial".to_string(),
-            "pool/work-ah_branch_branch-partial".to_string(),
+            clone.to_string(),
             ZfsResourceIdentity {
                 owner: b"ah-local".to_vec(),
                 branch: b"branch-partial".to_vec(),
@@ -2581,6 +3802,8 @@ exit 1
             "clone used replay-process expiry: {clone}; log={}",
             log.display()
         );
+        remove_temporary_zfs_mountpoint("pool/work-ah_branch_branch-partial")
+            .expect("remove partial-replay mountpoint");
     }
 
     #[test]
@@ -3844,27 +5067,27 @@ pub async fn handle_reset_fskit(_force: bool) -> Response {
     )
 }
 
-/// macOS-only: recover a WEDGED AgentFS FSKit stack — the escalation for the
+/// macOS-only: recover a WEDGED AgentHarborFS FSKit stack — the escalation for the
 /// case [`handle_reset_fskit`] deliberately refuses (a live mount is present),
 /// used precisely when that "live" mount is a deadlocked, unkillable FSKit
-/// vnode wedge. Steps: (1) `killall AgentFSKitExtension` — aborts the stuck
+/// vnode wedge. Steps: (1) `killall AgentHarborFSKitExtension` — aborts the stuck
 /// in-kernel vnode ops so the mount's blocked syscalls return and `fskitd`
 /// drops the registration (FsKit-Resource-Management.md A3); (2) force-unmount
 /// every live `AgentHarborFS` mount and detach its backing device; (3) run the
 /// standard `fskitd` reset now that no mount pins remain. Runs as root inside
 /// the daemon so dev recovery needs no `sudo`.
 #[cfg(target_os = "macos")]
-pub async fn handle_recover_agentfs_wedge() -> Response {
+pub async fn handle_recover_agentharborfs_wedge() -> Response {
     let mut steps: Vec<String> = Vec::new();
 
-    // 1. Kill the (deadlocked) AgentFSKitExtension.
+    // 1. Kill the (deadlocked) AgentHarborFSKitExtension.
     match tokio::process::Command::new("killall")
-        .args(["-9", "AgentFSKitExtension"])
+        .args(["-9", "AgentHarborFSKitExtension"])
         .output()
         .await
     {
-        Ok(o) if o.status.success() => steps.push("killed AgentFSKitExtension".to_string()),
-        _ => steps.push("AgentFSKitExtension not running".to_string()),
+        Ok(o) if o.status.success() => steps.push("killed AgentHarborFSKitExtension".to_string()),
+        _ => steps.push("AgentHarborFSKitExtension not running".to_string()),
     }
     // Let the kernel abort the now-unblocked vnode operations.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -3902,15 +5125,15 @@ pub async fn handle_recover_agentfs_wedge() -> Response {
         Err(e) => steps.push(format!("fskitd reset warning: {e}")),
     }
 
-    info!(operation = "recover_agentfs_wedge", steps = ?steps, "AgentFS wedge recovery complete");
-    Response::Success(format!("AgentFS wedge recovery: {}.", steps.join("; ")).into_bytes())
+    info!(operation = "recover_agentharborfs_wedge", steps = ?steps, "AgentHarborFS wedge recovery complete");
+    Response::Success(format!("AgentHarborFS wedge recovery: {}.", steps.join("; ")).into_bytes())
 }
 
 /// Non-macOS platforms have no FSKit; wedge recovery is unsupported.
 #[cfg(not(target_os = "macos"))]
-pub async fn handle_recover_agentfs_wedge() -> Response {
+pub async fn handle_recover_agentharborfs_wedge() -> Response {
     Response::error(
-        "recover-agentfs-wedge is only supported on macOS (FSKit is a macOS 15.4+ facility)"
+        "recover-agentharborfs-wedge is only supported on macOS (FSKit is a macOS 15.4+ facility)"
             .to_string(),
     )
 }

@@ -2,13 +2,13 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Restart macOS `fskitd` so a freshly installed/updated AgentFS FSKit extension
+# Restart macOS `fskitd` so a freshly installed/updated AgentHarborFS FSKit extension
 # is picked up (clears fskitd's in-memory extension cache / "blacklist"). fskitd
 # is launch-on-demand, so "restart" means: stop it and let the next FSKit
 # operation respawn a fresh one.
 #
 # Method selection (most appropriate first) — see
-# specs/Public/AgentFS/FsKit-Resource-Management.md (A2/A5):
+# specs/Public/AgentHarborFS/FsKit-Resource-Management.md (A2/A5):
 #   1. Privileged daemon, NO sudo: if the ah-fs-snapshots daemon is running it
 #      runs as root and can reset fskitd for us (`ah system reset-fskitd`).
 #   2. sudo escalation, method chosen by SIP status:
@@ -36,7 +36,7 @@ sip_enabled() {
   ! csrutil status 2>/dev/null | grep -qi "disabled"
 }
 
-live_agentfs_mount() {
+live_agentharborfs_mount() {
   mount 2>/dev/null | grep -q "AgentHarborFS"
 }
 
@@ -52,7 +52,7 @@ find_ah() {
   return 1
 }
 
-if live_agentfs_mount; then
+if live_agentharborfs_mount; then
   echo "⚠️  restart-fskitd: a live AgentHarborFS mount is present; refusing to" >&2
   echo "    restart fskitd (killing it would zombie the mount). Unmount first." >&2
   exit 1

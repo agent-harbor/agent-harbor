@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
+use ah_fs_snapshots_daemon::client::AgentHarborFsFuseStatusData;
 use anyhow::Result;
 // `Context::with_context` is only called from the FUSE-daemon path, which
 // itself is `#[cfg(any(target_os = "macos", target_os = "linux"))]`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use fs_snapshots_test_harness::agentfs::{self, Transport};
+use fs_snapshots_test_harness::agentharborfs::{self, Transport};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
@@ -20,7 +20,7 @@ use std::fs;
 use tracing::info;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use fs_snapshots_test_harness::agentfs::{BackstoreSpec, FuseHarness};
+use fs_snapshots_test_harness::agentharborfs::{BackstoreSpec, FuseHarness};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Verify that the AgentFS interpose shim can be located and (on macOS)
+    /// Verify that the AgentHarborFS interpose shim can be located and (on macOS)
     /// arranged for loading via DYLD_INSERT_LIBRARIES.
     ShimSmoke,
     /// Exercise the Git snapshot provider end-to-end (provider detection,
@@ -81,7 +81,7 @@ const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
 #[cfg(target_os = "linux")]
 const PRELOAD_ENV: &str = "LD_PRELOAD";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
+const ENV_INTERPOSE_PRELOADED: &str = "AGENTHARBORFS_INTERPOSE_PRELOADED";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_shim_smoke() -> Result<()> {
@@ -101,54 +101,54 @@ fn run_shim_smoke() -> Result<()> {
 fn run_provider_matrix(provider: String) -> Result<()> {
     let provider = provider.to_lowercase();
 
-    if provider == "agentfs" {
+    if provider == "agentharborfs" {
         match provider_matrix_transport() {
             Transport::Interpose => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
-                    env::set_var(agentfs::ENV_TRANSPORT, "interpose");
+                    env::set_var(agentharborfs::ENV_TRANSPORT, "interpose");
 
                     // Check if the interpose shim is already configured by the test harness.
                     // When launched from the test with the preload env var already set,
-                    // the shim is active and AGENTFS_INTERPOSE_SOCKET should be configured.
+                    // the shim is active and AGENTHARBORFS_INTERPOSE_SOCKET should be configured.
                     // In that case, skip the redundant setup to avoid creating directories
                     // outside the workspace (which would fail due to path restrictions).
-                    let already_configured = env::var("AGENTFS_INTERPOSE_SOCKET").is_ok()
+                    let already_configured = env::var("AGENTHARBORFS_INTERPOSE_SOCKET").is_ok()
                         && env::var(PRELOAD_ENV).is_ok();
 
                     if already_configured {
                         info!(
-                            socket = ?env::var("AGENTFS_INTERPOSE_SOCKET").ok(),
-                            "AgentFS interpose shim already configured by test harness, skipping driver setup"
+                            socket = ?env::var("AGENTHARBORFS_INTERPOSE_SOCKET").ok(),
+                            "AgentHarborFS interpose shim already configured by test harness, skipping driver setup"
                         );
-                        env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+                        env::set_var("AH_ENABLE_AGENTHARBORFS_PROVIDER", "1");
                     } else {
                         let shim_path = assert_interpose_shim_exists()?;
                         env::set_var(PRELOAD_ENV, &shim_path);
-                        env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+                        env::set_var("AH_ENABLE_AGENTHARBORFS_PROVIDER", "1");
                         // Create a socket directory hint for the harness to use when mounting.
-                        // IMPORTANT: We use a separate HINT env var instead of AGENTFS_INTERPOSE_SOCKET
-                        // because setting AGENTFS_INTERPOSE_SOCKET would activate the interpose shim
+                        // IMPORTANT: We use a separate HINT env var instead of AGENTHARBORFS_INTERPOSE_SOCKET
+                        // because setting AGENTHARBORFS_INTERPOSE_SOCKET would activate the interpose shim
                         // (via the preload env var) before the daemon is ready, causing broken pipe errors.
-                        // The harness will set AGENTFS_INTERPOSE_SOCKET after the daemon is confirmed ready.
-                        let socket_dir =
-                            env::temp_dir().join(format!("agentfs-driver-{}", std::process::id()));
+                        // The harness will set AGENTHARBORFS_INTERPOSE_SOCKET after the daemon is confirmed ready.
+                        let socket_dir = env::temp_dir()
+                            .join(format!("agentharborfs-driver-{}", std::process::id()));
                         fs::create_dir_all(&socket_dir)?;
-                        let socket_path = socket_dir.join("agentfs.sock");
+                        let socket_path = socket_dir.join("agentharborfs.sock");
                         let _ = fs::remove_file(&socket_path);
-                        env::set_var("AGENTFS_INTERPOSE_SOCKET_HINT", &socket_path);
-                        // Note: AGENTFS_INTERPOSE_EXE is NOT set here intentionally.
+                        env::set_var("AGENTHARBORFS_INTERPOSE_SOCKET_HINT", &socket_path);
+                        // Note: AGENTHARBORFS_INTERPOSE_EXE is NOT set here intentionally.
                         // The harness will set it after the daemon is ready. Setting it now
-                        // (combined with AGENTFS_INTERPOSE_SOCKET) would prematurely activate the shim.
-                        info!(path = %shim_path.display(), "AgentFS interpose shim configured for matrix run");
-                        info!(flag = ?env::var("AH_ENABLE_AGENTFS_PROVIDER").ok(), "AgentFS provider opt-in flag set");
-                        info!(socket_hint = %socket_path.display(), "AgentFS socket hint set (not AGENTFS_INTERPOSE_SOCKET)");
+                        // (combined with AGENTHARBORFS_INTERPOSE_SOCKET) would prematurely activate the shim.
+                        info!(path = %shim_path.display(), "AgentHarborFS interpose shim configured for matrix run");
+                        info!(flag = ?env::var("AH_ENABLE_AGENTHARBORFS_PROVIDER").ok(), "AgentHarborFS provider opt-in flag set");
+                        info!(socket_hint = %socket_path.display(), "AgentHarborFS socket hint set (not AGENTHARBORFS_INTERPOSE_SOCKET)");
                     }
                 }
 
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
-                    info!("AgentFS interpose transport unavailable on this platform");
+                    info!("AgentHarborFS interpose transport unavailable on this platform");
                     return Ok(());
                 }
             }
@@ -156,11 +156,11 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    run_agentfs_fuse_matrix()?;
+                    run_agentharborfs_fuse_matrix()?;
 
                     #[cfg(target_os = "windows")]
                     {
-                        scenarios::provider_matrix("agentfs")?;
+                        scenarios::provider_matrix("agentharborfs")?;
                     }
 
                     return Ok(());
@@ -168,7 +168,7 @@ fn run_provider_matrix(provider: String) -> Result<()> {
 
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    info!("AgentFS FUSE transport unavailable on this platform");
+                    info!("AgentHarborFS FUSE transport unavailable on this platform");
                     return Ok(());
                 }
             }
@@ -177,32 +177,32 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                 {
                     // FSKit transport doesn't use a daemon or backstore matrix.
                     // Just enable the provider and run the provider matrix directly.
-                    if !agentfs::is_fskit_extension_active() {
-                        info!("AgentFS FSKit extension not active, skipping");
+                    if !agentharborfs::is_fskit_extension_active() {
+                        info!("AgentHarborFS FSKit extension not active, skipping");
                         return Ok(());
                     }
-                    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
-                    std::env::set_var(agentfs::ENV_TRANSPORT, "fskit");
+                    std::env::set_var("AH_ENABLE_AGENTHARBORFS_PROVIDER", "1");
+                    std::env::set_var(agentharborfs::ENV_TRANSPORT, "fskit");
                     info!("Running provider matrix with FSKit transport");
                 }
 
                 #[cfg(not(target_os = "macos"))]
                 {
-                    info!("AgentFS FSKit transport unavailable on this platform");
+                    info!("AgentHarborFS FSKit transport unavailable on this platform");
                     return Ok(());
                 }
             }
             Transport::WinFsp => {
                 #[cfg(target_os = "windows")]
                 {
-                    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
-                    std::env::set_var(agentfs::ENV_TRANSPORT, "winfsp");
+                    std::env::set_var("AH_ENABLE_AGENTHARBORFS_PROVIDER", "1");
+                    std::env::set_var(agentharborfs::ENV_TRANSPORT, "winfsp");
                     info!("Running provider matrix with WinFSP transport");
                 }
 
                 #[cfg(not(target_os = "windows"))]
                 {
-                    info!("AgentFS WinFSP transport unavailable on this platform");
+                    info!("AgentHarborFS WinFSP transport unavailable on this platform");
                     return Ok(());
                 }
             }
@@ -214,8 +214,8 @@ fn run_provider_matrix(provider: String) -> Result<()> {
 
 fn provider_matrix_transport() -> Transport {
     provider_matrix_transport_from_context(
-        agentfs::requested_transport(),
-        std::env::var_os(agentfs::ENV_TRANSPORT).is_some(),
+        agentharborfs::requested_transport(),
+        std::env::var_os(agentharborfs::ENV_TRANSPORT).is_some(),
         interpose_socket_configured(),
         preload_configured(),
         interpose_preloaded_marker_configured(),
@@ -236,7 +236,7 @@ fn provider_matrix_transport_from_context(
     {
         info!(
             requested = requested.name(),
-            "preserving active AgentFS interpose context for provider matrix"
+            "preserving active AgentHarborFS interpose context for provider matrix"
         );
         Transport::Interpose
     } else {
@@ -246,7 +246,7 @@ fn provider_matrix_transport_from_context(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn interpose_socket_configured() -> bool {
-    std::env::var_os("AGENTFS_INTERPOSE_SOCKET").is_some()
+    std::env::var_os("AGENTHARBORFS_INTERPOSE_SOCKET").is_some()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -275,37 +275,40 @@ fn interpose_preloaded_marker_configured() -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn run_agentfs_fuse_matrix() -> Result<()> {
+fn run_agentharborfs_fuse_matrix() -> Result<()> {
     use tracing::error;
 
     let harness = match FuseHarness::new() {
         Ok(harness) => harness,
         Err(err) => {
-            error!("AgentFS FUSE matrix harness creation failed: {:#}", err);
-            anyhow::bail!("Failed to create AgentFS FUSE harness: {:#}", err);
+            error!(
+                "AgentHarborFS FUSE matrix harness creation failed: {:#}",
+                err
+            );
+            anyhow::bail!("Failed to create AgentHarborFS FUSE harness: {:#}", err);
         }
     };
 
     let daemon_guard = harness
         .ensure_daemon_running()
-        .with_context(|| "failed to start AgentFS FUSE daemon for provider matrix")?;
+        .with_context(|| "failed to start AgentHarborFS FUSE daemon for provider matrix")?;
     if !daemon_guard.log_path().as_os_str().is_empty() {
         info!(
             socket = %harness.socket_path().display(),
             log = %daemon_guard.log_path().display(),
-            "AgentFS FUSE daemon started for provider matrix"
+            "AgentHarborFS FUSE daemon started for provider matrix"
         );
     }
 
-    let specs = agentfs::parse_backstore_matrix();
+    let specs = agentharborfs::parse_backstore_matrix();
     if specs.is_empty() {
-        info!("No AgentFS backstores configured; skipping FUSE matrix");
+        info!("No AgentHarborFS backstores configured; skipping FUSE matrix");
         return Ok(());
     }
 
-    std::env::set_var(agentfs::ENV_TRANSPORT, "fuse");
-    // Enable the AgentFS provider (required for capability scoring on macOS).
-    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+    std::env::set_var(agentharborfs::ENV_TRANSPORT, "fuse");
+    // Enable the AgentHarborFS provider (required for capability scoring on macOS).
+    std::env::set_var("AH_ENABLE_AGENTHARBORFS_PROVIDER", "1");
     std::env::set_var(
         "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
         harness.socket_path().to_string_lossy().to_string(),
@@ -316,13 +319,13 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
     let mut any_succeeded = false;
 
     for spec in &specs {
-        std::env::set_var("AGENTFS_FUSE_BACKSTORE", spec.label());
+        std::env::set_var("AGENTHARBORFS_FUSE_BACKSTORE", spec.label());
         std::env::set_var(
-            "AGENTFS_FUSE_MOUNT_POINT",
+            "AGENTHARBORFS_FUSE_MOUNT_POINT",
             harness.mount_point().to_string_lossy().to_string(),
         );
         std::env::set_var(
-            "AGENTFS_FUSE_REPO_ROOT",
+            "AGENTHARBORFS_FUSE_REPO_ROOT",
             harness.repo_root().to_string_lossy().to_string(),
         );
 
@@ -337,12 +340,12 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
                     backstore = spec.label(),
                     error = %error_summary,
                     log_file = ?log_path,
-                    "AgentFS FUSE mount failed"
+                    "AgentHarborFS FUSE mount failed"
                 );
 
                 // Log the full error details so they're captured in test output
                 info!(
-                    "=== AgentFS FUSE mount failure for backstore '{}' ===\n{:#}\n{}=== End mount failure details ===",
+                    "=== AgentHarborFS FUSE mount failure for backstore '{}' ===\n{:#}\n{}=== End mount failure details ===",
                     spec.label(),
                     err,
                     log_path
@@ -357,7 +360,7 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
         };
         log_fuse_status(spec, &status);
 
-        scenarios::provider_matrix("agentfs")?;
+        scenarios::provider_matrix("agentharborfs")?;
         any_succeeded = true;
     }
 
@@ -365,7 +368,7 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
     if !mount_failures.is_empty() {
         use tracing::warn;
 
-        let mut summary = String::from("\n=== AgentFS FUSE Mount Failure Summary ===\n");
+        let mut summary = String::from("\n=== AgentHarborFS FUSE Mount Failure Summary ===\n");
         summary.push_str(&format!(
             "Failed to mount {} of {} backstores:\n",
             mount_failures.len(),
@@ -388,7 +391,7 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
         // If no backstore succeeded, fail the matrix run
         if !any_succeeded {
             anyhow::bail!(
-                "AgentFS FUSE matrix failed: all {} backstores failed to mount. \
+                "AgentHarborFS FUSE matrix failed: all {} backstores failed to mount. \
                  Check the log files above for details.",
                 mount_failures.len()
             );
@@ -405,7 +408,7 @@ fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std
     use std::io::Write;
 
     // Try to create log directory under target/tests
-    let log_dir = std::path::Path::new("target/tests/agentfs-fuse-failures");
+    let log_dir = std::path::Path::new("target/tests/agentharborfs-fuse-failures");
     if std::fs::create_dir_all(log_dir).is_err() {
         return None;
     }
@@ -419,7 +422,7 @@ fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std
         Err(_) => return None,
     };
 
-    let _ = writeln!(file, "AgentFS FUSE Mount Failure Log");
+    let _ = writeln!(file, "AgentHarborFS FUSE Mount Failure Log");
     let _ = writeln!(file, "==============================");
     let _ = writeln!(file, "Timestamp: {}", chrono::Utc::now().to_rfc3339());
     let _ = writeln!(file, "Backstore: {}", backstore);
@@ -429,7 +432,7 @@ fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std
     let _ = writeln!(file);
     let _ = writeln!(file, "Environment Variables:");
     for (key, value) in std::env::vars() {
-        if key.starts_with("AGENTFS") || key.starts_with("AH_") || key.contains("FUSE") {
+        if key.starts_with("AGENTHARBORFS") || key.starts_with("AH_") || key.contains("FUSE") {
             let _ = writeln!(file, "  {}={}", key, value);
         }
     }
@@ -438,7 +441,7 @@ fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn log_fuse_status(backstore: &BackstoreSpec, status: &AgentfsFuseStatusData) {
+fn log_fuse_status(backstore: &BackstoreSpec, status: &AgentHarborFsFuseStatusData) {
     let mount_point = String::from_utf8_lossy(&status.mount_point);
     let log_path = String::from_utf8_lossy(&status.log_path);
     let runtime_dir = String::from_utf8_lossy(&status.runtime_dir);
@@ -455,14 +458,14 @@ fn log_fuse_status(backstore: &BackstoreSpec, status: &AgentfsFuseStatusData) {
         mount_point = %mount_point,
         log_path = %log_path,
         runtime_dir = %runtime_dir,
-        "AgentFS FUSE status ready"
+        "AgentHarborFS FUSE status ready"
     );
 
     if let Some(err) = last_error {
         info!(
             backstore = backstore.label(),
             last_error = err,
-            "AgentFS daemon reported last_error"
+            "AgentHarborFS daemon reported last_error"
         );
     }
 }

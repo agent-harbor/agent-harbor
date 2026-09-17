@@ -33,7 +33,7 @@ pub enum MmapExecPolicy {
 /// Configuration for launching a process in a macOS sandbox
 #[derive(Debug, Clone)]
 pub struct LauncherConfig {
-    /// Path to use as the new root (already bound to AgentFS mount)
+    /// Path to use as the new root (already bound to AgentHarborFS mount)
     pub root: Option<String>,
     /// Working directory inside the new root
     pub workdir: Option<String>,
@@ -166,7 +166,7 @@ impl LauncherConfig {
 /// It does not return on success (the process is replaced via exec).
 #[cfg(target_os = "macos")]
 pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
-    // Optional chroot into AgentFS view
+    // Optional chroot into AgentHarborFS view
     if let Some(root) = config.root.as_deref() {
         let c = CString::new(root)?;
         let rc = unsafe { chroot(c.as_ptr()) };

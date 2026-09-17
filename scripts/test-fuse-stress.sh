@@ -38,8 +38,8 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 if [[ "$TARGET_ROOT" != /* ]]; then
   TARGET_ROOT="$REPO_ROOT/$TARGET_ROOT"
 fi
-FUSE_HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$TARGET_ROOT/release/agentfs-fuse-host}"
-STRESS_BIN="${AGENTFS_FUSE_STRESS_BIN:-$TARGET_ROOT/$STRESS_PROFILE/agentfs-fuse-stress}"
+FUSE_HOST_BIN="${AGENTHARBORFS_FUSE_HOST_BIN:-$TARGET_ROOT/release/agentharborfs-fuse-host}"
+STRESS_BIN="${AGENTHARBORFS_FUSE_STRESS_BIN:-$TARGET_ROOT/$STRESS_PROFILE/agentharborfs-fuse-stress}"
 
 FUSE_HOST_PID=""
 FUSE_HOST_START_TIME=""
@@ -223,9 +223,9 @@ validate_configuration() {
   ((PROCESS_OPEN_ATTEMPTS > PROCESS_NOFILE_LIMIT)) ||
     die "process descriptor attempts must exceed the reduced process limit"
   ((FS_OPEN_ATTEMPTS > FS_HANDLE_LIMIT)) ||
-    die "filesystem handle attempts must exceed AgentFS's configured limit"
+    die "filesystem handle attempts must exceed AgentHarborFS's configured limit"
   ((MEMORY_WRITE_ATTEMPTS > MEMORY_CAPACITY_BYTES)) ||
-    die "memory write attempts must exceed AgentFS's configured capacity"
+    die "memory write attempts must exceed AgentHarborFS's configured capacity"
   if [[ -e "$MOUNTPOINT" || -L "$MOUNTPOINT" ]]; then
     die "refusing to use pre-existing mount path $MOUNTPOINT"
   fi
@@ -386,14 +386,14 @@ run_fault_phase() {
   local phase_dir="$RUN_DIR/fault"
   mkdir -p "$phase_dir"
   log "T7.2: verifying injected storage failures and FUSE errno mapping"
-  (cd "$REPO_ROOT" && just test-rust-package-focused agentfs-core \
+  (cd "$REPO_ROOT" && just test-rust-package-focused agentharborfs-core \
     storage_faults_propagate_from_all_write_preparation_paths) \
     >"$phase_dir/core-storage-faults.log" 2>&1
   append_fault_result \
     "t7.2.core_storage_faults" \
     "storage_faults_propagate_from_all_write_preparation_paths" \
     "$phase_dir/core-storage-faults.log"
-  (cd "$REPO_ROOT" && just test-rust-package-focused agentfs-fuse-host \
+  (cd "$REPO_ROOT" && just test-rust-package-focused agentharborfs-fuse-host \
     --features fuse storage_and_handle_errors_use_posix_errnos) \
     >"$phase_dir/fuse-errno-propagation.log" 2>&1
   append_fault_result \
@@ -412,7 +412,7 @@ run_concurrency_phase() {
   for ((index = 0; index < STRESS_PROCESSES; index += 1)); do
     "$STRESS_BIN" run \
       --mount "$MOUNTPOINT" \
-      --workdir ".agentfs-stress/concurrency/process-$index" \
+      --workdir ".agentharborfs-stress/concurrency/process-$index" \
       --threads "$STRESS_THREADS_PER_PROCESS" \
       --duration-sec "$STRESS_DURATION" \
       --max-files "$files_per_process" \
@@ -491,7 +491,7 @@ run_resource_scenario() {
   local report_json="$phase_dir/report.json"
   local command=("$STRESS_BIN" resource
     --mount "$MOUNTPOINT"
-    --workdir ".agentfs-stress/resource/$mode"
+    --workdir ".agentharborfs-stress/resource/$mode"
     --mode "$mode"
     --max-open-files "$max_open"
     --max-write-bytes "$max_write"
@@ -526,9 +526,9 @@ if expected_mode == "process_fd_exhaust":
         raise SystemExit("process descriptor scenario was not bounded by its RLIMIT")
 elif expected_mode == "fs_handle_limit":
     if not 0 < report["opened_files"] <= int(fs_limit):
-        raise SystemExit("filesystem handle scenario exceeded its configured AgentFS limit")
+        raise SystemExit("filesystem handle scenario exceeded its configured AgentHarborFS limit")
     if report["nofile_soft_limit"] < report["max_open_files"] + 128:
-        raise SystemExit("client RLIMIT masked AgentFS handle exhaustion")
+        raise SystemExit("client RLIMIT masked AgentHarborFS handle exhaustion")
 else:
     if not 0 < report["bytes_written"] < report["max_write_bytes"]:
         raise SystemExit("memory capacity scenario did not make bounded write progress")
@@ -567,7 +567,7 @@ run_resource_phase() {
     fs_nofile_limit="$current_limit"
   fi
   ((fs_nofile_limit >= FS_OPEN_ATTEMPTS + 128)) ||
-    die "RLIMIT_NOFILE $fs_nofile_limit is too small to prove AgentFS handle exhaustion"
+    die "RLIMIT_NOFILE $fs_nofile_limit is too small to prove AgentHarborFS handle exhaustion"
   run_resource_scenario process_fd_exhaust "$PROCESS_NOFILE_LIMIT" "$PROCESS_OPEN_ATTEMPTS" 1
   run_resource_scenario fs_handle_limit "$fs_nofile_limit" "$FS_OPEN_ATTEMPTS" 1
 
@@ -593,7 +593,7 @@ run_crash_phase() {
   log "T7.4: killing the exact owned host pid $killed_pid and checking restart invariants"
   "$STRESS_BIN" crash \
     --mount "$MOUNTPOINT" \
-    --workdir ".agentfs-stress/crash" \
+    --workdir ".agentharborfs-stress/crash" \
     --files "$CRASH_FILES" \
     --file-size-kib "$CRASH_FILE_SIZE_KIB" \
     --seed "$CRASH_SEED" \
@@ -613,8 +613,8 @@ run_crash_phase() {
   wait_for_mount_state unmounted 100 || die "killed host did not auto-unmount its owned mount"
 
   start_owned_host "$FUSE_CONFIG"
-  if [[ -d "$MOUNTPOINT/.agentfs-stress/crash" ]]; then
-    "$STRESS_BIN" fingerprint --path "$MOUNTPOINT/.agentfs-stress/crash" >"$post_json"
+  if [[ -d "$MOUNTPOINT/.agentharborfs-stress/crash" ]]; then
+    "$STRESS_BIN" fingerprint --path "$MOUNTPOINT/.agentharborfs-stress/crash" >"$post_json"
   else
     python3 - "$post_json" <<'PY'
 import json
@@ -629,7 +629,7 @@ PY
   fi
   "$STRESS_BIN" run \
     --mount "$MOUNTPOINT" \
-    --workdir ".agentfs-stress/post-crash-probe" \
+    --workdir ".agentharborfs-stress/post-crash-probe" \
     --threads 2 \
     --duration-sec 2 \
     --max-files 32 \
@@ -654,7 +654,7 @@ before = pre["fingerprint"]
 if post.get("digest") == before.get("digest") and post.get("file_count") == before.get("file_count"):
     recovery = "preserved"
 elif post.get("file_count") == 0 and (post.get("missing") or post.get("directory_count") == 0):
-    # AgentFS currently keeps namespace metadata in memory even with HostFs
+    # AgentHarborFS currently keeps namespace metadata in memory even with HostFs
     # content storage. A complete reset is permitted by T7.4; partial or
     # content-altered recovery is not.
     recovery = "clean_state_reset"

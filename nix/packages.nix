@@ -74,7 +74,26 @@
         "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
-        "sqlx-core-0.8.0" = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=";
+        "sqlx-core-0.8.0" = "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=";
+      };
+
+      # Keep all workspace Rust packages on the same registry and git-source
+      # policy. In particular, crates.io archives come from its static CDN
+      # instead of the rate-limited API endpoint.
+      workspaceCargoLock = import ./workspace-cargo-lock.nix {
+        lockFile = ../Cargo.lock;
+        outputHashes = gitDepHashes;
+      };
+
+      workspaceRustPlatform = import ./workspace-rust-platform.nix {
+        inherit lib;
+        inherit (pkgs) rustPlatform fetchurl;
+      };
+
+      workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
+        inherit lib;
+        inherit (pkgs.pkgsStatic) rustPlatform;
+        inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
       };
 
       # nixpkgs renamed this package from `claude-code-acp` to
@@ -112,12 +131,19 @@
         # ../rust-toolchain.toml
         ../clippy.toml
         ../rustfmt.toml
+        ../nix/sway-headless.conf
         ../src
         ../assets
         ../resources
+        # ah-lib-loader's rust-embed fallback is part of the CLI runtime
+        # contract. Release source filtering must not silently compile it out.
+        ../ah-lib
         ../specs
         ../vendor/agent-client-protocol-schema
         ../ide-plugins/vscode/package.json
+        # ah-cli's server installer embeds this launchd unit at compile time.
+        # Select the file, not the entire packaging tree.
+        ../packaging/macos/com.agent-harbor.server.plist
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -215,7 +241,7 @@
           gitMinimal
         ];
         meta = with pkgs.lib; {
-          description = "Non-SIP toolchain for AgentFS sandbox (bash/coreutils/findutils/grep/sed/tar/git)";
+          description = "Non-SIP toolchain for AgentHarborFS sandbox (bash/coreutils/findutils/grep/sed/tar/git)";
           license = licenses.gpl3Plus;
         };
       };
@@ -417,14 +443,11 @@
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
       # portable distributions where the sandbox-tools path is not known at build time.
-      ah-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+      ah-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
           # Nix source has no .git directory, but providing git lets the build
@@ -460,14 +483,11 @@
       # Build the ah binary from the workspace (wrapped with sandbox-tools path)
       # This version includes a wrapper script that sets AH_SANDBOX_TOOLS_DIR
       # for the default Nix-based installation.
-      ah-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-cli";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # rookie 0.5.6 runs `git rev-parse --short HEAD` in build.rs. The
           # Nix source has no .git directory, but providing git lets the build
@@ -531,14 +551,11 @@
       };
 
       # Build the ah-fs-snapshot-daemon binary from the workspace
-      ah-fs-snapshot-daemon-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-fs-snapshot-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "agent-harbor-daemon";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -558,20 +575,17 @@
         };
       };
 
-      # SC31: Build the agentfs-daemon binary from the workspace.
-      # This is the in-VM AgentFS control-plane daemon (companion to
-      # `agentfs-fuse-binary`); each Layer-2 base image bakes it in so the
-      # in-VM agent process can be launched under an AgentFS branch with
+      # SC31: Build the agentharborfs-daemon binary from the workspace.
+      # This is the in-VM AgentHarborFS control-plane daemon (companion to
+      # `agentharborfs-fuse-binary`); each Layer-2 base image bakes it in so the
+      # in-VM agent process can be launched under an AgentHarborFS branch with
       # copy-on-write isolation + snapshot triggering driven by the
       # SC17 command-trace shim.
-      agentfs-daemon-binary = pkgs.rustPlatform.buildRustPackage rec {
-        pname = "agentfs-daemon";
+      agentharborfs-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
+        pname = "agentharborfs-daemon";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -580,30 +594,27 @@
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
           "--package"
-          "agentfs-daemon"
+          "agentharborfs-daemon"
           "--bin"
-          "agentfs-daemon"
+          "agentharborfs-daemon"
         ];
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
-          description = "AgentFS control-plane daemon (in-VM and host)";
+          description = "AgentHarborFS control-plane daemon (in-VM and host)";
           license = licenses.agpl3Only;
-          mainProgram = "agentfs-daemon";
+          mainProgram = "agentharborfs-daemon";
         };
       };
 
-      # SC31: build the AgentFS interpose preload shim as an installable
+      # SC31: build the AgentHarborFS interpose preload shim as an installable
       # shared library. VM/devcontainer images install it at
-      # /usr/local/lib/libagentfs_interpose_shim.so; Nix packages expose the
+      # /usr/local/lib/libagentharborfs_interpose_shim.so; Nix packages expose the
       # same file under $out/lib for the CLI's package-relative lookup.
-      agentfs-interpose-shim-binary = pkgs.rustPlatform.buildRustPackage rec {
-        pname = "agentfs-interpose-shim";
+      agentharborfs-interpose-shim-binary = workspaceRustPlatform.buildRustPackage rec {
+        pname = "agentharborfs-interpose-shim";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -612,20 +623,20 @@
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
           "--package"
-          "agentfs-interpose-shim"
+          "agentharborfs-interpose-shim"
         ];
         doCheck = false; # Skip tests for faster builds
         postInstall = ''
           mkdir -p "$out/lib"
-          shim="$(find target -type f \( -name 'libagentfs_interpose_shim.so' -o -name 'libagentfs_interpose_shim.dylib' -o -name 'agentfs_interpose_shim.dll' \) | head -n1)"
+          shim="$(find target -type f \( -name 'libagentharborfs_interpose_shim.so' -o -name 'libagentharborfs_interpose_shim.dylib' -o -name 'agentharborfs_interpose_shim.dll' \) | head -n1)"
           if [ -z "$shim" ]; then
-            echo "agentfs-interpose-shim shared library not found after cargo build" >&2
+            echo "agentharborfs-interpose-shim shared library not found after cargo build" >&2
             exit 1
           fi
           install -m 0644 "$shim" "$out/lib/$(basename "$shim")"
         '';
         meta = with pkgs.lib; {
-          description = "AgentFS interpose preload shim";
+          description = "AgentHarborFS interpose preload shim";
           license = licenses.agpl3Only;
         };
       };
@@ -633,33 +644,33 @@
       # Native Linux packages cannot ship a shared library with a Nix RPATH:
       # the shim is loaded by arbitrary target-system processes through
       # LD_PRELOAD, so it must resolve only target-system libraries.
-      agentfs-interpose-shim-portable =
-        pkgs.runCommand "agentfs-interpose-shim-portable"
+      agentharborfs-interpose-shim-portable =
+        pkgs.runCommand "agentharborfs-interpose-shim-portable"
           {
             nativeBuildInputs = [ pkgs.patchelf ];
           }
           ''
             mkdir -p "$out/lib"
-            shim="$(find ${agentfs-interpose-shim-binary}/lib -maxdepth 1 -type f -name 'libagentfs_interpose_shim.so' | head -n1)"
+            shim="$(find ${agentharborfs-interpose-shim-binary}/lib -maxdepth 1 -type f -name 'libagentharborfs_interpose_shim.so' | head -n1)"
             if [ -z "$shim" ]; then
-              echo "agentfs-interpose-shim shared library not found in ${agentfs-interpose-shim-binary}/lib" >&2
+              echo "agentharborfs-interpose-shim shared library not found in ${agentharborfs-interpose-shim-binary}/lib" >&2
               exit 1
             fi
-            cp "$shim" "$out/lib/libagentfs_interpose_shim.so"
-            chmod +w "$out/lib/libagentfs_interpose_shim.so"
-            patchelf --remove-rpath "$out/lib/libagentfs_interpose_shim.so" || true
-            if patchelf --print-rpath "$out/lib/libagentfs_interpose_shim.so" | grep -q /nix/store; then
-              echo "agentfs-interpose-shim still has a Nix store RPATH" >&2
+            cp "$shim" "$out/lib/libagentharborfs_interpose_shim.so"
+            chmod +w "$out/lib/libagentharborfs_interpose_shim.so"
+            patchelf --remove-rpath "$out/lib/libagentharborfs_interpose_shim.so" || true
+            if patchelf --print-rpath "$out/lib/libagentharborfs_interpose_shim.so" | grep -q /nix/store; then
+              echo "agentharborfs-interpose-shim still has a Nix store RPATH" >&2
               exit 1
             fi
-            chmod -w "$out/lib/libagentfs_interpose_shim.so"
+            chmod -w "$out/lib/libagentharborfs_interpose_shim.so"
           '';
 
       # ==========================================================================
       # M13: Linux Package Split (updated by M2: CLI/GUI merge)
       # ==========================================================================
       # These packages enable modular installation of Agent Harbor components:
-      # - agent-harbor-fs: FUSE filesystem host (agentfs-fuse binary)
+      # - agent-harbor-fs: FUSE filesystem host (agentharborfs-fuse binary)
       # - agent-harbor: Unified package (CLI + Electron + fs + daemon + ah-lib)
       #
       # M2: agent-harbor-cli and agent-harbor-gui have been merged into
@@ -672,16 +683,13 @@
       #   agent-harbor -> agent-harbor-fs -> fuse3
       # ==========================================================================
 
-      # Build the agentfs-fuse binary from the workspace (Linux-only)
+      # Build the agentharborfs-fuse binary from the workspace (Linux-only)
       # This is the standalone FUSE filesystem host for mounting agent workspaces.
-      agentfs-fuse-binary = pkgs.rustPlatform.buildRustPackage rec {
-        pname = "agentfs-fuse";
+      agentharborfs-fuse-binary = workspaceRustPlatform.buildRustPackage rec {
+        pname = "agentharborfs-fuse";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -690,15 +698,15 @@
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
           "--package"
-          "agentfs-fuse"
+          "agentharborfs-fuse"
           "--bin"
-          "agentfs-fuse"
+          "agentharborfs-fuse"
         ];
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
-          description = "AgentFS FUSE filesystem host for mounting agent workspaces";
+          description = "AgentHarborFS FUSE filesystem host for mounting agent workspaces";
           license = licenses.agpl3Only;
-          mainProgram = "agentfs-fuse";
+          mainProgram = "agentharborfs-fuse";
           # Only available on Linux (FUSE) and potentially macOS (macFUSE)
           platforms = platforms.linux ++ platforms.darwin;
         };
@@ -714,29 +722,29 @@
       # 3. The .deb/.rpm bundlers can detect and declare the system package dependency
       agent-harbor-fs = pkgs.symlinkJoin {
         name = "agent-harbor-fs";
-        # SC31: bundle the in-VM AgentFS control-plane daemon
+        # SC31: bundle the in-VM AgentHarborFS control-plane daemon
         # alongside the FUSE host so a single `apt install
         # agent-harbor-fs` (or Nix `agent-harbor-fs` derivation)
         # provides everything the in-VM image needs to mount and
-        # serve AgentFS branches.
+        # serve AgentHarborFS branches.
         paths = [
-          agentfs-fuse-binary
-          agentfs-daemon-binary
-          agentfs-interpose-shim-binary
+          agentharborfs-fuse-binary
+          agentharborfs-daemon-binary
+          agentharborfs-interpose-shim-binary
         ];
         # Note: symlinkJoin doesn't natively support propagatedBuildInputs,
         # but we can add it via passthru for introspection by packaging tools.
         # The actual fuse3 library is a runtime dependency that must be present
-        # on the system for agentfs-fuse to function.
+        # on the system for agentharborfs-fuse to function.
         passthru = {
           # Runtime dependencies that must be present for the package to function.
           # fuse3 provides libfuse3 and the fusermount3 helper binary.
           runtimeDependencies = [ pkgs.fuse3 ];
         };
         meta = with pkgs.lib; {
-          description = "Agent Harbor FUSE filesystem host + AgentFS daemon";
+          description = "Agent Harbor FUSE filesystem host + AgentHarborFS daemon";
           license = licenses.agpl3Only;
-          mainProgram = "agentfs-fuse";
+          mainProgram = "agentharborfs-fuse";
         };
       };
 
@@ -748,7 +756,7 @@
         paths = [
           ah-binary
           ah-fs-snapshot-daemon-binary
-          agentfs-interpose-shim-binary
+          agentharborfs-interpose-shim-binary
           sandbox-tools
           # M20: AI tools moved to agent-harbor-ai-tools package
         ];
@@ -833,7 +841,7 @@
       # and Playwright, making the CLI-only package insufficient.
       #
       # Components included:
-      # - agentfs-fuse (from agent-harbor-fs)
+      # - agentharborfs-fuse (from agent-harbor-fs)
       # - ah, ah-fs-snapshots-daemon, llm-api-proxy (from agent-harbor-cli)
       # - sandbox-tools (bundled toolchain for sandbox environments)
       # - AI coding agents (from agent-harbor-ai-tools) - M20
@@ -964,14 +972,11 @@
       # This is the follower daemon for multi-OS fleet testing
       # We wrap it with patchelf to make it use the system dynamic linker
       # so it can run in Ubuntu VMs without Nix store dependencies
-      ah-followerd-binary-unwrapped = pkgs.rustPlatform.buildRustPackage rec {
+      ah-followerd-binary-unwrapped = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-followerd";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1016,17 +1021,17 @@
             chmod -w $out/bin/ah-followerd
           '';
 
-      # Portable agentfs-fuse binary for non-Nix Linux systems
+      # Portable agentharborfs-fuse binary for non-Nix Linux systems
       # This patches the binary to use the standard system dynamic linker (/lib64/ld-linux-x86-64.so.2)
       # and removes Nix store rpath references, allowing it to run on any x86_64 Linux distribution
       # (e.g., Ubuntu, Debian, Fedora) without requiring the Nix store.
       #
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       # Note: FUSE binaries still require libfuse3 to be installed on the target system.
-      agentfs-fuse-portable = pkgs.runCommand "agentfs-fuse-portable" { } ''
+      agentharborfs-fuse-portable = pkgs.runCommand "agentharborfs-fuse-portable" { } ''
         mkdir -p $out/bin
         # Use the musl static build - fully self-contained, no glibc dependency
-        cp ${agentfs-fuse-musl}/bin/agentfs-fuse $out/bin/agentfs-fuse
+        cp ${agentharborfs-fuse-musl}/bin/agentharborfs-fuse $out/bin/agentharborfs-fuse
       '';
 
       # Portable ah CLI binary for non-Nix Linux systems
@@ -1046,25 +1051,25 @@
         cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
       '';
 
-      # Portable agentfs-daemon for native Linux packages and SC27 Ubuntu
+      # Portable agentharborfs-daemon for native Linux packages and SC27 Ubuntu
       # base images. The daemon has no Nix-only runtime dependencies; strip
       # the RPATH and point the ELF interpreter at the standard glibc loader.
-      agentfs-daemon-portable =
-        pkgs.runCommand "agentfs-daemon-portable"
+      agentharborfs-daemon-portable =
+        pkgs.runCommand "agentharborfs-daemon-portable"
           {
             nativeBuildInputs = [ pkgs.patchelf ];
           }
           ''
             mkdir -p "$out/bin"
-            cp ${agentfs-daemon-binary}/bin/agentfs-daemon "$out/bin/agentfs-daemon"
-            chmod +w "$out/bin/agentfs-daemon"
-            patchelf --set-interpreter ${portableLinuxDynamicLinker} "$out/bin/agentfs-daemon"
-            patchelf --remove-rpath "$out/bin/agentfs-daemon" || true
-            if patchelf --print-rpath "$out/bin/agentfs-daemon" | grep -q /nix/store; then
-              echo "agentfs-daemon still has a Nix store RPATH" >&2
+            cp ${agentharborfs-daemon-binary}/bin/agentharborfs-daemon "$out/bin/agentharborfs-daemon"
+            chmod +w "$out/bin/agentharborfs-daemon"
+            patchelf --set-interpreter ${portableLinuxDynamicLinker} "$out/bin/agentharborfs-daemon"
+            patchelf --remove-rpath "$out/bin/agentharborfs-daemon" || true
+            if patchelf --print-rpath "$out/bin/agentharborfs-daemon" | grep -q /nix/store; then
+              echo "agentharborfs-daemon still has a Nix store RPATH" >&2
               exit 1
             fi
-            chmod -w "$out/bin/agentfs-daemon"
+            chmod -w "$out/bin/agentharborfs-daemon"
           '';
 
       # Portable llm-api-proxy binary for non-Nix Linux systems
@@ -1274,25 +1279,22 @@
       # x86_64-unknown-linux-musl target.
       # ==========================================================================
 
-      # Musl-based static agentfs-fuse binary
+      # Musl-based static agentharborfs-fuse binary
       # Note: Uses pkgsStatic for static linking but libfuse3 is dynamically linked
       # because FUSE requires runtime kernel interaction.
-      agentfs-fuse-musl =
+      agentharborfs-fuse-musl =
         let
           # pkgsStatic provides static musl libraries
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
-          pname = "agentfs-fuse-musl";
+        workspaceStaticRustPlatform.buildRustPackage rec {
+          pname = "agentharborfs-fuse-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
-            "agentfs-fuse"
+            "agentharborfs-fuse"
           ];
           doCheck = false;
 
@@ -1312,7 +1314,7 @@
           PKG_CONFIG_ALL_STATIC = "1";
 
           meta = with pkgs.lib; {
-            description = "AgentFS FUSE filesystem host (musl static build)";
+            description = "AgentHarborFS FUSE filesystem host (musl static build)";
             license = licenses.agpl3Only;
             platforms = [ "x86_64-linux" ];
           };
@@ -1326,14 +1328,11 @@
           # pkgsStatic provides fully static linking with musl
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "ah-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-cli"
@@ -1390,14 +1389,11 @@
 
       # Build ah-rest-server binary from the workspace
       # This is the REST API server for agent-harbor with multi-tenant support
-      ah-rest-server-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-rest-server-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-rest-server";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1430,14 +1426,11 @@
       # Dedicated one-shot hosted migrator and credential-file preflight. This
       # package is separate from the serving binary so a systemd unit can receive
       # the owner credential without adding it to the serving process boundary.
-      ah-migrate-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-migrate-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-migrate";
         version = "0.1.0";
         src = ahMigrateWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1469,14 +1462,11 @@
       # overlaid into the generated product workspace at
       # platform/crates/ah-platform-access-point. This is the production hosted
       # plane entry point; ah-rest-server remains the OSS/readiness harness.
-      ah-platform-access-point-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-platform-access-point-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-platform-access-point";
         version = "0.0.1";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1505,14 +1495,11 @@
       # This is the Admin Dashboard Backend API for managing tenants, quotas,
       # API keys, usage statistics, and audit logs in multi-tenant deployments.
       # ==========================================================================
-      ah-admin-api-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-admin-api-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-admin-api";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1542,14 +1529,11 @@
       # 4100), BILLING_DATABASE_URL, STRIPE_SECRET_KEY, STRIPE_API_URL, and
       # STRIPE_WEBHOOK_SECRET from the environment.
       # ==========================================================================
-      ah-billing-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-billing-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-billing";
         version = "0.0.1";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1575,14 +1559,11 @@
       # real M5 stores against a shared Postgres so the
       # `nixos_test_sharded_two_replicas_failover` VM test can assert two
       # replicas + shared Postgres behind a balancer with owner-kill failover.
-      ah-m5-failover-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m5-failover-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m5-failover-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
           pkgs.openssl
@@ -1608,14 +1589,11 @@
       # deterministic faults (kill -9, nftables partition, DB failover/PITR,
       # clock-step, connection-budget saturation, rolling mixed-schema upgrade)
       # and assert each M8 gate's real property end to end.
-      ah-m8-faults-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m8-faults-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m8-faults-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [ pkgs.pkg-config ];
         # The harness depends on the full `ah-cli` (real operations worker +
         # reconciler), which transitively pulls onnxruntime + alsa — so mirror
@@ -1654,14 +1632,11 @@
       # It depends on the full `ah-cli` (real command-dispatch worker) and on
       # `ah-platform-api` (the hosted-cell boot path), so it mirrors the M8
       # harness's system deps (onnxruntime + alsa via ah-cli).
-      ah-m0-hosted-cell-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m0-hosted-cell-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m0-hosted-cell-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # ah-cli pulls in rookie, whose build.rs shells out to git.
           pkgs.gitMinimal
@@ -1704,14 +1679,11 @@
       # hosted-cell boot path + admin plane) + `ah-billing` (the projection /
       # entitlement guards), so it mirrors the M0/M8 harness system deps
       # (onnxruntime + alsa via ah-cli).
-      ah-m16-redteam-check-binary = pkgs.rustPlatform.buildRustPackage rec {
+      ah-m16-redteam-check-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-m16-redteam-check";
         version = "0.1.0";
         src = rustWorkspaceSource;
-        cargoLock = {
-          lockFile = ../Cargo.lock;
-          outputHashes = gitDepHashes;
-        };
+        cargoLock = workspaceCargoLock;
         nativeBuildInputs = [
           # ah-cli pulls in rookie, whose build.rs shells out to git.
           pkgs.gitMinimal
@@ -1749,14 +1721,11 @@
         let
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "ah-fs-snapshots-daemon-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-fs-snapshots-daemon"
@@ -1795,14 +1764,11 @@
         let
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "ah-remote-session-daemon-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "ah-remote-session-daemon"
@@ -1838,14 +1804,11 @@
         let
           staticPkgs = pkgs.pkgsStatic;
         in
-        staticPkgs.rustPlatform.buildRustPackage rec {
+        workspaceStaticRustPlatform.buildRustPackage rec {
           pname = "llm-api-proxy-musl";
           version = "0.1.0";
           src = rustWorkspaceSource;
-          cargoLock = {
-            lockFile = ../Cargo.lock;
-            outputHashes = gitDepHashes;
-          };
+          cargoLock = workspaceCargoLock;
           cargoBuildFlags = [
             "-p"
             "llm-api-proxy"
@@ -1899,6 +1862,11 @@
           name = "ghcr.io/agent-harbor/agent-harbor";
           tag = "latest";
 
+          extraCommands = ''
+            mkdir -m 1777 -p tmp
+            chmod 1777 tmp
+          '';
+
           copyToRoot = pkgs.buildEnv {
             name = "image-root";
             paths = [
@@ -1928,6 +1896,7 @@
             };
             Env = [
               "PATH=/bin"
+              "AH_LIB_DIR=/usr/share/agent-harbor/ah-lib"
               # Standard location for the CA bundle provided by pkgs.cacert
               "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
             ];
@@ -1947,6 +1916,11 @@
       docker-image-admin-api = pkgs.dockerTools.buildImage {
         name = "ghcr.io/agent-harbor/ah-admin-api";
         tag = "latest";
+
+        extraCommands = ''
+          mkdir -m 1777 -p tmp
+          chmod 1777 tmp
+        '';
 
         copyToRoot = pkgs.buildEnv {
           name = "admin-api-image-root";
@@ -1986,13 +1960,13 @@
         # in `nix/sc28-devcontainer-images.nix`. Same anti-recursion
         # rationale as `ah-followerd` above.
         ah-binary = ah-binary;
-        # SC31: surface the in-VM AgentFS daemon for the same image so
-        # the entrypoint shim can `command -v agentfs-daemon` and fork
+        # SC31: surface the in-VM AgentHarborFS daemon for the same image so
+        # the entrypoint shim can `command -v agentharborfs-daemon` and fork
         # it into the background at container start.
-        agentfs-daemon-binary = agentfs-daemon-binary;
-        agentfs-interpose-shim-binary = agentfs-interpose-shim-binary;
-        agentfs-interpose-shim-portable = agentfs-interpose-shim-portable;
-        agentfs-daemon-portable = agentfs-daemon-portable;
+        agentharborfs-daemon-binary = agentharborfs-daemon-binary;
+        agentharborfs-interpose-shim-binary = agentharborfs-interpose-shim-binary;
+        agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
+        agentharborfs-daemon-portable = agentharborfs-daemon-portable;
       };
 
       checks = {
@@ -2009,6 +1983,191 @@
         webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
+        agent-harbor-ah-lib-runtime =
+          pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
+            {
+              nativeBuildInputs = [ pkgs.gitMinimal ];
+            }
+            ''
+              set -eu
+
+              test_root="$(mktemp -d "$TMPDIR/agent-harbor-ah-lib-runtime.XXXXXX")"
+              runtime_root="$test_root/runtime"
+              explicit_root="$test_root/explicit-ah-lib"
+              overlay_root="$test_root/overlay"
+              repo_root="$test_root/repo"
+              state_root="$test_root/state"
+              default_log="$test_root/default-package.log"
+              runtime_log="$test_root/runtime-overlay.log"
+              activated_log="$test_root/activated-runtime.log"
+              explicit_cli_log="$test_root/explicit-cli-base.log"
+              explicit_config_log="$test_root/explicit-config-base.log"
+              corrupt_log="$test_root/corrupt-ah-lib-dir.log"
+              corrupt_root="$test_root/missing-ah-lib"
+              config_file="$test_root/explicit-ah-lib.toml"
+
+              fail_with_log() {
+                failed_log="$1"
+                size="$(wc -c < "$failed_log" 2>/dev/null || printf 0)"
+                printf 'agent-harbor ah-lib runtime check failed; full log: %s (%s bytes)\n' "$failed_log" "$size" >&2
+                exit 1
+              }
+
+              mkdir -p \
+                "$runtime_root/share/agent-harbor" \
+                "$overlay_root/review-agents/fragments" \
+                "$repo_root" \
+                "$state_root/home" \
+                "$state_root/config" \
+                "$state_root/state"
+              cp -r ${../ah-lib} "$runtime_root/share/agent-harbor/ah-lib"
+              cp -r ${../ah-lib} "$explicit_root"
+              chmod -R u+w "$runtime_root" "$explicit_root"
+              printf '\nPACKAGED_RUNTIME_HARNESS_SENTINEL\n' >> \
+                "$runtime_root/share/agent-harbor/ah-lib/review-agents/Shared-Review-Harness.md"
+              printf '\nEXPLICIT_BASE_HARNESS_SENTINEL\n' >> \
+                "$explicit_root/review-agents/Shared-Review-Harness.md"
+              printf 'PROJECT_OVERLAY_SENTINEL\n' > \
+                "$overlay_root/review-agents/fragments/Project-Instructions.md"
+              printf '[ah-lib]\npath = "%s"\n' "$explicit_root" > "$config_file"
+              printf 'tracked review fixture\n' > "$repo_root/README.md"
+              git -C "$repo_root" init -q
+              git -C "$repo_root" add README.md
+
+              # Reproduce the production invocation through the actual package
+              # wrapper before exercising activation-root and override cases.
+              unset AH_LIB_DIR AH_LIB_DIR_PACKAGE_DEFAULT AH_RUNTIME_ROOT
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/default-output"
+              ) >"$default_log" 2>&1; then
+                fail_with_log "$default_log"
+              fi
+              grep -Fq 'Defensive security work only' "$default_log" || fail_with_log "$default_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$default_log" || fail_with_log "$default_log"
+
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/runtime-output"
+              ) >"$runtime_log" 2>&1; then
+                fail_with_log "$runtime_log"
+              fi
+              grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$runtime_log" || fail_with_log "$runtime_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$runtime_log" || fail_with_log "$runtime_log"
+
+              # A successor wrapper inherits the previous wrapper's defaulted
+              # AH_LIB_DIR. It must move that generated default with the newly
+              # selected runtime instead of pinning prompts to the old package.
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                AH_LIB_DIR="${agent-harbor}/share/agent-harbor/ah-lib" \
+                AH_LIB_DIR_PACKAGE_DEFAULT="${agent-harbor}/share/agent-harbor/ah-lib" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/activated-output"
+              ) >"$activated_log" 2>&1; then
+                fail_with_log "$activated_log"
+              fi
+              grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$activated_log" || \
+                fail_with_log "$activated_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$activated_log" || fail_with_log "$activated_log"
+
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib "$explicit_root" \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/explicit-output"
+              ) >"$explicit_cli_log" 2>&1; then
+                fail_with_log "$explicit_cli_log"
+              fi
+              grep -Fq EXPLICIT_BASE_HARNESS_SENTINEL "$explicit_cli_log" || \
+                fail_with_log "$explicit_cli_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$explicit_cli_log" || \
+                fail_with_log "$explicit_cli_log"
+              if grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$explicit_cli_log"; then
+                fail_with_log "$explicit_cli_log"
+              fi
+
+              if ! (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --config "$config_file" \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/explicit-config-output"
+              ) >"$explicit_config_log" 2>&1; then
+                fail_with_log "$explicit_config_log"
+              fi
+              grep -Fq EXPLICIT_BASE_HARNESS_SENTINEL "$explicit_config_log" || \
+                fail_with_log "$explicit_config_log"
+              grep -Fq PROJECT_OVERLAY_SENTINEL "$explicit_config_log" || \
+                fail_with_log "$explicit_config_log"
+              if grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$explicit_config_log"; then
+                fail_with_log "$explicit_config_log"
+              fi
+
+              # An explicit launcher/operator contract must fail closed when
+              # its package payload is corrupt; embedded assets must not mask
+              # the bad path.
+              if (
+                cd "$repo_root"
+                HOME="$state_root/home" \
+                XDG_CONFIG_HOME="$state_root/config" \
+                XDG_STATE_HOME="$state_root/state" \
+                AH_LIB_DIR="$corrupt_root" \
+                AH_RUNTIME_ROOT="$runtime_root" \
+                  ${agent-harbor}/bin/ah \
+                    --ah-lib-overlay "$overlay_root" \
+                    review codebase --security --dry-run --print-prompts \
+                    --output-dir "$test_root/corrupt-output"
+              ) >"$corrupt_log" 2>&1; then
+                fail_with_log "$corrupt_log"
+              fi
+              grep -Fq 'asset not found: review-agents/Shared-Review-Harness.md' "$corrupt_log" || \
+                fail_with_log "$corrupt_log"
+              grep -Fq "$corrupt_root" "$corrupt_log" || fail_with_log "$corrupt_log"
+              if grep -Fq PACKAGED_RUNTIME_HARNESS_SENTINEL "$corrupt_log" || \
+                 grep -Fq EXPLICIT_BASE_HARNESS_SENTINEL "$corrupt_log"; then
+                fail_with_log "$corrupt_log"
+              fi
+
+              mkdir -p "$out/test-logs"
+              cp "$default_log" "$out/test-logs/default-package.log"
+              cp "$runtime_log" "$out/test-logs/runtime-overlay.log"
+              cp "$activated_log" "$out/test-logs/activated-runtime.log"
+              cp "$explicit_cli_log" "$out/test-logs/explicit-cli-base.log"
+              cp "$explicit_config_log" "$out/test-logs/explicit-config-base.log"
+              cp "$corrupt_log" "$out/test-logs/corrupt-ah-lib-dir.log"
+              printf 'agent-harbor packaged ah-lib runtime check passed\n'
+            '';
         ah-platform-access-point-package = pkgs.runCommand "ah-platform-access-point-package-check" { } ''
           test -x "${ah-platform-access-point-binary}/bin/ah-platform-access-point"
           touch "$out"
@@ -2030,11 +2189,11 @@
         # Cross-platform binaries (available on Linux and macOS)
         ah = ah-binary;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
-        # SC31: in-VM AgentFS control-plane daemon, baked into Layer-2
+        # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
-        # launched under a CoW AgentFS branch with snapshot triggering.
-        agentfs-daemon = agentfs-daemon-binary;
-        agentfs-interpose-shim = agentfs-interpose-shim-binary;
+        # launched under a CoW AgentHarborFS branch with snapshot triggering.
+        agentharborfs-daemon = agentharborfs-daemon-binary;
+        agentharborfs-interpose-shim = agentharborfs-interpose-shim-binary;
         ah-followerd = ah-followerd-binary;
 
         # Supporting packages (cross-platform)
@@ -2064,10 +2223,10 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
-        agentfs-fuse = agentfs-fuse-binary;
-        agentfs-fuse-portable = agentfs-fuse-portable;
-        agentfs-daemon-portable = agentfs-daemon-portable;
-        agentfs-interpose-shim-portable = agentfs-interpose-shim-portable;
+        agentharborfs-fuse = agentharborfs-fuse-binary;
+        agentharborfs-fuse-portable = agentharborfs-fuse-portable;
+        agentharborfs-daemon-portable = agentharborfs-daemon-portable;
+        agentharborfs-interpose-shim-portable = agentharborfs-interpose-shim-portable;
         ah-portable = ah-portable;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         agent-harbor-fs = agent-harbor-fs;
@@ -2084,7 +2243,7 @@
         claude-code-acp-portable = claude-code-acp-portable;
         ai-coding-agents-portable = ai-coding-agents-portable;
         # Musl static builds - fully static, no glibc dependency
-        agentfs-fuse-musl = agentfs-fuse-musl;
+        agentharborfs-fuse-musl = agentharborfs-fuse-musl;
         ah-musl = ah-musl;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;

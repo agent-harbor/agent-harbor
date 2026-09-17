@@ -145,6 +145,42 @@ use ah_scenario_format::{
 use chrono::Utc;
 use uuid::Uuid;
 
+/// `_meta` key for an empty response that splits adjacent tool actions only for
+/// the listed agent families. Unmarked empty responses remain ordinary response
+/// events for every agent.
+const TOOL_ROUND_BOUNDARY_FOR_META_KEY: &str = "toolRoundBoundaryFor";
+
+fn tool_round_boundary_agents(meta: Option<&serde_yaml::Value>) -> Option<&[serde_yaml::Value]> {
+    meta?.get(TOOL_ROUND_BOUNDARY_FOR_META_KEY)?.as_sequence().map(Vec::as_slice)
+}
+
+fn is_conditional_tool_round_boundary(meta: Option<&serde_yaml::Value>) -> bool {
+    meta.is_some_and(|meta| meta.get(TOOL_ROUND_BOUNDARY_FOR_META_KEY).is_some())
+}
+
+fn tool_round_boundary_applies_to(
+    meta: Option<&serde_yaml::Value>,
+    agent: tool_profiles::AgentSoftware,
+) -> bool {
+    let Some(agents) = tool_round_boundary_agents(meta) else {
+        // Scenario validation rejects malformed declarations. Treat one as an
+        // unconditional boundary here so direct unit construction fails closed.
+        return true;
+    };
+    for name in agents {
+        let Some(name) = name.as_str() else {
+            return true;
+        };
+        let Some(listed) = tool_profiles::AgentSoftware::from_str_flexible(name) else {
+            return true;
+        };
+        if listed == agent {
+            return true;
+        }
+    }
+    false
+}
+
 /// Per-session synchronization for a concurrent scenario role.
 ///
 /// A parent request can otherwise race a child rollout after a spawn result:
@@ -468,6 +504,18 @@ struct RoleTerminalGateKey {
     role_name: String,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum RoleCacheIdentity {
+    CodexThreadId(String),
+    PromptCacheKey(String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RoleCacheKey {
+    session_id: String,
+    identity: RoleCacheIdentity,
+}
+
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
     config: Arc<RwLock<ProxyConfig>>,
@@ -476,7 +524,7 @@ pub struct ScenarioPlayer {
     active_sessions: HashMap<String, ScenarioSession>,
     observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
     observed_declared_custom_tools: HashMap<String, HashSet<String>>,
-    prompt_cache_roles: HashMap<String, String>,
+    role_cache: HashMap<RoleCacheKey, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
     role_terminal_gates: std::sync::Mutex<HashMap<RoleTerminalGateKey, Arc<RoleTerminalGate>>>,
 }
@@ -1189,7 +1237,7 @@ impl ScenarioPlayer {
             active_sessions: HashMap::new(),
             observed_declared_tools: HashMap::new(),
             observed_declared_custom_tools: HashMap::new(),
-            prompt_cache_roles: HashMap::new(),
+            role_cache: HashMap::new(),
             tool_profiles,
             role_terminal_gates: std::sync::Mutex::new(HashMap::new()),
         })
@@ -1360,12 +1408,10 @@ impl ScenarioPlayer {
     fn role_name_for_request(&self, request: &ProxyRequest, scenario: &Scenario) -> Option<String> {
         let mut role = self.identify_role(request, scenario);
         if role.as_deref().is_none_or(|role| role == "main_agent") {
-            if let (Ok(session_id), Some(prompt_cache_key)) = (
-                self.extract_session_id(request),
-                request.payload.get("prompt_cache_key").and_then(JsonValue::as_str),
-            ) {
-                let cache_key = format!("{session_id}::{prompt_cache_key}");
-                if let Some(cached_role) = self.prompt_cache_roles.get(&cache_key) {
+            if let Ok(session_id) = self.extract_session_id(request) {
+                if let Some(cached_role) = Self::role_cache_key(request, &session_id)
+                    .and_then(|cache_key| self.role_cache.get(&cache_key))
+                {
                     role = Some(cached_role.clone());
                 }
             }
@@ -1630,42 +1676,47 @@ impl ScenarioPlayer {
             )?;
         }
 
-        for tool_def in tool_definitions {
-            if let Some(tool_name) = tool_def.get("name").and_then(|n| n.as_str()) {
-                // Force validation failure if FORCE_TOOLS_VALIDATION_FAILURE is set
-                let is_invalid = !valid_tools.contains(tool_name) || force_failure_enabled;
+        // Judge the CALLABLE tools, which is not the same list as the top-level
+        // entries. Codex 0.144+ groups its tools under `type: "namespace"`
+        // wrappers whose own `name` (`functions`, `clock`, `collaboration`) is
+        // not a tool at all, so reading the top level directly reported three
+        // phantom unknown tools per request and missed every real one.
+        let declared = tool_profiles::DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": tool_definitions,
+        }));
+        // Sorted so the warnings and any strict-mode failure are deterministic.
+        let mut declared_names: Vec<&str> = declared.names().collect();
+        declared_names.sort_unstable();
 
-                if is_invalid {
-                    let error_msg = if force_failure_enabled {
-                        format!(
-                            "Tool validation forced to fail by FORCE_TOOLS_VALIDATION_FAILURE for '{}'",
-                            tool_name
-                        )
-                    } else {
-                        format!(
-                            "Tool '{}' is not in the valid tools profile for {}",
-                            tool_name, agent_type
-                        )
-                    };
+        for tool_name in declared_names {
+            // Force validation failure if FORCE_TOOLS_VALIDATION_FAILURE is set
+            let is_invalid = !valid_tools.contains(tool_name) || force_failure_enabled;
+            if !is_invalid {
+                continue;
+            }
 
-                    tracing::warn!("TOOLS VALIDATION ERROR: {}", error_msg);
+            let error_msg = if force_failure_enabled {
+                format!(
+                    "Tool validation forced to fail by FORCE_TOOLS_VALIDATION_FAILURE for '{}'",
+                    tool_name
+                )
+            } else {
+                format!(
+                    "Tool '{}' is not in the valid tools profile for {}",
+                    tool_name, agent_type
+                )
+            };
 
-                    // Save the request for tracking tool definition changes
-                    self.save_agent_request(
-                        request_body,
-                        tool_name,
-                        &error_msg,
-                        agent_version,
-                        headers,
-                    )?;
+            tracing::warn!("TOOLS VALIDATION ERROR: {}", error_msg);
 
-                    // Check if strict validation is enabled
-                    if strict {
-                        return Err(Error::Scenario {
-                            message: format!("Strict tools validation failed: {}", error_msg),
-                        });
-                    }
-                }
+            // Save the request for tracking tool definition changes
+            self.save_agent_request(request_body, tool_name, &error_msg, agent_version, headers)?;
+
+            // Check if strict validation is enabled
+            if strict {
+                return Err(Error::Scenario {
+                    message: format!("Strict tools validation failed: {}", error_msg),
+                });
             }
         }
 
@@ -2258,8 +2309,8 @@ impl ScenarioPlayer {
             }
         }
 
-        for tagged in &scenario.timeline {
-            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
+        for (index, tagged) in scenario.timeline.iter().enumerate() {
+            if let TimelineEvent::LlmResponse { llm_response, meta } = &tagged.event {
                 let mut has_thinking = false;
                 let mut has_assistant = false;
 
@@ -2280,6 +2331,88 @@ impl ScenarioPlayer {
                     return Err(Error::Scenario {
                         message: "llmResponse contains thinking blocks but no assistant responses"
                             .to_string(),
+                    });
+                }
+
+                let Some(boundary_for) =
+                    meta.as_ref().and_then(|value| value.get(TOOL_ROUND_BOUNDARY_FOR_META_KEY))
+                else {
+                    continue;
+                };
+                if !llm_response.is_empty() {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "timeline event {index} uses `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` on a non-empty llmResponse"
+                        ),
+                    });
+                }
+                let Some(agent_names) = boundary_for.as_sequence() else {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "timeline event {index} `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` must be a non-empty agent list"
+                        ),
+                    });
+                };
+                if agent_names.is_empty() {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "timeline event {index} `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` must be a non-empty agent list"
+                        ),
+                    });
+                }
+                let mut listed_agents = HashSet::new();
+                for name in agent_names {
+                    let Some(name) = name.as_str() else {
+                        return Err(Error::Scenario {
+                            message: format!(
+                                "timeline event {index} `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` entries must be agent names"
+                            ),
+                        });
+                    };
+                    let Some(agent) = tool_profiles::AgentSoftware::from_str_flexible(name) else {
+                        return Err(Error::Scenario {
+                            message: format!(
+                                "timeline event {index} `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` names unknown agent {name:?}"
+                            ),
+                        });
+                    };
+                    if !listed_agents.insert(agent) {
+                        return Err(Error::Scenario {
+                            message: format!(
+                                "timeline event {index} `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` repeats agent {agent}"
+                            ),
+                        });
+                    }
+                }
+
+                let previous_action = scenario.timeline[..index]
+                    .iter()
+                    .rev()
+                    .find(|candidate| candidate.role == tagged.role)
+                    .is_some_and(|candidate| {
+                        matches!(
+                            candidate.event,
+                            TimelineEvent::AgentToolUse { .. }
+                                | TimelineEvent::AgentEdits { .. }
+                                | TimelineEvent::AgentQuestion { .. }
+                        )
+                    });
+                let next_action = scenario.timeline[index + 1..]
+                    .iter()
+                    .find(|candidate| candidate.role == tagged.role)
+                    .is_some_and(|candidate| {
+                        matches!(
+                            candidate.event,
+                            TimelineEvent::AgentToolUse { .. }
+                                | TimelineEvent::AgentEdits { .. }
+                                | TimelineEvent::AgentQuestion { .. }
+                        )
+                    });
+                if !previous_action || !next_action {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "timeline event {index} `{TOOL_ROUND_BOUNDARY_FOR_META_KEY}` must separate adjacent same-role agent actions"
+                        ),
                     });
                 }
             }
@@ -2364,26 +2497,55 @@ impl ScenarioPlayer {
     ) -> Option<String> {
         let mut role = self.identify_role(request, scenario);
 
-        let Some(prompt_cache_key) =
-            request.payload.get("prompt_cache_key").and_then(|value| value.as_str())
-        else {
+        let Some(cache_key) = Self::role_cache_key(request, session_id) else {
             return role;
         };
-        let cache_key = format!("{session_id}::{prompt_cache_key}");
 
         if role.as_deref().is_none_or(|role| role == "main_agent") {
-            if let Some(cached_role) = self.prompt_cache_roles.get(&cache_key) {
+            if let Some(cached_role) = self.role_cache.get(&cache_key) {
                 role = Some(cached_role.clone());
             }
         }
 
         if let Some(role_name) = role.as_ref() {
             if role_name != "main_agent" {
-                self.prompt_cache_roles.insert(cache_key, role_name.clone());
+                self.role_cache.insert(cache_key, role_name.clone());
             }
         }
 
         role
+    }
+
+    /// Build the stable per-client identity used to retain a scenario role
+    /// across cumulative Codex requests that no longer include the delegated
+    /// prompt. Newer Codex releases share `prompt_cache_key` between parent and
+    /// child threads, so their stable thread IDs take precedence. Older Codex
+    /// and other clients retain the prompt-cache behavior.
+    fn role_cache_key(request: &ProxyRequest, session_id: &str) -> Option<RoleCacheKey> {
+        let codex_thread_id = (request.client_format == ApiFormat::OpenAIResponses)
+            .then(|| {
+                request
+                    .payload
+                    .get("client_metadata")
+                    .and_then(|metadata| metadata.get("thread_id"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|thread_id| !thread_id.is_empty())
+            })
+            .flatten();
+        let identity = codex_thread_id
+            .map(|thread_id| RoleCacheIdentity::CodexThreadId(thread_id.to_string()))
+            .or_else(|| {
+                request.payload.get("prompt_cache_key").and_then(JsonValue::as_str).map(
+                    |prompt_cache_key| {
+                        RoleCacheIdentity::PromptCacheKey(prompt_cache_key.to_string())
+                    },
+                )
+            })?;
+
+        Some(RoleCacheKey {
+            session_id: session_id.to_string(),
+            identity,
+        })
     }
 
     fn identify_prompt_contains_role(
@@ -3132,7 +3294,12 @@ impl ScenarioSession {
                 continue;
             }
             match &tagged.event {
-                TimelineEvent::LlmResponse { llm_response, .. } => {
+                TimelineEvent::LlmResponse { llm_response, meta } => {
+                    if is_conditional_tool_round_boundary(meta.as_ref())
+                        && !tool_round_boundary_applies_to(meta.as_ref(), self.agent_type)
+                    {
+                        continue;
+                    }
                     let mut response_parts = Vec::new();
                     for element in llm_response {
                         match element {
@@ -3287,6 +3454,13 @@ impl ScenarioSession {
                     break;
                 }
                 TimelineEvent::AgentPermissionRequest { .. } => {}
+                TimelineEvent::LlmResponse { llm_response, meta }
+                    if llm_response.is_empty()
+                        && is_conditional_tool_round_boundary(meta.as_ref())
+                        && tool_round_boundary_applies_to(meta.as_ref(), self.agent_type) =>
+                {
+                    break;
+                }
                 TimelineEvent::UserInputs { .. } | TimelineEvent::SessionStart { .. } => {
                     // Hit a synchronization boundary before any tool use —
                     // do not bundle past it.
@@ -3311,7 +3485,15 @@ impl ScenarioSession {
                 continue;
             }
             match &tagged.event {
-                TimelineEvent::LlmResponse { llm_response, .. } => {
+                TimelineEvent::LlmResponse { llm_response, meta } => {
+                    if llm_response.is_empty() && is_conditional_tool_round_boundary(meta.as_ref())
+                    {
+                        if tool_round_boundary_applies_to(meta.as_ref(), self.agent_type) {
+                            return idx;
+                        }
+                        idx += 1;
+                        continue;
+                    }
                     for element in llm_response {
                         if matches!(element, ResponseElement::Error { .. }) {
                             // Do not bundle past error elements; preserve the
@@ -3397,9 +3579,14 @@ impl ScenarioSession {
                 continue;
             }
             match &tagged.event {
-                TimelineEvent::LlmResponse { .. } => {
-                    idx += 1;
+                TimelineEvent::LlmResponse { llm_response, meta }
+                    if llm_response.is_empty()
+                        && is_conditional_tool_round_boundary(meta.as_ref())
+                        && tool_round_boundary_applies_to(meta.as_ref(), self.agent_type) =>
+                {
+                    break;
                 }
+                TimelineEvent::LlmResponse { .. } => idx += 1,
                 TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
                     response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
                     idx += 1;
@@ -3526,6 +3713,13 @@ impl ScenarioSession {
                 continue;
             }
             match &tagged.event {
+                TimelineEvent::LlmResponse { llm_response, meta }
+                    if llm_response.is_empty()
+                        && is_conditional_tool_round_boundary(meta.as_ref())
+                        && !tool_round_boundary_applies_to(meta.as_ref(), self.agent_type) =>
+                {
+                    idx += 1;
+                }
                 TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
                     response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
                     idx += 1;
@@ -4110,7 +4304,13 @@ impl ScenarioSession {
                 continue;
             }
             match &tagged.event {
-                TimelineEvent::LlmResponse { llm_response, .. } => {
+                TimelineEvent::LlmResponse { llm_response, meta } => {
+                    if is_conditional_tool_round_boundary(meta.as_ref())
+                        && !tool_round_boundary_applies_to(meta.as_ref(), self.agent_type)
+                    {
+                        self.current_event_index += 1;
+                        continue;
+                    }
                     let mut response_parts = Vec::new();
                     for element in llm_response {
                         match element {
@@ -7558,6 +7758,261 @@ timeline:
     }
 
     #[test]
+    fn conditional_tool_round_boundary_preserves_agent_specific_bundling() {
+        let mut log = TestLog::new("conditional_tool_round_boundary_preserves_bundling");
+        let scenario = parse_scenario(
+            r#"
+name: read_before_overwrite_boundary
+timeline:
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: read-existing-target
+      args:
+        path: "existing.txt"
+      result: "old content"
+      status: ok
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentEdits:
+      files:
+        - path: "existing.txt"
+          content: "new content"
+          mode: create
+"#,
+        );
+        ScenarioPlayer::validate_scenario(&scenario).expect("valid conditional boundary scenario");
+
+        for (agent, expected_parts, expected_index) in [
+            (tool_profiles::AgentSoftware::Claude, 1, 1),
+            (tool_profiles::AgentSoftware::Codex, 2, 3),
+            (tool_profiles::AgentSoftware::Goose, 2, 3),
+        ] {
+            let mut session = make_session(None);
+            session.agent_type = agent;
+            let mut parts = Vec::new();
+            let next_index = session.collect_following_agent_actions(&scenario, 0, &mut parts);
+            log.record("agent", &agent);
+            log.record("response parts", &parts);
+            log.record("next index", &next_index);
+
+            assert_eq!(parts.len(), expected_parts, "unexpected bundle for {agent}");
+            assert_eq!(next_index, expected_index, "unexpected cursor for {agent}");
+            assert!(matches!(parts.first(), Some(ResponsePart::ToolUse(_))));
+            assert_eq!(
+                matches!(parts.get(1), Some(ResponsePart::FileEdit(_))),
+                agent != tool_profiles::AgentSoftware::Claude,
+                "only agents excluded from the boundary should bundle the overwrite"
+            );
+        }
+    }
+
+    #[test]
+    fn unmarked_empty_response_remains_a_boundary_for_every_agent() {
+        let mut log = TestLog::new("unmarked_empty_response_remains_global_boundary");
+        let scenario = parse_scenario(
+            r#"
+name: intentional_empty_response
+timeline:
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: first-read
+      args:
+        path: "first.txt"
+      result: "first"
+      status: ok
+  - llmResponse: []
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: second-read
+      args:
+        path: "second.txt"
+      result: "second"
+      status: ok
+"#,
+        );
+
+        for agent in [
+            tool_profiles::AgentSoftware::Claude,
+            tool_profiles::AgentSoftware::Codex,
+            tool_profiles::AgentSoftware::Goose,
+        ] {
+            let mut session = make_session(None);
+            session.agent_type = agent;
+            let mut parts = Vec::new();
+            let next_index = session.collect_following_agent_actions(&scenario, 0, &mut parts);
+            log.record("agent", &agent);
+            log.record("response parts", &parts);
+            log.record("next index", &next_index);
+
+            assert_eq!(
+                parts.len(),
+                1,
+                "unmarked empty response changed for {agent}"
+            );
+            assert_eq!(
+                next_index, 1,
+                "unmarked empty response was skipped for {agent}"
+            );
+            assert!(matches!(parts.first(), Some(ResponsePart::ToolUse(_))));
+        }
+    }
+
+    #[test]
+    fn claude_boundary_advances_read_to_write_then_terminal_answer_once() {
+        let mut log = TestLog::new("claude_boundary_cursor_round_trip");
+        let scenario = parse_scenario(
+            r#"
+name: causal_boundary_cursor
+timeline:
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: read-existing-target
+      args:
+        path: "existing.txt"
+      result: "old content"
+      status: ok
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - agentEdits:
+      files:
+        - path: "existing.txt"
+          content: "new content"
+          mode: create
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Overwrite complete."
+"#,
+        );
+        ScenarioPlayer::validate_scenario(&scenario).expect("valid conditional boundary scenario");
+
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Claude;
+        let mut first_parts = Vec::new();
+        session.current_event_index =
+            session.collect_following_agent_actions(&scenario, 0, &mut first_parts);
+        assert_eq!(session.current_event_index, 1);
+        assert_eq!(first_parts.len(), 1);
+
+        let read_result = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "read-existing-target",
+                            "name": "Read",
+                            "input": {"file_path": "existing.txt"}
+                        }]
+                    },
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "read-existing-target",
+                            "content": "old content"
+                        }]
+                    }
+                ]
+            }),
+            headers: HashMap::new(),
+            request_id: "claude-read-result".to_string(),
+            streaming: false,
+        };
+        let write_response = session
+            .find_response_for_tool_result(
+                &scenario,
+                &read_result,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("the successful Read result should release the Write");
+        let write_payload =
+            serde_json::to_string(&write_response.payload).expect("serialize Write response");
+        log.record("write payload", &write_payload);
+        log.record("cursor after write", &session.current_event_index);
+        assert!(write_payload.contains("existing.txt"));
+        assert!(write_payload.contains("new content"));
+        assert!(write_payload.contains(r#""type":"tool_use""#));
+        assert_eq!(
+            session.current_event_index, 3,
+            "the boundary and Write must each be consumed exactly once"
+        );
+
+        let terminal_response = session
+            .find_next_sequential_response(
+                &scenario,
+                None,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("the terminal response should follow the Write");
+        let terminal_payload =
+            serde_json::to_string(&terminal_response.payload).expect("serialize terminal response");
+        log.record("terminal payload", &terminal_payload);
+        log.record("terminal cursor", &session.current_event_index);
+        assert!(terminal_payload.contains("Overwrite complete."));
+        assert!(!terminal_payload.contains(r#""type":"tool_use""#));
+        assert_eq!(session.current_event_index, 4);
+    }
+
+    #[test]
+    fn conditional_tool_round_boundary_rejects_non_causal_declarations() {
+        let mut log = TestLog::new("conditional_tool_round_boundary_validation");
+        for (label, yaml) in [
+            (
+                "unknown agent",
+                r#"
+name: invalid_agent_boundary
+timeline:
+  - agentToolUse:
+      toolName: readFile
+      args: {path: "target.txt"}
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [unknown-agent]
+  - agentEdits:
+      files: [{path: "target.txt", content: "new", mode: create}]
+"#,
+            ),
+            (
+                "terminal boundary",
+                r#"
+name: terminal_boundary
+timeline:
+  - agentToolUse:
+      toolName: readFile
+      args: {path: "target.txt"}
+  - llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+"#,
+            ),
+        ] {
+            let scenario = parse_scenario(yaml);
+            let error = ScenarioPlayer::validate_scenario(&scenario)
+                .expect_err("invalid conditional boundary must fail scenario loading");
+            log.record(label, &error.to_string());
+            if label == "unknown agent" {
+                let mut session = make_session(None);
+                session.agent_type = tool_profiles::AgentSoftware::Codex;
+                let mut parts = Vec::new();
+                let next_index = session.collect_following_agent_actions(&scenario, 0, &mut parts);
+                assert_eq!(
+                    next_index, 1,
+                    "malformed metadata must fail closed at runtime"
+                );
+                assert_eq!(parts.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn codex_spawn_agent_placeholder_resolves_current_and_cached_outputs() {
         let scenario = parse_scenario(
             r#"
@@ -7882,7 +8337,7 @@ timeline:
             active_sessions: HashMap::new(),
             observed_declared_tools: HashMap::new(),
             observed_declared_custom_tools: HashMap::new(),
-            prompt_cache_roles: HashMap::new(),
+            role_cache: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
             role_terminal_gates: std::sync::Mutex::new(HashMap::new()),
         }
@@ -8690,10 +9145,10 @@ timeline:
         let cached_session_id = player
             .extract_session_id(&cached_child_request)
             .expect("derive cached child session id");
-        player.prompt_cache_roles.insert(
-            format!("{cached_session_id}::cleanup-cache"),
-            "cleanup".to_string(),
-        );
+        let cached_role_key =
+            ScenarioPlayer::role_cache_key(&cached_child_request, &cached_session_id)
+                .expect("prompt-cache request must produce a role-cache key");
+        player.role_cache.insert(cached_role_key, "cleanup".to_string());
         log.record("prompt-cache child request", &cached_child_request);
         assert!(
             player.parent_wait_for_child_terminal_handle(&cached_child_request).is_none(),
@@ -12505,6 +12960,123 @@ timeline: []
             tool_result_role,
             Some("sub_agent".to_string()),
             "Codex child tool-result turns only carry prompt_cache_key, not the delegated prompt"
+        );
+    }
+
+    #[test]
+    fn identify_role_scopes_shared_codex_prompt_cache_key_by_thread_id() {
+        let mut log =
+            TestLog::new("identify_role_scopes_shared_codex_prompt_cache_key_by_thread_id");
+        let mut player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: codex_thread_role_cache_test
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "You are a sub-agent. Create unit tests"
+timeline: []
+"#,
+        );
+        let headers = HashMap::from([(
+            "authorization".to_string(),
+            "Bearer test-key-main_agent".to_string(),
+        )]);
+        let child_initial = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "client_metadata": {"thread_id": "codex-child-thread"},
+                "prompt_cache_key": "shared-codex-prompt-cache",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "You are a sub-agent. Create unit tests for src/validate.rs."
+                    }]
+                }]
+            }),
+            headers: headers.clone(),
+            request_id: "test-codex-child-initial-shared-cache".to_string(),
+            streaming: false,
+        };
+        let main_follow_up = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "client_metadata": {"thread_id": "codex-main-thread"},
+                "prompt_cache_key": "shared-codex-prompt-cache",
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-main-spawn",
+                    "output": {"agent_id": "child-1"}
+                }]
+            }),
+            headers: headers.clone(),
+            request_id: "test-codex-main-follow-up-shared-cache".to_string(),
+            streaming: false,
+        };
+        let child_follow_up = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "client_metadata": {"thread_id": "codex-child-thread"},
+                "prompt_cache_key": "shared-codex-prompt-cache",
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-child-test",
+                    "output": "tests passed"
+                }]
+            }),
+            headers,
+            request_id: "test-codex-child-follow-up-shared-cache".to_string(),
+            streaming: false,
+        };
+
+        let child_initial_role =
+            player.identify_role_for_session(&child_initial, &scenario, "test-key-main_agent");
+        let main_follow_up_role =
+            player.identify_role_for_session(&main_follow_up, &scenario, "test-key-main_agent");
+        let main_lookup_role = player.role_name_for_request(&main_follow_up, &scenario);
+        let child_follow_up_role =
+            player.identify_role_for_session(&child_follow_up, &scenario, "test-key-main_agent");
+        let child_lookup_role = player.role_name_for_request(&child_follow_up, &scenario);
+        log.record("child initial request", &child_initial);
+        log.record("main follow-up request", &main_follow_up);
+        log.record("child follow-up request", &child_follow_up);
+        log.record("child initial role", &child_initial_role);
+        log.record("main follow-up role", &main_follow_up_role);
+        log.record("main lookup role", &main_lookup_role);
+        log.record("child follow-up role", &child_follow_up_role);
+        log.record("child lookup role", &child_lookup_role);
+        log.record("role cache", &player.role_cache);
+
+        assert_eq!(child_initial_role, Some("sub_agent".to_string()));
+        assert_eq!(
+            main_follow_up_role,
+            Some("main_agent".to_string()),
+            "the child's cached role must not override its parent when Codex shares a prompt_cache_key"
+        );
+        assert_eq!(
+            main_lookup_role,
+            Some("main_agent".to_string()),
+            "response-side role lookup must use the same thread-scoped cache identity"
+        );
+        assert_eq!(
+            child_follow_up_role,
+            Some("sub_agent".to_string()),
+            "the parent turn must not overwrite or invalidate the child's cached role"
+        );
+        assert_eq!(
+            child_lookup_role,
+            Some("sub_agent".to_string()),
+            "response-side lookup must preserve the child's thread-scoped role"
         );
     }
 

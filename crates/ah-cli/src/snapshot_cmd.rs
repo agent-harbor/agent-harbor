@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! REST-backed AgentFS snapshot commands.
+//! REST-backed AgentHarborFS snapshot commands.
 
 use ah_rest_api_contract::{CreateSnapshotRequest, ListSnapshotsQuery};
 use anyhow::Result;

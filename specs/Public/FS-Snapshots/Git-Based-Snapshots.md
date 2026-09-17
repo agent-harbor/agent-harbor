@@ -4,7 +4,7 @@
 
 Define a portable snapshot provider that works anywhere Git is available. It captures the current working state as Git commits without mutating the user’s branch, and provisions writable workspaces using `git worktree`.
 
-This provider complements CoW filesystem and AgentFS providers and participates in the same `FsSnapshotProvider` trait.
+This provider complements CoW filesystem and AgentHarborFS providers and participates in the same `FsSnapshotProvider` trait.
 
 ## Design Goals
 
@@ -12,7 +12,7 @@ This provider complements CoW filesystem and AgentFS providers and participates 
 - Capture staged and unstaged changes; optional inclusion of untracked files
 - Fast provisioning via a persistent shadow repository and `git worktree`
 - Namespaced refs for snapshots and branches; explicit cleanup
-- Compatible with Time‑Travel seek/branch, and path‑preserving mounting via AgentFS when requested
+- Compatible with Time‑Travel seek/branch, and path‑preserving mounting via AgentHarborFS when requested
 
 ## Terminology
 
@@ -85,7 +85,7 @@ Subsequent snapshots in the same session (incremental):
 2. Materialize a worktree: `git worktree add --detach <worktrees_dir>/<sid>/<name> <COMMIT_OID>`.
    - Optionally check out the branch instead of detached HEAD: `git worktree add <dir> refs/ah/branches/<sid>/<name>`.
 3. Return `exec_path = <dir>` when `WorkingCopyMode::Worktree`.
-4. Cow‑overlay is not supported by the Git provider. If cow‑overlay is requested, the orchestrator SHALL select a provider that supports it (ZFS/Btrfs on Linux, AgentFS on macOS/Windows) or fall back to Worktree with a diagnostic.
+4. Cow‑overlay is not supported by the Git provider. If cow‑overlay is requested, the orchestrator SHALL select a provider that supports it (ZFS/Btrfs on Linux, AgentHarborFS on macOS/Windows) or fall back to Worktree with a diagnostic.
 
 In‑Place compatibility:
 
@@ -100,7 +100,7 @@ Notes:
 
 For read‑only inspection, the provider uses `git worktree add --detach --locked` to create a read‑only materialization. The provider returns a filesystem path to the materialized tree; the caller manages lifetime.
 
-Cow‑overlay (path‑stable) read‑only views are not supported by the Git provider; select AgentFS when a path‑stable view is required on macOS/Windows.
+Cow‑overlay (path‑stable) read‑only views are not supported by the Git provider; select AgentHarborFS when a path‑stable view is required on macOS/Windows.
 
 ## Cleanup
 
@@ -137,7 +137,7 @@ Keys live under the `[fs]` section; see [Configuration.md](../Configuration.md).
 - detect_capabilities: check `git` binary presence, worktree support, `.git` writability; path‑preserving = false.
 - prepare_writable_workspace(repo, Worktree, ..) → create worktree from the selected snapshot commit (first snapshot uses `<primary-HEAD>`; later snapshots use the latest session commit).
 - snapshot_now(ws, label) → commit under namespaced ref (tracked only or with untracked per config).
-- branch_from_snapshot(snap, Worktree, ..) → worktree at snapshot commit; CowOverlay flow is handled by the orchestrator using AgentFS or namespaces.
+- branch_from_snapshot(snap, Worktree, ..) → worktree at snapshot commit; CowOverlay flow is handled by the orchestrator using AgentHarborFS or namespaces.
 - cleanup(token) → remove worktrees and delete refs for the session.
 
 ## CLI Diagnostics

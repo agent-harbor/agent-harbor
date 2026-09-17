@@ -60,6 +60,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readCompletedSession } from './session-double.js';
 
 /** Everything the run did, in order, so ORDERING can be asserted. */
 const trace: string[] = [];
@@ -222,6 +223,12 @@ async function runRecordedSession(record: SessionRecord): Promise<void> {
 
 vi.mock('@agent-harbor/sdk', () => ({
   sdk: {
+    // The durable session read `waitForSession` performs on every exit;
+    // `tests/session-double.ts` explains why it must report completion.
+    // Called through a wrapper, not passed by reference: `vi.mock` is hoisted
+    // above the imports, so touching the binding while the factory object is
+    // being built can hit its temporal dead zone.
+    readSession: () => readCompletedSession(),
     appendMilestoneEntry: async () => ({}),
 
     // `GET /tasks/{id}/sessions`. The task's root session carries role
@@ -342,7 +349,7 @@ vi.mock('@agent-harbor/sdk', () => ({
       if (record?.role === 'reviewer') activeReviewers -= 1;
       const failure = failures.get(sessionId);
       if (failure) throw failure;
-      yield { type: 'turn_complete', final: true };
+      yield { type: 'status', status: 'completed' };
     },
   },
 }));

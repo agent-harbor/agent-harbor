@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name: cross-task-preview
-description: Focused task opens a read-only preview from a non-focused task through the agentfs scheme.
-tags: [ide-e2e, editor-support-m2, preview, agentfs]
+description: Focused task opens a read-only preview from a non-focused task through the agentharborfs scheme.
+tags: [ide-e2e, editor-support-m2, preview, agentharborfs]
 
 repo:
   init: true
@@ -65,7 +65,7 @@ timeline:
   - role: reviewer
     userInputs:
       - relativeTime: 180
-        input: 'You are a Review Agent. Preview agentfs://branches/branch-preview-task/config.txt.'
+        input: 'You are a Review Agent. Preview agentharborfs://branches/branch-preview-task/config.txt.'
         expectedResponse:
           stopReason: end_turn
   - role: reviewer
@@ -116,7 +116,7 @@ editorAssertions:
       taskId: ide-task-preview-source
       branchId: branch-preview-task
   previews:
-    - uri: agentfs://branches/branch-preview-task/config.txt
+    - uri: agentharborfs://branches/branch-preview-task/config.txt
       focusedTaskId: ide-task-preview-focused
       sourceTaskId: ide-task-preview-source
       expectedReadOnly: true
@@ -133,7 +133,7 @@ editorAssertions:
     - sequence: 3
       sessionId: ide-session-preview-reviewer
       type: read
-      textContains: 'agentfs://branches/branch-preview-task/config.txt'
+      textContains: 'agentharborfs://branches/branch-preview-task/config.txt'
     - sequence: 4
       sessionId: ide-session-preview-reviewer
       type: preview
@@ -141,7 +141,7 @@ editorAssertions:
   branches:
     - id: branch-preview-focused
       taskId: ide-task-preview-focused
-      mountPath: /agentfs/branches/branch-preview-focused
+      mountPath: /agentharborfs/branches/branch-preview-focused
       expectedFiles:
         - path: README.md
           hashAlgorithm: sha256
@@ -150,7 +150,7 @@ editorAssertions:
           contentSha256: beeceda325538281682da5023dce43db3227668a830d91223083d39ffa8e7927
     - id: branch-preview-task
       taskId: ide-task-preview-source
-      mountPath: /agentfs/branches/branch-preview-task
+      mountPath: /agentharborfs/branches/branch-preview-task
       expectedFiles:
         - path: config.txt
           hashAlgorithm: sha256

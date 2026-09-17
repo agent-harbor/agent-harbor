@@ -80,6 +80,211 @@ impl TestDiagnostics {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Detached-descendant editor fixture
+// ---------------------------------------------------------------------------
+//
+// `test_click_to_open_drop_terminates_editor_and_detached_descendant` needs an
+// "editor" that spawns a helper which
+//
+//   1. leaves the editor's SESSION and process group (`setsid(2)`), and
+//   2. ignores SIGTERM/SIGHUP/SIGINT.
+//
+// Real language servers do exactly this, and both properties are load-bearing:
+// `AhPane::kill` deliberately does NOT use `killpg`. It snapshots the root's
+// process tree by recursive PPID walk BEFORE signalling (once the editor exits,
+// daemonized helpers are reparented and can no longer be found), then escalates
+// SIGTERM -> SIGKILL -> `waitpid`. Property (1) is what makes a `killpg`-based
+// implementation fail this test; property (2) is what forces the SIGKILL
+// escalation. Remove either and the test silently degrades into a check that a
+// far weaker implementation would also pass.
+//
+// The original fixture obtained (1) by shelling out to `setsid(1)`, a
+// util-linux program that does not exist on macOS (nor in this repo's Nix dev
+// shell), so the fixture never published its descendant PID there and the test
+// failed on macOS and nowhere else. The escape is now performed by
+// `libc::setsid()` in a `pre_exec` hook instead: same kernel call, no external
+// program, portable to every unix.
+//
+// To get a Rust `pre_exec` into the middle of the process tree without adding a
+// helper crate or a second build artifact, this test binary re-enters ITSELF.
+// `detached_editor_fixture_process` below is an ordinary `#[test]` that is a
+// no-op during a normal suite run and only becomes the fixture when
+// `AH_TUI_CTO_FIXTURE_ROLE` is set, which happens only in the process tree the
+// test under test spawns.
+
+/// Role this process plays in the editor-teardown fixture.
+///
+/// Unset during a normal test run, which is what makes
+/// [`detached_editor_fixture_process`] a no-op there.
+#[cfg(unix)]
+const CTO_FIXTURE_ROLE_ENV: &str = "AH_TUI_CTO_FIXTURE_ROLE";
+
+/// Path this fixture process must publish its own PID to.
+#[cfg(unix)]
+const CTO_FIXTURE_PID_FILE_ENV: &str = "AH_TUI_CTO_FIXTURE_PID_FILE";
+
+/// Path the editor role hands down to the descendant role as *its* PID file.
+///
+/// Cleared in the descendant's environment so a descendant can never re-enter
+/// the editor role and fork-bomb the host.
+#[cfg(unix)]
+const CTO_FIXTURE_DESCENDANT_PID_FILE_ENV: &str = "AH_TUI_CTO_FIXTURE_DESCENDANT_PID_FILE";
+
+/// libtest name of the fixture entry point, used to re-enter this binary.
+#[cfg(unix)]
+const CTO_FIXTURE_TEST_NAME: &str = "detached_editor_fixture_process";
+
+/// Publish this process's PID where the test is waiting for it.
+///
+/// Written to a sibling temporary path and renamed, so the polling test can
+/// never observe (and fail to parse) a half-written PID.
+#[cfg(unix)]
+fn publish_fixture_pid() {
+    let path = PathBuf::from(
+        std::env::var_os(CTO_FIXTURE_PID_FILE_ENV)
+            .unwrap_or_else(|| panic!("{CTO_FIXTURE_PID_FILE_ENV} must name the fixture PID file")),
+    );
+    let staging = path.with_extension("pid.tmp");
+    fs::write(&staging, format!("{}\n", std::process::id())).expect("stage fixture pid");
+    fs::rename(&staging, &path).expect("publish fixture pid");
+}
+
+/// Make this process survive the graceful half of `AhPane::kill`'s escalation.
+///
+/// The fixture must reach the SIGKILL stage, otherwise the test would pass
+/// against an implementation that only ever sends SIGTERM.
+#[cfg(unix)]
+fn ignore_graceful_termination_signals() {
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: installing SIG_IGN for a catchable signal is always valid and
+        // touches no memory owned by this process.
+        let previous = unsafe { libc::signal(signal, libc::SIG_IGN) };
+        assert_ne!(previous, libc::SIG_ERR, "ignore signal {signal}");
+    }
+}
+
+/// Block forever; the fixture may only ever be removed by SIGKILL.
+#[cfg(unix)]
+fn park_fixture_forever() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+/// The "editor" the pane launches: spawns the session-escaping descendant, then
+/// hangs while ignoring graceful signals.
+///
+/// `clippy::zombie_processes` is allowed deliberately: reaping the descendant is
+/// exactly what a daemonized language server's launcher does NOT do, and it is
+/// what the test under test has to cope with. Calling `wait()` here would block
+/// forever anyway (the descendant never exits on its own), and this process is
+/// itself destined for SIGKILL, at which point the descendant is reparented to
+/// init and reaped there.
+#[cfg(unix)]
+#[allow(clippy::zombie_processes)]
+fn run_fixture_editor_role() -> ! {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let descendant_pid_file = PathBuf::from(
+        std::env::var_os(CTO_FIXTURE_DESCENDANT_PID_FILE_ENV).unwrap_or_else(|| {
+            panic!("{CTO_FIXTURE_DESCENDANT_PID_FILE_ENV} must name the descendant PID file")
+        }),
+    );
+    // Keep the descendant's own diagnostics: its stdio must not stay on the
+    // pane PTY (a real daemonized helper closes it), but silently discarding a
+    // panic would turn any future breakage into an unexplained readiness
+    // timeout.
+    let descendant_log = descendant_pid_file.with_extension("pid.log");
+    let descendant_stderr =
+        fs::File::create(&descendant_log).expect("create descendant fixture log");
+    let exe = std::env::current_exe().expect("resolve the click-to-open test binary");
+
+    let mut command = Command::new(&exe);
+    command
+        .arg("--exact")
+        .arg(CTO_FIXTURE_TEST_NAME)
+        .arg("--test-threads=1")
+        // Without this libtest swallows the helper's panic output into its
+        // capture buffer, which is never flushed because the helper never exits.
+        .arg("--nocapture")
+        .env(CTO_FIXTURE_ROLE_ENV, "descendant")
+        .env(CTO_FIXTURE_PID_FILE_ENV, &descendant_pid_file)
+        .env_remove(CTO_FIXTURE_DESCENDANT_PID_FILE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(descendant_stderr));
+
+    // THIS IS THE POINT OF THE FIXTURE. `libc::setsid()` puts the descendant in
+    // a brand-new session and process group, so it is unreachable from any
+    // `killpg` aimed at the editor. Doing it in `pre_exec` (rather than in the
+    // descendant's own `main`) also guarantees it succeeds: a freshly forked
+    // child is never already a process-group leader, the one condition under
+    // which `setsid` fails with EPERM.
+    //
+    // Do not "simplify" this away. Without the session escape a `killpg`-based
+    // `AhPane::kill` would pass this test, which is precisely the regression
+    // the test exists to catch.
+    //
+    // SAFETY: between fork and exec the closure calls only the
+    // async-signal-safe `setsid(2)` and `signal(2)`, allocates nothing, and
+    // touches no parent-process locks.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SIG_IGN dispositions survive `exec`, so the descendant ignores
+            // the graceful signals from its very first instruction rather than
+            // racing the test's teardown.
+            for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command.spawn().expect("spawn the session-escaping fixture descendant");
+
+    ignore_graceful_termination_signals();
+    publish_fixture_pid();
+    park_fixture_forever()
+}
+
+/// The "language server": already in its own session courtesy of the editor's
+/// `pre_exec`, ignores graceful signals, and never exits on its own.
+#[cfg(unix)]
+fn run_fixture_descendant_role() -> ! {
+    // Re-asserted (the editor's `pre_exec` already installed SIG_IGN) so the
+    // invariant is visible locally and holds even if the spawn path changes.
+    ignore_graceful_termination_signals();
+    publish_fixture_pid();
+    park_fixture_forever()
+}
+
+/// Fixture entry point re-entered by
+/// `test_click_to_open_drop_terminates_editor_and_detached_descendant`.
+///
+/// During an ordinary suite run `AH_TUI_CTO_FIXTURE_ROLE` is unset and this
+/// returns immediately — it exists purely so the test binary can be re-executed
+/// as its own fixture, which is how the fixture gets a Rust `pre_exec` (and
+/// therefore `libc::setsid()`) without depending on the util-linux `setsid(1)`
+/// program that macOS does not ship.
+#[cfg(unix)]
+#[test]
+fn detached_editor_fixture_process() {
+    let Some(role) = std::env::var_os(CTO_FIXTURE_ROLE_ENV) else {
+        return;
+    };
+    match role.to_str() {
+        Some("editor") => run_fixture_editor_role(),
+        Some("descendant") => run_fixture_descendant_role(),
+        _ => panic!("unrecognised {CTO_FIXTURE_ROLE_ENV}={role:?}"),
+    }
+}
+
 #[derive(Default)]
 struct RecordingSwitch;
 impl TerminalModeSwitch for RecordingSwitch {
@@ -786,15 +991,34 @@ fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
     let root_pid_path = temp.path().join("editor.pid");
     let descendant_pid_path = temp.path().join("language-server.pid");
     let script_path = temp.path().join("editor-fixture.sh");
+    let editor_log_path = temp.path().join("editor.log");
+    let fixture_binary =
+        std::env::current_exe().expect("resolve the click-to-open test binary for re-entry");
+    // `AhPane::spawn` runs this through `$SHELL -c <path>`, so the entry point
+    // has to be a file the user's login shell can execute — it must not assume
+    // POSIX `VAR=x cmd` prefix syntax, which `fish` does not accept. A `#!/bin/sh`
+    // script keeps that contract while `exec` makes the editor process the pane's
+    // direct child, so `child_pid()` and the PID this fixture publishes agree.
+    //
+    // stderr goes to a log rather than the PTY so a fixture panic is readable
+    // after the fact; stdout stays on the PTY slave, matching what a real editor
+    // would hold open.
     let script = format!(
         "#!/bin/sh\n\
          set -eu\n\
-         printf '%s\\n' \"$$\" > '{}'\n\
-         setsid sh -c 'trap \"\" TERM HUP INT; printf \"%s\\n\" \"$$\" > \"{}\"; while :; do sleep 30; done' &\n\
-         trap '' TERM HUP INT\n\
-         wait\n",
-        root_pid_path.display(),
-        descendant_pid_path.display()
+         {role}=editor\n\
+         {pid_file}='{root_pid}'\n\
+         {descendant_pid_file}='{descendant_pid}'\n\
+         export {role} {pid_file} {descendant_pid_file}\n\
+         exec '{binary}' --exact {test_name} --test-threads=1 --nocapture 2>'{log}'\n",
+        role = CTO_FIXTURE_ROLE_ENV,
+        pid_file = CTO_FIXTURE_PID_FILE_ENV,
+        descendant_pid_file = CTO_FIXTURE_DESCENDANT_PID_FILE_ENV,
+        root_pid = root_pid_path.display(),
+        descendant_pid = descendant_pid_path.display(),
+        binary = fixture_binary.display(),
+        test_name = CTO_FIXTURE_TEST_NAME,
+        log = editor_log_path.display(),
     );
     fs::write(&script_path, script).expect("write editor fixture");
     let mut permissions =
@@ -823,6 +1047,21 @@ fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
     {
         session.pump_interactive_panes();
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if !root_pid_path.exists() || !descendant_pid_path.exists() {
+        // Fold the fixture's own stderr into the test log: a readiness timeout
+        // is otherwise indistinguishable between "the fixture failed to start"
+        // and "the fixture started but never published".
+        for (label, path) in [
+            ("editor", editor_log_path.clone()),
+            ("descendant", descendant_pid_path.with_extension("pid.log")),
+        ] {
+            diagnostics.record(format!(
+                "--- {label} fixture stderr ({}) ---\n{}",
+                path.display(),
+                fs::read_to_string(&path).unwrap_or_else(|error| format!("<unreadable: {error}>"))
+            ));
+        }
     }
     assert!(
         root_pid_path.exists() && descendant_pid_path.exists(),

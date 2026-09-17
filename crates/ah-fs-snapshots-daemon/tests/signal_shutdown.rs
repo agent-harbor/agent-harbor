@@ -4,7 +4,7 @@
 //! Process-level regressions for signal-driven daemon shutdown.
 //!
 //! These tests deliberately launch the real daemon binary. The managed
-//! AgentFS transports are small POSIX shell stand-ins, so the shutdown path is
+//! AgentHarborFS transports are small POSIX shell stand-ins, so the shutdown path is
 //! exercised without FUSE privileges or an interposition library. An idle
 //! client connection remains open while the signal is delivered; this catches
 //! shutdown implementations that wait forever for detached connection tasks.
@@ -12,9 +12,10 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use ah_fs_snapshots_daemon::client::{
-    AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsInterposeMountHints, AgentfsInterposeMountRequest, AgentfsInterposeStatusData,
-    AgentfsMaterializationMode, DaemonClient,
+    AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
+    AgentHarborFsFuseStatusData, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData,
+    AgentHarborFsMaterializationMode, DaemonClient,
 };
 use ah_fs_snapshots_daemon::types::{Request, Response};
 use ssz::{Decode, Encode};
@@ -107,10 +108,10 @@ impl TestControl {
 
     fn mount_fuse(
         &mut self,
-        request: AgentfsFuseMountRequest,
-    ) -> TestResult<AgentfsFuseStatusData> {
-        match self.send(Request::MountAgentfsFuse(request))? {
-            Response::AgentfsFuseStatus(status) => Ok(status),
+        request: AgentHarborFsFuseMountRequest,
+    ) -> TestResult<AgentHarborFsFuseStatusData> {
+        match self.send(Request::MountAgentHarborFsFuse(request))? {
+            Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(message) => Err(format!(
                 "daemon rejected FUSE mount: {}",
                 String::from_utf8_lossy(&message)
@@ -121,11 +122,13 @@ impl TestControl {
 
     fn mount_interpose(
         &mut self,
-        request: AgentfsInterposeMountRequest,
-        hints: AgentfsInterposeMountHints,
-    ) -> TestResult<AgentfsInterposeStatusData> {
-        match self.send(Request::MountAgentfsInterposeWithHints((request, hints)))? {
-            Response::AgentfsInterposeStatus(status) => Ok(status),
+        request: AgentHarborFsInterposeMountRequest,
+        hints: AgentHarborFsInterposeMountHints,
+    ) -> TestResult<AgentHarborFsInterposeStatusData> {
+        match self.send(Request::MountAgentHarborFsInterposeWithHints((
+            request, hints,
+        )))? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
             Response::Error(message) => Err(format!(
                 "daemon rejected interpose mount: {}",
                 String::from_utf8_lossy(&message)
@@ -252,12 +255,12 @@ impl CasePaths {
             daemon_pid: daemon_socket.with_extension("pid"),
             daemon_socket,
             fuse_runtime: root.join("fuse-runtime"),
-            fuse_control: fuse_mount.join(".agentfs/control"),
+            fuse_control: fuse_mount.join(".agentharborfs/control"),
             fuse_mount,
             fuse_stopped: root.join("fuse-stopped"),
             fuse_descendant_pid: root.join("fuse-descendant.pid"),
             interpose_runtime: root.join("interpose-runtime"),
-            interpose_socket: root.join("interpose-runtime/agentfs.sock"),
+            interpose_socket: root.join("interpose-runtime/agentharborfs.sock"),
             interpose_repo: root.join("repo"),
             interpose_stopped: root.join("interpose-stopped"),
             interpose_descendant_pid: root.join("interpose-descendant.pid"),
@@ -392,7 +395,7 @@ fn make_executable_script(path: &Path, contents: &str) -> TestResult {
 }
 
 fn create_fake_transports(root: &Path) -> TestResult<(PathBuf, PathBuf)> {
-    let fuse = root.join("fake-agentfs-fuse-host.sh");
+    let fuse = root.join("fake-agentharborfs-fuse-host.sh");
     make_executable_script(
         &fuse,
         r#"#!/bin/sh
@@ -401,9 +404,9 @@ mountpoint=
 for argument in "$@"; do
   mountpoint=$argument
 done
-mkdir -p "$mountpoint/.agentfs"
+mkdir -p "$mountpoint/.agentharborfs"
 cleanup() {
-  rm -f "$mountpoint/.agentfs/control"
+  rm -f "$mountpoint/.agentharborfs/control"
   rm -f "$SIGNAL_TEST_FUSE_DESCENDANT_PID"
   : > "$SIGNAL_TEST_FUSE_STOPPED"
   printf '%s\n' "fuse-stopped pid=$$" >> "$SIGNAL_TEST_TRANSPORT_LOG"
@@ -418,13 +421,13 @@ sleep 300 &
 descendant=$!
 printf '%s\n' "$descendant" > "$SIGNAL_TEST_FUSE_DESCENDANT_PID"
 trap cleanup TERM INT
-: > "$mountpoint/.agentfs/control"
-printf '%s\n' "fuse-started pid=$$ descendant=$descendant control=$mountpoint/.agentfs/control" >> "$SIGNAL_TEST_TRANSPORT_LOG"
+: > "$mountpoint/.agentharborfs/control"
+printf '%s\n' "fuse-started pid=$$ descendant=$descendant control=$mountpoint/.agentharborfs/control" >> "$SIGNAL_TEST_TRANSPORT_LOG"
 wait "$descendant"
 "#,
     )?;
 
-    let interpose = root.join("fake-agentfs-daemon.sh");
+    let interpose = root.join("fake-agentharborfs-daemon.sh");
     make_executable_script(
         &interpose,
         r#"#!/bin/sh
@@ -618,10 +621,13 @@ fn run_signal_case(
         .arg("--unrestricted")
         .arg("--log-level")
         .arg("debug")
-        .env("AGENTFS_FUSE_RUNTIME_DIR", &paths.fuse_runtime)
-        .env("AGENTFS_FUSE_HOST_BIN", &fake_fuse)
-        .env("AGENTFS_INTERPOSE_RUNTIME_DIR", &paths.interpose_runtime)
-        .env("AGENTFS_INTERPOSE_DAEMON_BIN", &fake_interpose)
+        .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &paths.fuse_runtime)
+        .env("AGENTHARBORFS_FUSE_HOST_BIN", &fake_fuse)
+        .env(
+            "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR",
+            &paths.interpose_runtime,
+        )
+        .env("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &fake_interpose)
         .env("SIGNAL_TEST_TRANSPORT_LOG", &log.path)
         .env("SIGNAL_TEST_FUSE_STOPPED", &paths.fuse_stopped)
         .env(
@@ -707,7 +713,7 @@ fn run_signal_case(
     // SAFETY: geteuid/getegid have no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
-    let fuse_status = control.mount_fuse(AgentfsFuseMountRequest {
+    let fuse_status = control.mount_fuse(AgentHarborFsFuseMountRequest {
         mount_point: path_bytes(&paths.fuse_mount),
         uid,
         gid,
@@ -716,11 +722,11 @@ fn run_signal_case(
         auto_unmount: false,
         writeback_cache: false,
         mount_timeout_ms: 5_000,
-        backstore: AgentfsFuseBackstore::InMemory(Vec::new()),
-        materialization_mode: AgentfsMaterializationMode::default(),
+        backstore: AgentHarborFsFuseBackstore::InMemory(Vec::new()),
+        materialization_mode: AgentHarborFsMaterializationMode::default(),
     })?;
     require(
-        AgentfsFuseState::from_code(fuse_status.state) == AgentfsFuseState::Running,
+        AgentHarborFsFuseState::from_code(fuse_status.state) == AgentHarborFsFuseState::Running,
         format!("fake FUSE transport did not reach Running: {fuse_status:?}"),
     )?;
     let fuse_pid = cleanup.track_transport(fuse_status.pid)?;
@@ -729,7 +735,7 @@ fn run_signal_case(
         "FUSE status reported a different runtime directory",
     )?;
     require(
-        read_pid(&paths.fuse_runtime.join("agentfs-fuse-host.pid"))? == fuse_pid,
+        read_pid(&paths.fuse_runtime.join("agentharborfs-fuse-host.pid"))? == fuse_pid,
         "FUSE PID file did not match the supervised process",
     )?;
     require(
@@ -755,20 +761,21 @@ fn run_signal_case(
 
     let interpose_status = control
         .mount_interpose(
-            AgentfsInterposeMountRequest {
+            AgentHarborFsInterposeMountRequest {
                 repo_root: path_bytes(&paths.interpose_repo),
                 uid,
                 gid,
                 mount_timeout_ms: 5_000,
             },
-            AgentfsInterposeMountHints {
+            AgentHarborFsInterposeMountHints {
                 socket_path: path_bytes(&paths.interpose_socket),
                 runtime_dir: path_bytes(&paths.interpose_runtime),
             },
         )
         .map_err(|error| format!("mount fake interpose transport: {error}"))?;
     require(
-        AgentfsFuseState::from_code(interpose_status.state) == AgentfsFuseState::Running,
+        AgentHarborFsFuseState::from_code(interpose_status.state)
+            == AgentHarborFsFuseState::Running,
         format!("fake interpose transport did not reach Running: {interpose_status:?}"),
     )?;
     let interpose_pid = cleanup.track_transport(interpose_status.pid)?;
@@ -780,7 +787,7 @@ fn run_signal_case(
     let backstore = decoded_path(interpose_status.backstore_root, "interpose backstore path")?;
     require(backstore.exists(), "interpose backstore was not created")?;
     require(
-        read_pid(&paths.interpose_runtime.join("agentfs-daemon.pid"))? == interpose_pid,
+        read_pid(&paths.interpose_runtime.join("agentharborfs-daemon.pid"))? == interpose_pid,
         "interpose PID file did not match the supervised process",
     )?;
     require(
@@ -934,11 +941,11 @@ fn run_signal_case(
         &paths.daemon_socket,
         &paths.daemon_pid,
         &paths.fuse_control,
-        &paths.fuse_runtime.join("agentfs-fuse-host.pid"),
+        &paths.fuse_runtime.join("agentharborfs-fuse-host.pid"),
         &paths.fuse_runtime.join("mountpoint"),
         &paths.fuse_descendant_pid,
         &paths.interpose_socket,
-        &paths.interpose_runtime.join("agentfs-daemon.pid"),
+        &paths.interpose_runtime.join("agentharborfs-daemon.pid"),
         &paths.interpose_descendant_pid,
         &backstore,
     ] {
@@ -956,7 +963,7 @@ fn run_signal_case(
         "interpose transport did not handle SIGTERM",
     )?;
     require(
-        directory_entries(&paths.fuse_mount.join(".agentfs"))?.is_empty(),
+        directory_entries(&paths.fuse_mount.join(".agentharborfs"))?.is_empty(),
         "FUSE control directory retained unexpected state",
     )?;
 
@@ -964,7 +971,7 @@ fn run_signal_case(
     require(
         fuse_entries
             == vec![
-                "agentfs-fuse-host.log".to_string(),
+                "agentharborfs-fuse-host.log".to_string(),
                 "fs-config.json".to_string(),
                 "status.json".to_string(),
             ],
@@ -992,7 +999,7 @@ fn run_signal_case(
 
     log.append_artifact(
         "FUSE host output",
-        &paths.fuse_runtime.join("agentfs-fuse-host.log"),
+        &paths.fuse_runtime.join("agentharborfs-fuse-host.log"),
     )?;
     log.append_artifact("FUSE status", &paths.fuse_runtime.join("status.json"))?;
     log.append_artifact(

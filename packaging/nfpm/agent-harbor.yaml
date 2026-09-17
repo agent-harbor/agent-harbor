@@ -9,7 +9,7 @@
 # app, ah-lib standard library, and declares Electron as a dependency.
 #
 # This produces lightweight deb/rpm/archlinux/apk packages from portable binaries.
-# Core binaries (ah, agentfs-fuse, agentfs-daemon, ah-fs-snapshots-daemon)
+# Core binaries (ah, agentharborfs-fuse, agentharborfs-daemon, ah-fs-snapshots-daemon)
 # are packaged as portable Linux payloads for maximum portability across Linux
 # distributions.
 #
@@ -20,12 +20,12 @@
 #   /usr/bin/ah                        - Stable launcher for activated payload
 #   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
 #   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
-#   /usr/bin/agentfs-fuse              - Stable launcher for activated payload
-#   /usr/bin/agentfs-daemon            - Stable launcher for activated payload
+#   /usr/bin/agentharborfs-fuse              - Stable launcher for activated payload
+#   /usr/bin/agentharborfs-daemon            - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
 #                                        Versioned package-source binaries
-#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so
-#                                        AgentFS interpose LD_PRELOAD shim
+#   /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so
+#                                        AgentHarborFS interpose LD_PRELOAD shim
 #   /usr/lib/agent-harbor/pkg/${VERSION}/lib/appium/
 #                                        Bundled Appium Node.js payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/
@@ -54,7 +54,7 @@ maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
   Agent Harbor - Unified AI Agent Runtime Suite
 
-  Includes the ah CLI, AgentFS filesystem components, snapshot daemon,
+  Includes the ah CLI, AgentHarborFS filesystem components, snapshot daemon,
   Electron desktop app, and ah-lib standard library. Browser-use and
   computer-use features depend on Electron and Playwright.
   Depends on agent-harbor-ai-tools for AI coding assistants
@@ -161,12 +161,12 @@ contents:
       mode: 0755
 
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
-    dst: /usr/bin/agentfs-fuse
+    dst: /usr/bin/agentharborfs-fuse
     file_info:
       mode: 0755
 
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
-    dst: /usr/bin/agentfs-daemon
+    dst: /usr/bin/agentharborfs-daemon
     file_info:
       mode: 0755
 
@@ -187,13 +187,13 @@ contents:
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/agentfs-fuse
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-fuse
+  - src: ${BINDIR}/agentharborfs-fuse
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-fuse
     file_info:
       mode: 0755
 
-  - src: ${BINDIR}/agentfs-daemon
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentfs-daemon
+  - src: ${BINDIR}/agentharborfs-daemon
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/agentharborfs-daemon
     file_info:
       mode: 0755
 
@@ -202,8 +202,8 @@ contents:
     file_info:
       mode: 0755
 
-  - src: ${LIBDIR}/libagentfs_interpose_shim.so
-    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentfs_interpose_shim.so
+  - src: ${LIBDIR}/libagentharborfs_interpose_shim.so
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/libagentharborfs_interpose_shim.so
     file_info:
       mode: 0644
 
@@ -237,7 +237,7 @@ contents:
     file_info:
       mode: 0644
 
-  # Note: The AgentFS interpose shim is intentionally versioned package data:
+  # Note: The AgentHarborFS interpose shim is intentionally versioned package data:
   # live sandboxed processes may keep it mapped across package upgrades.
   # Note: AI tools are installed via agent-harbor-ai-tools dependency
 

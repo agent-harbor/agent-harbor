@@ -22,7 +22,7 @@
 //!   extend its scrollback on demand.
 //!
 //! These are deliberately a **separate surface** from the `/timeline` +
-//! `/moments` AgentFS filesystem-snapshot RPCs: the terminal snapshot-moments
+//! `/moments` AgentHarborFS filesystem-snapshot RPCs: the terminal snapshot-moments
 //! read from `recording.ahr` carry PTY byte anchors and terminal scrollback
 //! line indices, which the filesystem-oriented `SessionMoment` does not model
 //! (see the M13 deliverable, which sanctions
@@ -229,7 +229,7 @@ fn replay_recording(replay: ReplayResult) -> ServerResult<ReplayedRecording> {
                 // (including scrollback) exactly as a local viewer would.
                 let full = terminal.record_snapshot(snapshot.clone());
                 // Session-Sharing M16: an in-VM terminal moment carries its
-                // correlated AgentFS snapshot id encoded in the label. Decode it
+                // correlated AgentHarborFS snapshot id encoded in the label. Decode it
                 // so the follower can browse/diff the tree at this moment; the
                 // human-readable remainder (if any) stays as the moment label.
                 let (fs_snapshot_id, human_label) = match full.label.as_deref() {

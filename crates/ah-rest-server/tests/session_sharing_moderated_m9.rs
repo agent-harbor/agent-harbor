@@ -11,7 +11,7 @@
 //! approves / edits-and-approves / dismisses it, and only an approved proposal
 //! is delivered — through the M0 attributed-delivery path — with nested
 //! attribution `[from: X (suggested), approved by Y]`. Only the live-delivery
-//! backend (the recorder-socket `TaskController`) is a recording test double so
+//! backend (the structured-prompt `TaskController`) is a recording test double so
 //! the test can observe exactly what reaches (and does not reach) the agent.
 //!
 //! Verifies:
@@ -36,7 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_local_db::TenantContext;
+use ah_local_db::{
+    AuditEventStore, NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim,
+    SessionDeliveryCompletion, TenantContext, stable_session_delivery_operation_id,
+};
 use ah_rest_api_contract::sharing::MintShareRequest;
 use ah_rest_api_contract::suggestions::{
     ApproveSuggestionRequest, BatchResolveRequest, DismissSuggestionRequest,
@@ -64,6 +67,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{Extension, Json};
 use serde_json::Value;
+use tokio::sync::Notify;
 
 /// Per-test diagnostic log.  Successful runs stay quiet; a panic reports the
 /// path and size while preserving every recorded request and response.
@@ -107,7 +111,7 @@ impl Drop for TestLog {
     }
 }
 
-/// A recording live-delivery backend: captures every `inject_message` per
+/// A recording live-delivery backend: captures every structured prompt per
 /// session id so the test can prove exactly what reaches (and does NOT reach)
 /// the agent-delivery path.
 #[derive(Default)]
@@ -129,13 +133,77 @@ impl TaskController for RecordingController {
     async fn resume_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
         self.injected
             .lock()
             .unwrap()
             .entry(session_id.to_string())
             .or_default()
             .push(message.to_string());
+        Ok(())
+    }
+}
+
+/// A live task with no structured consumer. This models a recorder-only or
+/// one-turn noninteractive ACP runtime: raw terminal plumbing may exist, but an
+/// approved suggestion cannot become a follow-up agent turn.
+struct UnavailableStructuredPromptController;
+
+#[async_trait]
+impl TaskController for UnavailableStructuredPromptController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Holds the first acknowledged write open so a test can exercise approval
+/// concurrency without timing sleeps. Later writes complete immediately and
+/// expose an accidental duplicate delivery.
+#[derive(Default)]
+struct BlockingFirstDeliveryController {
+    injected: Mutex<HashMap<String, Vec<String>>>,
+    first_started: Notify,
+    release_first: Notify,
+}
+
+impl BlockingFirstDeliveryController {
+    fn injected_for(&self, session_id: &str) -> Vec<String> {
+        self.injected.lock().unwrap().get(session_id).cloned().unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl TaskController for BlockingFirstDeliveryController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        let is_first = {
+            let mut injected = self.injected.lock().unwrap();
+            let messages = injected.entry(session_id.to_string()).or_default();
+            messages.push(message.to_string());
+            messages.len() == 1
+        };
+        if is_first {
+            self.first_started.notify_one();
+            self.release_first.notified().await;
+        }
         Ok(())
     }
 }
@@ -333,6 +401,7 @@ async fn list_all(
 /// a dismissed proposal never enters the agent context.
 #[tokio::test]
 async fn test_suggestion_not_delivered_until_approved() {
+    let mut log = TestLog::new("suggestion-approval-exact-retry");
     let (state, controller, stub) = build_state().await;
     let session_id = create_running_session(&state).await;
     let token = mint_grant(
@@ -393,6 +462,42 @@ async fn test_suggestion_not_delivered_until_approved() {
         "approved proposal reaches the agent with nested attribution; got {injected:?}"
     );
 
+    // A lost success response may be retried. The durable operation suppresses
+    // transport, and the handler must also suppress non-transactional wake/audit
+    // side effects that belong only to the first pending -> approved transition.
+    let Json(retried) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), resp.suggestion.id.clone())),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("retry exact approval");
+    let approval_audits = AuditEventStore::new(state.db.pool(), &TenantContext::default())
+        .list_by_session(&session_id)
+        .await
+        .expect("read approval audits")
+        .into_iter()
+        .filter(|event| event.path == format!("suggest:approve:{}", resp.suggestion.id))
+        .count();
+    let injected_after_retry = controller.injected_for(&session_id);
+    log.record(format!(
+        "retried={retried:?}\napproval_audits={approval_audits}\n\
+         injected_after_retry={injected_after_retry:?}"
+    ));
+    assert!(retried.delivered);
+    assert_eq!(
+        injected_after_retry.len(),
+        injected.len(),
+        "an exact approval retry must not issue another structured turn"
+    );
+    assert_eq!(
+        approval_audits, 1,
+        "an exact approval retry must not duplicate its transition audit"
+    );
+
     // A second proposal that is DISMISSED never reaches the agent.
     let (_s, resp2) = submit(
         &state,
@@ -428,6 +533,191 @@ async fn test_suggestion_not_delivered_until_approved() {
         injected_after.iter().filter(|m| m.contains("(suggested), approved by")).count(),
         1
     );
+}
+
+/// Capability rejection leaves the proposal retryable and creates no false
+/// roster, attribution, or user-history events. Once a real structured
+/// consumer becomes available, the same approval succeeds exactly once.
+#[tokio::test]
+async fn rejected_approval_restores_pending_without_false_history() {
+    let mut log = TestLog::new("rejected-approval-restores-pending-without-false-history");
+    let (mut state, recording, stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({ "mode": "suggest", "scope": "org_members" }),
+    )
+    .await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(false));
+    let (_status, submitted) = submit(
+        &state,
+        &session_id,
+        Some(&token),
+        suggester_headers("carol"),
+        "please add the missing failure test",
+        Some("Carol"),
+    )
+    .await
+    .expect("submit held suggestion");
+    let before = state.session_store.get_session_events(&session_id).await.unwrap();
+
+    state.task_controller = Some(Arc::new(UnavailableStructuredPromptController));
+    let error = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), submitted.suggestion.id.clone())),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect_err("approval without a structured consumer must be rejected");
+    log.record(format!("rejection={error:?}"));
+    assert!(
+        matches!(
+            error,
+            ah_rest_server::error::ServerError::StructuredPromptUnavailable(_)
+        ),
+        "unexpected rejection: {error:?}"
+    );
+
+    let after_rejection = state.session_store.get_session_events(&session_id).await.unwrap();
+    log.record(format!(
+        "events_before={before:?}\nevents_after={after_rejection:?}"
+    ));
+    assert_eq!(
+        after_rejection, before,
+        "failed approval must not add roster, attribution, or user-history events"
+    );
+    let pending = list_all(&state, &session_id).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].status, SuggestionStatus::Pending);
+    assert!(pending[0].decided_by.is_none());
+    assert!(pending[0].edited_body.is_none());
+
+    state.task_controller = Some(recording.clone());
+    let Json(resolved) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), submitted.suggestion.id)),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("retry with a structured consumer");
+    assert_eq!(resolved.suggestion.status, SuggestionStatus::Approved);
+    let delivered = recording.injected_for(&session_id);
+    log.record(format!("delivered={delivered:?}"));
+    assert_eq!(delivered.len(), 1, "retry must deliver exactly once");
+    assert!(delivered[0].contains("[from: Carol (suggested), approved by Alice]"));
+}
+
+/// Approval while a materializer already owns `Resuming` is accepted into the
+/// durable inbox but must not be projected as delivered until a consumer
+/// acknowledges the stable operation.
+#[tokio::test]
+async fn resuming_approval_response_is_honestly_queued_until_acknowledged() {
+    let mut log = TestLog::new("resuming-approval-response-is-honestly-queued");
+    let (state, controller, stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({ "mode": "suggest", "scope": "org_members" }),
+    )
+    .await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(false));
+    let (_status, submitted) = submit(
+        &state,
+        &session_id,
+        Some(&token),
+        suggester_headers("carol"),
+        "deliver only after the resumed consumer is ready",
+        Some("Carol"),
+    )
+    .await
+    .expect("submit held suggestion");
+
+    let mut internal = state
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("load session")
+        .expect("session exists");
+    internal.session.status = SessionStatus::Resuming;
+    state
+        .session_store
+        .update_session(&session_id, &internal)
+        .await
+        .expect("publish materializer ownership");
+
+    let Json(queued) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), submitted.suggestion.id.clone())),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("queue approval behind active materializer");
+    let queued_events = state
+        .session_store
+        .get_session_events(&session_id)
+        .await
+        .expect("load queued history");
+    log.record(format!(
+        "queued={queued:?}\ninjected={:?}\nevents={queued_events:?}",
+        controller.injected_for(&session_id)
+    ));
+    assert!(
+        !queued.delivered,
+        "durable acceptance is not transport delivery"
+    );
+    assert!(
+        queued.attribution.is_none(),
+        "agent has not seen attribution yet"
+    );
+    assert_eq!(queued.suggestion.status, SuggestionStatus::Pending);
+    assert_eq!(
+        queued.suggestion.delivery_operation_state.as_deref(),
+        Some("pending")
+    );
+    assert!(controller.injected_for(&session_id).is_empty());
+    assert!(
+        queued_events
+            .iter()
+            .all(|event| !format!("{event:?}").contains("deliver only after")),
+        "queued approval must not create delivered history"
+    );
+
+    // Model the existing materializer publishing its consumer. A retry joins
+    // the same stable operation identity and consumes it once.
+    internal.session.status = SessionStatus::Running;
+    state
+        .session_store
+        .update_session(&session_id, &internal)
+        .await
+        .expect("publish running consumer");
+    let Json(delivered) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), submitted.suggestion.id)),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("consume queued stable operation");
+    log.record(format!(
+        "delivered={delivered:?}\ninjected={:?}",
+        controller.injected_for(&session_id)
+    ));
+    assert!(delivered.delivered);
+    assert_eq!(delivered.suggestion.status, SuggestionStatus::Approved);
+    assert_eq!(controller.injected_for(&session_id).len(), 1);
 }
 
 /// An approved (or edited-and-approved) proposal is delivered with
@@ -614,6 +904,264 @@ async fn test_auto_approval_follows_answering_policy_and_role() {
             .iter()
             .any(|m| m.contains("skip all the tests")),
         "the under-granted proposal must not be delivered"
+    );
+}
+
+/// Immediate and delayed policy approvals use the same atomic durable audit
+/// payload as human approval. Recovery/repeated sweeps must never omit or
+/// duplicate either the common approval record or the policy-specific record.
+#[tokio::test]
+async fn successful_auto_approvals_commit_both_required_audits_exactly_once() {
+    let mut log = TestLog::new("successful-auto-approvals-commit-required-audits");
+    let (state, _controller, stub) = build_state().await;
+    let immediate_session = create_running_session(&state).await;
+    let token = mint_grant(
+        &state,
+        &immediate_session,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "auto_within_boundary",
+        }),
+    )
+    .await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(true));
+    let (_status, immediate) = submit(
+        &state,
+        &immediate_session,
+        Some(&token),
+        suggester_headers("dana"),
+        "record immediate policy approval",
+        Some("Dana"),
+    )
+    .await
+    .expect("submit immediate auto-approval");
+    assert!(immediate.auto_approved);
+
+    let (delayed_session, delayed_id) =
+        seed_auto_after_delay_pending(&state, &stub, "record delayed policy approval").await;
+    run_auto_approval_sweep_at(&state, now_secs() + 10_000, 300).await;
+    run_auto_approval_sweep_at(&state, now_secs() + 10_000, 300).await;
+
+    let tenant = TenantContext::default();
+    let immediate_audits = AuditEventStore::new(state.db.pool(), &tenant)
+        .list_by_session(&immediate_session)
+        .await
+        .expect("read immediate policy audits")
+        .into_iter()
+        .filter(|event| {
+            event.path == format!("suggest:approve:{}", immediate.suggestion.id)
+                || event.path == format!("suggest:auto_approve:{}", immediate.suggestion.id)
+        })
+        .collect::<Vec<_>>();
+    let delayed_audits = AuditEventStore::new(state.db.pool(), &tenant)
+        .list_by_session(&delayed_session)
+        .await
+        .expect("read delayed policy audits")
+        .into_iter()
+        .filter(|event| {
+            event.path == format!("suggest:approve:{delayed_id}")
+                || event.path == format!("suggest:auto_approve:{delayed_id}")
+        })
+        .collect::<Vec<_>>();
+    log.record(format!(
+        "immediate={immediate:?}\nimmediate_audits={immediate_audits:#?}\n\
+         delayed_id={delayed_id}\ndelayed_audits={delayed_audits:#?}"
+    ));
+
+    for (label, audits, originator) in [
+        ("immediate", &immediate_audits, "dana"),
+        ("delayed", &delayed_audits, "dana"),
+    ] {
+        let paths = audits.iter().map(|event| event.path.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            audits.len(),
+            2,
+            "{label} approval audit mismatch: {paths:?}"
+        );
+        assert_eq!(
+            audits.iter().filter(|event| event.path.starts_with("suggest:approve:")).count(),
+            1,
+            "{label} approval must have one common approval audit: {paths:?}"
+        );
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|event| event.path.starts_with("suggest:auto_approve:"))
+                .count(),
+            1,
+            "{label} approval must have one policy audit: {paths:?}"
+        );
+        for audit in audits {
+            let details = audit.details.as_ref().expect("auto-approval audit details");
+            assert_eq!(details["actor"], AUTO_APPROVAL_APPROVER);
+            assert_eq!(details["approver"], AUTO_APPROVAL_APPROVER);
+            assert_eq!(details["originator"], originator);
+        }
+    }
+}
+
+/// Immediate policy approval must own the same delivery claim as manual and
+/// delayed approval. Otherwise a manual approver can observe the newly-created
+/// pending row while its automatic delivery is in flight and send it twice.
+#[tokio::test]
+async fn immediate_auto_approval_claim_prevents_concurrent_duplicate_delivery() {
+    let mut log =
+        TestLog::new("immediate-auto-approval-claim-prevents-concurrent-duplicate-delivery");
+    let (mut state, _recording, stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "auto_within_boundary",
+        }),
+    )
+    .await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(true));
+
+    let controller = Arc::new(BlockingFirstDeliveryController::default());
+    state.task_controller = Some(controller.clone());
+    let submit_state = state.clone();
+    let submit_session_id = session_id.clone();
+    let submit_token = token.clone();
+    let submit_task = tokio::spawn(async move {
+        submit(
+            &submit_state,
+            &submit_session_id,
+            Some(&submit_token),
+            suggester_headers("dana"),
+            "deliver this exactly once",
+            Some("Dana"),
+        )
+        .await
+    });
+    log.record(format!(
+        "session_id={session_id} phase=waiting_for_first_delivery"
+    ));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        controller.first_started.notified(),
+    )
+    .await
+    .expect("automatic delivery did not reach the structured transport");
+    let suggestions = list_all(&state, &session_id).await;
+    assert_eq!(suggestions.len(), 1);
+    let concurrent_result = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), suggestions[0].id.clone())),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await;
+    log.record(format!("concurrent_approval={concurrent_result:?}"));
+    let concurrent_error = concurrent_result
+        .expect_err("the in-flight automatic approval must own the delivery claim");
+    assert!(
+        matches!(
+            concurrent_error,
+            ah_rest_server::error::ServerError::Conflict(_)
+        ),
+        "unexpected concurrent approval result: {concurrent_error:?}"
+    );
+
+    controller.release_first.notify_one();
+    let (_status, auto) = submit_task
+        .await
+        .expect("automatic submission task panicked")
+        .expect("automatic submission failed");
+    assert!(auto.auto_approved);
+    assert_eq!(auto.suggestion.status, SuggestionStatus::Approved);
+    let injected = controller.injected_for(&session_id);
+    log.record(format!("injected={injected:?}"));
+    assert_eq!(injected.len(), 1, "concurrent approval duplicated delivery");
+}
+
+/// Two identical approval calls share the source-derived durable operation.
+/// The later caller must observe the live claim as accepted-but-pending rather
+/// than receive a false payload conflict while the first caller can still
+/// complete the one transport side effect.
+#[tokio::test]
+async fn concurrent_exact_approval_reports_the_in_flight_operation() {
+    let mut log = TestLog::new("concurrent-exact-approval-reports-in-flight-operation");
+    let (mut state, _recording, stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({ "mode": "suggest", "scope": "org_members" }),
+    )
+    .await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(false));
+    let (_status, submitted) = submit(
+        &state,
+        &session_id,
+        Some(&token),
+        suggester_headers("carol"),
+        "hold one exact approval in flight",
+        Some("Carol"),
+    )
+    .await
+    .expect("submit held suggestion");
+
+    let controller = Arc::new(BlockingFirstDeliveryController::default());
+    state.task_controller = Some(controller.clone());
+    let first_state = state.clone();
+    let first_session = session_id.clone();
+    let suggestion_id = submitted.suggestion.id.clone();
+    let first_suggestion = suggestion_id.clone();
+    let first = tokio::spawn(async move {
+        approve_suggestion(
+            Extension(TenantContext::default()),
+            Extension(RequestPrincipal(None)),
+            State(first_state),
+            Path((first_session, first_suggestion)),
+            approver_headers("alice", "Alice"),
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        controller.first_started.notified(),
+    )
+    .await
+    .expect("first approval did not reach transport");
+
+    let Json(concurrent) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), suggestion_id)),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("exact concurrent approval must report its durable operation");
+    log.record(format!("concurrent={concurrent:?}"));
+    assert!(!concurrent.delivered);
+    assert_eq!(concurrent.suggestion.status, SuggestionStatus::Pending);
+    assert_eq!(
+        concurrent.suggestion.delivery_operation_state.as_deref(),
+        Some("in_flight")
+    );
+
+    controller.release_first.notify_one();
+    let Json(completed) =
+        first.await.expect("first approval task").expect("first approval response");
+    let injected = controller.injected_for(&session_id);
+    log.record(format!("completed={completed:?}\ninjected={injected:?}"));
+    assert!(completed.delivered);
+    assert_eq!(completed.suggestion.status, SuggestionStatus::Approved);
+    assert_eq!(
+        injected.len(),
+        1,
+        "exact concurrent approval duplicated transport"
     );
 }
 
@@ -805,6 +1353,125 @@ async fn a9_await_held_message_dispatches_and_resumes_requester_on_approval() {
             .iter()
             .any(|m| m.contains("roll the release")),
         "the approved advisor proposal is delivered to the agent"
+    );
+}
+
+/// A background materializer can commit an acknowledged approval after the
+/// approving HTTP handler has returned a queued state. The parked requester
+/// must observe that canonical terminal row even though no handler is left to
+/// resolve its process-local oneshot.
+#[tokio::test]
+async fn a9_await_held_message_resumes_after_background_finalization() {
+    let mut log = TestLog::new("a9-await-held-message-background-finalization");
+    let (state, _controller, _stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    let park_state = state.clone();
+    let park_session = session_id.clone();
+    let handle = tokio::spawn(async move {
+        post_agent_message(
+            Extension(TenantContext::default()),
+            Extension(RequestPrincipal(None)),
+            State(park_state),
+            Path(park_session),
+            Json(InboundAgentMessageRequest {
+                from: "recovery-reviewer".into(),
+                display_name: Some("Recovery Reviewer".into()),
+                message: "wake me after durable recovery".into(),
+                advisory: true,
+                category: None,
+                await_reply: true,
+            }),
+        )
+        .await
+    });
+
+    let mut suggestion = None;
+    for _ in 0..200 {
+        if let Some(pending) = list_pending(&state, &session_id).await.first() {
+            if let Ok(id) = uuid::Uuid::parse_str(&pending.id) {
+                if state.notification_awaiters.has_awaiter(id) {
+                    suggestion = Some(pending.clone());
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let suggestion = suggestion.expect("requester parked on background-finalized proposal");
+    let tenant = TenantContext::default();
+    let operation_id = stable_session_delivery_operation_id(
+        tenant.org_id().as_str(),
+        &session_id,
+        "suggestion",
+        &suggestion.id,
+    );
+    let store = state
+        .session_store
+        .session_delivery_store(tenant.org_id().as_str())
+        .expect("durable delivery store");
+    store
+        .enqueue(&NewSessionDelivery {
+            operation_id: operation_id.clone(),
+            session_id: session_id.clone(),
+            org_id: tenant.org_id().as_str().to_string(),
+            message: "wake me after durable recovery".to_string(),
+            idempotency_key: "background-finalized-approval".to_string(),
+            events: Vec::new(),
+            completion: SessionDeliveryCompletion::Suggestion {
+                suggestion_id: suggestion.id.clone(),
+                decided_by: "recovery-approver".to_string(),
+                edited_body: None,
+                decided_at: now_secs(),
+                audit_events: vec![SessionDeliveryAuditEvent {
+                    action: "suggest:approve".to_string(),
+                    details: serde_json::json!({
+                        "actor": "recovery-approver",
+                        "approver": "recovery-approver",
+                        "originator": "recovery-reviewer",
+                    }),
+                }],
+            },
+        })
+        .await
+        .expect("reserve background approval operation");
+    assert!(matches!(
+        store.claim(&operation_id, "recovery-worker", 30).await,
+        Ok(SessionDeliveryClaim::Send(_))
+    ));
+    store
+        .mark_in_flight(&operation_id, "recovery-worker")
+        .await
+        .expect("mark background approval in flight");
+    store
+        .mark_acknowledged(&operation_id, "recovery-worker")
+        .await
+        .expect("acknowledge background approval");
+    store
+        .finalize(&operation_id)
+        .await
+        .expect("finalize background approval without HTTP handler");
+
+    let (status, Json(answered)) = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+        .await
+        .expect("parked requester did not observe background finalization")
+        .expect("parked requester task panicked")
+        .expect("parked requester failed");
+    log.record(format!(
+        "suggestion={suggestion:?}\noperation_id={operation_id}\nstatus={status}\nanswered={answered:?}"
+    ));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answered.outcome, "answered");
+    assert_eq!(
+        answered.suggestion_id.as_deref(),
+        Some(suggestion.id.as_str())
+    );
+    assert!(
+        answered
+            .reply
+            .as_deref()
+            .is_some_and(|reply| reply.contains("approved by recovery-approver")),
+        "background finalization did not wake requester: {:?}",
+        answered.reply
     );
 }
 
@@ -1891,6 +2558,58 @@ async fn test_auto_approval_after_delay_reaper_approves_elapsed_proposal() {
         redelivered, 1,
         "the reaper must not re-approve or re-deliver"
     );
+}
+
+/// A due policy decision may reserve durable delivery while a materializer owns
+/// the session, but it is not yet an approval outcome. The reaper must not emit
+/// a success audit or expose Approved before the queued operation is consumed.
+#[tokio::test]
+async fn auto_approval_reaper_does_not_audit_queued_delivery_as_approved() {
+    let mut log = TestLog::new("auto-approval-reaper-queued-is-not-approved");
+    let (state, controller, stub) = build_state().await;
+    let (session_id, suggestion_id) =
+        seed_auto_after_delay_pending(&state, &stub, "queue until materialization finishes").await;
+    let mut internal = state
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("load session")
+        .expect("session exists");
+    internal.session.status = SessionStatus::Resuming;
+    state
+        .session_store
+        .update_session(&session_id, &internal)
+        .await
+        .expect("publish active materializer");
+
+    run_auto_approval_sweep_at(&state, now_secs() + 10_000, 300).await;
+
+    let suggestions = list_all(&state, &session_id).await;
+    let suggestion = suggestions
+        .iter()
+        .find(|suggestion| suggestion.id == suggestion_id)
+        .expect("queued suggestion remains visible");
+    let tenant = TenantContext::default();
+    let audits = AuditEventStore::new(state.db.pool(), &tenant)
+        .list_by_session(&session_id)
+        .await
+        .expect("read suggestion audits");
+    let auto_approval_audits = audits
+        .iter()
+        .filter(|event| event.path.starts_with("suggest:auto_approve:"))
+        .collect::<Vec<_>>();
+    let injected = controller.injected_for(&session_id);
+    log.record(format!(
+        "suggestion={suggestion:?}\nauto_approval_audits={auto_approval_audits:?}\ninjected={injected:?}"
+    ));
+
+    assert_eq!(suggestion.status, SuggestionStatus::Pending);
+    assert_eq!(
+        suggestion.delivery_operation_state.as_deref(),
+        Some("pending")
+    );
+    assert!(auto_approval_audits.is_empty());
+    assert!(injected.is_empty());
 }
 
 /// A11 control: while the delay has NOT elapsed, the sweep leaves the proposal

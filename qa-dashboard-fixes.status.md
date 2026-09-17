@@ -180,7 +180,7 @@ All 8 MANUAL-PENDING scenarios from TUI-Dashboard-Test-Scenarios.md verified in 
   - Blank rows identical to text rows — no stripe artifacts
 - **DS-109**: Double-ESC exit. `tmux list-sessions` confirmed `ah` session completely removed
   - Only pre-existing sessions remained (fuse-performance, tui-mvp, viewer-test)
-- **Test suite**: `just test-rust` passed (only pre-existing agentfs FUSE failures). `just lint-rust` clean.
+- **Test suite**: `just test-rust` passed (only pre-existing agentharborfs FUSE failures). `just lint-rust` clean.
 
 ### Session 5 (2026-02-09 09:34-10:10) — Comprehensive AUTO-PASS Live Verification
 
@@ -318,7 +318,7 @@ Log: `/tmp/qa-dashboard-live-20260209-114603.log`
 
 ```
 just lint-rust   → PASS (only pre-existing sandbox-fs warning)
-just test-rust   → 5148 passed, 16 failed (all pre-existing: 14 agentfs FUSE, 1 flaky acp_session_joining, 1 fs-snapshots)
+just test-rust   → 5148 passed, 16 failed (all pre-existing: 14 agentharborfs FUSE, 1 flaky acp_session_joining, 1 fs-snapshots)
 prek run         → PASS (cargo fmt, prettier, SPDX headers all passed; clippy failure is pre-existing sandbox-fs)
 ```
 
@@ -356,7 +356,7 @@ Full automated arena QA script (`scripts/qa-arena-live.sh`) exercised 15 scenari
 
 ```
 just lint-rust   → PASS (only pre-existing sandbox-fs warning)
-just test-rust   → 5149 passed, 15 failed (all pre-existing: agentfs FUSE + flaky tests)
+just test-rust   → 5149 passed, 15 failed (all pre-existing: agentharborfs FUSE + flaky tests)
 prek run         → PASS (only pre-existing sandbox-fs clippy warning)
 ```
 

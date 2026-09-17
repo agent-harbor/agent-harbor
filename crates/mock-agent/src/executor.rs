@@ -24,6 +24,7 @@ use ah_scenario_format::{
 };
 use anyhow::Result;
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, Instant, sleep};
@@ -680,6 +681,25 @@ impl Agent for ScenarioAgent {
 
 fn record_and_validate_prompt(args: &PromptRequest) -> Result<(), String> {
     let prompt_text = prompt_request_text(args);
+
+    // The legacy log intentionally contains only the latest prompt. Tests that
+    // need delivery cardinality use the append-only JSON-lines trace so two
+    // identical ACP turns cannot be hidden by an overwrite.
+    if let Ok(path) = std::env::var("MOCK_AGENT_PROMPT_TRACE") {
+        if !path.trim().is_empty() {
+            let encoded = serde_json::to_string(&prompt_text)
+                .map_err(|err| format!("failed to encode prompt trace entry: {err}"))?;
+            let mut trace =
+                std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(
+                    |err| format!("failed to open MOCK_AGENT_PROMPT_TRACE {path}: {err}"),
+                )?;
+            writeln!(trace, "{encoded}")
+                .map_err(|err| format!("failed to append MOCK_AGENT_PROMPT_TRACE {path}: {err}"))?;
+            trace
+                .flush()
+                .map_err(|err| format!("failed to flush MOCK_AGENT_PROMPT_TRACE {path}: {err}"))?;
+        }
+    }
 
     if let Ok(path) = std::env::var("MOCK_AGENT_PROMPT_LOG") {
         if !path.trim().is_empty() {

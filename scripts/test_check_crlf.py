@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -22,6 +23,15 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    # The hook runs this as `python3 -m unittest scripts.test_check_crlf` from
+    # the repository root, which already puts ROOT on the path; running the
+    # file directly puts `scripts/` there instead. Append rather than insert so
+    # the repository can never shadow a stdlib module.
+    sys.path.append(str(ROOT))
+
+from scripts.hook_test_env import scrubbed_git_env  # noqa: E402
+
 MODULE_PATH = ROOT / "scripts" / "hooks" / "check-crlf.py"
 SPEC = importlib.util.spec_from_file_location("check_crlf", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
@@ -29,8 +39,49 @@ check_crlf = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check_crlf)
 
 
-def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    # `env=scrubbed_git_env()` is load-bearing, not hygiene — see the docstring
+    # in `scripts/hook_test_env.py`. Without it this call writes into the HOST
+    # index whenever the suite runs as the `verify-crlf-guard` hook.
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        env=scrubbed_git_env(),
+    )
+
+
+def _tracked_eol(cwd: Path) -> dict[str, tuple[str, str, str]]:
+    """Return tracked paths mapped to git's index/worktree EOL state."""
+
+    listed = _git(cwd, "ls-files", "--eol", "-z")
+    entries: dict[str, tuple[str, str, str]] = {}
+    for record in listed.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not record:
+            continue
+        metadata, path = record.split("\t", 1)
+        parts = metadata.split(None, 2)
+        assert len(parts) >= 2, f"unexpected git ls-files --eol record: {record!r}"
+        index_state = parts[0].removeprefix("i/")
+        worktree_state = parts[1].removeprefix("w/")
+        attr_state = ""
+        if len(parts) == 3:
+            attr_state = parts[2].removeprefix("attr/").strip()
+        entries[path] = (index_state, worktree_state, attr_state)
+    return entries
+
+
+def _noncanonical_text_blobs(
+    entries: dict[str, tuple[str, str, str]],
+) -> dict[str, tuple[str, str]]:
+    """Return tracked text paths whose git index state is not canonical LF."""
+
+    return {
+        path: (index_state, attr_state)
+        for path, (index_state, _, attr_state) in entries.items()
+        if attr_state != "-text" and index_state in {"crlf", "mixed"}
+    }
 
 
 @contextmanager
@@ -50,10 +101,23 @@ def scratch_repo(attributes: str = "* text=auto eol=lf\n"):
         _git(repo, "commit", "-q", "-m", "initial")
         previous = Path.cwd()
         os.chdir(repo)
+        # Strip `GIT_*` from the ambient environment for the body of the test,
+        # not only from the `_git` subprocesses above. The cases call
+        # `check_crlf.main()` IN-PROCESS, and the hook module runs its own
+        # `git show HEAD:<path>` / `git check-attr` through `subprocess`; those
+        # inherit `os.environ` directly, so an unscrubbed `GIT_DIR` would send
+        # them at the host repository while `cwd` pointed at the scratch one.
+        # That does not merely risk corruption — it silently answers every
+        # assertion from the WRONG repository, which is a green suite that
+        # tested nothing. See `scripts/hook_test_env.scrubbed_git_env`.
+        inherited_git_vars = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+        for name in inherited_git_vars:
+            del os.environ[name]
         try:
             yield repo
         finally:
             os.chdir(previous)
+            os.environ.update(inherited_git_vars)
 
 
 class CrlfGuardTests(unittest.TestCase):
@@ -129,28 +193,124 @@ class CrlfGuardTests(unittest.TestCase):
 class RepositoryIsLfTests(unittest.TestCase):
     """The tree itself must satisfy the guard, or the guard is decorative."""
 
-    # cmd.exe reads .cmd files with CRLF; that is declared in .gitattributes.
-    EXPECTED_CRLF = {"dev-bin/cargo.cmd"}
-
-    def test_no_tracked_text_file_carries_crlf(self) -> None:
-        listed = subprocess.run(
-            ["git", "grep", "-Il", "\r", "--", "."],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        offenders = {
-            line.strip()
-            for line in listed.stdout.splitlines()
-            if line.strip()
-        } - self.EXPECTED_CRLF
+    def test_tracked_text_blobs_are_canonical_lf(self) -> None:
+        entries = _tracked_eol(ROOT)
+        offenders = _noncanonical_text_blobs(entries)
         self.assertEqual(
             offenders,
-            set(),
-            "tracked text files carry CRLF; run "
-            "`python3 scripts/hooks/check-crlf.py --fix <paths>`",
+            {},
+            "tracked text blobs are not canonical LF in git; run "
+            "`git add --renormalize -- <paths>`",
         )
+
+    def test_eol_listing_flags_crlf_index_blobs_even_for_crlf_checkouts(self) -> None:
+        with scratch_repo(attributes="") as repo:
+            wrapper = repo / "wrapper.cmd"
+            wrapper.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+            _git(repo, "add", "wrapper.cmd")
+            _git(repo, "commit", "-q", "-m", "add wrapper")
+            (repo / ".gitattributes").write_bytes(b"*.cmd text eol=crlf\n")
+            _git(repo, "add", ".gitattributes")
+            _git(repo, "commit", "-q", "-m", "declare cmd checkout crlf")
+
+            malformed = _tracked_eol(repo)["wrapper.cmd"]
+            self.assertEqual(malformed, ("crlf", "crlf", "text eol=crlf"))
+            self.assertEqual(
+                _noncanonical_text_blobs(_tracked_eol(repo)),
+                {"wrapper.cmd": ("crlf", "text eol=crlf")},
+            )
+
+            _git(repo, "add", "--renormalize", "wrapper.cmd")
+            _git(repo, "checkout", "--", "wrapper.cmd")
+            canonical = _tracked_eol(repo)["wrapper.cmd"]
+            self.assertEqual(canonical, ("lf", "crlf", "text eol=crlf"))
+            self.assertEqual(_noncanonical_text_blobs(_tracked_eol(repo)), {})
+
+    def test_cmd_checkout_remains_crlf(self) -> None:
+        index_state, worktree_state, attr_state = _tracked_eol(ROOT)["dev-bin/cargo.cmd"]
+        self.assertEqual(attr_state, "text eol=crlf")
+        self.assertEqual(index_state, "lf")
+        self.assertEqual(worktree_state, "crlf")
+
+
+class GitEnvironmentIsolationTests(unittest.TestCase):
+    """The fixture must not reach the repository git points it at.
+
+    These tests run as the `verify-crlf-guard` pre-commit hook, and git exports
+    `GIT_DIR`/`GIT_INDEX_FILE` to its hooks. Before `scrubbed_git_env`, the
+    scratch fixture's `git add -A` wrote through those variables into the HOST
+    index and staged every tracked file in this repository as deleted.
+    """
+
+    def test_scratch_fixture_does_not_write_through_an_inherited_git_dir(self) -> None:
+        """A hook-shaped environment must leave the pointed-at repo untouched.
+
+        Builds a decoy repository, points `GIT_DIR`/`GIT_INDEX_FILE` at it
+        exactly as git would for a hook, then drives the fixture. The decoy's
+        index must be byte-identical afterwards. Without the scrub this fails
+        with the decoy's files staged as deleted.
+        """
+
+        with tempfile.TemporaryDirectory() as raw:
+            decoy = Path(raw)
+            _git(decoy, "init", "-q", "-b", "main")
+            _git(decoy, "config", "user.email", "decoy@example.invalid")
+            _git(decoy, "config", "user.name", "Decoy")
+            (decoy / "tracked.txt").write_bytes(b"keep me\n")
+            _git(decoy, "add", "-A")
+            _git(decoy, "commit", "-q", "-m", "initial")
+
+            index_before = (decoy / ".git" / "index").read_bytes()
+
+            preserved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+            os.environ["GIT_DIR"] = str(decoy / ".git")
+            os.environ["GIT_INDEX_FILE"] = str(decoy / ".git" / "index")
+            try:
+                # The body is irrelevant; building and entering the fixture is
+                # what used to corrupt the decoy.
+                with scratch_repo():
+                    self.assertEqual(check_crlf.main(["source.rs"]), 0)
+            finally:
+                for name in ("GIT_DIR", "GIT_INDEX_FILE"):
+                    os.environ.pop(name, None)
+                os.environ.update(preserved)
+
+            self.assertEqual(
+                (decoy / ".git" / "index").read_bytes(),
+                index_before,
+                "the fixture wrote through an inherited GIT_DIR into another "
+                "repository's index",
+            )
+            status = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=decoy,
+                capture_output=True,
+                text=True,
+                check=True,
+                env=scrubbed_git_env(),
+            )
+            self.assertEqual(
+                status.stdout,
+                "",
+                "the pointed-at repository was modified by the fixture",
+            )
+
+    def test_scrubbed_env_drops_every_git_variable(self) -> None:
+        """The scrub covers the namespace, not a hand-list of two names."""
+
+        preserved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+        os.environ["GIT_DIR"] = "/nonexistent/decoy.git"
+        os.environ["GIT_WORK_TREE"] = "/nonexistent/worktree"
+        os.environ["GIT_OBJECT_DIRECTORY"] = "/nonexistent/objects"
+        try:
+            scrubbed = scrubbed_git_env()
+            leaked = sorted(k for k in scrubbed if k.startswith("GIT_"))
+            self.assertEqual(leaked, [], f"GIT_* variables survived the scrub: {leaked}")
+            self.assertIn("PATH", scrubbed, "the scrub must preserve the rest of the env")
+        finally:
+            for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY"):
+                os.environ.pop(name, None)
+            os.environ.update(preserved)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 ---
 title: Project VM Recipes — shared Layer-3 / Layer-4 recipe pipeline
 status: Draft, M58 Implemented
-last_updated: 2026-06-30
+last_updated: 2026-08-30
 ---
 
 <!--
@@ -246,6 +246,17 @@ family = "macos-tahoe"
 # bases ignore this field.
 flavor = "nixos"
 
+# Optional, VM-only. Defaults to "required". An AH project recipe that
+# intentionally boots a shipped Linux base without an enrollment payload while
+# constructing a reusable local image may select the value below. This is
+# backend-neutral intent: a supporting backend MUST apply the exception before
+# the base bootstrap unit runs, preserve caller provisioning data, and keep the
+# exception transient so it is not captured in the output image. A backend that
+# cannot satisfy those requirements rejects the build. A present but malformed
+# carrier remains fatal. Devcontainers reject this field because their
+# enrollment carrier is supplied at container start instead.
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
+
 # Optional. SSH user used by VM backends for provisioning and lifecycle
 # commands. Omit to use the backend default. Linux AH base images
 # expose the sudo-capable `agent` user for project bootstrap stages.
@@ -406,8 +417,23 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # (success or failure). Use this for binary blobs the stage needs
 # but that must not bake into the image: the Apple developer .p12
 # certificate, an SSH key only needed for a one-shot clone, etc.
-# The driver fails the build if `source` does not exist on the host
-# at resolution time. `dest` is the in-VM absolute path; `mode` is
+# `source` supports `${VAR}` and `${VAR:-fallback}` host-environment
+# interpolation. `${VAR}` requires a set variable. The `:-` form uses its
+# literal fallback when the variable is unset or empty; after interpolation,
+# relative paths (including relative fallbacks) are resolved from the recipe
+# root. For example, `${CARGO_TARGET_DIR:-target}/debug/ah` selects an external
+# Cargo target directory in a Nix dev shell and `<recipe-root>/target/debug/ah`
+# elsewhere. Fallbacks are literal path fragments: nested interpolation and
+# other shell parameter-expansion operators are rejected rather than executed
+# or treated as path text. Only `~` and `~/` home expansion are supported.
+#
+# The driver fails the build if a required `source` variable is unset, the
+# interpolation is malformed, or the resolved source is not a readable regular
+# file. An optional source is omitted only when its required variable is unset
+# or its resolved path is absent; malformed, non-file, and unreadable optional
+# sources still fail. VM transfer, devcontainer context materialization, and
+# content cache hashing use the same resolved path and absence rules. `dest` is
+# the in-VM absolute path; `mode` is
 # the chmod octal applied after scp (default `0600`). `strip = true`
 # asks the driver to run `strip --strip-all` on the copied blob before
 # transfer/materialization; use it only for executable override blobs
@@ -420,7 +446,7 @@ expose_as = "AH_CODESIGN_P12_PASSWORD"
 # do not force rebuilds. Do not use metadata-only mode for ordinary
 # inputs, credentials, or tools whose bytes can change stage behavior.
 [[stage.host_file]]
-source = "${AH_CODESIGN_P12}"   # env-substituted from the host env
+source = "${AH_CODESIGN_P12}"   # required host-environment substitution
 dest = "/tmp/apple-dev.p12"
 mode = "0600"
 
@@ -678,7 +704,7 @@ cache_key_inputs = [
   "yarn.lock",
   "scripts/dev-vm/stages/agent-harbor-bootstrap.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
-  "crates/agentfs-fskit-extension/**",
+  "crates/agentharborfs-fskit-extension/**",
 ]
 
 [stage.env]
@@ -791,6 +817,20 @@ ah vm inspect
   --cache-key              # print just the cache key
   --json                   # machine-readable output
 ```
+
+`--recipe` and `--cache-key` are mutually exclusive projections. In JSON
+mode every successful output is a versioned object, including `found=false`
+for an absent image; the projection is never emitted as bare TOML or a bare
+JSON string. Normal inspection verifies the backend content digest, validates
+canonical starting-point artifact metadata, and walks the persisted base
+lineage before rendering it. Backend read failures, conflicting active
+provenance, and incomplete or type-inconsistent lineage fail closed. For
+file-backed VM providers the digest can require hashing the complete image.
+Current builds persist the exact validated recipe TOML, capped at 1 MiB, in
+the local immutable artifact catalog used as the SC4 fallback. Host secret
+values resolved through `[[stage.secret]]` are never substituted into the
+stored bytes; user-authored literals are retained verbatim and must not contain
+secrets. Provider-native embedded-metadata readers remain outstanding.
 
 ## Build driver semantics
 

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/nix-flake-output-contract.XXXXXX.log")"
+
+fail() {
+  printf 'Nix flake-output contract regression failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+python3 "${root}/tests/nix_flake_output_contract.py" >"$log_file" 2>&1 || fail
+python3 "${root}/tests/webui_csr_deps_contract.py" >>"$log_file" 2>&1 || fail
+(cd "$root" && nix derivation show .#webui-csr-deps) >>"$log_file" 2>&1 || fail
+
+printf 'ok: executable Nix outputs and cross-platform WebUI dependency pins fail closed\n'

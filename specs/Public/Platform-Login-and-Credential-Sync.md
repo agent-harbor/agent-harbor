@@ -115,6 +115,26 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
 
    `--no-sync` stops after this step (platform session only, no vault).
 
+   **Side effect: this machine joins the user's fleet.** Persisting the
+   platform session is also what makes the host reachable. The per-user daemon
+   watches the session store and, whenever a session exists for a server,
+   enrolls this host as an owner-scoped executor of that server for as long as
+   the daemon runs — no `ah enroll`, no bootstrap token, no administrator. The
+   mechanism is normative in
+   [Executor-Enrollment.md §2.4](./Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine);
+   its daemon-side lifecycle is in
+   [Auto-Daemonization.md](./Auto-Daemonization.md) §_Automatic fleet
+   enrollment_. `ah login` pokes a running daemon (and spawns one if absent) so
+   the enrollment takes effect immediately, and `ah logout` tears it down and
+   wipes that enrollment's identity material.
+
+   This is why the executor-enrollment row of the table above says
+   "Unrelated (kept separate)" about the **PKI**, not about the **trigger**:
+   the mTLS identity model is still entirely separate from the user's vault
+   keys, but the user-visible act that starts it is now the same `ah login`.
+   `--no-sync` does not disable it — it only skips the vault; suppress fleet
+   enrollment with `ah daemon remote-tasks disable` (`daemon.accept-remote-tasks`).
+
 2. **Unlock or create the vault identity.** On first login the CLI generates the
    user's vault key material (see [Cryptographic Architecture](#cryptographic-architecture))
    and the chosen unlock path. On a subsequent login from a **new** device, the

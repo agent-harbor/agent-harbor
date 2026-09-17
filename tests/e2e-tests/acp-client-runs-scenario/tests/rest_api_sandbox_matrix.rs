@@ -163,8 +163,8 @@
 //! # 1. Create test filesystems (requires root for ZFS/Btrfs):
 //! just create-test-filesystems
 //!
-//! # 2. Start AgentFS daemon (for overlay mode):
-//! just run-agentfs-daemon
+//! # 2. Start AgentHarborFS daemon (for overlay mode):
+//! just run-agentharborfs-daemon
 //!
 //! # 3. Run tests with real agents:
 //! cargo nextest run -p acp-client-runs-scenario \
@@ -180,7 +180,7 @@
 //! ## Current Limitations
 //!
 //! 1. **ZFS/Btrfs require root** - Snapshot tests only run with root privileges
-//! 2. **AgentFS requires daemon** - Overlay tests require running agentfs-daemon
+//! 2. **AgentHarborFS requires daemon** - Overlay tests require running agentharborfs-daemon
 //! 3. **Real agents need LLM API Proxy** - Non-MockAgent tests spawn the proxy
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
@@ -201,10 +201,31 @@ use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::{debug, info, warn};
+// `error!` is reached only from the Linux-gated combined working-copy + sandbox
+// regression below (namespace isolation is Linux-only). Leaving the import
+// unconditional made this target fail the repo-wide Clippy hook
+// (`-D unused-imports`) on every non-Linux host, the same way
+// `tests/cgroup-enforcement/tests/enforcement_e2e.rs` documents for its own
+// imports.
+#[cfg(target_os = "linux")]
+use tracing::error;
 
 // =============================================================================
 // Test Infrastructure
 // =============================================================================
+
+// The configuration matrix is sequential because AgentHarborFS and native snapshot
+// providers share host resources. At most four working-copy modes are selected:
+// the two baseline modes, AgentHarborFS overlay, and one native provider (ZFS wins
+// when both ZFS and Btrfs are available). Each mode has unsandboxed and
+// sandboxed cells, for a maximum of eight.
+const REST_CONFIGURATION_MATRIX_MAX_CELLS: usize = 8;
+const REST_CONFIGURATION_MATRIX_CELL_TIMEOUT: Duration = Duration::from_secs(60);
+// Harness setup, runtime cleanup, filesystem verification, and fixture removal
+// sit outside event collection's per-cell timeout. Retain the established two
+// nextest periods of aggregate headroom while keeping the matrix bounded.
+const REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
+const REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Initialize tracing for test output.
 fn init_tracing() {
@@ -241,6 +262,25 @@ fn write_rest_matrix_log(path: &Path, lines: &[String]) -> Result<()> {
 fn rest_matrix_log_hint(path: &Path) -> String {
     let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
     format!("log={} ({} bytes)", path.display(), size)
+}
+
+#[cfg(target_os = "linux")]
+fn rest_matrix_log_bundle_hint(path: &Path, component_dir: &Path) -> String {
+    let mut hints = vec![rest_matrix_log_hint(path)];
+    if let Ok(entries) = std::fs::read_dir(component_dir) {
+        let mut component_logs = entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                metadata
+                    .is_file()
+                    .then(|| format!("{} ({} bytes)", entry.path().display(), metadata.len()))
+            })
+            .collect::<Vec<_>>();
+        component_logs.sort();
+        hints.extend(component_logs);
+    }
+    hints.join(", ")
 }
 
 /// Get the scenarios directory path.
@@ -1013,98 +1053,248 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 /// This is the most comprehensive test that exercises both features together:
 /// 1. Filesystem isolation via git worktree (writes don't affect source)
 /// 2. Sandbox isolation (network restrictions via Linux namespaces)
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
     init_tracing();
+    let log_path = rest_matrix_log_path("combined-git-worktree-sandbox-acp-recursion")?;
+    let component_log_dir = log_path.with_extension("components");
+    let mut diagnostics = vec!["test=test_rest_api_combined_git_worktree_with_sandbox".to_string()];
+    diagnostics.push(format!("component_logs={}", component_log_dir.display()));
+    write_rest_matrix_log(&log_path, &diagnostics)?;
 
-    if !is_sandbox_available() {
-        warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
-        return Ok(());
+    let result: Result<()> = async {
+        let temp_dir = TempDir::new().context("create combined sandbox test repository")?;
+        init_git_repo(temp_dir.path()).context("initialize combined sandbox test repository")?;
+        info!("Test workspace: {:?}", temp_dir.path());
+        diagnostics.push(format!("source_workspace={}", temp_dir.path().display()));
+
+        let branch_output = Command::new("git")
+            .args(["branch", "-M", "main"])
+            .current_dir(temp_dir.path())
+            .output()
+            .context("rename combined sandbox test branch to main")?;
+        diagnostics.push(format!(
+            "git_branch_status={:?}\ngit_branch_stdout={}\ngit_branch_stderr={}",
+            branch_output.status.code(),
+            String::from_utf8_lossy(&branch_output.stdout),
+            String::from_utf8_lossy(&branch_output.stderr)
+        ));
+        anyhow::ensure!(
+            branch_output.status.success(),
+            "failed to rename combined sandbox test branch to main"
+        );
+
+        std::fs::write(temp_dir.path().join("source.txt"), "Original content")
+            .context("write combined sandbox source fixture")?;
+        let add_output = Command::new("git")
+            .args(["add", "."])
+            .current_dir(temp_dir.path())
+            .output()
+            .context("stage combined sandbox source fixture")?;
+        diagnostics.push(format!(
+            "git_add_status={:?}\ngit_add_stdout={}\ngit_add_stderr={}",
+            add_output.status.code(),
+            String::from_utf8_lossy(&add_output.stdout),
+            String::from_utf8_lossy(&add_output.stderr)
+        ));
+        anyhow::ensure!(add_output.status.success(), "failed to stage combined sandbox fixture");
+
+        let commit_output = Command::new("git")
+            .args(["commit", "-m", "Add source files"])
+            .current_dir(temp_dir.path())
+            .output()
+            .context("commit combined sandbox source fixture")?;
+        diagnostics.push(format!(
+            "git_commit_status={:?}\ngit_commit_stdout={}\ngit_commit_stderr={}",
+            commit_output.status.code(),
+            String::from_utf8_lossy(&commit_output.stdout),
+            String::from_utf8_lossy(&commit_output.stderr)
+        ));
+        anyhow::ensure!(
+            commit_output.status.success(),
+            "failed to commit combined sandbox fixture"
+        );
+
+        let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
+        anyhow::ensure!(
+            scenario_path.is_file(),
+            "required combined scenario is missing: {}",
+            scenario_path.display()
+        );
+        diagnostics.push(format!("scenario={}", scenario_path.display()));
+        write_rest_matrix_log(&log_path, &diagnostics)?;
+
+        // The production REST server and TaskExecutor launch the workspace-built
+        // ah binary; only the deterministic ACP agent is replaced by mock-agent.
+        let mut harness = RestTaskHarnessBuilder::new(scenario_path)
+            .working_dir(temp_dir.path().to_path_buf())
+            .timeout(Duration::from_secs(60))
+            .prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
+            .working_copy_mode("git_worktree")
+            .sandbox_config(sandbox_config_network_isolated())
+            .log_dir(&component_log_dir)
+            .build()
+            .await
+            .context("build production REST harness")?;
+
+        info!("Sending prompt with git_worktree + sandbox...");
+        let events_result = harness
+            .send_prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
+            .await;
+
+        let execution_result = match events_result {
+            Ok(events) => {
+                info!("Received {} events", events.len());
+                let event_types: Vec<String> = events
+                    .iter()
+                    .map(|event| match event {
+                        TestEvent::Status { state, .. } => format!("Status({state:?})"),
+                        TestEvent::ToolUse { name, .. } => format!("ToolUse({name})"),
+                        TestEvent::ToolResult { name, .. } => format!("ToolResult({name})"),
+                        TestEvent::FileEdit { path, .. } => format!("FileEdit({path})"),
+                        _ => "Other".to_string(),
+                    })
+                    .collect();
+                info!("Event sequence: {:?}", event_types);
+                diagnostics.push(format!("event_count={}", events.len()));
+                diagnostics.push(format!("event_types={event_types:?}"));
+                diagnostics.push(format!("events={events:#?}"));
+                write_rest_matrix_log(&log_path, &diagnostics)?;
+
+                (|| -> Result<()> {
+                    // Meaningful output without Completed is insufficient: the
+                    // original re-exec recursion emitted activity but never finished.
+                    anyhow::ensure!(
+                        has_completed_status(&events),
+                        "combined git_worktree + sandbox session did not emit Completed"
+                    );
+                    anyhow::ensure!(
+                        !has_failed_status(&events),
+                        "combined git_worktree + sandbox session emitted Failed"
+                    );
+
+                    const SCENARIO_COMPLETION: &str =
+                        "I've created the marker file .fs_test_marker with the requested content.";
+                    let scenario_completions = events
+                        .iter()
+                        .filter(|event| {
+                            matches!(
+                                event,
+                                TestEvent::Text { content, .. } if content == SCENARIO_COMPLETION
+                            )
+                        })
+                        .count();
+                    anyhow::ensure!(
+                        scenario_completions == 1,
+                        "configured mock-agent response occurred {scenario_completions} times instead of exactly once"
+                    );
+
+                    let marker_edits = events
+                        .iter()
+                        .filter(|event| {
+                            matches!(event, TestEvent::FileEdit { path, .. } if path == ".fs_test_marker")
+                        })
+                        .count();
+                    anyhow::ensure!(
+                        marker_edits == 1,
+                        "configured marker edit occurred {marker_edits} times instead of exactly once"
+                    );
+
+                    let worktree_path = harness
+                        .worktree_path()
+                        .context("REST session did not expose its provisioned git worktree")?;
+                    anyhow::ensure!(
+                        worktree_path != temp_dir.path(),
+                        "REST session used the source repository instead of an isolated worktree"
+                    );
+                    let worktree_marker = worktree_path.join(".fs_test_marker");
+                    let marker_content = std::fs::read_to_string(&worktree_marker).with_context(|| {
+                        format!("read marker from isolated worktree {}", worktree_marker.display())
+                    })?;
+                    anyhow::ensure!(
+                        marker_content == "written_by_agent",
+                        "isolated worktree marker had unexpected content {marker_content:?}"
+                    );
+                    diagnostics.push(format!("isolated_marker={}", worktree_marker.display()));
+
+                    let source_content =
+                        std::fs::read_to_string(temp_dir.path().join("source.txt"))?;
+                    anyhow::ensure!(
+                        source_content == "Original content",
+                        "source file changed despite git worktree isolation"
+                    );
+                    let source_marker = temp_dir.path().join(".fs_test_marker");
+                    anyhow::ensure!(
+                        !source_marker.exists(),
+                        "marker leaked into source repository {}",
+                        source_marker.display()
+                    );
+                    anyhow::ensure!(
+                        temp_dir.path().join("README.md").is_file(),
+                        "README.md disappeared from source repository"
+                    );
+
+                    let status_output = Command::new("git")
+                        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+                        .current_dir(temp_dir.path())
+                        .output()
+                        .context("inspect source repository after sandboxed scenario")?;
+                    diagnostics.push(format!(
+                        "git_status_status={:?}\ngit_status_stdout={}\ngit_status_stderr={}",
+                        status_output.status.code(),
+                        String::from_utf8_lossy(&status_output.stdout),
+                        String::from_utf8_lossy(&status_output.stderr)
+                    ));
+                    anyhow::ensure!(status_output.status.success(), "git status failed");
+                    anyhow::ensure!(
+                        status_output.stdout.is_empty(),
+                        "source repository is dirty after isolated execution: {}",
+                        String::from_utf8_lossy(&status_output.stdout)
+                    );
+                    Ok(())
+                })()
+            }
+            Err(error) => {
+                diagnostics.push(format!("send_prompt_error={error:#}"));
+                Err(error).context("execute combined sandbox scenario")
+            }
+        };
+
+        let cleanup_result = harness.cleanup().await.context("clean up production REST harness");
+        match (execution_result, cleanup_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
+            (Err(error), Err(cleanup_error)) => {
+                Err(error.context(format!("REST harness cleanup also failed: {cleanup_error:#}")))
+            }
+        }
     }
+    .await;
 
-    let temp_dir = TempDir::new()?;
-    init_git_repo(temp_dir.path())?;
-    info!("Test workspace: {:?}", temp_dir.path());
+    diagnostics.push(match &result {
+        Ok(()) => "result=passed".to_string(),
+        Err(error) => format!("result=failed\nerror={error:#}"),
+    });
+    let log_result = write_rest_matrix_log(&log_path, &diagnostics);
 
-    // Create source files
-    std::fs::write(temp_dir.path().join("source.txt"), "Original content")?;
-    Command::new("git").args(["add", "."]).current_dir(temp_dir.path()).output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Add source files"])
-        .current_dir(temp_dir.path())
-        .output()?;
-
-    let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
-    if !scenario_path.exists() {
-        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
+    match (result, log_result) {
+        (Ok(()), Ok(())) => {
+            info!("REST API combined git_worktree + sandbox test passed");
+            Ok(())
+        }
+        (Err(error), Ok(())) => {
+            let hint = rest_matrix_log_bundle_hint(&log_path, &component_log_dir);
+            error!("combined REST sandbox regression failed; {hint}");
+            Err(error.context(hint))
+        }
+        (Ok(()), Err(log_error)) => Err(log_error.context("persist final regression diagnostics")),
+        (Err(error), Err(log_error)) => Err(error.context(format!(
+            "failed to persist final regression diagnostics: {log_error:#}; {}",
+            rest_matrix_log_bundle_hint(&log_path, &component_log_dir)
+        ))),
     }
-
-    // Build harness with BOTH git_worktree mode AND sandbox
-    let mut harness = RestTaskHarnessBuilder::new(scenario_path)
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(60))
-        .prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
-        .working_copy_mode("git_worktree")
-        .sandbox_config(sandbox_config_network_isolated())
-        .build()
-        .await
-        .context("Failed to build REST harness")?;
-
-    info!("Sending prompt with git_worktree + sandbox...");
-    let events = harness
-        .send_prompt("Create a file named .fs_test_marker with content 'written_by_agent'")
-        .await
-        .context("Failed to execute scenario")?;
-
-    info!("Received {} events", events.len());
-    assert!(!events.is_empty(), "Should receive at least some events");
-
-    // Log event types for debugging
-    let event_types: Vec<String> = events
-        .iter()
-        .map(|e| match e {
-            TestEvent::Status { state, .. } => format!("Status({:?})", state),
-            TestEvent::ToolUse { name, .. } => format!("ToolUse({})", name),
-            TestEvent::ToolResult { name, .. } => format!("ToolResult({})", name),
-            TestEvent::FileEdit { path, .. } => format!("FileEdit({})", path),
-            _ => "Other".to_string(),
-        })
-        .collect();
-    info!("Event sequence: {:?}", event_types);
-
-    // === Comprehensive Assertions ===
-
-    // 1. Session must complete successfully
-    assert_session_completed(&events, "combined git_worktree + sandbox test");
-
-    // 2. Verify source directory is unchanged (git_worktree isolation)
-    let source_content = std::fs::read_to_string(temp_dir.path().join("source.txt"))?;
-    assert_eq!(
-        source_content, "Original content",
-        "Source file should be unchanged - git_worktree isolation failed"
-    );
-
-    // 3. Verify marker doesn't exist in source (isolation)
-    let marker_path = temp_dir.path().join(".fs_test_marker");
-    assert!(
-        !marker_path.exists(),
-        "Marker should NOT leak to source directory {:?} - \
-        git_worktree isolation should prevent writes to source",
-        marker_path
-    );
-    info!("Verified marker does not exist in source (isolation working)");
-
-    // 4. Verify README.md still exists (baseline sanity check)
-    assert!(
-        temp_dir.path().join("README.md").exists(),
-        "README.md should still exist in source directory"
-    );
-
-    harness.cleanup().await?;
-
-    info!("REST API combined git_worktree + sandbox test passed");
-    Ok(())
 }
 
 // =============================================================================
@@ -1250,7 +1440,7 @@ async fn test_report_matrix_capabilities() {
 /// Run a matrix test across multiple working_copy_mode + sandbox combinations.
 ///
 /// Tests all available working copy modes against sandbox configurations:
-/// - working_copy_mode: in_place, git_worktree, overlay (if AgentFS available), snapshot (if ZFS/Btrfs)
+/// - working_copy_mode: in_place, git_worktree, overlay (if AgentHarborFS available), snapshot (if ZFS/Btrfs)
 /// - sandbox: disabled, network_isolated
 ///
 /// Each cell verifies:
@@ -1400,15 +1590,15 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     }
 
     // Add overlay mode only when a launched process can actually cwd into an
-    // AgentFS FUSE branch directory. `agentfs_ready` is a weaker signal — it
-    // is true as soon as the AgentFS mount is discoverable — but the
+    // AgentHarborFS FUSE branch directory. `agentharborfs_ready` is a weaker signal — it
+    // is true as soon as the AgentHarborFS mount is discoverable — but the
     // `overlay` working-copy mode requires more than mount discoverability: a
     // subprocess must be spawnable with `<branch>/<repo>` as its cwd. On
-    // Windows the AgentFS mount root itself is owned by the WinFsp host and
+    // Windows the AgentHarborFS mount root itself is owned by the WinFsp host and
     // is not writable to arbitrary callers, so the probe workspace cannot be
     // created and the overlay-cwd launch would fail with `os error 5 (Access
     // is denied)`. `is_mode_available("overlay")` gates on the stronger
-    // `agentfs_overlay_cwd_ready` signal (`test_filesystem_detection.rs:972`),
+    // `agentharborfs_overlay_cwd_ready` signal (`test_filesystem_detection.rs:972`),
     // which is the same predicate the fs-detection unit tests use.
     if caps.is_mode_available("overlay") {
         configs.push(TestConfig {
@@ -1416,7 +1606,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             working_copy_mode: "overlay",
             sandbox: None,
             expect_marker_in_source: false, // isolated in overlay
-            test_root_override: caps.agentfs_mount.clone(),
+            test_root_override: caps.agentharborfs_mount.clone(),
             snapshot_preference: Vec::new(),
         });
 
@@ -1426,7 +1616,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 working_copy_mode: "overlay",
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
                 expect_marker_in_source: false,
-                test_root_override: caps.agentfs_mount.clone(),
+                test_root_override: caps.agentharborfs_mount.clone(),
                 snapshot_preference: Vec::new(),
             });
         }
@@ -1454,7 +1644,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     //   auto | cow-overlay | worktree | in-place
     //
     // "snapshot" is NOT a valid working_copy_mode. The snapshot provider is
-    // controlled by `--fs-snapshots <auto|zfs|btrfs|agentfs|git|disable>`.
+    // controlled by `--fs-snapshots <auto|zfs|btrfs|agentharborfs|git|disable>`.
     //
     // The correct way to express "use ZFS/Btrfs for isolation" is:
     //   --working-copy cow-overlay --fs-snapshots auto
@@ -1498,6 +1688,38 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         }
     }
 
+    let derived_profile_timeout = REST_CONFIGURATION_MATRIX_CELL_TIMEOUT
+        .checked_mul(REST_CONFIGURATION_MATRIX_MAX_CELLS as u32)
+        .and_then(|timeout| timeout.checked_add(REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM))
+        .context("derive REST configuration matrix profile timeout")?;
+    anyhow::ensure!(
+        derived_profile_timeout == REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT,
+        "REST configuration matrix timeout contract drifted: {REST_CONFIGURATION_MATRIX_MAX_CELLS} \
+         cells * {REST_CONFIGURATION_MATRIX_CELL_TIMEOUT:?} + \
+         {REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM:?} headroom = {derived_profile_timeout:?}, \
+         profile budget is {REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT:?}"
+    );
+    anyhow::ensure!(
+        configs.len() <= REST_CONFIGURATION_MATRIX_MAX_CELLS,
+        "REST configuration matrix selected {} cells, exceeding the contract-checked maximum of \
+         {REST_CONFIGURATION_MATRIX_MAX_CELLS}",
+        configs.len()
+    );
+    use std::io::Write as _;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&summary_log)
+            .with_context(|| format!("open REST matrix log {}", summary_log.display()))?,
+        "selected_cells={} max_cells={} cell_timeout_secs={} timeout_headroom_secs={} profile_timeout_secs={}",
+        configs.len(),
+        REST_CONFIGURATION_MATRIX_MAX_CELLS,
+        REST_CONFIGURATION_MATRIX_CELL_TIMEOUT.as_secs(),
+        REST_CONFIGURATION_MATRIX_TIMEOUT_HEADROOM.as_secs(),
+        REST_CONFIGURATION_MATRIX_PROFILE_TIMEOUT.as_secs(),
+    )
+    .with_context(|| format!("append REST matrix budget to {}", summary_log.display()))?;
+
     info!(
         "Testing {} configurations across available modes",
         configs.len()
@@ -1518,7 +1740,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
 
     let mut results: Vec<MatrixTestResult> = vec![];
     // Keep RAII guards for workspaces that must live on a provider-specific
-    // filesystem. Fixed names under a persistent AgentFS/ZFS test root survive
+    // filesystem. Fixed names under a persistent AgentHarborFS/ZFS test root survive
     // early returns and collide with retries; TempDir gives every matrix cell a
     // fresh path and removes it even when a later assertion fails.
     let mut test_root_workspaces: Vec<TempDir> = vec![];
@@ -1565,7 +1787,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         let result = async {
             let mut builder = RestTaskHarnessBuilder::new(scenario_path.clone())
                 .working_dir(workspace.clone())
-                .timeout(Duration::from_secs(60))
+                .timeout(REST_CONFIGURATION_MATRIX_CELL_TIMEOUT)
                 .log_dir(&cell_log_dir)
                 .prompt("Create a file named .fs_test_marker with content 'test'")
                 .working_copy_mode(config.working_copy_mode)
@@ -1667,7 +1889,6 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         }
 
         let latest = results.last().expect("matrix cell must record one result");
-        use std::io::Write as _;
         writeln!(
             std::fs::OpenOptions::new()
                 .append(true)
@@ -2199,9 +2420,9 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
                 continue;
             }
         } else if mode == "overlay" {
-            let Some(mount) = caps.agentfs_mount.as_deref() else {
+            let Some(mount) = caps.agentharborfs_mount.as_deref() else {
                 diagnostics.push(format!(
-                    "mode={mode} status=failed error=AgentFS overlay mount disappeared after capability detection"
+                    "mode={mode} status=failed error=AgentHarborFS overlay mount disappeared after capability detection"
                 ));
                 write_rest_matrix_log(&log_path, &diagnostics)?;
                 failed += 1;

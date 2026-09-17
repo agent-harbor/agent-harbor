@@ -1,18 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! AgentFS task-management branch REST endpoints.
+//! AgentHarborFS task-management branch REST endpoints.
 
 use crate::{
-    agentfs_snapshots::CreateAgentFsBranch,
+    agentharborfs_snapshots::CreateAgentHarborFsBranch,
     branch_resource_intent::{
         branch_ledger_provider, find_branch_intent, new_branch_owner_id, provision_branch_intent,
         terminate_branch_intent,
     },
     error::{ServerError, ServerResult},
-    handlers::agentfs::{
-        allow_unscoped_agentfs, require_agentfs_branch_access, require_agentfs_snapshot_access,
-        tenant_id_string,
+    handlers::agentharborfs::{
+        allow_unscoped_agentharborfs, require_agentharborfs_branch_access,
+        require_agentharborfs_snapshot_access, tenant_id_string,
     },
     handlers::file_content::raw_file_response,
     handlers::tasks::validate_workspace_path,
@@ -20,9 +20,9 @@ use crate::{
 };
 use ah_local_db::{ResourceIntentStore, TenantContext};
 use ah_rest_api_contract::{
-    AgentFsBranchDiffResponse, AgentFsBranchInfo, BranchFsMoveRequest, BranchFsMutationResponse,
-    CreateAgentFsBranchRequest, DeleteAgentFsBranchResponse, ListAgentFsBranchesQuery,
-    ListAgentFsBranchesResponse,
+    AgentHarborFsBranchDiffResponse, AgentHarborFsBranchInfo, BranchFsMoveRequest,
+    BranchFsMutationResponse, CreateAgentHarborFsBranchRequest, DeleteAgentHarborFsBranchResponse,
+    ListAgentHarborFsBranchesQuery, ListAgentHarborFsBranchesResponse,
 };
 use axum::{
     Json,
@@ -39,43 +39,45 @@ const EXPECTED_HEAD_HEADER: &str = "x-ah-expected-head";
 pub async fn list_branches(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
-    Query(query): Query<ListAgentFsBranchesQuery>,
-) -> ServerResult<Json<ListAgentFsBranchesResponse>> {
+    Query(query): Query<ListAgentHarborFsBranchesQuery>,
+) -> ServerResult<Json<ListAgentHarborFsBranchesResponse>> {
     if let Some(workspace_path) = query.workspace_path.as_deref() {
         validate_workspace_path(workspace_path, &state.config.execution)
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }
 
-    Ok(Json(state.agentfs_snapshots.list_branches_for_tenant(
-        &query,
-        &tenant_id_string(&tenant_ctx),
-        allow_unscoped_agentfs(&state),
-    )?))
+    Ok(Json(
+        state.agentharborfs_snapshots.list_branches_for_tenant(
+            &query,
+            &tenant_id_string(&tenant_ctx),
+            allow_unscoped_agentharborfs(&state),
+        )?,
+    ))
 }
 
 pub async fn create_branch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
-    Json(request): Json<CreateAgentFsBranchRequest>,
-) -> ServerResult<(StatusCode, Json<AgentFsBranchInfo>)> {
-    require_agentfs_snapshot_access(&state, &tenant_ctx, &request.from_snapshot)?;
+    Json(request): Json<CreateAgentHarborFsBranchRequest>,
+) -> ServerResult<(StatusCode, Json<AgentHarborFsBranchInfo>)> {
+    require_agentharborfs_snapshot_access(&state, &tenant_ctx, &request.from_snapshot)?;
     if let Some(session_id) = request.session_id.as_deref() {
         let visible = state
             .session_store
             .get_session_for_tenant(
                 session_id,
                 &tenant_id_string(&tenant_ctx),
-                allow_unscoped_agentfs(&state),
+                allow_unscoped_agentharborfs(&state),
             )
             .await?;
         if visible.is_none()
-            && !(allow_unscoped_agentfs(&state)
+            && !(allow_unscoped_agentharborfs(&state)
                 && state.session_store.get_session(session_id).await?.is_none())
         {
             return Err(ServerError::SessionNotFound(session_id.to_string()));
         }
     }
-    let create_request = CreateAgentFsBranch {
+    let create_request = CreateAgentHarborFsBranch {
         from_snapshot: request.from_snapshot,
         session_id: request.session_id,
         name: request.name,
@@ -90,18 +92,18 @@ pub async fn create_branch(
     // `provision` closure, after the durable intent commit, so a crash between
     // intent-write and allocation leaves a reap-eligible intent (never a silent
     // orphan). The concrete branch id is written back as the resource identity
-    // (R2). The obligation is recorded under the AgentfsBranch bucket so the
+    // (R2). The obligation is recorded under the AgentHarborFsBranch bucket so the
     // control-transport branch inventory matches + renews it (never a false
     // discharge — see `branch_resource_intent`).
     let store = ResourceIntentStore::new(state.db.pool());
     let owner_id = new_branch_owner_id();
     let provider = branch_ledger_provider();
 
-    let branch_slot: Arc<Mutex<Option<AgentFsBranchInfo>>> = Default::default();
+    let branch_slot: Arc<Mutex<Option<AgentHarborFsBranchInfo>>> = Default::default();
     let err_slot: Arc<Mutex<Option<ServerError>>> = Default::default();
     let branch_out = branch_slot.clone();
     let err_out = err_slot.clone();
-    let snapshots = state.agentfs_snapshots.clone();
+    let snapshots = state.agentharborfs_snapshots.clone();
 
     let provisioned =
         provision_branch_intent(&store, &owner_id, provider, move |_intent| async move {
@@ -109,7 +111,7 @@ pub async fn create_branch(
                 Ok(branch) => {
                     let id = branch.id.clone();
                     *branch_out.lock().expect("branch slot") = Some(branch);
-                    // R2: the AgentFS branch id is the concrete resource handle.
+                    // R2: the AgentHarborFS branch id is the concrete resource handle.
                     Ok(id)
                 }
                 Err(e) => {
@@ -142,17 +144,17 @@ pub async fn get_branch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ServerResult<Json<AgentFsBranchInfo>> {
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
-    Ok(Json(state.agentfs_snapshots.get_branch(&id)?))
+) -> ServerResult<Json<AgentHarborFsBranchInfo>> {
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &id)?;
+    Ok(Json(state.agentharborfs_snapshots.get_branch(&id)?))
 }
 
 pub async fn delete_branch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ServerResult<Json<DeleteAgentFsBranchResponse>> {
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
+) -> ServerResult<Json<DeleteAgentHarborFsBranchResponse>> {
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &id)?;
 
     // Transport parity (Task-Resource-Management M13 R2 confirm-before-terminal):
     // if an obligation was recorded server-side for this branch, move its intent
@@ -170,14 +172,14 @@ pub async fn delete_branch(
         tracing::warn!(target: "ah-rest-server",
             "no resource-intent obligation recorded for branch {id}; deleting without ledger update"
         );
-        return Ok(Json(state.agentfs_snapshots.delete_branch(&id)?));
+        return Ok(Json(state.agentharborfs_snapshots.delete_branch(&id)?));
     };
 
-    let response_slot: Arc<Mutex<Option<DeleteAgentFsBranchResponse>>> = Default::default();
+    let response_slot: Arc<Mutex<Option<DeleteAgentHarborFsBranchResponse>>> = Default::default();
     let err_slot: Arc<Mutex<Option<ServerError>>> = Default::default();
     let response_out = response_slot.clone();
     let err_out = err_slot.clone();
-    let snapshots = state.agentfs_snapshots.clone();
+    let snapshots = state.agentharborfs_snapshots.clone();
     let id_del = id.clone();
 
     let terminated = terminate_branch_intent(&store, &intent.id, move || async move {
@@ -216,9 +218,9 @@ pub async fn diff_branch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ServerResult<Json<AgentFsBranchDiffResponse>> {
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
-    Ok(Json(state.agentfs_snapshots.diff_branch(&id)?))
+) -> ServerResult<Json<AgentHarborFsBranchDiffResponse>> {
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &id)?;
+    Ok(Json(state.agentharborfs_snapshots.diff_branch(&id)?))
 }
 
 pub async fn read_branch_file(
@@ -239,7 +241,7 @@ pub async fn read_branch_file(
         }
     }
 
-    let file = state.agentfs_snapshots.read_branch_file(&id, &path)?;
+    let file = state.agentharborfs_snapshots.read_branch_file(&id, &path)?;
     raw_file_response(
         &headers,
         file.bytes,
@@ -271,7 +273,7 @@ pub async fn write_branch_file(
         }
     }
 
-    mutation_response(state.agentfs_snapshots.write_branch_file(
+    mutation_response(state.agentharborfs_snapshots.write_branch_file(
         &id,
         &path,
         body.to_vec(),
@@ -284,7 +286,7 @@ async fn authorized_branch_file_route(
     tenant_ctx: &TenantContext,
     branch_id: &str,
 ) -> ServerResult<Option<crate::executor_routing::ExecutorRoute>> {
-    let local_access = require_agentfs_branch_access(state, tenant_ctx, branch_id);
+    let local_access = require_agentharborfs_branch_access(state, tenant_ctx, branch_id);
     let Some(router) = state.executor_session_router.as_ref() else {
         return local_access.map(|()| None);
     };
@@ -296,7 +298,7 @@ async fn authorized_branch_file_route(
     // A route carrying ownership metadata cannot use the compatibility path:
     // the tenant-aware lookup above is authoritative and a mismatch stays
     // hidden. Metadata-free static routes are accepted only when either the
-    // tenant-scoped AgentFS branch or its backing session row proves ownership.
+    // tenant-scoped AgentHarborFS branch or its backing session row proves ownership.
     if router.route_tenant_id(branch_id).await.is_some() {
         return local_access.map(|()| None);
     }
@@ -429,7 +431,7 @@ async fn try_dispatch_write_branch_file(
             // The executor-resident path doesn't surface a
             // BranchFsMutationResponse (the local handler uses snapshot
             // ids that exist in the local DB; the executor's snapshot
-            // ids live in its own AgentFS). We hand the user a thin
+            // ids live in its own AgentHarborFS). We hand the user a thin
             // envelope with just the head snapshot + bytes written;
             // clients that care about per-mutation state on
             // executor-resident branches will get richer payloads
@@ -451,8 +453,8 @@ pub async fn create_branch_directory(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
-    mutation_response(state.agentfs_snapshots.create_branch_directory(
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &id)?;
+    mutation_response(state.agentharborfs_snapshots.create_branch_directory(
         &id,
         &path,
         expected_head_from_headers(&headers)?.as_deref(),
@@ -465,8 +467,8 @@ pub async fn delete_branch_path(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
-    mutation_response(state.agentfs_snapshots.delete_branch_path(
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &id)?;
+    mutation_response(state.agentharborfs_snapshots.delete_branch_path(
         &id,
         &path,
         expected_head_from_headers(&headers)?.as_deref(),
@@ -480,8 +482,8 @@ pub async fn move_branch_path(
     headers: HeaderMap,
     Json(request): Json<BranchFsMoveRequest>,
 ) -> ServerResult<Response> {
-    require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
-    mutation_response(state.agentfs_snapshots.move_branch_path(
+    require_agentharborfs_branch_access(&state, &tenant_ctx, &id)?;
+    mutation_response(state.agentharborfs_snapshots.move_branch_path(
         &id,
         &request.from,
         &request.to,

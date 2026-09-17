@@ -3,7 +3,15 @@
 
 #![allow(clippy::disallowed_methods)] // Build scripts must emit Cargo directives via println!
 
-use std::{env, fs, path::Path};
+use std::{env, path::Path};
+
+// The gate that decides whether the checked-in schema still matches the
+// generated one. It lives in `src/` rather than here so the normal test suite
+// can exercise it — a build script is not compiled as a test target. Keep it
+// free of `[dependencies]`-only crates: a build script sees only
+// `[build-dependencies]`.
+#[path = "src/schema_gate.rs"]
+mod schema_gate;
 
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
@@ -180,51 +188,39 @@ fn main() {
         .join("specs")
         .join("config.schema.expected.json");
 
-    if expected_path.exists() {
-        let expected_str =
-            fs::read_to_string(&expected_path).expect("Failed to read expected schema file");
-        let expected: serde_json::Value =
-            serde_json::from_str(&expected_str).expect("Failed to parse expected schema JSON");
-
-        // Canonicalize both for comparison (sort keys, etc.)
-        let generated_canonical = canonicalize_json(generated);
-        let expected_canonical = canonicalize_json(expected);
-
-        if generated_canonical != expected_canonical {
-            // Update the expected schema with the new flattened version
-            let generated_pretty = serde_json::to_string_pretty(&generated_canonical).unwrap();
-            fs::write(&expected_path, &generated_pretty).expect("Failed to update expected schema");
-
-            // Informational output removed to keep build scripts quiet
+    // Verify — never silently rewrite. `specs/config.schema.expected.json` is
+    // tracked, and a build script that edits a tracked file makes every
+    // cargo-invoking pre-commit hook a potential source of
+    // "files were modified by this hook".
+    //
+    // `AH_UPDATE_GENERATED=1` (i.e. `just regen-config-schema`) is the
+    // deliberate regeneration path.
+    let update = env::var_os(schema_gate::UPDATE_ENV_VAR).is_some_and(|value| !value.is_empty());
+    match schema_gate::verify_or_update(&expected_path, generated, update) {
+        Ok(schema_gate::GateOutcome::Verified) => {}
+        Ok(schema_gate::GateOutcome::Regenerated) => {
+            println!(
+                "cargo:warning=regenerated {}",
+                schema_gate::EXPECTED_SCHEMA_PATH
+            );
         }
-    } else {
-        // Create expected schema file
-        let expected_dir = expected_path.parent().unwrap();
-        fs::create_dir_all(expected_dir).expect("Failed to create specs directory");
-
-        let generated_pretty = serde_json::to_string_pretty(&generated).unwrap();
-        fs::write(&expected_path, generated_pretty).expect("Failed to write expected schema");
-
-        // Informational output removed to keep build scripts quiet
+        Ok(schema_gate::GateOutcome::SkippedOutsideRepository) => {
+            // A vendored or packaged copy of this crate does not ship `specs/`.
+            // Building it must still work; there is simply nothing to verify.
+        }
+        Err(message) => {
+            // Cargo surfaces a build script's stderr verbatim under
+            // "--- stderr" when it exits non-zero, which keeps the message
+            // readable. A panic would bury it in backtrace noise instead.
+            eprintln!("\n{message}");
+            std::process::exit(1);
+        }
     }
 
     println!("cargo:rerun-if-changed=src/schema.rs");
+    println!("cargo:rerun-if-changed=src/schema_gate.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
-}
-
-/// Canonicalize JSON for comparison by sorting object keys recursively
-fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(obj) => {
-            let mut sorted: Vec<_> = obj.into_iter().collect();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
-            let sorted_obj = sorted.into_iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
-            serde_json::Value::Object(sorted_obj)
-        }
-        serde_json::Value::Array(arr) => {
-            let canonicalized = arr.into_iter().map(canonicalize_json).collect();
-            serde_json::Value::Array(canonicalized)
-        }
-        _ => value,
-    }
+    // Without this, toggling the variable would not re-run the build script and
+    // `just regen-config-schema` would be a silent no-op on an up-to-date build.
+    println!("cargo:rerun-if-env-changed={}", schema_gate::UPDATE_ENV_VAR);
 }

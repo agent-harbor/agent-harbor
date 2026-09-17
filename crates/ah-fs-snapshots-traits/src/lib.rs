@@ -155,7 +155,7 @@ pub struct SnapshotInfo {
 /// Disk-usage figures for a snapshot.
 ///
 /// The benchmark suite uses this to attribute snapshot cost per backend
-/// (ZFS, btrfs, AgentFS) rather than reporting only the logical working-tree
+/// (ZFS, btrfs, AgentHarborFS) rather than reporting only the logical working-tree
 /// size, which is just an upper bound.
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotUsage {
@@ -169,7 +169,7 @@ pub struct SnapshotUsage {
     pub referenced_bytes: Option<u64>,
     /// Whether this snapshot actually captures file content.
     ///
-    /// `false` for interpose-mode AgentFS snapshots: the upper VFS only
+    /// `false` for interpose-mode AgentHarborFS snapshots: the upper VFS only
     /// holds metadata, and workspace-passthrough writes land on the host
     /// fs outside the daemon's view, so the snapshot doesn't carry
     /// content. Reporting any positive byte count would be misleading.
@@ -185,8 +185,8 @@ pub struct SnapshotUsage {
 /// Providers that model copy-on-write sharing (ZFS, btrfs-with-quotas)
 /// can attribute the exclusive bytes that would actually be freed on
 /// delete; providers that only know a logical size (git, content-hashed
-/// AgentFS snapshots) report nominal only; providers whose snapshots do
-/// not carry content at all (AgentFS interpose) are not reportable.
+/// AgentHarborFS snapshots) report nominal only; providers whose snapshots do
+/// not carry content at all (AgentHarborFS interpose) are not reportable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotReportability {
     /// The provider distinguishes exclusive (reclaimable) from shared
@@ -206,7 +206,7 @@ pub enum SnapshotReportability {
         nominal_bytes: u64,
     },
     /// The provider cannot attribute per-snapshot bytes at all — e.g. an
-    /// AgentFS interpose snapshot whose content lives on the host fs
+    /// AgentHarborFS interpose snapshot whose content lives on the host fs
     /// outside the daemon's view. Showing any byte count would mislead.
     NotReportable,
 }
@@ -247,13 +247,13 @@ impl SnapshotUsage {
     /// Classify this snapshot's disk-usage figures for the reclamation UI.
     ///
     /// `logical_fallback` is a best-effort nominal size (e.g. the
-    /// content-hash size of a persisted AgentFS snapshot, or a `du -sb`
+    /// content-hash size of a persisted AgentHarborFS snapshot, or a `du -sb`
     /// of a git worktree) used when the provider itself does not report
     /// `referenced_bytes`.
     ///
     /// Semantics:
     /// - `captures_content == false` ⇒ [`SnapshotReportability::NotReportable`]
-    ///   (interpose AgentFS holds no content), regardless of any bytes.
+    ///   (interpose AgentHarborFS holds no content), regardless of any bytes.
     /// - both `used_bytes` and `referenced_bytes` present ⇒
     ///   [`SnapshotReportability::Reclaimable`] with `reclaimable` clamped
     ///   to be `<= nominal` (CoW sharing means exclusive never exceeds total).
@@ -426,7 +426,7 @@ pub trait FsSnapshotProvider: Send + Sync {
     /// - **ZFS**: Clone name (e.g., `dataset-ah_clone_xxx`) or path
     /// - **Btrfs**: Subvolume path (e.g., `/path/to/ah_branch_xxx`)
     /// - **Git**: Worktree path or identifier
-    /// - **AgentFS**: Branch ID string
+    /// - **AgentHarborFS**: Branch ID string
     ///
     /// # Arguments
     /// * `repo` - The repository path
@@ -513,14 +513,14 @@ pub trait FsSnapshotProvider: Send + Sync {
     ///
     /// Returns `Some` per-byte counts for providers that can introspect
     /// the underlying storage (ZFS via `zfs list -o used,referenced`,
-    /// btrfs via `qgroup show -e`, AgentFS via the daemon's content
+    /// btrfs via `qgroup show -e`, AgentHarborFS via the daemon's content
     /// store). The default implementation returns `None` for both byte
     /// counts and a note explaining that this provider doesn't yet
     /// expose per-snapshot usage; callers should treat the working-tree
     /// size (`du -sb`) as the logical upper bound in that case.
     ///
     /// `captures_content` defaults to `true` — providers whose snapshots
-    /// are metadata-only (notably the interpose AgentFS path with a
+    /// are metadata-only (notably the interpose AgentHarborFS path with a
     /// HostFs backstore) must override and set this to `false` so the
     /// bench harness doesn't attribute disk savings to a snapshot that
     /// isn't actually holding the bytes.
@@ -541,9 +541,9 @@ pub trait FsSnapshotProvider: Send + Sync {
     /// Reclaim (destroy) a single snapshot, freeing its exclusive bytes.
     ///
     /// This is the trait-level delete verb that generalizes reclamation
-    /// beyond AgentFS (Session-Analytics M2). ZFS routes through
+    /// beyond AgentHarborFS (Session-Analytics M2). ZFS routes through
     /// `zfs destroy` and btrfs through `btrfs subvolume delete` (both via
-    /// the privileged daemon); AgentFS destroys the persisted snapshot.
+    /// the privileged daemon); AgentHarborFS destroys the persisted snapshot.
     ///
     /// Callers are responsible for enforcing the pinning guard (see
     /// [`snapshot_pin_reason`]) *before* calling this — the provider only
@@ -771,7 +771,7 @@ mod retained_snapshot_deletion_tests {
         assert_eq!(git_calls, (Vec::new(), vec![git_token.to_string()]));
 
         for kind in [
-            SnapshotProviderKind::AgentFs,
+            SnapshotProviderKind::AgentHarborFs,
             SnapshotProviderKind::Btrfs,
             SnapshotProviderKind::Zfs,
         ] {
@@ -788,13 +788,16 @@ mod retained_snapshot_deletion_tests {
     #[test]
     fn retained_snapshot_delete_rejects_wrong_or_ambiguous_authority() {
         let mut log = TestLog::new("reject-wrong-or-ambiguous-authority");
-        let provider = RecordingProvider::new(SnapshotProviderKind::AgentFs);
-        let ambiguous = snapshot(SnapshotProviderKind::AgentFs, Some("0000000000000001"));
+        let provider = RecordingProvider::new(SnapshotProviderKind::AgentHarborFs);
+        let ambiguous = snapshot(
+            SnapshotProviderKind::AgentHarborFs,
+            Some("0000000000000001"),
+        );
         let error = provider
             .delete_retained_snapshot(&ambiguous)
             .expect_err("workspace authority must not be interpreted as snapshot deletion");
         log.record(format!("ambiguous_error={error}"));
-        assert!(error.to_string().contains("not valid for AgentFs"));
+        assert!(error.to_string().contains("not valid for AgentHarborFs"));
         assert_eq!(provider.calls(), (Vec::new(), Vec::new()));
 
         let wrong_provider = snapshot(SnapshotProviderKind::Btrfs, None);

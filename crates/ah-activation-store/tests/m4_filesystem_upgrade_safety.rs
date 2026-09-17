@@ -41,10 +41,11 @@ struct FuseStatus {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[serial_test::file_serial(agentfs)]
-fn e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch() {
-    let mut log = TestLog::new("e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch");
-    let fuse = start_agentfs_test_daemon(&mut log);
+#[serial_test::file_serial(agentharborfs)]
+fn e2e_hot_upgrade_agentharborfs_fuse_mount_survives_activation_switch() {
+    let mut log =
+        TestLog::new("e2e_hot_upgrade_agentharborfs_fuse_mount_survives_activation_switch");
+    let fuse = start_agentharborfs_test_daemon(&mut log);
     let before = query_fuse_status(&fuse, &mut log);
     assert_eq!(before.state, "running", "{}", log.failure_hint());
     assert!(
@@ -56,15 +57,15 @@ fn e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch() {
 
     let temp = TempDir::new().expect("tempdir");
     let store = ActivationStore::open(temp.path().join("store")).expect("open store");
-    let v1 = VersionId::new("m4-agentfs-fuse-n").expect("v1");
-    let v2 = VersionId::new("m4-agentfs-fuse-n-plus-1").expect("v2");
-    let v1_root = stage_agentfs_payload(&store, &v1, "fuse-host-v1", &mut log);
-    stage_agentfs_payload(&store, &v2, "fuse-host-v2", &mut log);
+    let v1 = VersionId::new("m4-agentharborfs-fuse-n").expect("v1");
+    let v2 = VersionId::new("m4-agentharborfs-fuse-n-plus-1").expect("v2");
+    let v1_root = stage_agentharborfs_payload(&store, &v1, "fuse-host-v1", &mut log);
+    stage_agentharborfs_payload(&store, &v2, "fuse-host-v2", &mut log);
     store.activate_version(&v1).expect("activate v1");
 
     store
         .write_live_reference(&LiveReference::activation_mount(
-            "agentfs-fuse-live-mount",
+            "agentharborfs-fuse-live-mount",
             before.pid.try_into().expect("pid fits u32"),
             v1.clone(),
             v1_root.clone(),
@@ -89,13 +90,13 @@ fn e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch() {
     assert_mount_point_usable(&after.mount_point, "after activation", &log);
     assert_live_blocker(
         store.cleanup_version(&v1),
-        "agentfs-fuse-live-mount",
+        "agentharborfs-fuse-live-mount",
         LiveReferenceKind::Mount,
         &log,
     );
 
     store
-        .remove_live_reference("agentfs-fuse-live-mount")
+        .remove_live_reference("agentharborfs-fuse-live-mount")
         .expect("remove mount reference");
     assert_eq!(
         store.cleanup_version(&v1).expect("cleanup drained v1"),
@@ -118,8 +119,8 @@ fn e2e_hot_upgrade_winfsp_host_payload_is_not_overwritten() {
     let v2 = VersionId::new("m4-winfsp-host-n-plus-1").expect("v2");
     let v1_root = stage_winfsp_payload(&store, &v1, "winfsp-host-old", &mut log);
     let v2_root = stage_winfsp_payload(&store, &v2, "winfsp-host-new", &mut log);
-    let old_host = v1_root.join("resources/winfsp/agentfs-winfsp-host.exe");
-    let new_host = v2_root.join("resources/winfsp/agentfs-winfsp-host.exe");
+    let old_host = v1_root.join("resources/winfsp/agentharborfs-winfsp-host.exe");
+    let new_host = v2_root.join("resources/winfsp/agentharborfs-winfsp-host.exe");
 
     store.activate_version(&v1).expect("activate v1");
     store
@@ -315,8 +316,10 @@ fn e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain() {
     let v2 = VersionId::new("m4-fskit-extension-n-plus-1").expect("v2");
     let v1_root = stage_fskit_payload(&store, &v1, "fskit-old", &mut log);
     let v2_root = stage_fskit_payload(&store, &v2, "fskit-new", &mut log);
-    let old_extension = v1_root.join("Library/Extensions/AgentFS.fs/Contents/MacOS/AgentFS");
-    let new_extension = v2_root.join("Library/Extensions/AgentFS.fs/Contents/MacOS/AgentFS");
+    let old_extension =
+        v1_root.join("Library/Extensions/AgentHarborFS.fs/Contents/MacOS/AgentHarborFS");
+    let new_extension =
+        v2_root.join("Library/Extensions/AgentHarborFS.fs/Contents/MacOS/AgentHarborFS");
 
     store.activate_version(&v1).expect("activate v1");
     store
@@ -378,13 +381,19 @@ fn e2e_hot_upgrade_fskit_upgrade_defers_until_mount_drain() {
 }
 
 #[cfg(target_os = "linux")]
-fn stage_agentfs_payload(
+fn stage_agentharborfs_payload(
     store: &ActivationStore,
     version: &VersionId,
     marker: &str,
     log: &mut TestLog,
 ) -> PathBuf {
-    stage_payload_file(store, version, "libexec/agentfs-fuse-host", marker, log)
+    stage_payload_file(
+        store,
+        version,
+        "libexec/agentharborfs-fuse-host",
+        marker,
+        log,
+    )
 }
 
 fn stage_winfsp_payload(
@@ -396,7 +405,7 @@ fn stage_winfsp_payload(
     stage_payload_file(
         store,
         version,
-        "resources/winfsp/agentfs-winfsp-host.exe",
+        "resources/winfsp/agentharborfs-winfsp-host.exe",
         marker,
         log,
     )
@@ -427,7 +436,7 @@ fn stage_fskit_payload(
     stage_payload_file(
         store,
         version,
-        "Library/Extensions/AgentFS.fs/Contents/MacOS/AgentFS",
+        "Library/Extensions/AgentHarborFS.fs/Contents/MacOS/AgentHarborFS",
         marker,
         log,
     )
@@ -477,7 +486,7 @@ fn assert_live_blocker<T: std::fmt::Debug>(
 }
 
 #[cfg(target_os = "linux")]
-struct AgentFsTestDaemon {
+struct AgentHarborFsTestDaemon {
     child: Child,
     _temp: TempDir,
     socket: PathBuf,
@@ -485,7 +494,7 @@ struct AgentFsTestDaemon {
 }
 
 #[cfg(target_os = "linux")]
-impl AgentFsTestDaemon {
+impl AgentHarborFsTestDaemon {
     /// The release-profile `ah-fs-snapshots-daemonctl` this suite drives.
     ///
     /// Resolved through `ah-test-paths` so it honors CARGO_TARGET_DIR; the
@@ -499,7 +508,7 @@ impl AgentFsTestDaemon {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for AgentFsTestDaemon {
+impl Drop for AgentHarborFsTestDaemon {
     fn drop(&mut self) {
         let daemonctl = self.daemonctl();
         if daemonctl.is_file() {
@@ -517,7 +526,7 @@ impl Drop for AgentFsTestDaemon {
 }
 
 #[cfg(target_os = "linux")]
-fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
+fn start_agentharborfs_test_daemon(log: &mut TestLog) -> AgentHarborFsTestDaemon {
     // This suite deliberately exercises the *release* daemon, so the profile is
     // pinned rather than searched. Resolution still goes through
     // `ah-test-paths` so it honors CARGO_TARGET_DIR — the devshell relocates
@@ -529,23 +538,25 @@ fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
     let daemonctl = release_dir.join(ah_test_paths::executable_file_name(
         "ah-fs-snapshots-daemonctl",
     ));
-    let host = release_dir.join(ah_test_paths::executable_file_name("agentfs-fuse-host"));
+    let host = release_dir.join(ah_test_paths::executable_file_name(
+        "agentharborfs-fuse-host",
+    ));
     for required in [&daemon, &daemonctl, &host] {
         assert!(
             required.is_file(),
-            "required AgentFS binary is missing at {}; run `just build-fuse-test-binaries` before running M4 FUSE safety; {}",
+            "required AgentHarborFS binary is missing at {}; run `just build-fuse-test-binaries` before running M4 FUSE safety; {}",
             required.display(),
             log.failure_hint()
         );
     }
 
-    let temp = TempDir::new().expect("tempdir for AgentFS test daemon");
+    let temp = TempDir::new().expect("tempdir for AgentHarborFS test daemon");
     let socket = temp.path().join("daemon.sock");
     let mount_point = temp.path().join("mount");
     let runtime_dir = temp.path().join("runtime");
     let log_dir = temp.path().join("logs");
-    fs::create_dir_all(&runtime_dir).expect("create AgentFS runtime dir");
-    fs::create_dir_all(&log_dir).expect("create AgentFS log dir");
+    fs::create_dir_all(&runtime_dir).expect("create AgentHarborFS runtime dir");
+    fs::create_dir_all(&log_dir).expect("create AgentHarborFS log dir");
     writeln!(
         log.file,
         "test_daemon socket={} mount_point={} runtime_dir={} log_dir={}",
@@ -564,15 +575,15 @@ fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
         .arg(&log_dir)
         .arg("--log-level")
         .arg("debug")
-        .env("AGENTFS_FUSE_RUNTIME_DIR", &runtime_dir)
-        .env("AGENTFS_FUSE_HOST_BIN", &host)
+        .env("AGENTHARBORFS_FUSE_RUNTIME_DIR", &runtime_dir)
+        .env("AGENTHARBORFS_FUSE_HOST_BIN", &host)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap_or_else(|error| {
             panic!(
-                "spawn AgentFS test daemon {} failed: {error}; {}",
+                "spawn AgentHarborFS test daemon {} failed: {error}; {}",
                 daemon.display(),
                 log.failure_hint()
             )
@@ -581,9 +592,9 @@ fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut last_stderr = String::new();
     while std::time::Instant::now() < deadline {
-        if let Some(status) = child.try_wait().expect("poll AgentFS test daemon") {
+        if let Some(status) = child.try_wait().expect("poll AgentHarborFS test daemon") {
             panic!(
-                "AgentFS test daemon exited during startup with status {status}; {}",
+                "AgentHarborFS test daemon exited during startup with status {status}; {}",
                 log.failure_hint()
             );
         }
@@ -595,9 +606,9 @@ fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
             .arg(&socket)
             .arg("ping")
             .output()
-            .expect("ping AgentFS test daemon");
+            .expect("ping AgentHarborFS test daemon");
         if ping.status.success() {
-            return AgentFsTestDaemon {
+            return AgentHarborFsTestDaemon {
                 child,
                 _temp: temp,
                 socket,
@@ -611,13 +622,13 @@ fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
     let _ = child.kill();
     let _ = child.wait();
     panic!(
-        "AgentFS test daemon did not become responsive within 15s: {last_stderr}; {}",
+        "AgentHarborFS test daemon did not become responsive within 15s: {last_stderr}; {}",
         log.failure_hint()
     );
 }
 
 #[cfg(target_os = "linux")]
-fn query_fuse_status(fuse: &AgentFsTestDaemon, log: &mut TestLog) -> FuseStatus {
+fn query_fuse_status(fuse: &AgentHarborFsTestDaemon, log: &mut TestLog) -> FuseStatus {
     let daemonctl = fuse.daemonctl();
     assert!(
         daemonctl.is_file(),
@@ -641,7 +652,7 @@ fn query_fuse_status(fuse: &AgentFsTestDaemon, log: &mut TestLog) -> FuseStatus 
         && serde_json::from_slice::<FuseStatus>(&status_output.stdout)
             .is_ok_and(|status| status.state == "unmounted")
     {
-        mount_agentfs_fuse(&daemonctl, &fuse.socket, &fuse.mount_point, log);
+        mount_agentharborfs_fuse(&daemonctl, &fuse.socket, &fuse.mount_point, log);
         status_output = daemonctl_fuse_status(&daemonctl, &fuse.socket);
         writeln!(
             log.file,
@@ -673,7 +684,12 @@ fn daemonctl_fuse_status(daemonctl: &Path, socket: &Path) -> std::process::Outpu
 }
 
 #[cfg(target_os = "linux")]
-fn mount_agentfs_fuse(daemonctl: &Path, socket: &Path, mount_point: &Path, log: &mut TestLog) {
+fn mount_agentharborfs_fuse(
+    daemonctl: &Path,
+    socket: &Path,
+    mount_point: &Path,
+    log: &mut TestLog,
+) {
     let uid = current_numeric_id("-u", log);
     let gid = current_numeric_id("-g", log);
     let mount_output = Command::new(daemonctl)

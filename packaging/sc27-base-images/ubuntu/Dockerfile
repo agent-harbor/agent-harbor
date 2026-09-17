@@ -32,7 +32,7 @@ FROM ubuntu:24.04
 # Standard tooling needed by the install script. systemd is needed
 # because the resulting image carries systemd units for the
 # enrollment daemon + bootstrap oneshot. SC31 adds `fuse3` so the
-# in-VM `agentfs-daemon` can mount its FUSE adapter.
+# in-VM `agentharborfs-daemon` can mount its FUSE adapter.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         ca-certificates \
@@ -44,7 +44,7 @@ RUN apt-get update \
         sudo \
     && rm -rf /var/lib/apt/lists/*
 
-# AgentFS mounts use `allow_other`. Normalize the policy rather than editing a
+# AgentHarborFS mounts use `allow_other`. Normalize the policy rather than editing a
 # distro-specific commented default so rebuilding this layer stays idempotent.
 RUN set -eux; \
     touch /etc/fuse.conf; \
@@ -101,7 +101,7 @@ RUN set -eux; \
 # drop-privs helper as root; that helper immediately switches to the
 # unprivileged agent user before executing codex/claude/etc.
 RUN { \
-        echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTFS_INTERPOSE_SOCKET AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
+        echo 'Defaults:ah-enroll env_keep += "PATH PWD NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE AH_NIX_DEVSHELL AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP AGENTHARBORFS_INTERPOSE_SOCKET AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES OPENAI_API_BASE OPENAI_BASE_URL HTTP_PROXY HTTPS_PROXY NO_PROXY"'; \
         echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *'; \
         echo 'ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *'; \
     } >/etc/sudoers.d/ah-enroll-agent \
@@ -110,21 +110,21 @@ RUN { \
 # Drop in the AH systemd units. We ship our own copies here rather
 # than relying on the .deb's units, so the same image works whether
 # the package's post-install ran systemctl daemon-reload or not.
-# SC31 adds `agentfs-daemon.service` for the in-VM AgentFS daemon
-# (closes the SC30 in-VM AgentFS gap).
+# SC31 adds `agentharborfs-daemon.service` for the in-VM AgentHarborFS daemon
+# (closes the SC30 in-VM AgentHarborFS gap).
 COPY ah-server-enrollment-agent.service /etc/systemd/system/
 COPY ah-bootstrap-from-carrier.service /etc/systemd/system/
-COPY agentfs-daemon.service /etc/systemd/system/
+COPY agentharborfs-daemon.service /etc/systemd/system/
 
 # Enable the long-lived enrollment-agent unit + the first-boot
-# bootstrap oneshot + the SC31 in-VM AgentFS daemon. The bootstrap
+# bootstrap oneshot + the SC31 in-VM AgentHarborFS daemon. The bootstrap
 # oneshot has a ConditionPathExists guard so rebooted containers do
-# not redo bootstrap work; agentfs-daemon orders Before= the
+# not redo bootstrap work; agentharborfs-daemon orders Before= the
 # enrollment-agent so the socket exists by the time
 # InVmLocalServices::execute_agent runs.
 RUN systemctl enable ah-server-enrollment-agent.service \
         ah-bootstrap-from-carrier.service \
-        agentfs-daemon.service
+        agentharborfs-daemon.service
 
 # Some environments (Incus, kubernetes) launch this image as a
 # container with PID 1 = systemd. Others (docker run) use bash.

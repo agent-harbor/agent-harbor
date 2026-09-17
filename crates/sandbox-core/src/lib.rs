@@ -13,7 +13,9 @@ pub mod process;
 mod tests;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
-pub use process::{AgentFsOverlayConfig, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager};
+pub use process::{
+    AgentHarborFsOverlayConfig, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager,
+};
 
 #[cfg(feature = "cgroups")]
 pub use sandbox_cgroups::{
@@ -313,15 +315,8 @@ impl Sandbox {
         // Set up cgroups if enabled
         #[cfg(feature = "cgroups")]
         if let Some(ref mut cgroup_manager) = self.cgroup_manager {
-            match cgroup_manager.setup_limits() {
-                Ok(()) => {
-                    debug!("Sandbox cgroups initialized successfully");
-                }
-                Err(e) => {
-                    // In test environments or systems without cgroup v2, this may fail
-                    debug!("Cgroup setup failed (expected in some environments): {}", e);
-                }
-            }
+            cgroup_manager.setup_limits()?;
+            debug!("Sandbox cgroups initialized successfully");
         }
 
         // Set up filesystem isolation if enabled
@@ -406,15 +401,12 @@ impl Sandbox {
         // Set up cgroups if enabled (parent process can set up cgroup before fork)
         #[cfg(feature = "cgroups")]
         if let Some(ref mut cgroup_manager) = self.cgroup_manager {
-            match cgroup_manager.setup_limits() {
-                Ok(()) => {
-                    debug!("Sandbox cgroups initialized successfully");
-                }
-                Err(e) => {
-                    // In test environments or systems without cgroup v2, this may fail
-                    debug!("Cgroup setup failed (expected in some environments): {}", e);
-                }
-            }
+            cgroup_manager.setup_limits()?;
+            // Attach before forking. The namespace/PID-1 descendants inherit
+            // membership, so every workload process is constrained even when
+            // callers use `exec_process()` directly (as ah-cli does).
+            cgroup_manager.add_process(std::process::id())?;
+            debug!("Sandbox cgroups initialized and current process attached");
         }
 
         // Create a process manager with namespace configuration
@@ -438,10 +430,8 @@ impl Sandbox {
     pub fn stop(&mut self) -> Result<()> {
         // Clean up cgroups
         #[cfg(feature = "cgroups")]
-        if let Some(ref cgroup_manager) = self.cgroup_manager {
-            if let Err(e) = cgroup_manager.cleanup() {
-                debug!("Cgroup cleanup failed: {}", e);
-            }
+        if let Some(ref mut cgroup_manager) = self.cgroup_manager {
+            cgroup_manager.cleanup()?;
         }
 
         // Clean up network resources
@@ -465,11 +455,19 @@ impl Sandbox {
 
     /// Add a process to the cgroup (if cgroups are enabled)
     #[cfg(feature = "cgroups")]
-    pub fn add_process_to_cgroup(&self, pid: u32) -> Result<()> {
-        if let Some(ref cgroup_manager) = self.cgroup_manager {
+    pub fn add_process_to_cgroup(&mut self, pid: u32) -> Result<()> {
+        if let Some(ref mut cgroup_manager) = self.cgroup_manager {
             cgroup_manager.add_process(pid)?;
         }
         Ok(())
+    }
+
+    /// Return the AH-owned cgroup child after successful setup.
+    #[cfg(feature = "cgroups")]
+    pub fn cgroup_path(&self) -> Option<&std::path::Path> {
+        self.cgroup_manager
+            .as_ref()
+            .and_then(sandbox_cgroups::CgroupManager::cgroup_path)
     }
 
     /// Collect resource usage metrics (if cgroups are enabled)

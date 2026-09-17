@@ -21,9 +21,9 @@ fi
 echo "🔌 Unmounting FUSE filesystem from $mountpoint..."
 
 kill_fuse_host() {
-  if pgrep -f agentfs-fuse-host >/dev/null 2>&1; then
-    echo "⚠️  Killing lingering agentfs-fuse-host processes"
-    pkill -f agentfs-fuse-host >/dev/null 2>&1 || true
+  if pgrep -f agentharborfs-fuse-host >/dev/null 2>&1; then
+    echo "⚠️  Killing lingering agentharborfs-fuse-host processes"
+    pkill -f agentharborfs-fuse-host >/dev/null 2>&1 || true
     sleep 1
   fi
 }

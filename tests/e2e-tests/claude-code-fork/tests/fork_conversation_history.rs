@@ -65,7 +65,7 @@ async fn e2e_claude_code_fork_conversation_history() {
     let snapshot = SnapshotRef {
         id: "test-fork-snapshot-001".to_string(),
         label: Some("Fork point after Edit".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -203,7 +203,7 @@ async fn e2e_claude_code_fork_uuid_threading() {
     let snapshot = SnapshotRef {
         id: "test-uuid-threading-snapshot".to_string(),
         label: Some("UUID threading test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -275,7 +275,7 @@ async fn e2e_claude_code_fork_at_different_indices() {
     let snapshot = SnapshotRef {
         id: "test-indices-snapshot".to_string(),
         label: Some("Index test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -369,7 +369,7 @@ async fn e2e_claude_code_fork_session_path() {
     let snapshot = SnapshotRef {
         id: "test-path-snapshot".to_string(),
         label: Some("Path test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -423,7 +423,7 @@ async fn e2e_claude_code_fork_branch_from_snapshot() {
     let snapshot = SnapshotRef {
         id: "test-branch-snapshot".to_string(),
         label: Some("Branch test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -479,7 +479,7 @@ async fn e2e_claude_code_fork_error_no_writer() {
     let snapshot = SnapshotRef {
         id: "test-no-writer-snapshot".to_string(),
         label: Some("No writer test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -518,7 +518,7 @@ async fn e2e_claude_code_fork_error_index_out_of_bounds() {
     let snapshot = SnapshotRef {
         id: "test-oob-snapshot".to_string(),
         label: Some("OOB test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -602,7 +602,7 @@ async fn e2e_claude_code_fork_thinking_messages_excluded() {
     let snapshot = SnapshotRef {
         id: "test-thinking-snapshot".to_string(),
         label: Some("Thinking test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -675,7 +675,7 @@ async fn e2e_claude_code_fork_metadata_preservation() {
     let snapshot = SnapshotRef {
         id: "test-metadata-snapshot".to_string(),
         label: Some("Metadata test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 

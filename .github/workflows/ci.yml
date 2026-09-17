@@ -15,7 +15,7 @@
 #                          # test-ah-lib / test-workflow-sdk / test-sdk /
 #                          # test-milestones-file / test-loop-driver)
 #   just build-sbx-helper-release # Build release binary
-#   just build-agentfs-rust-libs # Build AgentFS Rust libraries (macOS only)
+#   just build-agentharborfs-rust-libs # Build AgentHarborFS Rust libraries (macOS only)
 #   just test-agent-harbor   # Build and validate macOS AgentHarbor app (macOS only)
 
 name: CI
@@ -27,7 +27,7 @@ on:
   # Run on PRs that target `main`:
   pull_request:
     branches:
-      - main
+      - dev
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
@@ -47,16 +47,109 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      # The release-source gate evaluates a private platform input. Keep the
+      # installation credential short-lived and scoped to source reads only.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+        # The shared action evaluates print-dev-env before Just's local-source
+        # shim can run. This temporary step environment authenticates that
+        # private locked fetch without writing an access token into nix.conf.
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      # direnv export gha must not publish the setup step's temporary token to
+      # subsequent steps. A cold-run violation stops before any source gate.
+      - name: Verify ephemeral Nix fetch token confinement
+        run: |
+          if [[ -n "${NIX_CONFIG:-}" ]]; then
+            echo "Private-source Nix token escaped setup" >&2
+            exit 1
+          fi
+
+      - name: Verify Attic workflow contract
+        run: just test-attic-workflow-contract
+
+      - name: Verify shared CI source and benchmark workflow
+        run: just test-devops-modules-ci-contract
+
+      - name: Verify macOS server plist fileset
+        run: just test-macos-server-plist-fileset-contract
+
+      - name: Verify executable Nix flake outputs
+        id: flake_output_contract
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+          AH_TEST_LOG_DIR: ${{ runner.temp }}/nix-flake-output-contract-${{ github.run_id }}-${{ github.run_attempt }}
+        run: just test-nix-flake-output-contract
+
+      # A persistent workspace can retain older matching logs. The required
+      # gate writes to this run-attempt-only runner temp directory; publish
+      # only that same directory's unique log if this gate fails. Shared Nix
+      # setup can leave a loader path for Bash steps, so keep host Node clean.
+      - name: Upload failed Nix flake-output contract log
+        if: ${{ failure() && steps.flake_output_contract.conclusion == 'failure' }}
+        uses: actions/upload-artifact@v4
+        env:
+          LD_LIBRARY_PATH: ''
+        with:
+          name: nix-flake-output-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nix-flake-output-contract-${{ github.run_id }}-${{ github.run_attempt }}/nix-flake-output-contract.*.log
+          if-no-files-found: error
+
+      # The cold/warm source oracle is separately mandatory: removing the
+      # in-process call from the real policy cannot silently drop this check.
+      - name: Verify Cargo registry FOD cold-start protocol
+        run: just test-cargo-registry-fod-contract
+
+      - name: Verify Cargo registry failure artifact contract
+        run: just test-cargo-registry-failure-artifact-contract
+
+      - name: Verify Cargo registry policy
+        id: cargo_registry_contract
+        env:
+          AH_TEST_LOG_DIR: ${{ runner.temp }}/cargo-registry-contract-${{ github.run_id }}-${{ github.run_attempt }}
+        run: just test-cargo-registry-contract
+
+      # The policy gate stays mandatory. If it fails, publish only this
+      # run-attempt's complete unique log; never include persistent workspace
+      # or prior-attempt logs. Setup Nix may leave a loader path for Bash steps,
+      # so clear it for the host Node artifact action.
+      - name: Upload failed Cargo registry contract log
+        if: ${{ failure() && steps.cargo_registry_contract.conclusion == 'failure' }}
+        uses: actions/upload-artifact@v4
+        env:
+          LD_LIBRARY_PATH: ''
+        with:
+          name: cargo-registry-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-registry-contract-${{ github.run_id }}-${{ github.run_attempt }}/cargo-registry-contract.*.log
+          if-no-files-found: error
+
+      - name: Verify milestone hook Cargo target policy
+        run: just test-milestone-hook-target-contract
 
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
@@ -72,14 +165,14 @@ jobs:
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
-        run: cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+        run: cargo build --release -p ah-cli -p agentharborfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
 
       - name: Collect binary size metrics
         run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
 
       - name: Store binary size benchmark
         # Only run on main where gh-pages branch exists for benchmark storage
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/dev'
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Binary Sizes'
@@ -149,6 +242,43 @@ jobs:
       # The clean ephemeral checkout needs the internal platform and public
       # workspaces. Mint the same short-lived, read-only installation token
       # used by the other cross-repository submodule workflows.
+      # macOS self-hosted workspaces persist generated read-only Nix output;
+      # remove only that path after validating the checkout root. Linux is
+      # untouched, and checkout still performs its own clean afterward.
+      - name: Clean stale macOS Nix outputs before checkout
+        if: runner.os == 'macOS'
+        shell: /bin/bash -e {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_WORKSPACE:-}" || "$GITHUB_WORKSPACE" != /* || ! -d "$GITHUB_WORKSPACE" || -L "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Invalid macOS checkout workspace" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            */../*|*/..|*/./*|*/.|*//*)
+              echo "::error::macOS checkout workspace contains path traversal" >&2
+              exit 1
+              ;;
+          esac
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          if [[ "$workspace" == / ]]; then
+            echo "::error::macOS checkout workspace resolves to root" >&2
+            exit 1
+          fi
+          output="$workspace/nix-out"
+          if [[ -L "$output" ]]; then
+            echo "::error::Generated Nix output path is a symlink" >&2
+            exit 1
+          fi
+          if [[ -e "$output" ]]; then
+            if [[ ! -d "$output" ]]; then
+              echo "::error::Generated Nix output path is not a directory" >&2
+              exit 1
+            fi
+            /usr/bin/find -P "$output" -type d -exec /bin/chmod u+w {} +
+            /bin/rm -r "$output"
+          fi
+
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v3
@@ -165,17 +295,16 @@ jobs:
       - name: Checkout code with internal submodules
         uses: actions/checkout@v5
         with:
+          clean: true
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Consolidated environment check - validates all prerequisites and reports
@@ -299,12 +428,10 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # Cheap fail-fast (lockfile parsing only, no build) ahead of the ~15min
@@ -322,6 +449,12 @@ jobs:
         run: just test-platform
         env:
           AH_REQUIRE_PLATFORM: '1'
+
+      # OT8 schema-only session compatibility starts its own real PostgreSQL
+      # cluster and runs separately before broader hosted boot tests so those
+      # tests cannot mask this required mixed-version branch-column regression.
+      - name: Run schema-only AgentHarborFS branch compatibility against real Postgres
+        run: just test-hosted-schema-only-agentharborfs-branch-pg
 
       # OT8/product integration: exercise the one-shot product+platform
       # migrator and the DDL-free ah-rest-server prepared-serving path under the
@@ -407,12 +540,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # None of these suites touch the commercial platform, so this job takes
@@ -497,12 +628,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install workspace dependencies (for Playwright/Electron)
@@ -528,12 +657,10 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install JS deps
@@ -550,12 +677,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install JS deps
@@ -600,12 +725,10 @@ jobs:
         run: mkdir -p "$TMPDIR" "$PREK_HOME"
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Install JS deps
@@ -636,14 +759,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
 
       - name: Install required Visual Studio components
         run: |
@@ -683,21 +798,20 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
-      - name: Bootstrap Windows DIY environment
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
+        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
 
       - name: Collect Windows artifacts
         run: |
@@ -743,14 +857,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
-
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
@@ -767,25 +873,23 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-      - name: Bootstrap Windows DIY environment
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Install Playwright browsers (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "node ./node_modules/playwright/cli.js install chromium firefox"
+        run: dev-exec bash -euo pipefail -c 'node ./node_modules/playwright/cli.js install chromium firefox'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Ensure cargo-nextest is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi'
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -805,29 +909,27 @@ jobs:
             cargo-windows-v3-${{ runner.arch }}-
 
       - name: Build test binaries
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-rust-test-binaries"
+        run: dev-exec bash -euo pipefail -c 'just build-rust-test-binaries'
 
-      # Start agentfs-winfsp-host on drive Z: and export AGENTFS_CONTROL_PATH
-      # so the windows_sandbox_agentfs_interpose_* integration tests in
-      # crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs actually
-      # exercise (instead of printing "[skip] AgentFS WinFsp mount not
-      # available — set AGENTFS_CONTROL_PATH or start `agentfs-winfsp-host
+      # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
+      # so the windows_sandbox_agentharborfs_interpose_* integration tests in
+      # crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs actually
+      # exercise (instead of printing "[skip] AgentHarborFS WinFsp mount not
+      # available — set AGENTHARBORFS_CONTROL_PATH or start `agentharborfs-winfsp-host
       # Z:`"). WinFsp itself is installed by the DIY bootstrap step above
       # (scripts/windows-devenv/windows-diy-sync.ps1 installs the pinned
       # DIY_WINFSP_VERSION MSI), so no separate MSI install is needed here.
-      - name: Mount AgentFS WinFsp host (drive Z:)
+      - name: Mount AgentHarborFS WinFsp host (drive Z:)
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentfs-winfsp-host-ci.ps1 -DriveLetter Z:
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/3)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just test-rust-shard ${{ matrix.shard }} 3"
+        run: dev-exec bash -euo pipefail -c 'just test-rust-shard ${{ matrix.shard }} 3'
 
-      - name: Unmount AgentFS WinFsp host
+      - name: Unmount AgentHarborFS WinFsp host
         if: always()
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-agentfs-winfsp-host-ci.ps1
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-agentharborfs-winfsp-host-ci.ps1
 
       - name: Upload test results
         if: always()
@@ -837,8 +939,8 @@ jobs:
           path: |
             target/nextest/default/junit.xml
             .ci-skipped-tests/
-            target/agentfs-winfsp-host.ci.log
-            target/agentfs-winfsp-host.ci.log.err
+            target/agentharborfs-winfsp-host.ci.log
+            target/agentharborfs-winfsp-host.ci.log.err
           if-no-files-found: ignore
           include-hidden-files: true
 
@@ -852,12 +954,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       # The unified packages include the Electron app. Match the release
@@ -920,12 +1020,10 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Verify .deb package (${{ matrix.distro }})
@@ -966,12 +1064,10 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Verify .rpm package (${{ matrix.distro }})
@@ -1001,12 +1097,10 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Verify Arch Linux package
@@ -1036,12 +1130,10 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Verify Alpine Linux package
@@ -1085,12 +1177,10 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Build unsigned test repositories

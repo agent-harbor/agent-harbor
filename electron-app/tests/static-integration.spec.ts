@@ -36,6 +36,12 @@ test.describe('Static WebUI Integration', () => {
   let window: Page;
   let mockServer: MockServer;
 
+  // Console errors are collected from the moment the window exists, NOT from
+  // inside the test that asserts on them. The app issues its `/api/v1/*` calls
+  // during startup, so a listener attached later in the run observes an empty
+  // stream and the assertion passes whatever the app did.
+  const consoleErrors: string[] = [];
+
   test.beforeAll(async () => {
     console.log('Starting mock server...');
     mockServer = await spawnMockServer();
@@ -56,6 +62,11 @@ test.describe('Static WebUI Integration', () => {
     });
 
     window = await electronApp.firstWindow();
+    window.on('console', msg => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
     await window.waitForLoadState('domcontentloaded');
   });
 
@@ -86,34 +97,27 @@ test.describe('Static WebUI Integration', () => {
     await expect(appDiv).not.toBeEmpty({ timeout: 10000 });
   });
 
-  test.fixme('should render the dashboard (hydration skipped in this environment)', async () => {
-    // Wait for hydration and ensure root app has content
-    const appDiv = window.locator('#app');
-    await expect(appDiv).not.toBeEmpty({ timeout: 10000 });
+  test('should render the dashboard', async () => {
+    // Asserted on dashboard CONTENT rather than on `#app` being non-empty.
+    // `#app` holds only the notifications region (a 94-character
+    // `role="region"` div) — the routed page renders as a sibling — so
+    // `expect(#app).not.toBeEmpty()` passes whether or not the dashboard
+    // mounted, and cannot tell a rendered feed from a blank window.
+    await expect(window.locator('nav[aria-label="Primary"]')).toBeVisible({ timeout: 10000 });
+    await expect(window.locator('h1')).toHaveText('Agent Harbor');
+    await expect(window.getByTestId('task-feed')).toBeVisible({ timeout: 10000 });
   });
 
-  test.fixme('should fetch data from mock API (app exits without real WebUI/backend)', async () => {
-    // Wait for API data to load
-    await window.waitForTimeout(2000);
+  test('should fetch data from the mock API without console errors', async () => {
+    // The API-backed surface, waited for rather than slept on: the feed only
+    // renders once the sessions request resolves.
+    await expect(window.getByTestId('task-feed')).toBeVisible({ timeout: 10000 });
 
-    // Check for session cards (if any sessions exist in mock data)
-    // Or check for "no sessions" message
-    const body = await window.locator('body').textContent();
-    expect(body).toBeTruthy();
-
-    // Verify no console errors about failed API calls
-    const logs: string[] = [];
-    window.on('console', msg => {
-      if (msg.type() === 'error') {
-        logs.push(msg.text());
-      }
-    });
-
-    await window.waitForTimeout(1000);
-
-    // Filter out expected errors (e.g., CORS, dev server notifications)
-    const apiErrors = logs.filter(log => log.includes('/api/v1/') && !log.includes('404'));
-    expect(apiErrors.length).toBe(0);
+    // 404s stay filtered out — the static mock does not implement every route,
+    // and a missing route is not what this test is about. Anything else on an
+    // `/api/v1/` path is a real failure of the request path.
+    const apiErrors = consoleErrors.filter(log => log.includes('/api/v1/') && !log.includes('404'));
+    expect(apiErrors, `unexpected /api/v1 console errors: ${apiErrors.join(' | ')}`).toEqual([]);
   });
 
   test('should navigate to settings page', async () => {

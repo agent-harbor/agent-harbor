@@ -780,6 +780,31 @@ impl SessionForker {
         injected_message: &str,
         agent_type: AgentType,
     ) -> Result<ForkedSession, ForkError> {
+        self.fork_session_with_messages(
+            snapshot_ref,
+            event_timeline,
+            up_to_event_index,
+            &[injected_message.to_string()],
+            agent_type,
+        )
+        .await
+    }
+
+    /// Fork a session and inject each queued user turn as a distinct native
+    /// session message, preserving durable inbox order.
+    ///
+    /// Unlike joining queued inputs into one string, this retains turn
+    /// boundaries in every [`AgentSessionWriter`] implementation. An empty
+    /// slice performs a history-only continuation without inventing a blank
+    /// user turn.
+    pub async fn fork_session_with_messages(
+        &self,
+        snapshot_ref: &SnapshotRef,
+        event_timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        injected_messages: &[String],
+        agent_type: AgentType,
+    ) -> Result<ForkedSession, ForkError> {
         // Validate input
         self.validate_fork_request(event_timeline, up_to_event_index, &agent_type)?;
 
@@ -808,8 +833,10 @@ impl SessionForker {
         let mut session_content =
             writer.generate_session_file(event_timeline, up_to_event_index, session_metadata)?;
 
-        // 4. Inject the user's message
-        writer.inject_message(&mut session_content, injected_message)?;
+        // 4. Inject every queued user turn separately and in durable order.
+        for message in injected_messages {
+            writer.inject_message(&mut session_content, message)?;
+        }
 
         // 5. Write session file to workspace
         let session_metadata = &event_timeline.session;
@@ -1236,7 +1263,7 @@ mod tests {
                 branch_calls: Mutex::new(Vec::new()),
                 workspace_to_return: workspace,
                 should_error: false,
-                kind: SnapshotProviderKind::AgentFs,
+                kind: SnapshotProviderKind::AgentHarborFs,
             }
         }
 
@@ -1434,7 +1461,7 @@ mod tests {
         PreparedWorkspace {
             exec_path: temp_dir,
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "mock-cleanup-token".to_string(),
         }
     }
@@ -1444,7 +1471,7 @@ mod tests {
         SnapshotRef {
             id: "test-snapshot-123".to_string(),
             label: Some("Test snapshot".to_string()),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: std::collections::HashMap::new(),
         }
     }
@@ -1765,6 +1792,56 @@ mod tests {
         );
     }
 
+    /// A resumed durable inbox must retain user-turn boundaries; concatenating
+    /// two queued turns into one prompt changes the conversation semantics.
+    #[tokio::test]
+    async fn queued_resume_messages_are_injected_as_distinct_ordered_turns() {
+        let mut log = TestLog::new("queued_resume_messages_are_distinct");
+        let temp = tempfile::tempdir().expect("create unique fork workspace");
+        let workspace = PreparedWorkspace {
+            exec_path: temp.path().to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: format!("test-{}", uuid::Uuid::new_v4()),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace));
+        let mut forker = SessionForker::new(provider);
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+        let queued = vec![
+            "first queued turn".to_string(),
+            "second queued turn".to_string(),
+        ];
+
+        let result = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                &queued,
+                AgentType::MockAgent,
+            )
+            .await;
+        let inject_calls = writer.get_inject_calls();
+        let _ = writeln!(
+            log.file,
+            "queued={queued:?}\ninject_calls={inject_calls:?}\nresult={result:?}"
+        );
+
+        let forked = result.expect("ordered multi-turn fork must succeed");
+        assert_eq!(
+            inject_calls, queued,
+            "each queued turn must be injected once in order"
+        );
+        let content = forked.session_content.as_str().expect("mock session is UTF-8");
+        let first = content.find("first queued turn").expect("first turn in native session");
+        let second = content.find("second queued turn").expect("second turn in native session");
+        assert!(
+            first < second,
+            "native session must preserve durable queue order"
+        );
+    }
+
     // ==========================================================================
     // Test: SessionForker computes session path correctly
     // ==========================================================================
@@ -1875,7 +1952,7 @@ mod tests {
         let workspace = PreparedWorkspace {
             exec_path: workspace_path.clone(),
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "grok-fork-cleanup".to_string(),
         };
         let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
@@ -2115,7 +2192,7 @@ mod tests {
         let workspace = PreparedWorkspace {
             exec_path: workspace_path.clone(),
             working_copy: WorkingCopyMode::CowOverlay,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: "gemini-fork-cleanup".to_string(),
         };
         let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
@@ -2487,7 +2564,7 @@ mod tests {
 
         let debug_str = format!("{:?}", forker);
         assert!(debug_str.contains("SessionForker"));
-        assert!(debug_str.contains("AgentFs")); // Provider kind
+        assert!(debug_str.contains("AgentHarborFs")); // Provider kind
         assert!(debug_str.contains("MockAgent")); // Registered writer
     }
 

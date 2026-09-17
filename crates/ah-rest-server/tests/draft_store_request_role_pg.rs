@@ -10,8 +10,8 @@
 //! production-constructor proof into an optional test.
 
 use ah_local_db::{
-    Database, DraftRecord, DraftStore, PoolConfig, TeamId, TenantContext, TenantId,
-    TenantTransactionContext,
+    Database, DraftRecord, DraftStore, NewSessionSuggestion, PoolConfig, SessionSuggestionStore,
+    TeamId, TenantContext, TenantId, TenantTransactionContext,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::schema::PgNames;
@@ -20,6 +20,11 @@ use async_trait::async_trait;
 use sqlx::any::AnyPoolOptions;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
+
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
+use failure_log::FailureLog;
 
 #[derive(Debug)]
 struct PlatformTenantTransactionContext {
@@ -97,6 +102,10 @@ fn record(id: &str, description: &str) -> DraftRecord {
 
 #[tokio::test]
 async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "draft-and-suggestion-signed-transactions",
+    );
     sqlx::any::install_default_drivers();
     let admin_url = required_postgres_url();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -153,6 +162,10 @@ async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
         .await
         .expect("connect as prepared request login")
         .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+    log.record(format_args!(
+        "connected isolated database {database_name} through request role {}",
+        names.request
+    ));
 
     let identity: String = sqlx::query_scalar("SELECT session_user::text")
         .fetch_one(request_db.pool())
@@ -161,8 +174,8 @@ async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
     assert_eq!(identity, names.request);
     assert_ne!(identity, names.owner);
 
-    let org_a = TenantContext::new(TenantId::new(org_a_id).expect("valid org A"));
-    let org_b = TenantContext::new(TenantId::new(org_b_id).expect("valid org B"));
+    let org_a = TenantContext::new(TenantId::new(org_a_id.clone()).expect("valid org A"));
+    let org_b = TenantContext::new(TenantId::new(org_b_id.clone()).expect("valid org B"));
     let team_a = TeamId::new(uuid::Uuid::new_v4().to_string()).expect("valid team A");
     let team_b = TeamId::new(uuid::Uuid::new_v4().to_string()).expect("valid team B");
     let org_store = DraftStore::for_database(&request_db, &org_a);
@@ -243,6 +256,75 @@ async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
     assert!(org_store.delete_existing(&org_id).await.expect("cleanup org"));
     assert!(org_store.delete_existing(&team_b_id).await.expect("cleanup team B"));
     assert!(foreign_store.delete_existing(&foreign_id).await.expect("cleanup foreign"));
+
+    // `session_suggestions` is FORCE RLS in the durable-delivery migration.
+    // Exercise every request-facing store shape through the actual non-owner
+    // request login: a raw pool query would either fail or become invisible
+    // here because only the signed transaction installs the policy context.
+    let suggestion_id = format!("request-role-suggestion-{suffix}");
+    let suggestion = NewSessionSuggestion {
+        id: suggestion_id.clone(),
+        session_id: format!("request-role-session-{suffix}"),
+        org_id: org_a_id.clone(),
+        grant_id: Some(format!("request-role-grant-{suffix}")),
+        suggester_id: format!("request-role-user-{suffix}"),
+        suggester_kind: "collaborator".to_string(),
+        suggester_display: "Request Role User".to_string(),
+        suggester_trust: "untrusted".to_string(),
+        category: Some("verification".to_string()),
+        body: "verify signed suggestion transactions".to_string(),
+        hold_reason: Some("always_human".to_string()),
+        correlated_notification_id: Some(format!("request-role-notification-{suffix}")),
+        created_at: 1_788_800_000,
+    };
+    let suggestion_store = SessionSuggestionStore::for_database(&request_db, &org_a_id);
+    let foreign_suggestion_store = SessionSuggestionStore::for_database(&request_db, &org_b_id);
+    let created = suggestion_store
+        .create(&suggestion)
+        .await
+        .expect("create suggestion through signed request transaction");
+    assert_eq!(created.id, suggestion_id);
+    assert_eq!(created.status, "pending");
+    assert_eq!(
+        suggestion_store
+            .count_pending(&suggestion.session_id, &org_a_id)
+            .await
+            .expect("count signed request suggestions"),
+        1
+    );
+    assert_eq!(
+        suggestion_store
+            .list_for_session(&suggestion.session_id, &org_a_id, Some("pending"))
+            .await
+            .expect("list signed request suggestions")
+            .len(),
+        1
+    );
+    assert!(
+        foreign_suggestion_store
+            .get(&suggestion_id, &org_b_id)
+            .await
+            .expect("foreign signed request lookup")
+            .is_none(),
+        "FORCE RLS must hide another organization's suggestion"
+    );
+    let dismissed = suggestion_store
+        .resolve(
+            &suggestion_id,
+            &org_a_id,
+            "dismissed",
+            "request-role-approver",
+            None,
+            Some("verified"),
+            1_788_800_001,
+        )
+        .await
+        .expect("resolve suggestion through signed request transaction");
+    assert_eq!(dismissed.status, "dismissed");
+    assert_eq!(dismissed.reason.as_deref(), Some("verified"));
+    log.record(format_args!(
+        "created, isolated, listed, counted, and resolved suggestion {suggestion_id}"
+    ));
 
     request_db.pool().close().await;
     owner.close().await;

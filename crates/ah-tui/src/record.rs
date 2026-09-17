@@ -1252,8 +1252,8 @@ mod session_metadata_tests {
         args.remote_starting_point = Some(
             serde_json::json!({
                 "transport": "ssh",
-                "mode": "agentfs",
-                "server_mode": "agentfs",
+                "mode": "agentharborfs",
+                "server_mode": "agentharborfs",
                 "starting_point": {
                     "managed": false,
                     "selector": null,
@@ -1289,7 +1289,7 @@ mod session_metadata_tests {
         );
         assert_eq!(
             remote["mode"].as_str(),
-            Some("agentfs"),
+            Some("agentharborfs"),
             "payload must record selected remote mode: {payload}; {}",
             log_failure_hint(&log)
         );
@@ -3127,19 +3127,16 @@ impl PassthroughSessionEventForwarder {
                     socket_path.display()
                 )
             })?;
-            let session_id_bytes = session_id.as_bytes();
-            let session_id_len = u32::try_from(session_id_bytes.len())
-                .context("task-manager session ID exceeds the wire length limit")?
-                .to_le_bytes();
             let (_reader, mut writer) = tokio::io::split(stream);
-            writer
-                .write_all(&session_id_len)
-                .await
-                .context("write direct task-manager session ID length")?;
-            writer
-                .write_all(session_id_bytes)
-                .await
-                .context("write direct task-manager session ID")?;
+            TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                runner_protocol_version:
+                    ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+                last_event_seq: 0,
+            })
+            .write_to(&mut writer)
+            .await
+            .context("register direct passthrough event runner")?;
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
@@ -3520,12 +3517,24 @@ fn try_resize_terminal(rows: u16, cols: u16) -> Result<()> {
     Ok(())
 }
 
-/// Set up IPC socket for recorder when recording to a file
-/// Returns the IPC directory, socket path, server, and receiver
+/// Allocate a complete generated recorder socket path and its cleanup owner.
+fn allocate_scoped_recorder_socket(
+    directory_prefix: &str,
+    socket_file_name: &str,
+) -> Result<ah_core::task_manager_wire::ScopedSocketPath> {
+    ah_core::task_manager_wire::ScopedSocketPath::new(directory_prefix, socket_file_name)
+        .with_context(|| format!("Failed to create scoped path for {socket_file_name}"))
+}
+
+/// Set up the recorder IPC endpoint used for snapshot notifications.
+///
+/// Returns the scoped path owner, published endpoint path, server, and command
+/// receiver. The owner must outlive the server because dropping it removes the
+/// private endpoint directory.
 async fn setup_recorder_ipc_socket(
     current_byte_offset: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(
-    tempfile::TempDir,
+    ah_core::task_manager_wire::ScopedSocketPath,
     std::path::PathBuf,
     ah_recorder::ipc::IpcServer,
     mpsc::UnboundedReceiver<ah_recorder::ipc::IpcCommand>,
@@ -3533,19 +3542,11 @@ async fn setup_recorder_ipc_socket(
     use ah_recorder::ipc::{IpcServer, IpcServerConfig};
     use std::env;
 
-    // Keep the recorder IPC socket under the same short socket root used by
-    // task-manager sockets. Agent launcher tests often run with a deeply nested
-    // TMPDIR, and Unix-domain-socket bind fails once the final path exceeds
-    // SUN_LEN.
-    let portable_socket_path = ah_core::task_manager_wire::portable_socket_path("recorder.sock");
-    let portable_socket_dir = portable_socket_path
-        .parent()
-        .context("portable recorder IPC socket path has no parent")?;
-    let ipc_temp_dir = tempfile::Builder::new()
-        .prefix("rec-")
-        .tempdir_in(portable_socket_dir)
-        .context("Failed to create temp directory for IPC")?;
-    let socket_path = ipc_temp_dir.path().join("recorder.sock");
+    // Allocate the random directory and final path as one unit so the portable
+    // Unix socket budget includes every pathname component.
+    let scoped_socket_path = allocate_scoped_recorder_socket("rec-", "recorder.sock")
+        .context("Failed to allocate recorder IPC endpoint")?;
+    let socket_path = scoped_socket_path.path().to_path_buf();
 
     let ipc_config = IpcServerConfig {
         socket_path: socket_path.clone(),
@@ -3562,7 +3563,7 @@ async fn setup_recorder_ipc_socket(
         .await
         .context("Failed to start IPC server")?;
 
-    Ok((ipc_temp_dir, socket_path, ipc_server, ipc_rx))
+    Ok((scoped_socket_path, socket_path, ipc_server, ipc_rx))
 }
 
 /// Request from the command trace bridge forwarding task to trigger a snapshot
@@ -5507,7 +5508,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let current_byte_offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // Set up IPC server for snapshot notifications (always needed for UI interaction)
-    let (ipc_temp_dir, socket_path, ipc_server, mut ipc_rx) =
+    let (scoped_ipc_socket, socket_path, ipc_server, mut ipc_rx) =
         setup_recorder_ipc_socket(current_byte_offset.clone()).await?;
 
     info!("IPC server started, socket: {:?}", socket_path);
@@ -5519,7 +5520,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Expected-event notification settings are needed before command-trace
     // setup so the recorder can avoid injecting the shim when protocol
     // ToolResult or terminal-marker snapshots are the configured mechanism.
-    let mut notification_socket_temp_dir = None;
+    let mut notification_socket_scope = None;
     let auto_notification_socket_path = if !args.no_monitoring
         && env::var("AH_REQUEST_CAPTURE").ok().as_deref() != Some("0")
         && env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() != Some("1")
@@ -5530,14 +5531,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         && !agent_start_args_disable_monitoring(&args.args)
         && request_capture_wrapper_prereqs_available()
     {
-        let dir = tempfile::tempdir().context("Failed to create notification socket directory")?;
-        let path = dir.path().join("events.sock").to_string_lossy().into_owned();
-        notification_socket_temp_dir = Some(dir);
+        let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
+            .context("Failed to allocate notification socket endpoint")?;
+        let path = scope.path().to_string_lossy().into_owned();
+        notification_socket_scope = Some(scope);
         Some(path)
     } else {
         None
     };
-    let _notification_socket_temp_dir = notification_socket_temp_dir;
+    let _notification_socket_scope = notification_socket_scope;
 
     let notification_socket_path = if args.no_monitoring {
         None
@@ -5638,9 +5640,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // DYLD_INSERT_LIBRARIES) can report CommandStart / CommandEnd events.
     // On CommandEnd we trigger a filesystem snapshot — this makes snapshots
     // work for ALL agents without per-agent hook/plugin code.
-    let cmdtrace_temp_dir =
-        tempfile::tempdir().context("Failed to create temp directory for command trace socket")?;
-    let cmdtrace_socket_path = cmdtrace_temp_dir.path().join("cmdtrace.sock");
+    let cmdtrace_socket_scope = allocate_scoped_recorder_socket("trace-", "cmdtrace.sock")
+        .context("Failed to allocate command trace socket endpoint")?;
+    let cmdtrace_socket_path = cmdtrace_socket_scope.path().to_path_buf();
 
     // Create a broadcast channel for the bridge and subscribe before starting
     // so we don't miss any events.
@@ -5868,6 +5870,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
                                 | Ok(TaskManagerMessage::PassthroughPong(_))
                                 | Ok(TaskManagerMessage::BacklogFloor(_))
+                                | Ok(TaskManagerMessage::RegisterPromptSubscriber(_))
+                                | Ok(TaskManagerMessage::SendPromptOperation(_))
+                                | Ok(TaskManagerMessage::PromptDeliveryAck(_))
+                                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
+                                | Ok(TaskManagerMessage::TerminalStatusPublished(_))
+                                | Ok(TaskManagerMessage::ProducerDrained(_))
                                 | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.
@@ -6376,7 +6384,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // trigger snapshots — this filters out git internals, node workers, etc.
     //
     // TODO: Add a has_changes check to skip snapshots when the workspace is
-    // clean. AgentFS can track dirty state internally (cheapest). Git needs
+    // clean. AgentHarborFS can track dirty state internally (cheapest). Git needs
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
     tokio::spawn(async move {
         let mut direct_children = DirectChildTracker::default();
@@ -7001,6 +7009,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Set when the user explicitly ESC-exits. Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
+    // A task-manager Stop is an explicit cancellation request. The recorded
+    // child commonly exits nonzero after SIGTERM/SIGKILL; preserve that exit
+    // code in the emitted lifecycle event, but do not make the recorder
+    // wrapper itself fail after it successfully honored the request.
+    let mut task_manager_termination_requested = false;
     let mut last_pty_output_at: Option<std::time::Instant> = None;
     let mut termination_deadline: Option<RecordedChildTerminationDeadline> = None;
 
@@ -7671,6 +7684,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             "Ignoring unsupported non-terminating lifecycle signal in recorder"
                         );
                     } else if sig == 1 || sig == 15 {
+                        task_manager_termination_requested = true;
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,
@@ -7687,6 +7701,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
                         if sig == 9 {
+                            task_manager_termination_requested = true;
                             termination_deadline = None;
                         }
                     }
@@ -8672,8 +8687,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let _ = crossterm::terminal::disable_raw_mode();
     }
 
-    // Clean up IPC temp directory (only if it was created)
-    drop(ipc_temp_dir);
+    // Release the scoped path owner so its temporary directory is removed.
+    drop(scoped_ipc_socket);
 
     // Clean up terminal state (uses `let _ =` to silently handle I/O errors
     // when stdout/stderr are already closed, e.g. tmux pane killed).
@@ -8843,12 +8858,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let _ = client.close().await;
     }
 
-    validate_recorded_process_exit(exited, esc_exit_requested, process_exit_code)
+    validate_recorded_process_exit(
+        exited,
+        esc_exit_requested,
+        task_manager_termination_requested,
+        process_exit_code,
+    )
 }
 
 fn validate_recorded_process_exit(
     exited: bool,
     esc_exit_requested: bool,
+    task_manager_termination_requested: bool,
     process_exit_code: Option<u32>,
 ) -> Result<()> {
     if esc_exit_requested {
@@ -8856,6 +8877,9 @@ fn validate_recorded_process_exit(
     }
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
+    }
+    if task_manager_termination_requested {
+        return Ok(());
     }
     match process_exit_code {
         Some(0) => Ok(()),
@@ -8870,13 +8894,13 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn zero_exit_status_is_success() {
-        validate_recorded_process_exit(true, false, Some(0)).expect("zero exit succeeds");
+        validate_recorded_process_exit(true, false, false, Some(0)).expect("zero exit succeeds");
     }
 
     #[test]
     fn nonzero_exit_status_is_failure() {
-        let error =
-            validate_recorded_process_exit(true, false, Some(42)).expect_err("nonzero exit fails");
+        let error = validate_recorded_process_exit(true, false, false, Some(42))
+            .expect_err("nonzero exit fails");
 
         assert!(
             error.to_string().contains("non-zero status: 42"),
@@ -8886,8 +8910,8 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn missing_exit_event_is_failure() {
-        let error =
-            validate_recorded_process_exit(false, false, None).expect_err("missing exit fails");
+        let error = validate_recorded_process_exit(false, false, false, None)
+            .expect_err("missing exit fails");
 
         assert!(
             error.to_string().contains("did not exit cleanly"),
@@ -8897,7 +8921,36 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
-        validate_recorded_process_exit(true, true, None).expect("user-requested exit succeeds");
+        validate_recorded_process_exit(true, true, false, None)
+            .expect("user-requested exit succeeds");
+    }
+
+    #[test]
+    fn task_manager_termination_accepts_nonzero_but_not_missing_exit() {
+        let log_dir = std::env::temp_dir().join("ah_tui_recorded_process_exit_logs");
+        std::fs::create_dir_all(&log_dir).expect("create test log directory");
+        let log_path = log_dir.join(format!(
+            "task-manager-termination-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let result = validate_recorded_process_exit(true, false, true, Some(143));
+        let missing = validate_recorded_process_exit(false, false, true, None);
+        std::fs::write(
+            &log_path,
+            format!("nonzero={result:?}\nmissing={missing:?}\n"),
+        )
+        .expect("write unique regression log");
+
+        assert!(result.is_ok(), "log={}", log_path.display());
+        assert!(
+            missing
+                .expect_err("a requested stop still requires an observed process exit")
+                .to_string()
+                .contains("did not exit cleanly"),
+            "log={}",
+            log_path.display()
+        );
     }
 }
 
@@ -9073,13 +9126,38 @@ mod recorded_child_termination_tests {
 
 #[cfg(all(test, unix))]
 mod recorder_ipc_socket_tests {
-    use super::setup_recorder_ipc_socket;
+    use super::{allocate_scoped_recorder_socket, setup_recorder_ipc_socket};
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Shortest SYMLINK-FREE directory these socket-budget fixtures can root
+    /// themselves in.
+    ///
+    /// The tests below exercise the portable `sockaddr_un::sun_path` budget
+    /// (108 bytes on Linux, 104 on macOS/BSD — see `man 7 unix` and
+    /// `/usr/include/sys/un.h`), so every byte the ROOT consumes is a byte the
+    /// fixture cannot spend on the path shape it is trying to prove. That is
+    /// why they root in `/tmp` rather than `tempfile::tempdir()`, whose macOS
+    /// default (`$TMPDIR` = `/var/folders/<xx>/<hash>/T/`) is ~50 bytes on its
+    /// own.
+    ///
+    /// `/tmp` itself cannot be used verbatim: on macOS it is a symlink to
+    /// `/private/tmp`, and
+    /// `ah_core::task_manager_wire::validate_scoped_socket_directory`
+    /// deliberately rejects symlinked path components — it stats with
+    /// `symlink_metadata`, so a symlink fails the `is_dir` check by design
+    /// (that check is what stops a scoped socket directory from being
+    /// redirected by a hostile symlink). Canonicalizing resolves that to
+    /// `/private/tmp` on macOS while leaving `/tmp` untouched on Linux, so the
+    /// fixture stays correct on both without hardcoding either spelling.
+    fn short_socket_test_root() -> std::path::PathBuf {
+        std::fs::canonicalize("/tmp").expect("canonicalize /tmp as the socket-budget test root")
+    }
 
     struct EnvGuard {
         key: &'static str,
@@ -9087,10 +9165,17 @@ mod recorder_ipc_socket_tests {
     }
 
     impl EnvGuard {
+        fn preserve(key: &'static str) -> Self {
+            Self {
+                key,
+                old_value: std::env::var_os(key),
+            }
+        }
+
         fn set_path(key: &'static str, value: &std::path::Path) -> Self {
-            let old_value = std::env::var_os(key);
+            let guard = Self::preserve(key);
             std::env::set_var(key, value);
-            Self { key, old_value }
+            guard
         }
     }
 
@@ -9111,16 +9196,15 @@ mod recorder_ipc_socket_tests {
 
     impl TestLog {
         fn new(test_name: &str) -> Self {
-            let dir = std::env::temp_dir().join("ah_tui_logs");
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-logs/recorder-ipc-socket");
             std::fs::create_dir_all(&dir).expect("create log directory");
-            let file_name = format!(
-                "{}_{}_{}.log",
-                test_name,
-                std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-            );
-            let path = dir.join(file_name);
-            let file = std::fs::File::create(&path).expect("create test log");
+            let named = tempfile::Builder::new()
+                .prefix(&format!("{test_name}-"))
+                .suffix(".log")
+                .tempfile_in(&dir)
+                .expect("create unique recorder socket test log");
+            let (file, path) = named.keep().expect("persist recorder socket test log");
             Self { file, path }
         }
 
@@ -9129,27 +9213,37 @@ mod recorder_ipc_socket_tests {
         }
 
         fn failure_hint(&self) -> String {
-            format!("full test log: {}", self.path.display())
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            format!("full test log: {} ({size} bytes)", self.path.display())
         }
     }
 
-    #[tokio::test]
-    async fn recorder_ipc_socket_setup_relocates_long_socket_dir() {
-        let _env_lock = ENV_LOCK.lock().await;
-        let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_long_socket_dir");
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let long_component = "deep-recorder-ipc-root-".repeat(8);
-        let socket_base = tmp.path().join(long_component).join("sockets");
-        std::fs::create_dir_all(&socket_base).expect("create long socket base");
+    async fn assert_recorder_socket_setup(
+        socket_base: &std::path::Path,
+        expect_preferred_base: bool,
+        log: &mut TestLog,
+    ) {
+        std::fs::create_dir_all(socket_base).expect("create socket base");
         log.write_line(format!("socket_base={}", socket_base.display()));
+        log.write_line(format!(
+            "direct_candidate_bytes={}",
+            socket_base.join("recorder.sock").as_os_str().as_bytes().len()
+        ));
 
-        let _socket_dir = EnvGuard::set_path("AH_SOCKET_DIR", &socket_base);
+        let _socket_dir = EnvGuard::set_path("AH_SOCKET_DIR", socket_base);
+        let _recorder_socket_env = EnvGuard::preserve("AH_RECORDER_IPC_SOCKET");
         let current_byte_offset = Arc::new(AtomicU64::new(0));
-        let (_ipc_temp_dir, socket_path, server, _ipc_rx) =
-            setup_recorder_ipc_socket(current_byte_offset)
-                .await
-                .expect("setup recorder IPC");
+        let setup_result = setup_recorder_ipc_socket(current_byte_offset).await;
+        if let Err(error) = setup_result.as_ref() {
+            log.write_line(format!("setup_error={error:#}"));
+        }
+        let (scoped_path, socket_path, server, _ipc_rx) = setup_result
+            .unwrap_or_else(|error| panic!("setup recorder IPC: {error}; {}", log.failure_hint()));
         log.write_line(format!("socket_path={}", socket_path.display()));
+        log.write_line(format!(
+            "socket_path_bytes={}",
+            socket_path.as_os_str().as_bytes().len()
+        ));
 
         let socket_env = std::env::var_os("AH_RECORDER_IPC_SOCKET")
             .expect("AH_RECORDER_IPC_SOCKET should be set");
@@ -9159,9 +9253,10 @@ mod recorder_ipc_socket_tests {
             "{}",
             log.failure_hint()
         );
-        assert!(
-            !socket_path.starts_with(&socket_base),
-            "long socket dir should relocate to short fallback; {}",
+        assert_eq!(
+            socket_path.starts_with(socket_base),
+            expect_preferred_base,
+            "unexpected recorder socket base selection; {}",
             log.failure_hint()
         );
         assert!(
@@ -9170,8 +9265,195 @@ mod recorder_ipc_socket_tests {
             socket_path.display(),
             log.failure_hint()
         );
+        let socket_metadata = std::fs::metadata(&socket_path).unwrap_or_else(|error| {
+            panic!(
+                "stat bound recorder socket: {error}; {}",
+                log.failure_hint()
+            )
+        });
+        assert!(
+            socket_metadata.file_type().is_socket(),
+            "setup must reach a real Unix socket bind; {}",
+            log.failure_hint()
+        );
+        let scoped_directory =
+            scoped_path.path().parent().expect("scoped socket path parent").to_path_buf();
+        let directory_mode = std::fs::metadata(&scoped_directory)
+            .expect("scoped socket directory metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            directory_mode,
+            0o700,
+            "scoped recorder socket directory must be owner-only; {}",
+            log.failure_hint()
+        );
 
         server.shutdown().await;
+        drop(scoped_path);
+        assert!(
+            !scoped_directory.exists(),
+            "dropping the recorder socket owner must clean its directory; {}",
+            log.failure_hint()
+        );
+    }
+
+    /// Verifies every generated recorder-side socket consumer uses the scoped
+    /// allocator, relocates a near-limit base, binds a real socket, and removes
+    /// its private directory when the owner is dropped.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    #[tokio::test]
+    async fn recorder_generated_socket_consumers_use_scoped_allocator() {
+        const PORTABLE_SOCKET_LIMIT: usize = 100;
+
+        let _env_lock = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("recorder_generated_socket_consumers_use_scoped_allocator");
+        let tmp = tempfile::Builder::new()
+            .prefix("ah-tui-generated-sockets-")
+            .tempdir_in(short_socket_test_root())
+            .expect("create generated-socket test root");
+        let component_len = (PORTABLE_SOCKET_LIMIT - 1)
+            .checked_sub(tmp.path().as_os_str().as_bytes().len() + "recorder.sock".len() + 2)
+            .expect("short canonical temp root leaves room for a path component");
+        let socket_base = tmp.path().join("g".repeat(component_len));
+        std::fs::create_dir(&socket_base).expect("create generated-socket base");
+        log.write_line(format!("socket_base={}", socket_base.display()));
+
+        let _socket_dir = EnvGuard::set_path("AH_SOCKET_DIR", &socket_base);
+        let mut scopes = Vec::new();
+        let mut scoped_directories = Vec::new();
+        for (directory_prefix, socket_file_name) in [
+            ("rec-", "recorder.sock"),
+            ("notify-", "events.sock"),
+            ("trace-", "cmdtrace.sock"),
+        ] {
+            let scope = allocate_scoped_recorder_socket(directory_prefix, socket_file_name)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "allocate {socket_file_name}: {error:#}; {}",
+                        log.failure_hint()
+                    )
+                });
+            let socket_path = scope.path().to_path_buf();
+            let scoped_directory =
+                socket_path.parent().expect("scoped socket parent").to_path_buf();
+            log.write_line(format!(
+                "socket_file_name={socket_file_name} socket_path={} bytes={}",
+                socket_path.display(),
+                socket_path.as_os_str().as_bytes().len()
+            ));
+
+            assert!(
+                !socket_path.starts_with(&socket_base),
+                "{socket_file_name} must relocate its complete nested path; {}",
+                log.failure_hint()
+            );
+            assert!(
+                socket_path.as_os_str().as_bytes().len() < PORTABLE_SOCKET_LIMIT,
+                "{socket_file_name} must fit the portable byte budget; {}",
+                log.failure_hint()
+            );
+
+            let listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "bind {socket_file_name} at {}: {error}; {}",
+                        socket_path.display(),
+                        log.failure_hint()
+                    )
+                });
+            let metadata =
+                std::fs::symlink_metadata(&socket_path).expect("bound generated socket metadata");
+            assert!(
+                metadata.file_type().is_socket(),
+                "{socket_file_name} must reach a real Unix socket bind; {}",
+                log.failure_hint()
+            );
+            drop(listener);
+
+            scoped_directories.push(scoped_directory);
+            scopes.push(scope);
+        }
+
+        drop(scopes);
+        for scoped_directory in scoped_directories {
+            assert!(
+                !scoped_directory.exists(),
+                "dropping a generated socket owner must clean {}; {}",
+                scoped_directory.display(),
+                log.failure_hint()
+            );
+        }
+    }
+
+    /// Verifies recorder setup preserves a short configured socket base, binds
+    /// a real Unix socket, and cleans up the private socket directory.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    #[tokio::test]
+    async fn recorder_ipc_socket_setup_preserves_short_socket_dir() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("recorder_ipc_socket_setup_preserves_short_socket_dir");
+        let tmp = tempfile::Builder::new()
+            .prefix("ah-tui-rec-short-")
+            .tempdir_in(short_socket_test_root())
+            .expect("create short test root");
+        let socket_base = tmp.path().join("sockets");
+
+        assert_recorder_socket_setup(&socket_base, true, &mut log).await;
+    }
+
+    /// Reproduces the defect where the direct recorder path fit but the nested
+    /// randomized path exceeded the portable Unix socket limit.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    /// @tag regression
+    #[tokio::test]
+    async fn recorder_ipc_socket_setup_relocates_near_limit_socket_dir() {
+        const PORTABLE_SOCKET_LIMIT: usize = 100;
+
+        let _env_lock = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_near_limit_socket_dir");
+        let tmp = tempfile::Builder::new()
+            .prefix("ah-tui-rec-near-")
+            .tempdir_in(short_socket_test_root())
+            .expect("create near-limit test root");
+        let component_len = (PORTABLE_SOCKET_LIMIT - 1)
+            .checked_sub(tmp.path().as_os_str().as_bytes().len() + "recorder.sock".len() + 2)
+            .expect("short canonical temp root leaves room for a path component");
+        let socket_base = tmp.path().join("x".repeat(component_len));
+        let direct_candidate = socket_base.join("recorder.sock");
+        log.write_line(format!("direct_candidate={}", direct_candidate.display()));
+        assert_eq!(
+            direct_candidate.as_os_str().as_bytes().len(),
+            PORTABLE_SOCKET_LIMIT - 1,
+            "fixture must put the direct candidate just below the portable limit; {}",
+            log.failure_hint()
+        );
+
+        assert_recorder_socket_setup(&socket_base, false, &mut log).await;
+    }
+
+    /// Verifies recorder setup still relocates an obviously overlong socket
+    /// base and reaches a real Unix socket bind.
+    ///
+    /// @tag recorder
+    /// @tag ipc
+    #[tokio::test]
+    async fn recorder_ipc_socket_setup_relocates_long_socket_dir() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_long_socket_dir");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long_component = "deep-recorder-ipc-root-".repeat(8);
+        let socket_base = tmp.path().join(long_component).join("sockets");
+
+        assert_recorder_socket_setup(&socket_base, false, &mut log).await;
     }
 }
 
@@ -11486,7 +11768,6 @@ mod passthrough_session_event_forwarder_tests {
     use ah_core::task_manager_ipc::IpcListener;
     use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
     use std::io::Write as _;
-    use tokio::io::AsyncReadExt as _;
 
     #[tokio::test]
     async fn direct_passthrough_forwarder_delivers_proven_native_event_to_rest_socket()
@@ -11521,21 +11802,19 @@ mod passthrough_session_event_forwarder_tests {
         );
         forwarder.send(event.clone(), "test native event").await;
 
-        let mut session_id_len = [0_u8; 4];
-        stream.read_exact(&mut session_id_len).await?;
-        let mut received_session_id = vec![0_u8; u32::from_le_bytes(session_id_len) as usize];
-        stream.read_exact(&mut received_session_id).await?;
+        let registration = TaskManagerMessage::read_from(&mut stream).await?;
         let received = TaskManagerMessage::read_from(&mut stream).await?;
-        writeln!(
-            log,
-            "session_id={} event={received:?}",
-            String::from_utf8_lossy(&received_session_id)
-        )?;
+        writeln!(log, "registration={registration:?} event={received:?}")?;
 
-        assert_eq!(
-            received_session_id,
-            session_id.as_bytes(),
-            "log={}",
+        assert!(
+            matches!(
+                registration,
+                TaskManagerMessage::RegisterRunner(ref payload)
+                    if payload.session_id == session_id.as_bytes()
+                        && payload.runner_protocol_version
+                            == ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT
+            ),
+            "direct event-only connections must not claim recorder-control ownership; log={}",
             log_path.display()
         );
         assert_eq!(

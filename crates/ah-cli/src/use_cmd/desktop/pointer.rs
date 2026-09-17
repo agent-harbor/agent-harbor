@@ -6,7 +6,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, ValueEnum};
 
 #[cfg(target_os = "linux")]
@@ -432,15 +432,52 @@ impl ClickArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
-            return finish_input_preflight_error(
-                self.json,
-                &target.entity.id,
-                "desktop_click",
-                "pointer.click",
-                "CLICK_FAILED",
-                error,
-            );
+        match super::linux_pointer::ManagedPointerTarget::discover(&target.entity) {
+            Ok(Some(managed)) => {
+                let (button, count) = match self.button {
+                    MouseButton::Left => ("left", 1),
+                    MouseButton::Right => ("right", 1),
+                    MouseButton::Middle => ("middle", 1),
+                    MouseButton::Double => ("left", 2),
+                };
+                let result =
+                    managed.click(self.x, self.y, button, count, self.modifiers.as_deref());
+                return finish_managed_pointer_result(
+                    ManagedPointerReport::new(
+                        self.json,
+                        &target.entity.id,
+                        "desktop_click",
+                        "pointer.click",
+                        "CLICK_FAILED",
+                    ),
+                    result,
+                    serde_json::json!({
+                        "x": self.x,
+                        "y": self.y,
+                        "button": format!("{:?}", self.button).to_lowercase(),
+                        "provider": "wlrctl",
+                    }),
+                    &format!(
+                        "Clicked at ({}, {}) with {:?} button.",
+                        self.x, self.y, self.button
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return finish_managed_pointer_result(
+                    ManagedPointerReport::new(
+                        self.json,
+                        &target.entity.id,
+                        "desktop_click",
+                        "pointer.click",
+                        "CLICK_FAILED",
+                    ),
+                    Err(error),
+                    serde_json::Value::Null,
+                    "",
+                );
+            }
         }
         let button_id = self.button.button_id();
         let payload = if let Some(ref mods) = self.modifiers {
@@ -482,21 +519,7 @@ impl ClickArgs {
             .await;
         }
 
-        let result = match appium_result {
-            Err(error) if can_use_sway_pointer_fallback(&target, self.modifiers.as_deref()) => {
-                sway_click(
-                    &target,
-                    self.x,
-                    self.y,
-                    button_id,
-                    matches!(self.button, MouseButton::Double),
-                )
-                .map_err(|fallback_error| {
-                    anyhow::anyhow!("{error}; sway fallback also failed: {fallback_error}")
-                })
-            }
-            other => other,
-        };
+        let result = appium_result;
 
         match result {
             Ok(()) => {
@@ -548,101 +571,77 @@ impl ClickArgs {
 }
 
 #[cfg(target_os = "linux")]
-fn can_use_sway_pointer_fallback(
-    target: &super::session::DesktopTargetSession,
-    modifiers: Option<&str>,
-) -> bool {
-    // The sway IPC click path cannot hold keyboard modifiers. Restrict the
-    // fallback to sessions that are positively identified as managed sway so
-    // unrelated Appium errors retain their original behavior and diagnostics.
-    modifiers.is_none() && super::session::sway_ipc_socket_for_entity(&target.entity).is_some()
-}
-
-#[cfg(target_os = "linux")]
-fn finish_input_preflight_error(
+struct ManagedPointerReport<'a> {
     json: bool,
-    session_id: &str,
-    command: &str,
-    capability: &str,
-    code: &str,
-    error: anyhow::Error,
+    session_id: &'a str,
+    command: &'a str,
+    capability: &'a str,
+    code: &'a str,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> ManagedPointerReport<'a> {
+    fn new(
+        json: bool,
+        session_id: &'a str,
+        command: &'a str,
+        capability: &'a str,
+        code: &'a str,
+    ) -> Self {
+        Self {
+            json,
+            session_id,
+            command,
+            capability,
+            code,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_managed_pointer_result(
+    report: ManagedPointerReport<'_>,
+    result: Result<()>,
+    data: serde_json::Value,
+    summary: &str,
 ) -> Result<()> {
-    if json {
-        let dr = ah_domain_types::desktop_protocol::DesktopResult {
-            session_id: session_id.to_string(),
-            command: command.to_string(),
-            success: false,
-            data: None,
-            error: Some(ah_domain_types::desktop_protocol::DesktopError {
-                session_id: session_id.to_string(),
-                source: "sway".into(),
-                capability: capability.into(),
-                code: code.into(),
-                message: error.to_string(),
-                recovery_hint: "Start the managed desktop session with Sway seat0 or use ah browser for browser-only automation".into(),
-            }),
-        };
-        println!("{}", serde_json::to_string_pretty(&dr)?);
-        Ok(())
-    } else {
-        Err(error)
+    match result {
+        Ok(()) => {
+            if report.json {
+                let dr = ah_domain_types::desktop_protocol::DesktopResult {
+                    session_id: report.session_id.to_string(),
+                    command: report.command.to_string(),
+                    success: true,
+                    data: Some(data),
+                    error: None,
+                };
+                println!("{}", serde_json::to_string_pretty(&dr)?);
+            } else {
+                println!("{summary}");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if report.json {
+                let dr = ah_domain_types::desktop_protocol::DesktopResult {
+                    session_id: report.session_id.to_string(),
+                    command: report.command.to_string(),
+                    success: false,
+                    data: None,
+                    error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                        session_id: report.session_id.to_string(),
+                        source: "wlrctl".into(),
+                        capability: report.capability.into(),
+                        code: report.code.into(),
+                        message: error.to_string(),
+                        recovery_hint: "Verify the managed Wayland display is alive and the coordinates are within its active output".into(),
+                    }),
+                };
+                println!("{}", serde_json::to_string_pretty(&dr)?);
+            }
+            Err(error)
+        }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn sway_click(
-    target: &super::session::DesktopTargetSession,
-    x: f64,
-    y: f64,
-    button: u32,
-    double_click: bool,
-) -> Result<()> {
-    let socket = super::session::sway_ipc_socket_for_entity(&target.entity).ok_or_else(|| {
-        anyhow::anyhow!(
-            "managed sway IPC socket not found for session {}",
-            target.entity.id
-        )
-    })?;
-    let x = (x.round() as i64).to_string();
-    let y = (y.round() as i64).to_string();
-    let button = sway_button_name(button)?;
-
-    run_swaymsg(&socket, &["seat", "seat0", "cursor", "set", &x, &y])?;
-    let count = if double_click { 2 } else { 1 };
-    for _ in 0..count {
-        run_swaymsg(&socket, &["seat", "seat0", "cursor", "press", button])?;
-        run_swaymsg(&socket, &["seat", "seat0", "cursor", "release", button])?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn sway_button_name(button: u32) -> Result<&'static str> {
-    match button {
-        0 => Ok("button1"),
-        1 => Ok("button2"),
-        2 => Ok("button3"),
-        other => anyhow::bail!("unsupported mouse button id for sway fallback: {other}"),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn run_swaymsg(socket: &std::path::Path, args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("swaymsg")
-        .arg("-s")
-        .arg(socket)
-        .args(args)
-        .output()
-        .with_context(|| format!("run swaymsg through {}", socket.display()))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "swaymsg exited with {}: {}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
 }
 
 impl ScrollArgs {
@@ -689,10 +688,17 @@ impl ScrollArgs {
         use super::tree::appium_client::AppiumClient;
         use ah_domain_types::desktop_protocol::DesktopResult;
 
+        let reversed_amount = self.amount.checked_neg().ok_or_else(|| {
+            anyhow::anyhow!(
+                "scroll amount {} cannot be safely reversed for {:?} scrolling",
+                self.amount,
+                self.direction
+            )
+        })?;
         let (delta_x, delta_y) = match self.direction {
-            ScrollDirection::Up => (0, -(self.amount)),
+            ScrollDirection::Up => (0, reversed_amount),
             ScrollDirection::Down => (0, self.amount),
-            ScrollDirection::Left => (-(self.amount), 0),
+            ScrollDirection::Left => (reversed_amount, 0),
             ScrollDirection::Right => (self.amount, 0),
         };
 
@@ -702,15 +708,46 @@ impl ScrollArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
-            return finish_input_preflight_error(
-                self.json,
-                &target.entity.id,
-                "desktop_scroll",
-                "pointer.scroll",
-                "SCROLL_FAILED",
-                error,
-            );
+        match super::linux_pointer::ManagedPointerTarget::discover(&target.entity) {
+            Ok(Some(managed)) => {
+                let result = managed.scroll(self.x, self.y, delta_x, delta_y);
+                return finish_managed_pointer_result(
+                    ManagedPointerReport::new(
+                        self.json,
+                        &target.entity.id,
+                        "desktop_scroll",
+                        "pointer.scroll",
+                        "SCROLL_FAILED",
+                    ),
+                    result,
+                    serde_json::json!({
+                        "x": self.x,
+                        "y": self.y,
+                        "direction": format!("{:?}", self.direction).to_lowercase(),
+                        "amount": self.amount,
+                        "provider": "wlrctl",
+                    }),
+                    &format!(
+                        "Scrolled {:?} by {} at ({}, {}).",
+                        self.direction, self.amount, self.x, self.y
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return finish_managed_pointer_result(
+                    ManagedPointerReport::new(
+                        self.json,
+                        &target.entity.id,
+                        "desktop_scroll",
+                        "pointer.scroll",
+                        "SCROLL_FAILED",
+                    ),
+                    Err(error),
+                    serde_json::Value::Null,
+                    "",
+                );
+            }
         }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
@@ -814,15 +851,44 @@ impl DragArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
-            return finish_input_preflight_error(
-                self.json,
-                &target.entity.id,
-                "desktop_drag",
-                "pointer.drag",
-                "DRAG_FAILED",
-                error,
-            );
+        match super::linux_pointer::ManagedPointerTarget::discover(&target.entity) {
+            Ok(Some(managed)) => {
+                let result = managed.drag(from, to);
+                return finish_managed_pointer_result(
+                    ManagedPointerReport::new(
+                        self.json,
+                        &target.entity.id,
+                        "desktop_drag",
+                        "pointer.drag",
+                        "DRAG_FAILED",
+                    ),
+                    result,
+                    serde_json::json!({
+                        "from": {"x": from.0, "y": from.1},
+                        "to": {"x": to.0, "y": to.1},
+                        "provider": "wlrctl",
+                    }),
+                    &format!(
+                        "Dragged from ({}, {}) to ({}, {}).",
+                        from.0, from.1, to.0, to.1
+                    ),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return finish_managed_pointer_result(
+                    ManagedPointerReport::new(
+                        self.json,
+                        &target.entity.id,
+                        "desktop_drag",
+                        "pointer.drag",
+                        "DRAG_FAILED",
+                    ),
+                    Err(error),
+                    serde_json::Value::Null,
+                    "",
+                );
+            }
         }
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;

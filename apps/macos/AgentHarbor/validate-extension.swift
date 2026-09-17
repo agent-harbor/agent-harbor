@@ -18,8 +18,8 @@ func validateExtension(at appPath: String) -> Int {
 
     // 1. Check if extension bundle exists
     let extensionCandidates = [
-        "\(appPath)/Contents/Extensions/AgentFSKitExtension.appex",
-        "\(appPath)/Contents/PlugIns/AgentFSKitExtension.appex",
+        "\(appPath)/Contents/Extensions/AgentHarborFSKitExtension.appex",
+        "\(appPath)/Contents/PlugIns/AgentHarborFSKitExtension.appex",
     ]
     guard let extensionPath = extensionCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
         print("❌ Extension bundle not found in expected locations:")

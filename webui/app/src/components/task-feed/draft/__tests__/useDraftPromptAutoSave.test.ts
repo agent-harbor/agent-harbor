@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createSignal } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRoot, createSignal } from 'solid-js';
 import { Effect } from 'effect';
 import { type Clock, TestClockImpl, advanceTime, resetTestTime } from '~/services/clock';
 import { useDraftPromptAutoSave } from '../useDraftPromptAutoSave';
@@ -14,9 +14,27 @@ import { useDraftPromptAutoSave } from '../useDraftPromptAutoSave';
 const testClock = TestClockImpl as unknown as Clock;
 
 describe('useDraftPromptAutoSave', () => {
+  const rootDisposers: Array<() => void> = [];
+
+  const createAutoSave = (options: Parameters<typeof useDraftPromptAutoSave>[0]) =>
+    createRoot(dispose => {
+      rootDisposers.push(dispose);
+      return useDraftPromptAutoSave(options);
+    });
+
+  const disposeRoots = () => {
+    for (const dispose of rootDisposers.splice(0)) {
+      dispose();
+    }
+  };
+
   beforeEach(async () => {
     // Reset test time before each test
     await Effect.runPromise(resetTestTime(0));
+  });
+
+  afterEach(() => {
+    disposeRoots();
   });
 
   describe('debounce behavior with TestClock', () => {
@@ -24,7 +42,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('initial');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -60,7 +78,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -96,7 +114,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -129,7 +147,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -162,7 +180,7 @@ describe('useDraftPromptAutoSave', () => {
         .fn()
         .mockImplementation(() => new Promise(resolve => setTimeout(resolve, saveDelay)));
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -197,12 +215,128 @@ describe('useDraftPromptAutoSave', () => {
     });
   });
 
+  describe('server prompt reconciliation', () => {
+    it('preserves a dirty local edit through a stale refresh and saves the exact value', async () => {
+      const [initialPrompt, setInitialPrompt] = createSignal('server prompt before edit');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+      const localPrompt = 'local O14 prompt marker';
+
+      const autoSave = createAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: testClock,
+      });
+
+      autoSave.scheduleAutoSave(localPrompt);
+      await Effect.runPromise(advanceTime(499));
+
+      // The post-create refresh still carries the server's empty prompt.
+      setInitialPrompt('');
+
+      expect(autoSave.prompt()).toBe(localPrompt);
+      expect(autoSave.saveStatus()).toBe('unsaved');
+      expect(onSave).not.toHaveBeenCalled();
+
+      await Effect.runPromise(advanceTime(1));
+      await Promise.resolve();
+
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSave).toHaveBeenCalledWith(localPrompt);
+      expect(autoSave.prompt()).toBe(localPrompt);
+      expect(autoSave.saveStatus()).toBe('saved');
+    });
+
+    it('preserves an in-flight edit and only reconciles a later clean publication', async () => {
+      const [initialPrompt, setInitialPrompt] = createSignal('server prompt before edit');
+      let resolveSave!: () => void;
+      const onSave = vi.fn(
+        () =>
+          new Promise<void>(resolve => {
+            resolveSave = resolve;
+          }),
+      );
+      const localPrompt = 'local prompt still saving';
+
+      const autoSave = createAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: testClock,
+      });
+
+      autoSave.scheduleAutoSave(localPrompt);
+      await Effect.runPromise(advanceTime(500));
+
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSave).toHaveBeenCalledWith(localPrompt);
+      expect(autoSave.saveStatus()).toBe('saving');
+
+      setInitialPrompt('stale prompt during save');
+      expect(autoSave.prompt()).toBe(localPrompt);
+      expect(autoSave.saveStatus()).toBe('saving');
+
+      resolveSave();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // The ignored stale publication is not replayed by the status change.
+      expect(autoSave.prompt()).toBe(localPrompt);
+      expect(autoSave.saveStatus()).toBe('saved');
+
+      setInitialPrompt('legitimate external prompt after save');
+      expect(autoSave.prompt()).toBe('legitimate external prompt after save');
+      expect(autoSave.saveStatus()).toBe('saved');
+      expect(onSave).toHaveBeenCalledTimes(1);
+    });
+
+    it('reconciles a server prompt immediately while local state is clean', async () => {
+      const [initialPrompt, setInitialPrompt] = createSignal('initial');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = createAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: testClock,
+      });
+
+      setInitialPrompt('external clean update');
+
+      expect(autoSave.prompt()).toBe('external clean update');
+      expect(autoSave.saveStatus()).toBe('saved');
+      await Effect.runPromise(advanceTime(500));
+      expect(onSave).not.toHaveBeenCalled();
+    });
+
+    it('cancels the pending debounce timer when its owner is disposed', async () => {
+      const [initialPrompt] = createSignal('initial');
+      const onSave = vi.fn().mockResolvedValue(undefined);
+
+      const autoSave = createAutoSave({
+        initialPrompt,
+        onSave,
+        debounceMs: 500,
+        clock: testClock,
+      });
+
+      autoSave.scheduleAutoSave('discarded with component');
+      expect(autoSave.saveStatus()).toBe('unsaved');
+
+      disposeRoots();
+      await Effect.runPromise(advanceTime(500));
+      await Promise.resolve();
+
+      expect(onSave).not.toHaveBeenCalled();
+    });
+  });
+
   describe('error handling', () => {
     it('should mark as saved even when save fails (optimistic)', async () => {
       const [initialPrompt] = createSignal('');
       const onSave = vi.fn().mockRejectedValue(new Error('Network error'));
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -228,7 +362,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('initial');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -255,7 +389,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('initial');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 500,
@@ -286,7 +420,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('initial');
       const onSave = vi.fn();
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         clock: testClock,
@@ -304,7 +438,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         debounceMs: 1000, // Custom 1s delay
@@ -330,7 +464,7 @@ describe('useDraftPromptAutoSave', () => {
       const [initialPrompt] = createSignal('');
       const onSave = vi.fn().mockResolvedValue(undefined);
 
-      const autoSave = useDraftPromptAutoSave({
+      const autoSave = createAutoSave({
         initialPrompt,
         onSave,
         // debounceMs not specified - should default to 500

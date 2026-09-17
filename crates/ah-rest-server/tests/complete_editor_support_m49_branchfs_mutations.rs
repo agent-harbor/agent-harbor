@@ -9,8 +9,8 @@ use std::{
 };
 
 use ah_rest_api_contract::{
-    AgentFsManifestEntryKind, BranchFsMoveRequest, BranchFsMutationResponse,
-    CreateAgentFsBranchRequest, CreateSnapshotRequest, ProblemDetails,
+    AgentHarborFsManifestEntryKind, BranchFsMoveRequest, BranchFsMutationResponse,
+    CreateAgentHarborFsBranchRequest, CreateSnapshotRequest, ProblemDetails,
 };
 use ah_rest_client::{AuthConfig, RestClient, RestClientError};
 use ah_rest_server::{
@@ -134,7 +134,7 @@ async fn create_branch_for_workspace(
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id.clone(),
             session_id: None,
             name: Some("m49-branch".to_string()),
@@ -151,10 +151,10 @@ async fn e2e_branchfs_write_file_round_trip() -> anyhow::Result<()> {
     let server = server_for_temp(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let (branch_id, _) = create_branch_for_workspace(&client, &workspace).await?;
-    let original = client.get_agentfs_branch(&branch_id).await?;
+    let original = client.get_agentharborfs_branch(&branch_id).await?;
 
     let created = client
-        .write_agentfs_branch_file(
+        .write_agentharborfs_branch_file(
             &branch_id,
             "src/generated.txt",
             b"first write\n".to_vec(),
@@ -167,7 +167,7 @@ async fn e2e_branchfs_write_file_round_trip() -> anyhow::Result<()> {
     );
     assert_eq!(created.operation, "writeFile");
 
-    let read = client.read_agentfs_branch_file(&branch_id, "src/generated.txt").await?;
+    let read = client.read_agentharborfs_branch_file(&branch_id, "src/generated.txt").await?;
     assert_eq!(read.bytes, b"first write\n");
     let overwritten = reqwest::Client::new()
         .put(format!(
@@ -185,16 +185,16 @@ async fn e2e_branchfs_write_file_round_trip() -> anyhow::Result<()> {
         overwritten.head.head_snapshot_id,
         created.head.head_snapshot_id
     );
-    let read = client.read_agentfs_branch_file(&branch_id, "src/generated.txt").await?;
+    let read = client.read_agentharborfs_branch_file(&branch_id, "src/generated.txt").await?;
     assert_eq!(read.bytes, b"second write\n");
 
-    let branch = client.get_agentfs_branch(&branch_id).await?;
+    let branch = client.get_agentharborfs_branch(&branch_id).await?;
     assert_eq!(branch.head_snapshot.id, overwritten.head.head_snapshot_id);
     assert_eq!(
         branch.head_snapshot.content_id,
         overwritten.head.head_content_id
     );
-    let diff = client.diff_agentfs_branch(&branch_id).await?;
+    let diff = client.diff_agentharborfs_branch(&branch_id).await?;
     assert!(diff.files.iter().any(|file| file.path == "src/generated.txt"));
 
     log.record(format!(
@@ -213,10 +213,10 @@ async fn e2e_branchfs_conflict_expected_head() -> anyhow::Result<()> {
     let server = server_for_temp(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let (branch_id, _) = create_branch_for_workspace(&client, &workspace).await?;
-    let stale_head = client.get_agentfs_branch(&branch_id).await?.head_snapshot.id;
+    let stale_head = client.get_agentharborfs_branch(&branch_id).await?.head_snapshot.id;
 
     client
-        .write_agentfs_branch_file(
+        .write_agentharborfs_branch_file(
             &branch_id,
             "src/race.txt",
             b"client A\n".to_vec(),
@@ -224,7 +224,7 @@ async fn e2e_branchfs_conflict_expected_head() -> anyhow::Result<()> {
         )
         .await?;
     let err = client
-        .write_agentfs_branch_file(
+        .write_agentharborfs_branch_file(
             &branch_id,
             "src/race.txt",
             b"client B\n".to_vec(),
@@ -243,7 +243,7 @@ async fn e2e_branchfs_conflict_expected_head() -> anyhow::Result<()> {
     assert!(details.errors.contains_key("currentHead"));
     assert!(details.errors.contains_key("currentHeadContentId"));
 
-    let read = client.read_agentfs_branch_file(&branch_id, "src/race.txt").await?;
+    let read = client.read_agentharborfs_branch_file(&branch_id, "src/race.txt").await?;
     assert_eq!(read.bytes, b"client A\n");
 
     log.record("stale If-Match returned 412 with current/expected head details");
@@ -259,14 +259,14 @@ async fn e2e_branchfs_tree_mutations() -> anyhow::Result<()> {
     let server = server_for_temp(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let (branch_id, _) = create_branch_for_workspace(&client, &workspace).await?;
-    let mut expected = client.get_agentfs_branch(&branch_id).await?.head_snapshot.id;
+    let mut expected = client.get_agentharborfs_branch(&branch_id).await?.head_snapshot.id;
 
     let mkdir = client
-        .create_agentfs_branch_directory(&branch_id, "notes", Some(&expected))
+        .create_agentharborfs_branch_directory(&branch_id, "notes", Some(&expected))
         .await?;
     expected = mkdir.head.head_snapshot_id;
     let write = client
-        .write_agentfs_branch_file(
+        .write_agentharborfs_branch_file(
             &branch_id,
             "notes/a.txt",
             b"tree mutation\n".to_vec(),
@@ -275,7 +275,7 @@ async fn e2e_branchfs_tree_mutations() -> anyhow::Result<()> {
         .await?;
     expected = write.head.head_snapshot_id;
     let move_dir = client
-        .move_agentfs_branch_path(
+        .move_agentharborfs_branch_path(
             &branch_id,
             &BranchFsMoveRequest {
                 from: "notes".to_string(),
@@ -287,7 +287,7 @@ async fn e2e_branchfs_tree_mutations() -> anyhow::Result<()> {
         .await?;
     expected = move_dir.head.head_snapshot_id;
     let move_file = client
-        .move_agentfs_branch_path(
+        .move_agentharborfs_branch_path(
             &branch_id,
             &BranchFsMoveRequest {
                 from: "renamed/a.txt".to_string(),
@@ -299,29 +299,29 @@ async fn e2e_branchfs_tree_mutations() -> anyhow::Result<()> {
         .await?;
     expected = move_file.head.head_snapshot_id;
 
-    let read = client.read_agentfs_branch_file(&branch_id, "renamed/b.txt").await?;
+    let read = client.read_agentharborfs_branch_file(&branch_id, "renamed/b.txt").await?;
     assert_eq!(read.bytes, b"tree mutation\n");
-    let manifest = client.get_agentfs_branch_manifest(&branch_id, None).await?;
+    let manifest = client.get_agentharborfs_branch_manifest(&branch_id, None).await?;
     assert!(manifest.manifest.entries.iter().any(|entry| {
-        entry.path == "renamed" && entry.kind == AgentFsManifestEntryKind::Directory
+        entry.path == "renamed" && entry.kind == AgentHarborFsManifestEntryKind::Directory
     }));
     assert!(manifest.manifest.entries.iter().any(|entry| {
-        entry.path == "renamed/b.txt" && entry.kind == AgentFsManifestEntryKind::File
+        entry.path == "renamed/b.txt" && entry.kind == AgentHarborFsManifestEntryKind::File
     }));
-    let changed_diff = client.diff_agentfs_branch(&branch_id).await?;
+    let changed_diff = client.diff_agentharborfs_branch(&branch_id).await?;
     assert!(
         changed_diff.files.iter().any(|file| file.path == "renamed/b.txt"),
         "diff should expose the branch-created file before deletion"
     );
 
     let conflict = client
-        .create_agentfs_branch_directory(&branch_id, "renamed", Some(&expected))
+        .create_agentharborfs_branch_directory(&branch_id, "renamed", Some(&expected))
         .await
         .expect_err("creating an existing directory must return 409");
     assert_conflict_and_head_unchanged(&client, &branch_id, &expected, conflict).await?;
 
     let conflict = client
-        .move_agentfs_branch_path(
+        .move_agentharborfs_branch_path(
             &branch_id,
             &BranchFsMoveRequest {
                 from: "renamed/b.txt".to_string(),
@@ -335,13 +335,13 @@ async fn e2e_branchfs_tree_mutations() -> anyhow::Result<()> {
     assert_conflict_and_head_unchanged(&client, &branch_id, &expected, conflict).await?;
 
     let conflict = client
-        .delete_agentfs_branch_path(&branch_id, "renamed", Some(&expected))
+        .delete_agentharborfs_branch_path(&branch_id, "renamed", Some(&expected))
         .await
         .expect_err("deleting a non-empty directory must return 409");
     assert_conflict_and_head_unchanged(&client, &branch_id, &expected, conflict).await?;
 
     let conflict = client
-        .move_agentfs_branch_path(
+        .move_agentharborfs_branch_path(
             &branch_id,
             &BranchFsMoveRequest {
                 from: "renamed/b.txt".to_string(),
@@ -355,20 +355,20 @@ async fn e2e_branchfs_tree_mutations() -> anyhow::Result<()> {
     assert_conflict_and_head_unchanged(&client, &branch_id, &expected, conflict).await?;
 
     let delete_file = client
-        .delete_agentfs_branch_path(&branch_id, "renamed/b.txt", Some(&expected))
+        .delete_agentharborfs_branch_path(&branch_id, "renamed/b.txt", Some(&expected))
         .await?;
     expected = delete_file.head.head_snapshot_id;
     client
-        .delete_agentfs_branch_path(&branch_id, "renamed", Some(&expected))
+        .delete_agentharborfs_branch_path(&branch_id, "renamed", Some(&expected))
         .await?;
 
-    let missing = client.read_agentfs_branch_file(&branch_id, "renamed/b.txt").await;
+    let missing = client.read_agentharborfs_branch_file(&branch_id, "renamed/b.txt").await;
     assert!(
         matches!(missing, Err(RestClientError::ServerError { status, .. }) if status == StatusCode::NOT_FOUND)
     );
     assert!(
         !client
-            .get_agentfs_branch_manifest(&branch_id, None)
+            .get_agentharborfs_branch_manifest(&branch_id, None)
             .await?
             .manifest
             .entries
@@ -391,7 +391,7 @@ async fn assert_conflict_and_head_unchanged(
         panic!("expected structured server error");
     };
     assert_eq!(status, StatusCode::CONFLICT);
-    let branch = client.get_agentfs_branch(branch_id).await?;
+    let branch = client.get_agentharborfs_branch(branch_id).await?;
     assert_eq!(branch.head_snapshot.id, expected_head);
     Ok(())
 }
@@ -404,7 +404,7 @@ async fn e2e_branchfs_readonly_rejections() -> anyhow::Result<()> {
     let server = server_for_temp(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let (_, snapshot_id) = create_branch_for_workspace(&client, &workspace).await?;
-    let before = client.get_agentfs_snapshot_manifest(&snapshot_id, None).await?;
+    let before = client.get_agentharborfs_snapshot_manifest(&snapshot_id, None).await?;
 
     let http = reqwest::Client::new();
     let response = http
@@ -430,10 +430,10 @@ async fn e2e_branchfs_readonly_rejections() -> anyhow::Result<()> {
     let problem = response.json::<ProblemDetails>().await?;
     assert!(problem.detail.contains("immutable"));
 
-    let after = client.get_agentfs_snapshot_manifest(&snapshot_id, None).await?;
+    let after = client.get_agentharborfs_snapshot_manifest(&snapshot_id, None).await?;
     assert_eq!(after.manifest.manifest_hash, before.manifest.manifest_hash);
     assert!(after.manifest.entries.iter().any(|entry| {
-        entry.path == "README.md" && entry.kind == AgentFsManifestEntryKind::File
+        entry.path == "README.md" && entry.kind == AgentHarborFsManifestEntryKind::File
     }));
 
     log.record("snapshot mutation rejected with 403 and content unchanged");

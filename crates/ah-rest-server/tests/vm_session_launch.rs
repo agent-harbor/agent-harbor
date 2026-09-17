@@ -43,7 +43,8 @@ use ah_domain_types::starting_point::{
 };
 use ah_local_db::{
     AdmissionController, AdmissionDecision, ConnectionBudget, CreateStartingPointArtifactParams,
-    CreateStartingPointParams, Database, OperationClass, RecordingsIndexStore, StartingPointStore,
+    CreateStartingPointParams, Database, OperationClass,
+    RecordLayer4BranchStartingPointArtifactParams, RecordingsIndexStore, StartingPointStore,
     TaskLaunchParamsRecord, TeamContext, TenantContext, TenantId, Workload,
 };
 use ah_rest_api_contract::SessionStatus as ContractSessionStatus;
@@ -698,6 +699,152 @@ async fn rest_endpoint_launches_vm_session() {
     );
     assert_eq!(claims.org_id, "lr3-test-tenant");
     assert_eq!(claims.project_id.as_deref(), Some("lr3-test-project"));
+
+    harness.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_accepts_projected_review_provenance_and_rejects_unknown_or_tampered_ids() {
+    let mut log = TestLog::new("rest-endpoint-review-provenance-projection");
+    let harness = spawn_server(Duration::from_millis(10)).await;
+    let source_db = Database::open_in_memory().await.expect("open parent starting-point DB");
+    let tenant = TenantContext::default();
+    let source_store = StartingPointStore::for_database(&source_db, &tenant);
+    let image = "ah-review-qemu-projected-provenance";
+    let materialization_key = "review-projection-materialization-key";
+    let source_params = RecordLayer4BranchStartingPointArtifactParams {
+        repo_url: "https://example.invalid/review-projection.git".to_string(),
+        resolved_source_commit: "review-projection-commit".to_string(),
+        source_ref: Some("refs/heads/dev".to_string()),
+        recipe_cache_key: materialization_key.to_string(),
+        recipe_name: "review-projection-rest-test".to_string(),
+        mode: "clean".to_string(),
+        parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+        artifact_kind: StartingPointArtifactKind::LocalVmImage,
+        provider: "qemu".to_string(),
+        provider_reference: image.to_string(),
+        provider_metadata: Default::default(),
+        execution_environment: StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "qemu".to_string(),
+        },
+        architecture: StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            variant: None,
+        },
+        size_bytes: 64 * 1024,
+        actual_size_bytes: Some(48 * 1024),
+        logical_size_bytes: Some(64 * 1024),
+        build_duration: Duration::from_millis(500),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-08-31T14:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&chrono::Utc),
+    };
+    let source_record = source_store
+        .record_layer4_branch_starting_point_artifact(&source_params)
+        .await
+        .expect("record canonical parent artifact");
+    let mut unselected_params = source_params.clone();
+    unselected_params.resolved_source_commit = "review-projection-unselected".to_string();
+    unselected_params.recipe_cache_key = "review-projection-unselected-key".to_string();
+    unselected_params.provider_reference = "ah-review-qemu-unselected-provenance".to_string();
+    let unselected = source_store
+        .record_layer4_branch_starting_point_artifact(&unselected_params)
+        .await
+        .expect("record unselected parent artifact");
+    let server_store = StartingPointStore::for_database(&harness.db, &tenant);
+    let projected = server_store
+        .project_layer4_image_provenance(&source_record)
+        .await
+        .expect("project provenance into review-owned server DB");
+    let identity = projected.artifact_identity.as_deref().expect("projected artifact identity");
+    log.record(format!("projected id={} identity={identity}", projected.id));
+
+    let request = |starting_point_id: &str, selected_identity: &str, vm_name: &str| {
+        json!({
+            "vm_orchestrator": "qemu",
+            "vm_name": vm_name,
+            "base_image": image,
+            "starting_point_selection": {
+                "kind": "image-backed",
+                "startingPointId": starting_point_id,
+                "selectedArtifactIdentity": selected_identity,
+                "build": {
+                    "status": "cache-hit",
+                    "materializationKey": materialization_key
+                }
+            },
+            "agent": "claude",
+            "prompt": "exercise projected review provenance",
+            "server_url": "https://127.0.0.1:9443",
+            "org_id": "lr3-test-tenant",
+            "enrollment_timeout_ms": 5_000
+        })
+    };
+    let client = Client::new();
+    let accepted = client
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&request(&projected.id, identity, "projected-review-valid"))
+        .send()
+        .await
+        .expect("post projected provenance launch");
+    assert_eq!(
+        accepted.status(),
+        200,
+        "canonical projected provenance must be accepted; log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let accepted_payload: Value = accepted.json().await.expect("accepted response JSON");
+    assert_eq!(accepted_payload["status"], "error");
+    assert_eq!(accepted_payload["detail"], SC7_NO_QUIC_DETAIL);
+
+    let rejected = [
+        (
+            "unknown ID",
+            request(
+                "sp-artifact-sha256-unknown",
+                identity,
+                "projected-review-unknown",
+            ),
+        ),
+        (
+            "unselected parent ID",
+            request(
+                &unselected.id,
+                unselected.artifact_identity.as_deref().expect("unselected artifact identity"),
+                "projected-review-unselected",
+            ),
+        ),
+        (
+            "tampered identity",
+            request(
+                &projected.id,
+                "sp-artifact-sha256-tampered",
+                "projected-review-tampered",
+            ),
+        ),
+    ];
+    for (case, body) in rejected {
+        let response = client
+            .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("post {case}: {error}"));
+        assert_eq!(response.status(), 400, "{case} must fail closed");
+        let payload: Value = response.json().await.expect("rejection JSON");
+        assert_eq!(payload["error"], "invalid_starting_point_provenance");
+        log.record(format!("rejected {case}: {}", payload["detail"]));
+    }
+    assert_eq!(
+        harness.launcher.recorded_launch_calls().await.len(),
+        1,
+        "only canonical projected provenance may reach the launcher; log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
 
     harness.handle.abort();
 }

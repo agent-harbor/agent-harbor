@@ -26,8 +26,14 @@ use ah_core::{
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
     observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
+    structured_prompt::{
+        PromptSubscriberRegistry, StructuredPromptDeliveryError, exchange_prompt_request,
+    },
     task_manager_ipc::{BoxedIpcStream, IpcListener},
-    task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
+    task_manager_wire::{
+        MAX_TASK_MANAGER_FRAME_BYTES, MAX_TASK_MANAGER_REGISTRATION_BYTES,
+        TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage, portable_socket_path, socket_dir,
+    },
 };
 use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
@@ -67,6 +73,9 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 use uuid;
+
+#[cfg(test)]
+use ah_core::task_manager_wire::{PromptDeliveryAckPayload, PromptOperationPayload};
 
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -738,22 +747,22 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
 
 fn cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> String {
     if original_mode.contains("fskit") {
-        return "agentfs-fskit".to_string();
+        return "agentharborfs-fskit".to_string();
     }
     if original_mode.contains("interpose") {
-        return "agentfs-interpose".to_string();
+        return "agentharborfs-interpose".to_string();
     }
-    // The legacy `overlay` spelling specifically denotes AgentFS. Only the
+    // The legacy `overlay` spelling specifically denotes AgentHarborFS. Only the
     // explicit cow-overlay mode may opt into a native provider preference.
     if original_mode == "overlay" {
-        return "agentfs".to_string();
+        return "agentharborfs".to_string();
     }
 
     snapshot_preference
         .first()
         .filter(|provider| !provider.trim().is_empty())
         .cloned()
-        .unwrap_or_else(|| "agentfs".to_string())
+        .unwrap_or_else(|| "agentharborfs".to_string())
 }
 
 /// Resolve the shared, daemon-provisioned FSKit mount so a delegated
@@ -762,16 +771,16 @@ fn cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> 
 ///
 /// An owned FSKit mount cannot hand off cleanup ownership across the
 /// launcher/agent process boundary (see
-/// `AgentFsProvider::release_cleanup_ownership`), so `ah branch create` fails
-/// with "this AgentFS session owns process-local resources and cannot be handed
+/// `AgentHarborFsProvider::release_cleanup_ownership`), so `ah branch create` fails
+/// with "this AgentHarborFS session owns process-local resources and cannot be handed
 /// off". The reusable mount, by contrast, is `owns_mount == false` and hands off
 /// cleanly. The agent launcher runs with an isolated `HOME`, so the
 /// `~/.cache/agent-harbor/fskit_mount.current` pointer it would normally resolve
 /// is invisible to it — we resolve it here (in the executor's real `HOME`) and
-/// pin the result via `AGENTFS_FSKIT_MOUNT_POINT`, which is the highest-priority
+/// pin the result via `AGENTHARBORFS_FSKIT_MOUNT_POINT`, which is the highest-priority
 /// discovery source (mirrors the canonical `branch_m14_e2e` handoff test).
 fn resolve_shared_fskit_mount() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("AGENTFS_FSKIT_MOUNT_POINT") {
+    if let Some(explicit) = std::env::var_os("AGENTHARBORFS_FSKIT_MOUNT_POINT") {
         if !explicit.is_empty() {
             return Some(PathBuf::from(explicit));
         }
@@ -781,7 +790,7 @@ fn resolve_shared_fskit_mount() -> Option<PathBuf> {
     ah_fs_snapshots::fskit_mount_paths::resolve_current_mount_point(
         &cache.join("fskit_mount.current"),
         Some(&cache.join("fskit_mount")),
-        // Bounded stat: an unbounded `is_dir()` against a wedged AgentFS FSKit
+        // Bounded stat: an unbounded `is_dir()` against a wedged AgentHarborFS FSKit
         // extension parks this thread in a vnode op that SIGKILL cannot reap. A
         // wedge must degrade to "no shared mount" — the caller then reports the
         // handoff failure — instead of hanging the executor.
@@ -1327,6 +1336,9 @@ pub struct TaskExecutor {
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// Launcher side-connections that consume `SendPrompt` as structured ACP
+    /// turns. Kept separate from recorders, which only consume PTY controls.
+    prompt_subscribers: PromptSubscriberRegistry,
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
@@ -1498,6 +1510,7 @@ impl TaskExecutor {
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
             recorder_senders: Arc::new(Mutex::new(HashMap::new())),
+            prompt_subscribers: PromptSubscriberRegistry::new(),
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
@@ -1649,6 +1662,7 @@ impl TaskExecutor {
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
             recorder_senders: Arc::clone(&self.recorder_senders),
+            prompt_subscribers: self.prompt_subscribers.clone(),
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
@@ -1866,6 +1880,7 @@ impl TaskExecutor {
         *running = true;
 
         let recorder_senders = Arc::clone(&self.recorder_senders);
+        let prompt_subscribers = self.prompt_subscribers.clone();
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
         let hub_root = Arc::clone(&self.task_socket_hub);
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
@@ -1900,6 +1915,7 @@ impl TaskExecutor {
                     Ok(stream) => {
                         info!("Task manager socket: accepted new recorder connection");
                         let recorder_senders = Arc::clone(&recorder_senders);
+                        let prompt_subscribers = prompt_subscribers.clone();
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
                         let append_pool = append_pool.clone();
@@ -1913,6 +1929,7 @@ impl TaskExecutor {
                             if let Err(e) = handle_recorder_connection(
                                 stream,
                                 recorder_senders,
+                                prompt_subscribers,
                                 hub,
                                 store,
                                 Some(append_pool),
@@ -2573,44 +2590,61 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Inject a user/system message into the running session by recording it as a log event.
+    /// Inject newline-terminated terminal input into a connected recorder.
+    ///
+    /// This does not represent a structured agent turn. Structured follow-ups
+    /// use [`Self::send_prompt`] and require a dedicated launcher subscriber.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
-        let ts = chrono::Utc::now().timestamp_millis() as u64;
-
-        // Attempt to forward to live recorder via task manager socket
         let sender = {
             let guard = self.recorder_senders.lock().await;
             guard.get(session_id).cloned()
         };
-        if let Some(tx) = sender {
-            let mut payload = message.as_bytes().to_vec();
-            payload.push(b'\n');
-            if let Err(e) = tx.send(TaskManagerMessage::InjectInput(payload)) {
-                error!(
-                    "Failed to forward inject_message to recorder for {}: {}",
-                    session_id, e
-                );
-            }
-        } else {
-            debug!(
-                "No recorder sender found for {}; inject_message will be logged only",
-                session_id
-            );
-        }
-
-        let _ = self
-            .session_store
-            .add_session_event(
-                session_id,
-                SessionEvent::log(
-                    ah_rest_api_contract::SessionLogLevel::Info,
-                    format!("user: {}", message),
-                    None,
-                    ts,
-                ),
-            )
-            .await;
+        let sender = sender.ok_or_else(|| {
+            anyhow::anyhow!("no recorder connection available for session {session_id}")
+        })?;
+        let mut payload = message.as_bytes().to_vec();
+        payload.push(b'\n');
+        sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
+            anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
+        })?;
         Ok(())
+    }
+
+    /// Snapshot whether a launcher capable of consuming structured prompts is
+    /// currently registered for `session_id`.
+    pub async fn structured_prompt_ready(&self, session_id: &str) -> bool {
+        self.prompt_subscribers.is_ready(session_id).await
+    }
+
+    /// Revoke the launcher's current structured-prompt readiness lease.
+    pub async fn revoke_structured_prompt(&self, session_id: &str) -> bool {
+        self.prompt_subscribers.revoke(session_id).await
+    }
+
+    /// Deliver a follow-up only through a dedicated structured-prompt socket.
+    /// The registry waits for the complete frame write and propagates missing,
+    /// closed, and failed endpoints.
+    pub async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.prompt_subscribers
+            .send_prompt(session_id, message.as_bytes().to_vec())
+            .await
+    }
+
+    /// Deliver one stable durable operation and wait for the interactive ACP
+    /// consumer's acknowledgement, not merely a socket-frame write.
+    pub async fn send_prompt_operation(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<(), StructuredPromptDeliveryError> {
+        self.prompt_subscribers
+            .send_prompt_operation(session_id, operation_id, message.as_bytes().to_vec())
+            .await
     }
 
     /// Inject raw bytes into the session PTY (no newline).
@@ -3004,7 +3038,7 @@ impl TaskExecutor {
         let mount_path = &internal_session.session.workspace.mount_path;
         if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
             let provider = match working_copy_mode_str.as_str() {
-                "overlay" => "agentfs".to_string(),
+                "overlay" => "agentharborfs".to_string(),
                 "cow_overlay" | "cow-overlay" => cow_overlay_provider(
                     &working_copy_mode_str,
                     &internal_session.session.workspace.snapshot_preference,
@@ -3168,7 +3202,7 @@ impl TaskExecutor {
         // origin (not in the connect-redirect host set), bypassing the MITM.
         // Cursor is such an agent: `--llm-api` sets `CURSOR_API_ENDPOINT` to the
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
-        // — see specs/Public/Third-Party-Agents/Cursor.md and
+        // — see specs/Public/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
         let request_capture_active = env_vars.iter().any(|(key, value)| {
             key == "AH_REQUEST_CAPTURE"
@@ -3293,9 +3327,9 @@ impl TaskExecutor {
         };
 
         // When overlay mode is delegated to the agent (not provisioned by executor),
-        // explicitly select the AgentFS snapshot provider. Without this, auto-detection
-        // would pick ZFS (score 90) over AgentFS (score 80), even though the source
-        // resides inside the AgentFS FUSE mount.
+        // explicitly select the AgentHarborFS snapshot provider. Without this, auto-detection
+        // would pick ZFS (score 90) over AgentHarborFS (score 80), even though the source
+        // resides inside the AgentHarborFS FUSE mount.
         //
         // Transport-specific modes (overlay_fskit, overlay_interpose) use their
         // respective --fs-snapshots variant so the agent fails hard if that specific
@@ -3309,20 +3343,20 @@ impl TaskExecutor {
                 &internal_session.session.workspace.snapshot_preference,
             );
 
-            // FSKit-selecting modes ("agentfs-fskit", or "agentfs" which resolves
+            // FSKit-selecting modes ("agentharborfs-fskit", or "agentharborfs" which resolves
             // to FSKit on macOS) delegate `ah branch create` to the agent. Pin the
             // shared, daemon-provisioned FSKit mount so the agent REUSES it (a
             // handoff-able `owns_mount == false` branch) instead of creating a
             // throwaway *owned* mount it cannot hand off across the launcher/agent
-            // process boundary — see `AgentFsProvider::release_cleanup_ownership`
+            // process boundary — see `AgentHarborFsProvider::release_cleanup_ownership`
             // and `resolve_shared_fskit_mount`. Harmless for interpose (which
             // ignores this env var), so we skip only the explicit interpose case.
-            if fs_snapshots_arg != "agentfs-interpose" {
+            if fs_snapshots_arg != "agentharborfs-interpose" {
                 match resolve_shared_fskit_mount() {
                     Some(mount) => {
-                        env_vars.retain(|(k, _)| k != "AGENTFS_FSKIT_MOUNT_POINT");
+                        env_vars.retain(|(k, _)| k != "AGENTHARBORFS_FSKIT_MOUNT_POINT");
                         env_vars.push((
-                            "AGENTFS_FSKIT_MOUNT_POINT".to_string(),
+                            "AGENTHARBORFS_FSKIT_MOUNT_POINT".to_string(),
                             mount.to_string_lossy().into_owned(),
                         ));
                         info!(
@@ -4005,10 +4039,10 @@ impl TaskExecutor {
     /// - `overlay`: Delegated to the agent process (see below)
     /// - `snapshot`: Create filesystem snapshot via `ah agent workspace prepare`
     ///
-    /// **Overlay mode** is intentionally NOT provisioned by the executor because AgentFS
+    /// **Overlay mode** is intentionally NOT provisioned by the executor because AgentHarborFS
     /// cow-overlay isolation operates at the FUSE/mount-namespace level, not via a
     /// separate directory path. The `exec_path` returned by `ah agent workspace prepare`
-    /// for AgentFS is the *same* as the source path — actual isolation requires the
+    /// for AgentHarborFS is the *same* as the source path — actual isolation requires the
     /// agent's sandbox to bind the process to the FUSE branch. Provisioning here would
     /// create the branch but the agent would then run in-place without binding, causing
     /// writes to leak to the source.
@@ -4428,8 +4462,8 @@ impl TaskExecutor {
         // which returns a separate exec_path and transfers cleanup ownership to
         // this executor:
         //   - git_worktree: creates a git worktree directory
-        //   - overlay: creates an AgentFS branch
-        //   - cow-overlay: creates an AgentFS branch or a native ZFS/Btrfs clone
+        //   - overlay: creates an AgentHarborFS branch
+        //   - cow-overlay: creates an AgentHarborFS branch or a native ZFS/Btrfs clone
         //   - snapshot: ZFS/Btrfs snapshot
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
@@ -4492,10 +4526,10 @@ impl TaskExecutor {
         //
         // Mode-to-provider mapping:
         //   git_worktree → git (Git provider handles worktrees on any filesystem)
-        //   overlay      → agentfs (platform-default AgentFS branch model)
-        //   overlay_*    → the explicitly requested AgentFS transport
+        //   overlay      → agentharborfs (platform-default AgentHarborFS branch model)
+        //   overlay_*    → the explicitly requested AgentHarborFS transport
         //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-        //   cow-overlay  → explicit native preference, otherwise AgentFS
+        //   cow-overlay  → explicit native preference, otherwise AgentHarborFS
         let fs_snapshots = match working_copy_mode.as_str() {
             "git_worktree" => Some("git".to_string()),
             "overlay" | "overlay_fskit" | "overlay-fskit" | "overlay_interpose"
@@ -4693,65 +4727,66 @@ impl TaskExecutor {
             self.cleanup_command_trace_bridge(&session_id).await;
 
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
-                if matches!(
+                let already_terminal = matches!(
                     internal_session.session.status,
                     SessionStatus::Completed
                         | SessionStatus::Failed
                         | SessionStatus::Cancelled
                         | SessionStatus::Stopped
-                ) {
-                    continue;
-                }
-
-                let final_status = if outcome.success {
+                );
+                let final_status = if already_terminal {
+                    internal_session.session.status.clone()
+                } else if outcome.success {
                     SessionStatus::Completed
                 } else {
                     SessionStatus::Failed
                 };
-                internal_session.session.status = final_status.clone();
-                internal_session.session.ended_at = Some(chrono::Utc::now());
-                let _ = self.session_store.update_session(&session_id, &internal_session).await;
+                if !already_terminal {
+                    internal_session.session.status = final_status.clone();
+                    internal_session.session.ended_at = Some(chrono::Utc::now());
+                    let _ = self.session_store.update_session(&session_id, &internal_session).await;
 
-                if !outcome.success {
-                    let _ = self
-                        .session_store
-                        .add_session_event(
-                            &session_id,
-                            SessionEvent::log(
-                                SessionLogLevel::Error,
-                                format!("Agent process failed: {}", outcome.description()),
-                                None,
-                                chrono::Utc::now().timestamp_millis() as u64,
-                            ),
-                        )
-                        .await;
-                    if let Some(output_tail) = outcome.output_tail_summary() {
+                    if !outcome.success {
                         let _ = self
                             .session_store
                             .add_session_event(
                                 &session_id,
                                 SessionEvent::log(
                                     SessionLogLevel::Error,
-                                    format!("Agent process output:\n{output_tail}"),
+                                    format!("Agent process failed: {}", outcome.description()),
                                     None,
                                     chrono::Utc::now().timestamp_millis() as u64,
                                 ),
                             )
                             .await;
+                        if let Some(output_tail) = outcome.output_tail_summary() {
+                            let _ = self
+                                .session_store
+                                .add_session_event(
+                                    &session_id,
+                                    SessionEvent::log(
+                                        SessionLogLevel::Error,
+                                        format!("Agent process output:\n{output_tail}"),
+                                        None,
+                                        chrono::Utc::now().timestamp_millis() as u64,
+                                    ),
+                                )
+                                .await;
+                        }
                     }
-                }
 
-                // Send status event to SSE stream so clients know the task reached a terminal state.
-                let _ = self
-                    .session_store
-                    .add_session_event(
-                        &session_id,
-                        SessionEvent::status(
-                            final_status,
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
-                    )
-                    .await;
+                    // Send status event to SSE stream so clients know the task reached a terminal state.
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            &session_id,
+                            SessionEvent::status(
+                                final_status,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                }
 
                 if let Err(err) =
                     self.reconcile_parent_task_after_session_terminal(&session_id).await
@@ -5833,7 +5868,83 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
+        TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
+        TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
+        TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
+        TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
+        TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
+        TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
     }
+}
+
+async fn remove_recorder_sender_if_current(
+    recorder_senders: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    session_id: &str,
+    identity: &mpsc::WeakUnboundedSender<TaskManagerMessage>,
+) {
+    let Some(identity) = identity.upgrade() else {
+        return;
+    };
+    let mut guard = recorder_senders.lock().await;
+    if guard.get(session_id).is_some_and(|current| current.same_channel(&identity)) {
+        guard.remove(session_id);
+    }
+}
+
+async fn publish_terminal_recorder_status(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    status: SessionStatus,
+) -> anyhow::Result<()> {
+    let Some(session) = session_store.get_session(session_id).await? else {
+        anyhow::bail!("terminal status references unknown session {session_id}");
+    };
+    if matches!(
+        session.session.status,
+        SessionStatus::Stopped
+            | SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+    ) {
+        if session.session.status != status {
+            warn!(
+                %session_id,
+                persisted_status = ?session.session.status,
+                recorder_status = ?status,
+                "Ignoring conflicting terminal recorder status"
+            );
+        }
+        return Ok(());
+    }
+
+    // The recorder event was already appended above. Use the durable status-only
+    // update so changing the lifecycle projection does not synthesize a second
+    // terminal history event through SessionStore::update_session.
+    let pool = session_store.session_delivery_pool().ok_or_else(|| {
+        anyhow::anyhow!("terminal recorder status requires a durable session store")
+    })?;
+    let tenant = match session.session.org_id.as_deref() {
+        Some(org_id) => TenantContext::new(
+            TenantId::new(org_id)
+                .map_err(|error| anyhow::anyhow!("invalid terminal session tenant: {error}"))?,
+        ),
+        None => TenantContext::default(),
+    };
+    let ended_at = chrono::Utc::now().to_rfc3339();
+    DbSessionStore::new(&pool, &tenant)
+        .update_status(session_id, &status.to_string(), Some(&ended_at))
+        .await?;
+
+    let refreshed = session_store
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("terminal session {session_id} disappeared after update"))?;
+    anyhow::ensure!(
+        refreshed.session.status == status,
+        "terminal session {session_id} remained {:?} after publishing {status:?}",
+        refreshed.session.status
+    );
+    Ok(())
 }
 
 /// FM3: extract agent-*thought* text from a forwarded contract [`SessionEvent`]
@@ -5928,6 +6039,7 @@ async fn build_session_link_resolver(
 async fn handle_recorder_connection(
     stream: BoxedIpcStream,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    prompt_subscribers: PromptSubscriberRegistry,
     hub: Arc<crate::task_socket::TaskSocketHub>,
     session_store: Arc<dyn SessionStore>,
     append_pool: Option<sqlx::AnyPool>,
@@ -5937,20 +6049,162 @@ async fn handle_recorder_connection(
     // Read the opening registration frame. Older in-process task managers used
     // a raw length-prefixed UTF-8 session id; daemon-mediated recorders now use
     // a length-prefixed `TaskManagerMessage::{RegisterSession, RegisterRunner}`.
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    let mut open_buf = vec![0u8; len];
-    stream.read_exact(&mut open_buf).await?;
-    let session_id = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
-        Ok(TaskManagerMessage::RegisterSession(payload)) => String::from_utf8(payload.session_id)?,
-        Ok(TaskManagerMessage::RegisterRunner(payload)) => String::from_utf8(payload.session_id)?,
+    let open_buf = tokio::time::timeout(TASK_MANAGER_REGISTRATION_TIMEOUT, async {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        anyhow::ensure!(
+            len <= MAX_TASK_MANAGER_REGISTRATION_BYTES,
+            "task manager socket registration is too large: {len} bytes"
+        );
+        let mut open_buf = vec![0u8; len];
+        stream.read_exact(&mut open_buf).await?;
+        anyhow::Ok(open_buf)
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "task manager socket registration timed out after {} seconds",
+            TASK_MANAGER_REGISTRATION_TIMEOUT.as_secs()
+        )
+    })??;
+    let (
+        session_id,
+        is_prompt_subscriber,
+        accepts_recorder_control,
+        advertise_terminal_publication,
+    ) = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+        Ok(TaskManagerMessage::RegisterSession(payload)) => {
+            (String::from_utf8(payload.session_id)?, false, false, false)
+        }
+        Ok(TaskManagerMessage::RegisterRunner(payload)) => {
+            (String::from_utf8(payload.session_id)?, false, false, true)
+        }
+        Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
+            (String::from_utf8(session_id)?, true, false, false)
+        }
         Ok(other) => anyhow::bail!(
             "task manager socket opening frame must register a session, got {}",
             task_manager_message_debug_name(&other)
         ),
-        Err(_) => String::from_utf8(open_buf)?,
+        Err(_) => (String::from_utf8(open_buf)?, false, true, false),
     };
+
+    // ACP launchers use a dedicated typed registration whose reader turns
+    // `SendPrompt` into `session.send_prompt`. It must never replace the
+    // primary recorder sender: recorders explicitly ignore `SendPrompt`, and
+    // treating their queue as delivery created false accepts.
+    if is_prompt_subscriber {
+        anyhow::ensure!(
+            !session_id.is_empty(),
+            "prompt subscriber session id is empty"
+        );
+        // For an already-Running session, recover only operations that existed
+        // before this first usable registration. Newer operations belong to
+        // their live HTTP/ACP caller and must not be stolen by this recovery
+        // task. Provisioning/Resuming deliberately remain open-ended: their
+        // registered launcher is the active materializer for turns appended
+        // during startup.
+        let recovery_watermark = if append_pool.is_some() {
+            let running = session_store
+                .get_session(&session_id)
+                .await?
+                .is_some_and(|session| session.session.status == SessionStatus::Running);
+            if running {
+                Some(
+                    session_store
+                        .session_delivery_worker_store()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "prompt registration recovery requires a background-worker delivery store"
+                            )
+                        })?
+                        .delivery_sequence_watermark(&session_id)
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (subscriber_id, mut requests) = prompt_subscribers.register(session_id.clone()).await;
+        let ready_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("prompt-subscriber readiness ack timed out"))
+        .and_then(|result| result.map_err(anyhow::Error::from));
+        if let Err(error) = ready_result {
+            prompt_subscribers.unregister(&session_id, subscriber_id).await;
+            return Err(error);
+        }
+        if append_pool.is_some() {
+            let drain_store = session_store.clone();
+            let drain_subscribers = prompt_subscribers.clone();
+            let drain_session_id = session_id.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::session_delivery::drain_registered_session_inbox(
+                    drain_store,
+                    drain_subscribers,
+                    drain_session_id.clone(),
+                    recovery_watermark,
+                )
+                .await
+                {
+                    warn!(
+                        session_id = %drain_session_id,
+                        %error,
+                        "durable session inbox drain stopped"
+                    );
+                }
+            });
+        }
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Some(request) = request else {
+                        break;
+                    };
+                    if !exchange_prompt_request(&mut stream, request).await {
+                        debug!(%session_id, "Structured-prompt subscriber exchange failed");
+                        break;
+                    }
+                },
+                idle_read = stream.read_u8() => {
+                    // A prompt subscriber is server-driven: outside an
+                    // outstanding exchange it has no valid frames to send.
+                    // Keep an idle read armed so EOF (or unsolicited bytes)
+                    // removes the capability immediately instead of leaving a
+                    // dead subscriber advertised until the next heartbeat.
+                    debug!(
+                        %session_id,
+                        result = ?idle_read,
+                        "Structured-prompt subscriber closed or sent an unsolicited byte"
+                    );
+                    break;
+                },
+                _ = heartbeat.tick() => {
+                    if !matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+                        ).await,
+                        Ok(Ok(()))
+                    ) {
+                        debug!(%session_id, "Structured-prompt subscriber heartbeat failed");
+                        break;
+                    }
+                }
+            }
+        }
+        prompt_subscribers.unregister(&session_id, subscriber_id).await;
+        debug!(session_id = %session_id, "Structured-prompt subscriber disconnected");
+        return Ok(());
+    }
 
     // FM3: build the executor-side link resolver for this session's workspace
     // once per recorder connection, so agent-thought text can be linkified on
@@ -6013,39 +6267,104 @@ async fn handle_recorder_connection(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    // Register sender for injections
+    // Only the raw PTY recorder is a recorder-control endpoint. Typed event
+    // producers still receive lifecycle publication acknowledgements on their
+    // own connection, but must not replace a live recorder's input/resize
+    // sender merely because they publish events for the same session.
     let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
-    {
+    let terminal_status_sender = tx.clone();
+    let recorder_sender_identity = if accepts_recorder_control {
+        let identity = tx.downgrade();
         let mut guard = recorder_senders.lock().await;
         guard.insert(session_id.clone(), tx);
-    }
+        Some(identity)
+    } else {
+        drop(tx);
+        None
+    };
 
     let cleanup_senders = Arc::clone(&recorder_senders);
     let cleanup_id = session_id.clone();
+    let cleanup_identity = recorder_sender_identity.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if msg.write_to(&mut writer).await.is_err() {
                 break;
             }
         }
-        let mut guard = cleanup_senders.lock().await;
-        guard.remove(&cleanup_id);
+        if let Some(identity) = cleanup_identity.as_ref() {
+            remove_recorder_sender_if_current(&cleanup_senders, &cleanup_id, identity).await;
+        }
     });
+    if advertise_terminal_publication {
+        let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(0));
+    }
+
+    // A terminal-looking event can describe a failed ACP turn while the agent
+    // process remains available for a later prompt. Only the final status at a
+    // clean producer drain is authoritative process-lifecycle publication. A
+    // producer signals that drain either with an explicit
+    // `TaskManagerMessage::ProducerDrained` frame (portable) or by half-closing
+    // its write side (Unix-only; a Windows named pipe cannot half-close). Both
+    // set `producer_drained`, and whichever arrives first stops the read loop,
+    // so the terminal status is published exactly once.
+    let mut last_reported_status = None;
+    let mut event_persistence_failed = false;
+    let mut producer_drained = false;
 
     loop {
         let mut len_buf = [0u8; 4];
-        if reader.read_exact(&mut len_buf).await.is_err() {
+        match reader.read(&mut len_buf[..1]).await {
+            Ok(0) => {
+                producer_drained = true;
+                break;
+            }
+            Ok(1) => {}
+            Ok(_) => unreachable!("one-byte read returned more than one byte"),
+            Err(error) => {
+                warn!(
+                    %session_id,
+                    %error,
+                    "Task manager socket: failed to read recorder frame"
+                );
+                break;
+            }
+        }
+        if let Err(error) = reader.read_exact(&mut len_buf[1..]).await {
+            warn!(
+                %session_id,
+                %error,
+                "Task manager socket: truncated recorder frame length"
+            );
             break;
         }
         let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_TASK_MANAGER_FRAME_BYTES {
+            warn!(
+                session_id = %session_id,
+                len,
+                max = MAX_TASK_MANAGER_FRAME_BYTES,
+                "Recorder frame exceeds the global task-manager limit"
+            );
+            break;
+        }
         let mut buf = vec![0u8; len];
-        if reader.read_exact(&mut buf).await.is_err() {
+        if let Err(error) = reader.read_exact(&mut buf).await {
+            warn!(
+                %session_id,
+                %error,
+                "Task manager socket: truncated recorder frame payload"
+            );
             break;
         }
 
         // Decode either the new envelope or legacy session event for logging
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&buf) {
             Ok(TaskManagerMessage::SessionEvent(event)) => {
+                let reported_status = match &event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                };
                 match &event {
                     SessionEvent::Status(status) => {
                         debug!(
@@ -6097,17 +6416,26 @@ async fn handle_recorder_connection(
                 // to the correct card.
                 let link_event =
                     link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
-                if let Err(error) = session_store.add_session_event(&session_id, event).await {
-                    warn!(
-                        %session_id,
-                        %error,
-                        "Task manager socket: failed to persist SessionEvent"
-                    );
+                match session_store.add_session_event(&session_id, event).await {
+                    Ok(()) => {
+                        if let Some(status) = reported_status {
+                            last_reported_status = Some(status);
+                        }
+                    }
+                    Err(error) => {
+                        event_persistence_failed = true;
+                        warn!(
+                            %session_id,
+                            %error,
+                            "Task manager socket: failed to persist SessionEvent"
+                        );
+                    }
                 }
                 if let Some(link_event) = link_event {
                     if let Err(error) =
                         session_store.add_session_event(&session_id, link_event).await
                     {
+                        event_persistence_failed = true;
                         warn!(
                             %session_id,
                             %error,
@@ -6137,7 +6465,14 @@ async fn handle_recorder_connection(
                             line.spans,
                             ts,
                         );
-                        let _ = session_store.add_session_event(&session_id, ev).await;
+                        if let Err(error) = session_store.add_session_event(&session_id, ev).await {
+                            event_persistence_failed = true;
+                            warn!(
+                                %session_id,
+                                %error,
+                                "Task manager socket: failed to persist terminal link event"
+                            );
+                        }
                     }
                 }
                 hub.record(&session_id, TaskManagerMessage::PtyData(bytes)).await;
@@ -6159,7 +6494,14 @@ async fn handle_recorder_connection(
                 let tool_execution_id = String::from_utf8_lossy(&chunk.execution_id).to_string();
                 let ts = chrono::Utc::now().timestamp_millis() as u64;
                 let log_evt = SessionEvent::log(level, message, Some(tool_execution_id), ts);
-                let _ = session_store.add_session_event(&session_id, log_evt).await;
+                if let Err(error) = session_store.add_session_event(&session_id, log_evt).await {
+                    event_persistence_failed = true;
+                    warn!(
+                        %session_id,
+                        %error,
+                        "Task manager socket: failed to persist command output event"
+                    );
+                }
             }
             Ok(TaskManagerMessage::PtyExit(code)) => {
                 // Fanout exit notification to terminal followers
@@ -6218,11 +6560,38 @@ async fn handle_recorder_connection(
                     }
                     // FM3: same thought-text linkification as the plain
                     // SessionEvent arm (see above), for sequence-numbered frames.
+                    let reported_status = match &event {
+                        SessionEvent::Status(status) => Some(status.status.clone()),
+                        _ => None,
+                    };
                     let link_event =
                         link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
-                    let _ = session_store.add_session_event(&session_id, event).await;
+                    match session_store.add_session_event(&session_id, event).await {
+                        Ok(()) => {
+                            if let Some(status) = reported_status {
+                                last_reported_status = Some(status);
+                            }
+                        }
+                        Err(error) => {
+                            event_persistence_failed = true;
+                            warn!(
+                                %session_id,
+                                %error,
+                                "Task manager socket: failed to persist sequenced SessionEvent"
+                            );
+                        }
+                    }
                     if let Some(link_event) = link_event {
-                        let _ = session_store.add_session_event(&session_id, link_event).await;
+                        if let Err(error) =
+                            session_store.add_session_event(&session_id, link_event).await
+                        {
+                            event_persistence_failed = true;
+                            warn!(
+                                %session_id,
+                                %error,
+                                "Task manager socket: failed to persist sequenced thought link event"
+                            );
+                        }
                     }
                 } else {
                     debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
@@ -6247,9 +6616,54 @@ async fn handle_recorder_connection(
                 // frame. The REST executor socket should never see it; drop it.
                 debug!(session = %session_id, "Received BacklogFloor on REST executor socket; ignoring");
             }
+            Ok(TaskManagerMessage::RegisterPromptSubscriber(_)) => {
+                debug!(session = %session_id, "Received repeated prompt-subscriber registration on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::ProducerDrained(version)) => {
+                // The portable publication barrier. Treat it exactly like the
+                // clean EOF below: stop reading so the status that arrived
+                // before it is the authoritative process-exit status. An
+                // unknown version is still a drain announcement — the frame has
+                // no payload beyond the version byte, so there is nothing left
+                // to misinterpret — but record it so a protocol skew is
+                // diagnosable instead of silent.
+                if version != ah_core::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT {
+                    debug!(
+                        session = %session_id,
+                        version,
+                        "Producer announced its drain with an unrecognized version; honoring the barrier"
+                    );
+                }
+                producer_drained = true;
+                break;
+            }
+            Ok(TaskManagerMessage::SendPromptOperation(_))
+            | Ok(TaskManagerMessage::PromptDeliveryAck(_))
+            | Ok(TaskManagerMessage::PromptSubscriberReady(_))
+            | Ok(TaskManagerMessage::TerminalStatusPublished(_)) => {
+                debug!(session = %session_id, "Received structured-prompt protocol frame on recorder connection; ignoring");
+            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
-                    let _ = session_store.add_session_event(&session_id, event).await;
+                    let reported_status = match &event {
+                        SessionEvent::Status(status) => Some(status.status.clone()),
+                        _ => None,
+                    };
+                    match session_store.add_session_event(&session_id, event).await {
+                        Ok(()) => {
+                            if let Some(status) = reported_status {
+                                last_reported_status = Some(status);
+                            }
+                        }
+                        Err(error) => {
+                            event_persistence_failed = true;
+                            warn!(
+                                %session_id,
+                                %error,
+                                "Task manager socket: failed to persist legacy SessionEvent"
+                            );
+                        }
+                    }
                 } else {
                     debug!(
                         "Recorder {} sent undecodable payload ({} bytes)",
@@ -6261,22 +6675,67 @@ async fn handle_recorder_connection(
         }
     }
 
-    // FM4: flush the scanner's final unterminated line so a path on the last
-    // line (no trailing `\n`) still emits its `source=terminal` spans — persisted
-    // for events catch-up / AHR replay just like the per-line emissions above.
+    // FM4: flush the scanner's final unterminated line before acknowledging
+    // terminal publication. A launcher may tear down its prompt subscriber as
+    // soon as it receives the acknowledgement, so every event derived from the
+    // drained producer stream must reach durable storage first.
     if let Some(scanner) = terminal_link_scanner.as_mut() {
         if let Some(line) = scanner.flush() {
             let ts = chrono::Utc::now().timestamp_millis() as u64;
             let ev = SessionEvent::link_spans(ah_rest_api_contract::SPAN_TERMINAL, line.spans, ts);
-            let _ = session_store.add_session_event(&session_id, ev).await;
+            if let Err(error) = session_store.add_session_event(&session_id, ev).await {
+                event_persistence_failed = true;
+                warn!(
+                    %session_id,
+                    %error,
+                    "Task manager socket: failed to persist final terminal link event"
+                );
+            }
         }
     }
 
-    {
-        let mut guard = recorder_senders.lock().await;
-        guard.remove(&session_id);
+    let terminal_status = producer_drained
+        .then_some(last_reported_status)
+        .flatten()
+        .filter(|_| !event_persistence_failed)
+        .filter(|status| {
+            matches!(
+                status,
+                SessionStatus::Stopped
+                    | SessionStatus::Completed
+                    | SessionStatus::Failed
+                    | SessionStatus::Cancelled
+            )
+        });
+    if let Some(status) = terminal_status {
+        match publish_terminal_recorder_status(&session_store, &session_id, status).await {
+            Ok(()) if advertise_terminal_publication => {
+                if terminal_status_sender
+                    .send(TaskManagerMessage::TerminalStatusPublished(1))
+                    .is_err()
+                {
+                    warn!(
+                        %session_id,
+                        "Task manager socket: terminal status published but acknowledgement channel closed"
+                    );
+                }
+            }
+            Ok(()) => {}
+            Err(error) => {
+                warn!(
+                    %session_id,
+                    %error,
+                    "Task manager socket: failed to publish terminal session status"
+                );
+            }
+        }
     }
 
+    if let Some(identity) = recorder_sender_identity.as_ref() {
+        remove_recorder_sender_if_current(&recorder_senders, &session_id, identity).await;
+    }
+
+    drop(terminal_status_sender);
     let _ = writer_task.await;
     Ok(())
 }
@@ -6391,13 +6850,17 @@ fn apply_agent_env_overrides(
 
 const ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV: &str = "AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME";
 
-/// Resolve a persistent workspace cache whose lexical path AntiGravity accepts.
+/// Resolve a persistent workspace cache whose application-owned path
+/// AntiGravity accepts.
 ///
 /// AntiGravity rejects project resources with any dot-prefixed path component.
 /// Linux's normal `~/.cache/ah/git-worktrees` location therefore produces a
 /// project with no active workspace, and a headless command tool waits forever.
 /// Keep provider semantics unchanged by overriding `AH_CACHE_HOME` only for the
-/// provisioning and cleanup subprocesses that belong to this agent.
+/// provisioning and cleanup subprocesses that belong to this agent. The
+/// resolved home is an isolation boundary supplied by Agent Harbor, so only the
+/// cache suffix below it is application-owned and subject to this validation.
+/// An explicit override is user-selected and is therefore validated in full.
 fn antigravity_workspace_cache_home(
     software: &AgentSoftware,
     agent_env_overrides: &[(String, String)],
@@ -6415,11 +6878,11 @@ fn antigravity_workspace_cache_home(
         .find(|(name, _)| name == ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV)
         .map(|(_, value)| value.clone())
         .or_else(|| std::env::var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV).ok());
-    let cache_home = match configured {
+    let (cache_home, trusted_home) = match configured {
         Some(value) if value.trim().is_empty() => {
             anyhow::bail!("{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not be empty")
         }
-        Some(value) => PathBuf::from(value),
+        Some(value) => (PathBuf::from(value), None),
         // The redirectable home: this directory is created and written by Agent
         // Harbor (it holds materialized workspaces for AntiGravity sessions), so
         // an isolated caller must be able to move it — which is also why the
@@ -6427,22 +6890,51 @@ fn antigravity_workspace_cache_home(
         // Windows (`SHGetKnownFolderPath(FOLDERID_Profile)` ignores
         // `HOME`/`USERPROFILE`), and AntiGravity is a Windows-supported agent, so
         // this was a live path to the developer's real profile.
-        None => ah_core::resolve_effective_user_home()
-            .context("resolve home directory for AntiGravity's visible workspace cache")?
-            .join("AgentHarborWorkspaces"),
+        None => {
+            let home = ah_core::resolve_effective_user_home()
+                .context("resolve home directory for AntiGravity's visible workspace cache")?;
+            (home.join("AgentHarborWorkspaces"), Some(home))
+        }
     };
 
+    validate_antigravity_workspace_cache_home(&cache_home, trusted_home.as_deref())?;
+
+    Ok(Some(cache_home))
+}
+
+/// Validate the path components owned by the AntiGravity workspace cache.
+///
+/// `trusted_home` is the AH-selected isolation root for the default cache. Its
+/// ancestors are outside this function's control and may legitimately be
+/// hidden (for example, a test harness rooted below `.aht-*`). Explicit
+/// overrides have no trusted prefix and must therefore be visible end to end.
+fn validate_antigravity_workspace_cache_home(
+    cache_home: &Path,
+    trusted_home: Option<&Path>,
+) -> Result<()> {
     if !cache_home.is_absolute() {
         anyhow::bail!(
             "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must be an absolute path, got {}",
             cache_home.display()
         );
     }
-    if cache_home.components().any(|component| {
-        let std::path::Component::Normal(name) = component else {
-            return false;
-        };
-        name.to_string_lossy().starts_with('.')
+    let application_owned_path = match trusted_home {
+        Some(home) => cache_home.strip_prefix(home).with_context(|| {
+            format!(
+                "AntiGravity's managed workspace cache {} must remain inside the isolated home {}",
+                cache_home.display(),
+                home.display()
+            )
+        })?,
+        None => cache_home,
+    };
+    if application_owned_path.components().any(|component| match component {
+        std::path::Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+        // `strip_prefix` is lexical: `trusted/../escape` retains its prefix but
+        // resolves outside it. Treat parent traversal as a dot-prefixed
+        // component both here and for explicit overrides.
+        std::path::Component::ParentDir => true,
+        _ => false,
     }) {
         anyhow::bail!(
             "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not contain dot-prefixed path components; \
@@ -6451,7 +6943,7 @@ fn antigravity_workspace_cache_home(
         );
     }
 
-    Ok(Some(cache_home))
+    Ok(())
 }
 
 /// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
@@ -7449,7 +7941,7 @@ mod tests {
         StartingPointExecutionEnvironmentKind,
     };
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-    use ah_local_db::{Database, RecordLayer4BranchStartingPointArtifactParams};
+    use ah_local_db::{Database, PoolConfig, RecordLayer4BranchStartingPointArtifactParams};
     use ah_rest_api_contract::{
         CreateTaskRequest, LlmApiStyle, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
         SandboxConfig, SandboxLimits, StartingPointSelectionKind,
@@ -7462,12 +7954,42 @@ mod tests {
     use async_trait::async_trait;
     use clap::Parser;
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    use std::io::Write;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile;
     use tokio::io::AsyncWriteExt;
+
+    /// Restore process-global environment state even when a test panics.
+    struct EnvVarGuard {
+        name: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, original }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let original = std::env::var_os(name);
+            std::env::remove_var(name);
+            Self { name, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
 
     /// Regression: AntiGravity's visible workspace cache must stay inside the
     /// home this process was told to use.
@@ -7485,46 +8007,51 @@ mod tests {
     /// the old resolver could return only the decoy (unix) or the real profile
     /// (Windows).
     #[test]
-    fn antigravity_workspace_cache_home_stays_inside_an_isolated_home() {
-        // `tempfile::TempDir::new()` names its directory `.tmpXXXXXX`, and this
-        // function deliberately REJECTS any dot-prefixed component because
-        // AntiGravity refuses hidden workspace roots. Use an explicit visible
-        // prefix so the fixture exercises the home resolution rather than
-        // tripping that (correct) guard.
-        let isolated = tempfile::Builder::new()
-            .prefix("ah-isolated-home")
-            .tempdir()
-            .expect("create isolated home");
+    #[serial_test::serial(env)]
+    fn antigravity_workspace_cache_home_stays_inside_an_isolated_home() -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("antigravity_workspace_cache_home_stays_inside_an_isolated_home")?;
+        let harness = tempfile::tempdir().expect("create harness ancestor");
+        let isolated = harness.path().join(".hidden-harness").join("run").join("ah-isolated-home");
+        std::fs::create_dir_all(&isolated).expect("create isolated home");
         let decoy = tempfile::Builder::new()
             .prefix("ah-decoy-home")
             .tempdir()
             .expect("create decoy home");
 
-        std::env::remove_var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV);
-        std::env::set_var("HOME", decoy.path());
-        std::env::set_var("USERPROFILE", decoy.path());
-        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        let _cache_override = EnvVarGuard::remove(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV);
+        let _home = EnvVarGuard::set("HOME", decoy.path());
+        let _userprofile = EnvVarGuard::set("USERPROFILE", decoy.path());
+        let _test_home = EnvVarGuard::set(ah_core::AH_TEST_HOME_ENV, &isolated);
 
         let unredirected = dirs::home_dir();
         assert_ne!(
             unredirected.as_deref(),
-            Some(isolated.path()),
+            Some(isolated.as_path()),
             "fixture is meaningless: dirs::home_dir() already returns the              isolated home ({unredirected:?}), so this would pass on the old code"
         );
 
         let resolved = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &[])
             .expect("resolving the cache home must succeed")
             .expect("AntiGravity must get a cache home");
+        let expected = isolated.join("AgentHarborWorkspaces");
+        std::fs::write(
+            &log_path,
+            format!(
+                "isolated_home={}\nexpected={}\nresolved={}\n",
+                isolated.display(),
+                expected.display(),
+                resolved.display()
+            ),
+        )?;
 
-        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
-
-        assert!(
-            resolved.starts_with(isolated.path()),
-            "the AntiGravity workspace cache resolved to {} — outside the              isolated home {}",
-            resolved.display(),
-            isolated.path().display()
+        assert_eq!(
+            resolved,
+            expected,
+            "the default AntiGravity cache must be the direct application-owned suffix; log: {}",
+            log_path.display()
         );
-        assert!(resolved.ends_with("AgentHarborWorkspaces"));
+        Ok(())
     }
     use tokio::sync::{Notify, oneshot};
     use tokio::time::{sleep, timeout};
@@ -7559,7 +8086,7 @@ mod tests {
             forked_from_session_id: None,
             forked_from_moment_id: None,
             forked_from_snapshot_id: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
             starting_point_selection_kind: None,
@@ -7623,6 +8150,74 @@ mod tests {
                     std::io::stderr().lock(),
                     "test log: {} ({size} bytes)",
                     self.0.display()
+                );
+            }
+        }
+    }
+
+    struct ExecutorFailureLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl ExecutorFailureLog {
+        fn new(name: &str) -> Self {
+            let path = PathBuf::from("target/test-logs/ah-rest-server/executor").join(format!(
+                "{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(path.parent().expect("log parent"))
+                .expect("create executor test log directory");
+            let file = std::fs::File::create(&path).expect("create executor test log");
+            Self { path, file }
+        }
+    }
+
+    impl Drop for ExecutorFailureLog {
+        fn drop(&mut self) {
+            use std::io::Write as _;
+
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    struct ExecutorResultLog {
+        path: PathBuf,
+        completed: bool,
+    }
+
+    impl ExecutorResultLog {
+        fn new(log: &ExecutorFailureLog) -> Self {
+            Self {
+                path: log.path.clone(),
+                completed: false,
+            }
+        }
+
+        fn complete(&mut self) {
+            self.completed = true;
+        }
+    }
+
+    impl Drop for ExecutorResultLog {
+        fn drop(&mut self) {
+            if !self.completed && !std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
                 );
             }
         }
@@ -7907,7 +8502,7 @@ mod tests {
             ("AH_HOME".to_string(), "/isolated/ah-home".to_string()),
             (
                 "AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(),
-                "/run/agentfs/privileged.sock".to_string(),
+                "/run/agentharborfs/privileged.sock".to_string(),
             ),
         ];
         let mut command = tokio::process::Command::new("ah");
@@ -7944,7 +8539,7 @@ mod tests {
                 .get_envs()
                 .find(|(name, _)| *name == OsStr::new("AH_FS_SNAPSHOTS_DAEMON_SOCKET"))
                 .and_then(|(_, value)| value),
-            Some(OsStr::new("/run/agentfs/privileged.sock")),
+            Some(OsStr::new("/run/agentharborfs/privileged.sock")),
             "workspace preparation must use the preflighted daemon socket; log: {}",
             log_path.display()
         );
@@ -8008,6 +8603,47 @@ mod tests {
         assert!(
             error.to_string().contains("dot-prefixed path components"),
             "the validation error must explain AntiGravity's restriction; log: {}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_workspace_cache_rejects_hidden_managed_suffix() -> anyhow::Result<()> {
+        let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_managed_suffix")?;
+        #[cfg(windows)]
+        let isolated_home = PathBuf::from(r"C:\.aht-runner\run\isolated-home");
+        #[cfg(not(windows))]
+        let isolated_home = PathBuf::from("/tmp/.aht-runner/run/isolated-home");
+        let hidden_cache = isolated_home.join(".private").join("AgentHarborWorkspaces");
+        let escaped_cache = isolated_home.join("..").join("outside").join("AgentHarborWorkspaces");
+
+        let error =
+            validate_antigravity_workspace_cache_home(&hidden_cache, Some(isolated_home.as_path()))
+                .expect_err("a hidden component in the AH-owned cache suffix must fail");
+        let escape_error = validate_antigravity_workspace_cache_home(
+            &escaped_cache,
+            Some(isolated_home.as_path()),
+        )
+        .expect_err("parent traversal in the AH-owned suffix must fail closed");
+        std::fs::write(
+            &log_path,
+            format!(
+                "isolated_home={}\nhidden_cache={}\nhidden_error={error:#}\nescaped_cache={}\nescape_error={escape_error:#}\n",
+                isolated_home.display(),
+                hidden_cache.display(),
+                escaped_cache.display()
+            ),
+        )?;
+
+        assert!(
+            error.to_string().contains("dot-prefixed path components"),
+            "the validation error must reject hidden AH-owned components; log: {}",
+            log_path.display()
+        );
+        assert!(
+            escape_error.to_string().contains("dot-prefixed path components"),
+            "the validation error must reject lexical escapes; log: {}",
             log_path.display()
         );
         Ok(())
@@ -8597,6 +9233,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -8721,6 +9358,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -8908,6 +9546,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -9103,6 +9742,7 @@ mod tests {
         let handle = tokio::spawn(handle_recorder_connection(
             Box::new(server),
             Arc::clone(&recorder_senders),
+            PromptSubscriberRegistry::new(),
             hub,
             store_clone,
             None,
@@ -9420,8 +10060,13 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_completed_tasks_preserves_existing_terminal_status() -> anyhow::Result<()> {
-        let (executor, store, session_id) =
-            create_executor_session_with_status(SessionStatus::Failed).await?;
+        let mut log =
+            ExecutorFailureLog::new("cleanup-completed-tasks-preserves-existing-terminal-status");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let (executor, store, session_id, task_id) =
+            create_executor_session_linked_to_task("running", SessionStatus::Failed).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
         let (finished_tx, finished_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let outcome = AgentProcessOutcome::success(Some(0));
@@ -9447,7 +10092,27 @@ mod tests {
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
             "cleanup must not append a synthetic completed event after failure: {events:?}"
         );
+        let task = TaskStore::new(executor.db.pool(), &TenantContext::default())
+            .get(&TaskId(task_id))
+            .await?
+            .expect("parent task should remain persisted");
+        let cleanups = cleanup_launcher.cleanups().await;
+        writeln!(
+            log.file,
+            "session_status={:?} parent_status={} cleanups={cleanups:?} events={events:#?}",
+            session.session.status, task.status
+        )?;
+        assert_eq!(
+            task.status, "failed",
+            "cleanup must reconcile the parent after recorder-side terminal publication"
+        );
+        assert_eq!(
+            cleanups,
+            vec![session_id],
+            "cleanup must release the provider-native launch after recorder-side terminal publication"
+        );
 
+        result_log.complete();
         Ok(())
     }
 
@@ -9811,7 +10476,7 @@ mod tests {
         assert_eq!(
             session_starting_point_selector(&ordinary_snapshot_session),
             None,
-            "ordinary AgentFS base snapshots are not starting-point records"
+            "ordinary AgentHarborFS base snapshots are not starting-point records"
         );
 
         Ok(())
@@ -9940,7 +10605,7 @@ mod tests {
     fn fs_snapshots_launch_arg_is_not_duplicated() {
         let mut args = vec![
             "--fs-snapshots".to_string(),
-            "agentfs".to_string(),
+            "agentharborfs".to_string(),
             "--non-interactive".to_string(),
         ];
 
@@ -9951,7 +10616,7 @@ mod tests {
             fs_snapshots_count, 1,
             "launch args must remain accepted by clap parsers: {args:?}"
         );
-        assert!(args.windows(2).any(|pair| pair == ["--fs-snapshots", "agentfs"]));
+        assert!(args.windows(2).any(|pair| pair == ["--fs-snapshots", "agentharborfs"]));
     }
 
     #[test]
@@ -9962,14 +10627,22 @@ mod tests {
 
         assert_eq!(cow_overlay_provider("cow-overlay", &zfs), "zfs");
         assert_eq!(cow_overlay_provider("cow-overlay", &btrfs), "btrfs");
-        assert_eq!(cow_overlay_provider("cow-overlay", &unspecified), "agentfs");
-        assert_eq!(cow_overlay_provider("overlay", &zfs), "agentfs");
-        assert_eq!(cow_overlay_provider("overlay_fskit", &zfs), "agentfs-fskit");
+        assert_eq!(
+            cow_overlay_provider("cow-overlay", &unspecified),
+            "agentharborfs"
+        );
+        assert_eq!(cow_overlay_provider("overlay", &zfs), "agentharborfs");
+        assert_eq!(
+            cow_overlay_provider("overlay_fskit", &zfs),
+            "agentharborfs-fskit"
+        );
     }
 
     /// Verifies inject_message forwards input to the recorder socket.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("inject-message-forwards-to-recorder-socket");
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let socket_dir = tempfile::tempdir()?;
@@ -9997,12 +10670,21 @@ mod tests {
             let _ = msg_tx.send(msg);
         });
 
-        // Give the accept loop a brief moment to register the recorder connection.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.recorder_senders.lock().await.contains_key(&session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recorder registration timeout");
 
         executor.inject_message(&session_id, "ping").await?;
 
         let received = timeout(Duration::from_secs(1), msg_rx).await??;
+        let _ = writeln!(log.file, "received={received:?}");
         match received {
             TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\n"),
             other => panic!("Unexpected message {:?}", other),
@@ -10014,6 +10696,1065 @@ mod tests {
             std::env::remove_var("AH_SOCKET_DIR");
         }
 
+        Ok(())
+    }
+
+    /// A REST-created direct launcher is live but has no ACP prompt side
+    /// connection. It must not turn a recorder/PTY queue into an accepted
+    /// structured follow-up or a durable user-delivery event.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn direct_noninteractive_delivery_rejects_without_recording() -> anyhow::Result<()> {
+        let mut log =
+            ExecutorFailureLog::new("direct-noninteractive-delivery-rejects-without-recording");
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        // Reproduce a direct noninteractive launcher's ordinary recorder
+        // registration. The recorder is a valid terminal/event endpoint, but
+        // it does not consume SendPrompt as a structured agent turn.
+        let socket_path = executor.task_manager_socket_path.clone();
+        let recorder_session_id = session_id.clone();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let recorder = tokio::spawn(async move {
+            let mut stream = ipc_connect(&socket_path).await?;
+            stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
+            stream.write_all(recorder_session_id.as_bytes()).await?;
+            let _ = release_rx.await;
+            anyhow::Ok(())
+        });
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.recorder_senders.lock().await.contains_key(&session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("primary recorder registration timeout");
+        assert!(
+            !executor.structured_prompt_ready(&session_id).await,
+            "an ordinary recorder must not advertise structured prompt readiness"
+        );
+
+        let store: Arc<dyn SessionStore> = session_store.clone();
+        let controller: Arc<dyn crate::dependencies::TaskController> = executor;
+        let result = crate::session_delivery::deliver_to_session(
+            store,
+            Some(controller),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "must have a real consumer",
+            ah_rest_api_contract::SessionDeliverer::Human,
+        )
+        .await;
+        let events = session_store.get_session_events(&session_id).await?;
+        let delivered_logs = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Log(log)
+                        if String::from_utf8_lossy(&log.message).contains("must have a real consumer")
+                )
+            })
+            .count();
+        let _ = writeln!(
+            log.file,
+            "session={session_id} result={result:?} delivered_logs={delivered_logs} events={events:?}"
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::ServerError::StructuredPromptUnavailable(ref detail))
+                    if detail.contains("no live prompt subscriber")
+            ),
+            "direct live session must reject structured delivery: {result:?}"
+        );
+        assert_eq!(
+            delivered_logs, 0,
+            "failed delivery must not enter durable history"
+        );
+        let _ = release_tx.send(());
+        recorder.await??;
+        Ok(())
+    }
+
+    /// Legacy recorder registrations are always recorders, even when the
+    /// ordinary session id happens to begin with the prefix used by the
+    /// pre-hardening ad-hoc prompt handshake.
+    #[tokio::test]
+    async fn legacy_prompt_prefixed_session_id_is_not_a_prompt_subscriber() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("legacy-prompt-prefix-remains-recorder-registration");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+        let (mut client, server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&recorder_senders),
+            prompt_subscribers.clone(),
+            hub,
+            store,
+            None,
+            None,
+        ));
+
+        let ordinary_session_id = "prompt:ordinary-recorder";
+        client.write_all(&(ordinary_session_id.len() as u32).to_le_bytes()).await?;
+        client.write_all(ordinary_session_id.as_bytes()).await?;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if recorder_senders.lock().await.contains_key(ordinary_session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("legacy recorder registration timeout");
+        let prompt_ready = prompt_subscribers.is_ready("ordinary-recorder").await;
+        let recorder_registered = recorder_senders.lock().await.contains_key(ordinary_session_id);
+        let _ = writeln!(
+            log.file,
+            "recorder_registered={recorder_registered} prompt_ready={prompt_ready}"
+        );
+
+        assert!(recorder_registered);
+        assert!(
+            !prompt_ready,
+            "a raw recorder id must not register prompt capability"
+        );
+        drop(client);
+        handler.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_rejects_empty_typed_prompt_registration() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-empty-prompt-registration");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let (mut client, server) = tokio::io::duplex(256);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            prompt_subscribers.clone(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        TaskManagerMessage::RegisterPromptSubscriber(Vec::new())
+            .write_to(&mut client)
+            .await?;
+        drop(client);
+        let result = handler.await?;
+        let _ = writeln!(log.file, "result={result:?}");
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("session id is empty")),
+            "empty typed registration must be rejected: {result:?}"
+        );
+        assert!(!prompt_subscribers.is_ready("").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_rejects_oversized_registration_before_payload() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-oversized-registration");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (mut client, server) = tokio::io::duplex(32);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        client
+            .write_all(&((MAX_TASK_MANAGER_REGISTRATION_BYTES + 1) as u32).to_le_bytes())
+            .await?;
+        let result = timeout(Duration::from_secs(1), handler).await??;
+        let _ = writeln!(log.file, "result={result:?}");
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("registration is too large")),
+            "oversized opener must be rejected without waiting for its payload: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_stalled_registration_is_bounded() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-stalled-registration");
+        // SQLx establishes its migration pool on background tasks guarded by
+        // a long Tokio timeout. Starting the runtime paused lets Tokio advance
+        // directly to that timeout before SQLite's connection task runs, so
+        // construct the fixture against real time and pause only the protocol
+        // deadline exercised by this test.
+        let db = Arc::new(Database::open_in_memory().await?);
+        tokio::time::pause();
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (client, server) = tokio::io::duplex(32);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(TASK_MANAGER_REGISTRATION_TIMEOUT + Duration::from_millis(1)).await;
+        let result = handler.await?;
+        let _ = writeln!(log.file, "result={result:?}");
+        drop(client);
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("registration timed out")),
+            "stalled opener must be rejected at its bounded deadline: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_rejects_oversized_recorder_frame_before_payload() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("rest-executor-oversized-recorder-frame");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let (mut client, server) = tokio::io::duplex(64);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        let session_id = b"oversized-recorder-frame";
+        client.write_all(&(session_id.len() as u32).to_le_bytes()).await?;
+        client.write_all(session_id).await?;
+        client
+            .write_all(&((MAX_TASK_MANAGER_FRAME_BYTES + 1) as u32).to_le_bytes())
+            .await?;
+        let result = timeout(Duration::from_secs(1), handler).await??;
+        let _ = writeln!(log.file, "result={result:?}");
+
+        assert!(
+            result.is_ok(),
+            "oversized recorder frame handler failed unexpectedly: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_executor_stalled_prompt_writer_is_bounded_and_unregistered() -> anyhow::Result<()>
+    {
+        let mut log = ExecutorFailureLog::new("rest-executor-stalled-prompt-writer");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let (mut client, server) = tokio::io::duplex(64);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            prompt_subscribers.clone(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store,
+            None,
+            None,
+        ));
+
+        let session_id = "stalled-production-subscriber";
+        TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
+            .write_to(&mut client)
+            .await?;
+        timeout(Duration::from_secs(1), async {
+            while !prompt_subscribers.is_ready(session_id).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber registration timeout");
+
+        let sending_registry = prompt_subscribers.clone();
+        let delivery = tokio::spawn(async move {
+            sending_registry.send_prompt(session_id, vec![b'x'; 4096]).await
+        });
+        let delivery_result = timeout(Duration::from_secs(8), delivery)
+            .await
+            .expect("stalled prompt delivery exceeded its bounded deadline")?;
+        let handler_result = timeout(Duration::from_secs(1), handler).await??;
+        let ready_after = prompt_subscribers.is_ready(session_id).await;
+        let _ = writeln!(
+            log.file,
+            "delivery={delivery_result:?} handler={handler_result:?} ready_after={ready_after}"
+        );
+
+        assert!(matches!(
+            delivery_result,
+            Err(StructuredPromptDeliveryError::Ambiguous { ref detail, .. })
+                if detail.contains("socket write timed out")
+        ));
+        assert!(handler_result.is_ok());
+        assert!(!ready_after, "failed subscriber must be unregistered");
+        Ok(())
+    }
+
+    /// Production-path regression: the REST executor classifies the launcher's
+    /// typed prompt registration separately, the lifecycle bridge sends exactly
+    /// one stable operation, waits for a matching consumer acknowledgement, and
+    /// appends durable history exactly once.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn rest_executor_prompt_subscriber_delivers_structured_turn_once() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new(
+            "rest-executor-prompt-subscriber-delivers-structured-turn-once",
+        );
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        let socket_path = executor.task_manager_socket_path.clone();
+        let subscriber_session_id = session_id.clone();
+        let (received_tx, received_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let subscriber = tokio::spawn(async move {
+            let mut stream = ipc_connect(&socket_path).await?;
+            TaskManagerMessage::RegisterPromptSubscriber(subscriber_session_id.into_bytes())
+                .write_to(&mut stream)
+                .await?;
+            let ready = TaskManagerMessage::read_from(&mut stream).await?;
+            anyhow::ensure!(
+                ready == TaskManagerMessage::PromptSubscriberReady(1),
+                "unexpected readiness frame: {ready:?}"
+            );
+            let message = TaskManagerMessage::read_from(&mut stream).await?;
+            let operation_id = match &message {
+                TaskManagerMessage::SendPromptOperation(payload) => payload.operation_id.clone(),
+                other => anyhow::bail!("unexpected prompt frame: {other:?}"),
+            };
+            TaskManagerMessage::PromptDeliveryAck(PromptDeliveryAckPayload {
+                operation_id,
+                accepted: 1,
+                detail: Vec::new(),
+            })
+            .write_to(&mut stream)
+            .await?;
+            let _ = received_tx.send(message);
+            let _ = release_rx.await;
+            anyhow::Ok(())
+        });
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.structured_prompt_ready(&session_id).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber registration timeout");
+
+        let store: Arc<dyn SessionStore> = session_store.clone();
+        let controller: Arc<dyn crate::dependencies::TaskController> = executor.clone();
+        let outcome = crate::session_delivery::deliver_to_session(
+            store,
+            Some(controller),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "run the focused checks",
+            ah_rest_api_contract::SessionDeliverer::Human,
+        )
+        .await?;
+        let received = timeout(Duration::from_secs(1), received_rx).await??;
+        let _ = release_tx.send(());
+        subscriber.await??;
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if !executor.structured_prompt_ready(&session_id).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber removal timeout");
+        let stale_result = executor.send_prompt(&session_id, "must fail after close").await;
+        let events = session_store.get_session_events(&session_id).await?;
+        let delivered_logs = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Log(log)
+                        if String::from_utf8_lossy(&log.message).contains("run the focused checks")
+                )
+            })
+            .count();
+        let _ = writeln!(
+            log.file,
+            "session={session_id} outcome={outcome:?} received={received:?} stale_result={stale_result:?} delivered_logs={delivered_logs}"
+        );
+
+        assert_eq!(
+            outcome,
+            ah_running_agent::SessionDeliveryOutcome::PushedToLive
+        );
+        assert!(matches!(
+            received,
+            TaskManagerMessage::SendPromptOperation(PromptOperationPayload { ref prompt, ref operation_id })
+                if prompt == b"run the focused checks" && !operation_id.is_empty()
+        ));
+        assert_eq!(
+            delivered_logs, 1,
+            "successful delivery must be recorded once"
+        );
+        assert!(matches!(
+            stale_result,
+            Err(StructuredPromptDeliveryError::Unavailable { .. })
+        ));
+        Ok(())
+    }
+
+    /// Production lifecycle regression: the direct ACP runner's terminal event
+    /// is acknowledged only after its durable status update commits. The prompt
+    /// subscriber therefore remains externally visible until the producer EOF
+    /// begins publication and disappears only after the session is terminal.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn rest_executor_publishes_terminal_status_before_prompt_subscriber_teardown()
+    -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new(
+            "rest-executor-terminal-status-before-prompt-subscriber-teardown",
+        );
+        let mut result_log = ExecutorResultLog::new(&log);
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let database_dir = tempfile::tempdir()?;
+        let database_url = format!(
+            "sqlite:{}?mode=rwc",
+            database_dir.path().join("lifecycle.sqlite").display()
+        );
+        let db = Arc::new(Database::open(&database_url, &PoolConfig::default()).await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let mut request = make_request();
+        request.org_id = Some(uuid::Uuid::new_v4().to_string());
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        let socket_path = executor.task_manager_socket_path.clone();
+        let mut primary = ipc_connect(&socket_path).await?;
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut primary)
+        .await?;
+        let capability = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut primary),
+        )
+        .await
+        .expect("terminal publication capability timeout")?;
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+        let mut prompt_subscriber = ipc_connect(&socket_path).await?;
+        TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
+            .write_to(&mut prompt_subscriber)
+            .await?;
+        let ready = TaskManagerMessage::read_from(&mut prompt_subscriber).await?;
+        anyhow::ensure!(
+            ready == TaskManagerMessage::PromptSubscriberReady(1),
+            "unexpected prompt readiness frame: {ready:?}"
+        );
+        timeout(Duration::from_secs(1), async {
+            while !executor.structured_prompt_ready(&session_id).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber registration timeout");
+
+        // A failed ACP turn is not necessarily process termination. Follow it
+        // with Running and then the actual process-exit status; none may update
+        // authoritative lifecycle state before the runner drains and half-closes.
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            SessionStatus::Failed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut primary)
+        .await?;
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            SessionStatus::Running,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut primary)
+        .await?;
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut primary)
+        .await?;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let events = session_store.get_session_events(&session_id).await?;
+                if events.iter().any(
+                    |event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed),
+                ) {
+                    return anyhow::Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal recorder event persistence timeout")?;
+        let before_eof = session_store
+            .get_session(&session_id)
+            .await?
+            .expect("session before the producer drain")
+            .session
+            .status;
+        assert_eq!(
+            before_eof,
+            SessionStatus::Running,
+            "turn-level status events must not publish process termination"
+        );
+        assert!(
+            executor.structured_prompt_ready(&session_id).await,
+            "prompt subscriber must remain ready before the producer drain"
+        );
+
+        // The producer drain is the publication barrier. Announce it exactly the
+        // way `ah agent start` does — the explicit
+        // `TaskManagerMessage::ProducerDrained` frame followed by a transport
+        // half-close — because this test runs over the real task-manager
+        // transport, which on Windows is a named pipe with no half-close at all.
+        // Sending both also pins the exactly-once property: the server must
+        // publish for whichever barrier it sees first and not again for the
+        // second (asserted by `terminal_events` below).
+        ah_core::task_manager_wire::finish_producer_stream(&mut primary).await?;
+
+        let (subscriber_closed_tx, subscriber_closed_rx) = oneshot::channel();
+        let mut launcher_teardown = tokio::spawn(async move {
+            let acknowledgement = TaskManagerMessage::read_from(&mut primary).await?;
+            drop(prompt_subscriber);
+            let _ = subscriber_closed_tx.send(());
+            anyhow::Ok(acknowledgement)
+        });
+        let acknowledgement = timeout(Duration::from_secs(2), &mut launcher_teardown)
+            .await
+            .expect("terminal publication acknowledgement timeout")??;
+        timeout(Duration::from_secs(1), subscriber_closed_rx)
+            .await
+            .expect("launcher did not close prompt subscriber after publication")?;
+        timeout(Duration::from_secs(1), async {
+            while executor.structured_prompt_ready(&session_id).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt subscriber removal timeout");
+
+        let completed = session_store
+            .get_session(&session_id)
+            .await?
+            .expect("session after terminal publication");
+        let events = session_store.get_session_events(&session_id).await?;
+        let terminal_events = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Status(status) if status.status == SessionStatus::Completed
+                )
+            })
+            .count();
+        let ready_after = executor.structured_prompt_ready(&session_id).await;
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} final_status={:?} prompt_ready_after={ready_after} terminal_events={terminal_events}",
+            completed.session.status
+        );
+        assert_eq!(
+            acknowledgement,
+            TaskManagerMessage::TerminalStatusPublished(1)
+        );
+        assert_eq!(completed.session.status, SessionStatus::Completed);
+        assert!(!ready_after);
+        assert_eq!(terminal_events, 1, "terminal status must be persisted once");
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorder_sender_cleanup_preserves_replacement_connection() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("recorder-sender-cleanup-preserves-replacement");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let senders = Arc::new(Mutex::new(HashMap::new()));
+        let (old_sender, mut old_receiver) = mpsc::unbounded_channel();
+        let old_identity = old_sender.downgrade();
+        senders.lock().await.insert("session".to_string(), old_sender);
+
+        let (replacement_sender, mut replacement_receiver) = mpsc::unbounded_channel();
+        let replacement_identity = replacement_sender.downgrade();
+        senders.lock().await.insert("session".to_string(), replacement_sender);
+
+        remove_recorder_sender_if_current(&senders, "session", &old_identity).await;
+        let replacement_retained = senders.lock().await.get("session").is_some_and(|current| {
+            replacement_identity
+                .upgrade()
+                .is_some_and(|replacement| current.same_channel(&replacement))
+        });
+        senders
+            .lock()
+            .await
+            .get("session")
+            .expect("replacement sender")
+            .send(TaskManagerMessage::Signal(9))?;
+        let replacement_message = timeout(Duration::from_secs(1), replacement_receiver.recv())
+            .await
+            .expect("replacement receive timeout")
+            .expect("replacement sender closed");
+        let old_message = old_receiver.try_recv();
+        let _ = writeln!(
+            log.file,
+            "replacement_retained={replacement_retained} replacement_message={replacement_message:?} old_message={old_message:?}"
+        );
+
+        assert!(
+            replacement_retained,
+            "stale cleanup removed the replacement sender"
+        );
+        assert_eq!(replacement_message, TaskManagerMessage::Signal(9));
+        assert!(matches!(
+            old_message,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        remove_recorder_sender_if_current(&senders, "session", &replacement_identity).await;
+        assert!(
+            senders.lock().await.is_empty(),
+            "the current connection must remove its own sender"
+        );
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typed_event_runner_does_not_replace_recorder_control_connection() -> anyhow::Result<()>
+    {
+        let mut log =
+            ExecutorFailureLog::new("typed-event-runner-preserves-recorder-control-connection");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+        let senders = Arc::new(Mutex::new(HashMap::new()));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+
+        let (mut recorder, recorder_server) = tokio::io::duplex(1024);
+        let recorder_handler = tokio::spawn(handle_recorder_connection(
+            Box::new(recorder_server),
+            Arc::clone(&senders),
+            prompt_subscribers.clone(),
+            Arc::clone(&hub),
+            store.clone(),
+            None,
+            None,
+        ));
+        recorder.write_all(&(session_id.len() as u32).to_le_bytes()).await?;
+        recorder.write_all(session_id.as_bytes()).await?;
+        timeout(Duration::from_secs(1), async {
+            while !senders.lock().await.contains_key(&session_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recorder registration timeout");
+        let recorder_identity =
+            senders.lock().await.get(&session_id).expect("recorder sender").downgrade();
+
+        let (mut runner, runner_server) = tokio::io::duplex(1024);
+        let runner_handler = tokio::spawn(handle_recorder_connection(
+            Box::new(runner_server),
+            Arc::clone(&senders),
+            prompt_subscribers,
+            hub,
+            store,
+            None,
+            None,
+        ));
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut runner)
+        .await?;
+        let capability = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut runner),
+        )
+        .await
+        .expect("terminal publication capability timeout")?;
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+
+        let recorder_retained = senders.lock().await.get(&session_id).is_some_and(|current| {
+            recorder_identity
+                .upgrade()
+                .is_some_and(|recorder| current.same_channel(&recorder))
+        });
+        senders
+            .lock()
+            .await
+            .get(&session_id)
+            .expect("retained recorder sender")
+            .send(TaskManagerMessage::Signal(15))?;
+        let recorder_message = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut recorder),
+        )
+        .await
+        .expect("recorder control receive timeout")?;
+
+        runner.shutdown().await?;
+        timeout(Duration::from_secs(1), runner_handler)
+            .await
+            .expect("event runner handler timeout")??;
+        let retained_after_runner_exit =
+            senders.lock().await.get(&session_id).is_some_and(|current| {
+                recorder_identity
+                    .upgrade()
+                    .is_some_and(|recorder| current.same_channel(&recorder))
+            });
+        let _ = writeln!(
+            log.file,
+            "recorder_retained={recorder_retained} recorder_message={recorder_message:?} retained_after_runner_exit={retained_after_runner_exit}"
+        );
+
+        assert!(
+            recorder_retained,
+            "typed event runner replaced the recorder sender"
+        );
+        assert_eq!(recorder_message, TaskManagerMessage::Signal(15));
+        assert!(
+            retained_after_runner_exit,
+            "typed event runner cleanup removed the recorder sender"
+        );
+
+        recorder.shutdown().await?;
+        timeout(Duration::from_secs(1), recorder_handler)
+            .await
+            .expect("recorder handler timeout")??;
+        assert!(senders.lock().await.is_empty());
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_recorder_stream_does_not_publish_terminal_status() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("truncated-recorder-no-terminal-publication");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &session).await?;
+
+        let senders = Arc::new(Mutex::new(HashMap::new()));
+        let (mut client, server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&senders),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store.clone(),
+            None,
+            None,
+        ));
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await?;
+        let capability = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")?;
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut client)
+        .await?;
+        client.write_all(&4_u32.to_le_bytes()).await?;
+        client.write_all(&[0_u8]).await?;
+        client.shutdown().await?;
+
+        let acknowledgement = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("malformed recorder cleanup timeout");
+        handler.await??;
+        let status = store
+            .get_session(&session_id)
+            .await?
+            .expect("session after malformed recorder stream")
+            .session
+            .status;
+        let sender_removed = !senders.lock().await.contains_key(&session_id);
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} status={status:?} sender_removed={sender_removed}"
+        );
+
+        assert!(
+            acknowledgement.is_err(),
+            "a truncated producer stream must not receive a publication acknowledgement"
+        );
+        assert_eq!(
+            status,
+            SessionStatus::Running,
+            "a truncated producer stream must not publish a terminal lifecycle state"
+        );
+        assert!(sender_removed);
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_status_persistence_failure_is_not_acknowledged() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("terminal-status-persistence-failure-no-ack");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let database_dir = tempfile::tempdir()?;
+        let database_url = format!(
+            "sqlite:{}?mode=rwc",
+            database_dir.path().join("persistence-failure.sqlite").display()
+        );
+        let db = Arc::new(Database::open(&database_url, &PoolConfig::default()).await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &session).await?;
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store.clone(),
+            None,
+            None,
+        ));
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await?;
+        let capability = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")?;
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut client)
+        .await?;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if store.get_session_events(&session_id).await?.iter().any(|event| {
+                    matches!(
+                        event,
+                        SessionEvent::Status(status)
+                            if status.status == SessionStatus::Completed
+                    )
+                }) {
+                    return anyhow::Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal event persistence timeout")?;
+
+        db.pool().close().await;
+        client.shutdown().await?;
+        let acknowledgement = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("failed-publication cleanup timeout");
+        handler.await??;
+        drop(store);
+        drop(db);
+
+        let reopened = Arc::new(Database::open(&database_url, &PoolConfig::default()).await?);
+        let reopened_store = DatabaseSessionStore::new(reopened);
+        let persisted = reopened_store
+            .get_session(&session_id)
+            .await?
+            .expect("persisted session after publication failure");
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} persisted_status={:?}",
+            persisted.session.status
+        );
+
+        assert!(
+            acknowledgement.is_err(),
+            "failed durable publication must not be acknowledged"
+        );
+        assert_eq!(persisted.session.status, SessionStatus::Running);
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_terminal_event_publishes_status_without_ack_or_duplicate_event()
+    -> anyhow::Result<()> {
+        use ssz::Encode as _;
+
+        let mut log = ExecutorFailureLog::new("legacy-terminal-event-publication");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &session).await?;
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::new(Mutex::new(HashMap::new())),
+            PromptSubscriberRegistry::new(),
+            Arc::new(crate::task_socket::TaskSocketHub::new()),
+            store.clone(),
+            None,
+            None,
+        ));
+        client.write_all(&(session_id.len() as u32).to_le_bytes()).await?;
+        client.write_all(session_id.as_bytes()).await?;
+        let terminal = SessionEvent::status(
+            SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        let payload = terminal.as_ssz_bytes();
+        client.write_all(&(payload.len() as u32).to_le_bytes()).await?;
+        client.write_all(&payload).await?;
+        client.shutdown().await?;
+
+        let reverse_result = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("legacy connection cleanup timeout");
+        handler.await??;
+        let session = store
+            .get_session(&session_id)
+            .await?
+            .expect("session after legacy terminal event");
+        let terminal_events = store
+            .get_session_events(&session_id)
+            .await?
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Status(status) if status.status == SessionStatus::Completed
+                )
+            })
+            .count();
+        let _ = writeln!(
+            log.file,
+            "reverse_result={reverse_result:?} status={:?} terminal_events={terminal_events}",
+            session.session.status
+        );
+
+        assert!(
+            matches!(reverse_result, Err(ref error) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+            "a legacy recorder must not receive an unnegotiated terminal-publication frame: {reverse_result:?}"
+        );
+        assert_eq!(session.session.status, SessionStatus::Completed);
+        assert_eq!(terminal_events, 1);
+        result_log.complete();
         Ok(())
     }
 

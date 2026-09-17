@@ -1105,7 +1105,10 @@ Nix-specific orchestration around that generic command:
   `nix-store --add-root --indirect` while realizing the package before calling
   `ah daemon activate-installed-version`.
 - The package wrapper exports `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL=nix`,
-  `AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`. `AH_BIN` keeps
+  `AH_LIB_DIR`, `AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`.
+  `AH_LIB_DIR` follows the selected runtime root so prompt, skill, and workflow
+  assets switch atomically with the executable; an operator-supplied value
+  remains authoritative. `AH_BIN` keeps
   self re-execs going through the package entry point rather than through an
   unwrapped binary path.
 - The package wrapper creates per-runner indirect GC roots for
@@ -1215,7 +1218,7 @@ Recommended layout:
 %ProgramData%\Agent Harbor\versions\<version>\ # per-machine activation
   resources\cli\ah.exe
   resources\cli\llm-api-proxy.exe
-  resources\cli\agentfs-winfsp-host.exe
+  resources\cli\agentharborfs-winfsp-host.exe
   resources\cli\ah_sandbox_interpose_shim.dll
 %ProgramData%\Agent Harbor\current.json
 <install dir>\ah.exe                           # stable launcher

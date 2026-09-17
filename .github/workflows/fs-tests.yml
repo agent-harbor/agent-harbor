@@ -10,7 +10,7 @@ on:
   # Run on PRs that target `main` it:
   pull_request:
     branches:
-      - main
+      - dev
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
@@ -28,18 +28,16 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Build AgentFS FUSE binaries
+      - name: Build AgentHarborFS FUSE binaries
         run: |
-          cargo build -p agentfs-fuse-host --features fuse
-          cargo build -p agentfs-control-cli
+          cargo build -p agentharborfs-fuse-host --features fuse
+          cargo build -p agentharborfs-control-cli
 
       - name: Run mount cycle harness
         run: just test-fuse-mount-cycle
@@ -89,12 +87,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
       - name: Build FUSE test binaries

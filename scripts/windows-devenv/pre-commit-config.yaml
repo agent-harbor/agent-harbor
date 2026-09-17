@@ -40,12 +40,38 @@ repos:
         pass_filenames: true
         files: '\.md$'
 
-      - id: verify-windows-toolchain-locks
-        name: verify Windows toolchain locks
-        entry: >-
-          bash -lc 'case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) scripts/windows-devenv/verify-toolchain-locks.sh ;;
-          *) exit 0 ;; esac'
+      - id: cargo-lock-is-locked
+        name: cargo metadata --locked (all supported targets)
+        entry: python3 scripts/hooks/check-cargo-lock.py
         language: system
+        files: ^(?:.*/)?Cargo\.(?:lock|toml)$
+        pass_filenames: false
+
+      - id: verify-cargo-lock-guard
+        name: verify the cross-platform Cargo.lock guard
+        entry: python3 -m unittest scripts.test_check_cargo_lock
+        language: system
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        pass_filenames: false
+
+      - id: verify-cargo-lock-refresher
+        name: verify both Cargo lockfiles are refreshed together
+        # See the Nix config's copy of this hook for the full rationale: the
+        # platform/ submodule is a second Cargo workspace whose lock pins the
+        # root workspace version, so both locks must be regenerated together.
+        entry: python3 -m unittest scripts.test_refresh_cargo_locks
+        language: system
+        # `refresh-cargo-locks.py` imports DEFAULT_WORKSPACES from
+        # `scripts/hooks/check-cargo-lock.py`, so editing the workspace list
+        # there silently changes what this script refreshes -- exactly the
+        # edit that most needs the coupling test re-run. Keep it in the list.
+        # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
+        # fixtures spawn their subprocesses with; weakening it would
+        # re-expose the host repository, so it belongs in this list too.
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: prettier
@@ -131,7 +157,12 @@ repos:
 
       - id: milestone-lint
         name: Lint milestone/status org files
-        entry: cargo run -q -p ah-cli --bin ah -- lint
+        # `--locked` keeps this gate from resolving the graph into Cargo.lock.
+        # The lock is cross-platform and Windows is the host most likely to
+        # normalize target-only edges, so the flag matters most here. Keep it in
+        # lockstep with the Nix config's milestone-lint hook; both are enforced
+        # by `scripts/check_rust_gates_locked.py`.
+        entry: cargo run --locked -q -p ah-cli --bin ah -- lint
         language: system
         pass_filenames: true
         files: '\.(milestones|plan|status)\.org$'

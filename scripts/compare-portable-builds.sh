@@ -77,7 +77,7 @@ done
 
 # Binaries to analyze
 CORE_BINARIES=(
-  "result-agentfs-fuse-portable/bin/agentfs-fuse"
+  "result-agentharborfs-fuse-portable/bin/agentharborfs-fuse"
   "result-ah-portable/bin/ah"
   "result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
 )
@@ -93,7 +93,7 @@ if [[ "${DO_BUILD}" == "true" ]] && [[ "${ANALYZE_ONLY}" != "true" ]]; then
   header "Building Portable Binaries (patchelf approach)"
 
   info "Building core binaries..."
-  nix build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
+  nix build .#agentharborfs-fuse-portable -o result-agentharborfs-fuse-portable
   nix build .#ah-portable -o result-ah-portable
   nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
 
@@ -105,15 +105,15 @@ if [[ "${DO_BUILD}" == "true" ]] && [[ "${ANALYZE_ONLY}" != "true" ]]; then
     info "Building musl-static ah CLI..."
     nix build .#ah-musl -o result-ah-musl
 
-    info "Building musl-static agentfs-fuse..."
-    nix build .#agentfs-fuse-musl -o result-agentfs-fuse-musl || warn "agentfs-fuse-musl build failed (fuse3 may not support static linking)"
+    info "Building musl-static agentharborfs-fuse..."
+    nix build .#agentharborfs-fuse-musl -o result-agentharborfs-fuse-musl || warn "agentharborfs-fuse-musl build failed (fuse3 may not support static linking)"
   fi
 fi
 
 # Musl binaries to analyze
 MUSL_BINARIES=(
   "result-ah-musl/bin/ah"
-  "result-agentfs-fuse-musl/bin/agentfs-fuse"
+  "result-agentharborfs-fuse-musl/bin/agentharborfs-fuse"
 )
 
 # Analysis functions

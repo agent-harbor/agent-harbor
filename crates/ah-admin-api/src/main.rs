@@ -16,6 +16,7 @@
 //! ```bash
 //! # Hosted PostgreSQL uses a separately prepared request-role login and signer.
 //! export AH_SERVING_DATABASE_URL="postgresql://ah_request:pass@localhost/agent_harbor"
+//! export AH_MAINTENANCE_DATABASE_URL="postgresql://dedicated-jit-login:pass@localhost/agent_harbor"
 //! export AH_ORG_CONTEXT_HMAC_KEY="<exact-32-byte-hex-or-base64-key>"
 //! export ADMIN_API_BEARER_TOKENS="<admin-token>"
 //! ah-admin-api --bind 0.0.0.0 --port 3001
@@ -30,11 +31,13 @@
 //! # Environment Variables
 //!
 //! - `AH_SERVING_DATABASE_URL`: Prepared request-role PostgreSQL URL
+//! - `AH_MAINTENANCE_DATABASE_URL`: Distinct non-owner maintenance/JIT URL used
+//!   only when hosted portal API-key authentication is enabled
 //! - `AH_ORG_CONTEXT_HMAC_KEY`: Exact 32-byte hex/base64 org-context key
 //! - `AH_SECURITY_SCHEMA`: Prepared platform security schema (default: `ah_security`)
 //! - `ADMIN_API_BEARER_TOKENS`: Comma-separated admin bearer token(s)
 //! - `PORTAL_API_SESSION_TOKENS`: Comma-separated `token=org_id` portal sessions
-//! - `PORTAL_API_ACCEPT_API_KEYS`: Local compatibility mode only
+//! - `PORTAL_API_ACCEPT_API_KEYS`: Enable API-key portal authentication
 //! - `BIND_ADDRESS`: Address to bind to (default: 127.0.0.1)
 //! - `PORT`: Port to listen on (default: 3001)
 //! - `RUST_LOG`: Log level (default: info)
@@ -43,32 +46,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ah_admin_api::{
-    AdminApiState, AdminAuthConfig, PORT_ANNOUNCEMENT_PREFIX, PortalAuthConfig,
-    create_admin_router_with_auth, create_portal_router_with_auth,
+    AdminApiState, AdminAuthConfig, HostedApiKeyCredentialResolver, PORT_ANNOUNCEMENT_PREFIX,
+    PortalAuthConfig, create_admin_router_with_auth, create_portal_router_with_auth,
 };
-use ah_local_db::{Database, PoolConfig, TenantTransactionContext};
+use ah_local_db::{Database, PoolConfig};
+use ah_platform_api::schema::PgNames;
 use ah_platform_api::security::OrgContextSigner;
-use async_trait::async_trait;
 use base64::Engine as _;
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
-
-#[derive(Debug)]
-struct PlatformTenantTransactionContext {
-    signer: OrgContextSigner,
-}
-
-#[async_trait]
-impl TenantTransactionContext for PlatformTenantTransactionContext {
-    async fn establish(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        org_id: &str,
-    ) -> Result<(), sqlx::Error> {
-        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
-    }
-}
 
 fn decode_org_context_signer(raw: &str) -> anyhow::Result<OrgContextSigner> {
     let raw = raw.trim();
@@ -89,8 +76,8 @@ fn decode_org_context_signer(raw: &str) -> anyhow::Result<OrgContextSigner> {
 /// REST API for administering multi-tenant Agent Harbor deployments.
 /// Provides endpoints for tenant management, quotas, API keys, usage stats,
 /// and audit logs.
-// Deliberately do not derive `Debug`: this structure owns the serving DSN,
-// HMAC key, bearer tokens, and portal sessions.
+// Deliberately do not derive `Debug`: this structure owns both database DSNs,
+// the HMAC key, bearer tokens, and portal sessions.
 #[derive(Parser)]
 #[command(name = "ah-admin-api")]
 #[command(author, version, about, long_about = None)]
@@ -111,6 +98,11 @@ struct Args {
     /// - SQLite: sqlite:./admin.db
     #[arg(long, env = "AH_SERVING_DATABASE_URL")]
     database_url: String,
+
+    /// Dedicated non-owner maintenance/JIT PostgreSQL URL used only for the
+    /// narrow hosted pre-org API-key SELECT.
+    #[arg(long, env = "AH_MAINTENANCE_DATABASE_URL")]
+    maintenance_database_url: Option<String>,
 
     /// Maximum database connections in pool
     #[arg(long, env = "DB_MAX_CONNECTIONS", default_value = "10")]
@@ -163,6 +155,13 @@ async fn main() -> anyhow::Result<()> {
     // Parse command-line arguments
     let args = Args::parse();
 
+    // Validate every fallible non-database input before retaining either
+    // restricted pool. Startup failures after this point explicitly close all
+    // pools they own.
+    let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens.clone())?;
+    let portal_auth = portal_auth_config(&args)?;
+    let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
+
     info!(
         bind = %args.bind,
         port = %args.port,
@@ -176,42 +175,56 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    info!(database_url = %mask_password(&args.database_url), "Connecting to database");
+    info!(database_url = %redact_database_url(&args.database_url), "Connecting to database");
     let postgres =
         args.database_url.starts_with("postgres:") || args.database_url.starts_with("postgresql:");
     let state = if postgres {
+        let mut names = PgNames::production();
+        names.sec_schema = args.security_schema.clone();
         let signer = args.org_context_hmac_key.as_deref().ok_or_else(|| {
             anyhow::anyhow!("PostgreSQL admin serving requires AH_ORG_CONTEXT_HMAC_KEY")
         })?;
         let signer = decode_org_context_signer(signer)?
-            .with_security_schema(&args.security_schema)
+            .with_security_schema(&names.sec_schema)
             .map_err(|error| anyhow::anyhow!("invalid AH_SECURITY_SCHEMA: {error}"))?;
-        if args.portal_accept_api_keys {
-            anyhow::bail!(
-                "PORTAL_API_ACCEPT_API_KEYS is unavailable on the restricted request role; use authenticated portal sessions"
-            );
-        }
-        let db = Database::connect_existing_postgres(&args.database_url, &pool_config)
-            .await?
-            .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+        let db = Database::connect_existing_postgres(&args.database_url, &pool_config).await?;
         info!("Connected to prepared PostgreSQL catalog without running migrations");
-        Arc::new(AdminApiState::for_database(db))
+        let state = AdminApiState::for_database(db, signer, names.clone()).await?;
+        let state = if args.portal_accept_api_keys {
+            let Some(maintenance_url) = args.maintenance_database_url.as_deref() else {
+                state.close().await;
+                anyhow::bail!(
+                    "hosted PORTAL_API_ACCEPT_API_KEYS requires AH_MAINTENANCE_DATABASE_URL"
+                );
+            };
+            let resolver =
+                match HostedApiKeyCredentialResolver::connect(maintenance_url, names.clone()).await
+                {
+                    Ok(resolver) => resolver,
+                    Err(error) => {
+                        state.close().await;
+                        return Err(error.into());
+                    }
+                };
+            state.with_api_key_credential_resolver(resolver, &names).await?
+        } else {
+            state
+        };
+        Arc::new(state)
     } else {
         let db = Database::open(&args.database_url, &pool_config).await?;
         info!("Database connection established for explicit local compatibility mode");
-        Arc::new(AdminApiState::new(db))
+        Arc::new(AdminApiState::new(db)?)
     };
-    let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens.clone())?;
-
     // Build the router
     let mut app = create_admin_router_with_auth(state.clone(), auth_config);
 
     // Mount the tenant portal only when portal credentials are configured.
     // Leaving it unmounted (rather than mounted-but-deny-all) means a
     // deployment that has not opted in does not expose the surface at all.
-    if let Some(portal_auth) = portal_auth_config(&args)? {
+    if let Some(portal_auth) = portal_auth {
         info!("Mounting tenant self-service portal at /portal");
-        app = app.merge(create_portal_router_with_auth(state, portal_auth));
+        app = app.merge(create_portal_router_with_auth(state.clone(), portal_auth));
     }
 
     // Add health check endpoints at root level
@@ -226,9 +239,20 @@ async fn main() -> anyhow::Result<()> {
     // worktree already has on a fixed port. The *bound* address is read back
     // from the listener and announced on stdout so the spawning harness can
     // discover it (see `PORT_ANNOUNCEMENT_PREFIX`).
-    let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
-    let listener = TcpListener::bind(addr).await?;
-    let bound = listener.local_addr()?;
+    let listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            state.close().await;
+            return Err(error.into());
+        }
+    };
+    let bound = match listener.local_addr() {
+        Ok(bound) => bound,
+        Err(error) => {
+            state.close().await;
+            return Err(error.into());
+        }
+    };
 
     // Machine-parseable announcement on stdout, flushed immediately so a
     // harness reading the log does not wait on buffering.
@@ -245,7 +269,9 @@ async fn main() -> anyhow::Result<()> {
         "Server listening"
     );
 
-    axum::serve(listener, app).await?;
+    let serve_result = axum::serve(listener, app).await;
+    state.close().await;
+    serve_result?;
 
     Ok(())
 }
@@ -293,33 +319,12 @@ async fn ready_check() -> &'static str {
     "ok"
 }
 
-/// Mask password in database URL for logging
-fn mask_password(url: &str) -> String {
-    // Handle PostgreSQL/Postgres URLs: protocol://user:password@host/db
-    // Find the protocol separator
-    let Some(protocol_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let credentials_start = protocol_end + 3;
-
-    // Find the @ that separates credentials from host (use rfind in case password contains @)
-    let Some(at_pos) = url.rfind('@') else {
-        return url.to_string();
-    };
-
-    // The credentials section is between :// and @
-    let credentials = &url[credentials_start..at_pos];
-
-    // Find the colon that separates username from password
-    let Some(colon_pos) = credentials.find(':') else {
-        return url.to_string();
-    };
-
-    let username = &credentials[..colon_pos];
-    let prefix = &url[..credentials_start];
-    let suffix = &url[at_pos..];
-
-    format!("{}{}:***{}", prefix, username, suffix)
+/// Redact a database URL completely before it reaches a diagnostic surface.
+///
+/// Host, database, username, and query parameters can all reveal deployment
+/// topology or credential metadata, so password-only masking is insufficient.
+fn redact_database_url(_url: &str) -> &'static str {
+    "[REDACTED]"
 }
 
 #[cfg(test)]
@@ -327,16 +332,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_mask_password() {
+    fn database_url_redaction_hides_the_complete_dsn() {
         assert_eq!(
-            mask_password("postgresql://user:secret@localhost/db"),
-            "postgresql://user:***@localhost/db"
+            redact_database_url("postgresql://user:secret@localhost/db?sslmode=require"),
+            "[REDACTED]"
         );
         assert_eq!(
-            mask_password("postgres://admin:p@ssw0rd@host:5432/mydb"),
-            "postgres://admin:***@host:5432/mydb"
+            redact_database_url("postgres://admin:p@ssw0rd@host:5432/mydb"),
+            "[REDACTED]"
         );
-        // SQLite URLs should pass through unchanged
-        assert_eq!(mask_password("sqlite:./test.db"), "sqlite:./test.db");
+        assert_eq!(redact_database_url("sqlite:./private.db"), "[REDACTED]");
+    }
+
+    #[test]
+    fn hosted_maintenance_url_is_parsed_as_a_distinct_secret() {
+        let args = Args::try_parse_from([
+            "ah-admin-api",
+            "--database-url",
+            "postgresql://request:request-secret@database/agent_harbor",
+            "--maintenance-database-url",
+            "postgresql://maintenance:maintenance-secret@database/agent_harbor",
+        ])
+        .expect("parse disjoint hosted database URLs");
+        assert_eq!(
+            args.maintenance_database_url.as_deref(),
+            Some("postgresql://maintenance:maintenance-secret@database/agent_harbor")
+        );
+        assert_ne!(
+            args.maintenance_database_url.as_deref(),
+            Some(args.database_url.as_str())
+        );
+        assert_eq!(
+            redact_database_url(args.maintenance_database_url.as_deref().unwrap()),
+            "[REDACTED]"
+        );
     }
 }

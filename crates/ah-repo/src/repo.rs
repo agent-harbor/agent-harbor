@@ -798,9 +798,14 @@ impl VcsRepo {
     // Private helper methods
 
     fn find_repo_root<P: AsRef<Path>>(start_path: P) -> VcsResult<PathBuf> {
-        let mut current_dir = start_path
-            .as_ref()
-            .canonicalize()
+        // `dunce::canonicalize`, NOT `Path::canonicalize`. This root is the
+        // repository IDENTITY: callers key starting-point records, repository
+        // catalogs and session paths on `root().display()`. On Windows the std
+        // call returns the `\\?\C:\...` verbatim form, which nothing else in
+        // the tree produces — so a record written from a plain path
+        // (`repo_dir.display()`) could never be found by a lookup that went
+        // through here. Identical to the std call off Windows.
+        let mut current_dir = dunce::canonicalize(start_path.as_ref())
             .map_err(|_| VcsError::RepositoryNotFound(start_path.as_ref().display().to_string()))?;
 
         // If the start path is a file, get its parent directory

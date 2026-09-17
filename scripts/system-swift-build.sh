@@ -28,7 +28,7 @@
 # SDKROOT UNSET, and reject any /nix/store answer as a belt-and-braces guard.
 #
 # This logic originated inline in
-# adapters/macos/xcode/AgentFSKitExtension/build.sh, which had it right while the
+# adapters/macos/xcode/AgentHarborFSKitExtension/build.sh, which had it right while the
 # `build-fskit-test-host*` just recipes called a bare `swift build` and failed.
 # Keep it in ONE place so the two cannot drift apart again.
 #
@@ -52,10 +52,15 @@ fi
 PACKAGE_DIR="$1"
 shift
 
-SYSTEM_DEVELOPER_DIR="$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcode-select -p 2>/dev/null || true)"
-case "$SYSTEM_DEVELOPER_DIR" in
-"" | /nix/store/*) SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools" ;;
-esac
+# The resolution itself (including the xcode-select/$DEVELOPER_DIR trap above)
+# lives in scripts/lib/system-xcode.sh, so this script and dev-bin/xcodebuild —
+# which needs the stricter "a developer dir that really has xcodebuild" variant
+# of the same question — cannot drift apart.
+# shellcheck source=lib/system-xcode.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/system-xcode.sh"
+
+SYSTEM_DEVELOPER_DIR="$(ah_system_developer_dir || true)"
+[ -n "$SYSTEM_DEVELOPER_DIR" ] || SYSTEM_DEVELOPER_DIR="/Library/Developer/CommandLineTools"
 
 SYSTEM_SDKROOT="$(env -u DEVELOPER_DIR -u SDKROOT DEVELOPER_DIR="$SYSTEM_DEVELOPER_DIR" \
   /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"

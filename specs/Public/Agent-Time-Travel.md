@@ -6,7 +6,7 @@ Agent Time-Travel lets a user review an agent's coding session and jump back to 
 
 ### Implementation Phasing
 
-The initial implementation will focus on supporting regular FsSnapshot on copy-on-write (CoW) Linux filesystems (such as ZFS and Btrfs), using a session recorder based on Claude Code hooks. An end-to-end prototype will be developed for the entire Agent Time-Travel system, including session recording, timeline navigation, and snapshot/seek/branch operations, to validate the core workflow and user experience. Once this prototype is functional, we will incrementally add support for additional recording and snapshotting mechanisms, including AgentFS (FSKit/WinFsp) on macOS/Windows and Git-based snapshots as a universal fallback.
+The initial implementation will focus on supporting regular FsSnapshot on copy-on-write (CoW) Linux filesystems (such as ZFS and Btrfs), using a session recorder based on Claude Code hooks. An end-to-end prototype will be developed for the entire Agent Time-Travel system, including session recording, timeline navigation, and snapshot/seek/branch operations, to validate the core workflow and user experience. Once this prototype is functional, we will incrementally add support for additional recording and snapshotting mechanisms, including AgentHarborFS (FSKit/WinFsp) on macOS/Windows and Git-based snapshots as a universal fallback.
 
 First targeted agent: Claude Code. We will leverage its hook system (see [Claude-Code-Hooks.md](3rd-Party-Agents/Claude-Code-Hooks.md) and [Claude-Code.md](3rd-Party-Agents/Claude-Code.md)) to emit `SessionMoment`s at tool boundaries (e.g., `PostToolUse`) and to capture transcript paths for resume/trim flows.
 
@@ -19,7 +19,7 @@ Testability strategy from day one:
 
 - Enable scrubbing through an agent session with exact visual terminal playback and consistent filesystem state.
 - Allow the user to pause at any moment, inspect the workspace at that time, and create a new SessionBranch with an injected instruction.
-- Provide first-class support for ZFS/Btrfs and AgentFS where available; offer a robust Git-based fallback on platforms/filesystems without CoW support.
+- Provide first-class support for ZFS/Btrfs and AgentHarborFS where available; offer a robust Git-based fallback on platforms/filesystems without CoW support.
 - Expose a consistent API and UX across WebUI, TUI, and CLI.
 
 ### Non-Goals
@@ -41,7 +41,7 @@ Testability strategy from day one:
 
 - **Recorder**: Captures terminal output using ah-agent-record (see ah-agent-record.md); emits SessionMoments at logical boundaries (e.g., per-command). The initial prototype will use a recorder based on Claude Code and Codex CLI hooks.
 - **FsSnapshot Manager**: Creates and tracks filesystem snapshots; maintains mapping {moment → snapshotId}.
-- **Snapshot Provider Abstraction**: Chooses provider per host (ZFS → Btrfs → AgentFS → Git). AgentFS provides cow‑overlay (path‑stable CoW) isolation on macOS/Windows. See Provider Matrix below.
+- **Snapshot Provider Abstraction**: Chooses provider per host (ZFS → Btrfs → AgentHarborFS → Git). AgentHarborFS provides cow‑overlay (path‑stable CoW) isolation on macOS/Windows. See Provider Matrix below.
 - **SessionTimeline Service (REST)**: Lists FsSnapshots/SessionMoments, seeks, and creates SessionBranches; streams session recording events via SSE.
 - **Players (WebUI/TUI)**: Embed the session recording; render streaming SessionRecordings in real-time and allows seeking to arbitrary SessionFrames; orchestrate SessionBranch actions.
 - **Workspace Manager**: Mounts read-only snapshots for inspection and prepares writable clones/upper layers for SessionBranches.
@@ -66,12 +66,12 @@ Testability strategy from day one:
     - Btrfs: subvolume snapshots (constant-time), cheap writable snapshots for SessionBranching.
     - Git fallback: capture shadow commits with a temporary index (include untracked optional); materialize branches via `git worktree` when isolation is desired.
     - Copy fallback: Present in early versions of AH, but now removed. Please clean up references to it if noticed in the code or the specs.
-    - AgentFS (FSKit, WinFsp): Provide a user-space filesystem with native snapshots/branches for inspection and SessionBranching, with per-process cow-overlay (path-stable CoW) mounts.
+    - AgentHarborFS (FSKit, WinFsp): Provide a user-space filesystem with native snapshots/branches for inspection and SessionBranching, with per-process cow-overlay (path-stable CoW) mounts.
 - **SessionBranch Semantics**:
-  - Writable clones are native on ZFS/Btrfs. On macOS and Windows, SessionBranching is implemented via AgentFS (FSKit/WinFsp) rather than native OS snapshots.
+  - Writable clones are native on ZFS/Btrfs. On macOS and Windows, SessionBranching is implemented via AgentHarborFS (FSKit/WinFsp) rather than native OS snapshots.
   - SessionBranches are isolated workspaces; original session remains immutable.
 
-### AgentFS on macOS and Windows
+### AgentHarborFS on macOS and Windows
 
 - macOS (FSKit): Ship an FSKit filesystem extension implementing a copy‑on‑write overlay over the host filesystem. For each task, mount a per‑task overlay root and `chroot` the agent process into it to preserve original project path layout while writing to the CoW upper. This preserves build and config paths and enables efficient incremental builds.
 - Windows (WinFsp): Ship a WinFsp filesystem implementing the same CoW overlay. Mount per‑task at a stable path and map that path to a per‑process drive letter (e.g., `S:`) using per‑process device maps so the agent sees the original project path under `S:`. This provides a chroot‑like illusion on Windows.
@@ -121,7 +121,7 @@ Synchronization between terminal time and agent state:
 Launch semantics for the new SessionBranch:
 
 - Workspace: Writable clone/branch/worktree per provider semantics; original session remains immutable unless working-copy=in-place.
-- Process isolation: The agent process is launched bound to the SessionBranch workspace view (Linux: chroot/container; macOS: AgentFS FSKit; Windows: AgentFS WinFsp) as specified in AgentFS docs.
+- Process isolation: The agent process is launched bound to the SessionBranch workspace view (Linux: chroot/container; macOS: AgentHarborFS FSKit; Windows: AgentHarborFS WinFsp) as specified in AgentHarborFS docs.
 - Message injection: The REST/TUI/WebUI afford a text box for the injected message. The runner translates this into agent‑specific CLI/IPC arguments.
 
 Safety and validation:
@@ -164,7 +164,7 @@ Phase 3 — Checkpoint agent integration
 
 Phase 4 — Cross‑platform workspace binding
 
-- macOS FSKit and Windows WinFsp SessionBranch mounting aligned with AgentFS CLI. Ensure agent processes are contained within the branch view.
+- macOS FSKit and Windows WinFsp SessionBranch mounting aligned with AgentHarborFS CLI. Ensure agent processes are contained within the branch view.
 - Tests: smoke tests for resume/replay inside FSKit/WinFsp mounts; verify isolation and permissions.
 
 Phase 5 — REST/TUI/WebUI integration polish
@@ -272,5 +272,5 @@ See the `ah agent fs` [commands](./CLI.md).
 ### Open Issues and Future Work
 
 - eBPF PTY and FS hooks for automatic, runner‑independent capture.
-- FSKit/AgentFS backend maturation on macOS for robust SessionBranching without kexts.
+- FSKit/AgentHarborFS backend maturation on macOS for robust SessionBranching without kexts.
 - Windows containers integration to provide stronger per‑session isolation when SessionBranching.

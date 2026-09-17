@@ -8,7 +8,7 @@
 //! Linux/macOS host. By default it runs in **in-place mode, no sandbox**: the
 //! agent's forwarded file ops and the remotely-launched commands act directly on
 //! the remote's real filesystem under `--workdir` (SSH-Remote-Sessions §1.1,
-//! §1.3). The `--agentfs` knob selects the AgentFS overlay backend; `--sandbox
+//! §1.3). The `--agentharborfs` knob selects the AgentHarborFS overlay backend; `--sandbox
 //! <profile>` selects the sandboxed backend (overlay + a platform profile).
 //!
 //! `ah winrm user@host` is the Windows/WinRM sibling. It shares this command's
@@ -72,7 +72,7 @@ pub struct SshArgs {
     #[arg(long = "daemon-sha256", value_name = "HEX")]
     pub daemon_sha256: Option<String>,
 
-    /// Server-backend mode knobs (`--agentfs` / `--sandbox <profile>`). Off by
+    /// Server-backend mode knobs (`--agentharborfs` / `--sandbox <profile>`). Off by
     /// default (in-place, no sandbox).
     #[command(flatten)]
     pub mode: RemoteModeArgs,
@@ -97,7 +97,7 @@ pub struct SshArgs {
     /// Starting point mode or ID for workspace provisioning.
     ///
     /// Remote in-place mode uses the existing remote workdir and rejects this
-    /// managed selector. Remote AgentFS/sandbox selectors are parsed but
+    /// managed selector. Remote AgentHarborFS/sandbox selectors are parsed but
     /// explicitly deferred until remote provider support is wired.
     #[arg(long = "starting-point", value_name = "MODE|ID")]
     pub starting_point: Option<StartingPointMode>,
@@ -105,7 +105,7 @@ pub struct SshArgs {
     /// Launch from a specific filesystem snapshot ID.
     ///
     /// This is parsed for parity with `ah task`, but remote in-place mode
-    /// rejects it and remote AgentFS/sandbox mode returns a typed deferred error
+    /// rejects it and remote AgentHarborFS/sandbox mode returns a typed deferred error
     /// until remote provider support is wired.
     #[arg(
         long = "from-snapshot",
@@ -137,7 +137,7 @@ impl SshArgs {
             daemon_url: self.daemon_url.clone(),
             daemon_sha256: self.daemon_sha256.clone(),
             mode: RemoteModeArgs {
-                agentfs: self.mode.agentfs,
+                agentharborfs: self.mode.agentharborfs,
                 sandbox: self.mode.sandbox.clone(),
             },
             transport,

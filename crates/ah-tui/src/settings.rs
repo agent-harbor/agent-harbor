@@ -2312,7 +2312,7 @@ pub struct Settings {
     pub agent_working_copy_mode: Option<String>,
 
     /// Default filesystem snapshots provider for agent execution
-    pub agent_fs_snapshots_provider: Option<String>,
+    pub agent_harbor_fs_snapshots_provider: Option<String>,
 
     /// Default TUI style for agent execution (e.g. "animated", "basic")
     pub agent_tui_style: Option<String>,
@@ -2389,7 +2389,7 @@ impl Default for Settings {
             mcp_config_path: None,
             agent_sandbox_profile: None,
             agent_working_copy_mode: None,
-            agent_fs_snapshots_provider: None,
+            agent_harbor_fs_snapshots_provider: None,
             agent_tui_style: None,
             agent_output_format: None,
             agent_allow_network: None,
@@ -2517,7 +2517,7 @@ impl Settings {
                     settings.agent_working_copy_mode = Some(v.to_string());
                 }
                 if let Some(v) = agent_obj.get("fs-snapshots-provider").and_then(|v| v.as_str()) {
-                    settings.agent_fs_snapshots_provider = Some(v.to_string());
+                    settings.agent_harbor_fs_snapshots_provider = Some(v.to_string());
                 }
                 if let Some(v) = agent_obj.get("tui-style").and_then(|v| v.as_str()) {
                     settings.agent_tui_style = Some(v.to_string());

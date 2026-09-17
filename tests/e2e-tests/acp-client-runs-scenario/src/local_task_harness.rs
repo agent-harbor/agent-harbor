@@ -35,10 +35,12 @@ use crate::test_harness::{TestEvent, TestHarness, TestState};
 use crate::workspace_binaries;
 use agent_client_protocol::StopReason;
 use ah_core::local_task_manager::GenericLocalTaskManager;
-use ah_core::task_manager::{StartingPoint, TaskLaunchParams, TaskLaunchResult, TaskManager};
+use ah_core::task_manager::{
+    StartingPoint, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+};
 use ah_core::{AgentExecutionConfig, WorkingCopyMode};
 use ah_domain_types::{
-    AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
+    AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild, TaskState,
 };
 use ah_mux_core::SplitMode;
 use ah_scenario_format::Scenario;
@@ -177,7 +179,7 @@ pub struct LocalTaskHarness {
     idle_timeout: Duration,
 
     /// LocalTaskManager instance (created when needed)
-    task_manager: Option<GenericLocalTaskManager>,
+    task_manager: Option<std::sync::Arc<GenericLocalTaskManager>>,
 
     /// MockMultiplexer kept alive for the harness lifetime so its `Drop`
     /// impl doesn't kill the spawned agent process between launch and the
@@ -196,6 +198,11 @@ pub struct LocalTaskHarness {
 
     /// Session ID from launched task
     session_id: Option<String>,
+
+    /// Optional externally assigned session identity. Cross-surface E2E tests
+    /// use the REST session id so HTTP moderation and the production local
+    /// launcher registry address the same ACP consumer.
+    requested_session_id: Option<String>,
 
     /// Accumulated events from all prompts
     all_events: Vec<TestEvent>,
@@ -234,6 +241,11 @@ pub struct LocalTaskHarness {
     /// explicit cleanup. Retaining them lets tests prove cleanup was
     /// non-vacuous without assuming an out-of-process daemon is required.
     terminated_owned_process_ids: Vec<u32>,
+
+    /// Terminal status observed after explicit orderly cancellation. This is
+    /// retained for teardown regressions; `Drop` cannot await the cancellation
+    /// protocol and therefore does not populate it.
+    cleanup_terminal_state: Option<TaskState>,
 }
 
 impl LocalTaskHarness {
@@ -266,6 +278,7 @@ impl LocalTaskHarness {
             multiplexer: None,
             event_rx: None,
             session_id: None,
+            requested_session_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
             original_test_home: None,
@@ -278,7 +291,26 @@ impl LocalTaskHarness {
             original_socket_dir: None,
             test_daemon: None,
             terminated_owned_process_ids: Vec::new(),
+            cleanup_terminal_state: None,
         }
+    }
+
+    /// Assign the session identity before launch.
+    pub fn with_session_id(mut self, session_id: String) -> Self {
+        self.requested_session_id = Some(session_id);
+        self
+    }
+
+    /// Launch the production local task/ACP stack without injecting an
+    /// additional follow-up prompt.
+    pub async fn launch(&mut self) -> Result<()> {
+        self.ensure_task_launched().await
+    }
+
+    /// Handle used by cross-surface tests to route HTTP delivery into the same
+    /// production structured-prompt registry.
+    pub fn task_manager_handle(&self) -> Option<std::sync::Arc<GenericLocalTaskManager>> {
+        self.task_manager.clone()
     }
 
     fn remember_env_slot(slot: &mut Option<Option<OsString>>, key: &str) {
@@ -404,14 +436,16 @@ impl LocalTaskHarness {
         let pool_config = local_task_harness_pool_config();
 
         // Create LocalTaskManager so we can measure setup time separately from launch.
-        let task_manager = GenericLocalTaskManager::new_with_db_path_and_pool_config(
-            config,
-            None,
-            &db_url,
-            &pool_config,
-        )
-        .await
-        .context("Failed to create LocalTaskManager")?;
+        let task_manager = std::sync::Arc::new(
+            GenericLocalTaskManager::new_with_db_path_and_pool_config(
+                config,
+                None,
+                &db_url,
+                &pool_config,
+            )
+            .await
+            .context("Failed to create LocalTaskManager")?,
+        );
         info!(
             elapsed_ms = launch_start.elapsed().as_millis(),
             "LocalTaskManager created"
@@ -457,7 +491,10 @@ impl LocalTaskHarness {
         };
 
         // Build TaskLaunchParams
-        let task_id = format!("test-{}", uuid::Uuid::new_v4());
+        let task_id = self
+            .requested_session_id
+            .clone()
+            .unwrap_or_else(|| format!("test-{}", uuid::Uuid::new_v4()));
 
         // Use the builder pattern - note that models() is a private builder method
         // We need to use the public setters available through the builder
@@ -488,7 +525,7 @@ impl LocalTaskHarness {
         info!("Launching task with ID: {}", task_id);
 
         // Launch the task and capture timing to highlight slow agent startup.
-        let result = session_launcher.launch_via_task_manager(&task_manager, params).await;
+        let result = session_launcher.launch_via_task_manager(task_manager.as_ref(), params).await;
 
         match result {
             TaskLaunchResult::Success {
@@ -837,6 +874,90 @@ impl LocalTaskHarness {
         &self.terminated_owned_process_ids
     }
 
+    /// Terminal state observed by the latest explicit [`Self::cleanup`].
+    pub fn cleanup_terminal_state(&self) -> Option<TaskState> {
+        self.cleanup_terminal_state
+    }
+
+    async fn request_orderly_shutdown(&mut self) -> Result<()> {
+        let (Some(task_manager), Some(session_id)) =
+            (self.task_manager.clone(), self.session_id.clone())
+        else {
+            return Ok(());
+        };
+        let mut status = task_manager.task_status_watcher(&session_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "launched session {session_id} has no status watcher during explicit cleanup"
+            )
+        })?;
+        let observed = *status.borrow();
+        if matches!(
+            observed,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+        ) {
+            self.cleanup_terminal_state = Some(observed);
+            if observed == TaskState::Failed {
+                anyhow::bail!("session {session_id} failed before explicit cleanup");
+            }
+            return Ok(());
+        }
+
+        match task_manager.clear_task(&session_id).await {
+            TaskStopResult::Success => {}
+            TaskStopResult::Failure { error } => {
+                let current = *status.borrow_and_update();
+                self.cleanup_terminal_state = matches!(
+                    current,
+                    TaskState::Completed
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Merged
+                )
+                .then_some(current);
+                if current == TaskState::Failed {
+                    anyhow::bail!(
+                        "session {session_id} failed while explicit cleanup could not signal it: {error}"
+                    );
+                }
+                if self.cleanup_terminal_state.is_some() {
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "failed to request orderly cleanup for session {session_id}: {error}"
+                );
+            }
+        }
+
+        let terminal = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let current = *status.borrow_and_update();
+                if matches!(
+                    current,
+                    TaskState::Completed
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Merged
+                ) {
+                    return Ok::<TaskState, anyhow::Error>(current);
+                }
+                status.changed().await.map_err(|_| {
+                    anyhow::anyhow!(
+                        "status channel for session {session_id} closed before terminal cleanup"
+                    )
+                })?;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("session {session_id} did not terminate within the cleanup deadline")
+        })??;
+        self.cleanup_terminal_state = Some(terminal);
+        if terminal == TaskState::Failed {
+            anyhow::bail!("session {session_id} reported a genuine failure during cleanup");
+        }
+        Ok(())
+    }
+
     fn restore_environment(&mut self) {
         Self::restore_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
         Self::restore_env_slot(&mut self.original_ah_home, "AH_HOME");
@@ -955,8 +1076,23 @@ impl TestHarness for LocalTaskHarness {
 
     async fn cleanup(&mut self) -> Result<()> {
         info!("LocalTaskHarness: cleanup");
-        self.terminated_owned_process_ids = self.teardown_owned_resources()?;
-        Ok(())
+        self.cleanup_terminal_state = None;
+        let shutdown_result = self.request_orderly_shutdown().await;
+        let teardown_result = self.teardown_owned_resources();
+        match (shutdown_result, teardown_result) {
+            (Ok(()), Ok(processes)) => {
+                self.terminated_owned_process_ids = processes;
+                Ok(())
+            }
+            (Err(shutdown_error), Ok(processes)) => {
+                self.terminated_owned_process_ids = processes;
+                Err(shutdown_error)
+            }
+            (Ok(()), Err(teardown_error)) => Err(teardown_error),
+            (Err(shutdown_error), Err(teardown_error)) => Err(anyhow::anyhow!(
+                "orderly shutdown failed: {shutdown_error:#}; resource teardown failed: {teardown_error:#}"
+            )),
+        }
     }
 }
 
@@ -966,6 +1102,7 @@ pub struct LocalTaskHarnessBuilder {
     working_dir: Option<PathBuf>,
     timeout: Duration,
     idle_timeout: Duration,
+    session_id: Option<String>,
 }
 
 impl LocalTaskHarnessBuilder {
@@ -976,6 +1113,7 @@ impl LocalTaskHarnessBuilder {
             working_dir: None,
             timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(2),
+            session_id: None,
         }
     }
 
@@ -997,6 +1135,12 @@ impl LocalTaskHarnessBuilder {
         self
     }
 
+    /// Reuse an externally created session id for cross-surface E2E coverage.
+    pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
     /// Build the harness
     pub async fn build(self) -> Result<LocalTaskHarness> {
         // Load scenario
@@ -1015,13 +1159,17 @@ impl LocalTaskHarnessBuilder {
             )
         })?;
 
-        Ok(LocalTaskHarness::new(
+        let harness = LocalTaskHarness::new(
             scenario,
             self.scenario_path,
             working_dir,
             self.timeout,
             self.idle_timeout,
-        ))
+        );
+        Ok(match self.session_id {
+            Some(session_id) => harness.with_session_id(session_id),
+            None => harness,
+        })
     }
 }
 

@@ -20,8 +20,8 @@
 //!   agent-harbor checkout — initialising VCS on the `dev` branch and starting a
 //!   whole-worktree snapshot — instead of against its isolated temp workspace
 //!   (see `bc9492dc3`).
-//! * **The AgentFS interpose shim** seeds its logical cwd from `PWD` on both
-//!   platforms (`agentfs_interpose_shim::unix::DirfdMapping::new` for `AT_FDCWD`,
+//! * **The AgentHarborFS interpose shim** seeds its logical cwd from `PWD` on both
+//!   platforms (`agentharborfs_interpose_shim::unix::DirfdMapping::new` for `AT_FDCWD`,
 //!   and `windows::process_hooks::logical_current_directory_from_pwd`), so a
 //!   stale `PWD` mis-bases every relative path the shim rewrites.
 //!

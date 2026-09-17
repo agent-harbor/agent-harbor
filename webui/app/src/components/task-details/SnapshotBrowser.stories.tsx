@@ -4,7 +4,7 @@
  *
  * Storybook stories for SnapshotBrowser.
  *
- * Demonstrates the AgentFS snapshot browser with various states.
+ * Demonstrates the AgentHarborFS snapshot browser with various states.
  *
  * Stories: Default, ZfsProvider, NoBranches, Empty, LargeHistory
  */
@@ -20,8 +20,8 @@ import { SnapshotBrowser } from './SnapshotBrowser';
 const GB = 1024 * 1024 * 1024;
 const MB = 1024 * 1024;
 
-const agentfsProvider: FsProviderStatus = {
-  provider: 'agentfs',
+const agentharborfsProvider: FsProviderStatus = {
+  provider: 'agentharborfs',
   available: true,
   mountPoint: '/workspace',
   totalSpace: 200 * GB,
@@ -45,7 +45,7 @@ const defaultSnapshots: FsSnapshot[] = [
     id: 'snap-1',
     sessionId: 'session-1',
     label: 'Initial clone',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 45 * 60 * 1000).toISOString(),
     size: 120 * MB,
     isBranchPoint: false,
@@ -54,7 +54,7 @@ const defaultSnapshots: FsSnapshot[] = [
     id: 'snap-2',
     sessionId: 'session-1',
     label: 'After dependency install',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 40 * 60 * 1000).toISOString(),
     size: 340 * MB,
     isBranchPoint: true,
@@ -64,7 +64,7 @@ const defaultSnapshots: FsSnapshot[] = [
     id: 'snap-3',
     sessionId: 'session-1',
     label: 'Auth module created',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 30 * 60 * 1000).toISOString(),
     size: 18 * MB,
     isBranchPoint: false,
@@ -74,7 +74,7 @@ const defaultSnapshots: FsSnapshot[] = [
     id: 'snap-4',
     sessionId: 'session-1',
     label: 'Tests added',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 20 * 60 * 1000).toISOString(),
     size: 12 * MB,
     isBranchPoint: false,
@@ -84,7 +84,7 @@ const defaultSnapshots: FsSnapshot[] = [
     id: 'snap-5',
     sessionId: 'session-1',
     label: 'Refactor complete',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 10 * 60 * 1000).toISOString(),
     size: 8 * MB,
     isBranchPoint: false,
@@ -94,7 +94,7 @@ const defaultSnapshots: FsSnapshot[] = [
     id: 'snap-6',
     sessionId: 'session-1',
     label: 'Pre-merge cleanup',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 2 * 60 * 1000).toISOString(),
     size: 4 * MB,
     isBranchPoint: false,
@@ -108,7 +108,7 @@ const branchSnapshots: FsSnapshot[] = [
     id: 'snap-b1',
     sessionId: 'session-1',
     label: 'OAuth attempt',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 28 * 60 * 1000).toISOString(),
     size: 22 * MB,
     isBranchPoint: false,
@@ -118,7 +118,7 @@ const branchSnapshots: FsSnapshot[] = [
     id: 'snap-b2',
     sessionId: 'session-1',
     label: 'OAuth tests',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 25 * 60 * 1000).toISOString(),
     size: 6 * MB,
     isBranchPoint: false,
@@ -128,7 +128,7 @@ const branchSnapshots: FsSnapshot[] = [
     id: 'snap-b3',
     sessionId: 'session-1',
     label: 'OAuth cleanup',
-    provider: 'agentfs',
+    provider: 'agentharborfs',
     createdAt: new Date(now - 22 * 60 * 1000).toISOString(),
     size: 3 * MB,
     isBranchPoint: false,
@@ -187,13 +187,13 @@ type Story = StoryObj<typeof SnapshotBrowser>;
 // =============================================================================
 
 /**
- * Default: AgentFS provider with 6 snapshots on main + 3 on experiment branch.
+ * Default: AgentHarborFS provider with 6 snapshots on main + 3 on experiment branch.
  */
 export const Default: Story = {
   args: {
     snapshots: [...defaultSnapshots, ...branchSnapshots],
     branches: defaultBranches,
-    providerStatus: agentfsProvider,
+    providerStatus: agentharborfsProvider,
     currentSnapshotId: 'snap-6',
     onCreateBranch: (id, name) => console.log('Create branch:', name, 'from', id),
   },
@@ -219,7 +219,7 @@ export const NoBranches: Story = {
   args: {
     snapshots: defaultSnapshots.map(s => ({ ...s, isBranchPoint: false })),
     branches: [],
-    providerStatus: agentfsProvider,
+    providerStatus: agentharborfsProvider,
     currentSnapshotId: 'snap-6',
   },
 };
@@ -231,7 +231,7 @@ export const Empty: Story = {
   args: {
     snapshots: [],
     branches: [],
-    providerStatus: { ...agentfsProvider, snapshotCount: 0 },
+    providerStatus: { ...agentharborfsProvider, snapshotCount: 0 },
   },
 };
 
@@ -271,7 +271,7 @@ export const LargeHistory: Story = {
         id: `snap-${i + 1}`,
         sessionId: 'session-1',
         label: labels[i] ?? `Snapshot ${i + 1}`,
-        provider: 'agentfs',
+        provider: 'agentharborfs',
         createdAt: new Date(now - (24 - i) * 5 * 60 * 1000).toISOString(),
         size: Math.floor(Math.random() * 100 + 5) * MB,
         isBranchPoint: i === 4 || i === 12,
@@ -290,7 +290,7 @@ export const LargeHistory: Story = {
         snapshotCount: 24,
       },
     ],
-    providerStatus: { ...agentfsProvider, snapshotCount: 24 },
+    providerStatus: { ...agentharborfsProvider, snapshotCount: 24 },
     currentSnapshotId: 'snap-24',
     onCreateBranch: (id, name) => console.log('Create branch:', name, 'from', id),
   },

@@ -262,7 +262,7 @@ process.stdout.write(JSON.stringify({
 //
 // SSH-Remote-Sessions M12 — fs-write/fs-read routing: the ACP `fs/*` handlers
 // run **in the ACP client process** (`ah agent start` → this crate), which does
-// NOT carry the AgentFS interpose `LD_PRELOAD` shim — the shim is forwarded only
+// NOT carry the AgentHarborFS interpose `LD_PRELOAD` shim — the shim is forwarded only
 // to the third-party *agent* subprocess (via `--agent-flags`), never to this
 // writer. So a bare `std::fs::write`/`read` here always lands on the LOCAL disk,
 // even in a remote session. We therefore route file ops to the REMOTE
@@ -587,6 +587,15 @@ impl AgentProcessHandle {
     }
 }
 
+fn record_turn_end_termination(
+    result: std::io::Result<()>,
+    turn_end_terminated: &AtomicBool,
+) -> std::io::Result<()> {
+    result?;
+    turn_end_terminated.store(true, Ordering::Release);
+    Ok(())
+}
+
 /// Handle to a shared process stdout receiver (for process pooling mode).
 struct SharedProcessHandle {
     stdout_receiver: tokio::sync::mpsc::Receiver<String>,
@@ -641,6 +650,11 @@ pub struct AcpAgentSession {
     /// When Some, this session shares a process with other sessions
     /// When None, this session owns its own subprocess (current behavior)
     shared_process: Option<Arc<SharedAgentProcess>>,
+
+    /// Whether a completed prompt turn should terminate this standalone
+    /// process. Interactive owners leave this disabled and explicitly stop the
+    /// session when their prompt lease ends; one-turn CLI owners enable it.
+    terminate_after_turn: Arc<AtomicBool>,
 
     /// Session-held command redirect. Shared (same `Arc`) with the session's
     /// [`TerminalCommandExecutor`] so that `set_command_redirect` steers both
@@ -734,6 +748,7 @@ impl AcpAgentSession {
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
+            terminate_after_turn: Arc::new(AtomicBool::new(false)),
             command_redirect,
             allowlist_service: Arc::new(None),
         })
@@ -803,6 +818,7 @@ impl AcpAgentSession {
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
+            terminate_after_turn: Arc::new(AtomicBool::new(false)),
             command_redirect,
             allowlist_service: Arc::new(None),
         })
@@ -822,6 +838,21 @@ impl AcpAgentSession {
         if let Ok(mut guard) = self.command_redirect.lock() {
             *guard = redirect;
         }
+    }
+
+    /// Select one-turn process lifetime semantics for the next turn boundary.
+    ///
+    /// ACP `end_turn` is normally an idle, repromptable state. Direct
+    /// non-interactive launchers have no follow-up channel, so they opt into
+    /// terminating the owned subprocess after forwarding that turn boundary.
+    /// The owner may update this after startup when a reverse prompt source is
+    /// established or revoked. Shared processes are never terminated by an
+    /// individual session.
+    pub fn set_terminate_after_turn(&mut self, terminate_after_turn: bool) {
+        self.terminate_after_turn.store(
+            terminate_after_turn && self.shared_process.is_none(),
+            Ordering::Release,
+        );
     }
 
     /// Resolve the effective remote command-exec socket for this session.
@@ -1321,9 +1352,8 @@ impl AcpAgentSession {
 
         // Process any messages that were queued during initialization.
         // These include session/update notifications that arrived before session/new response.
-        // EndTurn is not expected during init, so a standalone flag is fine here.
         if !pending_messages.is_empty() {
-            let init_end_turn = Arc::new(AtomicBool::new(false));
+            let initialization_turn_end = Arc::new(AtomicBool::new(false));
             for msg in pending_messages {
                 Self::process_agent_line_static(
                     self.entry.session_id(),
@@ -1338,7 +1368,8 @@ impl AcpAgentSession {
                     &self.pending_prompt_request_ids,
                     &self.entry,
                     &self.agent_process,
-                    &init_end_turn,
+                    &Arc::new(AtomicBool::new(false)),
+                    &initialization_turn_end,
                     &self.allowlist_service,
                 )
                 .await;
@@ -1732,11 +1763,8 @@ impl AcpAgentSession {
                 }
             };
 
-            // In shared mode the process lifetime is managed externally, so the
-            // end_turn_received flag is unused — exit is always treated as success.
-            let end_turn_received = Arc::new(AtomicBool::new(false));
-
             // Process messages from the receiver
+            let shared_turn_end = Arc::new(AtomicBool::new(false));
             while let Some(line) = receiver.recv().await {
                 // Process the line using the same logic as standalone mode
                 Self::process_agent_line_static(
@@ -1752,7 +1780,8 @@ impl AcpAgentSession {
                     &pending_prompt_request_ids,
                     &entry,
                     &agent_process,
-                    &end_turn_received,
+                    &Arc::new(AtomicBool::new(false)),
+                    &shared_turn_end,
                     &allowlist_service,
                 )
                 .await;
@@ -1835,11 +1864,8 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let entry = self.entry.clone();
         let allowlist_service = self.allowlist_service.clone();
-
-        // Track whether the agent was intentionally killed after receiving an EndTurn
-        // prompt response. On Unix, SIGKILL causes ExitStatus::code() to return None,
-        // which the exit-code handler would otherwise misinterpret as a failure.
-        let end_turn_received = Arc::new(AtomicBool::new(false));
+        let terminate_after_turn = Arc::clone(&self.terminate_after_turn);
+        let turn_end_terminated = Arc::new(AtomicBool::new(false));
 
         tokio::spawn(async move {
             while let Some(line_result) = stdout_reader.next().await {
@@ -1869,7 +1895,8 @@ impl AcpAgentSession {
                     &pending_prompt_request_ids,
                     &entry,
                     &agent_process,
-                    &end_turn_received,
+                    &terminate_after_turn,
+                    &turn_end_terminated,
                     &allowlist_service,
                 )
                 .await;
@@ -1925,19 +1952,8 @@ impl AcpAgentSession {
             // Emit a terminal Status event so the TUI transitions the card.
             // This is a safety net for agents that don't send an explicit
             // completion signal (PromptResponse / stopReason) before exiting.
-            //
-            // When the agent sent an EndTurn response, we intentionally killed it
-            // (SIGKILL), which on Unix yields exit_code == None. We must treat
-            // that as success rather than failure.
-            let graceful_end_turn = end_turn_received.load(Ordering::Acquire);
-            let final_task_state = if exit_code == Some(0) || graceful_end_turn {
-                if graceful_end_turn && exit_code != Some(0) {
-                    debug!(
-                        session_id = %session_id,
-                        exit_code = ?exit_code,
-                        "Agent killed after EndTurn — treating as successful completion"
-                    );
-                }
+            let turn_end_was_terminal = turn_end_terminated.load(Ordering::Acquire);
+            let final_task_state = if exit_code == Some(0) || turn_end_was_terminal {
                 ah_domain_types::TaskState::Completed
             } else {
                 ah_domain_types::TaskState::Failed
@@ -1955,7 +1971,7 @@ impl AcpAgentSession {
             .await;
 
             // Update state and notify (must agree with final_task_state above)
-            let final_state = if exit_code == Some(0) || graceful_end_turn {
+            let final_state = if exit_code == Some(0) || turn_end_was_terminal {
                 SessionState::Completed
             } else {
                 SessionState::Failed
@@ -2322,7 +2338,8 @@ impl AcpAgentSession {
         pending_prompt_request_ids: &Arc<Mutex<HashSet<String>>>,
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
-        end_turn_received: &Arc<AtomicBool>,
+        terminate_after_turn: &Arc<AtomicBool>,
+        turn_end_terminated: &Arc<AtomicBool>,
         allowlist_service: &Arc<Option<AllowlistService>>,
     ) {
         // SSH-Remote-Sessions per-command allowlist (M12): when this session runs
@@ -2657,59 +2674,86 @@ impl AcpAgentSession {
         let modified = rewriter.rewrite_agent_message(&mut val);
         drop(rewriter);
 
-        // Check for prompt response with stop_reason: end_turn.
-        // When we receive this, the prompt has completed and we should terminate the agent.
-        // This is especially important for REST API tasks where we don't want the agent
-        // to stay running after the initial prompt completes.
+        // `end_turn` completes one ACP turn, not the session. Keep the process and
+        // its stdin alive so interactive clients and durable prompt subscribers can
+        // dispatch a later prompt. A one-shot owner can explicitly opt into process
+        // termination; process lifetime is deliberately the owner's policy decision.
+        //
+        // A launcher can exit immediately after its final response while a stray
+        // descendant keeps the protocol pipes open. In that case stdout alone can
+        // never tell the output processor that the authoritative child is gone.
+        // Reap that narrow case asynchronously and kill only the remaining process
+        // group members. A live launcher is never cancelled merely for ending a turn.
         if let Some(result) = val.get("result") {
             if let Some(stop_reason) =
                 result.get("stopReason").or_else(|| result.get("stop_reason"))
             {
                 let reason = stop_reason.as_str().unwrap_or("");
                 if reason == "end_turn" || reason == "endTurn" || reason == "EndTurn" {
-                    debug!(
-                        session_id = %session_id,
-                        stop_reason = %reason,
-                        "Received EndTurn response, terminating agent"
-                    );
-
-                    // Mark that we are intentionally terminating the agent after a
-                    // successful EndTurn. The exit-code handler uses this flag to
-                    // emit Completed instead of Failed when the process is killed by
-                    // SIGKILL (which yields exit_code == None on Unix).
-                    end_turn_received.store(true, Ordering::Release);
-
-                    // Kill the agent process to trigger clean shutdown.
-                    // The output processor will detect stdout closed and set ended = true.
-                    let mut process_guard = agent_process.lock().await;
-                    if let Some(process) = process_guard.as_mut() {
-                        // First try to send a cancel notification for graceful shutdown
-                        let cancel_notification = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": {
-                                "sessionId": session_id
+                    let process = agent_process.clone();
+                    let ended_session_id = session_id.to_string();
+                    if terminate_after_turn.load(Ordering::Acquire) {
+                        debug!(
+                            session_id = %session_id,
+                            stop_reason = %reason,
+                            "Received EndTurn response for one-turn ACP session"
+                        );
+                        let turn_end_terminated = Arc::clone(turn_end_terminated);
+                        tokio::spawn(async move {
+                            // Forward the Paused turn-boundary event below before
+                            // closing the one-turn process and publishing Completed.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let mut process_guard = process.lock().await;
+                            if let Some(process) = process_guard.as_mut() {
+                                if let Err(error) = record_turn_end_termination(
+                                    process.start_kill_tree(),
+                                    &turn_end_terminated,
+                                ) {
+                                    warn!(
+                                        session_id = %ended_session_id,
+                                        %error,
+                                        "Failed to terminate one-turn ACP process group"
+                                    );
+                                }
                             }
                         });
-                        let _ = process.stdin_writer.send(cancel_notification.to_string()).await;
-
-                        // Give a longer grace period to allow the output processor to read
-                        // any remaining notifications (like AgentMessageChunk from llmResponse)
-                        // before we kill the process. The notifications are sent before the
-                        // PromptResponse but may still be in the pipe buffer.
-                        drop(process_guard);
-                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-                        let mut process_guard = agent_process.lock().await;
-                        if let Some(process) = process_guard.as_mut() {
-                            if let Err(error) = process.kill_tree().await {
-                                warn!(
-                                    session_id = %session_id,
+                    } else {
+                        debug!(
+                            session_id = %session_id,
+                            stop_reason = %reason,
+                            "Received EndTurn response, keeping ACP session available"
+                        );
+                        tokio::spawn(async move {
+                            // Let a launcher that exits directly after writing its response
+                            // publish the exit status before checking it.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let mut process_guard = process.lock().await;
+                            let Some(process) = process_guard.as_mut() else {
+                                return;
+                            };
+                            match process.child.try_wait() {
+                                Ok(Some(status)) => {
+                                    debug!(
+                                        session_id = %ended_session_id,
+                                        ?status,
+                                        "ACP launcher exited after EndTurn; cleaning remaining process-group members"
+                                    );
+                                    if let Err(error) = process.start_kill_tree() {
+                                        warn!(
+                                            session_id = %ended_session_id,
+                                            %error,
+                                            "Failed to clean ACP process group after launcher exit"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => warn!(
+                                    session_id = %ended_session_id,
                                     %error,
-                                    "Failed to terminate ACP agent process group after EndTurn"
-                                );
+                                    "Failed to inspect ACP launcher after EndTurn"
+                                ),
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -3206,26 +3250,53 @@ impl AcpAgentSession {
                         .unwrap_or("")
                         .to_string();
 
-                    let executor = terminal_executor.lock().await;
-                    let killed = executor.kill(&terminal_id).await;
-                    drop(executor);
+                    // Clone the retained terminal handle under the executor lock,
+                    // then release that lock before shutdown/finalization. This
+                    // keeps output, release, and unrelated terminal operations
+                    // available while this request waits for confirmed completion.
+                    let terminal = {
+                        let executor = terminal_executor.lock().await;
+                        executor.get_terminal(&terminal_id).await
+                    };
+                    let kill_result = match terminal {
+                        Some(terminal) => terminal.kill().await,
+                        None => Err(anyhow::anyhow!("Terminal {terminal_id} does not exist")),
+                    };
 
-                    let response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {}
-                    });
+                    let response = match &kill_result {
+                        Ok(_) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {}
+                        }),
+                        Err(error) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("terminal/kill failed: {error}")
+                            }
+                        }),
+                    };
 
                     use futures::SinkExt;
                     let mut process_guard = agent_process.lock().await;
                     if let Some(process) = process_guard.as_mut() {
                         let _ = process.stdin_writer.send(response.to_string()).await;
-                        debug!(
-                            session_id = %session_id,
-                            terminal_id = %terminal_id,
-                            killed = killed,
-                            "Sent terminal/kill response"
-                        );
+                        match kill_result {
+                            Ok(exit_status) => debug!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                exit_code = ?exit_status.code,
+                                "Sent confirmed terminal/kill response"
+                            ),
+                            Err(error) => warn!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                error = %error,
+                                "Sent terminal/kill error response"
+                            ),
+                        }
                     }
                     drop(process_guard);
                 }
@@ -3615,6 +3686,30 @@ mod tests {
             .unwrap_or_else(|error| panic!("open test log {}: {error}", log_path.display()));
         writeln!(log, "{}", line.as_ref())
             .unwrap_or_else(|error| panic!("write test log {}: {error}", log_path.display()));
+    }
+
+    struct AcpRegressionLog {
+        path: PathBuf,
+    }
+
+    impl AcpRegressionLog {
+        fn new(path: PathBuf) -> Self {
+            Self { path }
+        }
+    }
+
+    impl Drop for AcpRegressionLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
     }
 
     /// Verifies default session config has expected protocol version and PTY size.
@@ -4227,6 +4322,7 @@ done
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
             &Arc::new(None),
         )
         .await;
@@ -4325,6 +4421,7 @@ done
             &Arc::new(Mutex::new(HashSet::new())),
             &entry,
             &agent_process,
+            &Arc::new(AtomicBool::new(false)),
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(None),
         )
@@ -4752,6 +4849,183 @@ done
         );
     }
 
+    #[test]
+    fn failed_one_turn_process_termination_does_not_mask_exit_status() {
+        let log_path = unique_acp_test_log("acp-failed-one-turn-termination");
+        let terminated = AtomicBool::new(false);
+        let result = record_turn_end_termination(
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected process-group termination failure",
+            )),
+            &terminated,
+        );
+        append_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\nturn_end_terminated={}",
+                terminated.load(Ordering::Acquire)
+            ),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            result.is_err(),
+            "injected teardown failure was hidden; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            !terminated.load(Ordering::Acquire),
+            "failed teardown would mask a later nonzero exit; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+    }
+
+    #[test]
+    fn running_output_processor_observes_late_lifecycle_policy_update() {
+        let log_path = unique_acp_test_log("acp-late-lifecycle-policy-update");
+        let mut session = AcpAgentSession::new(
+            "late-lifecycle-policy".to_string(),
+            AcpSessionConfig::default(),
+        )
+        .expect("create ACP session");
+        let output_processor_policy = Arc::clone(&session.terminate_after_turn);
+        session.set_terminate_after_turn(true);
+        let after_enable = output_processor_policy.load(Ordering::Acquire);
+        session.set_terminate_after_turn(false);
+        let after_disable = output_processor_policy.load(Ordering::Acquire);
+        append_test_log(
+            &log_path,
+            format!("after_enable={after_enable}\nafter_disable={after_disable}"),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            after_enable,
+            "running output processor missed one-shot policy; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            !after_disable,
+            "running output processor missed repromptable policy; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+    }
+
+    /// Regression: an ACP `end_turn` response ends only the current turn. The
+    /// same process transport must remain available for a subsequent structured
+    /// prompt until the owning client explicitly stops the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn end_turn_keeps_live_agent_transport_available_for_follow_up() {
+        let log_path = unique_acp_test_log("acp-end-turn-follow-up-transport");
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn follow-up echo process");
+        let stdin = child.stdin.take().expect("cat stdin");
+        let stdout = child.stdout.take().expect("cat stdout");
+        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle::without_process_group(
+            child,
+            FramedWrite::new(stdin, LinesCodec::new()),
+        ))));
+        let mut response_reader = FramedRead::new(stdout, LinesCodec::new());
+        let session_id = "end-turn-follow-up";
+        let entry = UnifiedSessionEntry::builder(session_id)
+            .workspace_dir(None)
+            .session_socket_dir(PathBuf::from("/tmp/ah-sessions"))
+            .sandbox_config(None)
+            .max_backlog(0)
+            .max_events(0)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .build();
+        let state = entry.state_handle();
+        let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(Mutex::new(HashSet::from(["3".to_string()])));
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"stopReason": "end_turn"}
+        })
+        .to_string();
+
+        AcpAgentSession::process_agent_line_static(
+            session_id,
+            &response,
+            &state,
+            &entry.rewriter(),
+            &entry.executor(),
+            &None,
+            &event_buffer,
+            &Arc::new(Mutex::new(Vec::new())),
+            &Arc::new(Notify::new()),
+            &pending,
+            &entry,
+            &agent_process,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(None),
+        )
+        .await;
+
+        // Let the post-EndTurn launcher check run before proving that the
+        // still-live process can carry another frame.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let process_status = {
+            let mut process_guard = agent_process.lock().await;
+            let process = process_guard.as_mut().expect("agent process retained");
+            let status = process.child.try_wait().expect("inspect echo process");
+            process
+                .stdin_writer
+                .send("follow-up-frame".to_string())
+                .await
+                .expect("write follow-up frame");
+            status
+        };
+        let echoed = tokio::time::timeout(Duration::from_secs(2), response_reader.next())
+            .await
+            .expect("follow-up echo timeout")
+            .expect("follow-up echo stream closed")
+            .expect("read follow-up echo");
+        let events = event_buffer.lock().await.clone();
+        append_test_log(
+            &log_path,
+            format!(
+                "process_status={process_status:?}\nechoed={echoed}\nstate={:?}\nevents={events:#?}",
+                *state.lock().await
+            ),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            process_status.is_none(),
+            "EndTurn terminated the live agent process; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(
+            echoed,
+            "follow-up-frame",
+            "EndTurn made the process transport unusable; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(*state.lock().await, SessionState::WaitingForInput);
+
+        if let Some(mut process) = agent_process.lock().await.take() {
+            let _ = process.child.kill().await;
+            let _ = process.child.wait().await;
+        };
+    }
+
     /// Same regression test for max_tokens — also idle-repromptable.
     #[test]
     fn prompt_stop_reason_max_tokens_maps_to_paused() {
@@ -4889,7 +5163,6 @@ done
         })
         .to_string();
 
-        let end_turn_flag = Arc::new(AtomicBool::new(false));
         AcpAgentSession::process_agent_line_static(
             session_id,
             &prompt_response,
@@ -4903,7 +5176,8 @@ done
             &pending_prompt_request_ids,
             &entry,
             &agent_process,
-            &end_turn_flag,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
             &Arc::new(None),
         )
         .await;
@@ -4982,7 +5256,6 @@ done
         })
         .to_string();
 
-        let end_turn_flag = Arc::new(AtomicBool::new(false));
         AcpAgentSession::process_agent_line_static(
             session_id,
             &prompt_response,
@@ -4996,7 +5269,8 @@ done
             &pending_prompt_request_ids,
             &entry,
             &agent_process,
-            &end_turn_flag,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
             &Arc::new(None),
         )
         .await;
@@ -5146,7 +5420,6 @@ done
         let sinks: SinkList = Arc::new(Mutex::new(Vec::new()));
         let event_notify = Arc::new(Notify::new());
         let pending = Arc::new(Mutex::new(HashSet::new()));
-        let end_turn_flag = Arc::new(AtomicBool::new(false));
         AcpAgentSession::process_agent_line_static(
             session_id,
             line,
@@ -5160,7 +5433,8 @@ done
             &pending,
             entry,
             agent_process,
-            &end_turn_flag,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
             &Arc::new(None),
         )
         .await;
@@ -5211,6 +5485,9 @@ done
     /// in the executor so a later wait/output can still read its exit status.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_kill_replies_empty_and_keeps_terminal() {
+        let log_path = unique_acp_test_log("terminal-kill-completion");
+        let _log_guard = AcpRegressionLog::new(log_path.clone());
+        append_test_log(&log_path, "phase=setup");
         let session_id = "disp-kill";
         let entry = dispatch_test_entry(session_id);
         let executor = entry.executor();
@@ -5223,6 +5500,7 @@ done
             .await
             .expect("create terminal");
 
+        let started = std::time::Instant::now();
         let line = json!({
             "jsonrpc": "2.0",
             "id": "k1",
@@ -5233,30 +5511,103 @@ done
         drive_line(session_id, &line, &entry, &executor, &agent_process).await;
 
         let reply = read_reply_json(&mut stdout).await.expect("kill reply");
+        append_test_log(
+            &log_path,
+            format!("kill_elapsed={:?} reply={reply}", started.elapsed()),
+        );
         assert_eq!(reply["id"], json!("k1"));
         assert_eq!(
             reply["result"],
             json!({}),
-            "kill result must be empty object"
+            "kill result must be empty object; log={}",
+            log_path.display()
         );
-        // Kill-but-KEEP: the terminal must remain registered.
         assert_eq!(
             executor.lock().await.active_count().await,
             1,
-            "kill must NOT release the terminal"
+            "kill must NOT release the terminal; log={}",
+            log_path.display()
+        );
+        assert!(
+            !executor.lock().await.is_running(&term_id).await,
+            "a successful kill reply must happen after completion is published; log={}",
+            log_path.display()
+        );
+        assert!(
+            executor.lock().await.get_exit_status(&term_id).await.is_some(),
+            "a successful kill reply must make final status observable; log={}",
+            log_path.display()
         );
 
-        // The child should terminate; wait until it is no longer running so the
-        // exit status is retrievable (proving output/wait still work post-kill).
-        let mut running = true;
-        for _ in 0..100 {
-            if !executor.lock().await.is_running(&term_id).await {
-                running = false;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(!running, "killed terminal's child must stop running");
+        let output_line = json!({
+            "jsonrpc": "2.0",
+            "id": "out-after-kill",
+            "method": "terminal/output",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &output_line, &entry, &executor, &agent_process).await;
+        let output_reply = read_reply_json(&mut stdout).await.expect("output-after-kill reply");
+        append_test_log(&log_path, format!("output_reply={output_reply}"));
+        assert_eq!(output_reply["id"], json!("out-after-kill"));
+        assert_eq!(output_reply["result"]["isComplete"], json!(true));
+        assert!(
+            output_reply["result"]["exitStatus"].is_object(),
+            "terminal/output must retain killed status; log={}",
+            log_path.display()
+        );
+
+        let wait_line = json!({
+            "jsonrpc": "2.0",
+            "id": "wait-after-kill",
+            "method": "terminal/wait_for_exit",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &wait_line, &entry, &executor, &agent_process).await;
+        let wait_reply = read_reply_json(&mut stdout).await.expect("wait-after-kill reply");
+        append_test_log(&log_path, format!("wait_reply={wait_reply}"));
+        assert_eq!(wait_reply["id"], json!("wait-after-kill"));
+        assert!(wait_reply["result"].get("exitCode").is_some());
+        assert!(wait_reply["result"].get("signal").is_some());
+
+        let repeated_line = json!({
+            "jsonrpc": "2.0",
+            "id": "k2",
+            "method": "terminal/kill",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(
+            session_id,
+            &repeated_line,
+            &entry,
+            &executor,
+            &agent_process,
+        )
+        .await;
+        let repeated_reply = read_reply_json(&mut stdout).await.expect("repeated kill reply");
+        append_test_log(&log_path, format!("repeated_reply={repeated_reply}"));
+        assert_eq!(repeated_reply["result"], json!({}));
+        assert_eq!(executor.lock().await.active_count().await, 1);
+
+        let missing_line = json!({
+            "jsonrpc": "2.0",
+            "id": "missing-kill",
+            "method": "terminal/kill",
+            "params": { "sessionId": session_id, "terminalId": "not-registered" }
+        })
+        .to_string();
+        drive_line(session_id, &missing_line, &entry, &executor, &agent_process).await;
+        let missing_reply = read_reply_json(&mut stdout).await.expect("missing kill error reply");
+        append_test_log(&log_path, format!("missing_reply={missing_reply}"));
+        assert_eq!(missing_reply["error"]["code"], json!(-32000));
+        assert_eq!(
+            missing_reply["error"]["message"],
+            json!("terminal/kill failed: Terminal not-registered does not exist"),
+            "unknown terminal kill must return a precise protocol error; log={}",
+            log_path.display(),
+        );
 
         executor.lock().await.release(&term_id).await;
     }

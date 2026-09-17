@@ -6,7 +6,7 @@
 # This crate builds a DLL/dylib injected into arbitrary target processes.
 # The host process has no tracing subscriber initialised, so the shim
 # uses `eprintln!` directly for its opt-in stderr debug channel (gated
-# on `AH_CMDTRACE_LOG=1`). See also `crates/agentfs-interpose-shim/clippy.toml`
+# on `AH_CMDTRACE_LOG=1`). See also `crates/agentharborfs-interpose-shim/clippy.toml`
 # for the same rationale in a sibling DLL-injection crate.
 # Override the workspace-level ban on `println!` / `eprintln!`.
 

@@ -12,14 +12,18 @@
 //! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
-use crate::agentfs_snapshots::{
-    CreateAgentFsBranch, CreateAgentFsSnapshot, safe_agentfs_snapshot_relative_path,
+use crate::agentharborfs_snapshots::{
+    CreateAgentHarborFsBranch, CreateAgentHarborFsSnapshot,
+    safe_agentharborfs_snapshot_relative_path,
 };
 use crate::ahr_events;
 use crate::config::DeploymentMode;
 use crate::conversation_export;
+use crate::durable_session_inspection::{DurableSessionInspectionStore, LoadedSessionInspection};
 use crate::error::ServerError;
-use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
+use crate::handlers::agentharborfs::{
+    require_agentharborfs_branch_access, require_agentharborfs_snapshot_access,
+};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
@@ -95,7 +99,7 @@ const ORDINARY_SESSION_ROUTE: &str = "/api/v1/sessions/:id";
 /// live-membership authorization.
 fn is_ordinary_session_route(matched_path: &str) -> bool {
     // The active sandbox-diff and stash editor routes accept either a task id
-    // or a session id and perform their own tenant + AgentFS authorization in
+    // or a session id and perform their own tenant + AgentHarborFS authorization in
     // `resolve_editor_scope`. Treating their `:id` capture as unconditionally
     // session-owned would reject the supported task-id form before its handler.
     // Sandbox-retarget is a separate historical exclusion: its handler ignores
@@ -410,14 +414,14 @@ fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
 /// Normalize a session's configured workspace provider into the storage
 /// provider that actually owns its timeline snapshots (Session-Analytics M2).
 ///
-/// Session timeline snapshots are persisted through the AgentFS
+/// Session timeline snapshots are persisted through the AgentHarborFS
 /// content-addressed store, so unknown / `in_place` / `none` providers
-/// resolve to `agentfs`. Interpose is surfaced distinctly because its
+/// resolve to `agentharborfs`. Interpose is surfaced distinctly because its
 /// snapshots are metadata-only and therefore not byte-reportable.
 fn session_snapshot_provider_label(workspace_provider: &str) -> String {
     let provider = workspace_provider.trim().to_ascii_lowercase();
     if provider.contains("interpose") {
-        "agentfs-interpose".to_string()
+        "agentharborfs-interpose".to_string()
     } else if provider.starts_with("zfs") {
         "zfs".to_string()
     } else if provider.starts_with("btrfs") {
@@ -425,7 +429,7 @@ fn session_snapshot_provider_label(workspace_provider: &str) -> String {
     } else if provider.starts_with("git") {
         "git".to_string()
     } else {
-        "agentfs".to_string()
+        "agentharborfs".to_string()
     }
 }
 
@@ -495,12 +499,12 @@ struct MaterializedBranchSnapshotProvider {
 
 impl FsSnapshotProvider for MaterializedBranchSnapshotProvider {
     fn kind(&self) -> SnapshotProviderKind {
-        SnapshotProviderKind::AgentFs
+        SnapshotProviderKind::AgentHarborFs
     }
 
     fn detect_capabilities(&self, _repo: &FsPath) -> ProviderCapabilities {
         ProviderCapabilities {
-            kind: SnapshotProviderKind::AgentFs,
+            kind: SnapshotProviderKind::AgentHarborFs,
             score: 100,
             supports_cow_overlay: true,
             notes: vec!["materialized REST session branch workspace".to_string()],
@@ -524,7 +528,7 @@ impl FsSnapshotProvider for MaterializedBranchSnapshotProvider {
         Ok(SnapshotRef {
             id: "materialized-rest-branch".to_string(),
             label: label.map(str::to_string),
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             meta: HashMap::new(),
         })
     }
@@ -558,7 +562,7 @@ impl MaterializedBranchSnapshotProvider {
         PreparedWorkspace {
             exec_path: self.workspace_path.clone(),
             working_copy: mode,
-            provider: SnapshotProviderKind::AgentFs,
+            provider: SnapshotProviderKind::AgentHarborFs,
             cleanup_token: format!("rest-branch:{}", self.workspace_path.display()),
         }
     }
@@ -599,7 +603,7 @@ async fn seed_native_session_for_branch(
     let snapshot_ref = SnapshotRef {
         id: snapshot.id.clone(),
         label: snapshot.name.clone(),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
     let forked = forker
@@ -625,7 +629,7 @@ fn seek_workspace_path(
     snapshot_id: &str,
     state: &AppState,
 ) -> ServerResult<PathBuf> {
-    let safe_snapshot_id = safe_agentfs_snapshot_relative_path(snapshot_id)?;
+    let safe_snapshot_id = safe_agentharborfs_snapshot_relative_path(snapshot_id)?;
     if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
         return Ok(recordings_dir.join(&session.id).join("seek").join(safe_snapshot_id));
     }
@@ -1305,7 +1309,7 @@ pub(crate) async fn legacy_session_material_exists(
         }
     }
 
-    let snapshots = state.agentfs_snapshots.list_snapshots_for_tenant(
+    let snapshots = state.agentharborfs_snapshots.list_snapshots_for_tenant(
         &ListSnapshotsQuery {
             workspace_path: None,
             session_id: Some(session_id.to_string()),
@@ -2041,7 +2045,7 @@ fn legacy_internal_session_from_summary(
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -2086,9 +2090,11 @@ pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> V
 /// Load merged SQL/cache and AHR histories for a task projection page.
 ///
 /// Store failures are returned to the caller: lifecycle projections must fail
-/// closed instead of presenting stale persisted `running` rows. AHR reads are
-/// grouped in one blocking job so a large task page cannot block Tokio workers
-/// once per session.
+/// closed instead of presenting stale persisted `running` rows. Individual AHR
+/// recording failures are logged and isolated because persisted session state
+/// and valid sibling recordings can still produce a useful task list. AHR reads
+/// are grouped in one blocking job so a large task page cannot block Tokio
+/// workers once per session.
 pub(crate) async fn load_session_events_batch(
     state: &AppState,
     session_ids: &[String],
@@ -2116,13 +2122,18 @@ pub(crate) async fn load_session_events_batch(
                 state.config.recordings_dir.as_deref(),
                 &session_id,
             ) {
-                Some(path) => {
-                    load_ahr_session_events_from_path(&path, &session_id).map_err(|error| {
-                        ServerError::Internal(format!(
-                            "failed to replay task recording for session {session_id}: {error}"
-                        ))
-                    })?
-                }
+                Some(path) => match load_ahr_session_events_from_path(&path, &session_id) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        warn!(
+                            session_id = %session_id,
+                            path = %path.display(),
+                            error = %error,
+                            "ignoring unreadable AHR recording while building task projection"
+                        );
+                        Vec::new()
+                    }
+                },
                 None => Vec::new(),
             };
             events_by_session.insert(session_id, events);
@@ -2151,37 +2162,6 @@ fn session_ids_from_event_maps(
     right: &HashMap<String, Vec<SessionEvent>>,
 ) -> HashSet<String> {
     left.keys().chain(right.keys()).cloned().collect()
-}
-
-/// Record a participant roster transition for an attributed delivery
-/// (Multi-Participant-Sessions M0). Reconstructs the current roster from the
-/// recorded stream to decide whether this is the participant's first appearance
-/// (`Joined`) or a subsequent one (`Active`), then appends the roster event so
-/// `GET /participants` reflects the sender. No-op semantics for a re-appearance
-/// keep the transition accurate across resume.
-pub(crate) async fn record_participant_roster(
-    state: &AppState,
-    session_id: &str,
-    participant: &Participant,
-) -> ServerResult<()> {
-    let events = load_session_events(state, session_id).await;
-    let roster = SessionRoster::from_events(&events);
-    let transition = match roster.get(&participant.participant_id) {
-        Some(entry) if entry.state != ParticipantState::Left => ParticipantTransition::Active,
-        _ => ParticipantTransition::Joined,
-    };
-    state
-        .session_store
-        .add_session_event(
-            session_id,
-            SessionEvent::participant(
-                participant,
-                transition,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-    Ok(())
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
@@ -2373,7 +2353,7 @@ async fn persist_timeline_snapshot_record(
         id: 0,
         session_id: session_id.to_string(),
         ts: snapshot.created_at.to_rfc3339(),
-        provider: "agentfs".to_string(),
+        provider: "agentharborfs".to_string(),
         ref_: Some(snapshot.id.clone()),
         path: Some(snapshot.workspace_path.clone()),
         parent_id: None,
@@ -2414,7 +2394,7 @@ async fn build_timeline_data(
     events.sort_by_key(SessionEvent::timestamp);
 
     let mut snapshots = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_snapshots_for_tenant(
             &ListSnapshotsQuery {
                 workspace_path: None,
@@ -2738,14 +2718,14 @@ async fn resolve_branch_snapshot(
         .snapshot_id
         .as_deref()
         .map(|id| {
-            require_agentfs_snapshot_access(state, tenant_ctx, id)?;
-            state.agentfs_snapshots.get_snapshot(id)
+            require_agentharborfs_snapshot_access(state, tenant_ctx, id)?;
+            state.agentharborfs_snapshots.get_snapshot(id)
         })
         .transpose()?;
 
     let snapshot_by_moment = if let Some(moment_id) = request.moment_id.as_deref() {
         let snapshots = state
-            .agentfs_snapshots
+            .agentharborfs_snapshots
             .list_snapshots_for_tenant(
                 &ListSnapshotsQuery {
                     workspace_path: None,
@@ -2966,7 +2946,7 @@ pub async fn create_session(
         forked_from_session_id: request.parent_session_id.clone(),
         forked_from_moment_id: None,
         forked_from_snapshot_id: None,
-        agentfs_branch_id: None,
+        agentharborfs_branch_id: None,
         base_snapshot_id: None,
         head_snapshot_id: None,
         starting_point_selection_kind: None,
@@ -3046,7 +3026,7 @@ pub async fn create_session(
             parent_session_ids: parent_session_ids.clone(),
             continues_from: request.continues_from.clone(),
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,
@@ -3581,7 +3561,7 @@ pub async fn get_session(
 ///
 /// The two jobs share one route because they share the whole of what the route
 /// does: resolve a snapshot from a named parent, materialise it into a distinct
-/// workspace, create the AgentFS branch, and start the child session there.
+/// workspace, create the AgentHarborFS branch, and start the child session there.
 /// Splitting the route would have duplicated all of that to attach two checks
 /// to one of the copies. What differs is only the ENVELOPE, and that is this
 /// enum.
@@ -3829,14 +3809,16 @@ async fn create_session_branch_from_request(
         child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
     let workspace_mount = workspace_path.to_string_lossy().to_string();
 
-    state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &workspace_path)?;
+    state
+        .agentharborfs_snapshots
+        .materialize_snapshot(&snapshot.id, &workspace_path)?;
 
     let branch_name = request
         .name
         .clone()
         .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
         .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
-    let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch {
+    let branch = state.agentharborfs_snapshots.create_branch(CreateAgentHarborFsBranch {
         from_snapshot: snapshot.id.clone(),
         session_id: Some(child_session_id.clone()),
         name: Some(branch_name.clone()),
@@ -3914,7 +3896,7 @@ async fn create_session_branch_from_request(
             snapshot: snapshot_reference(&snapshot),
             branch_id: Some(branch.id.clone()),
         }),
-        agentfs_branch_id: Some(branch.id.clone()),
+        agentharborfs_branch_id: Some(branch.id.clone()),
         base_snapshot: Some(base_snapshot.clone()),
         starting_point_selection: None,
         starting_point_fallback_reason: None,
@@ -4004,11 +3986,11 @@ async fn create_session_branch_from_request(
     })
 }
 
-/// Create a child session from a persisted AgentFS snapshot or minimal moment ID.
+/// Create a child session from a persisted AgentHarborFS snapshot or minimal moment ID.
 ///
 /// `POST /api/v1/sessions/{id}/branch`
 ///
-/// The child workspace is restored from that snapshot before an AgentFS branch
+/// The child workspace is restored from that snapshot before an AgentHarborFS branch
 /// is created, so later parent workspace changes cannot leak into the fork.
 ///
 /// **Two callers, one route (M35).** `sdk` is `Option` because that extension is
@@ -4043,7 +4025,7 @@ pub async fn branch_session(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// Return the durable session timeline from persisted events and AgentFS snapshots.
+/// Return the durable session timeline from persisted events and AgentHarborFS snapshots.
 pub async fn get_session_timeline(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -4125,11 +4107,11 @@ pub async fn reclaim_session_fs_snapshots(
             continue;
         }
 
-        // Guard passed — perform the physical delete through the AgentFS
+        // Guard passed — perform the physical delete through the AgentHarborFS
         // snapshot service (the wired reclaim backend for session
         // timeline snapshots; ZFS/btrfs route through the provider's
         // trait-level delete verb).
-        state.agentfs_snapshots.delete_snapshot(id)?;
+        state.agentharborfs_snapshots.delete_snapshot(id)?;
         deleted.push(id.clone());
     }
 
@@ -4162,10 +4144,10 @@ pub async fn create_session_fs_snapshot(
         .label
         .filter(|label| !label.trim().is_empty())
         .unwrap_or_else(|| format!("Snapshot {}", Utc::now().format("%H:%M:%S")));
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path: internal_session.session.workspace.mount_path.clone(),
         session_id: Some(session_id.clone()),
-        branch_id: internal_session.session.agentfs_branch_id.clone(),
+        branch_id: internal_session.session.agentharborfs_branch_id.clone(),
         name: Some(label.clone()),
         org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
@@ -4220,10 +4202,10 @@ pub async fn create_session_moment(
         slugify_label(&label),
         Utc::now().timestamp_millis()
     );
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path: internal_session.session.workspace.mount_path.clone(),
         session_id: Some(session_id.clone()),
-        branch_id: internal_session.session.agentfs_branch_id.clone(),
+        branch_id: internal_session.session.agentharborfs_branch_id.clone(),
         name: Some(moment_id.clone()),
         org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
@@ -4281,7 +4263,7 @@ pub async fn create_session_checkpoint(
         slugify_label(&message),
         Utc::now().timestamp_millis()
     );
-    let snapshot = state.agentfs_snapshots.create_snapshot(CreateAgentFsSnapshot {
+    let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path: internal_session.session.workspace.mount_path.clone(),
         session_id: Some(session_id.clone()),
         branch_id: branch_id.clone(),
@@ -4290,7 +4272,7 @@ pub async fn create_session_checkpoint(
     })?;
 
     let snapshot_ref = snapshot_reference(&snapshot);
-    internal_session.session.agentfs_branch_id = branch_id.clone();
+    internal_session.session.agentharborfs_branch_id = branch_id.clone();
     if internal_session.session.base_snapshot.is_none() {
         internal_session.session.base_snapshot = base_snapshot.clone();
     }
@@ -4343,16 +4325,16 @@ async fn resolve_session_checkpoint_branch(
     state: &AppState,
     tenant_ctx: &TenantContext,
     internal_session: &InternalSession,
-) -> ServerResult<Option<AgentFsBranchInfo>> {
-    if let Some(branch_id) = internal_session.session.agentfs_branch_id.as_deref() {
-        require_agentfs_branch_access(state, tenant_ctx, branch_id)?;
-        return Ok(Some(state.agentfs_snapshots.get_branch(branch_id)?));
+) -> ServerResult<Option<AgentHarborFsBranchInfo>> {
+    if let Some(branch_id) = internal_session.session.agentharborfs_branch_id.as_deref() {
+        require_agentharborfs_branch_access(state, tenant_ctx, branch_id)?;
+        return Ok(Some(state.agentharborfs_snapshots.get_branch(branch_id)?));
     }
 
     let branches = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(internal_session.session.id.clone()),
             },
@@ -4387,7 +4369,7 @@ pub async fn seek_session(
     )
     .await?;
     let mount_path = seek_workspace_path(&data.session, &snapshot.id, &state)?;
-    state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
+    state.agentharborfs_snapshots.materialize_snapshot(&snapshot.id, &mount_path)?;
     Ok(Json(SessionSeekResponse {
         seek_time,
         fs_snapshot_id: snapshot.id.clone(),
@@ -4487,7 +4469,7 @@ pub async fn list_session_branches(
             parent_session_ids: session.parent_session_ids.clone(),
             moment_id: fork.moment_id.clone(),
             snapshot_id: fork.snapshot.id.clone(),
-            branch_id: session.agentfs_branch_id.clone().or_else(|| fork.branch_id.clone()),
+            branch_id: session.agentharborfs_branch_id.clone().or_else(|| fork.branch_id.clone()),
             status: session.status.clone(),
             workspace_mount: session.workspace.mount_path.clone(),
         });
@@ -4628,14 +4610,14 @@ pub async fn download_session_recording(
 ///
 /// `GET /api/v1/sessions/{id}/diff`
 ///
-/// Resolves the session to AgentFS snapshot identities and computes the diff
+/// Resolves the session to AgentHarborFS snapshot identities and computes the diff
 /// from those persisted snapshots. It never shells out against the live
 /// workspace as the primary source of truth.
 ///
 /// M15: when the session is executor-resident (i.e. the
 /// [`AppState::executor_session_router`] resolves the id to a remote
 /// executor), the handler dispatches a `GetSessionDiff` pull-RPC over the
-/// enrollment QUIC channel instead of reading local AgentFS state. If the
+/// enrollment QUIC channel instead of reading local AgentHarborFS state. If the
 /// executor's presence is `Lost`/`Reaped` it returns
 /// `503 Service Unavailable` with the structured `executor_unreachable`
 /// body.
@@ -4699,7 +4681,46 @@ async fn get_session_diff_scoped(
         }
     }
 
+    if let Some(inspection) =
+        load_durable_session_inspection(state, tenant_ctx, &session_id).await?
+    {
+        return run_durable_inspection_blocking(move || {
+            Ok(redacted_json_response(
+                durable_session_diff_response(&session_id, &inspection)?,
+                policy,
+            ))
+        })
+        .await;
+    }
+
     local_session_diff(state, tenant_ctx, session_id, policy).await
+}
+
+fn durable_session_diff_response(
+    session_id: &str,
+    inspection: &LoadedSessionInspection,
+) -> ServerResult<SessionDiffResponse> {
+    let payload = inspection.diff();
+    let files_changed = usize::try_from(payload.files_changed)
+        .map_err(|_| ServerError::Internal("durable changed-file count overflow".to_string()))?;
+    let lines_added = usize::try_from(payload.lines_added)
+        .map_err(|_| ServerError::Internal("durable lines-added count overflow".to_string()))?;
+    let lines_removed = usize::try_from(payload.lines_removed)
+        .map_err(|_| ServerError::Internal("durable lines-removed count overflow".to_string()))?;
+    Ok(SessionDiffResponse {
+        subject: SessionReference {
+            kind: "session".to_string(),
+            id: session_id.to_string(),
+        },
+        from: inspection.from_snapshot(),
+        to: inspection.to_snapshot(),
+        diff: payload.diff.clone(),
+        stat: payload.stat.clone(),
+        files_changed,
+        lines_added,
+        lines_removed,
+        files: inspection.files().cloned().collect(),
+    })
 }
 
 /// Internal: dispatch the M15 pull-RPC and translate the result into the
@@ -4853,9 +4874,9 @@ async fn local_session_diff(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let branches = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(session_id.clone()),
             },
@@ -4870,7 +4891,7 @@ async fn local_session_diff(
             .then_with(|| left.created_at.cmp(&right.created_at))
             .then_with(|| left.id.cmp(&right.id))
     }) {
-        let diff = state.agentfs_snapshots.diff_branch(&branch.id)?;
+        let diff = state.agentharborfs_snapshots.diff_branch(&branch.id)?;
         return Ok(redacted_json_response(
             SessionDiffResponse {
                 subject: SessionReference {
@@ -4891,7 +4912,7 @@ async fn local_session_diff(
     }
 
     let snapshots = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_snapshots_for_tenant(
             &ListSnapshotsQuery {
                 workspace_path: None,
@@ -4924,7 +4945,7 @@ async fn local_session_diff(
         ));
     };
     let last = snapshots.last().unwrap_or(first);
-    let diff = state.agentfs_snapshots.diff_snapshots(&last.id, &first.id)?;
+    let diff = state.agentharborfs_snapshots.diff_snapshots(&last.id, &first.id)?;
 
     Ok(redacted_json_response(
         SessionDiffResponse {
@@ -5043,6 +5064,21 @@ async fn list_session_files_scoped(
         }
     }
 
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        state,
+        tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        return run_durable_inspection_blocking(move || {
+            let response = list_durable_session_files(&session_id, &inspection, &query)?;
+            Ok(redacted_json_response(response, policy))
+        })
+        .await;
+    }
+
     let context =
         resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
             .await;
@@ -5056,7 +5092,7 @@ async fn list_session_files_scoped(
         Err(err) => return Err(err),
     };
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
     let status_filters = status_filters(query.status.as_deref());
     let path_filter = query.path.as_deref();
@@ -5105,6 +5141,77 @@ async fn list_session_files_scoped(
         },
         policy,
     ))
+}
+
+fn list_durable_session_files(
+    session_id: &str,
+    inspection: &LoadedSessionInspection,
+    query: &ListSessionFilesQuery,
+) -> ServerResult<ListSessionFilesResponse> {
+    let status_filters = status_filters(query.status.as_deref());
+    let path_filter = query.path.as_deref();
+    let mut items = inspection
+        .files()
+        .filter(|file| {
+            status_filters
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|status| status == &file.status))
+        })
+        .filter(|file| {
+            path_filter.is_none_or(|filter| {
+                path_matches_filter(&file.path, filter)
+                    || file
+                        .old_path
+                        .as_deref()
+                        .is_some_and(|old_path| path_matches_filter(old_path, filter))
+            })
+        })
+        .map(|file| durable_session_file_metadata(session_id, inspection, file))
+        .collect::<ServerResult<Vec<_>>>()?;
+    items.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let total = items.len();
+    let page = query.page.unwrap_or(1).max(1);
+    let per_page = query
+        .per_page
+        .unwrap_or(SESSION_FILE_DEFAULT_PER_PAGE)
+        .clamp(1, SESSION_FILE_MAX_PER_PAGE);
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = start.saturating_add(per_page).min(total);
+    let next_page = (end < total).then_some(page + 1);
+
+    Ok(ListSessionFilesResponse {
+        items: items[start..end].to_vec(),
+        total,
+        page,
+        per_page,
+        next_page,
+        base_snapshot: inspection.from_snapshot(),
+        snapshot: inspection.to_snapshot(),
+    })
+}
+
+fn durable_session_file_metadata(
+    session_id: &str,
+    inspection: &LoadedSessionInspection,
+    stat: &SnapshotDiffFileStat,
+) -> ServerResult<SessionFileMetadata> {
+    let file = inspection
+        .file(&stat.path)
+        .expect("durable file originated from this inspection");
+    Ok(SessionFileMetadata {
+        path: stat.path.clone(),
+        old_path: stat.old_path.clone(),
+        status: stat.status.clone(),
+        lines_added: stat.lines_added,
+        lines_removed: stat.lines_removed,
+        binary: stat.binary,
+        size_bytes: file.size_bytes(),
+        content_type: file.content_type().map(ToOwned::to_owned),
+        session_id: session_id.to_string(),
+        base_snapshot: inspection.from_snapshot(),
+        snapshot: inspection.to_snapshot(),
+    })
 }
 
 async fn try_dispatch_session_files(
@@ -5458,6 +5565,29 @@ pub async fn get_session_file_metadata(
         }
     }
 
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        return run_durable_inspection_blocking(move || {
+            let stat = inspection
+                .file(&requested_path)
+                .ok_or_else(|| {
+                    ServerError::NotFound(format!(
+                        "session '{}' file '{}' was not modified in the durable terminal snapshot",
+                        session_id, requested_path
+                    ))
+                })?
+                .stat();
+            durable_session_file_metadata(&session_id, &inspection, stat).map(Json)
+        })
+        .await;
+    }
+
     let context = resolve_session_file_context(
         &state,
         &tenant_ctx,
@@ -5478,7 +5608,7 @@ pub async fn get_session_file_metadata(
         Err(err) => return Err(err),
     };
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
     let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
@@ -5573,7 +5703,7 @@ async fn read_session_file_content_scoped(
     // A5 fail-closed: the executor-dispatched raw body is an opaque `Response`
     // that is NOT redaction-aware, so it is only taken on the owner path
     // (`None`). An external (redacting) policy skips it and falls through to the
-    // AgentFS snapshot path below, which IS redacted — an un-redacted body never
+    // AgentHarborFS snapshot path below, which IS redacted — an un-redacted body never
     // reaches an external audience.
     if query.snapshot_id.is_none() && policy == RedactionPolicy::None {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
@@ -5589,6 +5719,58 @@ async fn read_session_file_content_scoped(
                 return Ok(response);
             }
         }
+    }
+
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        state,
+        tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        let file = inspection.file(&requested_path).ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "session '{}' file '{}' was not modified in the durable terminal snapshot",
+                session_id, requested_path
+            ))
+        })?;
+        if file.stat().status == "deleted" {
+            return Err(ServerError::NotFound(format!(
+                "session '{}' file '{}' was deleted in the durable terminal snapshot",
+                session_id, requested_path
+            )));
+        }
+        let content = file
+            .content_async()
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+            .ok_or_else(|| {
+                ServerError::Internal(format!(
+                    "durable terminal snapshot omitted content for '{}'",
+                    requested_path
+                ))
+            })?;
+        return run_durable_inspection_blocking(move || {
+            let bytes = maybe_redact_file_bytes(content.bytes, policy);
+            let size_bytes = u64::try_from(bytes.len()).map_err(|_| {
+                ServerError::Internal(
+                    "durable file size does not fit response metadata".to_string(),
+                )
+            })?;
+            raw_file_response(
+                &headers,
+                bytes,
+                &content.content_type,
+                size_bytes,
+                &[
+                    ("x-ah-session-id", session_id),
+                    ("x-ah-snapshot-id", content.snapshot_id),
+                    ("x-ah-file-path", content.path),
+                ],
+            )
+        })
+        .await;
     }
 
     let context =
@@ -5610,7 +5792,7 @@ async fn read_session_file_content_scoped(
         Err(err) => return Err(err),
     };
     let file = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .read_snapshot_file(&context.snapshot.id, &requested_path)?;
 
     // Owner path (`None`) is byte-identical to pre-change: same bytes, same
@@ -5680,6 +5862,45 @@ async fn get_session_file_diff_scoped(
         }
     }
 
+    if let Some(inspection) = load_matching_durable_session_inspection(
+        state,
+        tenant_ctx,
+        &session_id,
+        query.snapshot_id.as_deref(),
+    )
+    .await?
+    {
+        return run_durable_inspection_blocking(move || {
+            let file = inspection.file(&requested_path).ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "session '{}' file '{}' was not modified in the durable terminal snapshot",
+                    session_id, requested_path
+                ))
+            })?;
+            let stat = file.stat();
+            Ok(redacted_json_response(
+                SessionFileDiffResponse {
+                    path: stat.path.clone(),
+                    old_path: stat.old_path.clone(),
+                    status: stat.status.clone(),
+                    diff: file.diff().to_string(),
+                    lines_added: stat.lines_added,
+                    lines_removed: stat.lines_removed,
+                    binary: stat.binary,
+                    context_lines: query
+                        .context
+                        .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
+                        .min(SESSION_FILE_MAX_CONTEXT),
+                    session_id,
+                    base_snapshot: inspection.from_snapshot(),
+                    snapshot: inspection.to_snapshot(),
+                },
+                policy,
+            ))
+        })
+        .await;
+    }
+
     let context =
         resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
             .await;
@@ -5697,7 +5918,7 @@ async fn get_session_file_diff_scoped(
         Err(err) => return Err(err),
     };
     let diff = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .diff_snapshots(&context.snapshot.id, &context.base_snapshot.id)?;
     let stat = find_session_diff_file(&diff.files, &requested_path).ok_or_else(|| {
         ServerError::NotFound(format!(
@@ -5742,7 +5963,7 @@ async fn resolve_session_file_context(
     require_tenant_session(state, tenant_ctx, session_id).await?;
 
     let snapshots = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_snapshots_for_tenant(
             &ListSnapshotsQuery {
                 workspace_path: None,
@@ -5755,14 +5976,14 @@ async fn resolve_session_file_context(
         .snapshots;
     let first = snapshots.first().ok_or_else(|| {
         ServerError::NotFound(format!(
-            "session '{}' has no AgentFS snapshots for file browsing",
+            "session '{}' has no AgentHarborFS snapshots for file browsing",
             session_id
         ))
     })?;
 
     if let Some(snapshot_id) = snapshot_id {
-        require_agentfs_snapshot_access(state, tenant_ctx, snapshot_id)?;
-        let snapshot = state.agentfs_snapshots.get_snapshot(snapshot_id)?;
+        require_agentharborfs_snapshot_access(state, tenant_ctx, snapshot_id)?;
+        let snapshot = state.agentharborfs_snapshots.get_snapshot(snapshot_id)?;
         if snapshot.session_id.as_deref() != Some(session_id) {
             return Err(ServerError::BadRequest(format!(
                 "snapshot '{}' does not belong to session '{}'",
@@ -5771,8 +5992,8 @@ async fn resolve_session_file_context(
         }
 
         let base_snapshot = if let Some(branch_id) = snapshot.branch_id.as_deref() {
-            require_agentfs_branch_access(state, tenant_ctx, branch_id)?;
-            state.agentfs_snapshots.get_branch(branch_id)?.base_snapshot
+            require_agentharborfs_branch_access(state, tenant_ctx, branch_id)?;
+            state.agentharborfs_snapshots.get_branch(branch_id)?.base_snapshot
         } else {
             snapshot_reference(first)
         };
@@ -5785,9 +6006,9 @@ async fn resolve_session_file_context(
     }
 
     let branches = state
-        .agentfs_snapshots
+        .agentharborfs_snapshots
         .list_branches_for_tenant(
-            &ListAgentFsBranchesQuery {
+            &ListAgentHarborFsBranchesQuery {
                 workspace_path: None,
                 session_id: Some(session_id.to_string()),
             },
@@ -5817,7 +6038,63 @@ async fn resolve_session_file_context(
 }
 
 fn normalize_session_request_path(path: &str) -> ServerResult<String> {
-    Ok(safe_agentfs_snapshot_relative_path(path)?.to_string_lossy().replace('\\', "/"))
+    Ok(safe_agentharborfs_snapshot_relative_path(path)?
+        .to_string_lossy()
+        .replace('\\', "/"))
+}
+
+async fn load_matching_durable_session_inspection(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    snapshot_id: Option<&str>,
+) -> ServerResult<Option<LoadedSessionInspection>> {
+    let Some(inspection) = load_durable_session_inspection(state, tenant_ctx, session_id).await?
+    else {
+        return Ok(None);
+    };
+    if !inspection.matches_head_snapshot(snapshot_id) {
+        return Err(ServerError::NotFound(format!(
+            "snapshot '{}' is not available in the durable terminal inspection for session '{}'",
+            snapshot_id.unwrap_or_default(),
+            session_id
+        )));
+    }
+    Ok(Some(inspection))
+}
+
+async fn load_durable_session_inspection(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<LoadedSessionInspection>> {
+    // A current local or executor binding always outranks a bundle left by an
+    // earlier owner of the same parent alias. Explicit snapshot queries skip
+    // live RPC dispatch, so this guard is also required there to prevent a
+    // matching stale snapshot id from reviving superseded inspection state.
+    if route_verified_session(state, tenant_ctx, session_id).await.is_some() {
+        return Ok(None);
+    }
+    let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
+        return Ok(None);
+    };
+    DurableSessionInspectionStore::new(recordings_dir)
+        .load_async(&tenant_id_string(tenant_ctx), session_id)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))
+}
+
+async fn run_durable_inspection_blocking<T>(
+    operation: impl FnOnce() -> ServerResult<T> + Send + 'static,
+) -> ServerResult<T>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(operation).await.map_err(|error| {
+        ServerError::Internal(format!(
+            "durable terminal inspection response task failed: {error}"
+        ))
+    })?
 }
 
 #[derive(Debug, Clone)]
@@ -6172,7 +6449,7 @@ fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
     }
     if !workspace.join(".git").exists() {
         return Err(ServerError::NotFound(format!(
-            "session '{}' has no AgentFS snapshots and workspace '{}' is not a git worktree",
+            "session '{}' has no AgentHarborFS snapshots and workspace '{}' is not a git worktree",
             session.id,
             workspace.display()
         )));
@@ -6200,7 +6477,7 @@ fn read_git_worktree_regular_file(
     workspace: &FsPath,
     relative_path: &str,
 ) -> ServerResult<Vec<u8>> {
-    let path = safe_agentfs_snapshot_relative_path(relative_path)?;
+    let path = safe_agentharborfs_snapshot_relative_path(relative_path)?;
     let display_path = workspace.join(&path);
     match read_regular_file_no_follow(workspace, &path) {
         Ok(Some(bytes)) => Ok(bytes),
@@ -6229,7 +6506,7 @@ fn try_read_git_worktree_regular_file(
     workspace: &FsPath,
     relative_path: &str,
 ) -> ServerResult<Option<Vec<u8>>> {
-    let path = safe_agentfs_snapshot_relative_path(relative_path)?;
+    let path = safe_agentharborfs_snapshot_relative_path(relative_path)?;
     let display_path = workspace.join(&path);
     match read_regular_file_no_follow(workspace, &path) {
         Ok(bytes) => Ok(bytes),
@@ -6429,7 +6706,10 @@ fn session_file_metadata(
     let content = if stat.status == "deleted" {
         None
     } else {
-        match state.agentfs_snapshots.read_snapshot_file(&context.snapshot.id, &stat.path) {
+        match state
+            .agentharborfs_snapshots
+            .read_snapshot_file(&context.snapshot.id, &stat.path)
+        {
             Ok(file) => Some(file),
             Err(ServerError::NotFound(_)) => None,
             Err(err) => return Err(err),
@@ -6572,6 +6852,12 @@ pub async fn delete_session(
             | SessionStatus::Stopped
     );
 
+    // The executor is the only authoritative source for remote workspace
+    // inspection. Capture it before task-controller cancellation, status
+    // events, database deletion, or durable-alias reclamation can destroy the
+    // route, executor, or metadata needed by the capture.
+    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
     // (Durable-Execution-State-and-HA M8b §4); other cancel failures are
@@ -6584,8 +6870,6 @@ pub async fn delete_session(
         }
     }
 
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
-
     if !was_terminal {
         let event = SessionEvent::status(
             SessionStatus::Cancelled,
@@ -6594,6 +6878,17 @@ pub async fn delete_session(
         if let Err(e) = state.session_store.add_session_event(&session_id, event).await {
             maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
         }
+    }
+
+    if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+        DurableSessionInspectionStore::new(recordings_dir)
+            .remove_session_async(tenant_ctx.org_id().as_str(), &session_id)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "failed to reclaim durable terminal inspection for session '{session_id}': {error}"
+                ))
+            })?;
     }
 
     // Delete from database. The session-store write IS the OLTP control write;
@@ -6611,6 +6906,9 @@ pub async fn stop_session(
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
     let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // Stop can delete the executor-side workspace. Finalize any active remote
+    // launch before invoking the controller or mutating terminal state.
+    teardown_active_vm_session_for_lifecycle(&state, &session_id, "stop session").await?;
     if let Some(controller) = state.task_controller.as_ref() {
         if let Err(e) = controller.stop_task(&session_id).await {
             // Durable-Execution-State-and-HA M8b (§4): if the normal stop failed
@@ -6634,7 +6932,6 @@ pub async fn stop_session(
             maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
         }
     }
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "stop session").await?;
     Ok(())
 }
 
@@ -6805,6 +7102,86 @@ pub async fn resume_session(
     Ok(())
 }
 
+fn validate_delivery_operation_id(operation_id: &str) -> ServerResult<()> {
+    if operation_id.is_empty()
+        || operation_id.len() > 128
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ServerError::BadRequest(
+            "delivery operation id must contain 1-128 ASCII identifier characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn session_prompt_delivery_response(
+    session_id: String,
+    operation_id: String,
+    state: ah_local_db::SessionDeliveryState,
+    structured_prompt_unavailable: bool,
+) -> SessionPromptResponse {
+    use ah_local_db::SessionDeliveryState;
+
+    let (accepted, stop_reason) = match state {
+        SessionDeliveryState::Pending => (true, None),
+        SessionDeliveryState::Acknowledged | SessionDeliveryState::Delivered => (true, None),
+        SessionDeliveryState::Reconciled => (false, Some("delivery_reconciled".to_string())),
+        SessionDeliveryState::InFlight | SessionDeliveryState::Uncertain => {
+            (false, Some("delivery_uncertain".to_string()))
+        }
+        SessionDeliveryState::Rejected if structured_prompt_unavailable => {
+            (false, Some("structured_prompt_unavailable".to_string()))
+        }
+        SessionDeliveryState::Rejected => (false, Some("delivery_rejected".to_string())),
+        // The exact payload is durably reserved and may still be completed by
+        // the request which owns this live pre-transport claim. A stable retry
+        // must report that accepted reservation instead of returning an HTTP
+        // error while the original request can later deliver it.
+        SessionDeliveryState::Claimed => (true, None),
+    };
+
+    SessionPromptResponse {
+        session_id,
+        accepted,
+        operation_id: Some(operation_id),
+        delivery_state: Some(state.as_str().to_string()),
+        stop_reason,
+        limit_chars: None,
+        used_chars: None,
+        current_chars: None,
+        over_limit_by: None,
+        remaining_chars: None,
+    }
+}
+
+fn prompt_delivery_error_has_reportable_operation(
+    error: &ServerError,
+    state: ah_local_db::SessionDeliveryState,
+) -> bool {
+    use ah_local_db::SessionDeliveryState;
+
+    matches!(
+        state,
+        SessionDeliveryState::Acknowledged
+            | SessionDeliveryState::Delivered
+            | SessionDeliveryState::InFlight
+            | SessionDeliveryState::Uncertain
+    ) || (state == SessionDeliveryState::Rejected
+        // A losing concurrent caller can observe the winner's terminal
+        // rejection after its own immutable-payload reservation failed. The
+        // stored state belongs to the winner and must never turn that caller's
+        // payload conflict into a successful replay response.
+        && !matches!(error, ServerError::Conflict(_)))
+        || (state == SessionDeliveryState::Claimed
+            && matches!(
+                error,
+                ServerError::Conflict(detail)
+                    if detail.contains("owned by another worker")
+            ))
+}
+
 /// Inject a prompt/message into a running session.
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -6817,21 +7194,10 @@ pub async fn prompt_session(
     if message.is_empty() {
         return Err(ServerError::BadRequest("prompt cannot be empty".into()));
     }
-    let message_chars = message.chars().count();
-    if message_chars > MAX_CONTEXT_CHARS {
-        return Ok(Json(SessionPromptResponse {
-            session_id,
-            accepted: false,
-            stop_reason: Some("context_limit".into()),
-            limit_chars: Some(MAX_CONTEXT_CHARS),
-            used_chars: Some(message_chars),
-            current_chars: Some(0),
-            over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
-            remaining_chars: Some(0),
-        }));
+    if let Some(operation_id) = payload.operation_id.as_deref() {
+        validate_delivery_operation_id(operation_id)?;
     }
-
-    let mut session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     // Multi-Participant-Sessions M0: authorize the additive `from` sender
     // against the caller's credential. Omitting `from` attributes the delivery
@@ -6851,119 +7217,247 @@ pub async fn prompt_session(
         None => None,
     };
 
-    // Session-Lifecycle M0: a paused session is *Dormant*, not un-addressable.
-    // Liveness is authoritative state (see `specs/Public/Session-Lifecycle.md`).
-    // Rather than erroring on a paused session (the previous behavior), record
-    // the message into the session's durable history and persist the
-    // authoritative restore-state as `Resuming` so the unified-delivery path
-    // (Session-Lifecycle M1) materializes a process and consumes it. The
-    // session remains addressable while dormant.
-    if matches!(
-        session.session.status.liveness(),
-        ah_rest_api_contract::SessionLiveness::Dormant
-    ) && matches!(
-        session.session.status,
-        SessionStatus::Paused | SessionStatus::Pausing
-    ) {
-        session.session.status = SessionStatus::Resuming;
-        state.session_store.update_session(&session_id, &session).await?;
-        if let Some(participant) = participant.as_ref() {
-            record_participant_roster(&state, &session_id, participant).await?;
-        }
-        state
-            .session_store
-            .add_session_event(
-                &session_id,
-                SessionEvent::log(
-                    SessionLogLevel::Info,
-                    format!("user: {}", message),
-                    None,
-                    chrono::Utc::now().timestamp_millis() as u64,
-                ),
-            )
-            .await?;
-        return Ok(Json(SessionPromptResponse {
-            session_id,
-            accepted: true,
-            stop_reason: None,
-            limit_chars: None,
-            used_chars: None,
-            current_chars: None,
-            over_limit_by: None,
-            remaining_chars: None,
-        }));
+    // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It
+    // selects a dedicated structured live subscriber or the durable dormant
+    // resume recipe, and records history only after that route succeeds.
+    let operation_id =
+        payload.operation_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let idempotency_key = serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "prompt": &payload.prompt,
+        "from": &payload.from,
+    }))
+    .map_err(|error| ServerError::Internal(format!("serialize prompt identity: {error}")))?;
+    let delivery_store = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+        ServerError::NotImplemented("session delivery requires the durable inbox".to_string())
+    })?;
+    // Once a stable operation exists, its original admission decision is part
+    // of that operation. Rechecking the now-larger session context would make
+    // an exact replay lie that an already accepted/delivered request was never
+    // attempted. A mismatched replay still reaches the journal and conflicts
+    // against its immutable full-payload key below.
+    let existing_stable_operation = if payload.operation_id.is_some() {
+        delivery_store
+            .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?
+    } else {
+        None
+    };
+    if existing_stable_operation.as_ref().is_some_and(|existing| {
+        existing.message != message
+            || existing.idempotency_key != idempotency_key
+            || !existing
+                .completion
+                .retry_compatible(&ah_local_db::SessionDeliveryCompletion::Direct)
+    }) {
+        return Err(ServerError::Conflict(format!(
+            "stable operation id {operation_id} was reused with different input"
+        )));
     }
-
-    let current_context = current_context_chars(&state, &session_id, &session.session).await?;
-    if current_context + message_chars > MAX_CONTEXT_CHARS {
-        let over_by = current_context + message_chars - MAX_CONTEXT_CHARS;
-        let remaining = MAX_CONTEXT_CHARS.saturating_sub(current_context);
+    let is_stable_retry = existing_stable_operation.is_some();
+    let message_chars = message.chars().count();
+    if !is_stable_retry && message_chars > MAX_CONTEXT_CHARS {
         return Ok(Json(SessionPromptResponse {
             session_id,
             accepted: false,
+            operation_id: None,
+            delivery_state: None,
             stop_reason: Some("context_limit".into()),
             limit_chars: Some(MAX_CONTEXT_CHARS),
-            used_chars: Some(current_context + message_chars),
-            current_chars: Some(current_context),
-            over_limit_by: Some(over_by),
-            remaining_chars: Some(remaining),
+            used_chars: Some(message_chars),
+            current_chars: Some(0),
+            over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
+            remaining_chars: Some(0),
         }));
     }
-
-    // Ensure session is marked running and event stream is primed.
-    if matches!(
-        session.session.status,
-        SessionStatus::Queued | SessionStatus::Provisioning
-    ) {
-        session.session.status = SessionStatus::Running;
-        state.session_store.update_session(&session_id, &session).await?;
-        state
-            .session_store
-            .add_session_event(
-                &session_id,
-                SessionEvent::status(
-                    SessionStatus::Running,
-                    chrono::Utc::now().timestamp_millis() as u64,
-                ),
-            )
-            .await?;
+    if !is_stable_retry {
+        let current_context = current_context_chars(&state, &session_id, &session.session).await?;
+        if current_context + message_chars > MAX_CONTEXT_CHARS {
+            let over_by = current_context + message_chars - MAX_CONTEXT_CHARS;
+            let remaining = MAX_CONTEXT_CHARS.saturating_sub(current_context);
+            return Ok(Json(SessionPromptResponse {
+                session_id,
+                accepted: false,
+                operation_id: None,
+                delivery_state: None,
+                stop_reason: Some("context_limit".into()),
+                limit_chars: Some(MAX_CONTEXT_CHARS),
+                used_chars: Some(current_context + message_chars),
+                current_chars: Some(current_context),
+                over_limit_by: Some(over_by),
+                remaining_chars: Some(remaining),
+            }));
+        }
     }
-
-    if let Some(participant) = participant.as_ref() {
-        record_participant_roster(&state, &session_id, participant).await?;
-    }
-
-    state
-        .session_store
-        .add_session_event(
-            &session_id,
-            SessionEvent::log(
-                SessionLogLevel::Info,
-                format!("user: {}", message),
-                None,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-
-    let controller = state
-        .task_controller
-        .as_ref()
-        .ok_or_else(|| ServerError::NotImplemented("live prompt delivery unavailable".into()))?;
-    controller
-        .inject_message(&session_id, message)
+    let delivery = crate::session_delivery::deliver_prompt_operation(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        crate::session_delivery::PromptDeliveryRequest {
+            session_id: &session_id,
+            liveness_status: session.session.status,
+            message,
+            deliverer: ah_rest_api_contract::SessionDeliverer::Human,
+            from: participant,
+            operation_id: operation_id.clone(),
+            idempotency_key,
+        },
+    )
+    .await;
+    let operation = delivery_store
+        .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
         .await
-        .map_err(|e| ServerError::Internal(format!("failed to deliver prompt: {e}")))?;
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
 
-    Ok(Json(SessionPromptResponse {
+    match (delivery, operation) {
+        (Ok(_), Some(operation)) => Ok(Json(session_prompt_delivery_response(
+            session_id,
+            operation_id,
+            operation.state,
+            false,
+        ))),
+        (Err(error), Some(operation))
+            if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
+        {
+            Ok(Json(session_prompt_delivery_response(
+                session_id,
+                operation_id,
+                operation.state,
+                matches!(&error, ServerError::StructuredPromptUnavailable(_)),
+            )))
+        }
+        (Err(error), Some(_)) => Err(error),
+        (Ok(_), None) => Err(ServerError::Internal(
+            "session delivery operation disappeared".to_string(),
+        )),
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// Reconcile an ambiguous durable prompt operation from external evidence.
+///
+/// In hosted mode this is restricted to an authenticated, bound `task.steer`
+/// holder for the addressed session. Single-user mode treats the local user as
+/// the operator. The state decision and audit record commit atomically; a
+/// proven-delivered operation is finalized without repeating transport.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{session_id}/delivery-operations/{operation_id}/reconcile",
+    params(
+        ("session_id" = String, Path, description = "Session that owns the delivery operation"),
+        ("operation_id" = String, Path, description = "Stable delivery operation identifier")
+    ),
+    request_body = SessionDeliveryReconciliationRequest,
+    responses(
+        (status = 200, description = "Delivery operation reconciled", body = SessionDeliveryReconciliationResponse),
+        (status = 400, description = "Invalid operation identifier or reconciliation evidence"),
+        (status = 401, description = "Authentication required in multi-tenant mode"),
+        (status = 403, description = "Authenticated caller lacks a bound task.steer grant"),
+        (status = 404, description = "Session or session-owned delivery operation not found"),
+        (status = 409, description = "Delivery operation is no longer uncertain"),
+        (status = 500, description = "Durable reconciliation or projection failed"),
+        (status = 501, description = "Durable session delivery inbox is unavailable")
+    ),
+    security(
+        (),
+        ("bearer_jwt" = [])
+    ),
+    tag = "sessions"
+)]
+pub async fn reconcile_session_delivery(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    State(state): State<AppState>,
+    Path((session_id, operation_id)): Path<(String, String)>,
+    Json(payload): Json<SessionDeliveryReconciliationRequest>,
+) -> ServerResult<Json<SessionDeliveryReconciliationResponse>> {
+    validate_delivery_operation_id(&operation_id)?;
+    let evidence = payload.evidence.trim();
+    if evidence.is_empty() || evidence.len() > 4_096 {
+        return Err(ServerError::BadRequest(
+            "reconciliation evidence must contain 1-4096 UTF-8 bytes".to_string(),
+        ));
+    }
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    let authority = crate::handlers::running_agent::request_caller_authority(
+        &state,
+        &principal,
+        &tenant_ctx,
+        &session,
+    )
+    .await;
+    if state.config.deployment_mode == DeploymentMode::MultiTenant && !authority.may_impersonate {
+        return Err(ServerError::Forbidden(
+            "delivery reconciliation requires an authenticated task.steer grant".to_string(),
+        ));
+    }
+
+    let store = state
+        .session_store
+        .session_delivery_store(tenant_ctx.org_id().as_str())
+        .ok_or_else(|| {
+            ServerError::NotImplemented(
+                "session delivery reconciliation requires the durable inbox".to_string(),
+            )
+        })?;
+    let existing = store
+        .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?
+        .ok_or_else(|| ServerError::NotFound("session delivery operation not found".to_string()))?;
+    if existing.state != ah_local_db::SessionDeliveryState::Uncertain {
+        return Err(ServerError::Conflict(format!(
+            "session delivery operation is {}, not uncertain",
+            existing.state.as_str()
+        )));
+    }
+
+    let delivered = payload.outcome == SessionDeliveryReconciliationOutcome::Delivered;
+    let actor = principal
+        .0
+        .as_ref()
+        .map(|claims| claims.sub.as_str())
+        .unwrap_or_else(|| tenant_ctx.org_id().as_str());
+    let operation = crate::session_delivery::reconcile_session_delivery_operation(
+        &state.session_store,
+        &operation_id,
+        &session_id,
+        tenant_ctx.org_id().as_str(),
+        delivered,
+        evidence,
+        actor,
+    )
+    .await
+    .map_err(|error| ServerError::Internal(error.to_string()))?;
+
+    if !delivered {
+        // The current launcher may retain process-local knowledge that this
+        // operation was accepted or ambiguous. The evidence-backed decision
+        // is now authoritative, so close that readiness lease before allowing
+        // the same stable id to be retried against a fresh materializer.
+        let revoked = if let Some(task_controller) = state.task_controller.as_ref() {
+            task_controller.revoke_structured_prompt(&session_id).await
+        } else {
+            false
+        };
+        tracing::info!(
+            session_id = %session_id,
+            operation_id = %operation_id,
+            revoked,
+            "Revoked structured-prompt lease after not-delivered reconciliation"
+        );
+    }
+
+    Ok(Json(SessionDeliveryReconciliationResponse {
         session_id,
-        accepted: true,
-        stop_reason: None,
-        limit_chars: None,
-        used_chars: None,
-        current_chars: None,
-        over_limit_by: None,
-        remaining_chars: None,
+        operation_id,
+        state: operation.state.as_str().to_string(),
+        outcome: payload.outcome,
+        finalized: operation.state == ah_local_db::SessionDeliveryState::Delivered,
     }))
 }
 
@@ -9620,6 +10114,141 @@ mod tests {
         path
     }
 
+    struct FailureLog(PathBuf);
+
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_delivery_state_does_not_mask_an_immutable_payload_conflict() {
+        let log_path = create_test_log("rejected-delivery-payload-conflict");
+        let _failure_log = FailureLog(log_path.clone());
+        let conflict = ServerError::Conflict(
+            "stable operation id was reused with different input".to_string(),
+        );
+
+        assert!(!prompt_delivery_error_has_reportable_operation(
+            &conflict,
+            ah_local_db::SessionDeliveryState::Rejected,
+        ));
+        assert!(prompt_delivery_error_has_reportable_operation(
+            &ServerError::StructuredPromptUnavailable("consumer absent".to_string()),
+            ah_local_db::SessionDeliveryState::Rejected,
+        ));
+        std::fs::write(
+            &log_path,
+            "rejected terminal state preserved delivery errors but not payload conflicts\n",
+        )
+        .expect("write successful payload-conflict test log");
+    }
+
+    /// The task projection's batched AHR read is isolated per recording: one
+    /// malformed file produces no AHR events for that session without hiding
+    /// events reconstructed from a valid sibling recording.
+    #[tokio::test]
+    async fn task_projection_event_batch_isolates_corrupt_ahr_recording() {
+        let log_path = create_test_log("task-projection-corrupt-ahr-isolation");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let valid_session_id = "valid-task-projection-session";
+        let corrupt_session_id = "corrupt-task-projection-session";
+        let valid_event = SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000);
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        writer
+            .write_event(valid_session_id, &valid_event, 0)
+            .expect("write valid task projection event");
+        writer.flush_session(valid_session_id);
+
+        let corrupt_path = crate::ahr_events::events_ahr_path(&recordings_dir, corrupt_session_id);
+        std::fs::create_dir_all(corrupt_path.parent().expect("corrupt recording parent"))
+            .expect("create corrupt recording directory");
+        std::fs::write(&corrupt_path, [0_u8; 16]).expect("write invalid AHR magic fixture");
+
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let events = load_session_events_batch(
+            &state,
+            &[valid_session_id.to_string(), corrupt_session_id.to_string()],
+        )
+        .await
+        .expect("one corrupt recording must not fail the event batch");
+
+        assert_eq!(events.get(valid_session_id), Some(&vec![valid_event]));
+        assert_eq!(events.get(corrupt_session_id), Some(&Vec::new()));
+        std::fs::write(
+            &log_path,
+            "valid sibling events preserved; corrupt recording isolated\n",
+        )
+        .expect("write successful test log");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn durable_inspection_response_work_does_not_block_runtime_worker() {
+        let log_path = create_test_log("durable-inspection-response-blocking-boundary");
+        let _failure_log = FailureLog(log_path.clone());
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocking_entered = Arc::clone(&entered);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = release_tx.send(());
+        });
+
+        let started = std::time::Instant::now();
+        let work = tokio::spawn(async move {
+            run_durable_inspection_blocking(move || {
+                blocking_entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                release_rx.recv_timeout(Duration::from_secs(2)).map_err(|error| {
+                    ServerError::Internal(format!("release blocking response fixture: {error}"))
+                })?;
+                Ok(())
+            })
+            .await
+        });
+        while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "durable response work stalled the single Tokio worker for {:?}; log={}",
+            started.elapsed(),
+            log_path.display()
+        );
+
+        work.await
+            .expect("join durable response blocking task")
+            .expect("durable response blocking task succeeds");
+        release.join().expect("join response fixture release thread");
+        std::fs::write(
+            &log_path,
+            "durable response transformation stayed outside the Tokio worker\n",
+        )
+        .expect("write successful response-boundary test log");
+    }
+
     async fn echo_decoded_session_route_id(
         matched_path: Result<MatchedPath, MatchedPathRejection>,
         path_params: Result<RawPathParams, RawPathParamsRejection>,
@@ -9722,8 +10351,8 @@ mod tests {
             .await
             .unwrap();
         let snapshot = state
-            .agentfs_snapshots
-            .create_snapshot(CreateAgentFsSnapshot {
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
                 workspace_path: workspace.path().to_string_lossy().to_string(),
                 session_id: Some(parent_id.to_string()),
                 branch_id: None,
@@ -9774,7 +10403,7 @@ mod tests {
             );
         }
         // These are the two active task-or-session editor routes. Their
-        // handlers retain resolve_editor_scope plus tenant/AgentFS ownership.
+        // handlers retain resolve_editor_scope plus tenant/AgentHarborFS ownership.
         for matched_path in [
             "/api/v1/sessions/:id/sandbox-diff",
             "/api/v1/sessions/:id/stash",
@@ -10140,7 +10769,7 @@ mod tests {
             parent_session_ids: Vec::new(),
             continues_from: None,
             forked_from: None,
-            agentfs_branch_id: None,
+            agentharborfs_branch_id: None,
             base_snapshot: None,
             starting_point_selection: None,
             starting_point_fallback_reason: None,

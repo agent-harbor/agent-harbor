@@ -27,7 +27,14 @@ const AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV: &str = "AH_CLAUDE_DYNAMIC_CREDENT
 const AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV: &str = "AH_CLAUDE_AUTH_HELPER_TOKEN_FILE";
 const CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV: &str = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS";
 const AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE: &str = "agent-harbor-auth-token";
+/// The `apiKeyHelper` script Claude Code executes. The extension is load-bearing
+/// on Windows: the file is spawned by Claude Code through the platform shell, so
+/// it must be a batch file there rather than a `#!/bin/sh` script. See
+/// `install_dynamic_claude_auth_helper`.
+#[cfg(not(windows))]
 const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.sh";
+#[cfg(windows)]
+const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.cmd";
 
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
@@ -275,19 +282,30 @@ async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<
         return Ok(None);
     };
     let path = PathBuf::from(path);
+    refresh_oauth_token_if_expired(&path).await.map_err(|_| {
+        AgentError::CredentialCopyFailed(
+            "Selected Claude OAuth credential is invalid, expired, or could not be refreshed"
+                .to_string(),
+        )
+    })?;
     let content = fs::read_to_string(&path).await.map_err(|e| {
         AgentError::CredentialCopyFailed(format!(
             "Failed to read projected Claude credentials {:?}: {}",
             path, e
         ))
     })?;
-    let credentials: ClaudeCredentials = serde_json::from_str(&content).map_err(|e| {
+    let credentials: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
         AgentError::CredentialCopyFailed(format!(
             "Failed to parse projected Claude credentials {:?}: {}",
             path, e
         ))
     })?;
-    let token = credentials.claude_ai_oauth.access_token.trim();
+    let token = credentials
+        .get("claudeAiOauth")
+        .and_then(|oauth| oauth.get("accessToken"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
     if token.is_empty() {
         return Ok(None);
     }
@@ -334,9 +352,32 @@ async fn install_dynamic_claude_auth_helper(
             ))
         })?;
 
+    // The helper is spawned by Claude Code, not by us, so it has to be something
+    // the HOST can execute. A `#!/bin/sh` script is not: Windows has no shebang
+    // handling and no `/bin/sh`, so Claude Code ran the file and got nothing back,
+    // reporting `apiKeyHelper failed: did not return a value` and then exiting 1.
+    // Windows therefore gets a batch file with the same contract.
+    //
+    // Both spellings prefer the env var (which `run_claude` always sets from
+    // `projection.token_file`) and fall back to the token file next to this
+    // helper. The unix fallback is `$HOME/.claude/...`; the Windows one bakes in
+    // the absolute path instead of `%USERPROFILE%`, deliberately -- the projected
+    // home here need not be the OS profile directory, and on Windows those two
+    // genuinely differ.
+    #[cfg(not(windows))]
     let helper_script = format!(
         "#!/bin/sh\nset -eu\nTOKEN_FILE=\"${{{}:-$HOME/.claude/{}}}\"\nexec cat \"$TOKEN_FILE\"\n",
         AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE
+    );
+    #[cfg(windows)]
+    let helper_script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         if defined {env} (set \"TOKEN_FILE=%{env}%\") else (set \"TOKEN_FILE={default}\")\r\n\
+         if not exist \"%TOKEN_FILE%\" exit /b 1\r\n\
+         type \"%TOKEN_FILE%\"\r\n",
+        env = AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV,
+        default = token_file.display()
     );
     tokio::fs::write(&helper_path, helper_script).await.map_err(|e| {
         AgentError::ConfigCreationFailed(format!(
@@ -684,98 +725,18 @@ pub struct ClaudeAiOauth {
 // OAuth token refresh
 // ---------------------------------------------------------------------------
 
-/// Claude OAuth token endpoint.
-/// See: https://docs.anthropic.com/en/docs/build-with-claude/claude-code/oauth
-const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
-
-/// Public OAuth client ID used by Claude Code (extracted from v2.1.15 source).
-const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-
-/// Scopes requested during token refresh (must match the original grant).
-const CLAUDE_OAUTH_SCOPES: &str =
-    "user:profile user:inference user:sessions:claude_code user:mcp_servers";
-
-/// Refresh tokens that expire within this many seconds are considered stale and
-/// will be proactively refreshed to avoid mid-session login prompts.
-const CLAUDE_OAUTH_REFRESH_BUFFER_SECS: u64 = 300; // 5 minutes
-
-/// User-Agent header required by the Cloudflare-fronted token endpoint.
-/// Without this header the endpoint returns HTTP 403 (error code 1010).
-const CLAUDE_OAUTH_USER_AGENT: &str = "claude-code/2.1.0";
-
-/// Response body from the Claude OAuth token endpoint.
-#[derive(Debug, Deserialize)]
-struct ClaudeOAuthRefreshResponse {
-    access_token: String,
-    /// May be absent when the server does not rotate the refresh token.
-    refresh_token: Option<String>,
-    /// Token lifetime in seconds (typically 28 800 = 8 hours).
-    expires_in: u64,
-    /// Space-separated scope list — kept for informational logging only.
-    #[allow(dead_code)]
-    scope: Option<String>,
-}
-
-/// Exchange a refresh token for a fresh access token via the Claude OAuth endpoint.
-///
-/// Returns the parsed response on success.  Callers are responsible for
-/// persisting the new credentials to disk.
-///
-/// Accepts a custom `token_url` so tests can substitute a local mock server;
-/// production callers go through [`refresh_oauth_token_if_expired`] which
-/// supplies `CLAUDE_OAUTH_TOKEN_URL`.
-async fn refresh_claude_oauth_token_at(
-    token_url: &str,
-    refresh_token: &str,
-) -> Result<ClaudeOAuthRefreshResponse, String> {
-    let body = serde_json::json!({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-        "client_id": CLAUDE_OAUTH_CLIENT_ID,
-        "scope": CLAUDE_OAUTH_SCOPES,
-    });
-
-    // The token endpoint is behind Cloudflare which blocks requests without a
-    // recognised User-Agent. Claude Code sends "claude-code/<version>".
-    let client = reqwest::Client::builder()
-        .user_agent(CLAUDE_OAUTH_USER_AGENT)
-        // A 307 or 308 redirect preserves the POST method and body, which
-        // contains the refresh token. Never forward it away from the
-        // provider-pinned token endpoint.
-        // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.8
-        // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.9
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
-    let resp = client
-        .post(token_url)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("OAuth refresh HTTP request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "OAuth refresh returned HTTP {}: {}",
-            status, body_text
-        ));
-    }
-
-    resp.json::<ClaudeOAuthRefreshResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse OAuth refresh response: {}", e))
-}
-
 /// Refresh the OAuth token in `credential_path` if it is expired (or about to expire).
 ///
 /// Returns `Ok(true)` when the token was refreshed and persisted, `Ok(false)` when
-/// the token is still valid, and `Err` on any failure.  The caller should treat
-/// errors as non-fatal — Claude Code can still attempt its own in-memory refresh.
+/// the token is still valid, and `Err` on any failure. Launch preflight treats an
+/// error as fatal so it never starts an agent with credentials already known to
+/// be unusable.
 pub async fn refresh_oauth_token_if_expired(credential_path: &Path) -> Result<bool, String> {
-    refresh_oauth_token_if_expired_at(credential_path, CLAUDE_OAUTH_TOKEN_URL).await
+    refresh_oauth_token_if_expired_at(
+        credential_path,
+        ah_credentials::claude::CLAUDE_OAUTH_TOKEN_URL,
+    )
+    .await
 }
 
 async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
@@ -879,72 +840,24 @@ async fn refresh_oauth_token_if_expired_at(
     credential_path: &Path,
     token_url: &str,
 ) -> Result<bool, String> {
-    // 1. Read and parse the credential file.
-    let content = tokio::fs::read_to_string(credential_path)
-        .await
-        .map_err(|e| format!("Cannot read credential file {:?}: {}", credential_path, e))?;
-
-    let creds: ClaudeCredentials = serde_json::from_str(&content)
-        .map_err(|e| format!("Cannot parse credentials in {:?}: {}", credential_path, e))?;
-
-    // 2. Check expiry (expiresAt is milliseconds since epoch).
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("SystemTime error: {}", e))?
-        .as_millis() as u64;
-
-    let buffer_ms = CLAUDE_OAUTH_REFRESH_BUFFER_SECS * 1000;
-    if creds.claude_ai_oauth.expires_at > now_ms + buffer_ms {
-        debug!(
-            path = ?credential_path,
-            expires_at = creds.claude_ai_oauth.expires_at,
-            "OAuth token still valid, skipping refresh"
-        );
-        return Ok(false);
-    }
-
-    info!(
-        path = ?credential_path,
-        expires_at = creds.claude_ai_oauth.expires_at,
-        now_ms = now_ms,
-        "OAuth token expired or about to expire, attempting refresh"
-    );
-
-    // 3. Refresh.
-    let resp =
-        refresh_claude_oauth_token_at(token_url, &creds.claude_ai_oauth.refresh_token).await?;
-
-    // 4. Build updated credentials, preserving fields that the refresh endpoint
-    //    does not return (subscriptionType, rateLimitTier).
-    let new_expires_at = now_ms + resp.expires_in * 1000;
-    let updated = ClaudeCredentials {
-        claude_ai_oauth: ClaudeAiOauth {
-            access_token: resp.access_token,
-            refresh_token: resp.refresh_token.unwrap_or(creds.claude_ai_oauth.refresh_token),
-            expires_at: new_expires_at,
-            scopes: creds.claude_ai_oauth.scopes,
-            subscription_type: creds.claude_ai_oauth.subscription_type,
-            rate_limit_tier: creds.claude_ai_oauth.rate_limit_tier,
-        },
-    };
-
-    // 5. Write back.
-    let json = serde_json::to_string(&updated)
-        .map_err(|e| format!("Failed to serialize refreshed credentials: {}", e))?;
-    write_owner_only_file(credential_path, &json).await.map_err(|e| {
-        format!(
-            "Failed to write refreshed credentials to {:?}: {}",
-            credential_path, e
+    let refresh_config =
+        ah_credentials::claude::ClaudeOAuthRefreshConfig::for_allowlisted_endpoint(
+            token_url,
+            std::time::Duration::from_secs(10),
         )
-    })?;
-
-    info!(
-        path = ?credential_path,
-        new_expires_at = new_expires_at,
-        "OAuth token refreshed successfully"
-    );
-
-    Ok(true)
+        .map_err(|error| error.to_string())?;
+    let refreshed = ah_credentials::claude::refresh_claude_oauth_file_if_required(
+        credential_path,
+        &refresh_config,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if refreshed {
+        info!(path = ?credential_path, "OAuth token refreshed successfully");
+    } else {
+        debug!(path = ?credential_path, "OAuth token still valid, skipping refresh");
+    }
+    Ok(refreshed)
 }
 
 impl ClaudeAgent {
@@ -4038,6 +3951,50 @@ mod tests {
         assert!(helper_path.exists(), "helper script should exist");
     }
 
+    /// The helper must actually RUN on the host and print the token.
+    ///
+    /// The sibling tests above only assert the file exists, which is precisely
+    /// why a `#!/bin/sh` helper shipped to Windows unnoticed: the file was there,
+    /// the settings pointed at it, and every assertion passed -- but Claude Code
+    /// could not execute it, so it reported `apiKeyHelper failed: did not return
+    /// a value` and exited 1. This test spawns the helper the way Claude Code
+    /// does and checks what it writes to stdout, so the same defect cannot
+    /// recur silently on any platform.
+    #[tokio::test]
+    async fn dynamic_auth_helper_executes_and_prints_the_token() {
+        use tempfile::TempDir;
+
+        let temp_home = TempDir::new().unwrap();
+        let projection =
+            install_dynamic_claude_auth_helper(temp_home.path(), "sk-ant-oat01-exec-test")
+                .await
+                .unwrap();
+
+        // Spawn it exactly as a shell-less consumer would: the file itself, with
+        // the same environment variable the agent launch path sets.
+        let output = std::process::Command::new(&projection.helper_path)
+            .env(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, &projection.token_file)
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "apiKeyHelper {:?} must be executable on this host: {error}",
+                    projection.helper_path
+                )
+            });
+
+        assert!(
+            output.status.success(),
+            "apiKeyHelper exited with {:?}; stderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "sk-ant-oat01-exec-test",
+            "apiKeyHelper must print exactly the projected token"
+        );
+    }
+
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_dynamic_auth_helper_preserves_existing_settings() {
@@ -4660,7 +4617,7 @@ mod tests {
         assert!(result.is_err(), "unreachable endpoint should produce Err");
         let err_msg = result.unwrap_err();
         assert!(
-            err_msg.contains("OAuth refresh HTTP request failed"),
+            err_msg.contains("Claude OAuth refresh request failed"),
             "error should mention HTTP failure, got: {}",
             err_msg
         );
@@ -4778,7 +4735,7 @@ mod tests {
 
             let result = refresh_oauth_token_if_expired_at(
                 &credential_path,
-                &format!("http://{redirect_address}/oauth/token"),
+                &format!("http://{redirect_address}/v1/oauth/token"),
             )
             .await;
             let source_request = tokio::time::timeout(std::time::Duration::from_secs(2), redirect)

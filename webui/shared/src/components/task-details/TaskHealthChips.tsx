@@ -6,7 +6,7 @@
  *
  * Renders the two session-health chips on the Task Details header:
  * - **⛨ N halts prevented** — deep-links to the Session Analytics session view.
- * - **◳ N changes recorded · S MB** — opens the AgentFS Snapshot Browser.
+ * - **◳ N changes recorded · S MB** — opens the AgentHarborFS Snapshot Browser.
  *
  * Pure view: all counts/labels/deep-link intents come from the
  * `task-health-chips-vm` ViewModel; this component maps semantic state to

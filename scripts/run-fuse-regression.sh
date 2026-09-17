@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-MOUNTPOINT=${1:-/tmp/agentfs}
+MOUNTPOINT=${1:-/tmp/agentharborfs}
 HARNESS_OPTIONS=${HARNESS_OPTIONS:-j32}
 
 cleanup() {
@@ -16,7 +16,7 @@ trap cleanup EXIT
 cleanup
 
 # Manual smoke mount
-AGENTFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$MOUNTPOINT"
+AGENTHARBORFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$MOUNTPOINT"
 sudo just test-fuse-basic "$MOUNTPOINT"
 just umount-fuse "$MOUNTPOINT"
 

@@ -29,19 +29,19 @@ if [[ -n "${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ]] && command -v ah >/dev/null 2>&1;
   ah server bootstrap-from-carrier --allow-missing-carrier
 fi
 
-# SC31: fork the in-VM AgentFS control-plane daemon if the image
+# SC31: fork the in-VM AgentHarborFS control-plane daemon if the image
 # bake installed it. The dispatcher (`InVmLocalServices::
-# execute_agent`) reads `AGENTFS_INTERPOSE_SOCKET` to find the
+# execute_agent`) reads `AGENTHARBORFS_INTERPOSE_SOCKET` to find the
 # control socket; when the daemon is absent the dispatcher falls
 # back to its existing git-backed branch path.
-if command -v agentfs-daemon >/dev/null 2>&1; then
-  mkdir -p /var/lib/agentfs-daemon/backstore 2>/dev/null || true
-  export AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock
-  rm -f "$AGENTFS_INTERPOSE_SOCKET" 2>/dev/null || true
-  agentfs-daemon "$AGENTFS_INTERPOSE_SOCKET" \
+if command -v agentharborfs-daemon >/dev/null 2>&1; then
+  mkdir -p /var/lib/agentharborfs-daemon/backstore 2>/dev/null || true
+  export AGENTHARBORFS_INTERPOSE_SOCKET=/var/lib/agentharborfs-daemon/agentharborfs.sock
+  rm -f "$AGENTHARBORFS_INTERPOSE_SOCKET" 2>/dev/null || true
+  agentharborfs-daemon "$AGENTHARBORFS_INTERPOSE_SOCKET" \
     --backstore-mode HostFs \
-    --backstore-root /var/lib/agentfs-daemon/backstore \
-    >/var/log/agentfs-daemon.log 2>&1 &
+    --backstore-root /var/lib/agentharborfs-daemon/backstore \
+    >/var/log/agentharborfs-daemon.log 2>&1 &
 fi
 
 # Phase 2: dispatch.

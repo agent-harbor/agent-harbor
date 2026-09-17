@@ -111,25 +111,25 @@ fn explicit_provider(provider_type: &FsSnapshotsType) -> Option<Box<dyn FsSnapsh
                 None
             }
         }
-        FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse => {
+        FsSnapshotsType::AgentHarborFs | FsSnapshotsType::AgentHarborFsFuse => {
             #[cfg(target_os = "linux")]
             {
-                debug!("Using explicitly selected AgentFS provider");
-                Some(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+                debug!("Using explicitly selected AgentHarborFS provider");
+                Some(Box::new(ah_fs_snapshots::AgentHarborFsProvider::new()))
             }
             #[cfg(not(target_os = "linux"))]
             {
-                debug!("AgentFS provider requested but not on Linux");
+                debug!("AgentHarborFS provider requested but not on Linux");
                 None
             }
         }
         // Auto falls through to auto-detection, Disable is handled by the caller,
-        // and platform-specific variants (AgentfsInterpose, AgentfsFskit) are not
+        // and platform-specific variants (AgentHarborFsInterpose, AgentHarborFsFskit) are not
         // yet implemented.
         FsSnapshotsType::Auto
         | FsSnapshotsType::Disable
-        | FsSnapshotsType::AgentfsInterpose
-        | FsSnapshotsType::AgentfsFskit => None,
+        | FsSnapshotsType::AgentHarborFsInterpose
+        | FsSnapshotsType::AgentHarborFsFskit => None,
     }
 }
 

@@ -4,7 +4,8 @@ This guide documents the Windows development environment for Agent Harbor.
 The project uses a **DIY project-local toolchain** that installs pinned
 versions of Rust, Node, Python, LLVM/Clang, and supporting tools from
 GitHub releases. Versions are pinned in
-`scripts/windows-devenv/toolchain-versions.env`.
+`repro.nim`. (`scripts/windows-devenv/toolchain-versions.env` survives only
+for the MSVC/SDK pins and the agent version ledger - see its header.)
 
 ## Prerequisites
 
@@ -54,51 +55,64 @@ scripting.
 
 ```powershell
 # PowerShell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-devenv.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scriptsootstrap-windows-devenv.sh
 ```
 
 ```bash
 # Git Bash
-./scripts/bootstrap-windows-devenv.sh --devenv diy
+./scripts/bootstrap-windows-devenv.sh --devenv reprobuild
 ```
 
-### PowerShell usage
+### Using the environment
 
-```powershell
-# Source into current shell
-. .\env.ps1
-
-# Execute one command with the DIY environment
-.\env.ps1 cargo build
-
-# Force refresh downloads
-.\env.ps1 --sync cargo --version
-
-# Verify Python runtime
-.\env.ps1 python --version
-
-# Run garbage collection (keeps current + recent rollback versions)
-.\env.ps1 --gc cargo --version
-```
-
-### Git Bash usage
+Everything runs inside the environment `repro.nim` declares. There is no
+script to source and no install root to manage: the packages are realized
+into a content-addressed store, shared across every checkout, and
+substituted from the team's binary cache when someone has already built
+them.
 
 ```bash
-# Source into current shell
-source ./scripts/windows-devenv/env.sh
+# Run one command inside it
+repro exec -- cargo build
+repro exec -- just test-rust
 
-# Execute one command with the DIY environment
-./scripts/windows-devenv/env.sh cargo build
+# Or open a shell with it active
+repro shell
 
-# Force refresh downloads
-./scripts/windows-devenv/env.sh --sync cargo --version
-
-# Verify Python runtime
-./scripts/windows-devenv/env.sh python --version
-
-# Run garbage collection (keeps current + recent rollback versions)
-./scripts/windows-devenv/env.sh --gc cargo --version
+# `just` recipes activate it themselves, so this works from any shell
+just test-rust
 ```
+
+With direnv installed, `direnv allow` activates the environment on `cd` and
+deactivates it on the way out; `.envrc` wires that up.
+
+### One-time setup steps
+
+Two things are installed from a committed lockfile rather than realized as
+packages, because neither is a single pinned artifact. Run each once:
+
+```bash
+repro run setup-python-tools   # the hash-locked Python modules scripts import
+repro run setup-agent-tools    # the npm-distributed agents (gemini, qwen, amp, claude-code-acp)
+```
+
+The environment tells you if either is missing rather than failing later
+with a confusing error.
+
+### What the environment does NOT provide
+
+Two components are LOCATED on the host instead of provisioned, and both for
+the same reason — they cannot live in a per-user content-addressed store:
+
+- **The MSVC toolchain and Windows SDK.** Microsoft does not permit
+  redistributing them. Install the "Desktop development with C++" workload;
+  the versions the build accepts are pinned in
+  `scripts/windows-devenv/toolchain-versions.env`, and the environment says
+  precisely what is missing when it cannot find them.
+- **WinFsp**, a kernel-mode filesystem driver, loaded by the OS from a
+  signed machine-wide install. Get it from
+  <https://github.com/winfsp/winfsp/releases>. Without it the AgentHarborFS
+  WinFSP cases skip rather than run.
 
 ### Notes
 
@@ -118,7 +132,7 @@ source ./scripts/windows-devenv/env.sh
   intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and
   prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
-- DIY installs the WinFsp driver (required for AgentFS filesystem
+- DIY installs the WinFsp driver (required for AgentHarborFS filesystem
   hosting). The MSI installation triggers a UAC elevation prompt.
 - DIY installs the test-fixture services that the Nix dev-shell provides,
   so the same integration tests run on Windows:
@@ -163,17 +177,17 @@ source ./scripts/windows-devenv/env.sh
     "test has been running for over 60 seconds" budget timeouts in the
     matrix / real-agent / session-format / agent-resume suites.
 - Default install root is shared across worktrees:
-  `%LOCALAPPDATA%\agent-harbor\windows-diy`.
+  `%LOCALAPPDATA%
+epro\store` (the shared, content-addressed tool store).
 - To use a non-default install root in PowerShell, set
   `WINDOWS_DIY_INSTALL_ROOT` before sourcing:
   `$env:WINDOWS_DIY_INSTALL_ROOT = 'D:\toolchains\agent-harbor-diy'`.
 - First source auto-installs Rust/Node/Python if missing.
 - After version bumps in `scripts/windows-devenv/toolchain-versions.env`,
   next source auto-installs new versions.
-- Cleanup is usage-aware:
-  `scripts/windows-devenv/windows-diy-gc.ps1` keeps pinned versions and
-  recently used rollback candidates (defaults: keep 2 recent, prune versions
-  unused for 14 days).
+- Store reclamation is the engine's concern, not the project's: prefixes
+  are content-addressed and shared across checkouts, so nothing here needs
+  a per-project garbage collector.
 - Use uv for project packages/venv:
   `uv venv .venv --python 3.12.10`
   `uv pip install -r requirements.txt`
@@ -192,7 +206,7 @@ ah-env allow /c/Users/<you>/blocksense/agent-harbor
 ```
 
 After approval, entering that directory auto-sources
-`scripts/windows-devenv/env.sh`.
+`repro.nim`.
 
 Commands:
 
@@ -230,26 +244,26 @@ From Git Bash in the repo root:
 direnv allow
 ```
 
-On Windows, `.envrc` sources `scripts/windows-devenv/env.sh` which loads
+On Windows, `.envrc` activates the Reprobuild dev environment, which loads
 the DIY toolchain.
 
-## 5) AgentFS WinFSP control path
+## 5) AgentHarborFS WinFSP control path
 
-Windows AgentFS control-plane flows use the WinFSP control file:
+Windows AgentHarborFS control-plane flows use the WinFSP control file:
 
-- `<mount-drive>:\.agentfs\control`
+- `<mount-drive>:\.agentharborfs\control`
 
 When testing provider-core behavior on Windows, set
-`AGENTFS_CONTROL_PATH` explicitly if the current directory is not inside
-the AgentFS mount:
+`AGENTHARBORFS_CONTROL_PATH` explicitly if the current directory is not inside
+the AgentHarborFS mount:
 
 ```powershell
-$env:AGENTFS_CONTROL_PATH = "X:\.agentfs\control"
-.\env.ps1 -Command "cargo test -p ah-fs-snapshots provider_core_behavior_agentfs_windows --no-default-features --features agentfs,git -- --nocapture"
+$env:AGENTHARBORFS_CONTROL_PATH = "X:\.agentharborfs\control"
+repro exec -- cargo test -p ah-fs-snapshots provider_core_behavior_agentharborfs_windows --no-default-features --features agentharborfs,git -- --nocapture
 ```
 
-If `AGENTFS_CONTROL_PATH` is unset, the test probes
-`<cwd>\.agentfs\control` and skips with a clear message when no control
+If `AGENTHARBORFS_CONTROL_PATH` is unset, the test probes
+`<cwd>\.agentharborfs\control` and skips with a clear message when no control
 file is present.
 
 ## 6) Run Rust tests

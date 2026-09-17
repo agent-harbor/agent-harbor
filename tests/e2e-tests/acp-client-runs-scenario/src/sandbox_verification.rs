@@ -5,7 +5,7 @@
 //!
 //! This module provides utilities to verify sandbox security properties
 //! by analyzing scenario execution output. It ports verification patterns
-//! from `scripts/test-agentfs-sandbox.sh` into reusable Rust functions.
+//! from `scripts/test-agentharborfs-sandbox.sh` into reusable Rust functions.
 //!
 //! # Verification Patterns
 //!

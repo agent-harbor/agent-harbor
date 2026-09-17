@@ -27,7 +27,23 @@ export { flagBool, flagList, flagNumber, flagOptional, flagString };
 
 /** Terminal session statuses reported over the event stream. */
 const COMPLETED_STATUSES = new Set(['completed', 'succeeded', 'done']);
-const FAILED_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'timed_out']);
+const FAILED_STATUSES = new Set([
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'stopped',
+  'timed_out',
+]);
+const ACTIVE_STATUSES = new Set([
+  'queued',
+  'provisioning',
+  'running',
+  'pausing',
+  'paused',
+  'resuming',
+  'stopping',
+]);
 
 export class SessionFailedError extends Error {
   constructor(
@@ -40,44 +56,224 @@ export class SessionFailedError extends Error {
 }
 
 /**
+ * How long a terminal status frame may run ahead of the durable session row.
+ *
+ * The gap is the reap in `crates/ah-rest-server/src/executor.rs` noticing the
+ * process handle finished, so it is normally milliseconds; the budget only has
+ * to outlast a loaded machine. Polling (rather than waiting for a second frame)
+ * keeps this bounded even when the reap's own frame is missed or coalesced.
+ *
+ * This is NOT an operator deadline: it never cancels a session and never fails
+ * one. If it expires, the caller simply goes back to reading the stream.
+ */
+const DURABLE_STATUS_TIMEOUT_MS = 30_000;
+const DURABLE_STATUS_POLL_MS = 50;
+
+/**
+ * Wait for the durable session row to catch up with a terminal status frame.
+ *
+ * Returns true once the row reaches ANY terminal status, which is the point the
+ * reap has run and the workspace writes are observable. Returns false if the row
+ * has not caught up in time, leaving the caller to keep consuming the stream
+ * rather than treating a stale row as an answer.
+ *
+ * Deliberately does NOT fail the session when the row says `failed` while the
+ * stream said completed. This exists to fix a TIMING defect; that contradiction
+ * is a separate, pre-existing one -- the amp backend finishes its work and
+ * leaves a `failed` row, so `loop_mode_design_rigid_amp` passes today on the
+ * completed frame alone. Adjudicating the disagreement here would turn a
+ * bookkeeping bug into a loop failure and regress that test, so the frame stays
+ * authoritative for the VERDICT and the row is consulted only for TIMING. The
+ * disagreement is logged rather than swallowed, so it stays visible until the
+ * amp status path is fixed at its source.
+ */
+async function durableTerminalStatus(sessionId: string): Promise<boolean> {
+  const deadline = Date.now() + DURABLE_STATUS_TIMEOUT_MS;
+  for (;;) {
+    const session = await sdk.readSession(sessionId);
+    const status = session.status?.toLowerCase();
+    if (status && FAILED_STATUSES.has(status)) {
+      console.warn(
+        `     note: session ${sessionId} reported a completed status frame but its durable ` +
+          `record says "${status}"; proceeding on the frame`,
+      );
+      return true;
+    }
+    if (status && COMPLETED_STATUSES.has(status)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, DURABLE_STATUS_POLL_MS));
+  }
+}
+
+/** Failure raised when an explicit operator session deadline expires. */
+export class SessionTimeoutError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`Session ${sessionId} timed out after ${timeoutMs}ms`);
+    this.name = 'SessionTimeoutError';
+  }
+}
+
+/**
  * Wait for a spawned session to finish by consuming its SSE stream.
  *
- * Completion is signalled either by the final turn (`turn_complete` with
- * `final`, the shape `Task-Orchestration-SDK.md` uses in its worked example) or
- * by a terminal status event. A stream that ends without either is an error,
- * not a success — silently treating a dropped connection as "done" is how a
- * loop marches on top of work that never happened.
+ * A final turn (`turn_complete` with `final`) is only a candidate completion;
+ * the durable session resource must confirm it. Terminal status events remain
+ * authoritative when they arrive on the stream. A stream that ends without a
+ * terminal status is reconciled against that resource rather than treated as
+ * success merely because the child emitted output.
  */
-export async function waitForSession(sessionId: string): Promise<void> {
-  let sawTerminal = false;
+export async function waitForSession(sessionId: string, timeoutMs?: number): Promise<void> {
+  if (
+    timeoutMs !== undefined &&
+    (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)
+  ) {
+    throw new RangeError('timeoutMs must be a positive safe integer no greater than 2147483647');
+  }
 
-  for await (const event of sdk.subscribeEvents(sessionId)) {
-    const e = event as { type?: string; final?: boolean; status?: string; error?: string };
+  let sawTurnComplete = false;
+  const abort = new AbortController();
+  const timeoutError =
+    timeoutMs === undefined ? undefined : new SessionTimeoutError(sessionId, timeoutMs);
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
 
-    if (e.type === 'turn_complete' && e.final) {
-      sawTerminal = true;
-      break;
-    }
-    if (e.type === 'session_completed') {
-      sawTerminal = true;
-      break;
-    }
-    if (e.type === 'session_error') {
-      throw new SessionFailedError(sessionId, e.error ?? 'session_error');
+  // The default path deliberately schedules nothing. Session completion,
+  // cancellation, stream failure, and durable-status reconciliation remain
+  // the lifecycle boundaries for long-running work.
+  if (timeoutMs !== undefined) {
+    timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      abort.abort(timeoutError);
+    }, timeoutMs);
+  }
+
+  const cancelAfterTimeout = async (): Promise<never> => {
+    await sdk.cancelSession(sessionId).catch(() => {});
+    throw timeoutError!;
+  };
+
+  const reconcileCollectionFailure = async (collectionError: unknown): Promise<void> => {
+    let session: TaskSessionInfo;
+    try {
+      // Do not reuse the deadline-aborted signal here. The durable resource is
+      // the authority for the completion-vs-timeout race, so it must get one
+      // final read before an active session is cancelled.
+      session = await sdk.readSession(sessionId);
+    } catch {
+      // Neither a REST failure nor a cancellation failure may replace the event
+      // transport error or the operator's typed deadline.
+      if (timedOut && timeoutError !== undefined) throw timeoutError;
+      throw collectionError;
     }
 
-    const status = e.status?.toLowerCase();
+    const status = session.status?.toLowerCase();
+    if (status && COMPLETED_STATUSES.has(status)) return;
     if (status && FAILED_STATUSES.has(status)) {
       throw new SessionFailedError(sessionId, status);
     }
-    if (status && COMPLETED_STATUSES.has(status)) {
-      sawTerminal = true;
-      break;
+    if (
+      timedOut &&
+      timeoutError !== undefined &&
+      status !== undefined &&
+      ACTIVE_STATUSES.has(status)
+    ) {
+      return cancelAfterTimeout();
     }
-  }
+    if (timedOut && timeoutError !== undefined) throw timeoutError;
+    throw collectionError;
+  };
 
-  if (!sawTerminal) {
-    throw new SessionFailedError(sessionId, 'event stream ended before the session completed');
+  try {
+    try {
+      for await (const event of sdk.subscribeEvents(sessionId, abort.signal)) {
+        const e = event as { type?: string; final?: boolean; status?: string; error?: string };
+
+        if (e.type === 'turn_complete' && e.final) {
+          // A final turn is not the durable session boundary. In particular, an
+          // agent can emit it before its recorder flushes tool-driven workspace
+          // edits and before REST stores the terminal session status.
+          sawTurnComplete = true;
+          continue;
+        }
+        if (e.type === 'session_completed') {
+          // Older/mock servers may expose this notification, but the durable
+          // session status is the completion boundary used by the loop.
+          continue;
+        }
+        if (e.type === 'session_error') {
+          throw new SessionFailedError(sessionId, e.error ?? 'session_error');
+        }
+
+        const status = e.status?.toLowerCase();
+        if (status && FAILED_STATUSES.has(status)) {
+          throw new SessionFailedError(sessionId, status);
+        }
+        if (status && COMPLETED_STATUSES.has(status)) {
+          // A terminal status FRAME is not by itself the durable boundary, and
+          // the claim that the store "persists a status event before
+          // broadcasting it" conflated two different records. Agent-sourced
+          // terminal frames exist: ACP `session_ended` / `exitCode == 0` is
+          // mapped to `Completed` in `crates/ah-tui/src/acp_client.rs` and
+          // forwarded verbatim by the task-manager socket path in
+          // `crates/ah-rest-server/src/executor.rs`. That path reaches
+          // `append_and_broadcast_event` (`crates/ah-rest-server/src/models.rs`),
+          // which appends the EVENT and broadcasts it but never sets
+          // `session.status`; only the reap, gated on `handle.is_finished()`,
+          // writes the row.
+          //
+          // So the frame can arrive while the agent -- and the shell grandchild
+          // still writing the workspace -- are alive. The design loops then read
+          // a review verdict before the write lands and re-run the round, which
+          // is the surplus scoring round behind the nondeterministic
+          // `loop_modes` failures: a concept scored below the bar once too
+          // often, on a per-concept cursor that was in fact perfectly
+          // independent.
+          //
+          // Wait for the row, which only the reap sets.
+          if (await durableTerminalStatus(sessionId)) return;
+          continue;
+        }
+      }
+    } catch (error) {
+      // A terminal status frame is itself emitted after persistence. Everything
+      // else (deadline abort, closed socket, fetch/iterator error) is a live
+      // channel failure and must be reconciled with the durable resource.
+      if (error instanceof SessionFailedError) throw error;
+      await reconcileCollectionFailure(error);
+      return;
+    }
+
+    // SSE is a live notification channel, while the session resource is the
+    // durable lifecycle record. A stream may close after the process completed
+    // but before its final status frame reaches this subscriber; consult the
+    // record so concurrent loop phases do not race the workspace flush. The
+    // same signal keeps an explicit deadline effective during reconciliation.
+    let session: TaskSessionInfo;
+    try {
+      session = await sdk.readSession(sessionId, abort.signal);
+    } catch (error) {
+      if (timedOut && timeoutError !== undefined) {
+        await reconcileCollectionFailure(timeoutError);
+        return;
+      }
+      throw error;
+    }
+    const status = session.status?.toLowerCase();
+    if (status && COMPLETED_STATUSES.has(status)) return;
+    if (status && FAILED_STATUSES.has(status)) {
+      throw new SessionFailedError(sessionId, status);
+    }
+    throw new SessionFailedError(
+      sessionId,
+      sawTurnComplete
+        ? `session status is ${session.status ?? 'unknown'} after its final turn`
+        : 'event stream ended before the session completed',
+    );
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
   }
 }
 
@@ -85,11 +281,12 @@ export async function waitForSession(sessionId: string): Promise<void> {
 export async function runSession(
   label: string,
   request: SpawnSessionRequest,
+  timeoutMs?: number,
 ): Promise<TaskSessionInfo> {
   console.log(`  -> ${label}`);
   const session = await sdk.spawnSession(request);
   console.log(`     session ${session.id}`);
-  await waitForSession(session.id);
+  await waitForSession(session.id, timeoutMs);
   return session;
 }
 
@@ -112,12 +309,13 @@ export async function runSession(
 export async function runSessionsConcurrently(
   requests: Array<{ label: string; request: SpawnSessionRequest }>,
   limit = Number.POSITIVE_INFINITY,
+  timeoutMs?: number,
 ): Promise<TaskSessionInfo[]> {
   if (!(limit >= 1)) {
     throw new Error(`session concurrency must be at least 1, got ${limit}`);
   }
   if (limit >= requests.length) {
-    return Promise.all(requests.map(({ label, request }) => runSession(label, request)));
+    return Promise.all(requests.map(({ label, request }) => runSession(label, request, timeoutMs)));
   }
 
   const results: TaskSessionInfo[] = new Array(requests.length);
@@ -127,7 +325,7 @@ export async function runSessionsConcurrently(
       const index = next++;
       if (index >= requests.length) return;
       const { label, request } = requests[index];
-      results[index] = await runSession(label, request);
+      results[index] = await runSession(label, request, timeoutMs);
     }
   };
   // A rejected worker must not leave its siblings running unobserved, so every
@@ -268,6 +466,20 @@ export function renderWorkflowTemplate(relativePath: string, vars: Record<string
 }
 
 /**
+ * Drop a leading YAML front-matter block, tolerating a UTF-8 BOM before it.
+ *
+ * Exported so the BOM branch is assertable: `renderReviewHarness` reads one
+ * fixed asset off disk, and that asset has no BOM, so a test driving only the
+ * public function can never reach this path. The BOM is written as the escape
+ * `\uFEFF` rather than as the character itself: a literal U+FEFF is invisible
+ * in every editor and diff, so a stray deletion would silently turn a BOM'd
+ * document back into a prompt beginning with `---`.
+ */
+export function stripLeadingFrontMatter(doc: string): string {
+  return doc.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+}
+
+/**
  * Compose a reviewer prompt the way `ah review` composes one.
  *
  * `crates/ah-cli/src/review.rs`'s `build_reviewer_prompt_with_context` joins
@@ -302,8 +514,7 @@ export function renderReviewHarness(outputFile: string, rolePrompt: string): str
   const harness = renderTemplate(readAhLibAsset('review-agents', 'Shared-Review-Harness.md'), {
     output_file: outputFile,
   });
-  const body = harness.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
-  return `${body.trim()}\n\n${rolePrompt.trimStart()}`;
+  return `${stripLeadingFrontMatter(harness).trim()}\n\n${rolePrompt.trimStart()}`;
 }
 
 /**

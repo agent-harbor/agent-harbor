@@ -54,25 +54,47 @@ fn owned_tree_refresh_kind() -> ProcessRefreshKind {
         .with_environ(UpdateKind::Always)
 }
 
-/// Refresh only the already-identified PIDs. `survivors_in` and `signal` consult
-/// nothing but `start_time()` and `status()`, both of which are part of the
-/// base process record, so a targeted refresh is exactly equivalent to a
-/// full-host scan for their purposes — and is O(identities) instead of
-/// O(processes on the host). Mirrors the same treatment already applied to
-/// `mock_multiplexer::refresh_identity_processes`.
-fn refresh_known_processes(system: &mut System, identities: &[TestDaemonProcessIdentity]) {
+/// Refresh only the already-identified PIDs into a **freshly built** `System`.
+///
+/// `survivors_in` and `signal` consult nothing but `start_time()` and
+/// `status()`, both of which are part of the base process record, so a targeted
+/// refresh is exactly equivalent to a full-host scan for their purposes — and is
+/// O(identities) instead of O(processes on the host). Mirrors the same treatment
+/// already applied to `mock_multiplexer::refresh_identity_processes`.
+///
+/// The `System` is deliberately constructed here, per call, rather than being
+/// reused across poll iterations. sysinfo 0.32's macOS `update_process`
+/// (`src/unix/apple/macos/process.rs`) takes an early-return path for a PID it
+/// has already recorded and, on that path, **never re-reads `pbi_status`** —
+/// `process_status` is assigned only by `create_new_process`. A process that is
+/// first observed while running and later becomes a zombie therefore keeps
+/// reporting `Run`/`Sleep` for the lifetime of that `System`. It is not evicted
+/// either: the refresh's liveness probe is `kill(pid, 0)`
+/// (`check_if_pid_is_alive`), which succeeds for a zombie because the PID slot
+/// still exists until the parent reaps it.
+///
+/// That combination is what made `terminate_snapshot` report
+/// "process tree did not terminate" for a descendant that SIGKILL had in fact
+/// already killed: the kill lands asynchronously, the poll's first refresh
+/// catches the process microseconds later while it is still running, and the
+/// now-stale non-zombie status pins it as a survivor until the deadline. Only
+/// `create_new_process` reads the live status, and it runs only for a PID the
+/// `System` has not seen — hence a new `System` every tick.
+fn refresh_known_processes(identities: &[TestDaemonProcessIdentity]) -> System {
+    let mut system = System::new();
     let pids = identities
         .iter()
         .map(|identity| SysPid::from_u32(identity.pid))
         .collect::<Vec<_>>();
     if pids.is_empty() {
-        return;
+        return system;
     }
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
         ProcessRefreshKind::new(),
     );
+    system
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -299,10 +321,9 @@ impl TestDaemonEnvironment {
     }
 
     /// Filter `identities` down to those still alive in an already-refreshed
-    /// `system`. Taking the `System` by reference rather than building one
-    /// internally lets the polling loop in [`Self::wait_for_exit`] reuse a
-    /// single instance across iterations instead of rebuilding the process
-    /// table on every tick.
+    /// `system`. The `System` must be one [`refresh_known_processes`] just
+    /// produced: a zombie is only distinguishable from a running process on a
+    /// `System` that has never seen the PID before (see that function's note).
     fn survivors_in(
         system: &System,
         identities: &[TestDaemonProcessIdentity],
@@ -320,8 +341,7 @@ impl TestDaemonEnvironment {
     }
 
     fn signal(identities: &[TestDaemonProcessIdentity], signal: ProcessSignal) {
-        let mut system = System::new();
-        refresh_known_processes(&mut system, identities);
+        let system = refresh_known_processes(identities);
         for identity in identities {
             let Some(process) = system.process(SysPid::from_u32(identity.pid)) else {
                 continue;
@@ -340,9 +360,8 @@ impl TestDaemonEnvironment {
         timeout: Duration,
     ) -> Vec<TestDaemonProcessIdentity> {
         let deadline = Instant::now() + timeout;
-        let mut system = System::new();
         loop {
-            refresh_known_processes(&mut system, identities);
+            let system = refresh_known_processes(identities);
             let survivors = Self::survivors_in(&system, identities);
             if survivors.is_empty() || Instant::now() >= deadline {
                 return survivors;
@@ -471,5 +490,76 @@ impl Drop for ScopedTestDaemonEnvironment {
             warn!(%error, "failed to terminate scoped test daemon during drop");
         }
         self.restore_environment();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A process that SIGKILL has already killed, but whose parent has not yet
+    /// reaped it, is a zombie — and a zombie counts as terminated. `wait_for_exit`
+    /// must report it as gone rather than as a survivor.
+    ///
+    /// # Regression
+    ///
+    /// `wait_for_exit` used to build one `System` and refresh it on every poll
+    /// tick. sysinfo 0.32's macOS refresh path for an *already known* PID never
+    /// re-reads `pbi_status` and never evicts a zombie (its liveness probe is
+    /// `kill(pid, 0)`, which succeeds for one), so a process first seen while
+    /// running kept reporting a live status forever. Because SIGKILL lands
+    /// asynchronously, the poll's first tick reliably caught the target still
+    /// running, and the stale status then pinned it as a survivor for the whole
+    /// grace period. That surfaced in the `ah-tui` snapshot-indicator harness as
+    /// `owned test daemon process tree did not terminate: [<pid>]` for a
+    /// descendant that had in fact been killed.
+    ///
+    /// The kill is deliberately delayed past the first tick: killing beforehand
+    /// would let the very first observation see the zombie, which is the one
+    /// ordering the old code handled correctly.
+    #[test]
+    fn wait_for_exit_reports_killed_but_unreaped_child_as_terminated() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a long-lived child to kill");
+        let pid = child.id();
+
+        // Capture the child's identity while it is unambiguously alive.
+        let mut probe = System::new();
+        probe.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[SysPid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        let start_time = probe
+            .process(SysPid::from_u32(pid))
+            .expect("spawned child is visible in the process table")
+            .start_time();
+        let identities = vec![TestDaemonProcessIdentity {
+            pid,
+            start_time,
+            depth: 0,
+        }];
+
+        // Kill only after `wait_for_exit` has already observed the child alive.
+        let kill_identities = identities.clone();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            TestDaemonEnvironment::signal(&kill_identities, ProcessSignal::Kill);
+        });
+
+        let survivors = TestDaemonEnvironment::wait_for_exit(&identities, Duration::from_secs(5));
+        killer.join().expect("signalling thread finished");
+
+        // Reap only now: until this point the killed child was an unreaped
+        // zombie, which is exactly the state under test.
+        let status = child.wait().expect("reap the killed child");
+
+        assert!(
+            survivors.is_empty(),
+            "SIGKILLed but unreaped child {pid} (exit {status:?}) was reported as a \
+             surviving process; wait_for_exit is reading a stale process status"
+        );
     }
 }

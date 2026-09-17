@@ -744,7 +744,7 @@ Tier-1 agents also integrate with the `ah credentials` subsystem.
   - `ah credentials import <agent> [name]` from native credential files
   - `ah credentials reauth <agent>-work --method web`
 - AH-managed home projection: stored account → synthetic `~/.<agent>/` before launch
-- Document reload behavior in [Fault-Injection-and-Credential-Switching.md](../../specs/Public/Third-Party-Agents/Fault-Injection-and-Credential-Switching.md)
+- Document reload behavior in [Fault-Injection-and-Credential-Switching.md](../../specs/Public/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)
 - Probe harness: `just probe-agent-credential-reload <agent>`
 
 See [Credentials-Management.md](../../specs/Public/Credentials-Management.md) and

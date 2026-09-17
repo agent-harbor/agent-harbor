@@ -72,6 +72,7 @@ import {
   credentialObjection,
   echoProgram,
   hasBeenEdited,
+  programExecutionArguments,
   readProvenance,
   reuseObjection,
   trackedPathObjection,
@@ -231,16 +232,23 @@ async function executeLoop(): Promise<void> {
   } else {
     console.log(`Authoring a loop program for ${ctx.selected.length} milestone(s)`);
     fs.mkdirSync(path.dirname(artifact), { recursive: true });
-    await runSession('author the loop program', {
-      // `supervisor` is the Manager's role in the SDK's session taxonomy — the
-      // one whose entries `appendMilestoneEntry` treats as authoritative. The
-      // authoring turn decides how the campaign is run, so it is that role and
-      // not `planning`.
-      role: 'supervisor',
-      agent: ctx.agent,
-      prompt: authoringPrompt,
-      metadata: { phase: 'program-authoring', milestones: ctx.selected.map(m => m.id).join(',') },
-    });
+    await runSession(
+      'author the loop program',
+      {
+        // `supervisor` is the Manager's role in the SDK's session taxonomy — the
+        // one whose entries `appendMilestoneEntry` treats as authoritative. The
+        // authoring turn decides how the campaign is run, so it is that role and
+        // not `planning`.
+        role: 'supervisor',
+        agent: ctx.agent,
+        prompt: authoringPrompt,
+        metadata: {
+          phase: 'program-authoring',
+          milestones: ctx.selected.map(m => m.id).join(','),
+        },
+      },
+      ctx.sessionTimeoutMs,
+    );
 
     if (!fs.existsSync(artifact)) {
       throw new Error(
@@ -263,10 +271,14 @@ async function executeLoop(): Promise<void> {
   // The engine runs it with the task-scoped SDK credential, the ah-lib roots and
   // `AH_BIN` already exported, and interprets its directives — so an authored
   // program is a first-class loop script rather than an orphan subprocess.
-  emitRunScript(artifact, [
-    `--file=${ctx.file}`,
-    `--milestones=${ctx.selected.map(m => m.id).join(',')}`,
-  ]);
+  emitRunScript(
+    artifact,
+    programExecutionArguments(
+      ctx.file,
+      ctx.selected.map(m => m.id),
+      ctx.sessionTimeoutMs,
+    ),
+  );
 }
 
 runLoop('program implement loop', executeLoop);

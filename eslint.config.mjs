@@ -194,4 +194,24 @@ export default defineConfig(
       'import-x/no-unresolved': 'off',
     },
   },
+  {
+    // Compile-time type tests. These files have no runtime behaviour and are
+    // not run by vitest; their assertions are `@ts-expect-error` directives
+    // enforced by `tsc --noEmit` (`just test-sdk`), which FAILS if a marked
+    // line compiles cleanly.
+    //
+    // Two rules are structurally incompatible with that style, and neither
+    // checks anything eslint could otherwise verify here:
+    //   - `no-unused-expressions` — a bare `value.undeclaredField;` IS the
+    //     assertion; the statement exists only to carry the directive above it.
+    //   - `no-unused-vars` — the `as const` schema literals are consumed via
+    //     `typeof schema` in `InferSchema<...>`, which the rule counts as
+    //     "only used as a type". Renaming them to `_schema` to satisfy it
+    //     would obscure what is under test.
+    files: ['**/*.type-test.ts'],
+    rules: {
+      '@typescript-eslint/no-unused-expressions': 'off',
+      '@typescript-eslint/no-unused-vars': 'off',
+    },
+  },
 );

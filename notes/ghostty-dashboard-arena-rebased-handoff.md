@@ -43,19 +43,19 @@ task manager init to fall back to tmux-based launching.
 
 ### 2) macOS pre-commit clippy no longer hard-fails on missing macFUSE
 
-`prek` runs clippy with `--all-features`, which pulls in `agentfs-fuse-host`’s `fuser` dependency.
+`prek` runs clippy with `--all-features`, which pulls in `agentharborfs-fuse-host`’s `fuser` dependency.
 On macOS, that fails without macFUSE (`pkg-config fuse` missing).
 
-Fix: if macFUSE isn’t detected via `pkg-config fuse >= 2.6.0`, the clippy hook excludes `agentfs-fuse-host`.
+Fix: if macFUSE isn’t detected via `pkg-config fuse >= 2.6.0`, the clippy hook excludes `agentharborfs-fuse-host`.
 
 - Code: `nix/pre-commit.nix` (see `clippyBin`)
 
-### 3) Make `agentfs-fuse-host` FUSE support opt-in
+### 3) Make `agentharborfs-fuse-host` FUSE support opt-in
 
-`agentfs-fuse-host` now compiles without FUSE by default; enable it explicitly when needed:
+`agentharborfs-fuse-host` now compiles without FUSE by default; enable it explicitly when needed:
 
-- Cargo: `crates/agentfs-fuse-host/Cargo.toml` (`fuse` feature gates `fuser`)
-- Script updated to opt-in: `scripts/test-agentfs-cli-failure-injection.sh`
+- Cargo: `crates/agentharborfs-fuse-host/Cargo.toml` (`fuse` feature gates `fuser`)
+- Script updated to opt-in: `scripts/test-agentharborfs-cli-failure-injection.sh`
 
 ### 4) Dev QoL + hook-driven cleanup
 
@@ -78,13 +78,13 @@ If you want to validate the “Ghostty detection” path directly, add debug log
 
 - If we ever want **native Ghostty pane/tab spawning** (instead of tmux fallback), we’ll need a proper
   `ah-mux` backend (or a Ghostty CLI/API integration) with “split in existing window” semantics.
-- If a machine _does_ have macFUSE installed, clippy will include `agentfs-fuse-host` again; ensure the
+- If a machine _does_ have macFUSE installed, clippy will include `agentharborfs-fuse-host` again; ensure the
   `pkg-config` fuse version check matches the actual macFUSE installation on target machines.
 
 ## Key files
 
 - `crates/ah-core/src/task_manager_init.rs`
 - `nix/pre-commit.nix`
-- `crates/agentfs-fuse-host/Cargo.toml`
-- `scripts/test-agentfs-cli-failure-injection.sh`
+- `crates/agentharborfs-fuse-host/Cargo.toml`
+- `scripts/test-agentharborfs-cli-failure-injection.sh`
 - `Justfile`

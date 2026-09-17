@@ -9,6 +9,38 @@ use ah_rest_server::{
     models::{DatabaseSessionStore, SessionStore},
 };
 use std::sync::Arc;
+use std::{fs::File, io::Write, path::PathBuf};
+
+struct FailureLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl FailureLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-rest-task-controller-{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create task-controller test log");
+        Self { path, file }
+    }
+}
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 fn make_request() -> CreateTaskRequest {
     CreateTaskRequest {
@@ -85,9 +117,11 @@ async fn task_controller_pause_resume_updates_status() {
     assert_eq!(resumed.session.status.to_string(), "running");
 }
 
-/// Verifies inject_message stub does not error when backend is unavailable.
+/// Verifies terminal injection reports a missing recorder and never records a
+/// false user-delivery event.
 #[tokio::test]
-async fn task_controller_inject_message_stub_is_non_fatal() {
+async fn task_controller_inject_message_requires_a_recorder() {
+    let mut log = FailureLog::new("inject-message-requires-recorder");
     let db = Arc::new(Database::open_in_memory().await.expect("db"));
     let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
@@ -96,9 +130,22 @@ async fn task_controller_inject_message_stub_is_non_fatal() {
     let ids = session_store.create_session(&request).await.expect("session create");
     let session_id = ids.first().cloned().expect("id");
 
-    // Should not error even though backend injection is stubbed.
-    executor.inject_message(&session_id, "hello world").await.expect("inject");
+    let result = executor.inject_message(&session_id, "hello world").await;
+    let events = session_store.get_session_events(&session_id).await.expect("events");
+    let _ = writeln!(log.file, "result={result:?} events={events:?}");
 
-    // ensure the log was recorded as a session event
-    // Database-backed event storage is a TODO; the call must still succeed.
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("no recorder connection")),
+        "missing recorder must propagate: {result:?}"
+    );
+    assert!(
+        events.iter().all(|event| !matches!(
+            event,
+            ah_rest_api_contract::SessionEvent::Log(log)
+                if String::from_utf8_lossy(&log.message).contains("hello world")
+        )),
+        "failed terminal injection must not be recorded as delivered"
+    );
 }

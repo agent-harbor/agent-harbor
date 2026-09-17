@@ -28,25 +28,25 @@ embeddings = ["ah-semantic-index/fastembed"]
 # Compile-time gate for the `/api/v1/__test/telegram/push` endpoint and
 # any other dev-only mock surfaces.  Off in production.
 test-mocks = []
-# AgentFS lazy import-mounts over FUSE on macOS. OFF by default because on macOS
+# AgentHarborFS lazy import-mounts over FUSE on macOS. OFF by default because on macOS
 # the `fuser` crate hard-links macFUSE (/usr/local/lib/libfuse.2.dylib): the
 # shipped hardened-runtime `ah` would then fail to load on machines without
 # macFUSE and be rejected by Library Validation when it is present. With the
 # feature off, macOS uses the static materialization fallback (and the primary
-# AgentFS mount path there is the FSKit extension, not FUSE). Linux always links
+# AgentHarborFS mount path there is the FSKit extension, not FUSE). Linux always links
 # `fuser` (pure-Rust mount, no external dylib) regardless of this feature.
-# See build.rs (`agentfs_fuse` cfg) and specs/Public/Packaging.md.
-agentfs-import-fuse = ["dep:fuser"]
+# See build.rs (`agentharborfs_fuse` cfg) and specs/Public/Packaging.md.
+agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
 
-# AgentFS (FSKit extension enablement)
-agentfs = { workspace = true }
-agentfs-cas = { workspace = true }
-agentfs-core = { workspace = true }
+# AgentHarborFS (FSKit extension enablement)
+agentharborfs = { workspace = true }
+agentharborfs-cas = { workspace = true }
+agentharborfs-core = { workspace = true }
 
 # API contracts
 ah-acp-bridge = { workspace = true }
@@ -176,6 +176,9 @@ dirs = { workspace = true }
 # Windows-safe canonicalize (avoids \\?\ prefix)
 dunce = "1.0"
 
+# Durable terminal-inspection store locking
+fs2 = { workspace = true }
+
 # SSE streaming
 futures = { workspace = true }
 
@@ -241,7 +244,7 @@ ureq = { workspace = true }
 # behind and drops it. Sitting where the sorter already wants it is what lets the
 # rationale survive `prek run`.
 jsonschema = "0.29"
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -374,7 +377,7 @@ wiremock = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
 
-# macOS: opt-in only (see the `agentfs-import-fuse` feature). The fuser fork's
+# macOS: opt-in only (see the `agentharborfs-import-fuse` feature). The fuser fork's
 # build script links macFUSE unconditionally on macOS, so leaving this
 # non-optional would put a hard libfuse.2.dylib load command in the shipped `ah`.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -386,6 +389,10 @@ fuser = { workspace = true, features = ["libfuse"], optional = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  # `GetFileInformationByHandle` for the hard-link count in
+  # `durable_session_inspection`. The `std` spelling of that query,
+  # `MetadataExt::number_of_links`, is nightly-only (`windows_by_handle`).
+  "Win32_Storage_FileSystem",
   "Win32_System_Threading",
 ] }
 

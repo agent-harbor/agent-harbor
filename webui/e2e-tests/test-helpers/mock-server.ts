@@ -72,7 +72,7 @@ export interface MockSessionInput {
   updatedAt?: string;
   parentSessionIds?: string[];
   continuesFrom?: string;
-  agentfsBranchId?: string;
+  agentharborfsBranchId?: string;
   baseSnapshot?: { kind: string; id: string; contentId?: string };
   startingPointSelection?: {
     kind?: string;
@@ -414,7 +414,9 @@ export class TestContext {
         ended_at: session.endedAt || null,
         parentSessionIds: session.parentSessionIds || [],
         ...(session.continuesFrom ? { continuesFrom: session.continuesFrom } : {}),
-        ...(session.agentfsBranchId ? { agentfsBranchId: session.agentfsBranchId } : {}),
+        ...(session.agentharborfsBranchId
+          ? { agentharborfsBranchId: session.agentharborfsBranchId }
+          : {}),
         ...(session.baseSnapshot ? { baseSnapshot: session.baseSnapshot } : {}),
         ...(session.startingPointSelection
           ? { startingPointSelection: session.startingPointSelection }

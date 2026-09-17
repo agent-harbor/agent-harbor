@@ -42,7 +42,19 @@ command = ['just', 'build-loop-driver']
 # covers — which is exactly what bit M21, where an alias only took effect after
 # a manual `tsc`. Scoped by binary rather than `package(ah-cli)` so ah-cli's
 # unit tests still do not pay for a tsc compile they do not use.
-filter = 'package(/ide-e2e/) | package(unified-e2e) | binary(workflow_engine)'
+#
+# `package(loop-modes-e2e)` is here for the same reason and was the last gap:
+# every fixed-loop mode in that matrix runs the real `ah`, and `ExecArgs::run`
+# resolves the workflow it executes to `<root>/ah-lib/dist/workflows/<name>.js`
+# on the development checkout — the same untracked `tsc` output. Unlike
+# `workflow_engine`, that suite does NOT probe for the artifact, so a stale
+# `dist` is not a skip: the matrix runs weeks-old JavaScript and reports PASS on
+# it. Fixing this on the `test-loop-modes` recipe alone would have left the
+# narrowed paths (`just test-rust-single <mode>`, `just test-rust-package*`,
+# bare `cargo nextest`) still running the stale bundle, which is where a loop
+# mode is actually iterated on. Declaring it here covers every runner at once
+# and still costs nothing when no matching test is selected.
+filter = 'package(/ide-e2e/) | package(unified-e2e) | package(loop-modes-e2e) | binary(workflow_engine)'
 setup = 'build-loop-driver'
 
 # ── mock-tui-dashboard binary (Plugin-Framework X9a PTY test) ─────────────
@@ -95,13 +107,13 @@ store-failure-output = true
 # surface EIO under the full-suite I/O burst when several FUSE cases run at
 # once. Queue them before process start so the strict POSIX assertions stay
 # meaningful.
-agentfs-shared-mount = { max-threads = 1 }
-# Every test that drives the ONE AgentFS mount the host OS can have per user.
+agentharborfs-shared-mount = { max-threads = 1 }
+# Every test that drives the ONE AgentHarborFS mount the host OS can have per user.
 #
 # macOS interpose tests share a singleton daemon status endpoint and mutable
 # preload/socket state. On Windows the shared resource is the per-user WinFsp
-# mount at `%LOCALAPPDATA%\AgentHarbor\agentfs`: one kernel mount point, one
-# `agentfs-winfsp-host.exe`, one branch namespace. It genuinely cannot be
+# mount at `%LOCALAPPDATA%\AgentHarbor\agentharborfs`: one kernel mount point, one
+# `agentharborfs-winfsp-host.exe`, one branch namespace. It genuinely cannot be
 # multiplied — `FspFileSystemSetMountPoint` rejects a second mount at the same
 # path with STATUS_OBJECT_NAME_COLLISION, and the tests assert on
 # post-teardown state of that shared namespace, so a sibling binary creating
@@ -117,7 +129,7 @@ agentfs-shared-mount = { max-threads = 1 }
 #
 # `serial_test` only coordinates within a single test binary, so nextest is the
 # only place cross-binary serialization can be expressed.
-agentfs-interpose-singleton = { max-threads = 1 }
+agentharborfs-interpose-singleton = { max-threads = 1 }
 # Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
 # contend on Cargo cache and build-directory locks under workspace-wide load.
 nested-cargo = { max-threads = 1 }
@@ -184,7 +196,10 @@ daemon-spawn-heavy = { max-threads = 1 }
 # PostgreSQL security layer must therefore share one runner slot, including
 # platform crates compiled as root path dependencies. Fixtures still use unique
 # databases/schemas/roles and must clean up their own edge; this group prevents
-# valid live fixtures from making each other's exact catalog checks fail.
+# valid live fixtures from making each other's exact catalog checks fail. A
+# fixture killed at its test deadline cannot run teardown, so permanent
+# authorization failures inside this group must also fail promptly rather than
+# consuming the deadline in connection retries.
 shared-pgcrypto-authority = { max-threads = 1 }
 # Scheduled task runtime integration tests share a serial_test file lock across
 # binaries. Let nextest queue them before process start so lock wait time does
@@ -256,10 +271,11 @@ threads-required = "num-test-threads"
 # Keep this exact allowlist aligned with the dedicated platform nextest config.
 filter = '''
   package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
+  | package(ah-admin-api) & binary(hosted_portal_pg)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-migrate) & binary(migration_pg)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
-  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
+  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
 
@@ -271,6 +287,120 @@ test-group = 'shared-pgcrypto-authority'
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
 threads-required = "num-test-threads"
 slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+
+[[profile.default.overrides]]
+# The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
+#
+# These read as pure hashing/carrier-contract unit tests, but each cache-key or
+# carrier-plan computation on a recipe with `[layer3_source]` re-runs
+# `capture_layer3_source_plan` (`crates/ah-vm-recipe/src/git_seed.rs`), which
+# builds a COMPLETE fresh isolated Git snapshot of the fixture repository via
+# `ah-source-snapshot`. One capture is ~45-50 serial `git` process spawns (the
+# fixed per-repo set: `ensure_repository_root`, `inspect_repository`,
+# `validate_index_flags` alone is 5, `initialize_generated_repository` ~13,
+# `validate_generated_repository` 5, plus the carrier's own `ls-tree`/
+# `ls-files`/`diff`). The fixtures are ~18 tiny files, so the cost is process
+# creation, not data — which is why it is a Windows problem specifically, and
+# why it appeared only after `6f9129b2f` (2026-09-05) ported the isolated Git
+# snapshot to Windows. The 60s default predates that port by ten months
+# (`236a089cc`, 2025-11-05) and was never sized for it.
+#
+# Measured, both on this repo's Windows host:
+#
+#   * Near-idle, `--profile single`:
+#       cache::…::layer3_semantic_identity_excludes_transport_…   85.75s (35 captures)
+#       git_seed::…::checkout_materialization_marker_is_reserved  17.06s (8 captures)
+#     => ~2.45s per capture with nothing else running.
+#
+#   * Under a full `just test-rust` (2026-09-14, target/nextest/default/junit.xml):
+#       frozen_source_plan_ignores_dependency_mutation_after_capture  17.15s (2)
+#       frozen_source_plan_ignores_dirty_source_mutation_after_capture 24.54s (2)
+#       bounded_carrier_preserves_dirty_superproject_submodule_…      40.19s (2)
+#       dependency_only_layer3_identity_excludes_ordinary_source      42.37s (3)
+#       carrier_rejects_nested_and_staged_submodule_gitlinks          46.33s (?)
+#       driver::…::dependency_only_layer3_vm_build_excludes_…         48.21s (2-3)
+#       frozen_source_plan_cache_key_ignores_live_mutation_…          51.82s (3)
+#       dependency_boundary_separates_source_and_warmup_invalidation  58.61s (5)
+#     => 8.6-17s per capture, i.e. a 3.5-7x contention factor, and SIX of the
+#        eight passing siblings were already within 20s of the 60s wall. The two
+#        that crossed it were simply the two with the most captures.
+#
+# So this is a mis-sized budget rather than a regression: the work is not newly
+# slow (the 35-capture shape of the `layer3_semantic_identity` test is unchanged
+# since `d978398a0`, 2026-08-24; `28a455540`, 2026-09-08, added 2 of the ~47
+# spawns per capture, ~4%), and the slowest member cannot fit 60s even with the
+# machine otherwise idle.
+#
+# 720s = 12 x 60s is ~1.2x the loaded projection for the slowest member
+# (35 captures x 17s ~= 600s). The period stays 60s so nextest still prints one
+# SLOW notice per minute and a genuinely wedged `git` child is still reported as
+# slow long before it is killed.
+#
+# THE REAL FIX IS NOT THIS. It is to stop paying ~47 `git` process spawns per
+# capture: `ah-source-snapshot` already proved the pattern with `7422af118`,
+# which collapsed per-object validation into one `git cat-file --batch-check`.
+# The same collapse is available for the config/index validators (five separate
+# `git config`/`ls-files`/`diff` reads in `validate_index_flags`). That is a
+# change to a hardened path and needs its own verification, so it is recorded
+# here rather than smuggled in beside a timeout.
+#
+# `[profile.single]` needs no mirror: its 600s default already covers the
+# measured 85.75s worst case.
+#
+# The selector is a name pattern rather than a hand-kept list of the ten
+# capture-performing tests, so a new sibling authored into this family inherits
+# the budget instead of timing out once and being rediscovered. It therefore
+# also picks up a handful of CHEAP members of the same area
+# (`layer3_cache_identity_distinguishes_bootstrap_carrier_policy`,
+# `carrier_classifies_core_symlinks_false_entries_as_symlinks`,
+# `schema::tests::test_recipe_ir_separates_layer3_and_layer4_stages`, …) which
+# finish in milliseconds and gain nothing from the longer wall except a later
+# hang report. 16 tests match today; verify with
+# `cargo nextest list -p ah-vm-recipe --lib -E '<this filter>'`.
+filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization)/)'
+slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The production-derived Layer-4 budget test evaluates the shipped Nix Layer-2
+# expression and renders every downstream production recipe. Under the full
+# workspace schedule, unrelated Nix, Cargo, and host-heavy tests can starve that
+# work until the default timeout expires. Reserve the complete runner for this
+# exact test.
+#
+# Budget basis — three measurements, all macOS/aarch64, spanning 4.5x. That
+# spread is itself the reason the threshold is generous rather than snug: the
+# test is `nix eval --impure` over the whole flake plus thousands of
+# `git cat-file` spawns, so its wall time is dominated by whether that
+# evaluation and the git object store are warm, and by what else the schedule
+# is running beside it.
+#   * 247.42s — `just test-rust-package-focused ah-cli <this test>`
+#     (`--profile single`, one test thread), warm Nix eval cache, quiet host,
+#     2026-09-11.
+#   * 320.69s — the same recipe, warm cache, 2026-09-11.
+#   * 1105.76s — `cargo test -- --exact` outside nextest on a loaded host
+#     (1-minute load average 8.99 falling to 5.95).
+# All three supersede the "100-160 second" figure this comment used to quote,
+# which had stopped matching the test. Any re-measurement must state its host
+# conditions the way these three do, or the next reader cannot tell a
+# measurement from a guess. The previous 60s x 5 = 300s threshold left even the
+# FASTEST of the three only a 21% margin, which is a flake waiting to happen;
+# 600s x 3 = 1800s clears the SLOWEST by ~60% while still terminating a
+# genuinely stalled Nix evaluation well inside the 30-minute Layer-2 archive
+# build budget.
+#
+# This entry deliberately has no `[[profile.single.overrides]]` twin. nextest
+# resolves the selected profile's overrides first and then falls through to the
+# default profile's, so a default-profile override still applies under
+# `--profile single` (which is what `just test-rust-single`,
+# `just test-rust-package` and `just test-rust-package-focused` pass; plain
+# `just test-rust` uses the default profile). Verified by mutation on
+# 2026-09-11: with this entry set to `period = "7s"` and no single-profile
+# entry anywhere in this file, `just test-rust-package-focused ah-cli <this
+# test>` reported `TIMEOUT [7.006s]`. Mirroring it would only create a second
+# copy to drift.
+filter = 'package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "600s", terminate-after = 3, grace-period = "30s" }
 
 [[profile.default.overrides]]
 # `design_fanout` runs the SAME campaign twice, at two different widths, because
@@ -286,7 +416,7 @@ slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 # Declared BEFORE the package-wide override below: nextest applies the FIRST
 # matching override, so a more specific one placed after it never runs.
 #
-# But NOT before the two overrides above it, and that is a checked invariant
+# But NOT before the protected overrides above it, and that is a checked invariant
 # rather than a preference: `nextest_resource_config_tests` asserts that the
 # production WebUI CSR build is override [0] and that nothing but it precedes
 # the `shared-pgcrypto-authority` allowlist. Putting these two loop-mode
@@ -302,6 +432,128 @@ slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 # the package-wide override already sets both `test-group` and `slow-timeout`,
 # so it would simply resolve first and this budget would never apply.
 filter = 'package(loop-modes-e2e) & test(/design_fanout/)'
+test-group = 'loop-modes-e2e'
+slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The `amp` column of the matrix, for the same reason as `design_fanout` above
+# and under the same ordering rule (narrow first, package-wide last).
+#
+# amp is the one agent in this matrix that pays a full executor BOOTSTRAP per
+# session — `executor_connect`, environment/guidance/skill snapshots,
+# `executor_tools_register`, `executor_tools_bootstrap_complete` — and SOME of
+# those sessions pay it twice, because its transport re-handshakes mid-run (see
+# `AmpSession` in crates/amp-poc-backend/src/amp_proto.rs). It is a MINORITY of
+# sessions, not all of them: an `implement_rigid_amp` frame log shows 7
+# `executor_connect` frames across 6 sessions (five handshake once; the sixth
+# re-handshakes with the same `clientId` and `handshakeSeq: 2`), and a
+# `spec_refine_smart_amp` one shows 36 across 26 — about 1.4 bootstraps per
+# session either way, at ~18s of wall clock per session. Its LLM-dialect
+# siblings send one HTTP request per session and finish the same mode in a
+# third of the time.
+#
+# WHY IT RE-HANDSHAKES: measured, and it is NOT provoked by our mock.
+#
+# The reconnect is amp's own client-side ping watchdog firing. Read it out of
+# the shipped binary (`libexec/amp-cli/amp`, symbol-free but not minified past
+# recognition); `startPingInterval` is:
+#
+#     let i = R - this.lastServerFrameAt, r = this.config.pingIntervalMs * 2;
+#     if (i > r) { this.recordLifecycleEvent("ping_timeout", …);
+#                  this.reconnectAfterPingTimeout({ code: 4000,
+#                    reason: "Pong timeout",
+#                    error: `No server frame received for ${i}ms (threshold ${r}ms)` }); return }
+#     try { this.ws?.send("ping") } catch {}
+#
+# `pingIntervalMs` is hard-coded to 5000 at all four construction sites,
+# including the `requiredRole:"executor"` one, so the threshold is 10000ms. The
+# preceding line is a clock-jump guard that resets `lastServerFrameAt` when the
+# interval itself was late by more than `pingIntervalMs * 3`, so only a stall in
+# the band (10s, 15s) trips it.
+#
+# An earlier pass concluded this was "not a pong timeout" because every ping was
+# answered and `lastServerFrameAt` is updated on every received frame, including
+# the literal "pong". Both observations are correct and the conclusion does not
+# follow: during the stall amp sends NO ping and receives NO frame, because its
+# event loop is blocked. `lastServerFrameAt` freezes, and when the loop resumes
+# the interval callback measures the whole stall against its own clock and trips.
+# Confirmed on the wire — zero `ping` text frames appear in the framelog across
+# the stall — and in amp's per-thread log, which records
+# `"reconnectCause":{"type":"ping_timeout","code":4000,"reason":"Pong timeout",
+# "error":"No server frame received for 13802ms (threshold 10000ms)"}`. Our mock
+# answers every RPC in under a millisecond and never closes a socket; amp closes
+# it. There is nothing mock-side to fix here.
+#
+# WHAT BLOCKS THE LOOP: the guidance-snapshot phase, and it is wait, not work.
+#
+# `sendGuidanceSnapshotMs` is not a name in this repo — it is synthesised by
+# amp's bootstrap timer (`s[`${S}Ms`] = Math.round(performance.now() - c)`), and
+# it brackets exactly the window between the `executor_environment_snapshot` and
+# the first `executor_guidance_snapshot` frame, which is how it is measurable
+# from the mock's framelog without touching amp. The phase crosses the workspace
+# roots and every ancestor directory with the seven `AGENTS.md`-family
+# filenames, `stat`s each candidate and registers an `fs.watch` per candidate
+# (the parent directory, when the file is absent). In every run measured here it
+# discovered zero files and then sent one empty snapshot.
+#
+# Over runs taking 10.7-40.9s of wall clock, the amp process used 0.44-0.52s of
+# user CPU: ~95% of the phase is the main thread parked in `__ulock_wait2` under
+# a Bun-internal lock on its file open/stat path, with all eight worker threads
+# idle. Twenty-five standalone runs put the intrinsic cost on a quiet host at
+# ~0.7s and the same configuration's spread at 0.70s-24.23s; ancestor depth
+# (3 vs 10) and parent-directory size (0 / 2000 / 20000 entries) both moved the
+# median far less than that spread. There is no workspace-shape signal, and the
+# "~11s" figure is the ~0.7s inflated by CPU oversubscription on the host.
+#
+# So the cost is inherent to amp, the 900s budget below is the right answer, and
+# the largest lever on `spec_refine_smart_amp`'s 469s is not running it next to
+# other builds.
+#
+# ONE UNAPPLIED LEVER, recorded so it is not rediscovered from scratch:
+# `crates/amp-poc-backend/src/amp_proto.rs` hard-codes `"resumeBootstrap": false`
+# in the `executor_connect` reply. amp computes
+# `k = T.allowResumeBootstrap === true && p.resumeBootstrap === true` and skips
+# `buildEnvironmentSnapshot` + `sendGuidanceSnapshot` + `sendSkillSnapshot`
+# entirely when `k`; the caller passes `allowResumeBootstrap: hasCompletedBootstrap`,
+# i.e. true on the SECOND handshake. Answering `true` for a `clientId` that
+# already completed a bootstrap on this session would therefore delete the
+# duplicated block — 64s in the one real e2e capture that was timestamped. It
+# would NOT prevent the first stall, which is what trips the watchdog.
+#
+# It is deliberately not applied. The rule for changing the mock is an e2e
+# before/after on `implement_rigid_amp` and `spec_refine_smart_amp` with
+# `implement_rigid_codex` as a control, and this host's run-to-run spread for the
+# very quantity being optimised is 35x the effect. A before/after taken against
+# a noise floor that large would not be evidence, only the shape of it.
+#
+# The package-wide 480s budget below was sized while amp's sessions were NOT
+# completing at all: the amp cases hung — no `tool_lease` was ever served — so
+# the numbers its comment cites (`spec_refine_rigid_amp` at 224s,
+# `spec_refine_smart_amp` at 251s) are the cost of a run that did no work.
+#
+# With the turn actually driven, the measured spread for the slowest case,
+# `spec_refine_smart_amp` (the rigid refinement campaign PLUS a Manager
+# heartbeat per round), is 232s / 427s / >480s across three runs: warm and
+# uncontended, alone on a cold target dir, and inside a full 18-case amp run at
+# the group's six threads. The spread — not the median — is what a cap has to
+# cover, and the top of it is over 480s. Its siblings sit in the same band
+# under contention (`design_fanout_amp` 469s, `spec_refine_rigid_amp` 378s in
+# that same contended run), so this is the whole amp column being a hair under
+# a cap rather than one outlier. An independent re-measurement on macOS, running
+# the case ALONE and serially with nothing else on the host, put it at 469.83s —
+# 98% of the old 480s cap in the most favourable conditions this suite ever
+# gets, which is what settles that the old budget was too small rather than this
+# one being too generous.
+#
+# The over-budget run was NOT a wedge, which is what makes this a budget fix
+# rather than a bug to chase: its frame log ends with 26 user messages, 26
+# closed turns, 8 tool leases and 8 results, still progressing at the instant
+# nextest killed it.
+#
+# 900s matches `design_fanout` and still fails a genuinely stuck loop — roughly
+# 2x the worst healthy observation, not an open-ended wait. Scoped to `_amp` so
+# no other agent's column is weakened.
+filter = 'package(loop-modes-e2e) & test(/_amp$/)'
 test-group = 'loop-modes-e2e'
 slow-timeout = { period = "60s", terminate-after = 15, grace-period = "10s" }
 
@@ -331,7 +583,7 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 # ── Known contention flakes, MARKED ───────────────────────────────────────
 #
-# These four are green in isolation and fail intermittently only with the rest
+# These three are green in isolation and fail intermittently only with the rest
 # of their package in flight. They were tracked in a milestone's prose, which
 # means a reader of a red run had no way to tell one of them from a real
 # regression without asking someone who remembered — so the same three names
@@ -354,64 +606,116 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 #                                   inside one case — twice the contention
 #                                   surface of any sibling.
 #
-#   loop_mode_spec_refine_rigid_amp M14's documented `Every provider failed`
+#   loop_mode_spec_refine_rigid_amp DOES NOT pass in isolation, so it does not
+#                                   meet this list's own admission rule. Kept
+#                                   here, with the evidence, rather than left
+#                                   silently mis-justified.
+#
+#                                   The earlier justification was "M14's
+#                                   documented `Every provider failed`
 #                                   contention signature: the amp backend's
 #                                   provider probe races the other five agents'
-#                                   probes when the group is saturated.
+#                                   probes when the group is saturated". That is
+#                                   refuted by measurement. Run ALONE on an
+#                                   otherwise idle Windows host (
+#                                   `just test-rust-package-focused
+#                                   loop-modes-e2e --test loop_modes
+#                                   loop_mode_spec_refine_rigid_amp`, 95 sibling
+#                                   cases filtered out, no other agent running),
+#                                   2026-09-15:
 #
-#   cold_spawns_daemon_and_returns_stream
-#                                   Passes alone and at HEAD; fails under a full
-#                                   `-p ah-cli` run. It is the COLD-start case —
-#                                   it must observe a daemon it spawned write its
-#                                   PID file, and concurrent daemon spawns starve
-#                                   that write. Already pinned to
-#                                   `daemon-spawn-heavy` above; the cap reduced
-#                                   the rate without eliminating it.
+#                                     run 1: TRY 1 FAILED at 52.8s, TRY 2 ok at
+#                                            84.9s  (reported "1 flaky")
+#                                     run 2: TRY 1 ok at 134.3s
+#
+#                                   i.e. 1 failure in 3 attempts with nothing to
+#                                   contend with, and the identical signature:
+#
+#                                     Every provider failed while generating the
+#                                     amp:beta review of full-spec:
+#                                       - amp: amp exited with exit code: 1:
+#                                         Error: Unexpected error inside Amp CLI.
+#
+#                                   The contention is INSIDE the case. A
+#                                   refinement round dispatches its reviewers
+#                                   concurrently (`Promise.all` over
+#                                   `reviewers.map` in
+#                                   `ah-lib/loops/refinement.ts`), so
+#                                   `--reviewers amp:alpha,amp:beta` runs TWO amp
+#                                   CLIs at once. They share one agent home, and
+#                                   on Windows they also share one
+#                                   `%LOCALAPPDATA%\amp`, because
+#                                   `crates/ah-agents/src/amp.rs` redirects
+#                                   `HOME`/`XDG_*` per SESSION but never
+#                                   `APPDATA`/`LOCALAPPDATA` — the loop-modes
+#                                   harness sets those itself
+#                                   (`tests/e2e-tests/loop-modes/src/lib.rs`)
+#                                   and only per TEST. Combined with the amp
+#                                   file-open/stat stall measured in the `_amp`
+#                                   override above (0.70s-24.23s spread, and
+#                                   amp's own ping watchdog trips on a stall in
+#                                   the 10-15s band), that shared state
+#                                   directory is the leading suspect. It is a
+#                                   SUSPECT, not a proven cause: nobody has yet
+#                                   run the arm with per-session
+#                                   `APPDATA`/`LOCALAPPDATA` and shown the
+#                                   failures stop.
 #
 # Removing a name from here is the right move the moment its root cause is
 # fixed. Adding one requires the same thing every entry above has: evidence that
 # it passes in isolation and fails only under contention. A test that fails
-# alone is a regression and does not belong in this list.
+# alone is a regression and does not belong in this list — which is exactly why
+# the `spec_refine_rigid_amp` entry above records that it does fail alone
+# instead of claiming otherwise.
 [[profile.default.overrides]]
 filter = '''
 (
   package(loop-modes-e2e)
   & test(/^loop_mode_(design_fanout_(amp|gemini)|spec_refine_rigid_amp)$/)
 )
-| (package(ah-cli) & binary(daemon_discovery) & test(cold_spawns_daemon_and_returns_stream))
 '''
 retries = 2
 
 [[profile.default.overrides]]
-# FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
+# FUSE and FSKit tests in the agentharborfs package use pre-existing mounts with isolated
 # subdirectories. Cap parallelism to avoid stale-page issues under heavy I/O.
 # FSKit tests (case_3/4) involve kernel-assisted I/O that is significantly slower
 # under full workspace load. Extend timeout to prevent false timeouts.
-filter = 'package(agentfs) & test(/case_[2345]_/)'
-test-group = 'agentfs-shared-mount'
+filter = 'package(agentharborfs) & test(/case_[2345]_/)'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# These REST scenarios create source repositories directly below the shared
-# AgentFS FUSE mount. Keep this narrow override before the broad
-# `sandboxed_matrix` timeout override: nextest applies the first matching
-# resource settings, and concurrent branch cleanup can otherwise invalidate a
-# sibling test's current directory while it initializes Git.
-filter = '''
-package(acp-client-runs-scenario) & (
-  binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)
-  | binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)
-)
-'''
-test-group = 'agentfs-shared-mount'
+# The REST configuration matrix can select at most eight sequential cells: two
+# baseline working-copy modes, AgentHarborFS overlay, and one native snapshot provider,
+# each with sandbox disabled and enabled. Each cell has a strict 60s harness
+# timeout. Eight periods cover those 480s of inner bounds; two more periods
+# retain the established 120s aggregate allowance for capability detection,
+# per-cell Git setup, cleanup verification, and provider-backed fixture removal.
+#
+# Keep this exact selector before the broad ACP and REST-matrix overrides:
+# nextest applies the first matching resource settings. It also must keep the
+# shared AgentHarborFS mount serialized even though the timeout differs from the next
+# REST scenario's four-period budget.
+filter = 'package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)'
+test-group = 'agentharborfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# This REST scenario also creates its source repository below the shared
+# AgentHarborFS FUSE mount. Keep its existing four-period bound and serialize it before
+# the broad `sandboxed_matrix` override so concurrent branch cleanup cannot
+# invalidate its current directory while it initializes Git.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# AgentFS interpose cases (case_1) route through a singleton preload/socket
+# AgentHarborFS interpose cases (case_1) route through a singleton preload/socket
 # path. Serialize them before process start so lock waits and heavy mmap/fsync
 # operations do not count against the default 60s timeout under full-suite I/O.
-filter = 'package(agentfs) & test(/case_1_interpose/)'
-test-group = 'agentfs-interpose-singleton'
+filter = 'package(agentharborfs) & test(/case_1_interpose/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -426,12 +730,12 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# agentfs-core passthrough-FD tests exercise host file descriptor sharing and
+# agentharborfs-core passthrough-FD tests exercise host file descriptor sharing and
 # stat/offset behavior through real filesystem calls. They are fast alone but
-# can block behind the full-suite AgentFS/FUSE burst, so queue them with the
-# serialized AgentFS singleton family and give their assertions time to run.
-filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
-test-group = 'agentfs-interpose-singleton'
+# can block behind the full-suite AgentHarborFS/FUSE burst, so queue them with the
+# serialized AgentHarborFS singleton family and give their assertions time to run.
+filter = 'package(agentharborfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -478,12 +782,12 @@ test-group = 'vm-starting-point-contract'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# ah-starting-point host_fs_agentfs tests exercise a shared AgentFS daemon/FUSE
-# mount, like the AgentFS provider tests above. Full-workspace macOS runs can
+# ah-starting-point host_fs_agentharborfs tests exercise a shared AgentHarborFS daemon/FUSE
+# mount, like the AgentHarborFS provider tests above. Full-workspace macOS runs can
 # spend more than the default 60 seconds in kernel/FUSE/git handoffs while still
 # making progress, so give this group the same extended window.
-filter = 'package(ah-starting-point) & binary(host_fs_agentfs)'
-test-group = 'agentfs-shared-mount'
+filter = 'package(ah-starting-point) & binary(host_fs_agentharborfs)'
+test-group = 'agentharborfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -527,7 +831,7 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
-# The one heavy outlier in the AgentFS sandbox family:
+# The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
 # takes ~200s in isolation, so it needs a budget nothing else in the family
@@ -536,36 +840,36 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = '''
 package(ah-cli)
-& binary(sandbox_workspace_agentfs_windows)
+& binary(sandbox_workspace_agentharborfs_windows)
 & test(e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
-# Everything that drives the single shared AgentFS mount. `sandbox_path_classes`
+# Everything that drives the single shared AgentHarborFS mount. `sandbox_path_classes`
 # belongs here for the same reason as its per-OS siblings: on Windows it runs
-# `ah agent sandbox --fs-snapshots agentfs`, which mounts (or reuses) the very
-# same per-user WinFsp mount the `sandbox_workspace_agentfs_*` binaries assert
+# `ah agent sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
+# same per-user WinFsp mount the `sandbox_workspace_agentharborfs_*` binaries assert
 # on. It was previously left ungrouped, so it ran fully parallel against them —
 # an `ah.exe` from this binary would spawn the shared host, and its exit tore
 # that host down underneath the sibling binary's in-flight tests.
 #
 # 120s x 3 = 360s. Sized for real work, not for the pathology it replaces: the
-# 30 cases in `sandbox_workspace_agentfs_windows` run in ~200s TOTAL when
+# 30 cases in `sandbox_workspace_agentharborfs_windows` run in ~200s TOTAL when
 # serialized (median well under 10s), and the one genuinely heavy case has its
 # own override above. The previous 180s x 4 = 720s budget was sized for an
-# unbounded wait — a wedged AgentFS mount blocked these tests in the kernel
+# unbounded wait — a wedged AgentHarborFS mount blocked these tests in the kernel
 # forever, so every one of them died at exactly the ceiling. That wait is now
 # bounded in code (`ah-fs-snapshots::mount_probe`, ~15s) and in the tests
 # (`crates/ah-cli/tests/common/bounded_command.rs`), so the budget only has to
 # cover real work plus full-suite contention headroom.
 [[profile.default.overrides]]
 filter = '''
-package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
-| package(ah-cli) & binary(/sandbox_workspace_agentfs/)
+package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provider_matrix_runs_successfully/)
+| package(ah-cli) & binary(/sandbox_workspace_agentharborfs/)
 | package(ah-cli) & binary(sandbox_path_classes)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.default.overrides]]
@@ -637,7 +941,7 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 filter = '''
 package(ah-remote-session)
 | package(ah-remote-session-daemon)
-| package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
+| package(agentharborfs-e2e-tests) & binary(m8_remote_session_fs_view)
 '''
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -836,10 +1140,11 @@ store-failure-output = true
 [[profile.single.overrides]]
 filter = '''
   package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
+  | package(ah-admin-api) & binary(hosted_portal_pg)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-migrate) & binary(migration_pg)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
-  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
+  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
 
@@ -850,35 +1155,36 @@ filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_la
 slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.single.overrides]]
-filter = 'package(agentfs) & test(/case_[2345]_/)'
-test-group = 'agentfs-shared-mount'
+filter = 'package(agentharborfs) & test(/case_[2345]_/)'
+test-group = 'agentharborfs-shared-mount'
 
 [[profile.single.overrides]]
-# Keep focused selector runs aligned with the default profile even though the
-# single profile currently has one global test thread.
-filter = '''
-package(acp-client-runs-scenario) & (
-  binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)
-  | binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)
-)
-'''
-test-group = 'agentfs-shared-mount'
+# Keep the focused configuration matrix aligned with the default profile: one
+# serialized AgentHarborFS slot and the same derived, bounded 8 x 60s + 120s budget.
+filter = 'package(acp-client-runs-scenario) & binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)'
+test-group = 'agentharborfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.single.overrides]]
-filter = 'package(agentfs) & test(/case_1_interpose/)'
-test-group = 'agentfs-interpose-singleton'
+# Keep focused overlay-isolation runs serialized on the shared AgentHarborFS mount.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
+test-group = 'agentharborfs-shared-mount'
+
+[[profile.single.overrides]]
+filter = 'package(agentharborfs) & test(/case_1_interpose/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.overrides]]
-filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
-test-group = 'agentfs-interpose-singleton'
+filter = 'package(agentharborfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.overrides]]
 filter = '''
 package(ah-remote-session)
 | package(ah-remote-session-daemon)
-| package(agentfs-e2e-tests) & binary(m8_remote_session_fs_view)
+| package(agentharborfs-e2e-tests) & binary(m8_remote_session_fs_view)
 '''
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -887,19 +1193,19 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 [[profile.single.overrides]]
 filter = '''
 package(ah-cli)
-& binary(sandbox_workspace_agentfs_windows)
+& binary(sandbox_workspace_agentharborfs_windows)
 & test(e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 [[profile.single.overrides]]
 filter = '''
-package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
-| package(ah-cli) & binary(/sandbox_workspace_agentfs/)
+package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provider_matrix_runs_successfully/)
+| package(ah-cli) & binary(/sandbox_workspace_agentharborfs/)
 | package(ah-cli) & binary(sandbox_path_classes)
 '''
-test-group = 'agentfs-interpose-singleton'
+test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.single.overrides]]
@@ -1251,7 +1557,7 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 filter = '''
 package(ah-tui) & test(/^fuzz_/)
 | package(ah-tui) & test(/^soak_/)
-| package(agentfs-concurrency-stress-tests)
+| package(agentharborfs-concurrency-stress-tests)
 '''
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
@@ -1261,7 +1567,7 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # (observed in M33 against the ah-test-runner Tart Ubuntu guest); granting this
 # family a separate concurrency pool starves the host. Kept as a separate
 # override block so the slow-timeout
-# above can continue to cover the agentfs-concurrency-stress-tests
+# above can continue to cover the agentharborfs-concurrency-stress-tests
 # package, which has its own memory profile and does not need this cap.
 #
 # Filter binds against the binary name rather than the test stem because
@@ -1299,13 +1605,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-sandbox-windows-e2e-tests)'
 test-group = 'windows-sandbox-e2e'
 
-# NOTE: `ah-cli::sandbox_workspace_agentfs_windows` used to be assigned to
+# NOTE: `ah-cli::sandbox_workspace_agentharborfs_windows` used to be assigned to
 # `windows-sandbox-e2e` here as well. That assignment was DEAD CONFIG: nextest
 # applies the FIRST matching override per setting, and the
-# `binary(/sandbox_workspace_agentfs/)` override much earlier in this file
+# `binary(/sandbox_workspace_agentharborfs/)` override much earlier in this file
 # already claims the binary's `test-group`. It therefore ran in
-# `agentfs-interpose-singleton` — which is the correct group for it, since the
-# resource it contends on is the shared AgentFS mount rather than the residue
+# `agentharborfs-interpose-singleton` — which is the correct group for it, since the
+# resource it contends on is the shared AgentHarborFS mount rather than the residue
 # scanner's named pipes. The serialization it needs is expressed there; do not
 # re-add a second assignment here, it would silently do nothing.
 

@@ -258,6 +258,13 @@ Gemini CLI supports multiple authentication methods (as of version 0.8.1):
 - **OAuth tokens**: Stored in `~/.gemini/` directory when using LOGIN_WITH_GOOGLE
 - **.env files**: Supported for environment variable configuration (no reload needed)
 
+**Subscription-backed headless credential (AH).** Google/Gemini offers **no portable subscription
+token**: the consumer terminal agent (Antigravity) reuses **cached OAuth on the enrolled device**,
+and Google binds sessions with **DBSC** (device-bound). AH therefore treats Gemini as
+**escalation-first** — a headed, human-assisted login on the automation host, then reuse there; no
+session migration. (`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
+[Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
 ### Agent Harbor Output Options Mapping
 
 Gemini CLI has partial support for different output modes with known issues.

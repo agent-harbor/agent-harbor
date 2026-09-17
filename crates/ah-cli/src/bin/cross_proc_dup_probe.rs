@@ -8,7 +8,7 @@
 // wire signal the test asserts on ("READ_OK=<bytes>", diagnostic tracing
 // on error). It does not run inside a process that has a tracing
 // subscriber initialised — same category as the DLL-injection shim
-// binaries (`crates/agentfs-interpose-shim/clippy.toml` etc.) — so opt
+// binaries (`crates/agentharborfs-interpose-shim/clippy.toml` etc.) — so opt
 // out of the workspace-level ban on `println!` / `eprintln!` at the file
 // level rather than lifting the ban for all of ah-cli.
 #![allow(clippy::disallowed_methods)]

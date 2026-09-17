@@ -4,10 +4,10 @@
 ; Custom NSIS include for the Agent Harbor Windows installer.
 ;
 ; Responsibilities:
-;   1. Detect WinFsp at install time. AgentFS on Windows is hosted by
-;      WinFsp (see specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md and
+;   1. Detect WinFsp at install time. AgentHarborFS on Windows is hosted by
+;      WinFsp (see specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
 ;      specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3
-;      "Windows prerequisites"). Without it, AgentFS mounts and the
+;      "Windows prerequisites"). Without it, AgentHarborFS mounts and the
 ;      hidden fallback mounts used by the sandbox will not work.
 ;   2. If WinFsp is missing, show the user a clear message with the
 ;      official download link. The check is non-fatal so the GUI still
@@ -33,7 +33,7 @@
 
   ${If} $0 == ""
     MessageBox MB_YESNO|MB_ICONEXCLAMATION \
-      "Agent Harbor requires WinFsp for filesystem isolation and sandboxing.$\r$\n$\r$\nWinFsp does not appear to be installed on this system.$\r$\n$\r$\nYou can continue the installation now and install WinFsp later from:$\r$\n    https://winfsp.dev/$\r$\n$\r$\nWithout WinFsp, AgentFS mounts and sandbox sessions will not work.$\r$\n$\r$\nDo you want to continue installing Agent Harbor anyway?" \
+      "Agent Harbor requires WinFsp for filesystem isolation and sandboxing.$\r$\n$\r$\nWinFsp does not appear to be installed on this system.$\r$\n$\r$\nYou can continue the installation now and install WinFsp later from:$\r$\n    https://winfsp.dev/$\r$\n$\r$\nWithout WinFsp, AgentHarborFS mounts and sandbox sessions will not work.$\r$\n$\r$\nDo you want to continue installing Agent Harbor anyway?" \
       /SD IDYES IDYES winfsp_continue
     ; User chose No -> abort install
     Abort

@@ -216,8 +216,16 @@ rigid tools for each mechanical step:
 **Completeness gate** (mirrors the refinement convergence gate): the catalog is
 complete only when ≥2 independent angles surface **no genuinely-new feature or
 coverage gap**, the last round introduced **zero new contradictions**, the
-completeness critic is **empty**, and the catalog has **survived ≥2 independent
-re-sweeps**. This replaces the former "repeat until coherent, 3-5 iterations."
+completeness critic is **empty**, the catalog has **survived ≥2 independent
+re-sweeps**, and **≥1 round in the catalog's history added a genuinely-new
+feature**. This replaces the former "repeat until coherent, 3-5 iterations."
+
+That last condition is the one that separates a complete catalog from an inert
+sweep. A campaign whose every round added nothing looks identical to a converged
+one on the first four signals, and the likelier explanation for a catalog that
+never grew is a sweep, triage or apply step that is not working. It is the same
+clause as [Spec-Writing](Spec-Writing.md#convergence-defined) clause 5, because
+it is the same gate reading a differently-labelled ledger.
 
 #### Phase 4: User Review & Prioritization
 
@@ -718,7 +726,7 @@ For simple tasks that can be completed in a single session without iteration. Th
 
 - "How does the authentication flow work?"
 - "Where are the database migrations defined?"
-- "What's the purpose of the AgentFS module?"
+- "What's the purpose of the AgentHarborFS module?"
 - "Explain the architecture of the REST API"
 
 ### PLANNING Strategy (the planning **workflow**)
@@ -2187,7 +2195,7 @@ The loop driver supports two execution modes for review agents:
 **Concurrent isolated mode** (default when workspace isolation is selected):
 
 - Uses [FS Snapshot](FS-Snapshots/FS-Snapshots-Overview.md) support such as
-  AgentFS, ZFS, Btrfs, or git worktrees
+  AgentHarborFS, ZFS, Btrfs, or git worktrees
 - Each reviewer gets an isolated prepared workspace
 - All selected reviewers run concurrently by default, capped by the configured
   job count when one is provided
@@ -2629,6 +2637,13 @@ performance_review = "haiku"
 idiom_review = "haiku"
 
 [loop_driver]
+# Agent sessions have no fixed wall-clock deadline by default. Implementation,
+# coordination, review, supervision, and synthesis wait for terminal lifecycle
+# state, explicit cancellation, or process/transport failure. The loop-driver
+# CLI and session-based `ah implement` modes accept an explicit positive
+# `--timeout <milliseconds>` operator deadline up to 2147483647; the unbounded case is represented
+# by the option being absent and schedules no timer.
+
 # Carry conventions, worked-example commits, and pitfalls forward across milestones via .ah/learned-context.md
 learned_context = true
 
@@ -2784,7 +2799,7 @@ See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestone
 - **Concurrent reviews**: Isolated review agents run concurrently to minimize milestone boundary latency.
 - **Incremental verification**: Only run changed test suites when possible.
 - **Research caching**: Cache external research results to avoid redundant queries.
-- **FsSnapshot efficiency**: Use CoW providers (ZFS/Btrfs/AgentFS) for fast session forking.
+- **FsSnapshot efficiency**: Use CoW providers (ZFS/Btrfs/AgentHarborFS) for fast session forking.
 
 ## Future Work
 

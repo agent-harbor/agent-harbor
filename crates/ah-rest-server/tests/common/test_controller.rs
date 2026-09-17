@@ -78,6 +78,24 @@ impl TaskController for TestTaskController {
         Ok(())
     }
 
+    async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    async fn send_prompt(
+        &self,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+        self.injected
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .push(InjectedFrame::Bytes(message.as_bytes().to_vec()));
+        Ok(())
+    }
+
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.injected
             .lock()

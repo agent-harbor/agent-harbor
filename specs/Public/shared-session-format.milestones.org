@@ -79,7 +79,7 @@ sub-agent completion, and session completion.
 
 *Prerequisites:* Each agent's tool definitions (names, argument schemas,
 result formats, sub-agent dispatch mechanism) must be documented in
-=specs/Public/Third-Party-Agents/<agent-name>.md=. The scenario files
+=specs/Public/3rd-Party-Agents/<agent-name>-Recording-Notes.md=. The scenario files
 reference these tool definitions to construct valid tool_use / tool_result
 pairs. The tool definition docs should cover:
 
@@ -93,10 +93,10 @@ pairs. The tool definition docs should cover:
   threading)
 
 *** Deliverables
-- [x] =specs/Public/Third-Party-Agents/Claude-Code.md= — tool definitions, session format, sub-agent dispatch
-- [x] =specs/Public/Third-Party-Agents/Codex.md= — tool definitions, rollout format, thinking blocks
-- [x] =specs/Public/Third-Party-Agents/OpenCode.md= — tool definitions, session format
-- [x] =specs/Public/Third-Party-Agents/Goose.md= — tool definitions, session format
+- [x] =specs/Public/3rd-Party-Agents/Claude-Code-Recording-Notes.md= — tool definitions, session format, sub-agent dispatch
+- [x] =specs/Public/3rd-Party-Agents/Codex-Recording-Notes.md= — tool definitions, rollout format, thinking blocks
+- [x] =specs/Public/3rd-Party-Agents/OpenCode-Recording-Notes.md= — tool definitions, session format
+- [x] =specs/Public/3rd-Party-Agents/Goose-Recording-Notes.md= — tool definitions, session format
 - [x] Scenario file for Claude Code covering all event types including sub-agent dispatch
 - [x] Scenario file for Codex covering all event types including thinking blocks and sub-agent dispatch
 - [x] Scenario file for OpenCode covering all event types
@@ -110,7 +110,7 @@ pairs. The tool definition docs should cover:
 - [x] Tests run in CI with mock LLM (no real API calls)
 
 *** Key Source Files
-- =specs/Public/Third-Party-Agents/= (tool definitions)
+- =specs/Public/3rd-Party-Agents/= (tool definitions)
 - =tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/= (scenario YAML files)
 - =tests/e2e-tests/acp-client-runs-scenario/tests/session_format_scenarios.rs= (E2E tests)
 - =crates/llm-api-proxy/src/scenario/mod.rs= (multi-role scenario support, promptContains)

@@ -6,7 +6,7 @@ The privileged daemon is a long‑lived `root` process that performs operations 
 
 The daemon serves two categories of functionality:
 
-1. **Filesystem snapshot management** — ZFS, Btrfs, and AgentFS mount operations that require root for device/mount manipulation.
+1. **Filesystem snapshot management** — ZFS, Btrfs, and AgentHarborFS mount operations that require root for device/mount manipulation.
 2. **Sandbox launch** (macOS) — chroot, privilege drop, and Seatbelt application for sandboxed workloads.
 
 On Linux, sandbox setup uses user namespaces (no daemon involvement needed for namespace/cgroup/seccomp setup). The daemon's role on Linux is limited to snapshot and mount operations.
@@ -19,7 +19,7 @@ On Linux, sandbox setup uses user namespaces (no daemon involvement needed for n
 
 The daemon is started via `scripts/start-ah-fs-snapshots-daemon.sh`:
 
-1. Build release binaries (`ah-fs-snapshots-daemon`, `daemonctl`, `agentfs-fuse-host`).
+1. Build release binaries (`ah-fs-snapshots-daemon`, `daemonctl`, `agentharborfs-fuse-host`).
 2. Compute a worktree‑isolated socket path (via `daemonctl`) to prevent conflicts across multiple checkouts.
 3. Create the socket directory with `chmod 700`.
 4. Clear previous log files.
@@ -57,7 +57,7 @@ The daemon must run as `root` (checked via `geteuid() == 0`). When not running a
 
 The socket file is currently set to `0o666` (world‑readable/writable) after binding. The socket directory is created with `0o700`.
 
-> **Security note**: In production, socket permissions should be restricted via group‑based access control (e.g., an `agentfs` group with `0o770`). The current `0o666` is acceptable for single‑user development but must be tightened for multi‑user deployments.
+> **Security note**: In production, socket permissions should be restricted via group‑based access control (e.g., an `agentharborfs` group with `0o770`). The current `0o666` is acceptable for single‑user development but must be tightened for multi‑user deployments.
 
 ### Client authentication
 
@@ -85,39 +85,39 @@ File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS
 
 ### Request types
 
-| Request                          | Description                                    | Platform    |
-| -------------------------------- | ---------------------------------------------- | ----------- |
-| `Ping`                           | Health check / readiness probe                 | All         |
-| `ListZfsSnapshots`               | List snapshots for a ZFS dataset               | Linux/macOS |
-| `SnapshotZfs`                    | Create a ZFS snapshot                          | Linux/macOS |
-| `CloneZfs`                       | Clone a ZFS snapshot to a new dataset          | Linux/macOS |
-| `DeleteZfs`                      | Recursively delete a ZFS dataset               | Linux/macOS |
-| `SetMountpointZfs`               | Set mountpoint property and mount              | Linux/macOS |
-| `UnmountZfs`                     | Unmount a ZFS dataset                          | Linux/macOS |
-| `CloneBtrfs`                     | Clone a Btrfs subvolume                        | Linux       |
-| `SnapshotBtrfs`                  | Create a Btrfs snapshot                        | Linux       |
-| `DeleteBtrfs`                    | Delete a Btrfs subvolume                       | Linux       |
-| `MountAgentfsFuse`               | Mount an AgentFS FUSE filesystem               | Linux       |
-| `UnmountAgentfsFuse`             | Unmount an AgentFS FUSE mount                  | Linux       |
-| `StatusAgentfsFuse`              | Query status of a FUSE mount                   | Linux       |
-| `MountAgentfsInterpose`          | Mount AgentFS via interpose daemon             | macOS       |
-| `UnmountAgentfsInterpose`        | Stop an interpose daemon                       | macOS       |
-| `StatusAgentfsInterpose`         | Query interpose daemon status                  | macOS       |
-| `MountAgentfsInterposeWithHints` | Mount interpose with socket/runtime hints      | macOS       |
-| `LaunchAgentfsSandbox`           | Launch a sandboxed process (chroot + Seatbelt) | macOS       |
+| Request                                | Description                                    | Platform    |
+| -------------------------------------- | ---------------------------------------------- | ----------- |
+| `Ping`                                 | Health check / readiness probe                 | All         |
+| `ListZfsSnapshots`                     | List snapshots for a ZFS dataset               | Linux/macOS |
+| `SnapshotZfs`                          | Create a ZFS snapshot                          | Linux/macOS |
+| `CloneZfs`                             | Clone a ZFS snapshot to a new dataset          | Linux/macOS |
+| `DeleteZfs`                            | Recursively delete a ZFS dataset               | Linux/macOS |
+| `SetMountpointZfs`                     | Set mountpoint property and mount              | Linux/macOS |
+| `UnmountZfs`                           | Unmount a ZFS dataset                          | Linux/macOS |
+| `CloneBtrfs`                           | Clone a Btrfs subvolume                        | Linux       |
+| `SnapshotBtrfs`                        | Create a Btrfs snapshot                        | Linux       |
+| `DeleteBtrfs`                          | Delete a Btrfs subvolume                       | Linux       |
+| `MountAgentHarborFsFuse`               | Mount an AgentHarborFS FUSE filesystem         | Linux       |
+| `UnmountAgentHarborFsFuse`             | Unmount an AgentHarborFS FUSE mount            | Linux       |
+| `StatusAgentHarborFsFuse`              | Query status of a FUSE mount                   | Linux       |
+| `MountAgentHarborFsInterpose`          | Mount AgentHarborFS via interpose daemon       | macOS       |
+| `UnmountAgentHarborFsInterpose`        | Stop an interpose daemon                       | macOS       |
+| `StatusAgentHarborFsInterpose`         | Query interpose daemon status                  | macOS       |
+| `MountAgentHarborFsInterposeWithHints` | Mount interpose with socket/runtime hints      | macOS       |
+| `LaunchAgentHarborFsSandbox`           | Launch a sandboxed process (chroot + Seatbelt) | macOS       |
 
 ### Response types
 
-| Response                 | Description                                       |
-| ------------------------ | ------------------------------------------------- |
-| `Success`                | Operation completed                               |
-| `SuccessWithMountpoint`  | Success, returns the mount path                   |
-| `SuccessWithPath`        | Success, returns a filesystem path                |
-| `SuccessWithList`        | JSON‑encoded list (e.g., snapshot names)          |
-| `Error`                  | Error message string                              |
-| `AgentfsFuseStatus`      | FUSE mount status (pid, mountpoint, running)      |
-| `AgentfsInterposeStatus` | Interpose daemon status                           |
-| `AgentfsLaunchResult`    | Sandbox launch result (exit code, stdout, stderr) |
+| Response                       | Description                                       |
+| ------------------------------ | ------------------------------------------------- |
+| `Success`                      | Operation completed                               |
+| `SuccessWithMountpoint`        | Success, returns the mount path                   |
+| `SuccessWithPath`              | Success, returns a filesystem path                |
+| `SuccessWithList`              | JSON‑encoded list (e.g., snapshot names)          |
+| `Error`                        | Error message string                              |
+| `AgentHarborFsFuseStatus`      | FUSE mount status (pid, mountpoint, running)      |
+| `AgentHarborFsInterposeStatus` | Interpose daemon status                           |
+| `AgentHarborFsLaunchResult`    | Sandbox launch result (exit code, stdout, stderr) |
 
 ---
 
@@ -131,20 +131,20 @@ All filesystem operations run as root (or via `sudo -n` fallback):
 - **Btrfs**: `btrfs subvolume snapshot`, `btrfs subvolume delete -R`, `btrfs subvolume show`.
 - **General**: `mkdir -p` for mount points, `chown -R` to set ownership to the requesting user.
 
-### AgentFS mount operations
+### AgentHarborFS mount operations
 
-- **FUSE** (Linux): Spawns `agentfs-fuse-host` as a child process with the target user's UID/GID. Creates tmpfs backstore mounts (`mount -t tmpfs`).
-- **Interpose** (macOS): Spawns `agentfs-daemon` as a child process with the target user's UID/GID.
+- **FUSE** (Linux): Spawns `agentharborfs-fuse-host` as a child process with the target user's UID/GID. Creates tmpfs backstore mounts (`mount -t tmpfs`).
+- **Interpose** (macOS): Spawns `agentharborfs-daemon` as a child process with the target user's UID/GID.
 
 ### macOS sandbox launch
 
-The `LaunchAgentfsSandbox` request triggers the full sandbox setup sequence — see [Sandbox launch flow](#sandbox-launch-flow-macos) below.
+The `LaunchAgentHarborFsSandbox` request triggers the full sandbox setup sequence — see [Sandbox launch flow](#sandbox-launch-flow-macos) below.
 
 ---
 
 ## Sandbox launch flow (macOS)
 
-When the daemon receives a `LaunchAgentfsSandbox` request, it performs the following sequence in a forked child process:
+When the daemon receives a `LaunchAgentHarborFsSandbox` request, it performs the following sequence in a forked child process:
 
 ### 1. Input validation
 
@@ -168,7 +168,7 @@ Mode 3 is preferred: the CLI retains the PTY master for interactive terminal I/O
 
 In the forked child, before `execve()`:
 
-1. **Chroot** — `chroot(path)` if `apply_chroot=true`. The path is the AgentFS mount point or a prepared chroot environment.
+1. **Chroot** — `chroot(path)` if `apply_chroot=true`. The path is the AgentHarborFS mount point or a prepared chroot environment.
 2. **Chdir** — `chdir(working_directory)` relative to the chroot root.
 3. **Setgid** — `setgid(target_gid)` to the requesting user's group.
 4. **Setuid** — `setuid(target_uid)` to the requesting user. **This is the privilege drop point** — after this call the process can no longer regain root.
@@ -231,12 +231,12 @@ If the daemon crashes:
 | Aspect                 | Linux                                      | macOS                                              |
 | ---------------------- | ------------------------------------------ | -------------------------------------------------- |
 | **Sandbox setup**      | User namespaces (no daemon involvement)    | Daemon performs chroot + privilege drop + Seatbelt |
-| **Filesystem overlay** | FUSE (`agentfs-fuse-host`)                 | Interpose (`agentfs-daemon`) or FSKit              |
-| **Snapshot backends**  | ZFS and Btrfs                              | ZFS (and AgentFS in‑memory)                        |
+| **Filesystem overlay** | FUSE (`agentharborfs-fuse-host`)           | Interpose (`agentharborfs-daemon`) or FSKit        |
+| **Snapshot backends**  | ZFS and Btrfs                              | ZFS (and AgentHarborFS in‑memory)                  |
 | **Backstore**          | tmpfs via `mount -t tmpfs`                 | APFS RAM disk via `hdiutil`/`diskutil`             |
 | **FUSE helpers**       | `fusermount3` (NixOS: `/run/wrappers/bin`) | N/A                                                |
 | **System service**     | Not yet implemented                        | LaunchDaemon (`install`/`uninstall` subcommands)   |
-| **PTY/sandbox launch** | Not used (namespaces handle isolation)     | Full `LaunchAgentfsSandbox` support                |
+| **PTY/sandbox launch** | Not used (namespaces handle isolation)     | Full `LaunchAgentHarborFsSandbox` support          |
 
 ---
 
@@ -250,7 +250,7 @@ If the daemon crashes:
 
 ### Recommendations
 
-1. **Socket permissions** — Restrict to a dedicated group in production (`0o770` with `agentfs` group). Consider validating `SO_PEERCRED`/`LOCAL_PEERCRED` for per‑user authorization.
+1. **Socket permissions** — Restrict to a dedicated group in production (`0o770` with `agentharborfs` group). Consider validating `SO_PEERCRED`/`LOCAL_PEERCRED` for per‑user authorization.
 2. **Path canonicalization** — Canonicalize all paths before performing privileged operations (especially `chroot`). Reject paths containing `..` components or dangling symlinks.
 3. **Rate limiting** — Add connection rate limiting or per‑user concurrency caps to prevent resource exhaustion.
 4. **Orphan cleanup** — Implement a persistent session registry (e.g., PID file directory) so that a restarted daemon can detect and clean up orphaned sessions and chroot environments.

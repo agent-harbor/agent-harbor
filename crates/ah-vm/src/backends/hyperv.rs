@@ -950,14 +950,16 @@ impl VmOrchestrator for HyperVOrchestrator {
         let mut images = Vec::new();
 
         let images_dir = self.base_dir.join("images");
-        if images_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&images_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if is_hyperv_disk_image(&path) {
-                        images.push(path.to_string_lossy().into_owned());
-                    }
-                }
+        let entries = match fs::read_dir(&images_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(images),
+            Err(error) => return Err(VmError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(VmError::Io)?;
+            let path = entry.path();
+            if entry.file_type().map_err(VmError::Io)?.is_file() && is_hyperv_disk_image(&path) {
+                images.push(path.to_string_lossy().into_owned());
             }
         }
 
@@ -1796,6 +1798,53 @@ fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyperv_image_inventory_and_probe_propagate_store_errors() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().expect("create Hyper-V inventory fixture");
+        let base_dir = temp.path().join("store");
+        fs::create_dir_all(&base_dir).expect("create Hyper-V base directory");
+        fs::write(base_dir.join("images"), b"not a directory")
+            .expect("create invalid Hyper-V image-store fixture");
+        let orch = HyperVOrchestrator { base_dir };
+
+        let inventory_error = orch
+            .list_images()
+            .expect_err("failed Hyper-V inventory must not become an empty list");
+        let probe_error = orch
+            .image_exists("ah-project-image")
+            .expect_err("failed Hyper-V probe must not become authoritative absence");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-hyperv");
+        fs::create_dir_all(&log_dir).expect("create Hyper-V test log directory");
+        let log_path = log_dir.join(format!(
+            "hyperv-image-inventory-fails-closed-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before epoch")
+                .as_nanos()
+        ));
+        let mut log = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&log_path)
+            .expect("create unique Hyper-V test log");
+        writeln!(
+            log,
+            "inventory_error={inventory_error:#}\nprobe_error={probe_error:#}"
+        )
+        .expect("write Hyper-V test log");
+        let log_size = log.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        assert!(
+            matches!(inventory_error, VmError::Io(_)) && matches!(probe_error, VmError::Io(_)),
+            "Hyper-V inventory uncertainty must remain an I/O error; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+    }
 
     // -----------------------------------------------------------------------
     // test_hyperv_orchestrator_available

@@ -9,7 +9,7 @@ import { browser, expect } from '@wdio/globals';
 
 import { writeEvidence } from '../../helpers/artifacts';
 import {
-  createAgentFsBranch,
+  createAgentHarborFsBranch,
   createSnapshot,
   getTaskSessions,
   openWorkspaceFolder,
@@ -81,7 +81,7 @@ describe('Agent Harbor VS Code URI handler', () => {
       branchId: 'vscode-uri-handler',
       name: 'vscode-uri-handler-base',
     });
-    const branch = await createAgentFsBranch({
+    const branch = await createAgentHarborFsBranch({
       fromSnapshot: snapshot.id,
       sessionId,
       name: 'vscode-uri-handler',

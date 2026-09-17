@@ -532,16 +532,15 @@ impl DoActionArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
-            return finish_input_preflight_error(
-                self.json,
-                &target.entity.id,
-                "desktop_type",
-                "tree.write",
-                "TYPE_FAILED",
-                error,
-            );
-        }
+        let managed_sway = super::session::sway_ipc_socket_for_entity(&target.entity).is_some();
+        let managed_pointer = if matches!(
+            self.action.to_ascii_lowercase().as_str(),
+            "set_value" | "setvalue" | "set-value" | "clear"
+        ) {
+            None
+        } else {
+            super::linux_pointer::ManagedPointerTarget::discover(&target.entity)?
+        };
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -552,9 +551,15 @@ impl DoActionArgs {
             let element_id = client.find_element_by_xpath(&webdriver_session_id, &xpath).await?;
 
             // Perform the action
-            match self.action.to_lowercase().as_str() {
+            let injection_point = match self.action.to_lowercase().as_str() {
                 "click" => {
-                    client.click_element(&webdriver_session_id, &element_id).await?;
+                    click_element(
+                        &client,
+                        &webdriver_session_id,
+                        &element_id,
+                        managed_pointer.as_ref(),
+                    )
+                    .await?
                 }
                 "set_value" | "setvalue" | "set-value" => {
                     let value = self
@@ -562,6 +567,7 @@ impl DoActionArgs {
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("set_value action requires --value"))?;
                     client.send_keys_to_element(&webdriver_session_id, &element_id, value).await?;
+                    None
                 }
                 "clear" => {
                     clear_element_via_webdriver(
@@ -570,30 +576,32 @@ impl DoActionArgs {
                         &element_id,
                     )
                     .await?;
+                    None
                 }
                 action => {
                     // Try a generic click for activate, select, etc.
                     // Many AT-SPI actions map to click in WebDriver.
-                    client.click_element(&webdriver_session_id, &element_id).await.map_err(
-                        |e| {
-                            anyhow::anyhow!(
-                                "Action '{}' failed (attempted via click): {}",
-                                action,
-                                e
-                            )
-                        },
-                    )?;
+                    click_element(
+                        &client,
+                        &webdriver_session_id,
+                        &element_id,
+                        managed_pointer.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("Action '{}' failed (attempted via click): {}", action, e)
+                    })?
                 }
-            }
+            };
 
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(injection_point)
         }
         .await;
 
         let _ = client.delete_session(&webdriver_session_id).await;
 
         match result {
-            Ok(()) => {
+            Ok(injection_point) => {
                 if self.json {
                     let dr = DesktopResult {
                         session_id: target.entity.id.clone(),
@@ -602,6 +610,11 @@ impl DoActionArgs {
                         data: Some(serde_json::json!({
                             "path": self.path,
                             "action": self.action,
+                            "provider": if managed_pointer.is_some() { "wlrctl" } else { "appium" },
+                            "injectionPoint": injection_point.map(|(x, y)| serde_json::json!({
+                                "x": x,
+                                "y": y,
+                            })),
                         })),
                         error: None,
                     };
@@ -620,7 +633,11 @@ impl DoActionArgs {
                         data: None,
                         error: Some(ah_domain_types::desktop_protocol::DesktopError {
                             session_id: String::new(),
-                            source: "appium".into(),
+                            source: if managed_pointer.is_some() {
+                                "wlrctl".into()
+                            } else {
+                                "appium".into()
+                            },
                             capability: "tree.write".into(),
                             code: "ACTION_FAILED".into(),
                             message: e.to_string(),
@@ -628,13 +645,30 @@ impl DoActionArgs {
                         }),
                     };
                     println!("{}", serde_json::to_string_pretty(&dr)?);
-                    Ok(())
+                    if managed_sway { Err(e) } else { Ok(()) }
                 } else {
                     Err(e)
                 }
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn click_element(
+    client: &super::tree::appium_client::AppiumClient,
+    webdriver_session_id: &str,
+    element_id: &str,
+    managed_pointer: Option<&super::linux_pointer::ManagedPointerTarget>,
+) -> Result<Option<(f64, f64)>> {
+    let Some(managed_pointer) = managed_pointer else {
+        client.click_element(webdriver_session_id, element_id).await?;
+        return Ok(None);
+    };
+    let rect = client.get_element_rect(webdriver_session_id, element_id).await?;
+    let center = managed_pointer.element_center(rect)?;
+    managed_pointer.click(center.0, center.1, "left", 1, None)?;
+    Ok(Some(center))
 }
 
 #[cfg(target_os = "linux")]
@@ -704,16 +738,7 @@ impl FocusArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
-            return finish_input_preflight_error(
-                self.json,
-                &target.entity.id,
-                "desktop_focus",
-                "tree.write",
-                "FOCUS_FAILED",
-                error,
-            );
-        }
+        let managed_pointer = super::linux_pointer::ManagedPointerTarget::discover(&target.entity)?;
         let client = AppiumClient::new(target.endpoint());
         client.check_status().await?;
         let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
@@ -721,8 +746,14 @@ impl FocusArgs {
         let result = async {
             let xpath = path_to_xpath(&self.path);
             let element_id = client.find_element_by_xpath(&webdriver_session_id, &xpath).await?;
-            // WebDriver focuses an element on click
-            client.click_element(&webdriver_session_id, &element_id).await?;
+            // Both supported providers focus an element as part of clicking it.
+            click_element(
+                &client,
+                &webdriver_session_id,
+                &element_id,
+                managed_pointer.as_ref(),
+            )
+            .await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -754,7 +785,11 @@ impl FocusArgs {
                         data: None,
                         error: Some(ah_domain_types::desktop_protocol::DesktopError {
                             session_id: String::new(),
-                            source: "appium".into(),
+                            source: if managed_pointer.is_some() {
+                                "wlrctl".into()
+                            } else {
+                                "appium".into()
+                            },
                             capability: "tree.write".into(),
                             code: "FOCUS_FAILED".into(),
                             message: e.to_string(),
@@ -762,7 +797,11 @@ impl FocusArgs {
                         }),
                     };
                     println!("{}", serde_json::to_string_pretty(&dr)?);
-                    Ok(())
+                    if managed_pointer.is_some() {
+                        Err(e)
+                    } else {
+                        Ok(())
+                    }
                 } else {
                     Err(e)
                 }
@@ -811,7 +850,9 @@ impl TypeArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+        if let Err(error) =
+            super::session::ensure_managed_sway_keyboard_accepts_input(&target.entity)
+        {
             return finish_input_preflight_error(
                 self.json,
                 &target.entity.id,
@@ -821,21 +862,16 @@ impl TypeArgs {
                 error,
             );
         }
-        let client = AppiumClient::new(target.endpoint());
-        client.check_status().await?;
-        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
-
-        let result = client.send_keys(&webdriver_session_id, &self.text).await;
-
-        let _ = client.delete_session(&webdriver_session_id).await;
-
-        let result = match result {
-            Err(error) if should_try_wayland_key_fallback(&error) => {
-                wtype_text(&target, &self.text).map_err(|fallback_error| {
-                    anyhow::anyhow!("{error}; wtype fallback also failed: {fallback_error}")
-                })
-            }
-            other => other,
+        let managed_sway = super::session::sway_ipc_socket_for_entity(&target.entity).is_some();
+        let result = if managed_sway {
+            wtype_text(&target, &self.text)
+        } else {
+            let client = AppiumClient::new(target.endpoint());
+            client.check_status().await?;
+            let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
+            let result = client.send_keys(&webdriver_session_id, &self.text).await;
+            let _ = client.delete_session(&webdriver_session_id).await;
+            result
         };
 
         match result {
@@ -865,7 +901,11 @@ impl TypeArgs {
                         data: None,
                         error: Some(ah_domain_types::desktop_protocol::DesktopError {
                             session_id: String::new(),
-                            source: "appium".into(),
+                            source: if managed_sway {
+                                "wtype".into()
+                            } else {
+                                "appium".into()
+                            },
                             capability: "tree.write".into(),
                             code: "TYPE_FAILED".into(),
                             message: e.to_string(),
@@ -873,7 +913,7 @@ impl TypeArgs {
                         }),
                     };
                     println!("{}", serde_json::to_string_pretty(&dr)?);
-                    Ok(())
+                    if managed_sway { Err(e) } else { Ok(()) }
                 } else {
                     Err(e)
                 }
@@ -922,7 +962,9 @@ impl KeyArgs {
             &self.endpoint,
         )
         .await?;
-        if let Err(error) = super::session::ensure_managed_sway_accepts_input(&target.entity) {
+        if let Err(error) =
+            super::session::ensure_managed_sway_keyboard_accepts_input(&target.entity)
+        {
             return finish_input_preflight_error(
                 self.json,
                 &target.entity.id,
@@ -932,21 +974,17 @@ impl KeyArgs {
                 error,
             );
         }
-        let client = AppiumClient::new(target.endpoint());
-        client.check_status().await?;
-        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
-
-        let payload = build_key_actions_payload(&self.key);
-        let result = client.perform_actions(&webdriver_session_id, &payload).await;
-
-        let _ = client.delete_session(&webdriver_session_id).await;
-
-        let result = match result {
-            Err(error) if should_try_wayland_key_fallback(&error) => wtype_key(&target, &self.key)
-                .map_err(|fallback_error| {
-                    anyhow::anyhow!("{error}; wtype fallback also failed: {fallback_error}")
-                }),
-            other => other,
+        let managed_sway = super::session::sway_ipc_socket_for_entity(&target.entity).is_some();
+        let result = if managed_sway {
+            wtype_key(&target, &self.key)
+        } else {
+            let client = AppiumClient::new(target.endpoint());
+            client.check_status().await?;
+            let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
+            let payload = build_key_actions_payload(&self.key);
+            let result = client.perform_actions(&webdriver_session_id, &payload).await;
+            let _ = client.delete_session(&webdriver_session_id).await;
+            result
         };
 
         match result {
@@ -974,7 +1012,11 @@ impl KeyArgs {
                         data: None,
                         error: Some(ah_domain_types::desktop_protocol::DesktopError {
                             session_id: String::new(),
-                            source: "appium".into(),
+                            source: if managed_sway {
+                                "wtype".into()
+                            } else {
+                                "appium".into()
+                            },
                             capability: "tree.write".into(),
                             code: "KEY_FAILED".into(),
                             message: e.to_string(),
@@ -982,18 +1024,13 @@ impl KeyArgs {
                         }),
                     };
                     println!("{}", serde_json::to_string_pretty(&dr)?);
-                    Ok(())
+                    if managed_sway { Err(e) } else { Ok(()) }
                 } else {
                     Err(e)
                 }
             }
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn should_try_wayland_key_fallback(error: &anyhow::Error) -> bool {
-    error.to_string().contains("actions only work with nested kwin")
 }
 
 #[cfg(target_os = "linux")]
@@ -1021,10 +1058,8 @@ fn finish_input_preflight_error(
             }),
         };
         println!("{}", serde_json::to_string_pretty(&dr)?);
-        Ok(())
-    } else {
-        Err(error)
     }
+    Err(error)
 }
 
 #[cfg(target_os = "linux")]
@@ -1080,8 +1115,8 @@ fn apply_wayland_input_environment(
 }
 
 #[cfg(target_os = "linux")]
-fn run_input_command(mut cmd: std::process::Command, label: &str) -> Result<()> {
-    let output = cmd.output().with_context(|| format!("run {label}"))?;
+fn run_input_command(cmd: std::process::Command, label: &str) -> Result<()> {
+    let output = super::linux_pointer::command_output_with_timeout(cmd, &format!("run {label}"))?;
     if output.status.success() {
         return Ok(());
     }

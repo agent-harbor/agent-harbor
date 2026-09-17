@@ -7,15 +7,15 @@ use crate::types::{Request, Response};
 use ssz::{Decode, Encode};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use crate::types::{
-    AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
-    AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
-    AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-    DecisionTokenRegistration, ElevatedResult, MacosLaunchRequest, MacosLaunchResult,
-    RunElevatedRequest,
+    AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
+    AgentHarborFsFuseStatusData, AgentHarborFsHostFsBackstore, AgentHarborFsInterposeMountHints,
+    AgentHarborFsInterposeMountRequest, AgentHarborFsInterposeStatusData,
+    AgentHarborFsMaterializationMode, AgentHarborFsRamDiskBackstore, DecisionTokenRegistration,
+    ElevatedResult, MacosLaunchRequest, MacosLaunchResult, RunElevatedRequest,
 };
 use tracing::warn;
 
@@ -40,14 +40,107 @@ pub fn get_default_socket_path() -> String {
     ah_domain_types::get_default_socket_path().to_string_lossy().to_string()
 }
 
-/// Get the platform-specific default mount point for AgentFS FUSE.
+#[cfg(target_os = "linux")]
+fn legacy_linux_socket_path_in(runtime_dir: &Path, worktree_suffix: Option<&str>) -> PathBuf {
+    let base = match worktree_suffix {
+        Some(suffix) => runtime_dir.join("agentfsd").join(suffix),
+        None => runtime_dir.join("agentfsd"),
+    };
+    base.join("ah-fs-snapshots-daemon")
+}
+
+#[cfg(target_os = "linux")]
+fn legacy_linux_socket_path() -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    let suffix = get_worktree_suffix();
+    legacy_linux_socket_path_in(&runtime_dir, suffix.as_deref())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn legacy_linux_socket_path() -> Option<PathBuf> {
+    None
+}
+
+fn validate_trusted_unix_socket(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    let expected_uid = unsafe { libc::getuid() };
+    let owner_is_trusted = |uid| uid == expected_uid || uid == 0;
+    let socket = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("daemon socket {path:?} cannot be inspected: {error}"))?;
+    if !socket.file_type().is_socket() {
+        return Err(format!(
+            "daemon socket {path:?} is not a directly referenced Unix socket"
+        ));
+    }
+    if !owner_is_trusted(socket.uid()) {
+        return Err(format!(
+            "daemon socket {path:?} is owned by untrusted uid {}",
+            socket.uid()
+        ));
+    }
+    if socket.permissions().mode() & 0o002 != 0 {
+        return Err(format!("daemon socket {path:?} is writable by other users"));
+    }
+
+    // The pathname check is meaningful only when another local user cannot
+    // replace the socket after discovery. The daemon intentionally chowns its
+    // socket to the served user, while installed daemons may retain root
+    // ownership, so both owners are accepted under a non-writable directory.
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| format!("daemon socket {path:?} has no parent directory"))?;
+    let parent = std::fs::symlink_metadata(parent_path).map_err(|error| {
+        format!("daemon socket directory {parent_path:?} cannot be inspected: {error}")
+    })?;
+    if !parent.is_dir() {
+        return Err(format!(
+            "daemon socket directory {parent_path:?} is not a directly referenced directory"
+        ));
+    }
+    if !owner_is_trusted(parent.uid()) {
+        return Err(format!(
+            "daemon socket directory {parent_path:?} is owned by untrusted uid {}",
+            parent.uid()
+        ));
+    }
+    if parent.permissions().mode() & 0o022 != 0 {
+        return Err(format!(
+            "daemon socket directory {parent_path:?} is replaceable by another local identity"
+        ));
+    }
+    Ok(())
+}
+
+fn path_entry_may_exist(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn resolve_default_socket_path(current: PathBuf, legacy: Option<PathBuf>) -> PathBuf {
+    // A stale or untrusted entry at the current exact path is an error, not
+    // authority to silently connect to a different daemon. Only genuine
+    // absence enables the one bounded compatibility path.
+    if path_entry_may_exist(&current) {
+        return current;
+    }
+
+    legacy.filter(|path| path_entry_may_exist(path)).unwrap_or(current)
+}
+
+/// Get the platform-specific default mount point for AgentHarborFS FUSE.
 ///
 /// This is a convenience function that delegates to `DaemonPaths::default().mount_point()`.
 ///
 /// In production mode, returns a well-known system path shared across all workspaces.
 /// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
-/// The path can be overridden via the `AGENTFS_FUSE_MOUNT_POINT` environment variable.
+/// The path can be overridden via the `AGENTHARBORFS_FUSE_MOUNT_POINT` environment variable.
 pub fn get_default_mount_point() -> String {
     ah_domain_types::get_default_mount_point().to_string_lossy().to_string()
 }
@@ -62,7 +155,7 @@ pub fn get_default_mount_point() -> String {
 /// In production mode, returns a well-known system path shared across all workspaces.
 /// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
 ///
-/// The path can be overridden via the `AGENTFS_FUSE_RUNTIME_DIR` environment variable.
+/// The path can be overridden via the `AGENTHARBORFS_FUSE_RUNTIME_DIR` environment variable.
 pub fn get_default_fuse_runtime_dir() -> String {
     ah_domain_types::get_default_fuse_runtime_dir().to_string_lossy().to_string()
 }
@@ -100,11 +193,20 @@ impl DaemonClient {
     /// Resolution order:
     /// 1. ``AH_FS_SNAPSHOTS_DAEMON_SOCKET`` env var, if set and non-empty.
     /// 2. ``get_default_socket_path()`` (worktree-derived).
+    /// 3. On Linux, the exact pre-AgentHarborFS-rename path for the same
+    ///    worktree, but only while that path is an existing Unix socket.
     pub fn new() -> Self {
         let socket_path = std::env::var(Self::SOCKET_ENV_VAR)
             .ok()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(get_default_socket_path);
+            .unwrap_or_else(|| {
+                let current = PathBuf::from(get_default_socket_path());
+                #[cfg(target_os = "linux")]
+                let legacy = Some(legacy_linux_socket_path());
+                #[cfg(not(target_os = "linux"))]
+                let legacy = legacy_linux_socket_path();
+                resolve_default_socket_path(current, legacy).to_string_lossy().to_string()
+            });
         Self {
             socket_path,
             io_timeout: DEFAULT_IO_TIMEOUT,
@@ -131,7 +233,7 @@ impl DaemonClient {
 
     /// Check if the daemon socket exists.
     pub fn socket_exists(&self) -> bool {
-        Path::new(&self.socket_path).exists()
+        validate_trusted_unix_socket(Path::new(&self.socket_path)).is_ok()
     }
 
     /// Send a request to the daemon and wait for a response.
@@ -149,6 +251,8 @@ impl DaemonClient {
         use std::io::IoSlice;
         use std::os::unix::io::AsRawFd;
 
+        validate_trusted_unix_socket(Path::new(&self.socket_path))
+            .map_err(DaemonError::ConnectionError)?;
         let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             DaemonError::ConnectionError(format!(
                 "Failed to connect to daemon socket {}: {}",
@@ -596,7 +700,7 @@ impl DaemonClient {
     /// - `Ok(Some((excl, referenced)))` on success — the unique-to-subvol
     ///   and total-content byte counts.
     /// - `Ok(None)` when qgroups aren't enabled on the parent filesystem.
-    ///   `AgentFsProvider::snapshot_usage` translates this to the
+    ///   `AgentHarborFsProvider::snapshot_usage` translates this to the
     ///   "captures_content=true, used=None, referenced=None, notes=..."
     ///   graceful-degrade shape.
     /// - `Err(_)` for other failures (btrfs not on PATH, parser shape
@@ -690,71 +794,71 @@ impl DaemonClient {
         }
     }
 
-    pub fn mount_agentfs_fuse(
+    pub fn mount_agentharborfs_fuse(
         &self,
-        request: AgentfsFuseMountRequest,
-    ) -> Result<AgentfsFuseStatusData, DaemonError> {
-        match self.send_request(Request::mount_agentfs_fuse(request))? {
-            Response::AgentfsFuseStatus(status) => Ok(status),
+        request: AgentHarborFsFuseMountRequest,
+    ) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
+        match self.send_request(Request::mount_agentharborfs_fuse(request))? {
+            Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS FUSE mount".to_string(),
+                "Unexpected response to AgentHarborFS FUSE mount".to_string(),
             )),
         }
     }
 
-    pub fn unmount_agentfs_fuse(&self) -> Result<(), DaemonError> {
-        match self.send_request(Request::unmount_agentfs_fuse())? {
+    pub fn unmount_agentharborfs_fuse(&self) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_fuse())? {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS FUSE unmount".to_string(),
+                "Unexpected response to AgentHarborFS FUSE unmount".to_string(),
             )),
         }
     }
 
-    pub fn status_agentfs_fuse(&self) -> Result<AgentfsFuseStatusData, DaemonError> {
-        match self.send_request(Request::status_agentfs_fuse())? {
-            Response::AgentfsFuseStatus(status) => Ok(status),
+    pub fn status_agentharborfs_fuse(&self) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_fuse())? {
+            Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS FUSE status".to_string(),
+                "Unexpected response to AgentHarborFS FUSE status".to_string(),
             )),
         }
     }
 
-    pub fn mount_agentfs_interpose(
+    pub fn mount_agentharborfs_interpose(
         &self,
-        request: AgentfsInterposeMountRequest,
-    ) -> Result<AgentfsInterposeStatusData, DaemonError> {
-        self.mount_agentfs_interpose_internal(request, None)
+        request: AgentHarborFsInterposeMountRequest,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        self.mount_agentharborfs_interpose_internal(request, None)
     }
 
-    pub fn mount_agentfs_interpose_with_hints(
+    pub fn mount_agentharborfs_interpose_with_hints(
         &self,
-        request: AgentfsInterposeMountRequest,
-        hints: AgentfsInterposeMountHints,
-    ) -> Result<AgentfsInterposeStatusData, DaemonError> {
-        self.mount_agentfs_interpose_internal(request, Some(hints))
+        request: AgentHarborFsInterposeMountRequest,
+        hints: AgentHarborFsInterposeMountHints,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        self.mount_agentharborfs_interpose_internal(request, Some(hints))
     }
 
-    fn mount_agentfs_interpose_internal(
+    fn mount_agentharborfs_interpose_internal(
         &self,
-        request: AgentfsInterposeMountRequest,
-        hints: Option<AgentfsInterposeMountHints>,
-    ) -> Result<AgentfsInterposeStatusData, DaemonError> {
+        request: AgentHarborFsInterposeMountRequest,
+        hints: Option<AgentHarborFsInterposeMountHints>,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
         if let Some(hints) = hints {
-            match self.send_request(Request::mount_agentfs_interpose_with_hints(
+            match self.send_request(Request::mount_agentharborfs_interpose_with_hints(
                 request.clone(),
                 hints,
             )) {
-                Ok(Response::AgentfsInterposeStatus(status)) => return Ok(status),
+                Ok(Response::AgentHarborFsInterposeStatus(status)) => return Ok(status),
                 Ok(Response::Error(msg)) => {
                     return Err(DaemonError::DaemonError(
                         String::from_utf8_lossy(&msg).to_string(),
@@ -762,7 +866,7 @@ impl DaemonClient {
                 }
                 Ok(_) => {
                     return Err(DaemonError::ProtocolError(
-                        "Unexpected response to AgentFS interpose mount".to_string(),
+                        "Unexpected response to AgentHarborFS interpose mount".to_string(),
                     ));
                 }
                 Err(err @ DaemonError::ProtocolError(_))
@@ -778,70 +882,72 @@ impl DaemonClient {
             }
         }
 
-        match self.send_request(Request::mount_agentfs_interpose(request))? {
-            Response::AgentfsInterposeStatus(status) => Ok(status),
+        match self.send_request(Request::mount_agentharborfs_interpose(request))? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS interpose mount".to_string(),
+                "Unexpected response to AgentHarborFS interpose mount".to_string(),
             )),
         }
     }
 
-    pub fn unmount_agentfs_interpose(&self) -> Result<(), DaemonError> {
-        match self.send_request(Request::unmount_agentfs_interpose())? {
+    pub fn unmount_agentharborfs_interpose(&self) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_interpose())? {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS interpose unmount".to_string(),
+                "Unexpected response to AgentHarborFS interpose unmount".to_string(),
             )),
         }
     }
 
-    pub fn status_agentfs_interpose(&self) -> Result<AgentfsInterposeStatusData, DaemonError> {
-        match self.send_request(Request::status_agentfs_interpose())? {
-            Response::AgentfsInterposeStatus(status) => Ok(status),
+    pub fn status_agentharborfs_interpose(
+        &self,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_interpose())? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS interpose status".to_string(),
+                "Unexpected response to AgentHarborFS interpose status".to_string(),
             )),
         }
     }
 
     /// macOS-only: request the daemon to launch a sandboxed process on our behalf.
-    pub fn launch_agentfs_sandbox(
+    pub fn launch_agentharborfs_sandbox(
         &self,
         request: MacosLaunchRequest,
     ) -> Result<MacosLaunchResult, DaemonError> {
-        match self.send_request(Request::LaunchAgentfsSandbox(request))? {
-            Response::AgentfsLaunchResult(result) => Ok(result),
+        match self.send_request(Request::LaunchAgentHarborFsSandbox(request))? {
+            Response::AgentHarborFsLaunchResult(result) => Ok(result),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS macOS launch".to_string(),
+                "Unexpected response to AgentHarborFS macOS launch".to_string(),
             )),
         }
     }
 
     /// macOS-only: request the daemon to launch a sandboxed process on our behalf, passing FDs.
-    pub fn launch_agentfs_sandbox_with_fds(
+    pub fn launch_agentharborfs_sandbox_with_fds(
         &self,
         request: MacosLaunchRequest,
         fds: &[std::os::unix::io::RawFd],
     ) -> Result<MacosLaunchResult, DaemonError> {
-        match self.send_request_with_fds(Request::LaunchAgentfsSandbox(request), fds)? {
-            Response::AgentfsLaunchResult(result) => Ok(result),
+        match self.send_request_with_fds(Request::LaunchAgentHarborFsSandbox(request), fds)? {
+            Response::AgentHarborFsLaunchResult(result) => Ok(result),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to AgentFS macOS launch".to_string(),
+                "Unexpected response to AgentHarborFS macOS launch".to_string(),
             )),
         }
     }
@@ -907,19 +1013,19 @@ impl DaemonClient {
         }
     }
 
-    /// Request the privileged daemon recover a WEDGED AgentFS FSKit stack:
-    /// `killall AgentFSKitExtension`, force-unmount live `AgentHarborFS` mounts
+    /// Request the privileged daemon recover a WEDGED AgentHarborFS FSKit stack:
+    /// `killall AgentHarborFSKitExtension`, force-unmount live `AgentHarborFS` mounts
     /// and detach devices, then reset `fskitd`. macOS-only. This is the escalation
     /// for the deadlock case `reset_fskitd` refuses (a live — actually wedged —
     /// mount is present). Returns the daemon's human-readable step summary.
-    pub fn recover_agentfs_wedge(&self) -> Result<String, DaemonError> {
-        match self.send_request(Request::recover_agentfs_wedge())? {
+    pub fn recover_agentharborfs_wedge(&self) -> Result<String, DaemonError> {
+        match self.send_request(Request::recover_agentharborfs_wedge())? {
             Response::Success(msg) => Ok(String::from_utf8_lossy(&msg).to_string()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
             _ => Err(DaemonError::ProtocolError(
-                "Unexpected response to RecoverAgentfsWedge".to_string(),
+                "Unexpected response to RecoverAgentHarborFsWedge".to_string(),
             )),
         }
     }
@@ -979,6 +1085,126 @@ mod tests {
         let path = dir.join(format!("{name}-{}-{}.log", std::process::id(), nanos));
         std::fs::write(&path, format!("test={name}\n")).expect("create daemon client log");
         path
+    }
+
+    /// Covers the bounded Linux migration from the pre-AgentHarborFS runtime
+    /// directory without permitting directory scans or non-socket fallbacks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_socket_resolution_accepts_only_exact_legacy_socket() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let log = client_test_log("default-socket-resolution-exact-legacy-socket");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("create socket resolution tempdir");
+        let current = temp.path().join("agentharborfsd/worktree/ah-fs-snapshots-daemon");
+        let legacy = legacy_linux_socket_path_in(temp.path(), Some("worktree"));
+        assert_eq!(
+            legacy,
+            temp.path().join("agentfsd/worktree/ah-fs-snapshots-daemon")
+        );
+        std::fs::create_dir_all(legacy.parent().expect("legacy socket parent"))
+            .expect("create legacy socket parent");
+        std::fs::set_permissions(
+            legacy.parent().expect("legacy socket parent"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("protect legacy socket parent");
+        let legacy_listener = UnixListener::bind(&legacy).expect("bind exact legacy socket");
+
+        let legacy_selected = resolve_default_socket_path(current.clone(), Some(legacy.clone()));
+        assert_eq!(legacy_selected, legacy);
+        validate_trusted_unix_socket(&legacy).expect("exact legacy socket must be trusted");
+
+        std::fs::create_dir_all(current.parent().expect("current socket parent"))
+            .expect("create current socket parent");
+        std::fs::set_permissions(
+            current.parent().expect("current socket parent"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("protect current socket parent");
+        let current_listener = UnixListener::bind(&current).expect("bind current socket");
+        let current_selected = resolve_default_socket_path(current.clone(), Some(legacy.clone()));
+        assert_eq!(current_selected, current);
+
+        drop(current_listener);
+        drop(legacy_listener);
+        std::fs::remove_file(&current).expect("remove current socket node");
+        std::fs::remove_file(&legacy).expect("remove legacy socket node");
+        std::fs::write(&legacy, b"not a socket").expect("create legacy regular file");
+        let non_socket_selected =
+            resolve_default_socket_path(current.clone(), Some(legacy.clone()));
+        assert_eq!(non_socket_selected, legacy);
+        let non_socket_error = validate_trusted_unix_socket(&non_socket_selected)
+            .expect_err("legacy regular file must fail closed");
+
+        std::fs::remove_file(&legacy).expect("remove legacy regular file");
+        let redirect = temp.path().join("redirect.sock");
+        let redirect_listener = UnixListener::bind(&redirect).expect("bind redirect socket");
+        symlink(&redirect, &legacy).expect("plant socket symlink");
+        assert_eq!(
+            resolve_default_socket_path(current.clone(), Some(legacy.clone())),
+            legacy,
+            "an exact legacy entry is selected for validation, never skipped"
+        );
+        let symlink_error =
+            validate_trusted_unix_socket(&legacy).expect_err("socket symlinks must fail closed");
+        std::fs::remove_file(&legacy).expect("remove socket symlink");
+        drop(redirect_listener);
+
+        let insecure_listener = UnixListener::bind(&legacy).expect("rebind legacy socket");
+        std::fs::set_permissions(
+            legacy.parent().expect("legacy socket parent"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .expect("make legacy socket parent writable");
+        assert_eq!(
+            resolve_default_socket_path(current.clone(), Some(legacy.clone())),
+            legacy,
+            "an exact legacy entry is selected for validation, never skipped"
+        );
+        let writable_parent_error = validate_trusted_unix_socket(&legacy)
+            .expect_err("socket in replaceable directory must fail closed");
+        drop(insecure_listener);
+
+        std::fs::set_permissions(
+            legacy.parent().expect("legacy socket parent"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("restore legacy socket parent permissions");
+        std::fs::remove_file(&legacy).expect("remove insecure legacy socket");
+        let legacy_listener = UnixListener::bind(&legacy).expect("bind trusted legacy socket");
+        std::fs::write(&current, b"stale current entry").expect("plant stale current entry");
+        let stale_current_selected =
+            resolve_default_socket_path(current.clone(), Some(legacy.clone()));
+        assert_eq!(
+            stale_current_selected, current,
+            "a stale current entry must block silent legacy fallback"
+        );
+        let stale_current_error = validate_trusted_unix_socket(&stale_current_selected)
+            .expect_err("stale current entry must fail closed");
+        drop(legacy_listener);
+
+        std::fs::write(
+            &log,
+            format!(
+                "test=default-socket-resolution-exact-legacy-socket\n\
+                 current={}\nlegacy={}\n\
+                 legacy_selected={}\ncurrent_selected={}\n\
+                 non_socket_selected={}\nstale_current_selected={}\n\
+                 non_socket_error={non_socket_error}\nsymlink_error={symlink_error}\n\
+                 writable_parent_error={writable_parent_error}\n\
+                 stale_current_error={stale_current_error}\n",
+                current.display(),
+                legacy.display(),
+                legacy_selected.display(),
+                current_selected.display(),
+                non_socket_selected.display(),
+                stale_current_selected.display()
+            ),
+        )
+        .expect("write socket resolution test log");
     }
 
     /// Verifies that DaemonClient uses default and overridden socket paths correctly.
@@ -1045,8 +1271,8 @@ mod tests {
             Request::ValidateZfsOwnedCreateProtocol(_)
         ));
 
-        let recover_req = Request::recover_agentfs_wedge();
-        assert!(matches!(recover_req, Request::RecoverAgentfsWedge(_)));
+        let recover_req = Request::recover_agentharborfs_wedge();
+        assert!(matches!(recover_req, Request::RecoverAgentHarborFsWedge(_)));
     }
 
     #[test]

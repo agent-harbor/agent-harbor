@@ -536,6 +536,9 @@ The access point test verifies:
 - Health check endpoints respond
 - JWT authentication is enforced in multi-tenant mode
 - PostgreSQL backend works correctly
+- PostgreSQL 16's administrator-owned pgcrypto foundation stays separate from
+  the restricted application login that creates the product delivery worker;
+  the VM requires its exact inert creator edge and only one worker-parent edge
 - ACP gateway is accessible when enabled
 
 ### NixOS VM Test - Load Balancer Module

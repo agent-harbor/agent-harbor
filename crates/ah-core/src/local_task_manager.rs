@@ -11,13 +11,17 @@
 //! proper terminal window management and session isolation.
 
 use crate::db::DatabaseManager;
+use crate::structured_prompt::{PromptSubscriberRegistry, exchange_prompt_request};
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand,
     TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
     agent_choices_from_persisted_draft,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
-use crate::task_manager_wire::{TaskManagerMessage, portable_socket_path};
+use crate::task_manager_wire::{
+    MAX_TASK_MANAGER_FRAME_BYTES, MAX_TASK_MANAGER_REGISTRATION_BYTES,
+    TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage, portable_socket_path,
+};
 use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
@@ -50,7 +54,22 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
+        TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
+        TaskManagerMessage::SendPromptOperation(_) => "SendPromptOperation",
+        TaskManagerMessage::PromptDeliveryAck(_) => "PromptDeliveryAck",
+        TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
+        TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
+        TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
     }
+}
+
+enum TaskManagerConnectionRegistration {
+    Recorder(String),
+    EventRunner {
+        session_id: String,
+        advertise_terminal_publication: bool,
+    },
+    PromptSubscriber(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1363,10 +1382,11 @@ pub struct GenericLocalTaskManager {
     /// Per-session list of "prompt subscriber" senders. The launcher
     /// (`ah tui acp-client`) opens a side connection with a `prompt:`
     /// session-id prefix to request SendPrompt forwarding without
-    /// hijacking the primary recorder-sender slot. `send_prompt` fans the
-    /// SendPrompt frame out to every subscriber so multi-launcher setups
-    /// (e.g. tests that spawn extra readers) see the same prompt.
-    prompt_subscribers: Arc<Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>>,
+    /// hijacking the primary recorder-sender slot. Registration is an
+    /// exclusive per-session readiness lease: a replacement launcher
+    /// supersedes the old consumer so one non-idempotent ACP turn cannot be
+    /// dispatched by two overlapping launchers.
+    prompt_subscribers: PromptSubscriberRegistry,
     /// Tracks sessions for which a stop was requested so we can map exit into Cancelled.
     stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     /// Flag to track if the accept loop is running
@@ -1485,6 +1505,26 @@ async fn rollback_prepared_workspace(
 }
 
 impl GenericLocalTaskManager {
+    /// Whether an interactive launcher has registered a structured consumer for
+    /// `session_id`. Recorder and PTY connections never satisfy this check.
+    pub async fn structured_prompt_ready(&self, session_id: &str) -> bool {
+        self.prompt_subscribers.is_ready(session_id).await
+    }
+
+    /// Deliver one stable durable operation through the production launcher
+    /// registry. The launcher acknowledgement covers its actual ACP
+    /// `session/prompt` dispatch, not merely a socket write.
+    pub async fn send_prompt_operation(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        prompt: Vec<u8>,
+    ) -> Result<(), crate::structured_prompt::StructuredPromptDeliveryError> {
+        self.prompt_subscribers
+            .send_prompt_operation(session_id, operation_id, prompt)
+            .await
+    }
+
     /// Update the MCP config path for the agent executor
     pub fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
         self.agent_executor.set_mcp_config_path(mcp_config_path);
@@ -1712,7 +1752,7 @@ impl GenericLocalTaskManager {
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
         let status_watchers = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
-        let prompt_subscribers = Arc::new(Mutex::new(HashMap::new()));
+        let prompt_subscribers = PromptSubscriberRegistry::new();
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
@@ -2077,7 +2117,7 @@ impl GenericLocalTaskManager {
         let event_senders = Arc::clone(&self.event_senders);
         let status_watchers = Arc::clone(&self.status_watchers);
         let recorder_senders = Arc::clone(&self.recorder_senders);
-        let prompt_subscribers = Arc::clone(&self.prompt_subscribers);
+        let prompt_subscribers = self.prompt_subscribers.clone();
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
 
@@ -2110,9 +2150,7 @@ impl GenericLocalTaskManager {
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-        prompt_subscribers: Arc<
-            Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>,
-        >,
+        prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
@@ -2136,7 +2174,7 @@ impl GenericLocalTaskManager {
                     let event_senders = Arc::clone(&event_senders);
                     let status_watchers = Arc::clone(&status_watchers);
                     let recorder_senders = Arc::clone(&recorder_senders);
-                    let prompt_subscribers = Arc::clone(&prompt_subscribers);
+                    let prompt_subscribers = prompt_subscribers.clone();
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
 
                     // Handle this connection concurrently by spawning a new task
@@ -2192,90 +2230,131 @@ impl GenericLocalTaskManager {
         Ok(())
     }
 
+    fn remove_recorder_sender_if_current(
+        recorder_senders: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        session_id: &str,
+        identity: &mpsc::WeakUnboundedSender<TaskManagerMessage>,
+    ) {
+        let Some(identity) = identity.upgrade() else {
+            return;
+        };
+        let mut guard = recorder_senders.lock().unwrap();
+        let is_current =
+            guard.get(session_id).is_some_and(|current| current.same_channel(&identity));
+        if is_current {
+            guard.remove(session_id);
+        }
+    }
+
+    fn recorder_sender_is_current(
+        recorder_senders: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        session_id: &str,
+        identity: &mpsc::WeakUnboundedSender<TaskManagerMessage>,
+    ) -> bool {
+        let Some(identity) = identity.upgrade() else {
+            return false;
+        };
+        recorder_senders
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|current| current.same_channel(&identity))
+    }
+
     /// Handle a single recorder connection
     async fn handle_recorder_connection(
         mut stream: BoxedIpcStream,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-        prompt_subscribers: Arc<
-            Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>,
-        >,
+        prompt_subscribers: PromptSubscriberRegistry,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     ) {
         // First, read the session ID (length-prefixed)
-        let raw_session_id = match Self::read_session_id(&mut stream).await {
-            Ok(id) => id,
-            Err(e) => {
+        let registration = match tokio::time::timeout(
+            TASK_MANAGER_REGISTRATION_TIMEOUT,
+            Self::read_connection_registration(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(registration)) => registration,
+            Ok(Err(e)) => {
                 tracing::warn!("Failed to read session ID from recorder: {}", e);
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_seconds = TASK_MANAGER_REGISTRATION_TIMEOUT.as_secs(),
+                    "Timed out waiting for task-manager socket registration"
+                );
                 return;
             }
         };
 
-        // The launcher's SendPrompt-only side connection prefixes its session
-        // id with `"prompt:"`. Such a connection is a *prompt subscriber*: it
-        // doesn't replace the primary recorder-sender registration and its
-        // disconnect doesn't mark the session as failed. Instead it registers
-        // its own mpsc sender on `prompt_subscribers` so SendPrompt frames
-        // written by the harness or daemon are fanned out alongside the
-        // primary recorder-sender path.
-        let is_prompt_subscriber = raw_session_id.starts_with("prompt:");
-        let session_id = if is_prompt_subscriber {
-            raw_session_id["prompt:".len()..].to_string()
-        } else {
-            raw_session_id.clone()
-        };
-
-        if is_prompt_subscriber {
+        if let TaskManagerConnectionRegistration::PromptSubscriber(session_id) = registration {
             tracing::debug!(
                 session_id = %session_id,
                 "Prompt subscriber connected (will receive SendPrompt frames)"
             );
 
-            // Set up a writer task that forwards messages to this connection.
-            let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
-            {
-                let mut subs = prompt_subscribers.lock().unwrap();
-                subs.entry(session_id.clone()).or_default().push(tx.clone());
+            let (subscriber_id, mut rx) = prompt_subscribers.register(session_id.clone()).await;
+            if !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                prompt_subscribers.unregister(&session_id, subscriber_id).await;
+                tracing::debug!(%session_id, "prompt-subscriber readiness ack failed");
+                return;
             }
-
-            let (mut reader, mut writer) = tokio::io::split(stream);
-            let writer_session = session_id.clone();
-            let writer_task = tokio::spawn(async move {
-                while let Some(msg) = rx.recv().await {
-                    if let Err(e) = msg.write_to(&mut writer).await {
+            let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(10));
+            heartbeat.tick().await;
+            loop {
+                tokio::select! {
+                    request = rx.recv() => {
+                        let Some(request) = request else {
+                            break;
+                        };
+                        if !exchange_prompt_request(&mut stream, request).await {
+                            tracing::debug!(%session_id, "prompt-subscriber exchange failed; exiting");
+                            break;
+                        }
+                    },
+                    idle_read = stream.read_u8() => {
+                        // The consumer only replies while an exchange is in
+                        // progress. An idle read therefore exists solely to
+                        // observe EOF promptly; any unsolicited byte is also a
+                        // protocol violation and closes this registration.
                         tracing::debug!(
-                            session_id = %writer_session,
-                            error = %e,
-                            "prompt-subscriber writer: write failed; exiting"
+                            %session_id,
+                            result = ?idle_read,
+                            "prompt-subscriber closed or sent an unsolicited byte"
                         );
                         break;
+                    },
+                    _ = heartbeat.tick() => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+                            ).await,
+                            Ok(Ok(()))
+                        ) {
+                            tracing::debug!(%session_id, "prompt-subscriber heartbeat failed; exiting");
+                            break;
+                        }
                     }
                 }
-            });
-
-            // Drain reads until the connection closes; we don't expect any
-            // frames from the launcher on this side-channel, but reading
-            // signals when the connection has gone away.
-            while TaskManagerMessage::read_from(&mut reader).await.is_ok() {
-                // Ignore — this is a one-way channel from the task
-                // manager's perspective.
             }
 
             // Connection closed: deregister this subscriber and stop the
             // writer task. Importantly, we do NOT mark the session as failed
             // here — prompt subscribers are auxiliary, not the primary
             // recorder.
-            {
-                let mut subs = prompt_subscribers.lock().unwrap();
-                if let Some(list) = subs.get_mut(&session_id) {
-                    list.retain(|s| !s.same_channel(&tx));
-                    if list.is_empty() {
-                        subs.remove(&session_id);
-                    }
-                }
-            }
-            writer_task.abort();
+            prompt_subscribers.unregister(&session_id, subscriber_id).await;
             tracing::debug!(
                 session_id = %session_id,
                 "Prompt subscriber disconnected"
@@ -2283,26 +2362,52 @@ impl GenericLocalTaskManager {
             return;
         }
 
-        tracing::debug!("Recorder connected for session: {}", session_id);
+        let (session_id, accepts_recorder_control, advertise_terminal_publication) =
+            match registration {
+                TaskManagerConnectionRegistration::Recorder(session_id) => {
+                    (session_id, true, false)
+                }
+                TaskManagerConnectionRegistration::EventRunner {
+                    session_id,
+                    advertise_terminal_publication,
+                } => (session_id, false, advertise_terminal_publication),
+                TaskManagerConnectionRegistration::PromptSubscriber(_) => {
+                    unreachable!("prompt subscriber returned above")
+                }
+            };
+
+        tracing::debug!(
+            session_id = %session_id,
+            accepts_recorder_control,
+            "Task event producer connected"
+        );
 
         // Split stream for bidirectional use
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        // Register a sender for control messages back to this recorder
+        // Only the PTY recorder is registered as a task-manager control target.
+        // Event runners still receive lifecycle publication acknowledgements on
+        // their own connection, without replacing the recorder control sender.
         let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
-        {
-            let mut senders = recorder_senders.lock().unwrap();
-            if let Some(_old) = senders.insert(session_id.clone(), tx) {
-                tracing::debug!(
-                    "Replacing existing recorder sender for session {} (multiple connections)",
-                    session_id
-                );
+        let terminal_status_sender = tx.clone();
+        let recorder_sender_identity = if accepts_recorder_control {
+            let identity = tx.downgrade();
+            {
+                let mut senders = recorder_senders.lock().unwrap();
+                if let Some(_old) = senders.insert(session_id.clone(), tx) {
+                    tracing::debug!(
+                        "Replacing existing recorder sender for session {} (recorder reconnect)",
+                        session_id
+                    );
+                }
             }
-        }
 
-        // Writer task
+            Some(identity)
+        } else {
+            drop(tx);
+            None
+        };
         let writer_session = session_id.clone();
-        let writer_senders = Arc::clone(&recorder_senders);
         let writer_handle = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 if let Err(e) = msg.write_to(&mut writer).await {
@@ -2314,9 +2419,10 @@ impl GenericLocalTaskManager {
                     break;
                 }
             }
-            let mut guard = writer_senders.lock().unwrap();
-            guard.remove(&writer_session);
         });
+        if advertise_terminal_publication {
+            let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(0));
+        }
 
         // Get the broadcast sender for this session
         let sender = {
@@ -2333,15 +2439,38 @@ impl GenericLocalTaskManager {
         let mut pty_lines = PtyLineExtractor::default();
         let mut pty_classifier = PtyStatusClassifier::new(TaskState::Running);
         let mut exit_status_reported = false;
+        let mut last_reported_session_status = None;
+        let mut producer_drained = false;
 
         // Now read events from the stream and broadcast them
         loop {
             let mut len_buf = [0u8; 4];
-            if let Err(e) = reader.read_exact(&mut len_buf).await {
-                tracing::warn!(session_id = %session_id, error = %e, "Recorder socket read error, ending session handler");
+            match reader.read(&mut len_buf[..1]).await {
+                Ok(0) => {
+                    producer_drained = true;
+                    break;
+                }
+                Ok(1) => {}
+                Ok(_) => unreachable!("one-byte read returned more than one byte"),
+                Err(e) => {
+                    tracing::warn!(session_id = %session_id, error = %e, "Recorder socket read error, ending session handler");
+                    break;
+                }
+            }
+            if let Err(e) = reader.read_exact(&mut len_buf[1..]).await {
+                tracing::warn!(session_id = %session_id, error = %e, "Recorder socket frame length was truncated");
                 break;
             }
             let len = u32::from_le_bytes(len_buf) as usize;
+            if len > MAX_TASK_MANAGER_FRAME_BYTES {
+                tracing::warn!(
+                    session_id = %session_id,
+                    len,
+                    max = MAX_TASK_MANAGER_FRAME_BYTES,
+                    "Recorder frame exceeds the global task-manager limit"
+                );
+                break;
+            }
             let mut buf = vec![0u8; len];
             if let Err(e) = reader.read_exact(&mut buf).await {
                 tracing::warn!(
@@ -2470,18 +2599,18 @@ impl GenericLocalTaskManager {
                                 TaskState::Completed
                                     | TaskState::Failed
                                     | TaskState::Cancelled
+                                    | TaskState::Stopped
                                     | TaskState::Merged
                             );
-                            if is_final {
-                                exit_status_reported = true;
-                                if let Ok(mut guard) = stop_requested_sessions.lock() {
-                                    guard.remove(&session_id);
-                                }
-                            }
-                            // Update the watch channel so lagged receivers can recover
-                            if let Ok(watchers) = status_watchers.lock() {
-                                if let Some(watch_tx) = watchers.get(&session_id) {
-                                    let _ = watch_tx.send(*status);
+                            last_reported_session_status = Some(*status);
+                            // Terminal-looking ACP turn failures are not process
+                            // termination. Defer the authoritative watch update
+                            // and publication acknowledgement until clean EOF.
+                            if !is_final {
+                                if let Ok(watchers) = status_watchers.lock() {
+                                    if let Some(watch_tx) = watchers.get(&session_id) {
+                                        let _ = watch_tx.send(*status);
+                                    }
                                 }
                             }
                         }
@@ -2836,12 +2965,64 @@ impl GenericLocalTaskManager {
                         "Ignoring BacklogFloor frame on local task manager event stream"
                     );
                 }
+                Ok(TaskManagerMessage::RegisterPromptSubscriber(_)) => {
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring repeated prompt-subscriber registration on task manager event stream"
+                    );
+                }
+                Ok(TaskManagerMessage::ProducerDrained(version)) => {
+                    // The portable publication barrier. Treat it exactly like
+                    // the clean EOF above so the status that arrived before it
+                    // is the authoritative process-exit status. See
+                    // `TaskManagerMessage::ProducerDrained` for why an EOF
+                    // barrier alone cannot work on a Windows named pipe.
+                    if version != crate::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            version,
+                            "Producer announced its drain with an unrecognized version; honoring the barrier"
+                        );
+                    }
+                    producer_drained = true;
+                    break;
+                }
+                Ok(TaskManagerMessage::SendPromptOperation(_))
+                | Ok(TaskManagerMessage::PromptDeliveryAck(_))
+                | Ok(TaskManagerMessage::PromptSubscriberReady(_))
+                | Ok(TaskManagerMessage::TerminalStatusPublished(_)) => {
+                    // These frames are confined to the dedicated structured-
+                    // prompt connection. Treating them as recorder traffic
+                    // would conflate raw PTY availability with prompt support.
+                    tracing::warn!(
+                        session_id = %session_id,
+                        "Ignoring structured-prompt protocol frame on recorder event stream"
+                    );
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,
                     ) {
                         Ok(session_event) => {
                             if let Some(task_event) = convert_api_session_event(session_event) {
+                                if let SessionEvent::Status { status, .. } = &task_event {
+                                    let is_final = matches!(
+                                        status,
+                                        TaskState::Completed
+                                            | TaskState::Failed
+                                            | TaskState::Cancelled
+                                            | TaskState::Stopped
+                                            | TaskState::Merged
+                                    );
+                                    last_reported_session_status = Some(*status);
+                                    if !is_final {
+                                        if let Ok(watchers) = status_watchers.lock() {
+                                            if let Some(watch_tx) = watchers.get(&session_id) {
+                                                let _ = watch_tx.send(*status);
+                                            }
+                                        }
+                                    }
+                                }
                                 let _ = sender.send(task_event);
                             }
                         }
@@ -2867,7 +3048,38 @@ impl GenericLocalTaskManager {
             });
         }
 
-        if !exit_status_reported {
+        let final_session_status = producer_drained
+            .then_some(last_reported_session_status)
+            .flatten()
+            .filter(|status| {
+                matches!(
+                    status,
+                    TaskState::Completed
+                        | TaskState::Failed
+                        | TaskState::Cancelled
+                        | TaskState::Stopped
+                        | TaskState::Merged
+                )
+            });
+        if let Some(status) = final_session_status {
+            exit_status_reported = true;
+            if let Ok(mut guard) = stop_requested_sessions.lock() {
+                guard.remove(&session_id);
+            }
+            if let Ok(watchers) = status_watchers.lock() {
+                if let Some(watch_tx) = watchers.get(&session_id) {
+                    let _ = watch_tx.send(status);
+                }
+            }
+            if advertise_terminal_publication {
+                let _ = terminal_status_sender.send(TaskManagerMessage::TerminalStatusPublished(1));
+            }
+        }
+
+        let owns_current_recorder_control = recorder_sender_identity
+            .as_ref()
+            .is_some_and(|id| Self::recorder_sender_is_current(&recorder_senders, &session_id, id));
+        if !exit_status_reported && owns_current_recorder_control {
             let stop_requested = stop_requested_sessions
                 .lock()
                 .ok()
@@ -2906,6 +3118,11 @@ impl GenericLocalTaskManager {
                 tool_execution_id: None,
                 ts: Utc::now(),
             });
+            if let Ok(watchers) = status_watchers.lock() {
+                if let Some(watch_tx) = watchers.get(&session_id) {
+                    let _ = watch_tx.send(status);
+                }
+            }
             let _ = sender.send(SessionEvent::Status {
                 status,
                 ts: Utc::now(),
@@ -2915,25 +3132,33 @@ impl GenericLocalTaskManager {
             }
         }
 
-        // Ensure sender mapping is cleaned up if writer task hasn't already
-        {
-            let mut guard = recorder_senders.lock().unwrap();
-            guard.remove(&session_id);
+        // A superseded recorder connection must never remove the control
+        // sender installed by a newer reconnect.
+        if let Some(identity) = recorder_sender_identity.as_ref() {
+            Self::remove_recorder_sender_if_current(&recorder_senders, &session_id, identity);
         }
+        drop(terminal_status_sender);
         let _ = writer_handle.await;
 
         tracing::debug!("Recorder connection closed for session: {}", session_id);
     }
 
-    /// Read the session ID from the recorder connection.
+    /// Read and classify the opening task-manager socket registration.
     ///
-    /// Accept both the legacy raw UTF-8 session id payload and the current
-    /// task-manager registration messages. This keeps old producers compatible
-    /// while allowing new runners to declare protocol version and resume state.
-    async fn read_session_id(stream: &mut BoxedIpcStream) -> anyhow::Result<String> {
+    /// Accept both the legacy raw UTF-8 recorder payload and current typed
+    /// event-runner registrations. Prompt subscribers must use their dedicated
+    /// typed opener so an ordinary session id can never be confused with a
+    /// capability registration.
+    async fn read_connection_registration(
+        stream: &mut BoxedIpcStream,
+    ) -> anyhow::Result<TaskManagerConnectionRegistration> {
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
         let len = u32::from_le_bytes(len_buf) as usize;
+        anyhow::ensure!(
+            len <= MAX_TASK_MANAGER_REGISTRATION_BYTES,
+            "task manager socket registration is too large: {len} bytes"
+        );
 
         let mut open_buf = vec![0u8; len];
         stream.read_exact(&mut open_buf).await?;
@@ -2942,16 +3167,41 @@ impl GenericLocalTaskManager {
             Ok(TaskManagerMessage::RegisterSession(payload)) => {
                 String::from_utf8(payload.session_id)
                     .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+                    .map(
+                        |session_id| TaskManagerConnectionRegistration::EventRunner {
+                            session_id,
+                            advertise_terminal_publication: false,
+                        },
+                    )
             }
             Ok(TaskManagerMessage::RegisterRunner(payload)) => {
                 String::from_utf8(payload.session_id)
                     .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+                    .map(
+                        |session_id| TaskManagerConnectionRegistration::EventRunner {
+                            session_id,
+                            advertise_terminal_publication: true,
+                        },
+                    )
+            }
+            Ok(TaskManagerMessage::RegisterPromptSubscriber(session_id)) => {
+                let session_id = String::from_utf8(session_id).map_err(|e| {
+                    anyhow::anyhow!("Invalid UTF-8 in prompt subscriber session ID: {}", e)
+                })?;
+                anyhow::ensure!(
+                    !session_id.is_empty(),
+                    "prompt subscriber session ID is empty"
+                );
+                Ok(TaskManagerConnectionRegistration::PromptSubscriber(
+                    session_id,
+                ))
             }
             Ok(other) => anyhow::bail!(
                 "recorder opening frame must register a session, got {}",
                 task_manager_message_debug_name(&other)
             ),
             Err(_) => String::from_utf8(open_buf)
+                .map(TaskManagerConnectionRegistration::Recorder)
                 .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e)),
         }
     }
@@ -3414,49 +3664,10 @@ impl TaskManager for GenericLocalTaskManager {
     }
 
     async fn send_prompt(&self, task_id: &str, text: String) -> Result<(), String> {
-        let bytes = text.into_bytes();
-
-        // Prefer dedicated prompt subscribers (e.g. the launcher's
-        // `ah tui acp-client` side connection). Multiple subscribers are
-        // legitimate — for instance, tests that spawn a watcher alongside
-        // the launcher — so we fan out to all of them.
-        let prompt_targets: Vec<_> = {
-            let guard = self.prompt_subscribers.lock().unwrap();
-            guard.get(task_id).cloned().unwrap_or_default()
-        };
-
-        let mut delivered = 0usize;
-        for tx in &prompt_targets {
-            if tx.send(TaskManagerMessage::SendPrompt(bytes.clone())).is_ok() {
-                delivered += 1;
-            }
-        }
-
-        if delivered > 0 {
-            return Ok(());
-        }
-
-        // Fall back to the primary recorder sender. The outer recorder
-        // (`ah agent record`) may not know how to dispatch a `SendPrompt`,
-        // but this preserves backwards compatibility for callers that
-        // reach the launcher through the recorder's own forwarding chain.
-        let sender = {
-            let guard = self.recorder_senders.lock().unwrap();
-            guard.get(task_id).cloned()
-        };
-
-        let Some(sender) = sender else {
-            return Err(format!(
-                "No recorder connection available for task {}; cannot inject prompt",
-                task_id
-            ));
-        };
-
-        sender
-            .send(TaskManagerMessage::SendPrompt(bytes))
-            .map_err(|e| format!("Failed to send SendPrompt to task {}: {}", task_id, e))?;
-
-        Ok(())
+        self.prompt_subscribers
+            .send_prompt(task_id, text.into_bytes())
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn clear_task(&self, task_id: &str) -> TaskStopResult {
@@ -3898,7 +4109,7 @@ mod tests {
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
     use crate::task_manager::TaskManager;
-    use crate::task_manager_wire::TaskManagerMessage;
+    use crate::task_manager_wire::{TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage};
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
     use std::io::Write;
@@ -4372,6 +4583,11 @@ mod tests {
         ));
         let recorder_senders =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
         let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
@@ -4379,9 +4595,9 @@ mod tests {
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             std::sync::Arc::clone(&event_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4410,6 +4626,7 @@ mod tests {
         }
 
         assert_eq!(final_state, Some(ah_domain_types::TaskState::Completed));
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
 
         handler.await.expect("handler join");
     }
@@ -4427,6 +4644,11 @@ mod tests {
         ));
         let recorder_senders =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
         let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
@@ -4434,9 +4656,9 @@ mod tests {
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             std::sync::Arc::clone(&event_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4470,8 +4692,397 @@ mod tests {
         }
 
         assert_eq!(final_state, Some(ah_domain_types::TaskState::Completed));
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
 
         handler.await.expect("handler join");
+    }
+
+    #[tokio::test]
+    async fn event_runner_terminal_publication_waits_for_clean_eof() {
+        let mut log = TestLog::new("event_runner_terminal_publication_waits_for_clean_eof");
+        let (server, mut client) = tokio::io::duplex(4096);
+        let session_id = "event-runner-terminal-publication".to_string();
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), event_tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            event_senders,
+            status_watchers,
+            recorder_senders,
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+        TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .expect("register event runner");
+        let capability = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")
+        .expect("terminal publication capability missing");
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+
+        for status in [
+            ah_rest_api_contract::SessionStatus::Failed,
+            ah_rest_api_contract::SessionStatus::Running,
+            ah_rest_api_contract::SessionStatus::Completed,
+        ] {
+            TaskManagerMessage::SessionEvent(ah_rest_api_contract::SessionEvent::status(
+                status,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ))
+            .write_to(&mut client)
+            .await
+            .expect("write runner status");
+        }
+        for expected in [
+            ah_domain_types::TaskState::Failed,
+            ah_domain_types::TaskState::Running,
+            ah_domain_types::TaskState::Completed,
+        ] {
+            let received = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .expect("status event timeout")
+                .expect("status event missing");
+            let _ = writeln!(log.file, "before EOF event: {received:?}");
+            assert!(matches!(
+                received,
+                crate::task_manager::SessionEvent::Status { status, .. } if status == expected
+            ));
+        }
+        assert_eq!(
+            *status_rx.borrow(),
+            ah_domain_types::TaskState::Running,
+            "terminal-looking turn events must not advance authoritative process state"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                TaskManagerMessage::read_from(&mut client),
+            )
+            .await
+            .is_err(),
+            "terminal publication was acknowledged before producer EOF"
+        );
+
+        client.shutdown().await.expect("half-close event runner");
+        let acknowledgement = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication acknowledgement timeout")
+        .expect("terminal publication acknowledgement missing");
+        handler.await.expect("handler join");
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} final_watch={:?}",
+            *status_rx.borrow()
+        );
+
+        assert_eq!(
+            acknowledgement,
+            TaskManagerMessage::TerminalStatusPublished(1)
+        );
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
+    }
+
+    /// The explicit [`TaskManagerMessage::ProducerDrained`] frame must be a
+    /// sufficient publication barrier *on its own*, with no transport
+    /// half-close at all. That is the only barrier available over a Windows
+    /// named pipe, whose `poll_shutdown` tokio implements as a plain flush.
+    ///
+    /// The connection deliberately stays open for the whole assertion, so this
+    /// cannot accidentally pass via the legacy EOF path.
+    #[tokio::test]
+    async fn event_runner_terminal_publication_honors_explicit_producer_drain() {
+        let mut log =
+            TestLog::new("event_runner_terminal_publication_honors_explicit_producer_drain");
+        let (server, mut client) = tokio::io::duplex(4096);
+        let session_id = "event-runner-explicit-producer-drain".to_string();
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), event_tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            event_senders,
+            status_watchers,
+            recorder_senders,
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+        TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .expect("register event runner");
+        let capability = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")
+        .expect("terminal publication capability missing");
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+
+        // Same shape as the clean-EOF sibling: a failed ACP turn, recovery, and
+        // only then the real process-exit status.
+        for status in [
+            ah_rest_api_contract::SessionStatus::Failed,
+            ah_rest_api_contract::SessionStatus::Running,
+            ah_rest_api_contract::SessionStatus::Completed,
+        ] {
+            TaskManagerMessage::SessionEvent(ah_rest_api_contract::SessionEvent::status(
+                status,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ))
+            .write_to(&mut client)
+            .await
+            .expect("write runner status");
+        }
+        for expected in [
+            ah_domain_types::TaskState::Failed,
+            ah_domain_types::TaskState::Running,
+            ah_domain_types::TaskState::Completed,
+        ] {
+            let received = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+                .await
+                .expect("status event timeout")
+                .expect("status event missing");
+            let _ = writeln!(log.file, "before drain event: {received:?}");
+            assert!(matches!(
+                received,
+                crate::task_manager::SessionEvent::Status { status, .. } if status == expected
+            ));
+        }
+        assert_eq!(
+            *status_rx.borrow(),
+            ah_domain_types::TaskState::Running,
+            "terminal-looking turn events must not advance authoritative process state"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                TaskManagerMessage::read_from(&mut client),
+            )
+            .await
+            .is_err(),
+            "terminal publication was acknowledged before the producer drain"
+        );
+
+        TaskManagerMessage::ProducerDrained(
+            crate::task_manager_wire::PRODUCER_DRAINED_VERSION_CURRENT,
+        )
+        .write_to(&mut client)
+        .await
+        .expect("announce the producer drain");
+        let acknowledgement = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication acknowledgement timeout")
+        .expect("terminal publication acknowledgement missing");
+        handler.await.expect("handler join");
+        let _ = writeln!(
+            log.file,
+            "acknowledgement={acknowledgement:?} final_watch={:?}",
+            *status_rx.borrow()
+        );
+
+        assert_eq!(
+            acknowledgement,
+            TaskManagerMessage::TerminalStatusPublished(1)
+        );
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Completed);
+    }
+
+    #[tokio::test]
+    async fn event_runner_disconnect_preserves_recorder_control_and_live_status() {
+        let mut log =
+            TestLog::new("event_runner_disconnect_preserves_recorder_control_and_live_status");
+        let (server, mut client) = tokio::io::duplex(4096);
+        let session_id = "event-runner-is-not-recorder".to_string();
+        let (event_tx, mut event_rx) =
+            tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), event_tx)]),
+        ));
+        let (control_tx, _control_rx) =
+            tokio::sync::mpsc::unbounded_channel::<TaskManagerMessage>();
+        let expected_control = control_tx.clone();
+        let recorder_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), control_tx)]),
+        ));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::clone(&status_watchers),
+            std::sync::Arc::clone(&recorder_senders),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+        TaskManagerMessage::RegisterRunner(crate::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .expect("register event runner");
+        drop(client);
+        handler.await.expect("handler join");
+
+        let current_control = recorder_senders
+            .lock()
+            .expect("recorder senders lock")
+            .get(&session_id)
+            .cloned()
+            .expect("recorder control sender must remain registered");
+        let event = event_rx.try_recv();
+        writeln!(
+            log.file,
+            "status={:?} event={:?}",
+            *status_rx.borrow(),
+            event
+        )
+        .expect("write regression log");
+        assert!(current_control.same_channel(&expected_control));
+        assert_eq!(*status_rx.borrow(), ah_domain_types::TaskState::Running);
+        assert!(matches!(
+            event,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn superseded_recorder_cleanup_preserves_new_control_sender() {
+        let mut log = TestLog::new("superseded_recorder_cleanup_preserves_new_control_sender");
+        let session_id = "recorder-reconnect".to_string();
+        let (old_tx, _old_rx) = tokio::sync::mpsc::unbounded_channel::<TaskManagerMessage>();
+        let old_identity = old_tx.downgrade();
+        let (new_tx, _new_rx) = tokio::sync::mpsc::unbounded_channel::<TaskManagerMessage>();
+        let expected_new = new_tx.clone();
+        let new_identity = new_tx.downgrade();
+        let senders = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::from(
+            [(session_id.clone(), new_tx)],
+        )));
+
+        super::GenericLocalTaskManager::remove_recorder_sender_if_current(
+            &senders,
+            &session_id,
+            &old_identity,
+        );
+        assert!(!super::GenericLocalTaskManager::recorder_sender_is_current(
+            &senders,
+            &session_id,
+            &old_identity,
+        ));
+        assert!(super::GenericLocalTaskManager::recorder_sender_is_current(
+            &senders,
+            &session_id,
+            &new_identity,
+        ));
+        let current = senders
+            .lock()
+            .expect("recorder senders lock")
+            .get(&session_id)
+            .cloned()
+            .expect("new recorder sender must remain registered");
+        writeln!(
+            log.file,
+            "preserved_new={}",
+            current.same_channel(&expected_new)
+        )
+        .expect("write regression log");
+        assert!(current.same_channel(&expected_new));
+    }
+
+    /// A closed structured consumer must stop being advertised immediately.
+    /// Waiting for the periodic heartbeat leaves a window where callers can
+    /// select a dead capability and turn an otherwise pre-send rejection into
+    /// an ambiguous transport attempt.
+    #[tokio::test]
+    async fn prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat() {
+        let mut log =
+            TestLog::new("prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat");
+        let (server, mut client) = tokio::io::duplex(4096);
+        let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
+        let session_id = "prompt-subscriber-eof";
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            registry.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+
+        TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
+            .write_to(&mut client)
+            .await
+            .expect("write prompt subscriber registration");
+        let ready = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("prompt subscriber readiness timeout")
+        .expect("read prompt subscriber readiness");
+        let ready_before_close = registry.is_ready(session_id).await;
+        let _ = writeln!(
+            log.file,
+            "ready_frame={ready:?} ready_before_close={ready_before_close}"
+        );
+        assert_eq!(ready, TaskManagerMessage::PromptSubscriberReady(1));
+        assert!(ready_before_close);
+
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(1), handler)
+            .await
+            .expect("prompt subscriber handler did not observe EOF")
+            .expect("prompt subscriber handler panicked");
+        let ready_after_close = registry.is_ready(session_id).await;
+        let _ = writeln!(log.file, "ready_after_close={ready_after_close}");
+        assert!(
+            !ready_after_close,
+            "closed prompt subscriber must be removed before the heartbeat"
+        );
     }
 
     #[tokio::test]
@@ -4497,7 +5108,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4560,7 +5171,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4637,7 +5248,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4686,6 +5297,95 @@ mod tests {
         );
 
         handler.await.expect("handler join");
+    }
+
+    #[tokio::test]
+    async fn send_prompt_never_falls_back_to_primary_recorder() {
+        let mut log = TestLog::new("send_prompt_never_falls_back_to_primary_recorder");
+        let (_ah_home, manager) =
+            isolated_local_task_manager("send_prompt_never_falls_back_to_primary_recorder").await;
+        let session_id = "direct-noninteractive-session".to_string();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .recorder_senders
+            .lock()
+            .expect("recorder_senders lock")
+            .insert(session_id.clone(), sender);
+
+        let result = manager.send_prompt(&session_id, "follow up".to_string()).await;
+        let recorder_message = receiver.try_recv();
+        let _ = writeln!(
+            log.file,
+            "result={result:?} recorder_message={recorder_message:?}"
+        );
+
+        assert!(
+            result.as_ref().is_err_and(|error| error.contains("no live prompt subscriber")),
+            "a recorder-only session must reject structured prompt delivery: {result:?}"
+        );
+        assert!(
+            matches!(
+                recorder_message,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "SendPrompt must never be queued to a recorder that ignores it"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_typed_prompt_subscriber_registration_is_rejected() {
+        let mut log = TestLog::new("empty_typed_prompt_subscriber_registration_is_rejected");
+        let (mut client, server) = tokio::io::duplex(256);
+        let writer = tokio::spawn(async move {
+            TaskManagerMessage::RegisterPromptSubscriber(Vec::new())
+                .write_to(&mut client)
+                .await
+        });
+        let mut server: crate::task_manager_ipc::BoxedIpcStream = Box::new(server);
+
+        let result =
+            super::GenericLocalTaskManager::read_connection_registration(&mut server).await;
+        writer.await.expect("registration writer task").expect("write registration");
+        let error = match result {
+            Ok(_) => panic!("empty typed registration was accepted"),
+            Err(error) => error,
+        };
+        let _ = writeln!(log.file, "error={error:#}");
+
+        assert!(
+            error.to_string().contains("session ID is empty"),
+            "empty typed registration must be rejected: {error:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_connection_registration_is_bounded() {
+        let mut log = TestLog::new("stalled_connection_registration_is_bounded");
+        let (server, _client) = tokio::io::duplex(64);
+        let registry = crate::structured_prompt::PromptSubscriberRegistry::new();
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            registry.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(
+            TASK_MANAGER_REGISTRATION_TIMEOUT + std::time::Duration::from_millis(1),
+        )
+        .await;
+        let result = handler.await;
+        let ready = registry.is_ready("never-registered").await;
+        let _ = writeln!(log.file, "handler={result:?} ready={ready}");
+
+        assert!(
+            result.is_ok(),
+            "registration timeout handler panicked: {result:?}"
+        );
+        assert!(!ready);
     }
 
     #[tokio::test]
@@ -4785,6 +5485,11 @@ mod tests {
         ));
         let recorder_senders =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (status_tx, status_rx) =
+            tokio::sync::watch::channel(ah_domain_types::TaskState::Running);
+        let status_watchers = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), status_tx)]),
+        ));
         let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<String>::new(),
         ));
@@ -4792,9 +5497,9 @@ mod tests {
         let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
             Box::new(server),
             std::sync::Arc::clone(&event_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&status_watchers),
             std::sync::Arc::clone(&recorder_senders),
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            crate::structured_prompt::PromptSubscriberRegistry::new(),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4819,6 +5524,11 @@ mod tests {
         }
 
         assert_eq!(final_state, Some(ah_domain_types::TaskState::Failed));
+        assert_eq!(
+            *status_rx.borrow(),
+            ah_domain_types::TaskState::Failed,
+            "the lossless status watcher must agree with the broadcast EOF fallback"
+        );
 
         handler.await.expect("handler join");
     }

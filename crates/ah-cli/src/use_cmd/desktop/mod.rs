@@ -11,6 +11,8 @@ pub mod convenience;
 pub mod doctor;
 pub mod elements;
 pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod linux_pointer;
 pub mod linux_substrate;
 pub mod login_session_cmd;
 pub mod login_surface_registry;

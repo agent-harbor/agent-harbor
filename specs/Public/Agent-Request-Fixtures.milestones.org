@@ -38,10 +38,12 @@
     - test_name: test_fixture_stable_under_volatile_request_changes
       description: A captured request whose system prompt / sampling params / key-and-tool ordering differ but whose tool definitions are identical does NOT rewrite the fixture
       status: passing
+      file: crates/llm-api-proxy/src/scenario/mod.rs
 
     - test_name: test_fixture_refreshes_on_tool_definition_change
       description: A change to a tool's name, description, or schema rewrites the fixture; no other change does
       status: passing
+      file: crates/llm-api-proxy/src/scenario/mod.rs
 
 ** M1: Consolidate Storage, Capture Command & Commit Guidance
    :PROPERTIES:
@@ -58,11 +60,13 @@
     - test_name: test_single_canonical_fixture_root
       description: Fixtures resolve to one canonical root; scratch captures honor LLM_API_PROXY_AGENT_REQUESTS_DIR without touching committed fixtures
       status: passing
+      file: crates/llm-api-proxy/tests/agent_request_fixtures.rs
 
     - test_name: e2e_capture_command_updates_canonical_fixtures
       description: The capture target records/refreshes fixtures in the canonical root and is a no-op when tool definitions are unchanged
       status: passing
       notes: Drives the capture entrypoint binary directly (the exact program the =just capture-agent-request-fixtures= target invokes) for deterministic, network-free execution in the sandbox, rather than shelling out to =just=.
+      file: crates/llm-api-proxy/tests/agent_request_fixtures.rs
 
 ** M2: Track Third-Party Question Tools
    :PROPERTIES:
@@ -79,3 +83,4 @@
       description: Each supported agent's question-tool schema is captured as a fixture and a schema change surfaces as a fixture diff
       status: passing
       notes: =crates/llm-api-proxy/tests/question_tool_tracking.rs=. Part 1 asserts each captured agent's (Claude, Codex, Gemini) question tool is found in a committed fixture carrying a schema, and that not-yet-captured agents (Cline) are surfaced as absent rather than silently passing. Part 2 seeds a temp fixture from the committed Claude =AskUserQuestion= tools and drives it through the real capture path: a volatile envelope/ordering/=cache_control= change is a no-op, while an injected schema property rewrites the fixture. Backed by lib unit tests in =scenario::question_tools= (mapping + both tool-array shapes).
+      file: crates/llm-api-proxy/tests/question_tool_tracking.rs

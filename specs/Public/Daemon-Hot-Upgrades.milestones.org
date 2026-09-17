@@ -80,7 +80,7 @@
     - Regenerated affected frontend/rest-client outputs and applied formatting
       churn from rustfmt, cargo-sort, and prettier without changing test
       assertions or adding new skips.
-    - Hardened full-suite resource scheduling for shared AgentFS mounts,
+    - Hardened full-suite resource scheduling for shared AgentHarborFS mounts,
       unified E2E orchestrator instances, snapshot-indicator agent runs, and
       manual remote smoke tests so production-like subprocess tests pass under
       realistic workspace-wide load.
@@ -93,7 +93,7 @@
     - Ensured REST matrix harnesses stop in-process servers and child agent
       runners before the next matrix cell while preserving workspaces for
       filesystem assertions.
-    - Gave AgentFS starting-point tests unique FUSE repo directories and a file
+    - Gave AgentHarborFS starting-point tests unique FUSE repo directories and a file
       lock so the running daemon and shared mount can be exercised safely in the
       full suite.
 
@@ -107,7 +107,7 @@
     - .config/nextest.toml - Resource scheduling for full-suite shared-daemon and subprocess-heavy tests.
     - crates/ah-daemon/src/lifecycle.rs - Idle-reset lifecycle test synchronized with accepted handler events.
     - crates/ah-rest-server/src/executor.rs - Terminal-session cleanup removes stale running handles without changing final status.
-    - crates/ah-starting-point/tests/host_fs_agentfs.rs - AgentFS FUSE starting-point tests use isolated repos and a file lock.
+    - crates/ah-starting-point/tests/host_fs_agentharborfs.rs - AgentHarborFS FUSE starting-point tests use isolated repos and a file lock.
     - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs - REST E2E harness isolates Agent Harbor state and exposes runtime shutdown.
     - tests/e2e-tests/acp-client-runs-scenario/src/sandboxed_matrix_runner.rs - Matrix cells stop REST/runtime processes before verification continues.
     - tests/ide-e2e/vim/tests/multiplexer_dispatch.rs - Zellij Neovim dispatch test runs a controlled headless driver process.
@@ -181,7 +181,7 @@
     has a non-empty upgrade stance, and fails when the table does not name the
     packaging channel that ships the component.
 
-    The first run exposed stale stance coverage for portable `agentfs-fuse`,
+    The first run exposed stale stance coverage for portable `agentharborfs-fuse`,
     portable and Docker `ah-fs-snapshots-daemon`, portable and nFPM bundled AI
     tools, portable sandbox tools, and nFPM Electron assets. `Packaging.md` now
     names those channels explicitly and adds stance rows for package hooks,
@@ -212,7 +212,7 @@
     - crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs - Manifest-driven package stance and spec-linkage tests.
     - packaging/nfpm/agent-harbor.yaml - Native Linux full package manifest.
     - packaging/nfpm/agent-harbor-cli.yaml - Native Linux CLI package manifest.
-    - packaging/nfpm/agent-harbor-fs.yaml - Native Linux AgentFS package manifest.
+    - packaging/nfpm/agent-harbor-fs.yaml - Native Linux AgentHarborFS package manifest.
     - packaging/nfpm/agent-harbor-ai-tools.yaml - Native Linux bundled agent package manifest.
     - packaging/homebrew/agent-harbor.rb - Homebrew formula payload manifest.
     - packaging/homebrew/agent-harbor.rb.cask - Homebrew cask payload manifest.
@@ -340,15 +340,19 @@
     - test_name: e2e_hot_upgrade_multi_session_runner_survival
       description: Runs concurrent runner-backed PTY sessions through daemon SIGTERM/rebind upgrade and proves surviving old runner PIDs remain alive.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_new_sessions_use_new_runner_version
       description: Proves sessions created after activation execute from version N+1 while existing runners keep N.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors
       description: Proves REST/SSE reconnect after drain uses exact persisted cursors with no duplicate events, and proves ACP JSON-RPC `initialize` plus `session/load` replay over the daemon-published `acp_sock` before and after SIGTERM/rebind.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors`; also passed in the four-test M3 run below.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Proves pre-upgrade and post-upgrade followers receive contiguous PTY output from runner-owned session sockets.
       status: passed 2026-05-23 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Runs the complete M3 filtered set after ACP JSON-RPC replay was added.
       status: passed 2026-05-23; 4 passed, 0 failed.
@@ -422,15 +426,15 @@
    by package activation or cleanup.
 
 *** Deliverables
-    - [X] Add live-reference tracking for AgentFS FUSE and WinFsp hosts.
+    - [X] Add live-reference tracking for AgentHarborFS FUSE and WinFsp hosts.
     - [X] Add cleanup protection for interpose shims and mapped DLLs.
     - [X] Make `ah-fs-snapshots-daemon` package/service upgrade behavior explicit and tested.
     - [X] Stage macOS FSKit extension upgrades without claiming hot swap under active mounts.
 
 *** Verification
-    - test_name: e2e_hot_upgrade_agentfs_fuse_mount_survives_activation_switch
+    - test_name: e2e_hot_upgrade_agentharborfs_fuse_mount_survives_activation_switch
       file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
-      description: Proves an active Linux AgentFS FUSE mount continues after activation switch and blocks cleanup of its version root.
+      description: Proves an active Linux AgentHarborFS FUSE mount continues after activation switch and blocks cleanup of its version root.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store.
     - test_name: e2e_hot_upgrade_winfsp_host_payload_is_not_overwritten
       file: crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs
@@ -465,7 +469,7 @@
     Linux M4 test asserts the mapped reference exists and does not silently pass
     when `/proc` evidence is missing.
 
-    Linux AgentFS FUSE coverage is a real local mount-survival test against the
+    Linux AgentHarborFS FUSE coverage is a real local mount-survival test against the
     already-running worktree `ah-fs-snapshots-daemon`. The test does not start,
     stop, restart, or unmount the helper. It queries the worktree-specific
     daemon socket through `ah-fs-snapshots-daemonctl`, asserts state `running`,
@@ -524,18 +528,23 @@
     - test_name: e2e_macos_app_upgrade_activates_side_by_side_payload
       description: Proves macOS app upgrades stage CLI and privileged helper payloads into versioned support directories before cleanup.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets
       description: Proves Windows upgrades activate side-by-side and do not overwrite locked CLI, DLL, Whisper, or Piper files.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers
       description: Verifies Electron bundles contain every source payload needed for activation on macOS, Linux, and Windows.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_docker_upgrade_strategy_requires_rolling_replacement
       description: Proves Docker deployments do not advertise in-place daemon hot upgrade without host-side runners.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
     - test_name: e2e_portable_and_appimage_side_by_side_upgrade
       description: Proves portable/AppImage upgrades require side-by-side paths or report that overwriting live paths voids the guarantee.
       status: passed locally 2026-05-24 via just test-rust-single and just test-rust-package ah-activation-store --test m5_platform_package_matrix.
+      file: crates/ah-activation-store/tests/m5_platform_package_matrix.rs
 
 *** Implementation Details
     M5 adds `crates/ah-activation-store/tests/m5_platform_package_matrix.rs`
@@ -630,18 +639,22 @@
     - test_name: e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption
       description: Injects failure inside the pre-drain runner adoption validation gate and proves daemon N remains active, current stays on N, existing runners survive, a follower session survives, and daemon N accepts a new runner after the failed upgrade.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption`; 1 passed, 13495 skipped.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions
       description: Proves cleanup removes old activation roots only after no daemon, runner, mount, mapped shim, or voice session references them.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions`; 1 passed, 13495 skipped.
+      file: crates/ah-activation-store/tests/m6_cleanup_gate.rs
     - test_name: e2e_hot_upgrade_old_runner_compatibility_window
       description: Proves daemon N+1 adopts supported old runner protocol versions and rejects unsupported versions without killing them.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_old_runner_compatibility_window`; 1 passed, 13495 skipped.
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
     - test_name: e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff
       description: Re-runs the affected existing M3 hot-upgrade harness scenarios after shared helper changes.
       status: passed locally 2026-05-24 via `just test-rust-single e2e_hot_upgrade_multi_session_runner_survival e2e_hot_upgrade_new_sessions_use_new_runner_version e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors e2e_hot_upgrade_follower_socket_survives_daemon_handoff`; 4 passed, 13492 skipped.
     - test_name: snapshot_indicator_codex_transparent_request_capture
       description: Re-runs the previously full-suite-failing transparent request-capture snapshot test in isolation before the full-suite rerun.
       status: passed locally 2026-05-24 via `just test-rust-single snapshot_indicator_codex_transparent_request_capture`; 1 passed, 13495 skipped. The run updated transient request-capture JSON fixtures, which were restored before final gates.
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
     - test_name: git diff --check
       description: Confirms the M6 diff has no whitespace errors.
       status: passed locally 2026-05-24; no whitespace errors.
@@ -652,7 +665,7 @@
     - test_name: just lint-rust
       file: Justfile
       description: Final Rust lint gate after hot-upgrade implementation.
-      status: passed locally 2026-05-24; cargo clippy completed successfully for the workspace excluding agentfs-fuse-host.
+      status: passed locally 2026-05-24; cargo clippy completed successfully for the workspace excluding agentharborfs-fuse-host.
     - test_name: prek run --all-files
       description: Final pre-commit gate after hot-upgrade implementation.
       status: passed locally 2026-05-24 via `prek run --all-files` after staging the intended uncommitted M6 patch for hook validation; all hooks passed.

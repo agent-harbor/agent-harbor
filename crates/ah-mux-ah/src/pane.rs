@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -95,6 +95,12 @@ struct ProcessIdentity {
 }
 
 #[cfg(unix)]
+struct ProcessTreeSnapshot {
+    identities: Vec<ProcessIdentity>,
+    failures: Vec<String>,
+}
+
+#[cfg(unix)]
 fn process_identity(pid: Pid, start_time: u64, depth: usize) -> ProcessIdentity {
     ProcessIdentity {
         pid,
@@ -110,6 +116,7 @@ fn process_identity(pid: Pid, start_time: u64, depth: usize) -> ProcessIdentity 
 struct LinuxProcessSnapshot {
     start_time: u64,
     state: u8,
+    parent_pid: Pid,
 }
 
 #[cfg(target_os = "linux")]
@@ -131,40 +138,244 @@ fn linux_process_snapshot(pid: Pid) -> io::Result<LinuxProcessSnapshot> {
     }
     Ok(LinuxProcessSnapshot {
         state: fields[0].as_bytes()[0],
+        parent_pid: Pid::from_raw(
+            fields[1]
+                .parse()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        ),
         start_time: fields[19]
             .parse()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
     })
 }
 
+#[cfg(target_os = "linux")]
+fn linux_task_ids(pid: Pid) -> io::Result<Vec<i32>> {
+    let task_path = format!("/proc/{}/task", pid.as_raw());
+    let entries = std::fs::read_dir(&task_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("failed to enumerate {task_path}: {error}"),
+        )
+    })?;
+    let mut tids = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("failed to enumerate an entry in {task_path}: {error}"),
+            )
+        })?;
+        let tid = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .filter(|tid| *tid > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid thread entry in {task_path}: {:?}",
+                        entry.file_name()
+                    ),
+                )
+            })?;
+        tids.push(tid);
+    }
+
+    tids.sort_unstable();
+    tids.dedup();
+    Ok(tids)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxChildrenSnapshot {
+    children: Vec<Pid>,
+    failures: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_children_once(pid: Pid) -> LinuxChildrenSnapshot {
+    let mut result = LinuxChildrenSnapshot::default();
+    let tids_before = match linux_task_ids(pid) {
+        Ok(tids) => tids,
+        Err(error) => {
+            result.failures.push(error.to_string());
+            return result;
+        }
+    };
+
+    for tid in &tids_before {
+        let children_path = format!("/proc/{}/task/{tid}/children", pid.as_raw());
+        let contents = match std::fs::read_to_string(&children_path) {
+            Ok(contents) => contents,
+            Err(error) => {
+                result.failures.push(format!("failed to read {children_path}: {error}"));
+                continue;
+            }
+        };
+        for raw_child in contents.split_ascii_whitespace() {
+            match raw_child.parse::<i32>() {
+                Ok(child) if child > 1 => result.children.push(Pid::from_raw(child)),
+                Ok(child) => {
+                    result.failures.push(format!("unsafe child PID in {children_path}: {child}"))
+                }
+                Err(error) => result.failures.push(format!(
+                    "invalid child PID in {children_path}: {raw_child}: {error}"
+                )),
+            }
+        }
+    }
+
+    match linux_task_ids(pid) {
+        Ok(tids_after) if tids_after != tids_before => result.failures.push(format!(
+            "thread set for process {} changed during child enumeration: before={tids_before:?}, after={tids_after:?}",
+            pid.as_raw()
+        )),
+        Ok(_) => {}
+        Err(error) => result.failures.push(error.to_string()),
+    }
+    result.children.sort_unstable_by_key(|child| child.as_raw());
+    result.children.dedup();
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_children(pid: Pid) -> LinuxChildrenSnapshot {
+    // A single read of `children` is explicitly allowed to skip entries while
+    // children exit. Requiring two identical, internally stable task scans also
+    // catches a TID created or removed while the first scan is in flight. If
+    // churn never settles, retain every child we did see and make the caller
+    // report that the resulting process-tree snapshot is incomplete.
+    // https://docs.kernel.org/filesystems/proc.html#proc-pid-task-tid-children-information-about-task-children
+    const MAX_ATTEMPTS: usize = 4;
+
+    let mut discovered = Vec::new();
+    let mut failures = Vec::new();
+    let mut previous_complete = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let scan = linux_process_children_once(pid);
+        discovered.extend(scan.children.iter().copied());
+        if scan.failures.is_empty() {
+            if previous_complete.as_ref() == Some(&scan.children) {
+                return LinuxChildrenSnapshot {
+                    children: scan.children,
+                    failures: Vec::new(),
+                };
+            }
+            previous_complete = Some(scan.children);
+        } else {
+            previous_complete = None;
+            failures.extend(
+                scan.failures.into_iter().map(|failure| format!("attempt {attempt}: {failure}")),
+            );
+        }
+    }
+
+    discovered.sort_unstable_by_key(|child| child.as_raw());
+    discovered.dedup();
+    failures.sort();
+    failures.dedup();
+    failures.push(format!(
+        "child scan for process {} did not stabilize after {MAX_ATTEMPTS} attempts",
+        pid.as_raw()
+    ));
+    LinuxChildrenSnapshot {
+        children: discovered,
+        failures,
+    }
+}
+
 #[cfg(unix)]
-fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
+fn snapshot_process_tree(root: Pid) -> ProcessTreeSnapshot {
     #[cfg(target_os = "linux")]
     {
         let mut identities = Vec::new();
-        let mut pending = vec![(root, 0usize)];
-        while let Some((pid, depth)) = pending.pop() {
-            if identities.iter().any(|identity: &ProcessIdentity| identity.pid == pid) {
+        let mut failures = Vec::new();
+        let mut pending = vec![(root, 0usize, None::<ProcessIdentity>)];
+        while let Some((pid, depth, expected_parent)) = pending.pop() {
+            if let Some(previous) = identities
+                .iter_mut()
+                .find(|previous: &&mut ProcessIdentity| previous.pid == pid)
+            {
+                match linux_process_snapshot(pid) {
+                    Ok(snapshot) if snapshot.start_time != previous.start_time => {
+                        failures.push(format!("PID {pid} was reused during tree capture"));
+                    }
+                    Ok(_) => previous.depth = previous.depth.max(depth),
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => failures.push(
+                        format!("failed to revalidate duplicate process {pid}: {error}"),
+                    ),
+                    Err(_) => {}
+                }
                 continue;
             }
-            let Ok(snapshot) = linux_process_snapshot(pid) else {
-                continue;
-            };
-            identities.push(process_identity(pid, snapshot.start_time, depth));
-            let children = std::fs::read_to_string(format!(
-                "/proc/{pid}/task/{pid}/children",
-                pid = pid.as_raw()
-            ))
-            .unwrap_or_default();
-            for child in children.split_ascii_whitespace() {
-                let Ok(child) = child.parse::<i32>() else {
+
+            let process = match linux_process_snapshot(pid) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    failures.push(format!(
+                        "failed to capture process {pid} while snapshotting root {root}: {error}"
+                    ));
                     continue;
-                };
-                pending.push((Pid::from_raw(child), depth + 1));
+                }
+            };
+            if let Some(parent) = &expected_parent {
+                let parent_is_current = linux_process_snapshot(parent.pid)
+                    .is_ok_and(|snapshot| snapshot.start_time == parent.start_time)
+                    && match &parent.pidfd {
+                        Ok(pidfd) => pidfd.send_signal(0).is_ok(),
+                        Err(ah_proc_contain::linux::pidfd::PidFdError::NotSupported) => true,
+                        Err(_) => false,
+                    };
+                if !parent_is_current || process.parent_pid != parent.pid {
+                    failures.push(format!(
+                        "process {pid} no longer belongs to captured parent {} during tree capture",
+                        parent.pid
+                    ));
+                    continue;
+                }
             }
+
+            let identity = process_identity(pid, process.start_time, depth);
+            let current = linux_process_snapshot(pid);
+            if !current.is_ok_and(|current| {
+                current.start_time == process.start_time
+                    && expected_parent
+                        .as_ref()
+                        .is_none_or(|parent| current.parent_pid == parent.pid)
+            }) {
+                failures.push(format!(
+                    "process {pid} changed identity before its task scan"
+                ));
+                continue;
+            }
+            let children = linux_process_children(pid);
+            failures.extend(children.failures);
+            if !linux_process_snapshot(pid)
+                .is_ok_and(|current| current.start_time == process.start_time)
+            {
+                failures.push(format!(
+                    "process {pid} changed identity during its task scan"
+                ));
+                identities.push(identity);
+                continue;
+            }
+            pending.extend(
+                children
+                    .children
+                    .into_iter()
+                    .map(|child| (child, depth + 1, Some(identity.clone()))),
+            );
+            identities.push(identity);
         }
         identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
-        identities
+        ProcessTreeSnapshot {
+            identities,
+            failures,
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -172,7 +383,10 @@ fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
         let system = System::new_all();
         let root_sys = SysPid::from_u32(root.as_raw() as u32);
         let Some(root_process) = system.process(root_sys) else {
-            return Vec::new();
+            return ProcessTreeSnapshot {
+                identities: Vec::new(),
+                failures: Vec::new(),
+            };
         };
 
         let mut depths = HashMap::from([(root_sys, 0usize)]);
@@ -212,7 +426,10 @@ fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
         if !identities.iter().any(|identity| identity.pid == root) {
             identities.push(process_identity(root, root_process.start_time(), 0));
         }
-        identities
+        ProcessTreeSnapshot {
+            identities,
+            failures: Vec::new(),
+        }
     }
 }
 
@@ -333,6 +550,42 @@ pub struct AhPane {
     #[cfg(unix)]
     master_fd: Option<OwnedFd>,
 
+    /// Parent-side duplicate of the PTY slave, held open purely so the tty is
+    /// not torn down the moment the child dies.
+    ///
+    /// The child's three stdio descriptors are the only other slave references,
+    /// so without this duplicate the child's own exit closes the last slave in
+    /// the system. On Linux that is benign: bytes already queued on the line
+    /// discipline stay readable on the master until the master itself closes.
+    /// On Darwin it is not. The BSD tty layer runs its close path on the *last*
+    /// slave reference: `ttylclose` first calls `ttywflush`, which waits for the
+    /// master to consume the queued output, and if that wait does not succeed it
+    /// falls back to `ttyflush(FREAD | FWRITE)` — silently discarding whatever
+    /// the child printed on its way out. Measured on macOS 26 (Darwin 25.5): a
+    /// parent that does not read gets roughly one second of grace, after which
+    /// the child's exit becomes observable and its final output is gone. That is
+    /// exactly how a short-lived command (`printf foo`, an editor's farewell
+    /// screen restore) loses its last frame in a pane whose owner happened to be
+    /// busy for a second.
+    ///
+    /// Holding one extra slave reference means the child's exit is no longer the
+    /// tty's last close, so that timed flush never runs and the queued bytes wait
+    /// for us indefinitely instead of for one second. The trade is that the child
+    /// then cannot *finish* exiting until the master drains — see
+    /// [`Self::pump_pending_output`], which is what guarantees that draining
+    /// always happens — and that this descriptor must be given back, which
+    /// [`Self::release_retained_slave`] does as soon as draining is provably
+    /// finished. Do not "simplify" this field away: on macOS it is the only
+    /// thing that bounds output retention by the pane's own drain instead of by
+    /// a kernel timer.
+    ///
+    /// Background on the BSD tty close/flush semantics:
+    /// <https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/tty.c>
+    /// (`ttywflush`, `ttywait`, `ttylclose`) and the pty slave close in
+    /// <https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/tty_ptmx.c>
+    #[cfg(unix)]
+    retained_slave_fd: Option<OwnedFd>,
+
     /// Owned child process handle. Retaining the handle makes every exit path
     /// reapable without recreating ownership from a numeric PID.
     #[cfg(unix)]
@@ -346,6 +599,15 @@ pub struct AhPane {
     /// draining for a bounded interval after reaping the child.
     #[cfg(unix)]
     exit_output_deadline: Option<Instant>,
+
+    /// Bytes the pane consumed from the master on its own initiative (while
+    /// polling child status) and has not yet reported to `read_and_process`.
+    ///
+    /// Callers treat that method's return value as "this pane produced output,
+    /// repaint it", so output must be announced exactly once regardless of
+    /// which internal path happened to read it.
+    #[cfg(unix)]
+    unreported_drained_bytes: usize,
 
     /// Current state of the pane
     state: PaneState,
@@ -376,11 +638,15 @@ impl AhPane {
             #[cfg(unix)]
             master_fd: None,
             #[cfg(unix)]
+            retained_slave_fd: None,
+            #[cfg(unix)]
             child: None,
             #[cfg(unix)]
             pty_closed: true,
             #[cfg(unix)]
             exit_output_deadline: None,
+            #[cfg(unix)]
+            unreported_drained_bytes: 0,
             state: PaneState::NotStarted,
             title: String::new(),
             cwd: None,
@@ -553,6 +819,23 @@ impl AhPane {
 }
 
 // ── Unix-specific PTY operations ──────────────────────────────────────────────
+
+/// Result of one non-blocking read from a PTY master.
+///
+/// The distinction that matters is `Empty` (nothing queued *right now*, the pane
+/// stays alive) versus `Closed` (nothing will ever be queued again). Callers
+/// must not conflate them: `Empty` is the state in which the parent still owes
+/// the child a drain, `Closed` is the state in which the pane can be retired.
+#[cfg(unix)]
+enum MasterRead {
+    /// Bytes were consumed from the master and fed to the terminal parser.
+    Data(usize),
+    /// The master had nothing queued (`EAGAIN`/`EWOULDBLOCK`).
+    Empty,
+    /// The master reached end-of-file, spelled `EOF` on BSDs and `EIO` on Linux.
+    Closed,
+}
+
 #[cfg(unix)]
 impl AhPane {
     /// Spawn a shell or command in this pane
@@ -656,6 +939,29 @@ impl AhPane {
         process.env("TERM", "xterm-256color");
 
         let slave_file = File::from(pty_result.slave);
+
+        // Take the parent's own slave reference *before* the three stdio copies
+        // are surrendered to `Command`, which consumes them at spawn and leaves
+        // the parent holding no slave at all. See `retained_slave_fd` for why a
+        // pane that owns no slave loses the child's final output on Darwin.
+        //
+        // F_DUPFD_CLOEXEC (rather than a plain dup) matters for the same reason
+        // the master is made close-on-exec above: an inherited slave keeps the
+        // PTY alive in an unrelated process and prevents the compositor from
+        // ever observing completion. The duplicate is a *separate* descriptor
+        // from the three handed to `Stdio`, and `Command` installs the child's
+        // stdio with dup2 — which clears FD_CLOEXEC on the child's copies — so
+        // marking this one close-on-exec cannot deprive the child of its tty.
+        // SAFETY: `slave_file` owns a valid descriptor for the whole call.
+        let retained_slave_raw =
+            unsafe { libc::fcntl(slave_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if retained_slave_raw < 0 {
+            return Err(PaneError::Io(io::Error::last_os_error()));
+        }
+        // SAFETY: fcntl(F_DUPFD_CLOEXEC) returned a fresh descriptor that no
+        // other object owns, so transferring ownership to `OwnedFd` is sound.
+        let retained_slave = unsafe { OwnedFd::from_raw_fd(retained_slave_raw) };
+
         let slave_stdin = slave_file.try_clone()?;
         let slave_stdout = slave_file.try_clone()?;
         process
@@ -685,8 +991,13 @@ impl AhPane {
         let pid = child.id();
         self.child = Some(child);
         self.master_fd = Some(master_fd);
+        // Adopt the retained slave only once the child exists; on a spawn error
+        // the local binding drops and the descriptor is closed instead of being
+        // leaked into a pane that owns no PTY.
+        self.retained_slave_fd = Some(retained_slave);
         self.pty_closed = false;
         self.exit_output_deadline = None;
+        self.unreported_drained_bytes = 0;
         self.state = PaneState::Running;
         self.cwd = cwd.map(|path| path.to_string_lossy().into_owned());
         self.terminal_state.set_write_reply(Arc::new(move |data| {
@@ -705,10 +1016,14 @@ impl AhPane {
         Ok(())
     }
 
-    /// Read available data from the PTY and process it through the terminal state
+    /// Perform one non-blocking read from the master and feed it to the parser.
     ///
-    /// Returns the number of bytes read, or 0 if no data is available.
-    pub fn read_and_process(&mut self) -> Result<usize, PaneError> {
+    /// This is the single place that touches the master descriptor, so every
+    /// caller agrees on how the three interesting outcomes are spelled. It
+    /// deliberately performs no state transitions: deciding what "closed" means
+    /// for the pane belongs to the callers below, which differ in whether they
+    /// may re-enter [`Self::check_child_status`].
+    fn read_master_once(&mut self) -> Result<MasterRead, PaneError> {
         let master_fd = self.master_fd.as_ref().ok_or(PaneError::NotRunning)?;
 
         let mut buf = [0u8; 4096];
@@ -721,28 +1036,121 @@ impl AhPane {
         if n < 0 {
             let errno = io::Error::last_os_error();
             if errno.kind() == io::ErrorKind::WouldBlock {
-                return Ok(0);
+                return Ok(MasterRead::Empty);
             }
             // Linux reports EIO after the final PTY slave closes; other Unix
             // systems generally report EOF. Both mean output is fully drained.
             if errno.raw_os_error() == Some(libc::EIO) {
-                self.close_master_pty();
-                self.check_child_status();
-                return Ok(0);
+                return Ok(MasterRead::Closed);
             }
             return Err(PaneError::Io(errno));
         }
 
         if n == 0 {
-            self.close_master_pty();
-            self.check_child_status();
-            return Ok(0);
+            return Ok(MasterRead::Closed);
         }
 
         let bytes_read = n as usize;
         self.terminal_state.process_data(&buf[..bytes_read]);
 
-        Ok(bytes_read)
+        Ok(MasterRead::Data(bytes_read))
+    }
+
+    /// Read available data from the PTY and process it through the terminal state
+    ///
+    /// Returns the number of bytes read, or 0 if no data is available.
+    pub fn read_and_process(&mut self) -> Result<usize, PaneError> {
+        // Hand back anything a status poll had to consume on the pane's behalf
+        // (see `pump_pending_output`) before touching the descriptor. Callers
+        // use the byte count as a "this pane changed, repaint it" signal, so
+        // output must be reported exactly once no matter which path read it.
+        let already_drained = std::mem::take(&mut self.unreported_drained_bytes);
+        if already_drained > 0 {
+            return Ok(already_drained);
+        }
+
+        // At most two iterations: the second one only happens after the retained
+        // slave has been released, and releasing it is not repeatable.
+        loop {
+            match self.read_master_once()? {
+                MasterRead::Data(bytes_read) => return Ok(bytes_read),
+                MasterRead::Empty => {
+                    // Nothing is queued right now. If the child has also been
+                    // reaped, no further bytes can ever appear — every write it
+                    // made reached the line discipline before it exited — so the
+                    // pane is provably drained and the retained slave has done
+                    // its job. Dropping it now lets the master finally report
+                    // EOF/EIO, which is what makes `output_drain_complete()`
+                    // true and lets the compositor retire the pane. Keeping it
+                    // open past this point would trade lost output for a pane
+                    // that never closes and a descriptor that never returns.
+                    if !self.is_running() && self.release_retained_slave() {
+                        continue;
+                    }
+                    return Ok(0);
+                }
+                MasterRead::Closed => {
+                    self.close_master_pty();
+                    self.check_child_status();
+                    return Ok(0);
+                }
+            }
+        }
+    }
+
+    /// Consume everything the master has queued right now, without reporting it.
+    ///
+    /// Draining is a precondition for the child being able to *finish* exiting,
+    /// not merely a way to collect output. Darwin holds an exiting process in
+    /// its controlling terminal's teardown until the master has consumed the
+    /// output still queued on the tty; with [`Self::retained_slave_fd`] held
+    /// that wait is no longer bounded by the kernel's one-second flush timer, so
+    /// it lasts until this pane reads. Concretely: `printf foo` writes its 20
+    /// bytes and parks in "exiting" state (`ps` reports state `E`) until someone
+    /// reads them. A caller that only polled `check_child_status` would then
+    /// wait forever for an exit that its own silence was preventing — verified
+    /// by observing a pane whose child stayed unreaped for the full length of a
+    /// five-second poll loop.
+    ///
+    /// Reading is exactly what releases it, so status polling pumps the master
+    /// first and remembers the byte count for the next `read_and_process`.
+    /// Draining here is also what makes the output *survivable* for callers that
+    /// poll status without reading, which is the shape the pane's own tests use.
+    fn pump_pending_output(&mut self) {
+        // Status polling must stay cheap for the render loop, so a child that
+        // writes faster than we read cannot hold this call hostage: consume a
+        // bounded chunk and let the next poll continue. Progress is all the
+        // exiting child needs, and `read_and_process` still drains without a cap.
+        const MAX_CHUNKS_PER_POLL: usize = 64;
+
+        for _ in 0..MAX_CHUNKS_PER_POLL {
+            if self.master_fd.is_none() {
+                break;
+            }
+            match self.read_master_once() {
+                Ok(MasterRead::Data(bytes_read)) => self.unreported_drained_bytes += bytes_read,
+                // `Closed` is deliberately treated like `Empty` here: retiring
+                // the pane is `read_and_process`/`output_drain_complete`'s
+                // decision, and taking it inside a status poll would close the
+                // pane in the same breath that reports the exit — leaving no
+                // interval in which an owner can notice the exit, render a final
+                // frame, and only then let the pane go.
+                Ok(MasterRead::Empty | MasterRead::Closed) => break,
+                Err(error) => {
+                    warn!(pane_id = %self.id, %error, "Failed to drain pane PTY while polling child status");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Drop the parent-side slave duplicate, if one is still held.
+    ///
+    /// Returns whether a descriptor was actually released, so callers can tell a
+    /// state change (retry the read — the master's EOF is now reachable) from a
+    /// no-op (the answer will not change, stop looping).
+    fn release_retained_slave(&mut self) -> bool {
+        self.retained_slave_fd.take().is_some()
     }
 
     /// Write data to the PTY (input to the child process)
@@ -792,7 +1200,13 @@ impl AhPane {
     }
 
     /// Check and update the child process status
+    ///
+    /// Polling the child also drains whatever the PTY has queued: on Darwin an
+    /// exiting session leader cannot complete its exit until the master consumes
+    /// its output, so a poll that did not read could never observe the exit.
+    /// See [`Self::pump_pending_output`].
     pub fn check_child_status(&mut self) {
+        self.pump_pending_output();
         let Some(child) = self.child.as_mut() else {
             return;
         };
@@ -844,6 +1258,13 @@ impl AhPane {
         // an unrelated file that reused the descriptor number.
         self.terminal_state.set_write_reply(Arc::new(|_| {}));
         self.master_fd = None;
+        // Tearing the pane down ends any interest in its output, so the slave we
+        // were holding on the tty's behalf has nothing left to protect. Release
+        // it here rather than only on the drained-read path so that panes killed
+        // mid-flight, dropped, or retired by the post-exit grace deadline cannot
+        // leak a descriptor — `close_master_pty` is on every teardown route
+        // (`kill`, `output_drain_complete`, and the EOF/EIO read paths).
+        self.release_retained_slave();
         self.pty_closed = true;
     }
 
@@ -856,7 +1277,8 @@ impl AhPane {
         // Capture descendants while the root still owns them. Once the editor
         // exits, daemonized helpers are reparented and can no longer be found by
         // walking the root's process tree.
-        let identities = snapshot_process_tree(root_pid);
+        let snapshot = snapshot_process_tree(root_pid);
+        let identities = snapshot.identities;
         self.close_master_pty();
         send_tree_signal(&identities, Signal::SIGTERM);
 
@@ -865,19 +1287,28 @@ impl AhPane {
         loop {
             self.check_child_status();
             survivors = surviving_processes(&identities);
-            if survivors.is_empty() || Instant::now() >= graceful_deadline {
+            if (survivors.is_empty() && self.child.is_none()) || Instant::now() >= graceful_deadline
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        if !survivors.is_empty() {
+        if !survivors.is_empty() || self.child.is_some() {
             send_tree_signal(&survivors, Signal::SIGKILL);
+            // The owned handle cannot suffer PID reuse while it remains
+            // unreaped. It is therefore the safe final fallback when the root
+            // could not be captured through procfs or pidfd_open.
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+            }
             let force_deadline = Instant::now() + Duration::from_secs(1);
             loop {
                 self.check_child_status();
                 survivors = surviving_processes(&survivors);
-                if survivors.is_empty() || Instant::now() >= force_deadline {
+                if (survivors.is_empty() && self.child.is_none())
+                    || Instant::now() >= force_deadline
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -888,7 +1319,7 @@ impl AhPane {
         // kernel a bounded window to publish the exit; this final call performs
         // the reap and updates pane state.
         self.check_child_status();
-        if survivors.is_empty() && self.child.is_none() {
+        if survivors.is_empty() && self.child.is_none() && snapshot.failures.is_empty() {
             return Ok(());
         }
 
@@ -897,10 +1328,15 @@ impl AhPane {
         if self.child.is_some() && !remaining.contains(&root_pid.as_raw()) {
             remaining.push(root_pid.as_raw());
         }
-        Err(PaneError::ProcessTermination(format!(
+        let mut failure = format!(
             "root pid {} left pids {remaining:?} after TERM/KILL escalation",
             root_pid.as_raw()
-        )))
+        );
+        if !snapshot.failures.is_empty() {
+            failure.push_str("; incomplete process-tree snapshot: ");
+            failure.push_str(&snapshot.failures.join("; "));
+        }
+        Err(PaneError::ProcessTermination(failure))
     }
 }
 
@@ -1059,6 +1495,286 @@ mod tests {
         assert_eq!(pane.title(), "My Terminal");
     }
 
+    #[cfg(target_os = "linux")]
+    fn process_test_failure(path: &Path, message: impl std::fmt::Display) -> ! {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        panic!("{message}; log={} ({size} bytes)", path.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_test_result<T, E: std::fmt::Display>(
+        result: Result<T, E>,
+        path: &Path,
+        context: &str,
+    ) -> T {
+        result.unwrap_or_else(|error| process_test_failure(path, format!("{context}: {error}")))
+    }
+
+    #[cfg(target_os = "linux")]
+    const PROCESS_TREE_FIXTURE: &str =
+        "pane::tests::linux_snapshot_and_termination_include_a_non_leader_threads_child";
+
+    /// Linux exposes children under the task that called fork, not necessarily
+    /// under the thread-group leader. The test re-executes its own test binary
+    /// so the scanned root cannot acquire unrelated children from parallel
+    /// libtest cases, then keeps the spawning thread alive in `wait` throughout
+    /// the snapshot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_snapshot_and_termination_include_a_non_leader_threads_child() {
+        use std::io::Write as _;
+        use std::process::{Child, Command, ExitStatus, Stdio};
+
+        if let Some(ready_path) = std::env::var_os(PROCESS_TREE_FIXTURE) {
+            let worker = std::thread::Builder::new()
+                .name("pane-tree-fixture".to_owned())
+                .spawn(move || {
+                    let worker_tid = unistd::gettid();
+                    let mut child = Command::new("sleep")
+                        .arg("300")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    if let Err(error) = std::fs::write(
+                        ready_path,
+                        format!("{} {}\n", worker_tid.as_raw(), child.id()),
+                    ) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                    child.wait()
+                })
+                .expect("spawn fixture worker thread");
+            let status = worker
+                .join()
+                .expect("fixture worker did not panic")
+                .expect("fixture worker reaped its child");
+            writeln!(std::io::stdout().lock(), "fixture_child_status={status}")
+                .expect("record fixture child status");
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGKILL),
+                "fixture descendant was not force-killed"
+            );
+            return;
+        }
+
+        struct FixtureGuard {
+            root: Option<Child>,
+            descendant: Option<ProcessIdentity>,
+            log_path: std::path::PathBuf,
+        }
+
+        impl FixtureGuard {
+            fn root_pid(&self) -> Option<Pid> {
+                self.root.as_ref().map(|child| Pid::from_raw(child.id() as i32))
+            }
+
+            fn wait_for_exit(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let Some(root) = self.root.as_mut() else {
+                        return Ok(None);
+                    };
+                    if let Some(status) = root.try_wait()? {
+                        self.root = None;
+                        return Ok(Some(status));
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            fn cleanup(&mut self) {
+                if let Some(identity) = &self.descendant {
+                    let _ = signal_process_identity(identity, Signal::SIGKILL);
+                }
+                let mut status = self.wait_for_exit(Duration::from_secs(2)).ok().flatten();
+                if status.is_none() {
+                    if let Some(root_pid) = self.root_pid() {
+                        let snapshot = snapshot_process_tree(root_pid);
+                        send_tree_signal(&snapshot.identities, Signal::SIGKILL);
+                    }
+                    if let Some(root) = self.root.as_mut() {
+                        let _ = root.kill();
+                    }
+                    status = self.wait_for_exit(Duration::from_secs(2)).ok().flatten();
+                }
+                if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&self.log_path) {
+                    let _ = writeln!(log, "fixture_guard_root_status={status:?}");
+                }
+            }
+        }
+
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                self.cleanup();
+            }
+        }
+
+        let (mut log, log_path) = process_test_log("threaded-child-process-tree");
+        let ready_path = log_path.with_extension("ready");
+        let executable = process_test_result(
+            std::env::current_exe(),
+            &log_path,
+            "resolve test executable",
+        );
+        let stdout = process_test_result(log.try_clone(), &log_path, "clone fixture stdout log");
+        let stderr = process_test_result(log.try_clone(), &log_path, "clone fixture stderr log");
+        let root = process_test_result(
+            Command::new(executable)
+                .arg("--exact")
+                .arg(PROCESS_TREE_FIXTURE)
+                .arg("--test-threads=1")
+                .arg("--nocapture")
+                .env(PROCESS_TREE_FIXTURE, &ready_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr))
+                .spawn(),
+            &log_path,
+            "spawn isolated threaded-child fixture",
+        );
+        let mut fixture = FixtureGuard {
+            root: Some(root),
+            descendant: None,
+            log_path: log_path.clone(),
+        };
+        let expected_root_pid = fixture
+            .root_pid()
+            .unwrap_or_else(|| process_test_failure(&log_path, "lost fixture root handle"));
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let ready = loop {
+            match std::fs::read_to_string(&ready_path) {
+                Ok(ready) if ready.ends_with('\n') => break ready,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    process_test_failure(&log_path, format!("read fixture identities: {error}"))
+                }
+            }
+            if Instant::now() >= ready_deadline {
+                process_test_failure(&log_path, "fixture did not publish identities within 5s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let fields = ready
+            .split_ascii_whitespace()
+            .map(str::parse::<i32>)
+            .collect::<Result<Vec<_>, _>>();
+        let fields = process_test_result(fields, &log_path, "parse fixture identities");
+        if fields.len() != 2 {
+            process_test_failure(
+                &log_path,
+                format!("expected worker and child identities, got {fields:?}"),
+            );
+        }
+        let root_pid = expected_root_pid;
+        let worker_tid = Pid::from_raw(fields[0]);
+        let child_pid = Pid::from_raw(fields[1]);
+        let child = process_test_result(
+            linux_process_snapshot(child_pid),
+            &log_path,
+            "capture fixture child identity",
+        );
+        if child.parent_pid != root_pid {
+            process_test_failure(
+                &log_path,
+                format!(
+                    "fixture child {child_pid} has foreign parent {}",
+                    child.parent_pid
+                ),
+            );
+        }
+        fixture.descendant = Some(process_identity(child_pid, child.start_time, 1));
+
+        let leader_path = format!("/proc/{root_pid}/task/{root_pid}/children");
+        let worker_path = format!("/proc/{root_pid}/task/{worker_tid}/children");
+        let leader_children = process_test_result(
+            std::fs::read_to_string(&leader_path),
+            &log_path,
+            "read leader children",
+        );
+        let worker_children = process_test_result(
+            std::fs::read_to_string(&worker_path),
+            &log_path,
+            "read worker children",
+        );
+        let contains_child = |contents: &str| {
+            contents
+                .split_ascii_whitespace()
+                .filter_map(|field| field.parse::<i32>().ok())
+                .any(|pid| pid == child_pid.as_raw())
+        };
+        let snapshot = snapshot_process_tree(root_pid);
+        let captured = snapshot
+            .identities
+            .iter()
+            .map(|identity| (identity.pid.as_raw(), identity.depth))
+            .collect::<Vec<_>>();
+        process_test_result(
+            writeln!(
+                log,
+                "root_pid={root_pid}\nworker_tid={worker_tid}\nchild_pid={child_pid}\nleader_children={leader_children:?}\nworker_children={worker_children:?}\ncaptured={captured:?}\nsnapshot_failures={:?}",
+                snapshot.failures
+            ),
+            &log_path,
+            "record snapshot diagnostics",
+        );
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert_ne!(worker_tid, root_pid, "fixture ran on the leader; {hint}");
+        assert!(
+            !contains_child(&leader_children) && contains_child(&worker_children),
+            "fixture child was not owned exclusively by the worker TID; {hint}"
+        );
+        assert!(
+            snapshot.failures.is_empty(),
+            "process-tree snapshot was incomplete: {:?}; {hint}",
+            snapshot.failures
+        );
+        let child_identity = snapshot.identities.iter().find(|identity| identity.pid == child_pid);
+        assert_eq!(
+            captured,
+            [(child_pid.as_raw(), 1), (root_pid.as_raw(), 0)],
+            "isolated snapshot did not contain exactly root and worker-thread child; {hint}"
+        );
+        assert!(
+            child_identity
+                .is_some_and(|identity| { signal_process_identity(identity, Signal::SIGKILL) }),
+            "failed to terminate the captured worker-thread child; {hint}"
+        );
+
+        let root_status = process_test_result(
+            fixture.wait_for_exit(Duration::from_secs(5)),
+            &log_path,
+            "wait for fixture root to reap descendant",
+        )
+        .unwrap_or_else(|| process_test_failure(&log_path, "fixture root did not exit within 5s"));
+        let descendant_alive = process_identity_is_current(
+            fixture
+                .descendant
+                .as_ref()
+                .unwrap_or_else(|| process_test_failure(&log_path, "lost child identity")),
+        );
+        process_test_result(
+            writeln!(
+                log,
+                "root_status={root_status}\ndescendant_alive_after_signal={descendant_alive}"
+            ),
+            &log_path,
+            "record termination diagnostics",
+        );
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert!(
+            root_status.success() && !descendant_alive,
+            "fixture did not verify force-kill and reap its child; {hint}"
+        );
+        fixture.descendant = None;
+    }
     #[cfg(unix)]
     #[test]
     fn stale_or_caller_process_identity_is_never_signalled() {
@@ -1068,6 +1784,7 @@ mod tests {
         let (mut log, log_path) = process_test_log("stale-or-caller-process-identity");
         let caller_pid = unistd::getpid();
         let caller_identity = snapshot_process_tree(caller_pid)
+            .identities
             .into_iter()
             .find(|identity| identity.pid == caller_pid)
             .expect("capture test runner process identity");
@@ -1087,6 +1804,7 @@ mod tests {
             .expect("spawn identity fixture");
         let child_pid = Pid::from_raw(child.id() as i32);
         let mut child_identity = snapshot_process_tree(child_pid)
+            .identities
             .into_iter()
             .find(|identity| identity.pid == child_pid)
             .expect("capture child identity");
@@ -1236,6 +1954,176 @@ mod tests {
         assert!(
             pane.output_drain_complete(),
             "pane did not observe PTY closure after draining; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+    }
+
+    /// Guards [`AhPane::retained_slave_fd`] specifically, by outlasting the
+    /// kernel timer that the retained slave exists to defeat.
+    ///
+    /// The sibling test above drains promptly, so it is satisfied by the status
+    /// poll's pump alone and would stay green if the retained slave were deleted.
+    /// This one never touches the pane while the child exits and dies: it sleeps
+    /// straight through the BSD tty last-close grace (`ttylclose` → `ttywflush`
+    /// waits for the master to consume the queued output, roughly one second on
+    /// Darwin 25.5, then `ttyflush`es it away) and only afterwards reads. With no
+    /// parent-side slave the child's exit *is* the tty's last close, the timer
+    /// runs to completion, and the marker is gone by the time anyone asks for it;
+    /// with the retained slave held, the last close has not happened, no timer is
+    /// armed, and the bytes are still queued.
+    ///
+    /// Deliberately no `check_child_status` before the drain: the pump would
+    /// consume the output inside the grace window and hide the very thing under
+    /// test.
+    #[cfg(unix)]
+    #[test]
+    fn final_output_survives_an_owner_that_stalls_past_the_tty_flush_timer() {
+        use std::io::Write as _;
+
+        const MARKER: &str = "AH-PANE-STALLED-OWNER-OUTPUT";
+        /// Comfortably past the ~1s Darwin grace, and the whole cost of the
+        /// test: the wait is inherent to reproducing a kernel timer expiring.
+        const OWNER_STALL: Duration = Duration::from_millis(2000);
+
+        let (mut log, log_path) = process_test_log("stalled-owner-output-drain");
+        let mut pane = AhPane::new("stalled-owner-output".to_owned(), 80, 24);
+        pane.spawn_argv(OsStr::new("printf"), &[OsString::from(MARKER)], None, None)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "spawn stalled-owner fixture: {error}; log={} ({} bytes)",
+                    log_path.display(),
+                    test_log_size(&log)
+                )
+            });
+
+        // The pane is deliberately untouched here — no read, no status poll —
+        // which is exactly the state a compositor is in while it is busy
+        // elsewhere for a frame or two.
+        std::thread::sleep(OWNER_STALL);
+        writeln!(log, "stalled_for_ms={}", OWNER_STALL.as_millis())
+            .expect("write stall diagnostics");
+
+        // Bounded so a pane that never yields EOF fails the assertion below
+        // instead of hanging the suite.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline {
+            match pane.read_and_process() {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => panic!(
+                    "drain stalled-owner PTY output: {error}; log={} ({} bytes)",
+                    log_path.display(),
+                    test_log_size(&log)
+                ),
+            }
+        }
+
+        let contents = pane.terminal_state().parser().screen().contents();
+        writeln!(log, "screen={contents:?}\nstate={:?}", pane.state())
+            .expect("write stalled-owner screen diagnostics");
+        let log_size = test_log_size(&log);
+        assert!(
+            contents.contains(MARKER),
+            "the tty flush timer discarded the child's final output while the \
+             pane's owner was busy — the parent-side slave reference is gone; \
+             log={} ({log_size} bytes)",
+            log_path.display()
+        );
+
+        // Reap the fixture through the pane's own teardown so the test leaves no
+        // process behind, and prove that teardown works from this state too.
+        pane.kill().unwrap_or_else(|error| {
+            panic!(
+                "tear down stalled-owner fixture: {error}; log={} ({} bytes)",
+                log_path.display(),
+                test_log_size(&log)
+            )
+        });
+        assert!(
+            pane.retained_slave_fd.is_none(),
+            "pane teardown left the retained slave descriptor open; log={} ({} bytes)",
+            log_path.display(),
+            test_log_size(&log)
+        );
+    }
+
+    /// A pane dropped without ever being drained must not strand its child.
+    ///
+    /// [`AhPane::retained_slave_fd`] deliberately stops an exiting child from
+    /// *completing* until the master consumes its output, so "wrote, exited, and
+    /// still occupies a process slot" is a state a pane can now be dropped in.
+    /// Releasing it is `Drop` → [`AhPane::kill`] → [`AhPane::close_master_pty`]:
+    /// dropping the master and the retained slave unblocks the exit, and the poll
+    /// loop in `kill` performs the `waitpid`. If that chain ever breaks, every
+    /// short-lived pane whose owner never read would leave a process behind, so
+    /// this asserts the pid is *gone* — `ESRCH`, not merely a zombie.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_an_undrained_pane_does_not_strand_the_exiting_child() {
+        use std::io::Write as _;
+
+        let (mut log, log_path) = process_test_log("undrained-pane-drop");
+        let mut pane = AhPane::new("undrained-drop".to_owned(), 80, 24);
+        pane.spawn_argv(
+            OsStr::new("printf"),
+            &[OsString::from("AH-PANE-NEVER-READ")],
+            None,
+            None,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "spawn undrained fixture: {error}; log={} ({} bytes)",
+                log_path.display(),
+                test_log_size(&log)
+            )
+        });
+        let child_pid = pane.child_pid().expect("spawned pane owns a child pid");
+
+        // The retained slave is parent-only. A copy inherited across some later
+        // `exec` would hold the PTY open in an unrelated process, so the pane
+        // could never observe EOF and `output_drain_complete` would never fire —
+        // the same reason the master is made close-on-exec.
+        let retained_raw = pane
+            .retained_slave_fd
+            .as_ref()
+            .expect("a spawned pane retains a parent-side slave reference")
+            .as_raw_fd();
+        // SAFETY: the pane owns `retained_raw` for the duration of this query.
+        let retained_flags = unsafe { libc::fcntl(retained_raw, libc::F_GETFD) };
+        writeln!(
+            log,
+            "retained_slave_fd={retained_raw}\nfd_flags={retained_flags:#x}"
+        )
+        .expect("write retained slave diagnostics");
+        assert!(
+            retained_flags >= 0 && retained_flags & libc::FD_CLOEXEC != 0,
+            "the retained PTY slave was inheritable across exec; log={} ({} bytes)",
+            log_path.display(),
+            test_log_size(&log)
+        );
+
+        // Long enough for the fixture to write and reach the tty's exit path,
+        // and deliberately without a single read or status poll — that is the
+        // state the retained slave creates and this test exists to escape.
+        std::thread::sleep(Duration::from_millis(250));
+        drop(pane);
+
+        // `kill` reaps synchronously, so the entry should already be gone; the
+        // bounded poll only keeps a slow machine from turning this into a flake.
+        let gone_deadline = Instant::now() + Duration::from_secs(5);
+        let mut kill_probe = signal::kill(child_pid, None);
+        while kill_probe.is_ok() && Instant::now() < gone_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            kill_probe = signal::kill(child_pid, None);
+        }
+        writeln!(log, "pid={child_pid}\nkill0={kill_probe:?}")
+            .expect("write undrained drop diagnostics");
+        let log_size = test_log_size(&log);
+        assert_eq!(
+            kill_probe,
+            Err(nix::errno::Errno::ESRCH),
+            "dropping an undrained pane left pid {child_pid} occupying a process \
+             slot; log={} ({log_size} bytes)",
             log_path.display()
         );
     }

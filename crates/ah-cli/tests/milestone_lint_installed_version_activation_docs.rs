@@ -3353,7 +3353,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             normal_terms: &["`/var/lib/agent-harbor/versions/<version>/`", "non-current"],
             final_terms: &["`/usr/bin/ah` launcher", "service metadata"],
             forced_terms: &[
-                "unmount AgentFS mounts",
+                "unmount AgentHarborFS mounts",
                 "purge Agent Harbor package/service files",
             ],
         },

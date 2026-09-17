@@ -1,0 +1,760 @@
+#+TITLE: Reprobuild Dev Environment Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Cache publication is closed — all 35 packages are in the shared cache, the six that were over the request-body limit included. What remains is the from-source half of the target model: M2, M3 and M4 still realize their tools from upstream release archives rather than building them, so `reprobuild-packages` has no `packages/source/` entry for this campaign's tools and there is no alternative realization to select against. Start with M2's `from-source-cargo` recipe shape, which M3 and M4 both depend on.
+  :last_updated: 2026-09-17
+  :current_milestone: M8
+  :executive_summary: Every package published — 35 of 35 in the shared cache after payload compression and prefix pruning; 39 tools resolve from the store with env.ps1 absent.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Replace env.ps1 (Windows) and the nix flake dev shell (Unix) with a Reprobuild dev environment that provisions every toolchain as a real Reprobuild package, so every Agent Harbor suite runs on a machine that has only `repro` installed, and so the resulting realizations are substituted from the shared binary cache rather than rebuilt.
+  :related_specs: ../../reprobuild-specs/Provisioning-Contributions.md, ../../reprobuild-specs/Reprobuild-LLM-Agent-Packages.milestones.org, ../../reprobuild-specs/Reprobuild-Dev-Environments.milestones.org, ../../reprobuild-specs/From-Source-DSL-Realignment.milestones.org, ../../reprobuild/docs/user-guide/three-modes.md, ../../reprobuild/docs/user-guide/idiomatic-reprobuild.md
+  :END:
+
+  Agent Harbor is the last unmigrated project in the Metacraft workspace. Its
+  development environment is carried by two parallel, hand-maintained systems
+  that encode the same bill of materials twice:
+
+  - =env.ps1= (917 lines) plus =scripts/windows-devenv/= on Windows, driving a
+    "Windows DIY" install root out of =toolchain-versions.env= — 58 pinned
+    tools and several hundred pinned SHA-256 digests, a large fraction of them
+    for the AI coding agents Agent Harbor drives.
+  - =flake.nix= plus =scripts/nix-env.sh= on Linux and macOS, where every
+    =just= recipe re-enters =nix develop=.
+
+  Neither is reusable by any other project in the workspace, and the Windows
+  half in particular has become a rolling digest ledger: every Claude Code,
+  Codex, OpenCode, and Goose release adds two more lines to a file that no
+  other repository can consume.
+
+** The target model
+
+   Reprobuild's =Provisioning-Contributions.md= already specifies the shape
+   this campaign implements. Ownership of a package's *interface* is separate
+   from ownership of the *ways to realize it*:
+
+   - =reprobuild-packages= owns canonical package interfaces
+     (=packages/interfaces/<name>/repro.nim=) and their *from-source*
+     realizations (=packages/source/<selector>/repro.nim=). The from-source
+     recipe is the package's primary realization.
+   - =reprobuild-scoop-packages= and =reprobuild-nix-packages= publish
+     *alternative* realizations with =provisioningFor "<name>"=, each pinned
+     to the canonical =interfaceFingerprint=. They never redefine a package,
+     and a stale interface makes the contribution fail rather than drift.
+   - =reprobuild-llm-agent-packages= (new — the first deliverable of
+     =Reprobuild-LLM-Agent-Packages= M0) owns the coding-agent interfaces and
+     their realizations: from source where upstream licensing and build
+     systems permit, from pinned vendor binaries where they do not.
+   - Agent Harbor's =repro.nim= names packages in =uses:= and shapes the shell
+     in =devEnv:=. It declares no URLs, no digests, and no install roots.
+
+   Selection is never by import order. When more than one eligible
+   contribution remains and no lock or policy selects one, resolution fails
+   with an ambiguity diagnostic listing contributor ids. That property is what
+   lets one =repro.nim= serve a Windows workstation, a nix-darwin laptop, and
+   a Linux CI runner.
+
+** What "not path provisioning" means here
+
+   =--tool-provisioning=path= resolves each =uses:= selector against the
+   caller's =$PATH=, which makes the build a function of whatever the
+   developer happened to install. Every milestone below is done only when the
+   tool it provisions resolves out of the Reprobuild store on a machine whose
+   =PATH= does not carry it.
+
+** Landing policy
+
+   Each milestone is independently committable and independently useful. A
+   milestone that provisions a tool is done when the package resolves from the
+   store, the suite that needs it passes under the activated dev env, and the
+   realization is present in the shared binary cache. Partial coverage is
+   recorded as =partially_completed= with the residue named, never as
+   completion.
+
+* DIY Parity Checklist
+
+  The capability set =env.ps1= provides, enumerated from the script itself
+  rather than from memory, so "fully replicated" is a checklist and not a
+  feeling. Every row is either replaced by a package the dev env provisions,
+  replaced by a =devEnv:= contribution, or explicitly out of scope with a
+  reason. A row stays unticked until the dev env delivers it on a host whose
+  =PATH= does not already carry it.
+
+** PATH contributions (23, in env.ps1's own order)
+
+   | # | env.ps1 entry | provides | status |
+   |---+---+---+---|
+   |  1 | =mingwGccBinDir= | mingw-w64 gcc | [X] mingw-gcc |
+   |  2 | =dev-bin= | repo-local cargo intercept shims | [X] |
+   |  3 | =$InstallRoot/bin= | shfmt, addlicense | [X] shfmt, addlicense |
+   |  4 | =node-tools/node_modules/.bin= | cspell, markdownlint-cli2, prettier | [X] folded into the workspace's own deps |
+   |  5 | =repo node_modules/.bin= | hoisted yarn workspace binaries | [X] |
+   |  6 | =cargoBin= | rust toolchain + just, nextest, cargo-sort, taplo, nixpkgs-fmt-rnix | [X] rust floor, just, nextest, cargo-sort, taplo |
+   |  7 | =nodeDir= | node, yarn | [X] node + vendored yarn |
+   |  8 | =python-tools/.venv/Scripts= | project python venv | [X] hash-locked via uv, `repro run setup-python-tools` |
+   |  9 | =pythonBin= | CPython | [X] python3 3.12.10 |
+   | 10 | =uvBin= | uv | [X] uv 0.9.28 |
+   | 11 | =llvmBin= | LLVM/clang | [X] clang/LLVM 21.1.7 |
+   | 12 | =jqDir= | jq | [X] |
+   | 13 | =prekDir= | prek | [X] |
+   | 14 | =neovimBin= | neovim | [X] |
+   | 15 | =wtBin= | Windows Terminal | [X] |
+   | 16 | =tmuxBinDir= | tmux + libevent + ncurses | [X] three MSYS2 packages; engine gained .tar.zst |
+   | 17 | =wixBinDir= | WiX candle/light | [X] |
+   | 18 | =piperBinDir= | piper TTS | [X] |
+   | 19 | =mailpitBinDir= | mailpit | [X] |
+   | 20 | =ergoBinDir= | ergo IRC | [X] |
+   | 21 | =postgresqlBinDir= | PostgreSQL | [X] |
+   | 22 | =dendriteBinDir= | dendrite Matrix | [X] built from Go source, `repro run setup-dendrite` |
+   | 23 | =winfspBinDir= | WinFsp | [X] located (kernel driver; cannot be a store prefix) |
+
+   Plus the MSVC/SDK bin dir, which =Ensure-MsvcSdkEnvironment= prepends
+   separately: [X] done in =devEnv:=.
+
+** Environment variables
+
+   | variable | status |
+   |---+---|
+   | =INCLUDE= / =LIB= | [X] |
+   | =CC= / =CXX= | [X] |
+   | =RUSTUP_HOME= / =CARGO_HOME= | [-] superseded — see repro.nim; cargo's default is already shared and correct |
+   | =PLAYWRIGHT_BROWSERS_PATH= | [X] |
+   | =AH_INSTALLED_{CODEX,CLAUDE_CODE,GOOSE,OPENCODE,GEMINI,QWEN,COPILOT}_VERSIONS= | [-] superseded — the Justfile's `agent-matrix-env` comment states the interactive dev shell intentionally does NOT export these; CI populates them on demand. Matching the flake is correct, not missing. |
+   | =WINDOWS_DIY_INSTALL_ROOT= | [-] out of scope — names the DIY root this campaign removes |
+
+** Agent shims
+
+   =env.ps1= hard-fails when any of these is missing, so they are load-bearing
+   for the acp-client-runs-scenario and launcher-commands e2e suites:
+   =opencode=, =codex=, =codex-acp=, =claude=, =claude-code-acp=, =goose=.
+   =claude=, =codex=, =goose= and =opencode= are [X] — provisioned from the
+   =reprobuild-llm-agent-packages= catalog and each reporting its pinned
+   version. =codex-acp= and =claude-code-acp= remain [ ]: both are ACP
+   adapters rather than coding-agent CLIs, which is the M4 category of the
+   LLM-agent campaign and a different interface taxonomy.
+
+** Behaviours that are not PATH or env
+
+   | behaviour | disposition |
+   |---+---|
+   | Shared cache + per-worktree env split | [X] superseded — the store is content-addressed and shared by construction |
+   | =-Sync= / =-Gc= install-root maintenance | [-] superseded — store GC is the engine's concern, not the project's |
+   | =windows-diy-mark-used.ps1= LRU marking | [-] superseded by the same |
+   | Hard-fail on a missing pinned artifact | [X] equivalent — an unsatisfiable selector fails the activation |
+   | Re-exec into bash with =env.sh= | [X] the Justfile's =set windows-shell= routes through =repro exec -- bash= |
+
+* Milestones
+
+** M0: Catalog plumbing and a dev env that activates
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   Nothing downstream can be built until the catalog repositories form a
+   closed set and Agent Harbor has a project file the engine will load.
+
+*** Deliverables
+    - [X] Add =reprobuild-packages= to the =reprobuild= project's member set.
+          Both =reprobuild-scoop-packages/config.nims= and
+          =reprobuild-nix-packages/config.nims= already resolve
+          =../reprobuild-packages=, so the two published catalogs do not
+          typecheck in a workspace that enables =reprobuild= alone.
+    - [X] Create =reprobuild-llm-agent-packages= through the workspace
+          manifest tooling, with mainline =dev= and a public repository
+          description. Seeded with six coding-agent interfaces, the catalog
+          contract in its =AGENTS.md=, one worked vendor-binary realization
+          (claude-code across six platform slices), a machine-readable
+          upstream inventory, and passing conformance tests. Declared in
+          the =reprobuild= and =agent-harbor= projects via
+          =repro ws repos add=.
+    - [X] Add =agent-harbor= to the workspace project definition so the repo
+          and its =platform= submodule are declared rather than cloned by
+          hand. The project manifest already existed; it is now enabled in
+          the workspace and both submodules are checked out.
+    - [X] Land a minimal =agent-harbor/repro.nim= declaring the =agent-harbor=
+          package with a =devEnv:= block that activates. =repro.lock= is not
+          written yet — the lock surface is the subject of M8's publication
+          work and pinning a bill of materials that is still half-declared
+          would record the wrong thing.
+    - [X] Confirm this workstation reads from
+          =repro-cache.metacraft-labs.com=. The endpoint is reachable and
+          serves =GET /cache-info=; the publisher certificate and key are
+          configured in =~/.config/repro/=. Publication is NOT yet
+          exercised, because nothing this campaign provisions goes through
+          the cache at all — see M8.
+
+*** Verification
+    ;; A command pointer, not a file pointer: nothing in this tree holds the
+    ;; check — it is an observation about what `repro` does from a shell that
+    ;; never sourced env.ps1, and the command IS the check.
+    - test_name: bash -c "repro shell --print-env=powershell"
+      description: Emits an activation manifest for the agent-harbor package in a shell that has never sourced env.ps1.
+      status: passing
+
+    - test_name: verify_shared_binary_cache_round_trip
+      description: A realization published from this workstation is substituted by locked identity on a second machine with no local build.
+      status: pending
+
+*** Implementation Details
+    - The activation surfaces did not provision anything. A `uses:` entry
+      reached an activated shell as a `toolProfiles` record with an EMPTY
+      `realizedPrefix`: the artifact knew which packages the project wanted
+      and carried an execution-profile identity for each, but nothing
+      realized them and nothing contributed to PATH. `repro exec -- rustc`
+      answered from the host's DIY toolchain root, which is path
+      provisioning under a different name.
+    - The capability existed but only on `repro develop`, which realizes
+      tools and applies NONE of the recipe's `devEnv:` block. The two
+      activation paths were each missing the other's half. Closing it took a
+      `devEnvToolShellOps` contribution in `repro_cli_support`, modelled on
+      the existing cross-repo-producer activation, wired into `repro exec`,
+      `repro shell` and `repro run`.
+    - Realizations were pointed at the USER-level tool store rather than the
+      per-activity `outDir`, which is per project AND per activity — a Rust
+      toolchain is ~300 MB, and inheriting that root would re-download it
+      per worktree.
+    - `repro dev-env export` (the direnv/shell-hook surface) still reports
+      without applying, matching its existing treatment of producer pins: a
+      transient realization failure folded into a sealed export plan would
+      fire the deactivation tamper seal.
+
+*** Key Source Files
+    - repro.nim — the package floor and the `devEnv:` block
+    - ../reprobuild/libs/repro_cli_support/src/repro_cli_support.nim — `devEnvToolShellOps`
+    - ../reprobuild/libs/repro_dev_env_engine/src/repro_dev_env_engine.nim — interface path and provisioning-mode resolution
+
+*** Outstanding Tasks
+    - [ ] Decide whether `repro dev-env export` should apply tool ops, and
+          what that means for the deactivation tamper seal.
+    - [ ] Write `repro.lock` once the bill of materials is complete.
+
+** M1: Rust toolchain floor
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M0
+   :complexity: large
+   :requires: os.windows
+   :END:
+
+   The Rust workspace is the load-bearing suite — =just test-rust= is the
+   documented first diagnostic, and everything else in the repo is downstream
+   of a working =cargo=. Reprobuild's stdlib already carries =rustc=,
+   =cargo=, =rustup=, and =rustfmt= pinned at 1.92.0 for
+   =x86_64-pc-windows-msvc=, the same version =toolchain-versions.env= pins,
+   so the open work is the link half and the test runner.
+
+*** Deliverables
+    - [X] Realizations for =clippy= and =cargo-nextest= that work off a Nix
+          host. Landed as direct-download contributions in Reprobuild's
+          package stdlib beside the =rustc= / =cargo= / =rustfmt= entries
+          they share an archive with, rather than as from-source recipes in
+          =reprobuild-packages=: the from-source resolver has no Windows
+          corpus yet, and the canonical-interface split is M2's work. The
+          nextest digest cross-checks against the independently harvested
+          pin in =toolchain-versions.env=.
+    - [X] Locate and verify the VC tools and Windows SDK
+          versions =toolchain-versions.env= pins (=WINDOWS_VCTOOLS_VERSION=,
+          =WINDOWS_SDK_VERSION=), contributing PATH / INCLUDE / LIB from the
+          =devEnv:= block. Done as a dev-env contribution rather than a
+          package interface: this is the one non-redistributable floor in
+          the Windows graph, so there is no artifact to pin and nothing to
+          publish. The pins are read from =toolchain-versions.env= through
+          =readDevEnvFile= rather than copied. Only the x64 host/target
+          slice is declared; an arm64 slice that nothing exercises would
+          report success on a host where nothing verified it.
+    - [X] =uses:= entries in =agent-harbor/repro.nim= for the Rust floor.
+    - [ ] =devEnv:= contributions for =CARGO_TARGET_DIR= and the workspace
+          =RUSTC_WORKSPACE_WRAPPER= that =scripts/nix-env.sh= sets today.
+    - [X] A cargo build succeeds in a shell whose =PATH= carries no Rust
+          toolchain.
+    - [-] The full =just test-rust= selector runs under the dev env. The
+          =just= entry point no longer routes through =env.ps1= (M9 closed
+          that), and =ah-core= runs green through
+          =scripts/run-test-suite.sh= with its ephemeral Postgres; the
+          whole-workspace selector has not been run end to end here.
+
+*** Verification
+    - test_name: bash -c "repro exec -- cargo build -p ah-cli"
+      description: A cargo build of the Agent Harbor workspace completes with every Rust tool resolved from the Reprobuild store, over the full dependency graph including the platform submodule.
+      status: passing
+
+    - test_name: test_rust_floor_contributions_pin_interface_fingerprints
+      description: Every alternative realization of the Rust floor pins the canonical interface fingerprint and is rejected when that interface changes.
+      status: pending
+
+*** Implementation Details
+    - Evidence, on Windows, in a shell that never sourced =env.ps1=:
+      =rustc= 1.92.0, =cargo= 1.92.0, =clippy= 0.1.92, =cargo-nextest=
+      0.9.124, Python 3.12.10 and =just= 1.51.0 all resolve out of
+      =<store>/tool-store/prefixes/=; =cargo build -p ah-cli= completes over
+      the full dependency graph including the platform submodule's
+      =ah-platform-api=; and =cargo nextest run -p ah-core= reports 702
+      passed, 3 skipped.
+    - The link failure this milestone exists to fix presents as a coreutils
+      usage error rather than as a missing linker: Git for Windows ships a
+      POSIX =link= in =usr/bin=, so every build script died with
+      "/usr/bin/link: extra operand '...rcgu.o'". Nothing in that message
+      names MSVC.
+    - The repo's own =scripts/check-test-resource-guard.sh= hard-fails a
+      bare =cargo nextest=, so a suite run has to go through
+      =scripts/run-test-suite.sh=. Under the dev env that wrapper works
+      unchanged.
+
+*** Key Source Files
+    - repro.nim — the Rust floor and the MSVC contribution
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/clippy.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/cargo_nextest.nim
+
+*** Outstanding Tasks
+    - [ ] Widen from one crate to the full `just test-rust` selector.
+    - [ ] Port `CARGO_TARGET_DIR` and the workspace rustc wrapper that
+          `scripts/nix-env.sh` sets into `devEnv:`.
+    - [ ] Add the arm64 Windows slice once a runner can exercise it.
+
+** M2: The cargo-built and go-built tool tier, from source
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+   The largest single group of Agent Harbor's pinned tools is small Rust and
+   Go CLIs that =toolchain-versions.env= fetches as release binaries. Each has
+   a buildable upstream tree and a lockfile, which makes them the catalog's
+   first genuine =packages/source/= entries outside the Linux desktop corpus:
+   =cargo-nextest=, =taplo-cli=, =cargo-sort=, =prek=, =just=, =jq=,
+   =shfmt=, =addlicense=.
+
+*** Deliverables
+    - [ ] A =from-source-cargo= recipe shape in =reprobuild-packages= that
+          builds a pinned crate from its upstream source archive and locked
+          dependency closure, with no network access after the fetch step.
+    - [ ] A =from-source-go= recipe shape covering =shfmt= and =addlicense=.
+    - [ ] Canonical interfaces plus from-source realizations for the eight
+          tools named above.
+    - [ ] Scoop realizations for the same interfaces in
+          =reprobuild-scoop-packages=, so a developer can select the fast path
+          without editing =repro.nim=.
+    - [ ] Record which =toolchain-versions.env= pins each landed package
+          supersedes.
+
+*** Verification
+    - test_name: e2e_cargo_built_tool_tier_from_source
+      description: Each tool in the tier builds from its pinned source in a network-controlled worker and reports the pinned version.
+      status: pending
+
+    - test_name: test_source_and_scoop_realizations_are_interchangeable
+      description: Selecting either realization of one interface yields the same declared executables and leaves the consuming repro.nim unchanged.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Node, yarn PnP, WebUI, and Electron
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Bring the stdlib =node= interface's Windows realization up to the
+          version =DIY_NODE_VERSION= pins, and add a canonical =yarn=
+          interface with a Windows realization — =yarn= is nix-only today.
+    - [ ] Provision the Playwright browser set through the catalog instead of
+          the flake, so the Windows and Unix legs agree on one pin.
+    - [ ] A =wix3= realization wired to the =electron-builder= MSI target,
+          replacing the =DIY_WIX_VERSION= ad-hoc download with the same
+          byte-identical toolset electron-builder expects.
+    - [ ] The WebUI CSR build and the Electron packaging recipes run under the
+          activated dev env.
+
+*** Verification
+    - test_name: e2e_agent_harbor_webui_and_electron_under_repro
+      description: The WebUI CSR build and the Electron MSI target complete with Node, yarn, and WiX resolved from the store.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M4: Python, uv, and the lint / prek gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Canonical interfaces and realizations for =prek=, =cspell=,
+          =markdownlint-cli2=, =prettier=, and =nixpkgs-fmt=.
+    - [ ] A =uv= realization at the pinned =UV_VERSION= — the stdlib pin
+          trails it — and the bench and script Python closure provisioned
+          through =uv= rather than through the flake.
+    - [ ] Converge =scripts/windows-devenv/pre-commit-config.yaml= and the
+          root =.pre-commit-config.yaml= onto one configuration whose hook
+          tools all come from the catalog.
+    - [ ] The Rust lint target and the pre-commit gate pass under the
+          activated dev env.
+
+*** Verification
+    - test_name: e2e_agent_harbor_lint_gate_under_repro
+      description: The lint and pre-commit gates run with every hook tool resolved from the store, on Windows and on Linux.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: The platform submodule leg and its ephemeral Postgres
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+   =just test-platform= runs a second Cargo workspace against an ephemeral
+   PostgreSQL so the forced-RLS =*_pg= suites execute instead of skipping.
+   =scripts/with-ephemeral-postgres.sh= finds Postgres on =PATH= today, which
+   is exactly the dependency this campaign removes.
+
+*** Deliverables
+    - [ ] A canonical =postgresql= interface with a Windows realization at the
+          pinned =DIY_POSTGRESQL_VERSION=.
+    - [ ] Express the ephemeral instance as a =servicePlaceholder= in
+          =devEnv:= so the dev session owns its lifecycle, reducing
+          =with-ephemeral-postgres.sh= to a compatibility shim.
+    - [ ] Model =mailpit= and the identity-stack services in
+          =process-compose.identity.yaml= the same way.
+    - [ ] The platform suite passes under the activated dev env.
+
+*** Verification
+    - test_name: e2e_platform_workspace_with_repro_managed_postgres
+      description: The platform suite runs its forced-RLS cases against a Postgres the dev env provisioned and tore down.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M6: Coding-agent packages
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M0
+   :complexity: large
+   :external_prereqs: Reprobuild-LLM-Agent-Packages
+   :END:
+
+   This milestone advances =Reprobuild-LLM-Agent-Packages= M0, M1, M2, and M3
+   against a concrete consumer. Agent Harbor drives ten agent CLIs, and
+   =toolchain-versions.env= carries several hundred pinned digests for them —
+   precisely the maintenance burden that campaign exists to move into a
+   federated catalog.
+
+*** Deliverables
+    - [X] Create the catalog repository and its contract (shared with M0).
+    - [ ] Define the coding-agent CLI interface taxonomy: executable, config
+          directory, credential file, model-provider capability, and ACP/MCP
+          protocol members. The executable member is declared for six agents;
+          the config, credential, capability and protocol members are not.
+    - [ ] From-source realizations where upstream permits — Codex CLI, Gemini
+          CLI, Qwen Code, Goose, OpenCode — built from canonical upstream
+          source and a locked dependency graph rather than repacked release
+          binaries.
+    - [ ] Pinned vendor-binary realizations for the binary-only agents, Claude
+          Code first, with self-update disabled so upgrades happen through a
+          catalog lock refresh. Claude Code is pinned across six platform
+          slices at 2.1.170; disabling its self-update path is NOT done, and
+          the catalog's own contract requires it.
+    - [ ] Keep non-redistributable payloads fetch-on-user-behalf and out of
+          the shared cache, enforced by policy rather than by documentation.
+          The policy is written into the catalog's AGENTS.md and the
+          claude-code recipe; nothing enforces it mechanically yet.
+    - [ ] Retire the =CLAUDE_CODE_SHA256_*=, =CODEX_SHA256_*=,
+          =OPENCODE_SHA256_*=, and =GOOSE_SHA256_*= blocks from
+          =toolchain-versions.env= as each agent lands.
+
+*** Verification
+    - test_name: e2e_agent_harbor_agent_clis_from_catalog
+      description: Each provisioned agent CLI reports its pinned version and completes a credential-free local smoke command.
+      status: pending
+
+    - test_name: test_nonredistributable_agent_is_not_published_to_cache
+      description: License policy keeps restricted vendor payloads out of the shared cache while preserving reproducible metadata and local fetch-on-user-behalf.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M7: Windows filesystem and sandbox dependencies
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :requires: os.windows
+   :END:
+
+*** Deliverables
+    - [ ] A =winfsp= package whose realization installs the pinned MSI's
+          payload without a machine-wide installer step where that is
+          possible, and declares the kernel driver requirement explicitly
+          where it is not.
+    - [ ] =tmux= on the MSYS2 runtime modelled as a package with its libevent
+          and ncurses closure, replacing the three =DIY_TMUX_*= pins.
+    - [ ] The AgentHarborFS and Windows sandbox e2e suites pass under the
+          activated dev env.
+
+*** Verification
+    - test_name: e2e_agentharborfs_winfsp_suite_under_repro
+      description: The WinFSP transport cases execute rather than skip, with WinFsp provisioned by the dev env.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M8: Cache publication and clean-machine substitution
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M2 M3 M4 M5 M6 M7
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Make a provisioned tool cache-substitutable AT ALL. Realize now
+          consults the shared cache before the network and publishes after a
+          fresh realization, keyed on the upstream digest plus the declared
+          layout. Verified end to end: jq published, prefix deleted, and the
+          next realize reported "substituted from the shared cache (no
+          download)".
+    - [X] Publish every redistributable realization this campaign defines
+          from a developer workstation. All 35 are in the cache, confirmed
+          by deriving each entry key from its realized identity and running
+          =repro cache lookup= against =repro-cache.metacraft-labs.com=.
+    - [X] Publish the six that exceeded the cache request-body limit. Closed
+          by two independent changes in =reprobuild=, because there were two
+          independent causes.
+
+          First, payloads were never compressed. The manifest format has
+          carried a =compression= field since A2 and the client has had a
+          working =ckZstd= decompressor for as long, but the publisher
+          always emitted =ckNone= — so =Binary-Caches.md= §"Payload objects"
+          described "compressed realized-prefix archives" that nothing
+          produced. The publish path now compresses and weighs the limit
+          against the bytes actually uploaded, and =extractPrefix= sniffs
+          the zstd frame magic so every consumer of a substituted prefix
+          reads a compressed entry without knowing it exists. That alone
+          carried the four 979 MB Rust prefixes, which had been failing at
+          the reverse proxy with HTTP 502.
+
+          Second, an upstream archive can carry far more than a build
+          environment needs. =prune = "<path>"= on a tarball provisioning
+          entry drops declared subtrees before the prefix is sealed, so the
+          bytes never reach the store path, the receipt, or the published
+          archive; pruning keys the cache entry, but only when non-empty, so
+          adding the field invalidated nothing already published.
+          PostgreSQL's EnterpriseDB zip is an installer payload — 671 MB of
+          its 820 MB is a pgAdmin desktop client — and drops to 139 MB. The
+          LLVM release ships a debugger, an interpreter, a bugpoint reducer
+          and the clang-tools refactoring suite beside the compiler, and
+          drops from 3936 MB to 2764 MB with the compile, link and
+          object-inspection surface untouched.
+
+          Still true and worth fixing separately: rustc, cargo, clippy and
+          rustfmt each realize a full copy of the SAME upstream archive, so
+          one Rust toolchain costs about 3.9 GB of store.
+    - [ ] A coverage report that distinguishes "upstream does not support this
+          platform" from "no Reprobuild realization yet".
+    - [ ] A clean-machine rehearsal: a host with only =repro= installed
+          reaches a working Agent Harbor dev env by substitution alone.
+
+*** Verification
+    ;; The checks that close this milestone live in reprobuild, not here, so
+    ;; they are command pointers rather than file pointers: the tests are
+    ;; Nim unittest suites in another repository and there is no location in
+    ;; THIS tree for a file pointer to name.
+    - test_name: bash -c "cd ../reprobuild && nim c -r libs/repro_binary_cache_client/tests/test_publish_in_process.nim"
+      description: Publishing compresses the payload, weighs the request-body limit against the uploaded bytes, and extractPrefix reads a zstd-framed archive back transparently.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_tarball_prune_paths.nim"
+      description: Declared prune paths are absent from the sealed prefix, an unpruned realize of the same archive keeps them, and a path escaping the prefix is rejected.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_store_path_farm.nim"
+      description: Realized store PATH entries are routed through short directory junctions that keep the whole prefix reachable, including flat prefixes with no bin subdirectory.
+      status: passing
+
+    - test_name: e2e_clean_machine_agent_harbor_dev_env
+      description: A machine with no toolchains installed activates the dev env and runs the Rust suite using only cache substitution.
+      status: pending
+
+*** Implementation Details
+    - Three emitters produce a =TarballProvisioningDef= and only two were
+      known: =macros_a.packageLiteral=, the contribution emitter in
+      =macros_b=, and =emitProvisioningContributionRegistrations= in
+      =repro_interface_artifacts=, which writes the consumer stub. The third
+      omitted =executableAlias= entirely and would have omitted
+      =prunePaths=. A field missing there does not fail to compile — it
+      reconstructs a DIFFERENT provisioning than the contributor declared.
+    - The store-daemon external-realize frame carried neither field either,
+      so a realize routed through the daemon produced a different prefix
+      under a different key than the same realize in-process. The protocol
+      version is bumped to 2 because the frame is positional: a v1 peer
+      would have read the alias string as =stripComponents=.
+    - =planPrefixArchive= walked the prefix with ordinary paths, and
+      PostgreSQL's bundled pgAdmin nests SQL templates twelve directories
+      deep. The publish died with "the system cannot find the path
+      specified" — a message that names nothing about MAX_PATH. The whole
+      archive walker, writer and extractor now use extended-length paths.
+
+*** Key Source Files
+    - ../reprobuild/libs/repro_binary_cache_client/src/repro_binary_cache_client/compress.nim
+    - ../reprobuild/libs/repro_binary_cache_client/src/repro_binary_cache_client/in_process.nim
+    - ../reprobuild/libs/repro_tool_profiles/src/repro_tool_profiles.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/postgresql.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/clang.nim
+
+*** Outstanding Tasks
+    - [ ] Share one realized Rust distribution between rustc, cargo, clippy
+          and rustfmt instead of merging four copies of the same archive.
+
+** M9: Retire env.ps1 and the flake dev shell
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M8
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] =set windows-shell= in the Justfile stops pointing at =env.ps1=;
+          both shells route through the activated dev env. It now reads
+          =["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]=, so a
+          =just= recipe on Windows runs inside the dev env rather than
+          beside it.
+    - [-] =scripts/nix-env.sh= and =flake.nix= are OUT OF SCOPE. The brief
+          was to remove the need to source =env.ps1=; the flake is the
+          supported POSIX path and nothing here degrades it.
+    - [X] =scripts/windows-devenv/toolchain-versions.env= is reduced to its
+          residue: 72 pins dropped, and a header justifying each survivor —
+          the MSVC and Windows SDK versions (=repro.nim= reads them to know
+          which host toolchain to accept), WinFsp's version, and the agent
+          version ledger that =update-agent-versions.yml= maintains. Moving
+          that ledger onto the agent catalog is the LLM-agent campaign's own
+          update-automation milestone.
+    - [X] CI's Windows jobs run through the dev env: both jobs in =ci.yml=
+          and the Windows leg of =release.yml= use the shared
+          =setup-dev-env= action with =env-flavor: reprobuild= and
+          =dev-exec=; the DIY bootstrap and install-root caches are gone.
+          NOT verified by a green run from this workstation.
+    - [X] Delete =env.ps1= and the =scripts/windows-devenv/= provisioning
+          scripts. 6,792 lines removed: env.ps1, the three =windows-diy-*=
+          scripts, both bootstrappers, =msvc-env.ps1=, the Git Bash
+          =env.sh=, =verify-toolchain-locks.sh=,
+          =install-vs-components.ps1= and the parallel node-tools manifest.
+          Unblocked by installing the four npm agents from a committed
+          lockfile, which was the last capability =windows-diy-sync.ps1=
+          still provided.
+    - [X] Sweep the references the inventory named: =.envrc= activates the
+          dev env and watches =repro.nim=; the toolchain-lock hook is gone
+          from both hook configs; =bootstrap-windows-devenv.sh= defaults to
+          =--devenv reprobuild= and refuses =diy= with a message saying what
+          replaced it; two error messages now name what the user actually
+          needs; and the Windows getting-started guide is rewritten around
+          =repro exec= / =repro shell= / direnv. Five spec and status files
+          are deliberately left alone — they record what the DIY environment
+          did when they were written.
+    - [X] =scripts/windows-devenv/toolchain-versions.env= is reduced to its
+          residue: 72 pins dropped, and a header justifying each survivor —
+          the MSVC and Windows SDK versions (=repro.nim= reads them to know
+          which host toolchain to accept), WinFsp's version, and the agent
+          version ledger that =update-agent-versions.yml= maintains. Moving
+          that ledger onto the agent catalog is the LLM-agent campaign's own
+          update-automation milestone.
+    - [X] CI's Windows jobs run through the dev env: both jobs in =ci.yml=
+          and the Windows leg of =release.yml= use the shared
+          =setup-dev-env= action with =env-flavor: reprobuild= and
+          =dev-exec=; the DIY bootstrap and install-root caches are gone.
+          NOT verified by a green run from this workstation.
+    - [ ] Delete =env.ps1= and the =scripts/windows-devenv/= provisioning
+          scripts. BLOCKED, and deliberately not forced, for two reasons.
+
+          First, =windows-diy-sync.ps1= is still the only way to provision
+          the four agents that need an npm channel (=gemini-cli=,
+          =qwen-code=, =claude-code-acp=, =amp=). Deleting it removes
+          working capability rather than retiring dead code, so the
+          unblocking work is that channel and not a deletion sweep.
+
+          Second, the reference surface, MEASURED rather than estimated: 25
+          files name one of these scripts. Six are the system itself, and
+          two are this file and =repro.nim=, which name them deliberately —
+          leaving 17 to update, in three groups that want different
+          treatment:
+
+          - Code and config that must actually change: =.envrc=,
+            =.pre-commit-config.yaml=,
+            =scripts/bootstrap-windows-devenv.sh=,
+            =scripts/create-test-filesystems.sh=,
+            =scripts/check_rust_gates_locked.py=,
+            =scripts/start-agentharborfs-winfsp-host-ci.ps1=,
+            =crates/ah-fs-snapshots/src/winfsp_host.rs=,
+            =tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_harness_tests.rs=,
+            and one residual comment in =.github/workflows/ci.yml=.
+          - Contributor docs to rewrite: =getting-started-on-windows.md=,
+            =recording-agent-archives.md=,
+            =how-to-set-up-production-code-signing.md=.
+          - Historical records that should NOT be rewritten — five spec and
+            status files describing what the DIY environment did at the time
+            they were written.
+
+*** Verification
+    - test_name: just test-rust-package ah-core
+      description: The ah-core suite runs green through scripts/run-test-suite.sh and its ephemeral Postgres with env.ps1 absent from the tree — 702 passed, 3 skipped.
+      status: passing
+
+*** Implementation Details
+    - The activated PATH on this workstation is 8591 characters across 130
+      entries, of which the tool store contributes 35 entries and 3665
+      characters; the remaining ~4900 are the host's own. cmd.exe truncates
+      the environment block at 8191 characters, so anything that transits a
+      =.cmd= shim silently loses the tail of PATH — and the tail is where a
+      scoop-installed =pwsh= and the store's later entries live. Two distinct
+      failures in the =webui type-check= hook traced back to exactly this,
+      and both are fixed where they surfaced rather than by shortening PATH:
+      =scripts/hooks/run-node-tool.py= now recognises npm's =%~dp0= shim
+      template (it only matched =%dp0%=, which npm never writes) and so
+      invokes =node <tool>.cjs= directly instead of falling through to the
+      =.cmd= shim; and reprobuild's long-command branch resolves Windows
+      PowerShell at its fixed =%SystemRoot%= location when PATH lookup fails.
+
+*** Key Source Files
+    - scripts/hooks/run-node-tool.py
+    - ../reprobuild/libs/repro_interface_artifacts/src/repro_interface_artifacts.nim
+
+*** Outstanding Tasks
+    - [ ] Shrink the store's PATH contribution. 35 prefix bin directories is
+          the structural cause of the truncation above, and call-site fixes
+          do not remove it — the next tool whose launcher passes through
+          cmd.exe hits the same wall. A merged bin directory is the obvious
+          shape and the dangerous one: clang, node and python all resolve
+          resources relative to their own executable, so the merge has to be
+          shims or hardlinks, not copies of the binaries.

@@ -384,7 +384,7 @@ request was actually launched, not to block on it."
     (or (alist-get 'items json) (alist-get "items" json nil nil #'equal))))
 
 (defun agent-harbor-rest-list-branches-raw (&optional session-id base-url)
-  "Return raw daemon AgentFS branches for optional SESSION-ID from BASE-URL."
+  "Return raw daemon AgentHarborFS branches for optional SESSION-ID from BASE-URL."
   (let* ((url (concat (agent-harbor-rest-api-base-url
                        (agent-harbor-rest--base-url base-url))
                       "/branches"))
@@ -400,27 +400,27 @@ request was actually launched, not to block on it."
       branches)))
 
 (defun agent-harbor-rest-get-branch-raw (branch-id &optional base-url)
-  "Return raw daemon AgentFS branch metadata for BRANCH-ID from BASE-URL."
+  "Return raw daemon AgentHarborFS branch metadata for BRANCH-ID from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
                      "/branches/" (url-hexify-string branch-id))))
     (agent-harbor-rest-get-json url)))
 
 (defun agent-harbor-rest-get-snapshot-raw (snapshot-id &optional base-url)
-  "Return raw daemon AgentFS snapshot metadata for SNAPSHOT-ID from BASE-URL."
+  "Return raw daemon AgentHarborFS snapshot metadata for SNAPSHOT-ID from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
                      "/snapshots/" (url-hexify-string snapshot-id))))
     (agent-harbor-rest-get-json url)))
 
-(defun agent-harbor-rest-create-agentfs-import (source-url &optional token base-url materialization-mode)
-  "Import AgentFS SOURCE-URL through daemon BASE-URL.
+(defun agent-harbor-rest-create-agentharborfs-import (source-url &optional token base-url materialization-mode)
+  "Import AgentHarborFS SOURCE-URL through daemon BASE-URL.
 
 TOKEN carries an optional share bearer token.  MATERIALIZATION-MODE is optional;
 omitting it preserves the daemon's default lazy import behavior."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
-                     "/agentfs/imports"))
+                     "/agentharborfs/imports"))
         (payload `((url . ,source-url))))
     (when token
       (setq payload (append payload `((token . ,token)))))
@@ -428,11 +428,11 @@ omitting it preserves the daemon's default lazy import behavior."
       (setq payload (append payload `((materializationMode . ,materialization-mode)))))
     (agent-harbor-rest-json-request "POST" url payload)))
 
-(defun agent-harbor-rest-create-agentfs-share (identifier scope ttl &optional base-url)
-  "Create a public AgentFS share URL for IDENTIFIER with SCOPE and TTL."
+(defun agent-harbor-rest-create-agentharborfs-share (identifier scope ttl &optional base-url)
+  "Create a public AgentHarborFS share URL for IDENTIFIER with SCOPE and TTL."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
-                     "/agentfs/share")))
+                     "/agentharborfs/share")))
     (agent-harbor-rest-json-request
      "POST"
      url
@@ -441,10 +441,10 @@ omitting it preserves the daemon's default lazy import behavior."
        (ttl . ,ttl)))))
 
 (defun agent-harbor-rest-branch-status-raw (branch-id &optional base-url)
-  "Return AgentFS branch status for BRANCH-ID from BASE-URL."
+  "Return AgentHarborFS branch status for BRANCH-ID from BASE-URL."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
-                     "/agentfs/branches/" (url-hexify-string branch-id) "/status")))
+                     "/agentharborfs/branches/" (url-hexify-string branch-id) "/status")))
     (agent-harbor-rest-get-json url)))
 
 (defun agent-harbor-rest-session-history (session-id &optional base-url)
@@ -491,9 +491,9 @@ omitting it preserves the daemon's default lazy import behavior."
                      "/files/" (url-hexify-string path))))
     (agent-harbor-rest-bytes-request "GET" url)))
 
-(defun agent-harbor-rest-agentfs-branch-manifest
+(defun agent-harbor-rest-agentharborfs-branch-manifest
     (branch-id &optional prefix cursor limit token base-url)
-  "Return AgentFS manifest JSON for BRANCH-ID.
+  "Return AgentHarborFS manifest JSON for BRANCH-ID.
 Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
   (let* ((pairs (delq nil
                       (list (and prefix `("prefix" . ,prefix))
@@ -502,15 +502,15 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
                             (and token `("token" . ,token)))))
          (url (concat (agent-harbor-rest-api-base-url
                        (agent-harbor-rest--base-url base-url))
-                      "/agentfs/branches/" (url-hexify-string branch-id) "/manifest"
+                      "/agentharborfs/branches/" (url-hexify-string branch-id) "/manifest"
                       (if pairs
                           (concat "?" (agent-harbor-rest--query-string pairs))
                         ""))))
     (agent-harbor-rest-get-json url)))
 
-(defun agent-harbor-rest-agentfs-snapshot-manifest
+(defun agent-harbor-rest-agentharborfs-snapshot-manifest
     (snapshot-id &optional prefix cursor limit token base-url)
-  "Return AgentFS manifest JSON for SNAPSHOT-ID.
+  "Return AgentHarborFS manifest JSON for SNAPSHOT-ID.
 Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
   (let* ((pairs (delq nil
                       (list (and prefix `("prefix" . ,prefix))
@@ -519,17 +519,17 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
                             (and token `("token" . ,token)))))
          (url (concat (agent-harbor-rest-api-base-url
                        (agent-harbor-rest--base-url base-url))
-                      "/agentfs/snapshots/" (url-hexify-string snapshot-id) "/manifest"
+                      "/agentharborfs/snapshots/" (url-hexify-string snapshot-id) "/manifest"
                       (if pairs
                           (concat "?" (agent-harbor-rest--query-string pairs))
                         ""))))
     (agent-harbor-rest-get-json url)))
 
-(defun agent-harbor-rest-agentfs-blob (algorithm hash &optional token base-url)
-  "Return raw AgentFS blob bytes for ALGORITHM and HASH."
+(defun agent-harbor-rest-agentharborfs-blob (algorithm hash &optional token base-url)
+  "Return raw AgentHarborFS blob bytes for ALGORITHM and HASH."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
-                     "/agentfs/blobs/" (url-hexify-string algorithm)
+                     "/agentharborfs/blobs/" (url-hexify-string algorithm)
                      "/" (url-hexify-string hash)
                      (if token
                          (concat "?"
@@ -538,12 +538,12 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
                        ""))))
     (agent-harbor-rest-bytes-request "GET" url)))
 
-(defun agent-harbor-rest-agentfs-branch-prefetch
+(defun agent-harbor-rest-agentharborfs-branch-prefetch
     (branch-id &optional prefixes globs limit base-url)
-  "Prefetch imported AgentFS blobs for BRANCH-ID."
+  "Prefetch imported AgentHarborFS blobs for BRANCH-ID."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
-                     "/agentfs/branches/" (url-hexify-string branch-id) "/prefetch"))
+                     "/agentharborfs/branches/" (url-hexify-string branch-id) "/prefetch"))
         (body nil))
     (when prefixes
       (setq body (append body `((prefixes . ,(vconcat prefixes))))))

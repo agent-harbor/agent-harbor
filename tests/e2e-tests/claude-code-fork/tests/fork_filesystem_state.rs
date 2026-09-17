@@ -171,7 +171,7 @@ async fn e2e_claude_code_fork_workspace_path() {
     let snapshot = SnapshotRef {
         id: "test-workspace-path-snapshot".to_string(),
         label: Some("Workspace path test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -447,7 +447,7 @@ async fn e2e_claude_code_fork_cleanup_token() {
     let snapshot = SnapshotRef {
         id: "test-cleanup-snapshot".to_string(),
         label: Some("Cleanup test".to_string()),
-        provider: SnapshotProviderKind::AgentFs,
+        provider: SnapshotProviderKind::AgentHarborFs,
         meta: HashMap::new(),
     };
 
@@ -574,8 +574,8 @@ async fn e2e_claude_code_fork_provider_kind() {
 
     assert_eq!(
         provider.kind(),
-        SnapshotProviderKind::AgentFs,
-        "Provider kind should be AgentFs"
+        SnapshotProviderKind::AgentHarborFs,
+        "Provider kind should be AgentHarborFs"
     );
 
     let workspace = provider
@@ -584,8 +584,8 @@ async fn e2e_claude_code_fork_provider_kind() {
 
     assert_eq!(
         workspace.provider,
-        SnapshotProviderKind::AgentFs,
-        "Workspace provider should be AgentFs"
+        SnapshotProviderKind::AgentHarborFs,
+        "Workspace provider should be AgentHarborFs"
     );
 
     let snapshot = provider
@@ -594,8 +594,8 @@ async fn e2e_claude_code_fork_provider_kind() {
 
     assert_eq!(
         snapshot.provider,
-        SnapshotProviderKind::AgentFs,
-        "Snapshot provider should be AgentFs"
+        SnapshotProviderKind::AgentHarborFs,
+        "Snapshot provider should be AgentHarborFs"
     );
 
     let branched = provider
@@ -604,8 +604,8 @@ async fn e2e_claude_code_fork_provider_kind() {
 
     assert_eq!(
         branched.provider,
-        SnapshotProviderKind::AgentFs,
-        "Branched workspace provider should be AgentFs"
+        SnapshotProviderKind::AgentHarborFs,
+        "Branched workspace provider should be AgentHarborFs"
     );
 }
 
@@ -619,7 +619,7 @@ async fn e2e_claude_code_fork_detect_capabilities() {
 
     let capabilities = provider.detect_capabilities(Path::new("/repo"));
 
-    assert_eq!(capabilities.kind, SnapshotProviderKind::AgentFs);
+    assert_eq!(capabilities.kind, SnapshotProviderKind::AgentHarborFs);
     assert_eq!(capabilities.score, 100);
     assert!(capabilities.supports_cow_overlay);
     assert!(!capabilities.notes.is_empty());

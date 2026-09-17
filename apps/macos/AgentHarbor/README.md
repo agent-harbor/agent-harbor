@@ -1,6 +1,6 @@
 # AgentHarbor macOS Application
 
-This directory contains the main macOS application for the Agent Harbor project, which serves as a host for system extensions including the AgentFSKitExtension filesystem extension.
+This directory contains the main macOS application for the Agent Harbor project, which serves as a host for system extensions including the AgentHarborFSKitExtension filesystem extension.
 
 ## Project Structure
 
@@ -14,16 +14,16 @@ AgentHarbor/
 │   ├── Info.plist                     # Application metadata
 │   └── AgentHarbor.entitlements    # Code signing entitlements
 ├── PlugIns/                           # Embedded system extensions
-│   └── AgentFSKitExtension.appex/     # FSKit filesystem extension
-│       ├── AgentFSKitExtension.swift  # Extension main class
-│       ├── AgentFsUnary.swift         # FSUnaryFileSystem implementation
-│       ├── AgentFsVolume.swift        # Volume operations
-│       ├── AgentFsItem.swift          # File/directory items
-│       ├── AgentFSBridge.c            # C bridge functions
-│       ├── AgentFSKitFFI.h            # FFI header
+│   └── AgentHarborFSKitExtension.appex/     # FSKit filesystem extension
+│       ├── AgentHarborFSKitExtension.swift  # Extension main class
+│       ├── AgentHarborFsUnary.swift         # FSUnaryFileSystem implementation
+│       ├── AgentHarborFsVolume.swift        # Volume operations
+│       ├── AgentHarborFsItem.swift          # File/directory items
+│       ├── AgentHarborFSBridge.c            # C bridge functions
+│       ├── AgentHarborFSKitFFI.h            # FFI header
 │       ├── Constants.swift            # Extension constants
 │       ├── Info.plist                 # Extension metadata
-│       └── AgentFSKitExtension.entitlements # Extension entitlements
+│       └── AgentHarborFSKitExtension.entitlements # Extension entitlements
 ├── libs/                              # Universal Rust libraries (generated)
 ├── build-universal.sh                 # Build script for universal binaries
 └── README.md                          # This file
@@ -133,7 +133,7 @@ If automatic registration fails or on older macOS versions, manually approve the
 2. Open System Settings
 3. Navigate to General > Login Items & Extensions
 4. Select "File System Extensions" from the sidebar
-5. Find "AgentFSKitExtension" in the list
+5. Find "AgentHarborFSKitExtension" in the list
 6. Toggle the switch to enable the extension
 7. If prompted, enter your administrator password
 
@@ -178,7 +178,7 @@ mkfile -n 100m test.img
 hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount test.img
 
 # Mount using the extension
-sudo mount -F -t AgentFS diskN /tmp/test-mount
+sudo mount -F -t AgentHarborFS diskN /tmp/test-mount
 ```
 
 ### Development Mode

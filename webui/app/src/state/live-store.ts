@@ -67,6 +67,31 @@ export type FooterShortcuts = {
  * const store = new LiveStore(runtime);
  * ```
  */
+/**
+ * Tenant/project scope for the current page, read from the URL.
+ *
+ * `refreshSessions`/`refreshDrafts` clear local state and replace it with
+ * whatever the server returns, so issuing those fetches *unscoped* silently
+ * substituted the default tenant's data for the caller's — which is how a
+ * scoped page ended up listing another scope's sessions, and how seeded drafts
+ * vanished in favour of a synthesized local draft.
+ *
+ * The route components already derive the same scope via `useSearchParams`;
+ * reading it here keeps the store self-contained so every caller of a refresh
+ * cannot forget to pass it. Returns an empty object during SSR (no `window`),
+ * where these refreshes do not run.
+ */
+function currentRequestScope(): { tenantId?: string; projectId?: string } {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const tenantId = params.get('org_id');
+  const projectId = params.get('project_id');
+  return {
+    ...(tenantId ? { tenantId } : {}),
+    ...(projectId ? { projectId } : {}),
+  };
+}
+
 export class LiveStore {
   private readonly saveDebounceMs: number;
   // Store services directly to avoid Effect Runtime FiberRef complexity
@@ -165,8 +190,13 @@ export class LiveStore {
    */
   refreshSessions(): Effect.Effect<void, Error> {
     return Effect.gen(this, function* () {
-      // Fetch sessions from API
-      const response = yield* this.apiClient.listSessions({ perPage: 50 });
+      // Fetch sessions from API, scoped to the current page (see
+      // `currentRequestScope`) — this clears and replaces local state, so an
+      // unscoped read would substitute the default tenant's sessions.
+      const response = yield* this.apiClient.listSessions({
+        perPage: 50,
+        ...currentRequestScope(),
+      });
 
       // Clear existing sessions state
       this.sessionMap.clear();
@@ -508,8 +538,10 @@ export class LiveStore {
    */
   refreshDrafts(): Effect.Effect<void, Error> {
     return Effect.gen(this, function* () {
-      // Fetch drafts from API
-      const response = yield* this.apiClient.listDrafts();
+      // Fetch drafts from API, scoped to the current page (see
+      // `currentRequestScope`) — this clears and replaces local state, so an
+      // unscoped read would substitute the default tenant's drafts.
+      const response = yield* this.apiClient.listDrafts(currentRequestScope());
 
       // Clear existing state
       this.drafts.clear();

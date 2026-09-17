@@ -4,7 +4,7 @@
 # Agent Harbor E2E Benchmark — Project Catalog
 #
 # Each project defines a real-world open-source codebase used to benchmark
-# Agent Harbor's overhead (sandbox, AgentFS, session recording) against
+# Agent Harbor's overhead (sandbox, AgentHarborFS, session recording) against
 # vanilla git-worktree execution.
 #
 # Fields:
@@ -122,7 +122,7 @@ scenario_file = ""
 initial_prompt = ""
 language = "synthetic"
 category = "synthetic"
-description = "Synthetic read test: grep across ~2000 Python files; measures AgentFS read throughput"
+description = "Synthetic read test: grep across ~2000 Python files; measures AgentHarborFS read throughput"
 
 [projects.jq]
 tier = "full"
@@ -162,7 +162,7 @@ worktree_setup_command = ""
 test_command = "bash bench/scripts/builtin/bench-nim-bootstrap.sh"
 language = "nim"
 category = "compiler-bootstrap"
-description = "Recreate Nim's build_all.sh sequence — csources clone, csources build, koch compile, koch boot, koch tools. Optional AgentFS snapshot per phase."
+description = "Recreate Nim's build_all.sh sequence — csources clone, csources build, koch compile, koch boot, koch tools. Optional AgentHarborFS snapshot per phase."
 
 [projects.llvm-subset]
 tier = "full"
@@ -199,7 +199,7 @@ description = "Build a single Chromium target (base_unittests by default) via de
 # Most-ambitious Chromium benchmark: a multi-target ensemble that builds
 # the entire shippable browser plus the install, automation and headless
 # variants in a single pristine source tree. Designed to stress AH's
-# sandbox/AgentFS layers under the heaviest realistic developer workload
+# sandbox/AgentHarborFS layers under the heaviest realistic developer workload
 # (full chrome.exe link, installer packaging, chromedriver, content_shell).
 #
 # Per-target phases: build-chrome, build-content_shell, build-mini_installer,
@@ -222,7 +222,7 @@ category = "monorepo-build-ensemble"
 description = "Build the Chromium ensemble: chrome.exe, content_shell, mini_installer, chromedriver from one pristine source tree. Phases: depot_tools bootstrap, fetch --no-history, gclient runhooks, gn gen, then one build-<target> phase per target."
 
 # Self-hosting benchmark: build and test agent-harbor itself under the sandbox.
-# Validates that AH's sandbox/AgentFS doesn't introduce compatibility issues
+# Validates that AH's sandbox/AgentHarborFS doesn't introduce compatibility issues
 # when agent-harbor is built and tested from inside its own isolation layers.
 #
 # Uses the special ``self://`` URL scheme: the bench harness clones from the
@@ -230,9 +230,9 @@ description = "Build the Chromium ensemble: chrome.exe, content_shell, mini_inst
 # self-hosting test against the in-tree code.
 #
 # Sub-variants pick a focused crate to keep the build cost bounded: a full
-# workspace build would produce tens of GB of target output. agentfs-core is
+# workspace build would produce tens of GB of target output. agentharborfs-core is
 # the natural choice because it exercises filesystem code paths — exactly
-# what AgentFS itself implements.
+# what AgentHarborFS itself implements.
 
 [projects.agent-harbor-config]
 tier = "report"
@@ -248,16 +248,16 @@ language = "rust"
 category = "self-host-small"
 description = "Self-host: build + test ah-config-types (smallest workspace member; verifies cargo basics work under sandbox)"
 
-[projects.agent-harbor-agentfs-core]
+[projects.agent-harbor-agentharborfs-core]
 tier = "report"
 repo_url = "self://"
 commit_sha = "HEAD"
 setup_command = ""
 worktree_setup_command = ""
-test_command = "AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p agentfs-core --lib --no-fail-fast"
+test_command = "AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p agentharborfs-core --lib --no-fail-fast"
 language = "rust"
 category = "self-host-fs"
-description = "Self-host: build + test agentfs-core under AH's sandbox; exercises filesystem code paths"
+description = "Self-host: build + test agentharborfs-core under AH's sandbox; exercises filesystem code paths"
 
 # Full workspace build + test suite — the canonical end-to-end self-hosting
 # benchmark. Runs `just test-rust`, which compiles all rust test binaries

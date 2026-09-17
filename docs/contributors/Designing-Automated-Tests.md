@@ -21,7 +21,7 @@ Walk the tree top-to-bottom. Stop at the first row that matches; you owe tests a
 | A CLI flag, command, or argv resolver                                      | a unit test on the resolver in `crates/ah-cli/src/`                              | `tests/e2e-tests/<command>-integration/` or `acp-client-runs-scenario`          |
 | Agent launcher behavior (`ah claude`, `ah codex`, …)                       | `crates/ah-agents/src/<agent>.rs` `prepare_launch` argv inspection               | `tests/e2e-tests/acp-client-runs-scenario/matrix_*.rs` (cross-agent parity)     |
 | Multiplexer (tmux/zellij/screen/ah) integration                            | `crates/ah-mux/src/<mux>.rs` `#[cfg(test)] mod tests` using a fake `tmux` script | scenario test under `tests/e2e-tests/` that opens a real pane                   |
-| Snapshot provider (ZFS/Btrfs/AgentFS/Git)                                  | `crates/ah-fs-snapshots-<provider>/` unit tests                                  | `tests/fs-snapshots-test-harness/` provider-agnostic suite                      |
+| Snapshot provider (ZFS/Btrfs/AgentHarborFS/Git)                            | `crates/ah-fs-snapshots-<provider>/` unit tests                                  | `tests/fs-snapshots-test-harness/` provider-agnostic suite                      |
 | Session lifecycle (start/pause/resume/cleanup)                             | `crates/ah-core/src/local_task_manager.rs` unit                                  | `tests/e2e-tests/acp-client-runs-scenario/local_task_harness_tests.rs`          |
 | REST endpoint                                                              | `crates/ah-rest-server/src/handlers/*.rs` unit                                   | `tests/e2e-tests/acp-client-runs-scenario/rest_*.rs`                            |
 | TUI view/viewmodel                                                         | `crates/ah-tui/src/view_model/` unit                                             | `crates/ah-tui/tests/snapshot_*.rs` golden snapshot                             |
@@ -104,7 +104,7 @@ just list-test-catalog
 
 # Filter by tag
 just list-test-catalog --tag auth
-just list-test-catalog --tag agentfs
+just list-test-catalog --tag agentharborfs
 
 # Show statistics
 just stats-test-catalog
@@ -118,11 +118,11 @@ cargo nextest run -E "$(cargo test-catalog nextest-filter --tag smoke)"
 ```rust
 /// Verifies branch binding prevents concurrent modifications.
 ///
-/// Validates specs/AgentFS/Control-Plane.md#R4.1 (Branch Binding Semantics).
+/// Validates specs/AgentHarborFS/Control-Plane.md#R4.1 (Branch Binding Semantics).
 ///
-/// @tag agentfs
+/// @tag agentharborfs
 /// @tag integration
-/// @spec specs/AgentFS/Control-Plane.md#R4.1
+/// @spec specs/AgentHarborFS/Control-Plane.md#R4.1
 #[test]
 fn test_branch_binding_mutual_exclusion() { }
 ```
@@ -134,10 +134,10 @@ fn test_branch_binding_mutual_exclusion() { }
 rg "fn test_.*snapshot" --type rust
 
 # List test files in a crate
-ls crates/agentfs-core/tests/
+ls crates/agentharborfs-core/tests/
 
 # List all test names (no metadata)
-cargo test -p agentfs-core -- --list
+cargo test -p agentharborfs-core -- --list
 ```
 
 ## Mocking Third-Party External Services
@@ -418,13 +418,13 @@ just webui-test-e2e        # <2min
 just webui-test-all
 ```
 
-## AgentFS Testing
+## AgentHarborFS Testing
 
-**Location:** `crates/agentfs-*`
+**Location:** `crates/agentharborfs-*`
 
 ### Unit Tests
 
-`agentfs-core`: VFS operations, CoW logic, snapshot/branch handling
+`agentharborfs-core`: VFS operations, CoW logic, snapshot/branch handling
 
 ### POSIX Conformance
 
@@ -514,21 +514,21 @@ Many regressions in this repo are _combinatorial_: a feature works for `--workin
 
 **Existing matrix dimensions:**
 
-| Dimension                                                                                                    | Harness                                                                                     | Test files                                                 | How values are enumerated                     |
-| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | --------------------------------------------- |
-| Agent (claude / codex / opencode / goose / copilot / cursor / gemini / qwen / amp)                           | `tests/e2e-tests/acp-client-runs-scenario/`                                                 | `matrix_*.rs`, `agent-matrix-stuck-commands`               | const array driven by `rstest`/`parameterize` |
-| Delivery mechanism (ACP / LocalTask / REST)                                                                  | `tests/e2e-tests/acp-client-runs-scenario/`                                                 | `matrix_harness_parity.rs`                                 | `TestHarness` trait + per-flavor impl         |
-| FS snapshot provider (auto / zfs / btrfs / agentfs-fuse / agentfs-fskit / agentfs-interpose / git / disable) | `tests/fs-snapshots-test-harness/`                                                          | provider-agnostic suite                                    | `FsSnapshotsType` enum                        |
-| Working-copy mode (auto / cow-overlay / worktree / in-place / isolated)                                      | `tests/fs-snapshots-test-harness/` and `crates/ah-cli/src/agent/workspace.rs` tests         | `effective_workspace_prepare_fs_snapshots` is the resolver | `WorkingCopyMode` enum                        |
-| IDE (Vim / Emacs / Vim9 fallback)                                                                            | `tests/ide-e2e-harness/`                                                                    | `ide-e2e-{vim,emacs}/tests/`                               | per-IDE crate                                 |
-| Sandbox mode (default profile / `--no-sandbox` / `--allow-network`)                                          | partial — `tests/sandbox-integration/` covers cgroups, but launcher-side coverage is sparse | open: add `agent-matrix-sandbox-modes`                     | extend `agent-matrix-stuck-commands` pattern  |
+| Dimension                                                                                                                      | Harness                                                                                     | Test files                                                 | How values are enumerated                     |
+| ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | --------------------------------------------- |
+| Agent (claude / codex / opencode / goose / copilot / cursor / gemini / qwen / amp)                                             | `tests/e2e-tests/acp-client-runs-scenario/`                                                 | `matrix_*.rs`, `agent-matrix-stuck-commands`               | const array driven by `rstest`/`parameterize` |
+| Delivery mechanism (ACP / LocalTask / REST)                                                                                    | `tests/e2e-tests/acp-client-runs-scenario/`                                                 | `matrix_harness_parity.rs`                                 | `TestHarness` trait + per-flavor impl         |
+| FS snapshot provider (auto / zfs / btrfs / agentharborfs-fuse / agentharborfs-fskit / agentharborfs-interpose / git / disable) | `tests/fs-snapshots-test-harness/`                                                          | provider-agnostic suite                                    | `FsSnapshotsType` enum                        |
+| Working-copy mode (auto / cow-overlay / worktree / in-place / isolated)                                                        | `tests/fs-snapshots-test-harness/` and `crates/ah-cli/src/agent/workspace.rs` tests         | `effective_workspace_prepare_fs_snapshots` is the resolver | `WorkingCopyMode` enum                        |
+| IDE (Vim / Emacs / Vim9 fallback)                                                                                              | `tests/ide-e2e-harness/`                                                                    | `ide-e2e-{vim,emacs}/tests/`                               | per-IDE crate                                 |
+| Sandbox mode (default profile / `--no-sandbox` / `--allow-network`)                                                            | partial — `tests/sandbox-integration/` covers cgroups, but launcher-side coverage is sparse | open: add `agent-matrix-sandbox-modes`                     | extend `agent-matrix-stuck-commands` pattern  |
 
 **To add a new dimension to an existing matrix:**
 
 1. Identify the matrix entry point (the `rstest`/parametrize macro or the `for variant in VARIANTS` loop).
 2. Add the new dimension as a small enum next to the existing dimension (e.g., `SandboxMode { Default, NoSandbox, AllowNetwork }`).
 3. Use `#[case(...)]` (or extend the inner loop) so the same scenario runs once per cell.
-4. Gate the impossible cells with `#[ignore]` _only_ if the platform truly can't run it (e.g., `agentfs-fskit` on Linux). Never gate a cell because "it currently fails" — that hides the regression you're trying to catch.
+4. Gate the impossible cells with `#[ignore]` _only_ if the platform truly can't run it (e.g., `agentharborfs-fskit` on Linux). Never gate a cell because "it currently fails" — that hides the regression you're trying to catch.
 5. If a cell is expected to fail today, mark it `#[expect_fail]` (or equivalent) so the test bin still proves the unexpected-pass and the expected-fail invariants.
 
 **Worked example (issues A and D):** `--working-copy isolated --sandbox <mode>` for the claude direct launcher is a 2-dimensional cell (working-copy × sandbox) inside the agent-matrix. Extend `agent-matrix-stuck-commands` with both axes; the cell `(isolated, default-sandbox, claude)` should be the failing test that pins issue A. Once issue A is fixed, the cell flips to passing without touching the test.
@@ -575,7 +575,7 @@ The long-horizon spec (`specs/Public/Long-Horizon-Task-Execution.md:984`, `:1113
 - "Reviewer fails three times in a row" — assert infrastructure-failure status and that the workspace is still cleaned (no leak).
 - "Coordinator merges N reviewer branches; one conflicts with another" — assert the merge step runs, surfaces the conflict, and leaves a usable mergeable state on main per `specs/Public/Long-Horizon-Task-Execution.md:1072`.
 
-**Layer 3 — real-agent matrix in `tests/e2e-tests/acp-client-runs-scenario/`.** A parametrized cell `(agent ∈ {claude, codex, …}, sandbox ∈ {default, no-sandbox}, working-copy ∈ {isolated, in-place, worktree}, fs-snapshots ∈ {auto, git, agentfs-fuse})` running one canonical review scenario. This catches the cross-agent and cross-platform regressions that the fake-agent tests can't.
+**Layer 3 — real-agent matrix in `tests/e2e-tests/acp-client-runs-scenario/`.** A parametrized cell `(agent ∈ {claude, codex, …}, sandbox ∈ {default, no-sandbox}, working-copy ∈ {isolated, in-place, worktree}, fs-snapshots ∈ {auto, git, agentharborfs-fuse})` running one canonical review scenario. This catches the cross-agent and cross-platform regressions that the fake-agent tests can't.
 
 **Anti-patterns:**
 
@@ -621,7 +621,7 @@ When you change executor provisioning or network isolation, the fleet suites are
 | `ah-cli` (`ah review`)       | `crates/ah-cli/src/review.rs`                                                           | `tests/e2e-tests/review-harness/` (fake-agent + matrix)                                                                                                                          |
 | `ah-mux`                     | `crates/ah-mux/src/`                                                                    | `tests/e2e-tests/acp-client-runs-scenario/` (real panes)                                                                                                                         |
 | `ah-agents` (claude/codex)   | `crates/ah-agents/src/<agent>.rs`                                                       | `tests/e2e-tests/acp-client-runs-scenario/matrix_*.rs`                                                                                                                           |
-| `agentfs-core`               | `crates/agentfs-core/src/`                                                              | pjdfstest                                                                                                                                                                        |
+| `agentharborfs-core`         | `crates/agentharborfs-core/src/`                                                        | pjdfstest                                                                                                                                                                        |
 | `ah-rest-server`             | `crates/ah-rest-server/src/`                                                            | `crates/ah-rest-server/tests/`                                                                                                                                                   |
 | Snapshot providers           | `crates/ah-fs-snapshots-*/`                                                             | `tests/fs-snapshots-test-harness/`                                                                                                                                               |
 | Working-copy resolver        | `crates/ah-cli/src/agent/workspace.rs` tests                                            | `tests/fs-snapshots-test-harness/`                                                                                                                                               |

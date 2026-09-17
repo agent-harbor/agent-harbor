@@ -94,11 +94,37 @@ mod unix {
     fn open_zero_sized_pty() -> io::Result<(File, File)> {
         let mut master = -1;
         let mut slave = -1;
-        // `openpty`'s `termp`/`winp` are `*const` on glibc but `*mut` on
-        // Apple's headers, so the binding must be mutable and the pointers
-        // `*mut` — those coerce to `*const` on the platforms that want it,
-        // while the reverse does not compile.
+        // `openpty`'s `winp` is `*const` on glibc, musl, and several other
+        // Unix ABIs, but their libc bindings use `*mut` on the targets listed
+        // below. Match each signature directly instead of relying on a mutable
+        // reference coercion that Clippy correctly rejects on const targets.
+        #[cfg(any(
+            target_vendor = "apple",
+            target_env = "uclibc",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "haiku",
+            target_os = "netbsd",
+            target_os = "nto",
+            target_os = "solaris",
+        ))]
         let mut winsize = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_env = "uclibc",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "haiku",
+            target_os = "netbsd",
+            target_os = "nto",
+            target_os = "solaris",
+        )))]
+        let winsize = libc::winsize {
             ws_row: 0,
             ws_col: 0,
             ws_xpixel: 0,
@@ -112,7 +138,28 @@ mod unix {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
+                #[cfg(any(
+                    target_vendor = "apple",
+                    target_env = "uclibc",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "haiku",
+                    target_os = "netbsd",
+                    target_os = "nto",
+                    target_os = "solaris",
+                ))]
                 &mut winsize,
+                #[cfg(not(any(
+                    target_vendor = "apple",
+                    target_env = "uclibc",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "haiku",
+                    target_os = "netbsd",
+                    target_os = "nto",
+                    target_os = "solaris",
+                )))]
+                &winsize,
             )
         };
         if result == -1 {

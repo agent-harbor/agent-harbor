@@ -99,6 +99,7 @@
     - test_name: test_research_until_converged_flag_parses
       description: "Unit, no LLM. `ah research refine --until-converged` parses to the renamed field and `into_spec_refine` forwards it; `--until-complete` is no longer accepted. Table-driven over the default (true) and explicit values."
       status: passed
+      file: crates/ah-cli/src/research_cmd.rs
 
 ** M2: `ah plan new` / `ah plan refine` — subcommand shape + agentic refine
    :PROPERTIES:
@@ -127,9 +128,11 @@
     - test_name: test_plan_new_bare_shortcut_and_iterations_alias
       description: "Unit, no LLM. `ah plan <goal>` parses to `PlanCommand::New` (bare shortcut), and `ah plan new --iterations {1|auto|N}` resolves to the existing IterationMode; `--iterations 0` still errors. Proves the shape change preserved the generation surface and the alias."
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: test_plan_refine_dry_run_renders_prompt
       description: "Higher-layer, no real agent. `ah plan refine --until-converged --dry-run` renders the plan-refinement driver prompt and returns Ok before launching a supervisor (the dry-run seam); asserts `resolved_auto_answer()` defaults to `all` under agent-harbor. The non-dry-run path reuses `ensure_campaign_server` + `launch_agentic_supervisor` with the resolved boundary bridged via AH_AUTO_ANSWER."
       status: passed
+      file: crates/ah-cli/src/plan.rs
 
 ** M3: Docs/help sync + full-suite verification
    :PROPERTIES:
@@ -191,6 +194,7 @@
     - test_name: test_plan_refine_bootstraps_ledger_and_wires_convergence_probe
       description: "Unit/higher-layer, no real agent. `ah plan refine` (non-dry-run path exercised via the seam that builds the launch) creates a `.plan-refinement/<plan>.milestones.org` ledger and wires a completion probe backed by `refinement_ledger_fully_converged`; assert the ledger file is created with the Plan domain header and that `PLAN_REFINE_MAX_RELAUNCHES > 0`."
       status: passed
+      file: crates/ah-cli/src/plan.rs
     - test_name: test_plan_status_renders_coherence_ledger
       description: "Unit, no LLM. Given a hand-seeded `.plan-refinement/<plan>.milestones.org` with one converged and one pending subsystem, `ah plan status` renders the Plan-domain dashboard (Coherence column, converged/pending verdicts) via the shared `render_refinement_status`."
       status: passed
@@ -214,6 +218,7 @@
     - test_name: test_until_converged_accepts_bare_and_explicit
       description: "Unit, no LLM. Parse `refine --until-converged` (bare), `refine --until-converged=false`, and `refine` (omitted) for plan; bare and omitted resolve true, explicit false resolves false. (The same clap attr is applied identically to spec/research.)"
       status: passed
+      file: crates/ah-cli/src/plan.rs
 
 ** M6: `--auto-answer` in one-shot generation — precise semantics (address caveat 3)
    :PROPERTIES:

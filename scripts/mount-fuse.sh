@@ -19,7 +19,7 @@ is_mounted() {
 }
 
 if is_mounted; then
-  echo "Existing AgentFS mount detected at $mountpoint; attempting to unmount first..."
+  echo "Existing AgentHarborFS mount detected at $mountpoint; attempting to unmount first..."
   if command -v fusermount >/dev/null 2>&1; then
     if ! fusermount -u "$mountpoint" 2>/dev/null; then
       echo "Error: Unable to auto-unmount $mountpoint. Run 'just umount-fuse $mountpoint' and retry."
@@ -41,7 +41,7 @@ fi
 
 # Require sudo for device setup and mount prep
 if ! command -v sudo >/dev/null 2>&1; then
-  echo "Error: sudo is required to mount AgentFS FUSE (for /dev/fuse setup and mount prep)" >&2
+  echo "Error: sudo is required to mount AgentHarborFS FUSE (for /dev/fuse setup and mount prep)" >&2
   exit 1
 fi
 
@@ -74,14 +74,14 @@ ensure_dev_fuse() {
 ensure_dev_fuse || exit 1
 
 CONFIG_PATH_DEFAULT="$REPO_ROOT/fuse_config.json"
-CONFIG_PATH="${AGENTFS_FUSE_CONFIG:-$CONFIG_PATH_DEFAULT}"
+CONFIG_PATH="${AGENTHARBORFS_FUSE_CONFIG:-$CONFIG_PATH_DEFAULT}"
 CONFIG_ARGS=()
-ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-1}"
-FALLBACK_ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER_FALLBACK:-1}"
+ALLOW_OTHER="${AGENTHARBORFS_FUSE_ALLOW_OTHER:-1}"
+FALLBACK_ALLOW_OTHER="${AGENTHARBORFS_FUSE_ALLOW_OTHER_FALLBACK:-1}"
 
-if [ -n "${AGENTFS_FUSE_CONFIG:-}" ]; then
+if [ -n "${AGENTHARBORFS_FUSE_CONFIG:-}" ]; then
   if [ ! -f "$CONFIG_PATH" ]; then
-    echo "Error: Custom config '$CONFIG_PATH' (from AGENTFS_FUSE_CONFIG) not found."
+    echo "Error: Custom config '$CONFIG_PATH' (from AGENTHARBORFS_FUSE_CONFIG) not found."
     exit 1
   fi
   echo "Using custom FUSE config: $CONFIG_PATH"
@@ -92,8 +92,8 @@ else
     CONFIG_ARGS=(--config "$CONFIG_PATH")
   else
     echo "No fuse_config.json supplied; generating default config for current user."
-    CONFIG_PATH="$(mktemp /tmp/agentfs-default-config-XXXXXX.json)"
-    BACKSTORE_ROOT="$(mktemp -d "/tmp/agentfs-backstore-XXXXXX")"
+    CONFIG_PATH="$(mktemp /tmp/agentharborfs-default-config-XXXXXX.json)"
+    BACKSTORE_ROOT="$(mktemp -d "/tmp/agentharborfs-backstore-XXXXXX")"
     cat >"$CONFIG_PATH" <<JSON
 {
   "case_sensitivity": "Sensitive",
@@ -129,9 +129,9 @@ JSON
   fi
 fi
 
-echo "Mounting AgentFS FUSE filesystem at $mountpoint..."
-HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$TARGET_ROOT/debug/agentfs-fuse-host}"
-echo "AgentFS host binary: $HOST_BIN"
+echo "Mounting AgentHarborFS FUSE filesystem at $mountpoint..."
+HOST_BIN="${AGENTHARBORFS_FUSE_HOST_BIN:-$TARGET_ROOT/debug/agentharborfs-fuse-host}"
+echo "AgentHarborFS host binary: $HOST_BIN"
 
 attempt_mount() {
   local allow_other_flag="$1"
@@ -149,17 +149,17 @@ attempt_mount() {
   echo "Note: This will run in the background. To unmount later: fusermount -u $mountpoint"
   echo ""
 
-  if [ -n "${AGENTFS_FUSE_LOG_FILE:-}" ]; then
-    mkdir -p "$(dirname "$AGENTFS_FUSE_LOG_FILE")"
-    echo "Logging FUSE host output to $AGENTFS_FUSE_LOG_FILE"
-    "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" >>"$AGENTFS_FUSE_LOG_FILE" 2>&1 &
+  if [ -n "${AGENTHARBORFS_FUSE_LOG_FILE:-}" ]; then
+    mkdir -p "$(dirname "$AGENTHARBORFS_FUSE_LOG_FILE")"
+    echo "Logging FUSE host output to $AGENTHARBORFS_FUSE_LOG_FILE"
+    "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" >>"$AGENTHARBORFS_FUSE_LOG_FILE" 2>&1 &
   else
     "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" &
   fi
   local pid=$!
   for _ in {1..30}; do
     if mountpoint -q "$mountpoint" 2>/dev/null; then
-      echo "AgentFS FUSE filesystem mounted. PID: $pid"
+      echo "AgentHarborFS FUSE filesystem mounted. PID: $pid"
       return 0
     fi
     if ! ps -p "$pid" >/dev/null 2>&1; then
@@ -186,7 +186,7 @@ if ! attempt_mount "$ALLOW_OTHER"; then
     exit 1
   fi
 fi
-if [[ "${AGENTFS_FUSE_SKIP_AUTO_CHOWN:-0}" != "1" ]]; then
+if [[ "${AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN:-0}" != "1" ]]; then
   chown_ok=false
   for _ in {1..30}; do
     if sudo chown "$(id -u)":"$(id -g)" "$mountpoint" 2>/dev/null; then
@@ -210,5 +210,5 @@ if [[ "${AGENTFS_FUSE_SKIP_AUTO_CHOWN:-0}" != "1" ]]; then
     sleep 0.1
   done
 else
-  echo "Skipping auto-chown/chmod (AGENTFS_FUSE_SKIP_AUTO_CHOWN=1)"
+  echo "Skipping auto-chown/chmod (AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1)"
 fi

@@ -85,10 +85,19 @@ const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
+const TASK_MANAGER_SOCKET_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const TASK_MANAGER_SOCKET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TERMINAL_STATUS_PUBLICATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ACP_PROMPT_DISPATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ACP_PROMPT_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ACP_PROMPT_QUEUE_CAPACITY: usize = 8;
+
+struct DirectSocketPrompt {
+    operation_id: String,
+    text: String,
+    completed: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
 const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
-// Keep this aligned with ah-agents' CLAUDE_OAUTH_REFRESH_BUFFER_SECS. The CLI
-// decides whether the stricter typed refresh path is needed before calling it.
-const CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS: i64 = 300;
 const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential is unavailable, invalid, expired, or could not be refreshed before launch. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.";
 
 /// Root of Agent Harbor's own on-disk state — `$AH_HOME`, or `~/.agent-harbor`.
@@ -133,6 +142,113 @@ struct RecorderLifecycleSink {
     enabled: bool,
     task_manager_socket: Option<PathBuf>,
     session_id: Option<String>,
+}
+
+/// Bound task-manager writes so a disconnected or non-reading peer cannot
+/// strand an ACP launcher during startup, event forwarding, or shutdown.
+async fn write_task_manager_message_bounded<W>(
+    writer: &mut W,
+    message: &ah_core::task_manager_wire::TaskManagerMessage,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(TASK_MANAGER_SOCKET_WRITE_TIMEOUT, message.write_to(writer))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "task-manager socket write timed out after {} seconds",
+                    TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+}
+
+async fn await_terminal_status_publication<R>(reader: &mut R) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout(TERMINAL_STATUS_PUBLICATION_TIMEOUT, async {
+        let mut capability_advertised = false;
+        loop {
+            match ah_core::task_manager_wire::TaskManagerMessage::read_from(reader).await {
+                Ok(ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)) => {
+                    capability_advertised = true;
+                }
+                Ok(ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(1)) => {
+                    return Ok(());
+                }
+                Ok(ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(
+                    version,
+                )) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unsupported terminal-status publication version {version}"),
+                    ));
+                }
+                Ok(other) => {
+                    tracing::trace!(
+                        ?other,
+                        "Ignoring non-terminal-publication frame during ACP socket shutdown"
+                    );
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                        && !capability_advertised =>
+                {
+                    tracing::debug!(
+                        "Task manager predates terminal-publication acknowledgements; using legacy shutdown ordering"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "terminal status publication timed out after {} seconds",
+                TERMINAL_STATUS_PUBLICATION_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+}
+
+async fn abort_prompt_socket_reader(
+    socket_reader_task: tokio::task::JoinHandle<()>,
+) -> anyhow::Result<()> {
+    socket_reader_task.abort();
+    match socket_reader_task.await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_cancelled() => Ok(()),
+        Err(error) => Err(error).context("structured-prompt socket reader task failed"),
+    }
+}
+
+async fn revoke_prompt_subscriber_after_terminal_publication<R>(
+    reader: &mut R,
+    socket_reader_task: tokio::task::JoinHandle<()>,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let publication = await_terminal_status_publication(reader)
+        .await
+        .context("wait for authoritative terminal session status");
+    let revoke = abort_prompt_socket_reader(socket_reader_task).await;
+    match (publication, revoke) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(revoke_error)) => Err(error.context(format!(
+            "structured-prompt subscriber revocation also failed: {revoke_error:#}"
+        ))),
+    }
 }
 
 impl RecorderLifecycleSink {
@@ -191,12 +307,14 @@ async fn emit_session_log_to_task_manager_socket(
             socket_path.display()
         )
     })?;
-    TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
-        session_id: session_id.as_bytes().to_vec(),
-        runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
-        last_event_seq: 0,
-    })
-    .write_to(&mut stream)
+    write_task_manager_message_bounded(
+        &mut stream,
+        &TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        }),
+    )
     .await
     .context("sending task manager RegisterRunner frame")?;
 
@@ -207,11 +325,73 @@ async fn emit_session_log_to_task_manager_socket(
         tool_execution_id.map(str::to_string),
         timestamp,
     );
-    TaskManagerMessage::SessionEvent(event)
-        .write_to(&mut stream)
+    write_task_manager_message_bounded(&mut stream, &TaskManagerMessage::SessionEvent(event))
         .await
         .context("sending task manager lifecycle log event")?;
     Ok(())
+}
+
+/// Identify one socket as a structured-prompt consumer without registering it
+/// as the session's event recorder. The dedicated typed opener prevents an
+/// ordinary recorder session id from being mistaken for this reverse channel.
+async fn write_prompt_subscriber_registration<W>(
+    writer: &mut W,
+    session_id: &str,
+) -> anyhow::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    write_task_manager_message_bounded(
+        writer,
+        &ah_core::task_manager_wire::TaskManagerMessage::RegisterPromptSubscriber(
+            session_id.as_bytes().to_vec(),
+        ),
+    )
+    .await
+    .context("writing structured-prompt registration")?;
+    Ok(())
+}
+
+/// A one-turn direct ACP launch has no follow-up phase after its terminal
+/// status. Only interactive launches may advertise the reverse prompt channel
+/// that the dispatch loop below consumes.
+fn direct_acp_structured_prompt_enabled(non_interactive: bool) -> bool {
+    !non_interactive
+}
+
+/// Bound the launcher's second-stage write into ACP stdio. The task manager's
+/// acknowledgement covers the reverse socket frame; if the agent process then
+/// stops reading stdin, the launcher must revoke readiness instead of hanging
+/// forever while continuing to look like a live consumer.
+async fn await_acp_prompt_dispatch<F>(dispatch: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    tokio::time::timeout(ACP_PROMPT_DISPATCH_TIMEOUT, dispatch).await.map_err(|_| {
+        anyhow::anyhow!(
+            "ACP prompt dispatch timed out after {} seconds",
+            ACP_PROMPT_DISPATCH_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn dispatch_direct_socket_prompt(
+    session: &mut ah_agents::AcpAgentSession,
+    prompt: DirectSocketPrompt,
+) -> anyhow::Result<()> {
+    tracing::debug!(
+        operation_id = %prompt.operation_id,
+        "Dispatching durable structured-prompt operation into ACP"
+    );
+    let result = await_acp_prompt_dispatch(session.send_prompt(&prompt.text))
+        .await
+        .map_err(|error| error.to_string());
+    let failure = result.as_ref().err().cloned();
+    let _ = prompt.completed.send(result);
+    match failure {
+        Some(error) => Err(anyhow::anyhow!(error)).context("dispatch structured follow-up prompt"),
+        None => Ok(()),
+    }
 }
 
 fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
@@ -225,6 +405,20 @@ fn clean_guest_cwd(value: Option<&str>) -> Option<String> {
 fn non_blank_str(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Keep the persisted task relationship distinct from the foreground session
+/// that orchestrated a remote launch. `AH_SESSION_ID` is independently
+/// authorized by the server as `parent_session_id`; only an explicit
+/// `AH_TASK_ID` may claim that the new VM session belongs to a persisted task.
+fn vm_session_owner_ids<'a>(
+    task_id: Option<&'a str>,
+    parent_session_id: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    (
+        task_id.and_then(non_blank_str),
+        parent_session_id.and_then(non_blank_str),
+    )
 }
 
 fn remote_session_task_label_from_env() -> Option<String> {
@@ -645,12 +839,30 @@ async fn select_remote_starting_point_image(
     runtime: StartingPointRuntimeSelector,
     accepted_providers: &[&str],
 ) -> anyhow::Result<Option<RemoteStartingPointImage>> {
+    let db = crate::vm::recipe::open_starting_point_database().await?;
+    select_remote_starting_point_record_from_database(
+        &db,
+        working_dir,
+        mode,
+        runtime,
+        accepted_providers,
+    )
+    .await?
+    .as_ref()
+    .map(|record| remote_starting_point_image_from_record(record, accepted_providers))
+    .transpose()
+}
+
+pub(crate) async fn select_remote_starting_point_record_from_database(
+    db: &Database,
+    working_dir: &Path,
+    mode: StartingPointImageSelectionMode,
+    runtime: StartingPointRuntimeSelector,
+    accepted_providers: &[&str],
+) -> anyhow::Result<Option<StartingPointRecord>> {
     let Some(source) = remote_starting_point_image_source(working_dir) else {
         return Ok(None);
     };
-    let db = Database::open_default()
-        .await
-        .context("open local starting-point artifact database")?;
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
     let mut records = store.list_by_repo(&source.repo_url).await.with_context(|| {
@@ -669,9 +881,11 @@ async fn select_remote_starting_point_image(
         source.commit.as_deref(),
         source.branch.as_deref(),
     );
-    select_image_backed_layer4_record(&records, mode, &source_selector, &runtime)
-        .map(|record| remote_starting_point_image_from_record(record, accepted_providers))
-        .transpose()
+    let selected = select_image_backed_layer4_record(&records, mode, &source_selector, &runtime);
+    if let Some(record) = selected {
+        remote_starting_point_image_from_record(record, accepted_providers)?;
+    }
+    Ok(selected.cloned())
 }
 
 async fn select_exact_remote_starting_point_image(
@@ -679,19 +893,32 @@ async fn select_exact_remote_starting_point_image(
     runtime: StartingPointRuntimeSelector,
     accepted_providers: &[&str],
 ) -> anyhow::Result<RemoteStartingPointImage> {
-    let db = Database::open_default()
-        .await
-        .context("open local starting-point artifact database")?;
+    let db = crate::vm::recipe::open_starting_point_database().await?;
+    let record = select_exact_remote_starting_point_record_from_database(
+        &db,
+        id,
+        runtime,
+        accepted_providers,
+    )
+    .await?;
+    remote_starting_point_image_from_record(&record, accepted_providers)
+}
+
+pub(crate) async fn select_exact_remote_starting_point_record_from_database(
+    db: &Database,
+    id: &str,
+    runtime: StartingPointRuntimeSelector,
+    accepted_providers: &[&str],
+) -> anyhow::Result<StartingPointRecord> {
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
     let record = store.get_including_tombstoned(id).await.with_context(|| {
         format!("query starting-point image artifact '{id}' from the local artifact database")
     })?;
     validate_exact_image_backed_layer4_record(record.as_ref(), id, &runtime)?;
-    remote_starting_point_image_from_record(
-        record.as_ref().context("validated exact starting-point record disappeared")?,
-        accepted_providers,
-    )
+    let record = record.context("validated exact starting-point record disappeared")?;
+    remote_starting_point_image_from_record(&record, accepted_providers)?;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -721,7 +948,10 @@ fn starting_point_image_selection_mode_label(
     }
 }
 
-fn supports_legacy_linux_vm_starting_points(vm_orchestrator: &str, vm_guest_os: &str) -> bool {
+pub(crate) fn supports_legacy_linux_vm_starting_points(
+    vm_orchestrator: &str,
+    vm_guest_os: &str,
+) -> bool {
     match vm_orchestrator {
         "qemu" if cfg!(target_os = "linux") => vm_guest_os != "macos",
         "tart" if cfg!(target_os = "macos") => vm_guest_os == "linux",
@@ -730,7 +960,9 @@ fn supports_legacy_linux_vm_starting_points(vm_orchestrator: &str, vm_guest_os: 
     }
 }
 
-fn legacy_linux_vm_starting_point_providers(vm_orchestrator: &str) -> &'static [&'static str] {
+pub(crate) fn legacy_linux_vm_starting_point_providers(
+    vm_orchestrator: &str,
+) -> &'static [&'static str] {
     match vm_orchestrator {
         "qemu" | "auto" if cfg!(target_os = "linux") => {
             &["qemu", "qemu-linux", "qemu-kvm", "qemu-default"]
@@ -1118,13 +1350,13 @@ struct AgentHomeSessionPruneReport {
 ///
 /// The patterns correspond to different snapshot providers:
 /// - `git-worktrees/` - Git worktree-based isolation
-/// - `agentfs/` - AgentFS FUSE-based isolation
+/// - `agentharborfs/` - AgentHarborFS FUSE-based isolation
 /// - `zfs/` - ZFS snapshot-based isolation (cache path)
 /// - `btrfs/` - Btrfs snapshot-based isolation
 /// - `ah-zfs-clones/` - ZFS clone mountpoints (see `zfs.rs` mount_root at `/tmp/ah-zfs-clones/`)
 const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/.cache/ah/git-worktrees/",
-    "/.cache/ah/agentfs/",
+    "/.cache/ah/agentharborfs/",
     "/.cache/ah/zfs/",
     "/.cache/ah/btrfs/",
     "/tmp/ah-zfs-clones/",
@@ -1133,7 +1365,7 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
 /// Checks if a path is already within an Agent Harbor isolated workspace.
 ///
 /// This function detects whether the given path is under one of the Agent Harbor
-/// isolation directories (e.g., `~/.cache/ah/git-worktrees/`, `~/.cache/ah/agentfs/`).
+/// isolation directories (e.g., `~/.cache/ah/git-worktrees/`, `~/.cache/ah/agentharborfs/`).
 /// When running inside an already-isolated workspace, additional workspace preparation
 /// should be skipped to prevent double-isolation and ensure nested agent invocations
 /// work correctly.
@@ -1751,7 +1983,7 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
         || key.starts_with("AH_H5_FS_INTERPOSE_")
-        || key.starts_with("AGENTFS_INTERPOSE_")
+        || key.starts_with("AGENTHARBORFS_INTERPOSE_")
 }
 
 /// Build the complete environment for an untrusted local-sandbox agent.
@@ -2355,7 +2587,7 @@ impl AgentStartArgs {
             "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
             "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
             "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
-            "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+            "agentharborfs" => ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs,
             "disable" => ah_fs_snapshots::SnapshotProviderKind::Disable,
             _ => {
                 tracing::warn!(
@@ -2971,44 +3203,31 @@ impl AgentStartArgs {
             return true;
         }
 
-        let Some(access_token) =
-            Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"])
-        else {
-            if api_key_material == RemoteApiKeyMaterial::PlaceholderOnly {
+        match ah_credentials::claude::assess_claude_oauth(credentials, chrono::Utc::now()) {
+            Ok(Some(_)) => true,
+            Ok(None) if api_key_material == RemoteApiKeyMaterial::PlaceholderOnly => {
                 tracing::warn!(
                     path = %path.display(),
                     "Skipping Claude credential file for remote executor because it contains only a placeholder API key"
                 );
-                return false;
+                false
             }
-            tracing::warn!(
-                path = %path.display(),
-                "Skipping Claude credential file for remote executor because it has no supported auth material"
-            );
-            return false;
-        };
-
-        let has_refresh_token =
-            Self::json_string_at(credentials, &["claudeAiOauth", "refreshToken"]).is_some();
-        let Some(expires_at) =
-            Self::json_timestamp_at(credentials, &["claudeAiOauth", "expiresAt"])
-                .or_else(|| Self::json_timestamp_at(credentials, &["claudeAiOauth", "expires_at"]))
-        else {
-            return true;
-        };
-
-        let now = chrono::Utc::now().timestamp();
-        if expires_at <= now && !has_refresh_token {
-            tracing::warn!(
-                path = %path.display(),
-                expires_at,
-                access_token_len = access_token.len(),
-                "Skipping expired Claude OAuth credentials without a refresh token for remote executor"
-            );
-            return false;
+            Ok(None) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Skipping Claude credential file for remote executor because it has no supported auth material"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    reason = ?error.kind(),
+                    "Skipping Claude credential file that failed launch-readiness validation"
+                );
+                false
+            }
         }
-
-        true
     }
 
     fn codex_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
@@ -3364,43 +3583,24 @@ impl AgentStartArgs {
             // remain authoritative even though they need no OAuth refresh.
             return Ok(true);
         }
-        if !credentials.get("claudeAiOauth").is_some_and(serde_json::Value::is_object) {
+        let assessment =
+            ah_credentials::claude::assess_claude_oauth(&credentials, chrono::Utc::now()).map_err(
+                |error| {
+                    tracing::warn!(
+                        reason = ?error.kind(),
+                        "Selected Claude OAuth projection failed launch-readiness validation"
+                    );
+                    Self::claude_credential_preflight_error()
+                },
+            )?;
+        let Some(assessment) = assessment else {
             tracing::warn!(
                 "Selected Claude credential projection had no supported credential material"
             );
             return Err(Self::claude_credential_preflight_error());
-        }
-        if Self::json_string_at(&credentials, &["claudeAiOauth", "accessToken"]).is_none() {
-            tracing::warn!("Selected Claude OAuth projection had no usable access token");
-            return Err(Self::claude_credential_preflight_error());
-        }
-        let refreshable =
-            Self::json_string_at(&credentials, &["claudeAiOauth", "refreshToken"]).is_some();
-        let oauth = credentials
-            .get("claudeAiOauth")
-            .and_then(serde_json::Value::as_object)
-            .expect("claudeAiOauth object was checked above");
-        let expiry_values = [oauth.get("expiresAt"), oauth.get("expires_at")];
-        let expires_at = expiry_values
-            .iter()
-            .flatten()
-            .find_map(|value| Self::parse_credential_timestamp(value));
-        if expiry_values.iter().any(Option::is_some) && expires_at.is_none() {
-            tracing::warn!("Selected Claude OAuth projection had an invalid expiry timestamp");
-            return Err(Self::claude_credential_preflight_error());
-        }
-        let Some(expires_at) = expires_at else {
-            return Ok(true);
         };
-        let now = chrono::Utc::now().timestamp();
-        if expires_at > now.saturating_add(CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS) {
+        if assessment.state == ah_credentials::claude::ClaudeOAuthState::Current {
             return Ok(true);
-        }
-        if !refreshable {
-            tracing::warn!(
-                "Selected Claude OAuth projection expires inside the launch safety window and has no refresh token"
-            );
-            return Err(Self::claude_credential_preflight_error());
         }
 
         refresh(path).await.map(|_| true).map_err(|_| {
@@ -3797,6 +3997,19 @@ impl AgentStartArgs {
 
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
+        // Validate before acquiring an external execution boundary, but enter
+        // the delegated scope before credentials, workspace preparation, or
+        // recorder-environment scrubbing can create state that a re-exec would
+        // lose or duplicate. The inner invocation consumes the private scope
+        // marker here and carries this root through to sandbox construction.
+        self.validate_args()?;
+        #[cfg(target_os = "linux")]
+        let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
+            Some(crate::sandbox::acquire_delegated_cgroup_root()?)
+        } else {
+            None
+        };
+
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials().await?;
 
@@ -3809,9 +4022,6 @@ impl AgentStartArgs {
             resolved_credentials = ?matches!(resolved_credentials, ResolvedCredentials::Account(_)),
             "AgentStartArgs::run() called"
         );
-
-        // Validate command-line arguments
-        self.validate_args()?;
 
         // Desktop session lifecycle — must be created before agent starts
         // and kept alive until agent exits. When this goes out of scope,
@@ -3915,31 +4125,31 @@ impl AgentStartArgs {
             "Agent workspace prepared"
         );
 
-        // When using agentfs-interpose workspace, inject the interpose shim so
-        // the agent's file I/O goes through the AgentFS overlay.
+        // When using agentharborfs-interpose workspace, inject the interpose shim so
+        // the agent's file I/O goes through the AgentHarborFS overlay.
         if let Some(ref workspace) = prepared_workspace {
-            if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::AgentFs
+            if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs
                 && matches!(
                     self.fs_snapshots,
-                    crate::tui::FsSnapshotsType::AgentfsInterpose
-                        | crate::tui::FsSnapshotsType::Agentfs
+                    crate::tui::FsSnapshotsType::AgentHarborFsInterpose
+                        | crate::tui::FsSnapshotsType::AgentHarborFs
                 )
             {
-                if let Some(shim_path) = crate::sandbox::find_agentfs_interpose_shim() {
+                if let Some(shim_path) = crate::sandbox::find_agentharborfs_interpose_shim() {
                     let preload_var = if cfg!(target_os = "macos") {
                         "DYLD_INSERT_LIBRARIES"
                     } else {
                         "LD_PRELOAD"
                     };
 
-                    // SBI-M4b sibling — AgentFS static-binary LEAK guard. The
-                    // agentfs-interpose shim rides LD_PRELOAD, which is a NO-OP on
+                    // SBI-M4b sibling — AgentHarborFS static-binary LEAK guard. The
+                    // agentharborfs-interpose shim rides LD_PRELOAD, which is a NO-OP on
                     // an LD_PRELOAD-immune (static / static-pie / Go, no PT_INTERP)
                     // agent such as grok — so injecting it here would silently let
                     // the agent's file writes LEAK to the host FS while the harness
                     // believes the overlay is active. Mirror the SBI-M4b gate: when
                     // the resolved agent binary is immune, DO NOT inject the no-op
-                    // preload and either (hybrid) hand the AgentFS socket to the
+                    // preload and either (hybrid) hand the AgentHarborFS socket to the
                     // in-tracee H5 file interpose, or fail loud (never leak).
                     // Dynamic agents fall straight through — byte-identical.
                     // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
@@ -3956,7 +4166,7 @@ impl AgentStartArgs {
                     if static_immune {
                         // The interpose socket the shim would have used; hand it to
                         // the in-tracee H5 file policy under hybrid, else fail loud.
-                        let interpose_socket = std::env::var("AGENTFS_INTERPOSE_SOCKET")
+                        let interpose_socket = std::env::var("AGENTHARBORFS_INTERPOSE_SOCKET")
                             .ok()
                             .filter(|v| !v.is_empty());
                         let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
@@ -3964,51 +4174,52 @@ impl AgentStartArgs {
                             .or_else(|| std::env::var("AH_STATIC_INTERCEPT").ok());
                         if method.as_deref() == Some("hybrid") {
                             if let Some(sock) = interpose_socket {
-                                let prefix = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
-                                    .ok()
-                                    .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| "/".to_string());
+                                let prefix =
+                                    std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT")
+                                        .ok()
+                                        .filter(|v| !v.is_empty())
+                                        .unwrap_or_else(|| "/".to_string());
                                 std::env::set_var("AH_H5_FS_INTERPOSE_SOCKET", &sock);
                                 std::env::set_var("AH_H5_FS_INTERPOSE_PREFIX", &prefix);
                                 tracing::info!(
-                                    target: "ah::agent::agentfs",
+                                    target: "ah::agent::agentharborfs",
                                     socket = %sock,
                                     prefix = %prefix,
-                                    "AgentFS interpose: static agent — routing file mutations \
+                                    "AgentHarborFS interpose: static agent — routing file mutations \
                                      to the in-tracee H5 policy (hybrid) instead of the no-op \
                                      LD_PRELOAD shim"
                                 );
                             } else {
                                 tracing::warn!(
-                                    target: "ah::agent::agentfs",
-                                    "AgentFS interpose requested for a static agent under hybrid, \
-                                     but AGENTFS_INTERPOSE_SOCKET is unset — no endpoint to \
+                                    target: "ah::agent::agentharborfs",
+                                    "AgentHarborFS interpose requested for a static agent under hybrid, \
+                                     but AGENTHARBORFS_INTERPOSE_SOCKET is unset — no endpoint to \
                                      forward to; skipping the no-op preload"
                                 );
                             }
                         } else {
                             anyhow::bail!(
-                                "AgentFS file-interposition (--fs-snapshots agentfs-interpose) was \
+                                "AgentHarborFS file-interposition (--fs-snapshots agentharborfs-interpose) was \
                                  requested for a static / LD_PRELOAD-immune agent ({agent_software:?}), \
-                                 but the agentfs-interpose shim rides LD_PRELOAD and cannot load into \
+                                 but the agentharborfs-interpose shim rides LD_PRELOAD and cannot load into \
                                  it — the agent's file writes would LEAK to the host FS. Re-run with \
                                  `--static-syscall-interception-method hybrid` so the in-tracee H5 \
-                                 file policy forwards the agent's file mutations to the AgentFS \
+                                 file policy forwards the agent's file mutations to the AgentHarborFS \
                                  overlay endpoint."
                             );
                         }
                     } else {
                         std::env::set_var(preload_var, prepend_path_var(preload_var, &shim_path));
                         tracing::info!(
-                            target: "ah::agent::agentfs",
+                            target: "ah::agent::agentharborfs",
                             shim = %shim_path.display(),
-                            "Injecting AgentFS interpose shim via {preload_var}"
+                            "Injecting AgentHarborFS interpose shim via {preload_var}"
                         );
                     }
                 } else {
                     tracing::warn!(
-                        "AgentFS interpose shim not found; file I/O interposition disabled. \
-                         Build with: cargo build -p agentfs-interpose-shim"
+                        "AgentHarborFS interpose shim not found; file I/O interposition disabled. \
+                         Build with: cargo build -p agentharborfs-interpose-shim"
                     );
                 }
             }
@@ -4500,8 +4711,12 @@ impl AgentStartArgs {
                     }
                 });
 
-                #[allow(deprecated)]
-                let mut sandbox = crate::sandbox::create_sandbox_from_args(
+                let delegated_cgroup_root = delegated_cgroup_root.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Linux local sandbox reached construction without a delegated cgroup root"
+                    )
+                })?;
+                let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
                     allow_kvm,
@@ -4510,6 +4725,7 @@ impl AgentStartArgs {
                     &extended_mount_rw,
                     &self.overlay,
                     Some(&config.working_dir),
+                    delegated_cgroup_root,
                 )?;
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
@@ -4652,8 +4868,8 @@ impl AgentStartArgs {
                     // Restricted sessions also use slirp, but only when an
                     // enforceable deny-by-default LLM/broker policy is present.
                     allow_internet: egress_plan.allow_internet,
-                    agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
-                    agentfs_interpose_runtime_dir: None,
+                    agentharborfs_overlay: None, // AgentHarborFS bind-mount not configured for agent start
+                    agentharborfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
                     // IP-literal endpoints cannot populate the DNS-informed
@@ -4902,7 +5118,7 @@ impl AgentStartArgs {
                         // enforced. Running anyway would advertise an
                         // isolation property the sandbox does not provide,
                         // which is a security hole rather than a degraded
-                        // mode — so fail loud, exactly as the AgentFS
+                        // mode — so fail loud, exactly as the AgentHarborFS
                         // interpose path does when its shim is missing.
                         return Err(anyhow::anyhow!(
                             "network isolation is required for this session (--allow-network \
@@ -6739,7 +6955,7 @@ impl AgentStartArgs {
             let command_redirect = command_redirect_from_config(&config);
             // Seed the shim merge from the value ALREADY pending on the agent
             // config (NOT `ah`'s process env): for a remote session
-            // `remote_agent_env` has set `LD_PRELOAD=<agentfs-interpose-shim>` on
+            // `remote_agent_env` has set `LD_PRELOAD=<agentharborfs-interpose-shim>` on
             // the config, and the agent must carry BOTH the FS-interpose and
             // command-trace shims. Seeding from the process env (empty) would
             // overwrite the FS shim and the agent's file edits would leak to the
@@ -6863,7 +7079,7 @@ impl AgentStartArgs {
         }
 
         // Set snapshot command to use full path to ah agent fs snapshot.
-        // Suppress stderr so that provider-unavailable errors (e.g. no AgentFS daemon,
+        // Suppress stderr so that provider-unavailable errors (e.g. no AgentHarborFS daemon,
         // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
         // fires but no snapshot provider is configured.
         if let Ok(ah_path) = ah_full_path() {
@@ -8402,16 +8618,18 @@ impl AgentStartArgs {
         // Register this ACP runner before sending events. Consumers still accept
         // the legacy raw session-id opener, but the versioned frame is the
         // durable daemon/runner protocol and preserves resume metadata.
-        TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
-            session_id: session_id.as_bytes().to_vec(),
-            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
-            last_event_seq: 0,
-        })
-        .write_to(&mut socket)
+        write_task_manager_message_bounded(
+            &mut socket,
+            &TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+                last_event_seq: 0,
+            }),
+        )
         .await
         .context("Failed to write task-manager runner registration")?;
 
-        let (mut socket_reader, writer) = tokio::io::split(socket);
+        let (mut primary_socket_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config
@@ -8462,6 +8680,12 @@ impl AgentStartArgs {
             .context("Failed to create ACP session")?;
         info!("AcpAgentSession created successfully");
 
+        // ACP EndTurn is repromptable by default. A direct non-interactive
+        // launch has deliberately disabled the reverse prompt subscriber, so
+        // make its first completed turn terminal; interactive launches retain
+        // the process for durable follow-up delivery.
+        session.set_terminate_after_turn(self.non_interactive);
+
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
         // DECISION rather than only the ambient env. The parent (`ah ssh` /
         // `ah task`) built one `CommandRedirect::Remote` and serialized its
@@ -8489,22 +8713,37 @@ impl AgentStartArgs {
         // await it after the session ends to ensure all events are flushed.
         let mut writer = writer;
         let socket_writer_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
             while let Some((sid, event)) = event_rx.recv().await {
                 if let Some(session_event) = task_event_to_session_event(&sid, &event) {
                     let msg = TaskManagerMessage::SessionEvent(session_event);
-                    if let Err(e) = msg.write_to(&mut writer).await {
-                        tracing::error!("Failed to forward event to task manager socket: {}", e);
-                        break;
-                    }
+                    write_task_manager_message_bounded(&mut writer, &msg).await?;
                 }
             }
 
-            // Explicitly flush the socket to ensure all events are sent before we exit.
-            // Without this, buffered writes might be discarded when the writer is dropped.
-            if let Err(e) = writer.flush().await {
-                tracing::warn!("Failed to flush task manager socket: {}", e);
+            // Flush every event and then announce the producer drain. The task
+            // manager treats that barrier as the publication point: only then
+            // can it know that the last status frame is the process-exit status
+            // rather than an earlier turn-level failure.
+            //
+            // `finish_producer_stream` sends the explicit
+            // `TaskManagerMessage::ProducerDrained` frame *and* attempts the
+            // transport half-close, because a Windows named pipe cannot
+            // half-close at all and a task manager predating the frame only
+            // understands EOF.
+            match tokio::time::timeout(
+                TASK_MANAGER_SOCKET_WRITE_TIMEOUT,
+                ah_core::task_manager_wire::finish_producer_stream(&mut writer),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "task-manager producer drain timed out after {} seconds",
+                        TASK_MANAGER_SOCKET_WRITE_TIMEOUT.as_secs()
+                    ),
+                )),
             }
         });
 
@@ -8554,94 +8793,280 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
-        session.start().await.context("Failed to start ACP session")?;
-        info!("ACP session started, waiting for completion or follow-up prompts...");
-
-        // Spawn a task that reads control frames from the task-manager socket
-        // and forwards SendPrompt requests into a channel. The launcher's main
-        // task drains the channel and dispatches into `session.send_prompt`.
-        // This is the back half of `LocalTaskManager::send_prompt` (which writes
-        // SendPrompt frames into recorder_senders) and unblocks the test harness's
-        // mid-session prompt injection path.
-        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let session_id_for_socket_reader = session_id.clone();
-        let socket_reader_task = tokio::spawn(async move {
-            loop {
-                match TaskManagerMessage::read_from(&mut socket_reader).await {
-                    Ok(TaskManagerMessage::SendPrompt(bytes)) => match String::from_utf8(bytes) {
-                        Ok(text) => {
-                            tracing::info!(
-                                session_id = %session_id_for_socket_reader,
-                                prompt_len = text.len(),
-                                "Received SendPrompt from task manager socket"
-                            );
-                            if prompt_tx.send(text).is_err() {
-                                tracing::debug!("Prompt receiver dropped; exiting socket reader");
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                session_id = %session_id_for_socket_reader,
-                                error = %e,
-                                "Discarding SendPrompt with non-UTF-8 bytes"
-                            );
-                        }
-                    },
-                    Ok(other) => {
-                        tracing::trace!(
-                            session_id = %session_id_for_socket_reader,
-                            ?other,
-                            "Ignoring non-SendPrompt frame on launcher socket reader"
-                        );
-                    }
-                    Err(e) => {
-                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                            tracing::debug!(
-                                session_id = %session_id_for_socket_reader,
-                                error = %e,
-                                "Task-manager socket reader exited"
-                            );
-                        }
-                        break;
-                    }
+        if let Err(error) = session.start().await {
+            session.detach_sinks();
+            drop(session);
+            drop(primary_socket_reader);
+            match socket_writer_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(writer_error)) => {
+                    tracing::warn!(%writer_error, "Socket writer failed during ACP startup cleanup");
+                }
+                Err(writer_error) => {
+                    tracing::warn!(%writer_error, "Socket writer task failed during ACP startup cleanup");
                 }
             }
-        });
+            return Err(error).context("Failed to start ACP session");
+        }
+        info!("ACP session started, waiting for completion or follow-up prompts...");
+
+        let (prompt_tx, mut prompt_rx) =
+            tokio::sync::mpsc::channel::<DirectSocketPrompt>(ACP_PROMPT_QUEUE_CAPACITY);
+        let socket_reader_task = if direct_acp_structured_prompt_enabled(self.non_interactive) {
+            // Structured follow-up prompts travel on a dedicated reverse channel.
+            // Register only after the ACP session has started: registration is the
+            // readiness signal observed by the task manager, so it must not be
+            // visible while there is not yet a consumer capable of dispatching a
+            // frame through `session.send_prompt`.
+            let prompt_socket = async {
+                let mut prompt_socket = ipc_connect(socket_path)
+                    .await
+                    .context("connect structured-prompt subscriber socket")?;
+                write_prompt_subscriber_registration(&mut prompt_socket, &session_id)
+                    .await
+                    .context("write structured-prompt registration")?;
+                match tokio::time::timeout(
+                    TASK_MANAGER_SOCKET_READ_TIMEOUT,
+                    TaskManagerMessage::read_from(&mut prompt_socket),
+                )
+                .await
+                {
+                    Ok(Ok(TaskManagerMessage::PromptSubscriberReady(1))) => {}
+                    Ok(Ok(other)) => {
+                        anyhow::bail!("unexpected structured-prompt readiness frame: {other:?}")
+                    }
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => anyhow::bail!("structured-prompt readiness timed out"),
+                }
+                anyhow::Ok(prompt_socket)
+            }
+            .await;
+            match prompt_socket {
+                Err(error) => {
+                    // This launcher has no viewer, so the reverse socket is
+                    // its only possible follow-up source. Continuing after a
+                    // failed registration would leave a headless ACP process
+                    // alive after EndTurn with no way to prompt it again.
+                    tracing::error!(
+                        session_id = %session_id,
+                        %error,
+                        "Structured-prompt reverse channel unavailable"
+                    );
+                    drop(prompt_tx);
+                    let stop_result = session.stop().await;
+                    session.detach_sinks();
+                    drop(session);
+                    drop(primary_socket_reader);
+                    match socket_writer_task.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(writer_error)) => {
+                            tracing::warn!(%writer_error, "Socket writer failed during prompt setup cleanup");
+                        }
+                        Err(writer_error) => {
+                            tracing::warn!(%writer_error, "Socket writer task failed during prompt setup cleanup");
+                        }
+                    }
+                    return match stop_result {
+                        Ok(()) => Err(error).context("establish structured-prompt reverse channel"),
+                        Err(stop_error) => Err(error).context(format!(
+                            "establish structured-prompt reverse channel; stopping the started ACP session also failed: {stop_error}"
+                        )),
+                    };
+                }
+                Ok(mut prompt_socket) => {
+                    // Spawn a task that reads control frames from the dedicated prompt socket
+                    // and forwards SendPrompt requests into a channel. The launcher's main
+                    // task drains the channel and dispatches into `session.send_prompt`.
+                    // This is the back half of `TaskManager::send_prompt`: successful reads
+                    // are dispatched through the ACP session's structured prompt API.
+                    let session_id_for_socket_reader = session_id.clone();
+                    let replay_cache =
+                        ah_core::structured_prompt::PromptOperationReplayCache::default();
+                    let socket_reader_task = tokio::spawn(async move {
+                        loop {
+                            let frame = tokio::time::timeout(
+                                TASK_MANAGER_SOCKET_READ_TIMEOUT,
+                                TaskManagerMessage::read_from(&mut prompt_socket),
+                            )
+                            .await;
+                            match frame {
+                                Ok(Ok(TaskManagerMessage::SendPromptOperation(operation))) => {
+                                    let operation_id =
+                                        match String::from_utf8(operation.operation_id) {
+                                            Ok(id) if !id.is_empty() => id,
+                                            _ => break,
+                                        };
+                                    let prompt = operation.prompt;
+                                    let outcome = match replay_cache
+                                        .classify(&operation_id, &prompt)
+                                    {
+                                        ah_core::structured_prompt::PromptOperationReplay::Completed(
+                                            outcome,
+                                        ) => outcome,
+                                        ah_core::structured_prompt::PromptOperationReplay::PayloadConflict => {
+                                            ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(
+                                                format!(
+                                                    "stable operation {operation_id} was replayed with a different prompt"
+                                                ),
+                                            )
+                                        }
+                                        ah_core::structured_prompt::PromptOperationReplay::Fresh => {
+                                            let text = match std::str::from_utf8(&prompt) {
+                                                Ok(text) => text.to_string(),
+                                                Err(_) => break,
+                                            };
+                                            let (completed, completion) =
+                                                tokio::sync::oneshot::channel();
+                                            let queued = tokio::time::timeout(
+                                                ACP_PROMPT_QUEUE_TIMEOUT,
+                                                prompt_tx.send(DirectSocketPrompt {
+                                                    operation_id: operation_id.clone(),
+                                                    text,
+                                                    completed,
+                                                }),
+                                            )
+                                            .await;
+                                            let outcome = match queued {
+                                                Ok(Ok(())) => match tokio::time::timeout(
+                                                    ACP_PROMPT_DISPATCH_TIMEOUT
+                                                        + std::time::Duration::from_secs(1),
+                                                    completion,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(Ok(()))) => ah_core::structured_prompt::PromptWriteOutcome::Accepted,
+                                                    Ok(Ok(Err(error))) => ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(error),
+                                                    Ok(Err(_)) => ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(
+                                                        "ACP dispatch loop closed".to_string(),
+                                                    ),
+                                                    Err(_) => ah_core::structured_prompt::PromptWriteOutcome::Ambiguous(
+                                                        "ACP dispatch completion timed out".to_string(),
+                                                    ),
+                                                },
+                                                Ok(Err(_)) => ah_core::structured_prompt::PromptWriteOutcome::ExplicitlyRejected(
+                                                    "ACP dispatch queue closed before enqueue".to_string(),
+                                                ),
+                                                Err(_) => ah_core::structured_prompt::PromptWriteOutcome::ExplicitlyRejected(
+                                                    "ACP dispatch queue timed out before enqueue".to_string(),
+                                                ),
+                                            };
+                                            replay_cache.record(
+                                                &operation_id,
+                                                &prompt,
+                                                &outcome,
+                                            );
+                                            outcome
+                                        }
+                                    };
+                                    let (ack_status, ack_detail) = outcome.acknowledgement_fields();
+                                    let ack = TaskManagerMessage::PromptDeliveryAck(
+                                        ah_core::task_manager_wire::PromptDeliveryAckPayload {
+                                            operation_id: operation_id.into_bytes(),
+                                            accepted: ack_status,
+                                            detail: ack_detail,
+                                        },
+                                    );
+                                    if write_task_manager_message_bounded(&mut prompt_socket, &ack)
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(Ok(other)) => {
+                                    tracing::trace!(
+                                        session_id = %session_id_for_socket_reader,
+                                        ?other,
+                                        "Ignoring non-SendPrompt frame on launcher socket reader"
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                                        tracing::debug!(
+                                            session_id = %session_id_for_socket_reader,
+                                            error = %e,
+                                            "Task-manager socket reader exited"
+                                        );
+                                    }
+                                    break;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        session_id = %session_id_for_socket_reader,
+                                        "Task-manager prompt socket read timed out"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    Some(socket_reader_task)
+                }
+            }
+        } else {
+            // REST-created direct sessions are one-turn noninteractive
+            // launches. Leaving this sender alive would not advertise a
+            // socket, but dropping it also makes the disabled state explicit.
+            drop(prompt_tx);
+            None
+        };
 
         // Drive the session until it ends, while concurrently dispatching any
         // SendPrompt frames that arrive from the task manager.
-        loop {
+        let prompt_channel_open = socket_reader_task.is_some();
+        let session_result = loop {
             tokio::select! {
                 biased;
-                prompt = prompt_rx.recv() => {
+                prompt = prompt_rx.recv(), if prompt_channel_open => {
                     match prompt {
-                        Some(text) => {
-                            if let Err(e) = session.send_prompt(&text).await {
+                        Some(prompt) => {
+                            if let Err(error) = dispatch_direct_socket_prompt(&mut session, prompt).await {
                                 tracing::error!(
                                     session_id = %session_id,
-                                    error = %e,
-                                    "Failed to dispatch SendPrompt into ACP session"
+                                    %error,
+                                    "Failed to dispatch SendPrompt into ACP session; revoking subscriber"
                                 );
+                                break Err(error);
                             }
                         }
                         None => {
-                            // Sender dropped (socket reader exited). Fall through
-                            // to wait for the session to end.
+                            // This direct launcher has no viewer. Once its only
+                            // follow-up source disappears it must revoke the
+                            // lease and stop the ACP child instead of becoming
+                            // a headless process that can never be prompted.
+                            // Give a simultaneously exiting child a short
+                            // chance to publish its authoritative status so a
+                            // normal two-socket teardown is not mislabeled.
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                session.run_until_ended(),
+                            )
+                            .await
+                            {
+                                Ok(result) => break result.context("ACP session failed"),
+                                Err(_) => break Err(anyhow::anyhow!(
+                                    "structured-prompt source closed while ACP session was running"
+                                )),
+                            }
                         }
                     }
                 }
                 res = session.run_until_ended() => {
-                    res.context("ACP session failed")?;
-                    break;
+                    // `run_until_ended` observes process termination, not an
+                    // ACP turn boundary. A live process remains pending here
+                    // and continues to accept prompts through the other select
+                    // branch. Once this future resolves, keeping the socket
+                    // registered would advertise a dead consumer.
+                    break res.context("ACP session failed");
                 }
             }
-        }
-        info!("ACP session completed");
+        };
 
-        // Stop the socket reader task — it will also exit on its own when the
-        // socket closes, but aborting ensures we don't block on it.
-        socket_reader_task.abort();
+        if session_result.is_ok() {
+            info!("ACP session completed");
+        } else if let Err(error) = session.stop().await {
+            tracing::warn!(%error, "Failed to stop ACP session after run failure");
+        }
 
         // Explicitly detach sinks to close the channel sender.
         // The sinks field is Arc<Mutex<Vec<...>>> so dropping the session alone
@@ -8651,10 +9076,48 @@ impl AgentStartArgs {
         session.detach_sinks();
         drop(session);
 
-        // Wait for the socket writer task to finish flushing all events.
-        // This ensures all events are written to the socket before we return.
-        if let Err(e) = socket_writer_task.await {
-            tracing::warn!("Socket writer task panicked: {:?}", e);
+        // First flush every recorder event, then wait until the task manager has
+        // applied the terminal status. Only after that authoritative lifecycle
+        // point may the dedicated prompt connection disappear. This prevents an
+        // externally visible Running-without-subscriber interval after exit.
+        let writer_result = match socket_writer_task.await {
+            Ok(result) => result
+                .map_err(anyhow::Error::from)
+                .context("flush terminal ACP session events to the task manager"),
+            Err(error) => {
+                Err(anyhow::Error::from(error).context("task-manager socket writer task failed"))
+            }
+        };
+        let prompt_shutdown_result = match socket_reader_task {
+            Some(socket_reader_task) if writer_result.is_ok() => {
+                revoke_prompt_subscriber_after_terminal_publication(
+                    &mut primary_socket_reader,
+                    socket_reader_task,
+                )
+                .await
+            }
+            Some(socket_reader_task) => abort_prompt_socket_reader(socket_reader_task).await,
+            None => Ok(()),
+        };
+        drop(primary_socket_reader);
+
+        let socket_shutdown_result = match (writer_result, prompt_shutdown_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(error), Err(prompt_error)) => Err(error.context(format!(
+                "structured-prompt subscriber shutdown also failed: {prompt_error:#}"
+            ))),
+        };
+        match (session_result, socket_shutdown_result) {
+            (Ok(()), Ok(())) => {}
+            (Err(error), Ok(())) => return Err(error),
+            (Ok(()), Err(error)) => return Err(error),
+            (Err(error), Err(shutdown_error)) => {
+                return Err(error.context(format!(
+                    "task-manager socket shutdown also failed: {shutdown_error:#}"
+                )));
+            }
         }
 
         info!(session_id = %session_id, "ACP session completed, all events flushed");
@@ -9447,9 +9910,9 @@ impl AgentStartArgs {
             let tenant_id_env = std::env::var("AH_VM_SESSION_TENANT_ID").ok();
             let project_id_env = std::env::var("AH_VM_SESSION_PROJECT_ID").ok();
             let task_label = remote_session_task_label_from_env();
-            let parent_session_id = args.session_id.as_deref().and_then(non_blank_str);
             let task_id_env = std::env::var("AH_TASK_ID").ok();
-            let task_id = task_id_env.as_deref().and_then(non_blank_str).or(parent_session_id);
+            let (task_id, parent_session_id) =
+                vm_session_owner_ids(task_id_env.as_deref(), args.session_id.as_deref());
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
@@ -11584,7 +12047,7 @@ fn prepend_path_var(var: &str, shim_path: &Path) -> String {
 /// config** rather than `ah`'s own process env.
 ///
 /// This is the remote-session-correct merge: a remote `ah ssh` / `ah task
-/// --remote` launch sets `LD_PRELOAD=<agentfs-interpose-shim>` on the agent
+/// --remote` launch sets `LD_PRELOAD=<agentharborfs-interpose-shim>` on the agent
 /// config (via `remote_agent_env`, flowing in as `--agent-flags`), and the
 /// command-trace block must then *prepend* the command-trace shim so the agent
 /// loads BOTH libraries. Reading `std::env::var(var)` (as `prepend_path_var`
@@ -11907,7 +12370,7 @@ mod tests {
 
     /// SSH-Remote-Sessions gap #1: the command-trace shim injection must merge
     /// with the `LD_PRELOAD` ALREADY pending on the agent config (e.g. the
-    /// AgentFS FS-interpose shim set by `remote::remote_agent_env`), NOT with
+    /// AgentHarborFS FS-interpose shim set by `remote::remote_agent_env`), NOT with
     /// `ah`'s own (empty) process env. Both shims must end up colon-joined so the
     /// agent's file ops AND its launched commands are interposed. The regression
     /// this guards: reading `std::env::var("LD_PRELOAD")` and then
@@ -11918,7 +12381,7 @@ mod tests {
     /// @spec specs/Public/SSH-Remote-Sessions.md
     #[test]
     fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
-        let fs_shim = "/lib/libagentfs_interpose_shim.so";
+        let fs_shim = "/lib/libagentharborfs_interpose_shim.so";
         let cmdtrace_shim = Path::new("/lib/libah_command_trace_shim.so");
 
         // The agent config already carries the FS-interpose shim (as
@@ -12220,6 +12683,44 @@ mod tests {
     }
 
     #[test]
+    fn vm_session_owner_ids_do_not_treat_foreground_review_session_as_task() {
+        let log = create_test_log("vm-session-owner-ids-foreground-review");
+        let _failure_log = FailureLog(log.clone());
+        let foreground_session = "7d27c42a-0974-4b2f-86f4-fe28fe65af51";
+
+        let foreground = vm_session_owner_ids(None, Some(foreground_session));
+        assert_eq!(
+            foreground,
+            (None, Some(foreground_session)),
+            "a recorder-created foreground review session must be sent only as parent_session_id; log={}",
+            log.display()
+        );
+
+        let task_backed = vm_session_owner_ids(
+            Some("  persisted-team-task  "),
+            Some("  recorder-parent-session  "),
+        );
+        assert_eq!(
+            task_backed,
+            (Some("persisted-team-task"), Some("recorder-parent-session")),
+            "an explicit AH_TASK_ID must remain a distinct, server-verified task link; log={}",
+            log.display()
+        );
+
+        let blank_task = vm_session_owner_ids(Some(" \n\t "), Some(foreground_session));
+        assert_eq!(
+            blank_task,
+            (None, Some(foreground_session)),
+            "blank task input must not claim ownership or suppress the authorized parent; log={}",
+            log.display()
+        );
+        append_test_log(
+            &log,
+            "foreground task_id=None parent_session_id=7d27c42a-0974-4b2f-86f4-fe28fe65af51; explicit task remains separate; blank task omitted",
+        );
+    }
+
+    #[test]
     fn remote_session_prompt_uses_resolved_launch_config_prompt() {
         let _log = create_test_log("remote-session-prompt-config");
         let mut args = vm_orch_test_args("vm", "qemu", "linux");
@@ -12310,6 +12811,39 @@ mod tests {
                     std::io::stderr().lock(),
                     "test log: {} ({size} bytes)",
                     self.0.display()
+                );
+            }
+        }
+    }
+
+    struct ResultFailureLog {
+        path: PathBuf,
+        completed: bool,
+    }
+
+    impl ResultFailureLog {
+        fn new(path: PathBuf) -> Self {
+            Self {
+                path,
+                completed: false,
+            }
+        }
+
+        fn complete(&mut self) {
+            self.completed = true;
+        }
+    }
+
+    impl Drop for ResultFailureLog {
+        fn drop(&mut self) {
+            if !self.completed && !std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
                 );
             }
         }
@@ -12715,6 +13249,233 @@ mod tests {
             }
             other => panic!("expected unsequenced SessionEvent::Log frame, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_registers_a_dedicated_prompt_subscriber() {
+        let log = create_test_log("direct-acp-prompt-subscriber-registration");
+        let _failure_log = FailureLog(log.clone());
+        let (mut client, mut server) = tokio::io::duplex(256);
+
+        let writer = tokio::spawn(async move {
+            write_prompt_subscriber_registration(&mut client, "acp-session-123").await
+        });
+        let registration = ah_core::task_manager_wire::TaskManagerMessage::read_from(&mut server)
+            .await
+            .expect("read prompt registration");
+        writer.await.expect("writer task").expect("write registration");
+        append_test_log(&log, &format!("registration={registration:?}"));
+
+        assert_eq!(
+            registration,
+            ah_core::task_manager_wire::TaskManagerMessage::RegisterPromptSubscriber(
+                b"acp-session-123".to_vec()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_keeps_prompt_subscriber_until_terminal_publication()
+    -> anyhow::Result<()> {
+        struct RevocationSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl Drop for RevocationSignal {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let log = create_test_log("direct-acp-terminal-publication-before-prompt-revocation");
+        let _failure_log = FailureLog(log.clone());
+        let mut result_log = ResultFailureLog::new(log.clone());
+        let (mut task_manager, mut launcher_reader) = tokio::io::duplex(256);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (revoked_tx, mut revoked_rx) = tokio::sync::oneshot::channel();
+        let prompt_reader = tokio::spawn(async move {
+            let _revocation_signal = RevocationSignal(Some(revoked_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("prompt reader started");
+
+        let mut shutdown = tokio::spawn(async move {
+            revoke_prompt_subscriber_after_terminal_publication(&mut launcher_reader, prompt_reader)
+                .await
+        });
+        tokio::task::yield_now().await;
+        let retained_before_publication = !shutdown.is_finished()
+            && matches!(
+                revoked_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+        append_test_log(
+            &log,
+            &format!("retained_before_publication={retained_before_publication}"),
+        );
+        assert!(
+            retained_before_publication,
+            "prompt subscriber was revoked before terminal publication; log={}",
+            log.display()
+        );
+
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)
+            .write_to(&mut task_manager)
+            .await
+            .expect("advertise terminal publication support");
+        tokio::task::yield_now().await;
+        assert!(
+            !shutdown.is_finished()
+                && matches!(
+                    revoked_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ),
+            "capability advertisement must not revoke the prompt subscriber"
+        );
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(1)
+            .write_to(&mut task_manager)
+            .await
+            .expect("publish terminal status acknowledgement");
+        let shutdown_result =
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut shutdown)
+                .await
+                .expect("launcher shutdown should finish after publication")
+                .expect("launcher shutdown task should not panic");
+        tokio::time::timeout(std::time::Duration::from_secs(1), revoked_rx)
+            .await
+            .expect("prompt reader should be revoked")
+            .expect("prompt revocation signal should be delivered");
+        append_test_log(&log, &format!("shutdown_result={shutdown_result:?}"));
+        if shutdown_result.is_ok() {
+            result_log.complete();
+        }
+        shutdown_result
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_accepts_legacy_task_manager_eof() -> anyhow::Result<()> {
+        let log = create_test_log("direct-acp-legacy-terminal-publication-fallback");
+        let _failure_log = FailureLog(log.clone());
+        let mut result_log = ResultFailureLog::new(log.clone());
+        let (task_manager, mut launcher_reader) = tokio::io::duplex(64);
+        drop(task_manager);
+
+        let result = await_terminal_status_publication(&mut launcher_reader).await;
+        append_test_log(&log, &format!("legacy_eof_result={result:?}"));
+        if result.is_ok() {
+            result_log.complete();
+        }
+        result.map_err(anyhow::Error::from)
+    }
+
+    #[tokio::test]
+    async fn direct_acp_launcher_rejects_eof_after_publication_capability() -> anyhow::Result<()> {
+        let log = create_test_log("direct-acp-terminal-publication-missing-ack");
+        let _failure_log = FailureLog(log.clone());
+        let mut result_log = ResultFailureLog::new(log.clone());
+        let (mut task_manager, mut launcher_reader) = tokio::io::duplex(64);
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)
+            .write_to(&mut task_manager)
+            .await?;
+        drop(task_manager);
+
+        let error = await_terminal_status_publication(&mut launcher_reader)
+            .await
+            .expect_err("negotiated publication requires an acknowledgement");
+        append_test_log(&log, &format!("missing_ack_error={error:?}"));
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        result_log.complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_acp_launcher_bounds_terminal_publication_ack_wait() {
+        let log = create_test_log("direct-acp-terminal-publication-ack-timeout");
+        let _failure_log = FailureLog(log.clone());
+        let (mut task_manager, mut launcher_reader) = tokio::io::duplex(64);
+        ah_core::task_manager_wire::TaskManagerMessage::TerminalStatusPublished(0)
+            .write_to(&mut task_manager)
+            .await
+            .expect("advertise terminal publication support");
+
+        let waiter =
+            tokio::spawn(
+                async move { await_terminal_status_publication(&mut launcher_reader).await },
+            );
+        tokio::task::yield_now().await;
+        tokio::time::advance(
+            TERMINAL_STATUS_PUBLICATION_TIMEOUT + std::time::Duration::from_millis(1),
+        )
+        .await;
+        let result = waiter.await.expect("publication waiter task");
+        append_test_log(&log, &format!("timeout_result={result:?}"));
+
+        assert_eq!(
+            result
+                .expect_err("missing terminal publication acknowledgement must time out")
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        drop(task_manager);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_acp_task_manager_write_is_bounded_when_peer_stalls() {
+        let log = create_test_log("direct-acp-task-manager-write-timeout");
+        let _failure_log = FailureLog(log.clone());
+        let (mut writer, _non_reading_peer) = tokio::io::duplex(16);
+        let message = ah_core::task_manager_wire::TaskManagerMessage::SendPrompt(vec![0; 1024]);
+        let task =
+            tokio::spawn(
+                async move { write_task_manager_message_bounded(&mut writer, &message).await },
+            );
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(TASK_MANAGER_SOCKET_WRITE_TIMEOUT).await;
+        let result = task.await.expect("bounded writer task");
+        append_test_log(&log, &format!("result={result:?}"));
+
+        assert_eq!(
+            result.expect_err("stalled write must time out").kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_acp_prompt_dispatch_is_bounded_when_agent_stalls() {
+        let log = create_test_log("direct-acp-prompt-dispatch-timeout");
+        let _failure_log = FailureLog(log.clone());
+        let task = tokio::spawn(async {
+            await_acp_prompt_dispatch(std::future::pending::<anyhow::Result<()>>()).await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(ACP_PROMPT_DISPATCH_TIMEOUT).await;
+        let result = task.await.expect("bounded ACP dispatch task");
+        append_test_log(&log, &format!("result={result:?}"));
+
+        assert!(
+            result
+                .expect_err("stalled ACP dispatch must time out")
+                .to_string()
+                .contains("ACP prompt dispatch timed out")
+        );
+    }
+
+    #[test]
+    fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
+        let log = create_test_log("direct-noninteractive-acp-no-prompt-subscriber");
+        let _failure_log = FailureLog(log.clone());
+        let noninteractive = direct_acp_structured_prompt_enabled(true);
+        let interactive = direct_acp_structured_prompt_enabled(false);
+        append_test_log(
+            &log,
+            &format!("noninteractive={noninteractive} interactive={interactive}"),
+        );
+
+        assert!(!noninteractive);
+        assert!(interactive);
     }
 
     /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.
@@ -15088,7 +15849,19 @@ mod tests {
         .await
         .expect("selected account credentials should be written");
 
-        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        // The tail of this test asserts on the VM starting-point failure, which
+        // is only reachable through a runtime the legacy image resolver
+        // supports. Hard-coding QEMU made the assertion unreachable on macOS
+        // (see `legacy_starting_point_vm_orchestrator`).
+        let Some((vm_orchestrator, vm_guest_os)) = legacy_starting_point_vm_orchestrator() else {
+            ci_skip_tracker::skip_void!(
+                "no VM runtime on this platform supports legacy image-backed \
+                 starting points, so the post-proxy-capture starting-point \
+                 lookup this test asserts on is unreachable here. Runs \
+                 unskipped on Linux (QEMU) and macOS (Tart with a Linux guest)."
+            );
+        };
+        let mut args = vm_orch_test_args("vm", vm_orchestrator, vm_guest_os);
         args.non_interactive = true;
         args.llm_api_proxy_url = Some("http://managed-proxy.invalid".to_string());
         args.llm_api_key = Some("proxy-session-key".to_string());
@@ -15447,7 +16220,7 @@ mod tests {
         let refresh_boundary_ms = u64::try_from(
             chrono::Utc::now()
                 .timestamp()
-                .saturating_add(CLAUDE_OAUTH_PREFLIGHT_REFRESH_BUFFER_SECS),
+                .saturating_add(ah_credentials::claude::CLAUDE_OAUTH_REFRESH_BUFFER_SECS),
         )
         .expect("current epoch should be positive")
         .saturating_mul(1_000);
@@ -17652,7 +18425,7 @@ trust_level = "trusted"
     /// Verifies that workspace preparation detects already-isolated paths.
     ///
     /// When the current directory is under one of the Agent Harbor isolation
-    /// directories (~/.cache/ah/git-worktrees/, ~/.cache/ah/agentfs/, etc.),
+    /// directories (~/.cache/ah/git-worktrees/, ~/.cache/ah/agentharborfs/, etc.),
     /// workspace preparation should be skipped to prevent double-isolation.
     /// This is critical for nested agent invocations where an outer agent
     /// spawns an inner agent - the inner agent should not attempt to create
@@ -17681,29 +18454,30 @@ trust_level = "trusted"
         );
     }
 
-    /// Verifies detection of AgentFS isolation paths.
+    /// Verifies detection of AgentHarborFS isolation paths.
     ///
-    /// AgentFS is a FUSE-based filesystem that provides copy-on-write
-    /// semantics for agent workspaces. Paths under ~/.cache/ah/agentfs/
+    /// AgentHarborFS is a FUSE-based filesystem that provides copy-on-write
+    /// semantics for agent workspaces. Paths under ~/.cache/ah/agentharborfs/
     /// should be recognized as already isolated.
     ///
     /// @tag workspace
     /// @tag unit
     #[test]
-    fn test_is_already_isolated_workspace_detects_agentfs() {
+    fn test_is_already_isolated_workspace_detects_agentharborfs() {
         use std::path::Path;
 
-        let agentfs_path = Path::new("/home/user/.cache/ah/agentfs/session-456/project");
+        let agentharborfs_path =
+            Path::new("/home/user/.cache/ah/agentharborfs/session-456/project");
         assert!(
-            super::is_already_isolated_workspace(agentfs_path),
-            "Path within agentfs should be detected as isolated"
+            super::is_already_isolated_workspace(agentharborfs_path),
+            "Path within agentharborfs should be detected as isolated"
         );
 
-        let agentfs_nested =
-            Path::new("/home/user/.cache/ah/agentfs/session-456/project/deep/nested/file.rs");
+        let agentharborfs_nested =
+            Path::new("/home/user/.cache/ah/agentharborfs/session-456/project/deep/nested/file.rs");
         assert!(
-            super::is_already_isolated_workspace(agentfs_nested),
-            "Deeply nested path within agentfs should be detected as isolated"
+            super::is_already_isolated_workspace(agentharborfs_nested),
+            "Deeply nested path within agentharborfs should be detected as isolated"
         );
     }
 
@@ -17829,8 +18603,8 @@ trust_level = "trusted"
         );
 
         // Partial pattern match - missing trailing slash in directory name
-        // This path contains "agentfs" as a file/directory name, not the pattern
-        let partial_match = Path::new("/home/user/.cache/ah/agentfs-backup");
+        // This path contains "agentharborfs" as a file/directory name, not the pattern
+        let partial_match = Path::new("/home/user/.cache/ah/agentharborfs-backup");
         assert!(
             !super::is_already_isolated_workspace(partial_match),
             "Partial pattern without trailing slash should NOT be detected as isolated"
@@ -17876,7 +18650,7 @@ trust_level = "trusted"
         );
 
         // macOS-style home directory
-        let macos_path = Path::new("/Users/bob/.cache/ah/agentfs/project");
+        let macos_path = Path::new("/Users/bob/.cache/ah/agentharborfs/project");
         assert!(
             super::is_already_isolated_workspace(macos_path),
             "macOS-style path should be detected as isolated"
@@ -17914,8 +18688,8 @@ trust_level = "trusted"
             "git-worktrees pattern should be defined"
         );
         assert!(
-            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentfs/"),
-            "agentfs pattern should be defined"
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentharborfs/"),
+            "agentharborfs pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),
@@ -19424,6 +20198,72 @@ trust_level = "trusted"
     // ---------------------------------------------------------------------------
     // VM orchestrator selection (Dev-VM-Sessions.md M1)
     // ---------------------------------------------------------------------------
+
+    /// The `(vm_orchestrator, vm_guest_os)` pair whose legacy image-backed
+    /// starting-point resolver is wired up on THIS host, or `None` where no
+    /// pair is.
+    ///
+    /// [`supports_legacy_linux_vm_starting_points`] accepts only QEMU/auto on
+    /// Linux and *explicit* Tart with a Linux guest on macOS. A test that
+    /// hard-codes `("qemu", "linux")` and then asserts on a starting-point
+    /// failure therefore does not merely lose coverage off Linux — it takes the
+    /// unsupported-runtime early return and fails with "the selected VM runtime
+    /// does not support legacy image-backed starting points" instead of the
+    /// error it was written to assert. Choosing the locally supported pair keeps
+    /// the SAME production path under test on every host, which is strictly
+    /// better than trading a red run for a skipped one.
+    ///
+    /// `None` is the genuine no-runtime case (currently Windows, where the
+    /// resolver supports nothing at all); callers record that through the CI
+    /// skip tracker so it stays visible rather than silent.
+    fn legacy_starting_point_vm_orchestrator() -> Option<(&'static str, &'static str)> {
+        if cfg!(target_os = "linux") {
+            Some(("qemu", "linux"))
+        } else if cfg!(target_os = "macos") {
+            Some(("tart", "linux"))
+        } else {
+            None
+        }
+    }
+
+    /// Regression: [`legacy_starting_point_vm_orchestrator`] must name a pair
+    /// the production predicate actually accepts.
+    ///
+    /// Without this, a change to `supports_legacy_linux_vm_starting_points`
+    /// would silently push every test that uses the helper back onto the
+    /// unsupported-runtime early return — the exact failure mode the helper
+    /// exists to remove, and one that only shows up as a confusing assertion
+    /// message far away from the cause.
+    #[test]
+    fn locally_supported_vm_orchestrator_reaches_the_legacy_starting_point_resolver() {
+        match legacy_starting_point_vm_orchestrator() {
+            Some((orchestrator, guest_os)) => {
+                assert!(
+                    supports_legacy_linux_vm_starting_points(orchestrator, guest_os),
+                    "({orchestrator}, {guest_os}) must reach the legacy starting-point \
+                     resolver on this platform"
+                );
+                assert!(
+                    !legacy_linux_vm_starting_point_providers(orchestrator).is_empty(),
+                    "({orchestrator}, {guest_os}) must have configured starting-point providers"
+                );
+            }
+            // Reporting `None` is only honest if the predicate really rejects
+            // every runtime here; otherwise the helper would be skipping tests
+            // on a platform that can in fact run them.
+            None => {
+                for (orchestrator, guest_os) in
+                    [("qemu", "linux"), ("auto", "linux"), ("tart", "linux")]
+                {
+                    assert!(
+                        !supports_legacy_linux_vm_starting_points(orchestrator, guest_os),
+                        "this platform was reported as having no legacy \
+                         starting-point runtime, yet ({orchestrator}, {guest_os}) is accepted"
+                    );
+                }
+            }
+        }
+    }
 
     /// Build a minimal `AgentStartArgs` for orchestrator-selection tests.
     ///

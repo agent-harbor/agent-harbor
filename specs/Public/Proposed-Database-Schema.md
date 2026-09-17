@@ -239,7 +239,7 @@ CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
 #### 7. fs_snapshots
 
 Filesystem snapshots for Agent Time-Travel. Links SessionMoments to actual
-filesystem snapshots (ZFS, Btrfs, AgentFS). This is the database representation
+filesystem snapshots (ZFS, Btrfs, AgentHarborFS). This is the database representation
 of REC_SNAPSHOT records from AHR files, with the actual filesystem snapshot reference.
 
 ```sql
@@ -257,7 +257,7 @@ CREATE TABLE fs_snapshots (
     pty_byte_offset BIGINT,                 -- Byte offset in PTY stream (for seek)
 
     -- Filesystem snapshot provider
-    provider TEXT NOT NULL,                 -- zfs, btrfs, agentfs, git
+    provider TEXT NOT NULL,                 -- zfs, btrfs, agentharborfs, git
     snapshot_ref TEXT NOT NULL,             -- Provider-specific reference (e.g., "pool/dataset@snap-001")
     snapshot_path TEXT,                     -- Mount path when mounted read-only
 

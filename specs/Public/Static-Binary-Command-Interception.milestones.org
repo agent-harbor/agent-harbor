@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The hybrid is COMPLETE and GREEN on x86_64-Linux — grok-native routes under the pure hybrid (inject shim → scan+patch syscall sites → arm seccomp backstop → DETACH → in-tracee route), with the ptrace exec-supervisor as the shipped default and the hybrid opt-in via ~--static-syscall-interception-method hybrid~. Real file bytes forward to the AgentFS daemon; the seccomp backstop handles missed exec (rewrite) + non-exec (openat redirect) via a USER_NOTIF notifier that ptrace-SEIZEs the missed thread. THREE items remain, all small and none blocking: (SBI-A) the aarch64 port — the ONLY item that needs ARM64 hardware; (SBI-FU1) notifier-side redirect for missed write/connect (today observe+continue; the in-.text body-patch is their full-fidelity path); (SBI-FU2) promote the raw-syscall layer into crates/stackable-hooks once a second no_std consumer exists.
+  :next_steps: The hybrid is COMPLETE and GREEN on x86_64-Linux — grok-native routes under the pure hybrid (inject shim → scan+patch syscall sites → arm seccomp backstop → DETACH → in-tracee route), with the ptrace exec-supervisor as the shipped default and the hybrid opt-in via ~--static-syscall-interception-method hybrid~. Real file bytes forward to the AgentHarborFS daemon; the seccomp backstop handles missed exec (rewrite) + non-exec (openat redirect) via a USER_NOTIF notifier that ptrace-SEIZEs the missed thread. THREE items remain, all small and none blocking: (SBI-A) the aarch64 port — the ONLY item that needs ARM64 hardware; (SBI-FU1) notifier-side redirect for missed write/connect (today observe+continue; the in-.text body-patch is their full-fidelity path); (SBI-FU2) promote the raw-syscall layer into crates/stackable-hooks once a second no_std consumer exists.
   :last_updated: 2026-07-12
   :current_milestone: M5
   :status: draft
@@ -10,8 +10,8 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Intercept and route the tool commands (and, in agentfs mode, the file/connect syscalls) of LD_PRELOAD-immune agents — statically-linked / static-pie / Go binaries such as the grok CLI — that the LD_PRELOAD command-trace + AgentFS interpose shims cannot load into. Two mechanisms: an external ptrace exec-supervisor (shipped default, linkage-agnostic) and a body-patch + seccomp-backstop hybrid (inject → patch → arm → detach; near-zero steady-state overhead + in-process file/connect/sudo parity).
-  :related_specs: Static-Binary-Command-Interception.md, SSH-Remote-Sessions.md, SSH-Remote-Sessions.milestones.org (M20 — the proxy-sourced allowlist prerequisite), Proxy-Driven-Command-Routing.md, Third-Party-Agents/Grok.md, Configuration.md
+  :initiative_goals: Intercept and route the tool commands (and, in agentharborfs mode, the file/connect syscalls) of LD_PRELOAD-immune agents — statically-linked / static-pie / Go binaries such as the grok CLI — that the LD_PRELOAD command-trace + AgentHarborFS interpose shims cannot load into. Two mechanisms: an external ptrace exec-supervisor (shipped default, linkage-agnostic) and a body-patch + seccomp-backstop hybrid (inject → patch → arm → detach; near-zero steady-state overhead + in-process file/connect/sudo parity).
+  :related_specs: Static-Binary-Command-Interception.md, SSH-Remote-Sessions.md, SSH-Remote-Sessions.milestones.org (M20 — the proxy-sourced allowlist prerequisite), Proxy-Driven-Command-Routing.md, 3rd-Party-Agents/Grok-Recording-Notes.md, Configuration.md
   :END:
 
   Design + rationale live in ~Static-Binary-Command-Interception.md~. This file
@@ -54,21 +54,21 @@
    :status: completed
    :END:
 *** Deliverables
-    - [X] F1 freestanding raw-syscall SSZ ~FsRequest~ client (~csrc/agentfs_fs_client.c~): handshake (~remote~ feature), Create/Open/Write/Close/Read, fd→handle table via ~memfd~; grok's file BYTES land in the overlay via the real ~ah-remote-session-daemon~ FS server, absent from host (~e5fdde0b7~).
+    - [X] F1 freestanding raw-syscall SSZ ~FsRequest~ client (~csrc/agentharborfs_fs_client.c~): handshake (~remote~ feature), Create/Open/Write/Close/Read, fd→handle table via ~memfd~; grok's file BYTES land in the overlay via the real ~ah-remote-session-daemon~ FS server, absent from host (~e5fdde0b7~).
     - [X] F2+F3 complete the seccomp backstop: missed exec AND non-exec → USER_NOTIF; notifier ptrace-SEIZEs + rewrites (F3 missed-exec → Route form; F2 missed-openat path redirect); multithread-safe (~752f7624c~).
 *** Verification
     - [X] The static-inject and remote grok-native matrices verify real overlay bytes, missed-exec routing, missed-openat redirection, and host non-leakage.
 
-** M4: Configuration, AgentFS static-binary guard, upstream, and robustness
+** M4: Configuration, AgentHarborFS static-binary guard, upstream, and robustness
    :PROPERTIES:
    :status: completed
    :END:
 *** Deliverables
     - [X] ~--static-syscall-interception-method <supervisor|hybrid>~ flag + TOML + ~AH_STATIC_SYSCALL_INTERCEPTION_METHOD~ ENV per Configuration.md; default supervisor (~47beb20a5~).
-    - [X] Static-binary guard on the agentfs-interpose ~LD_PRELOAD~ path (~remote.rs~/~pty_running_agent.rs~/~start.rs~): immune agents route to hybrid or fail loud instead of silently leaking file I/O to the host; new static-agent-agentfs interposition test (~67d54cbd2~).
+    - [X] Static-binary guard on the agentharborfs-interpose ~LD_PRELOAD~ path (~remote.rs~/~pty_running_agent.rs~/~start.rs~): immune agents route to hybrid or fail loud instead of silently leaking file I/O to the host; new static-agent-agentharborfs interposition test (~67d54cbd2~).
     - [X] Upstream fix in ~metacraft-labs/nim-stackable-hooks~ ~dev~: decoder relocates rel32/rel8 call/jmp/jcc in instruction-aware trampolines (~5a4a8aa~; objective, no downstream mention).
 *** Verification
-    - [X] Static-agent AgentFS interposition coverage and the grok-native hybrid cell pass with the documented CLI, TOML, and environment selections.
+    - [X] Static-agent AgentHarborFS interposition coverage and the grok-native hybrid cell pass with the documented CLI, TOML, and environment selections.
 
 ** M5: SBI-A aarch64 port (REQUIRES ARM64 hardware)
    :PROPERTIES:
@@ -95,7 +95,7 @@
 *** Deliverables
     The x86_64 reference maps to the following aarch64 equivalents:
     - [X] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~ ~scan_syscall_sites_aarch64~). A64 is fixed 4-byte (no variable-length decode). DONE + unit-tested.
-    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). SBI-A5c-1 additionally A64-ports the in-tracee NON-EXEC H5 FILE policy: the ~AH_HOOK_H5_NONEXEC~ hook stub saves the full caller-saved set ~x0..x15~, calls ~ah_h5_file_policy(nr, x0..x4)~ under an AAPCS64 frame, and honors the ~{skip, rc}~ protocol returned in ~x0:x1~ (the A64 analogue of the x86_64 ~rax:rdx~ pair) — on SKIP it puts the synthetic ~rc~ in ~x0~ and branches back past the site WITHOUT re-issuing the ~svc~; on PASSTHROUGH it re-issues ~movz x8,#nr; svc #0~ and replays the relocated tail. The SBI-F1 AgentFS SSZ ~FsRequest~ byte-forwarding client is ported to ~csrc/agentfs_fs_client_aarch64.c~ (wire bytes identical — LE SSZ is arch-agnostic; only the raw-syscall nrs change: read=63 write=64 close=57 socket=198 connect=203 setsockopt=208 getpid=172 getppid=173 getuid=174 getgid=176 memfd_create=279 openat=56, cross-checked against the VM's ~<asm-generic/unistd.h>~). SBI-A5c-3 additionally A64-ports the in-tracee H5 CONNECT-redirect policy (~ah_h5_connect_policy~, routed through the SAME ~AH_HOOK_H5_NONEXEC~ stub): a body-patched ~connect(203)~ to a redirect-matched ~AF_INET~ destination has its ~sockaddr_in~ REWRITTEN IN PLACE (in-process) to the local MITM per ~AH_H5_CONNECT_REDIRECT~ and the ~{skip=0}~ passthrough re-issues ~connect~ to the rewritten address — reaching x86_64 parity for the in-.text FAST path. ~renameat(38)~/~renameat2(276)~ under the prefix remain a documented PASSTHROUGH deferral on BOTH arches (the ~FsRequest~ interpose union has no rename verb — Open/Create/Close/Read/Write/GetAttr/Mkdir/Unlink/ReadDir/Truncate only — so a prefix-scoped rename lands on the local FS), i.e. rename is already at x86_64 parity and was never redirected there. The AgentFS notifier connect-rewrite backstop (FU1) already exists on aarch64; only the notifier F2/F3 exec/openat path is tracked separately.
+    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). SBI-A5c-1 additionally A64-ports the in-tracee NON-EXEC H5 FILE policy: the ~AH_HOOK_H5_NONEXEC~ hook stub saves the full caller-saved set ~x0..x15~, calls ~ah_h5_file_policy(nr, x0..x4)~ under an AAPCS64 frame, and honors the ~{skip, rc}~ protocol returned in ~x0:x1~ (the A64 analogue of the x86_64 ~rax:rdx~ pair) — on SKIP it puts the synthetic ~rc~ in ~x0~ and branches back past the site WITHOUT re-issuing the ~svc~; on PASSTHROUGH it re-issues ~movz x8,#nr; svc #0~ and replays the relocated tail. The SBI-F1 AgentHarborFS SSZ ~FsRequest~ byte-forwarding client is ported to ~csrc/agentharborfs_fs_client_aarch64.c~ (wire bytes identical — LE SSZ is arch-agnostic; only the raw-syscall nrs change: read=63 write=64 close=57 socket=198 connect=203 setsockopt=208 getpid=172 getppid=173 getuid=174 getgid=176 memfd_create=279 openat=56, cross-checked against the VM's ~<asm-generic/unistd.h>~). SBI-A5c-3 additionally A64-ports the in-tracee H5 CONNECT-redirect policy (~ah_h5_connect_policy~, routed through the SAME ~AH_HOOK_H5_NONEXEC~ stub): a body-patched ~connect(203)~ to a redirect-matched ~AF_INET~ destination has its ~sockaddr_in~ REWRITTEN IN PLACE (in-process) to the local MITM per ~AH_H5_CONNECT_REDIRECT~ and the ~{skip=0}~ passthrough re-issues ~connect~ to the rewritten address — reaching x86_64 parity for the in-.text FAST path. ~renameat(38)~/~renameat2(276)~ under the prefix remain a documented PASSTHROUGH deferral on BOTH arches (the ~FsRequest~ interpose union has no rename verb — Open/Create/Close/Read/Write/GetAttr/Mkdir/Unlink/ReadDir/Truncate only — so a prefix-scoped rename lands on the local FS), i.e. rename is already at x86_64 parity and was never redirected there. The AgentHarborFS notifier connect-rewrite backstop (FU1) already exists on aarch64; only the notifier F2/F3 exec/openat path is tracked separately.
     - [X] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width decode + relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~cbnz~ (imm19), ~tbz~/~tbnz~ (imm14); refuses ~adr~/~adrp~/~ldr~-literal (~csrc/stackable_linux_bodypatch_aarch64.c~). DONE + proven on HW.
     - [X] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B) + ~__clear_cache~. DONE + proven on HW (patched fn routes to hook).
     - [X] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~). SBI-A2: the ~TraceeSession~ driver is ported (~src/driver_aarch64.rs~, mapped to the ~driver~ path) — GETREGSET/SETREGSET register save/restore, ~svc #0~ syscall injection (nr ~x8~, args ~x0..x5~, ret ~x0~), ~NT_ARM_TLS~ ~tpidr_el0~ thread pointer, ~x30~ link-register blob/fn returns. DONE + tested on aarch64 HW (see Verification). ~exec_follow.rs~/~notifier.rs~ still call the x86_64 driver and are ported later (H4b/H3).
@@ -121,7 +121,7 @@
       the fail-safe (no allowlist socket) ran BOTH Local. Full aarch64 suite
       green in the VM: lib 24 passed; hybrid-exec-route 1; elf-loader/driver
       aarch64 2+1; 0 failed, 0 ignored. NOTE: the seccomp backstop "arm" step,
-      the H5 file/connect non-exec policies, and the AgentFS SSZ client remain
+      the H5 file/connect non-exec policies, and the AgentHarborFS SSZ client remain
       x86_64-only — the exec-route body-patch is the proven A64 path; ~arm~ /
       missed-site backstop is a later A64 pass.
     - SBI-A5b (seccomp PC-range backstop, GREEN on aarch64 HW): the seccomp
@@ -142,22 +142,22 @@
       ~cargo build -p ah-static-inject~ clean; the ~build.rs~ aarch64 shim stays
       ~0 DT_NEEDED~ with ~h3_backstop_aarch64.c~ folded in. NOTE: the external
       USER_NOTIF missed-exec/missed-openat NOTIFIER (route rewrite / path redirect)
-      + H5 non-exec policies + AgentFS SSZ client remain x86_64-only — the
+      + H5 non-exec policies + AgentHarborFS SSZ client remain x86_64-only — the
       in-process non-exec backstop proof (what this test covers) is the A5b scope.
-    - SBI-A5c-1 (F1 AgentFS byte-forwarding + H5 file redirect, GREEN on aarch64
-      HW): the in-tracee NON-EXEC H5 file-interpose policy + the SBI-F1 AgentFS
+    - SBI-A5c-1 (F1 AgentHarborFS byte-forwarding + H5 file redirect, GREEN on aarch64
+      HW): the in-tracee NON-EXEC H5 file-interpose policy + the SBI-F1 AgentHarborFS
       SSZ ~FsRequest~ client are proven end-to-end on a static-pie aarch64 musl
       fixture, POST-DETACH with NO tracer attached. ~tests/hybrid_h5_interpose_aarch64.rs~
       (aarch64 sibling of ~hybrid_h5_interpose.rs~'s file-redirect case) builds a
       fixture that ~openat(O_WRONLY|O_CREAT)~ + ~write~ + ~close~ TWO files via
       single ~movz x8,#56/64/57; svc #0~ stubs — one path UNDER the interpose
       ~AH_H5_FS_INTERPOSE_PREFIX~, one outside; injects the aarch64 hybrid shim
-      (with ~agentfs_fs_client_aarch64.c~ folded in — verified still ~0 DT_NEEDED~
+      (with ~agentharborfs_fs_client_aarch64.c~ folded in — verified still ~0 DT_NEEDED~
       / 0 undefined dynsyms, ~fsc_*~ + ~ah_h5_file_policy~ resolved internally) →
       scan ~svc~ → body-patch the openat/write/close sites with the A64
-      ~AH_HOOK_H5_NONEXEC~ hook → DETACH. A REAL AgentFS interpose FS server (the
+      ~AH_HOOK_H5_NONEXEC~ hook → DETACH. A REAL AgentHarborFS interpose FS server (the
       in-place remote-session backend, ~serve_inplace_fs_connection~) serves the
-      forwarded frames over the authoritative ~agentfs-proto~ SSZ wire under a
+      forwarded frames over the authoritative ~agentharborfs-proto~ SSZ wire under a
       confined overlay root. Observed (real, post-detach, no tracer): the
       redirected file's BYTES (~REDIRECTED-BYTES\n~) landed in the overlay at
       ~overlay_root/<prefix>/secret.txt~ via the Create→Write→Close FsRequest
@@ -194,7 +194,7 @@
       ah-static-inject~ suite green: 44 tests, 0 failed, 0 ignored, no hang;
       ~cargo build -p ah-static-inject~ warning-clean. NOTE (rename, honest): the
       ~renameat~/~renameat2~ sites are classified into the H5 file policy on both
-      arches but PASS THROUGH to the local FS — the ~agentfs-proto~ ~FsRequest~
+      arches but PASS THROUGH to the local FS — the ~agentharborfs-proto~ ~FsRequest~
       interpose union has NO rename verb (Open/Create/Close/Read/Write/GetAttr/
       Mkdir/Unlink/ReadDir/Truncate only) and the real ~serve_inplace_fs_connection~
       sink cannot serve one, so a "rename observable at the sink" outcome is not
@@ -398,7 +398,7 @@
         answers with a SYNTHETIC SUCCESS (~val~=bytes, the original ~write~ never
         runs) so the bytes land at the sink and are ABSENT from the original path.
         Coverage note: this routes to the FILESYSTEM redirect target (a path
-        rewrite, matching F2's model in this suite), NOT the AgentFS SSZ socket
+        rewrite, matching F2's model in this suite), NOT the AgentHarborFS SSZ socket
         sink — the in-~.text~ H5 body-patch remains the full-fidelity
         socket-forwarding write route. Writes to any other fd pass through.
     - NOTE (parallel track, NOT part of this milestone's aarch64 scope): x86_64
@@ -523,7 +523,7 @@
       agent — proven NATIVELY on Apple-Silicon against a REAL hardened-runtime
       (~codesign -o runtime~, verified present via ~codesign -dvvv~) Mach-O
       fixture, with a plain dynamic ad-hoc-signed control that classifies
-      not-immune and gets NO guard (~crates/ah-agents/tests/agentfs_static_guard_macos.rs~;
+      not-immune and gets NO guard (~crates/ah-agents/tests/agentharborfs_static_guard_macos.rs~;
       no VM, no entitlement, SIP-on). Mirrors the Linux static-pie guard cell.
     - [ ] The guard fires on the full SSH-remote macOS-target path end-to-end
       (mac runner + macOS daemon + macOS guest VM) (SSH-Remote-Sessions M5).

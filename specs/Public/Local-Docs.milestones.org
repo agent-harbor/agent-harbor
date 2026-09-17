@@ -633,7 +633,7 @@
 
 *** Deliverables
     - [x] Run ~cargo docset~ on workspace root
-    - [x] Verify docset includes workspace crates (ah-*, agentfs-*, etc.)
+    - [x] Verify docset includes workspace crates (ah-*, agentharborfs-*, etc.)
     - [x] Verify docset includes key dependencies (tokio, serde, axum)
     - [x] Create ~scripts/local-docs/build-rust-workspace-docset~ script
     - [x] Install docset to ~$DASHT_DOCSETS_DIR~ and validate search works
@@ -671,7 +671,7 @@
     cargo docset --no-deps --docset-name "Agent-Harbor-Workspace"
 
     # Generate for specific packages (explicit control)
-    cargo docset --package ah-sandbox --package agentfs-fuse --package tokio --package serde
+    cargo docset --package ah-sandbox --package agentharborfs-fuse --package tokio --package serde
     #+end_src
 
     Docset output structure:

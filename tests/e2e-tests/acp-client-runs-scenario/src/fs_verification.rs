@@ -5,7 +5,7 @@
 //!
 //! This module provides utilities to verify filesystem isolation properties
 //! after scenario execution. It ports verification patterns from
-//! `scripts/test-agentfs-sandbox.sh` into reusable Rust functions.
+//! `scripts/test-agentharborfs-sandbox.sh` into reusable Rust functions.
 //!
 //! # Verification Patterns
 //!

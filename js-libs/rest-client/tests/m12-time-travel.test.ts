@@ -41,7 +41,7 @@ describe('test_rest_client_session_time_travel', () => {
           id: 'snap-midpoint',
           ts: 5,
           label: 'midpoint',
-          provider: 'agentfs',
+          provider: 'agentharborfs',
           snapshot: {
             id: 'snap-midpoint',
             contentId: 'ah1s:midpoint',

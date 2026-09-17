@@ -218,7 +218,7 @@
       description: wiremock returns 3 paginated GraphQL responses (100 comments each, hasNextPage + endCursor); fetch_thread_paginated_with_budget(budget=50) accumulates all 300 then applies truncation to keep the latest 50 (databaseIds 251..300); wiremock observes exactly 3 GraphQL requests (one per page)
       status: passed
     - test_name: github_e2e_real_org_canary
-      file: docs/operations/github-cutover.md (manual test plan)
+      file: docs/operations/github-cutover.md
       description: Operator-driven manual cutover test: install the AH GitHub App into a real GitHub organization, create a test issue, @-mention the bot, observe the agent's reply comment, verify chat_webhook_deliveries has the delivery_id, revoke the install, verify chat_org_installs.revoked_at is set. M3 ships the runbook; the canary is GREEN when the operator executes all eight steps successfully
       status: passed
 

@@ -61,14 +61,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{debug, info, warn};
 
-// SC31: in-VM AgentFS branch wiring. When the host's launch request
-// carries `fs_snapshots = agentfs*`, the dispatcher uses
-// `AgentFsProvider::prepare_writable_workspace` to materialise a CoW
+// SC31: in-VM AgentHarborFS branch wiring. When the host's launch request
+// carries `fs_snapshots = agentharborfs*`, the dispatcher uses
+// `AgentHarborFsProvider::prepare_writable_workspace` to materialise a CoW
 // branch for the session and spawns the agent process so its cwd is
 // the branch's `/branches/<id>/...` path. The provider returns a
 // `PreparedWorkspace` whose Drop releases the branch — we hold it on
-// `InVmAgentFsSession` for the lifetime of the spawn.
-use ah_fs_snapshots::{AgentFsMode, AgentFsProvider};
+// `InVmAgentHarborFsSession` for the lifetime of the spawn.
+use ah_fs_snapshots::{AgentHarborFsMode, AgentHarborFsProvider};
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
@@ -230,14 +230,14 @@ pub struct InVmLocalServices {
     /// `git diff` runs against the same workspace the agent ran in.
     /// Sessions not in the map fall back to `default_cwd`.
     pub session_workdirs: Arc<RwLock<HashMap<String, PathBuf>>>,
-    /// SC31: per-session AgentFS branch handles, populated by
+    /// SC31: per-session AgentHarborFS branch handles, populated by
     /// `execute_agent` when the host request carries
-    /// `fs_snapshots = agentfs*`. The handle keeps the branch alive
+    /// `fs_snapshots = agentharborfs*`. The handle keeps the branch alive
     /// for the duration of the spawn; the `LocalServices` branch /
     /// diff methods consult this map first and fall back to the
     /// git-backed implementations when the session never bound a
     /// branch.
-    pub agentfs_sessions: Arc<RwLock<HashMap<String, InVmAgentFsSession>>>,
+    pub agentharborfs_sessions: Arc<RwLock<HashMap<String, InVmAgentHarborFsSession>>>,
     /// M13: where `ExecuteAgent` requests reaching this instance come
     /// from, which selects between identity source 2 (the local
     /// requesting user) and source 3 (the inferred workspace owner).
@@ -333,12 +333,12 @@ fn install_recorder_shutdown_handle(
     }
 }
 
-/// SC31: bookkeeping for a session that was launched under an AgentFS
+/// SC31: bookkeeping for a session that was launched under an AgentHarborFS
 /// branch. The Drop on `PreparedWorkspace` invokes the provider's
 /// cleanup path (cleans up the branch's overlay storage).
-pub struct InVmAgentFsSession {
+pub struct InVmAgentHarborFsSession {
     /// The provider that minted the branch. Kept alongside the
-    /// workspace so the AgentFS session state (sockets, branch ids)
+    /// workspace so the AgentHarborFS session state (sockets, branch ids)
     /// isn't reaped before we tear it down.
     pub provider: Arc<dyn FsSnapshotProvider>,
     /// The materialised workspace handle. `exec_path` is the
@@ -347,9 +347,9 @@ pub struct InVmAgentFsSession {
     pub workspace: PreparedWorkspace,
 }
 
-impl std::fmt::Debug for InVmAgentFsSession {
+impl std::fmt::Debug for InVmAgentHarborFsSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InVmAgentFsSession")
+        f.debug_struct("InVmAgentHarborFsSession")
             .field("provider_kind", &self.provider.kind())
             .field("exec_path", &self.workspace.exec_path)
             .field("cleanup_token", &self.workspace.cleanup_token)
@@ -368,13 +368,13 @@ impl InVmLocalServices {
     }
 
     async fn release_session_workspace_state(&self, session_id: &str, reason: &str) {
-        if let Some(session) = self.agentfs_sessions.write().await.remove(session_id) {
+        if let Some(session) = self.agentharborfs_sessions.write().await.remove(session_id) {
             debug!(
                 component = "in-vm-local-services",
                 session_id,
                 cleanup_token = %session.workspace.cleanup_token,
                 reason,
-                "SC31: releasing AgentFS branch handle for session"
+                "SC31: releasing AgentHarborFS branch handle for session"
             );
             drop(session);
         }
@@ -423,13 +423,13 @@ impl InVmLocalServices {
     /// surface a useful error when the daemon was started without a
     /// `default_cwd` pin.
     async fn resolve_branch_cwd(&self, branch_id: &str) -> Result<PathBuf, PullRpcError> {
-        // SC31: if `branch_id` matches a live AgentFS session id, prefer
+        // SC31: if `branch_id` matches a live AgentHarborFS session id, prefer
         // its branch-rooted exec_path so reads/writes/diffs land on the
         // CoW overlay rather than the bare lower layer. This makes the
-        // SC21-D3 methods "branch-aware" for AgentFS-backed sessions —
+        // SC21-D3 methods "branch-aware" for AgentHarborFS-backed sessions —
         // a `branch_diff(<session-id>, "main")` returns the same overlay
         // delta the agent's snapshots fuse with.
-        if let Some(session) = self.agentfs_sessions.read().await.get(branch_id) {
+        if let Some(session) = self.agentharborfs_sessions.read().await.get(branch_id) {
             return Ok(session.workspace.exec_path.clone());
         }
         if let Some(cwd) = self.default_cwd.clone() {
@@ -1590,15 +1590,15 @@ fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
 }
 
 /// SC31: parse the host's `ExecuteAgentRequest.fs_snapshots` string
-/// into a snapshot-provider kind tagged with the AgentFS mode (where
+/// into a snapshot-provider kind tagged with the AgentHarborFS mode (where
 /// relevant). Returns:
 ///
-/// - `Some((kind, mode))` when the request asked for an AgentFS-backed
-///   workspace (variants: `agentfs`, `agentfs-fuse`, `agentfs-interpose`,
-///   `agentfs-fskit`).
-/// - `Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose))` for
-///   `auto` and `agentfs` — the Linux VM/devcontainer bases expose an
-///   `agentfs-daemon` interpose socket at boot, not a pre-mounted FUSE
+/// - `Some((kind, mode))` when the request asked for an AgentHarborFS-backed
+///   workspace (variants: `agentharborfs`, `agentharborfs-fuse`, `agentharborfs-interpose`,
+///   `agentharborfs-fskit`).
+/// - `Some((SnapshotProviderKind::AgentHarborFs, AgentHarborFsMode::Interpose))` for
+///   `auto` and `agentharborfs` — the Linux VM/devcontainer bases expose an
+///   `agentharborfs-daemon` interpose socket at boot, not a pre-mounted FUSE
 ///   workspace.
 /// - `None` for `git`, `disable`, an empty string, or an unrecognised
 ///   value (caller falls back to the SC21-D3 git path).
@@ -1606,43 +1606,57 @@ fn allocate_mitm_proxy_addr() -> std::net::SocketAddr {
 /// Mirrors the local CLI's `FsSnapshotsType` to-provider mapping in
 /// `crates/ah-cli/src/agent/workspace.rs` lines 255-360 so the in-VM
 /// path uses the same vocabulary as `ah agent start --fs-snapshots`.
-fn parse_agentfs_request(value: &str) -> Option<(SnapshotProviderKind, AgentFsMode)> {
+fn parse_agentharborfs_request(value: &str) -> Option<(SnapshotProviderKind, AgentHarborFsMode)> {
     match value.trim().to_ascii_lowercase().as_str() {
-        // Auto: prefer the AgentFS interpose socket baked into the SC27/SC28
-        // image. `AgentFsMode::Auto` resolves to FUSE on Linux, which only
+        // Auto: prefer the AgentHarborFS interpose socket baked into the SC27/SC28
+        // image. `AgentHarborFsMode::Auto` resolves to FUSE on Linux, which only
         // works after a separate mount has already placed the workspace under
-        // an `.agentfs/control` tree.
-        "auto" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
-        "agentfs" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
-        "agentfs-fuse" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Fuse)),
-        "agentfs-interpose" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::Interpose)),
+        // an `.agentharborfs/control` tree.
+        "auto" => Some((
+            SnapshotProviderKind::AgentHarborFs,
+            AgentHarborFsMode::Interpose,
+        )),
+        "agentharborfs" => Some((
+            SnapshotProviderKind::AgentHarborFs,
+            AgentHarborFsMode::Interpose,
+        )),
+        "agentharborfs-fuse" => {
+            Some((SnapshotProviderKind::AgentHarborFs, AgentHarborFsMode::Fuse))
+        }
+        "agentharborfs-interpose" => Some((
+            SnapshotProviderKind::AgentHarborFs,
+            AgentHarborFsMode::Interpose,
+        )),
         // FSKit on macOS guests; on Linux the provider rejects the
         // mode at `prepare_writable_workspace` time and we fall back.
-        "agentfs-fskit" => Some((SnapshotProviderKind::AgentFs, AgentFsMode::FSKit)),
+        "agentharborfs-fskit" => Some((
+            SnapshotProviderKind::AgentHarborFs,
+            AgentHarborFsMode::FSKit,
+        )),
         _ => None,
     }
 }
 
-/// SC31: try to materialise an AgentFS branch for an in-VM session.
+/// SC31: try to materialise an AgentHarborFS branch for an in-VM session.
 ///
 /// Returns:
 /// - `Ok(Some(session))` on success — caller swaps the agent's cwd
 ///   to the branch's `exec_path` and stores `session` in
-///   `agentfs_sessions` so the branch survives the spawn.
+///   `agentharborfs_sessions` so the branch survives the spawn.
 /// - `Ok(None)` when the daemon socket isn't reachable (image bake
-///   didn't include `agentfs-daemon` or the systemd unit hasn't
+///   didn't include `agentharborfs-daemon` or the systemd unit hasn't
 ///   started yet) — caller falls back to the raw-cwd path with a
 ///   structured warn line.
 /// - `Err(e)` for unrecoverable errors (e.g. the provider rejected
 ///   the cwd as a system directory). The caller surfaces this as a
 ///   PullRpcError so the host knows the launch failed for a
 ///   non-recoverable reason.
-fn prepare_agentfs_session(
+fn prepare_agentharborfs_session(
     cwd: &Path,
-    mode: AgentFsMode,
-) -> Result<Option<InVmAgentFsSession>, String> {
-    let provider: Arc<dyn FsSnapshotProvider> = Arc::new(AgentFsProvider::with_mode(mode));
-    // Probe first: when the in-VM AgentFS daemon isn't running the
+    mode: AgentHarborFsMode,
+) -> Result<Option<InVmAgentHarborFsSession>, String> {
+    let provider: Arc<dyn FsSnapshotProvider> = Arc::new(AgentHarborFsProvider::with_mode(mode));
+    // Probe first: when the in-VM AgentHarborFS daemon isn't running the
     // provider's capability score collapses to zero. Honour the
     // fallback contract instead of failing the whole launch.
     let caps = provider.detect_capabilities(cwd);
@@ -1652,7 +1666,7 @@ fn prepare_agentfs_session(
             cwd = %cwd.display(),
             mode = ?mode,
             notes = ?caps.notes,
-            "SC31: AgentFS provider reports no capability; falling back to raw cwd"
+            "SC31: AgentHarborFS provider reports no capability; falling back to raw cwd"
         );
         return Ok(None);
     }
@@ -1664,15 +1678,15 @@ fn prepare_agentfs_session(
                 exec_path = %workspace.exec_path.display(),
                 cleanup_token = %workspace.cleanup_token,
                 mode = ?mode,
-                "SC31: prepared AgentFS branch for in-VM session"
+                "SC31: prepared AgentHarborFS branch for in-VM session"
             );
-            Ok(Some(InVmAgentFsSession {
+            Ok(Some(InVmAgentHarborFsSession {
                 provider,
                 workspace,
             }))
         }
         Err(e) => {
-            // Best-effort: AgentFS preparation can fail for benign
+            // Best-effort: AgentHarborFS preparation can fail for benign
             // reasons (daemon socket missing, FUSE not mounted on
             // this host, branch quota exceeded, …). Treat any
             // missing-daemon / not-mounted error as a "fall back"
@@ -1694,17 +1708,17 @@ fn prepare_agentfs_session(
                     cwd = %cwd.display(),
                     mode = ?mode,
                     error = %msg,
-                    "SC31: AgentFS prep failed for a benign reason; falling back to raw cwd"
+                    "SC31: AgentHarborFS prep failed for a benign reason; falling back to raw cwd"
                 );
                 return Ok(None);
             }
-            Err(format!("AgentFS prepare_writable_workspace: {e}"))
+            Err(format!("AgentHarborFS prepare_writable_workspace: {e}"))
         }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn agentfs_interpose_preload_var() -> &'static str {
+fn agentharborfs_interpose_preload_var() -> &'static str {
     if cfg!(target_os = "macos") {
         "DYLD_INSERT_LIBRARIES"
     } else {
@@ -1753,12 +1767,15 @@ fn ensure_agent_git_identity_env(env_vars: &mut Vec<(String, String)>) {
     ensure_launch_env(env_vars, "GIT_COMMITTER_EMAIL", "agent@agent-harbor.local");
 }
 
-fn propagate_agentfs_interpose_launch_env(env_vars: &mut Vec<(String, String)>, session_id: &str) {
+fn propagate_agentharborfs_interpose_launch_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_id: &str,
+) {
     for key in [
-        "AGENTFS_INTERPOSE_SOCKET",
-        "AGENTFS_INTERPOSE_EXE",
-        "AGENTFS_INTERPOSE_RUNTIME_DIR",
-        "AGENTFS_BRANCH_ID",
+        "AGENTHARBORFS_INTERPOSE_SOCKET",
+        "AGENTHARBORFS_INTERPOSE_EXE",
+        "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR",
+        "AGENTHARBORFS_BRANCH_ID",
     ] {
         if let Ok(value) = std::env::var(key) {
             upsert_launch_env(env_vars, key, value);
@@ -1767,8 +1784,8 @@ fn propagate_agentfs_interpose_launch_env(env_vars: &mut Vec<(String, String)>, 
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if let Some(shim_path) = crate::sandbox::find_agentfs_interpose_shim() {
-            let preload_var = agentfs_interpose_preload_var();
+        if let Some(shim_path) = crate::sandbox::find_agentharborfs_interpose_shim() {
+            let preload_var = agentharborfs_interpose_preload_var();
             let inherited_preload = std::env::var(preload_var).ok();
             let existing = env_vars
                 .iter()
@@ -1782,18 +1799,18 @@ fn propagate_agentfs_interpose_launch_env(env_vars: &mut Vec<(String, String)>, 
                 session_id = %session_id,
                 shim = %shim_path.display(),
                 preload_var,
-                "SC31: injecting AgentFS interpose shim into VM agent environment"
+                "SC31: injecting AgentHarborFS interpose shim into VM agent environment"
             );
         } else {
             warn!(
                 component = "in-vm-local-services",
                 session_id = %session_id,
-                "SC31: AgentFS interpose session prepared but interpose shim was not found; \
-                 agent writes may bypass the AgentFS branch"
+                "SC31: AgentHarborFS interpose session prepared but interpose shim was not found; \
+                 agent writes may bypass the AgentHarborFS branch"
             );
         }
     }
-    // On Windows the AgentFS interpose is loaded via a DLL install rather than
+    // On Windows the AgentHarborFS interpose is loaded via a DLL install rather than
     // LD_PRELOAD/DYLD_INSERT_LIBRARIES, so `session_id` is unused in the shim
     // injection path — consume it here to keep the signature stable.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -4617,16 +4634,16 @@ impl LocalServices for InVmLocalServices {
 
         let raw_cwd = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
 
-        // SC31: when the host's launch request asked for an AgentFS-
+        // SC31: when the host's launch request asked for an AgentHarborFS-
         // backed workspace, materialise a CoW branch and pivot the
         // agent's cwd to its `/branches/<id>/...` exec path. Failures
         // and missing-daemon scenarios fall back to the raw cwd so
         // the SC21-E1/E2 drop-privs path keeps working on substrates
         // without a baked daemon (lightest-weight path is preserved).
         let mut cwd_override = raw_cwd.clone();
-        let agentfs_request = request.fs_snapshots.and_then(parse_agentfs_request);
-        if let (Some((_kind, mode)), Some(ref base_cwd)) = (agentfs_request, &raw_cwd) {
-            match prepare_agentfs_session(base_cwd, mode) {
+        let agentharborfs_request = request.fs_snapshots.and_then(parse_agentharborfs_request);
+        if let (Some((_kind, mode)), Some(ref base_cwd)) = (agentharborfs_request, &raw_cwd) {
+            match prepare_agentharborfs_session(base_cwd, mode) {
                 Ok(Some(session)) => {
                     cwd_override = Some(session.workspace.exec_path.clone());
                     info!(
@@ -4635,9 +4652,9 @@ impl LocalServices for InVmLocalServices {
                         from = %base_cwd.display(),
                         to = %session.workspace.exec_path.display(),
                         provider = ?session.provider.kind(),
-                        "SC31: pivoting agent cwd onto AgentFS branch"
+                        "SC31: pivoting agent cwd onto AgentHarborFS branch"
                     );
-                    self.agentfs_sessions.write().await.insert(session_id.clone(), session);
+                    self.agentharborfs_sessions.write().await.insert(session_id.clone(), session);
                 }
                 Ok(None) => {
                     warn!(
@@ -4645,7 +4662,7 @@ impl LocalServices for InVmLocalServices {
                         session_id = %session_id,
                         cwd = %base_cwd.display(),
                         mode = ?mode,
-                        "SC31: AgentFS requested but daemon unreachable; falling back to raw cwd"
+                        "SC31: AgentHarborFS requested but daemon unreachable; falling back to raw cwd"
                     );
                 }
                 Err(err) => {
@@ -4655,7 +4672,7 @@ impl LocalServices for InVmLocalServices {
                         cwd = %base_cwd.display(),
                         mode = ?mode,
                         error = %err,
-                        "SC31: AgentFS preparation failed; falling back to raw cwd"
+                        "SC31: AgentHarborFS preparation failed; falling back to raw cwd"
                     );
                 }
             }
@@ -4668,7 +4685,7 @@ impl LocalServices for InVmLocalServices {
                 component = "in-vm-local-services",
                 session_id = %session_id,
                 fs_snapshots = req_kind,
-                "SC31: non-AgentFS snapshot kind requested; using raw cwd + git-backed branch ops"
+                "SC31: non-AgentHarborFS snapshot kind requested; using raw cwd + git-backed branch ops"
             );
         }
 
@@ -4844,8 +4861,8 @@ impl LocalServices for InVmLocalServices {
         }
         ensure_agent_git_identity_env(&mut env_vars);
         apply_agent_launch_env_overrides(&mut env_vars, &binary, request.non_interactive);
-        if self.agentfs_sessions.read().await.contains_key(&session_id) {
-            propagate_agentfs_interpose_launch_env(&mut env_vars, &session_id);
+        if self.agentharborfs_sessions.read().await.contains_key(&session_id) {
+            propagate_agentharborfs_interpose_launch_env(&mut env_vars, &session_id);
         }
         // The in-VM launch chain may execute scripts with
         // `#!/usr/bin/env bash` before the cached devshell has a chance to
@@ -4927,31 +4944,33 @@ impl LocalServices for InVmLocalServices {
             recordings_dir.join("cmdtrace.sock")
         });
         let sidecar_ahr_path = recordings_dir.join("cmdtrace.ahr");
-        // Session-Sharing M16: a channel from the AgentFS snapshot trigger to the
+        // Session-Sharing M16: a channel from the AgentHarborFS snapshot trigger to the
         // in-VM `PassthroughRecorder`. Created up-front (before both the trigger
         // and the recorder, which is spawned later on a dedicated thread) so the
         // trigger can hold the sender while the recorder consumes the receiver.
-        // Each AgentFS snapshot the trigger captures emits one correlated
+        // Each AgentHarborFS snapshot the trigger captures emits one correlated
         // terminal `RecSnapshot` into the MAIN `events.ahr`, making the in-VM
         // (M15-delegated) moment index non-empty and FS-correlated.
         let (snapshot_moment_tx, snapshot_moment_rx) =
             tokio::sync::mpsc::unbounded_channel::<RecorderSnapshotMoment>();
-        // SC31: if the session is backed by an AgentFS branch, build a
+        // SC31: if the session is backed by an AgentHarborFS branch, build a
         // `SnapshotTrigger` over its provider + workspace so each
         // shim `FileWrite` event captures a CoW snapshot (the
         // canonical post-mutation trigger per AHR-Event-Fusion.md
-        // §Design). When no AgentFS session was minted, the trigger
+        // §Design). When no AgentHarborFS session was minted, the trigger
         // is `None` and the cmdtrace stream stays AHR-only.
         let snapshot_trigger: Option<Arc<dyn SnapshotTrigger>> =
-            if let Some(agentfs_session) = self.agentfs_sessions.read().await.get(&session_id) {
-                let provider = agentfs_session.provider.clone();
+            if let Some(agentharborfs_session) =
+                self.agentharborfs_sessions.read().await.get(&session_id)
+            {
+                let provider = agentharborfs_session.provider.clone();
                 let workspace = Arc::new(PreparedWorkspace {
-                    exec_path: agentfs_session.workspace.exec_path.clone(),
-                    working_copy: agentfs_session.workspace.working_copy,
-                    provider: agentfs_session.workspace.provider.clone(),
-                    cleanup_token: agentfs_session.workspace.cleanup_token.clone(),
+                    exec_path: agentharborfs_session.workspace.exec_path.clone(),
+                    working_copy: agentharborfs_session.workspace.working_copy,
+                    provider: agentharborfs_session.workspace.provider.clone(),
+                    cleanup_token: agentharborfs_session.workspace.cleanup_token.clone(),
                 });
-                Some(Arc::new(AgentFsSnapshotTrigger {
+                Some(Arc::new(AgentHarborFsSnapshotTrigger {
                     provider,
                     workspace,
                     moment_sink: Some(snapshot_moment_tx.clone()),
@@ -5249,7 +5268,7 @@ impl LocalServices for InVmLocalServices {
         let binary_for_thread = binary.clone();
         let session_id_for_thread = session_id.clone();
         let ahr_path_for_thread = ahr_path.clone();
-        // Session-Sharing M16: hand the AgentFS-snapshot → terminal-moment
+        // Session-Sharing M16: hand the AgentHarborFS-snapshot → terminal-moment
         // receiver to the recorder thread so the recorder writes correlated
         // `RecSnapshot` records into the MAIN recording.
         let mut snapshot_moment_rx = Some(snapshot_moment_rx);
@@ -5497,8 +5516,8 @@ impl LocalServices for InVmLocalServices {
             }
         }
 
-        // SC31: tear down the AgentFS branch handle. Dropping the
-        // `InVmAgentFsSession` runs the provider's cleanup path
+        // SC31: tear down the AgentHarborFS branch handle. Dropping the
+        // `InVmAgentHarborFsSession` runs the provider's cleanup path
         // (releases the per-session branch). We keep the workspace
         // through the upload window so the SC21 branch-read RPCs
         // still resolve; only the post-upload cleanup releases it.
@@ -6255,7 +6274,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
 
 /// SC31: callback invoked when the trace shim reports a completed
 /// file write. Implementations capture a "post-write" snapshot of the
-/// AgentFS branch (closes `AHR-Event-Fusion.md` §Design "the
+/// AgentHarborFS branch (closes `AHR-Event-Fusion.md` §Design "the
 /// command-trace shim is the primary snapshot trigger"). The callback
 /// runs on the cmdtrace server's tokio task — keep it small.
 pub trait SnapshotTrigger: Send + Sync {
@@ -6265,23 +6284,23 @@ pub trait SnapshotTrigger: Send + Sync {
     fn on_file_written(&self, path: &Path, bytes_written: u64);
 }
 
-/// SC31: AgentFS-backed `SnapshotTrigger` implementation. Wraps a
-/// shared `AgentFsProvider` + `PreparedWorkspace` so it can call
+/// SC31: AgentHarborFS-backed `SnapshotTrigger` implementation. Wraps a
+/// shared `AgentHarborFsProvider` + `PreparedWorkspace` so it can call
 /// `provider.snapshot_now(&workspace, Some(label))` on each write
 /// without re-resolving the session table.
-pub struct AgentFsSnapshotTrigger {
+pub struct AgentHarborFsSnapshotTrigger {
     pub provider: Arc<dyn FsSnapshotProvider>,
     pub workspace: Arc<PreparedWorkspace>,
-    /// Session-Sharing M16: when set, each successful AgentFS snapshot also
+    /// Session-Sharing M16: when set, each successful AgentHarborFS snapshot also
     /// emits a correlated terminal snapshot-moment into the in-VM
     /// `PassthroughRecorder`'s MAIN recording (`events.ahr`). This is what makes
     /// the in-VM (M15-delegated) moment index non-empty AND carries each
-    /// moment's AgentFS snapshot id, closing the M15 recorder-side gap. `None`
+    /// moment's AgentHarborFS snapshot id, closing the M15 recorder-side gap. `None`
     /// keeps the SC31 snapshot-only behavior (e.g. in unit tests).
     pub moment_sink: Option<tokio::sync::mpsc::UnboundedSender<RecorderSnapshotMoment>>,
 }
 
-impl SnapshotTrigger for AgentFsSnapshotTrigger {
+impl SnapshotTrigger for AgentHarborFsSnapshotTrigger {
     fn on_file_written(&self, path: &Path, bytes_written: u64) {
         let label = format!("shim-file-write:{}:{}", path.display(), bytes_written);
         match self.provider.snapshot_now(&self.workspace, Some(&label)) {
@@ -6290,12 +6309,12 @@ impl SnapshotTrigger for AgentFsSnapshotTrigger {
                     component = "in-vm-local-services",
                     snapshot_id = %snap.id,
                     label = %label,
-                    "SC31: AgentFS snapshot captured from shim FileWrite"
+                    "SC31: AgentHarborFS snapshot captured from shim FileWrite"
                 );
                 // Session-Sharing M16: emit one correlated terminal moment per
-                // AgentFS snapshot (same gating as the SC31 snapshot itself, so
+                // AgentHarborFS snapshot (same gating as the SC31 snapshot itself, so
                 // we do not flood the recording beyond the existing snapshot
-                // cadence). The AgentFS snapshot id rides on the encoded label
+                // cadence). The AgentHarborFS snapshot id rides on the encoded label
                 // so the M13 renderer can decode the correlation.
                 if let Some(sink) = self.moment_sink.as_ref() {
                     let moment_label = ah_rest_api_contract::encode_fs_snapshot_moment_label(
@@ -6320,7 +6339,7 @@ impl SnapshotTrigger for AgentFsSnapshotTrigger {
                     component = "in-vm-local-services",
                     error = %err,
                     label = %label,
-                    "SC31: failed to capture AgentFS snapshot from shim FileWrite"
+                    "SC31: failed to capture AgentHarborFS snapshot from shim FileWrite"
                 );
             }
         }
@@ -6426,7 +6445,7 @@ fn spawn_cmdtrace_server_with_trigger(
             async move {
                 // SC31: trace-shim `FileWrite` is the canonical
                 // post-mutation snapshot trigger (AHR-Event-Fusion.md
-                // §Design step 4). Fire the AgentFS snapshot BEFORE
+                // §Design step 4). Fire the AgentHarborFS snapshot BEFORE
                 // we write the sidecar AHR so the snapshot id (when
                 // captured) is available for later correlation.
                 if let ah_command_trace_proto::Request::FileWrite(fw) = &request {
@@ -8987,7 +9006,7 @@ mod tests {
             Some("review the diff"),
             Some("mock-acp"),
             true,
-            Some("agentfs"),
+            Some("agentharborfs"),
             &session_home,
         )
         .unwrap_or_else(|err| {
@@ -9014,7 +9033,7 @@ mod tests {
                 "--output-format",
                 "basic-text",
                 "--fs-snapshots",
-                "agentfs",
+                "agentharborfs",
             ],
             "in-VM ACP sessions must invoke the ACP client bridge, not the ACP server directly; diagnostic log: {}",
             log_path.display()
@@ -9962,14 +9981,14 @@ mod tests {
         );
     }
 
-    /// Session-Sharing M16 (part A): when an AgentFS filesystem snapshot is
-    /// captured, `AgentFsSnapshotTrigger::on_file_written` emits a correlated
-    /// terminal snapshot-moment to the recorder's channel, with the AgentFS
+    /// Session-Sharing M16 (part A): when an AgentHarborFS filesystem snapshot is
+    /// captured, `AgentHarborFsSnapshotTrigger::on_file_written` emits a correlated
+    /// terminal snapshot-moment to the recorder's channel, with the AgentHarborFS
     /// snapshot id encoded in the moment label. This is the trigger→recorder
     /// wiring that (together with the recorder's channel handling) makes the
     /// in-VM moment index non-empty and FS-correlated.
     #[test]
-    fn agentfs_snapshot_trigger_emits_correlated_terminal_moment() {
+    fn agentharborfs_snapshot_trigger_emits_correlated_terminal_moment() {
         use ah_fs_snapshots_traits::{Result as FsResult, SnapshotRef};
 
         // Minimal provider stub: only `snapshot_now` is meaningful; it returns a
@@ -9977,7 +9996,7 @@ mod tests {
         struct StubProvider;
         impl FsSnapshotProvider for StubProvider {
             fn kind(&self) -> SnapshotProviderKind {
-                SnapshotProviderKind::AgentFs
+                SnapshotProviderKind::AgentHarborFs
             }
             fn detect_capabilities(
                 &self,
@@ -9998,9 +10017,9 @@ mod tests {
                 label: Option<&str>,
             ) -> FsResult<SnapshotRef> {
                 Ok(SnapshotRef {
-                    id: "agentfs-snap-777".to_string(),
+                    id: "agentharborfs-snap-777".to_string(),
                     label: label.map(|s| s.to_string()),
-                    provider: SnapshotProviderKind::AgentFs,
+                    provider: SnapshotProviderKind::AgentHarborFs,
                     meta: std::collections::HashMap::new(),
                 })
             }
@@ -10029,12 +10048,12 @@ mod tests {
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RecorderSnapshotMoment>();
-        let trigger = AgentFsSnapshotTrigger {
+        let trigger = AgentHarborFsSnapshotTrigger {
             provider: Arc::new(StubProvider),
             workspace: Arc::new(PreparedWorkspace {
                 exec_path: PathBuf::from("/workspace"),
                 working_copy: WorkingCopyMode::CowOverlay,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "tok".to_string(),
             }),
             moment_sink: Some(tx),
@@ -10046,8 +10065,8 @@ mod tests {
         let (fs_id, human) = ah_rest_api_contract::decode_fs_snapshot_moment_label(&moment.label);
         assert_eq!(
             fs_id.as_deref(),
-            Some("agentfs-snap-777"),
-            "the AgentFS snapshot id is encoded into the correlated moment label"
+            Some("agentharborfs-snap-777"),
+            "the AgentHarborFS snapshot id is encoded into the correlated moment label"
         );
         assert!(
             human.is_some_and(|h| h.contains("/workspace/out.txt")),
@@ -10069,9 +10088,9 @@ mod tests {
     ///   local `TerminalState` replay oracle — NOT a stub echo, NOT empty.
     ///
     /// Session-Sharing M16 (part A): the in-VM `PassthroughRecorder` now emits a
-    /// terminal `RecSnapshot` correlated with each AgentFS filesystem snapshot,
+    /// terminal `RecSnapshot` correlated with each AgentHarborFS filesystem snapshot,
     /// so the moment index for an in-VM session is NON-empty and each moment
-    /// carries its AgentFS snapshot id — closing the M15 recorder-side gap. This
+    /// carries its AgentHarborFS snapshot id — closing the M15 recorder-side gap. This
     /// test writes the recording exactly as the recorder now does (a correlated
     /// `RecSnapshot`, fs id encoded in the label) and asserts the delegated
     /// moment-index RPC returns the correlated moment.
@@ -10119,10 +10138,12 @@ mod tests {
             }
             // Session-Sharing M16 (part A): a correlated terminal snapshot-moment
             // anchored at the end of the stream (byte 32), fs id encoded in the
-            // label — exactly what the in-VM recorder now writes when an AgentFS
+            // label — exactly what the in-VM recorder now writes when an AgentHarborFS
             // snapshot fires.
-            let moment_label =
-                ah_rest_api_contract::encode_fs_snapshot_moment_label("agentfs-snap-xyz", None);
+            let moment_label = ah_rest_api_contract::encode_fs_snapshot_moment_label(
+                "agentharborfs-snap-xyz",
+                None,
+            );
             writer
                 .append_record(Record::Snapshot(RecSnapshot::new_without_events(
                     99,
@@ -10251,7 +10272,7 @@ mod tests {
         assert_eq!(moments.initial_cols, 80);
         assert_eq!(moments.initial_rows, 24);
         // Session-Sharing M16 (part A): the in-VM moment index is now NON-empty
-        // and each moment carries its correlated AgentFS snapshot id — the M15
+        // and each moment carries its correlated AgentHarborFS snapshot id — the M15
         // recorder-side gap is closed.
         assert_eq!(
             moments.moments.len(),
@@ -10262,8 +10283,8 @@ mod tests {
         assert_eq!(moment.anchor_byte, 32, "moment anchored at the PTY tail");
         assert_eq!(
             moment.fs_snapshot_id.as_deref(),
-            Some("agentfs-snap-xyz"),
-            "the moment carries its correlated AgentFS snapshot id"
+            Some("agentharborfs-snap-xyz"),
+            "the moment carries its correlated AgentHarborFS snapshot id"
         );
 
         // A session with no on-disk recording maps to not_found, not a fake
@@ -11717,30 +11738,33 @@ diff --git a/y b/y
     }
 
     // =========================================================================
-    // SC31: in-VM AgentFS provider wiring
+    // SC31: in-VM AgentHarborFS provider wiring
     // =========================================================================
 
-    /// `parse_agentfs_request` decodes the canonical
-    /// `--fs-snapshots` flag values into a kind + AgentFS mode tuple.
+    /// `parse_agentharborfs_request` decodes the canonical
+    /// `--fs-snapshots` flag values into a kind + AgentHarborFS mode tuple.
     /// Anything else (git, disable, unknown) returns `None` so the
     /// caller falls back to the SC21-D3 git path.
     #[test]
-    fn sc31_parse_agentfs_request_recognises_canonical_values() {
+    fn sc31_parse_agentharborfs_request_recognises_canonical_values() {
         let cases = [
-            ("auto", Some(AgentFsMode::Interpose)),
-            ("agentfs", Some(AgentFsMode::Interpose)),
-            ("agentfs-fuse", Some(AgentFsMode::Fuse)),
-            ("agentfs-interpose", Some(AgentFsMode::Interpose)),
-            ("agentfs-fskit", Some(AgentFsMode::FSKit)),
-            ("AgentFS-Fuse", Some(AgentFsMode::Fuse)), // case-insensitive
+            ("auto", Some(AgentHarborFsMode::Interpose)),
+            ("agentharborfs", Some(AgentHarborFsMode::Interpose)),
+            ("agentharborfs-fuse", Some(AgentHarborFsMode::Fuse)),
+            (
+                "agentharborfs-interpose",
+                Some(AgentHarborFsMode::Interpose),
+            ),
+            ("agentharborfs-fskit", Some(AgentHarborFsMode::FSKit)),
+            ("AgentHarborFS-Fuse", Some(AgentHarborFsMode::Fuse)), // case-insensitive
         ];
         for (raw, expected_mode) in cases {
-            let parsed = super::parse_agentfs_request(raw);
+            let parsed = super::parse_agentharborfs_request(raw);
             match expected_mode {
                 Some(mode) => {
                     let (kind, got_mode) =
                         parsed.unwrap_or_else(|| panic!("expected Some for raw='{raw}'"));
-                    assert_eq!(kind, SnapshotProviderKind::AgentFs);
+                    assert_eq!(kind, SnapshotProviderKind::AgentHarborFs);
                     assert_eq!(got_mode, mode, "wrong mode for raw='{raw}'");
                 }
                 None => assert!(parsed.is_none(), "expected None for raw='{raw}'"),
@@ -11748,8 +11772,8 @@ diff --git a/y b/y
         }
         for raw in ["", "git", "disable", "zfs", "wat"] {
             assert!(
-                super::parse_agentfs_request(raw).is_none(),
-                "raw='{raw}' should not be an AgentFS request"
+                super::parse_agentharborfs_request(raw).is_none(),
+                "raw='{raw}' should not be an AgentHarborFS request"
             );
         }
     }
@@ -11757,7 +11781,7 @@ diff --git a/y b/y
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sc31_prepend_launch_path_value_deduplicates_preload_entries() {
-        let shim = Path::new("/usr/local/lib/libagentfs_interpose.so");
+        let shim = Path::new("/usr/local/lib/libagentharborfs_interpose.so");
         let merged = super::prepend_launch_path_value(
             "LD_PRELOAD",
             shim,
@@ -11765,7 +11789,7 @@ diff --git a/y b/y
         );
         assert_eq!(
             merged,
-            "/usr/local/lib/libagentfs_interpose.so:/usr/local/lib/libtrace.so"
+            "/usr/local/lib/libagentharborfs_interpose.so:/usr/local/lib/libtrace.so"
         );
         let deduped = super::prepend_launch_path_value("LD_PRELOAD", shim, Some(&merged));
         assert_eq!(deduped, merged);
@@ -11774,13 +11798,13 @@ diff --git a/y b/y
     #[test]
     fn sc31_upsert_launch_env_overwrites_existing_value() {
         let mut env = vec![
-            ("AGENTFS_BRANCH_ID".to_string(), "old".to_string()),
+            ("AGENTHARBORFS_BRANCH_ID".to_string(), "old".to_string()),
             ("PATH".to_string(), "/bin".to_string()),
         ];
-        super::upsert_launch_env(&mut env, "AGENTFS_BRANCH_ID", "new".to_string());
+        super::upsert_launch_env(&mut env, "AGENTHARBORFS_BRANCH_ID", "new".to_string());
         assert_eq!(
             env.iter()
-                .find(|(key, _)| key == "AGENTFS_BRANCH_ID")
+                .find(|(key, _)| key == "AGENTHARBORFS_BRANCH_ID")
                 .map(|(_, value)| value.as_str()),
             Some("new")
         );
@@ -11821,39 +11845,39 @@ diff --git a/y b/y
         );
     }
 
-    /// SC31 + SC21-D3: when an AgentFS session is registered under a
+    /// SC31 + SC21-D3: when an AgentHarborFS session is registered under a
     /// `branch_id`, `resolve_branch_cwd` returns the branch's overlay
     /// `exec_path` (so `git_diff` / `read_branch_file` etc. read the
     /// CoW upper layer) instead of falling back to `default_cwd`.
     #[tokio::test]
-    async fn sc31_resolve_branch_cwd_prefers_agentfs_session_exec_path() {
+    async fn sc31_resolve_branch_cwd_prefers_agentharborfs_session_exec_path() {
         use ah_fs_snapshots_traits::{PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode};
 
         let services = InVmLocalServices::default()
             .with_default_cwd(PathBuf::from("/tmp/this-is-the-fallback"));
-        let overlay_path = PathBuf::from("/tmp/agentfs-branch-7777/overlay");
-        // Insert a fake AgentFS session via the public Arc-RwLock map.
-        let session = InVmAgentFsSession {
-            provider: Arc::new(AgentFsProvider::new()),
+        let overlay_path = PathBuf::from("/tmp/agentharborfs-branch-7777/overlay");
+        // Insert a fake AgentHarborFS session via the public Arc-RwLock map.
+        let session = InVmAgentHarborFsSession {
+            provider: Arc::new(AgentHarborFsProvider::new()),
             workspace: PreparedWorkspace {
                 exec_path: overlay_path.clone(),
                 working_copy: WorkingCopyMode::CowOverlay,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "test-token".to_string(),
             },
         };
         services
-            .agentfs_sessions
+            .agentharborfs_sessions
             .write()
             .await
             .insert("vm-session-test31".to_string(), session);
         let resolved = services
             .resolve_branch_cwd("vm-session-test31")
             .await
-            .expect("resolve_branch_cwd should hit the AgentFS session");
+            .expect("resolve_branch_cwd should hit the AgentHarborFS session");
         assert_eq!(
             resolved, overlay_path,
-            "SC31 must prefer the AgentFS branch's exec_path over default_cwd"
+            "SC31 must prefer the AgentHarborFS branch's exec_path over default_cwd"
         );
         // Branch id that doesn't match a session falls back to default_cwd.
         let fallback = services
@@ -11865,23 +11889,27 @@ diff --git a/y b/y
 
     /// SC31 + SC9: successful and failed `execute_agent` exits must reap
     /// both pieces of per-session state. Keeping `session_workdirs` after the
-    /// AgentFS handle is dropped leaves stale file/diff state in a long-lived
+    /// AgentHarborFS handle is dropped leaves stale file/diff state in a long-lived
     /// in-VM daemon.
     #[tokio::test]
-    async fn sc31_release_session_workspace_state_removes_agentfs_and_workdir() {
+    async fn sc31_release_session_workspace_state_removes_agentharborfs_and_workdir() {
         let services = InVmLocalServices::default();
         let session_id = "vm-session-cleanup-state";
-        let overlay_path = PathBuf::from("/tmp/agentfs-branch-cleanup/overlay");
-        let session = InVmAgentFsSession {
-            provider: Arc::new(AgentFsProvider::new()),
+        let overlay_path = PathBuf::from("/tmp/agentharborfs-branch-cleanup/overlay");
+        let session = InVmAgentHarborFsSession {
+            provider: Arc::new(AgentHarborFsProvider::new()),
             workspace: PreparedWorkspace {
                 exec_path: overlay_path.clone(),
                 working_copy: WorkingCopyMode::CowOverlay,
-                provider: SnapshotProviderKind::AgentFs,
+                provider: SnapshotProviderKind::AgentHarborFs,
                 cleanup_token: "cleanup-token".to_string(),
             },
         };
-        services.agentfs_sessions.write().await.insert(session_id.to_string(), session);
+        services
+            .agentharborfs_sessions
+            .write()
+            .await
+            .insert(session_id.to_string(), session);
         services
             .session_workdirs
             .write()
@@ -11891,8 +11919,8 @@ diff --git a/y b/y
         services.release_session_workspace_state(session_id, "unit test").await;
 
         assert!(
-            services.agentfs_sessions.read().await.get(session_id).is_none(),
-            "AgentFS branch handle must be removed"
+            services.agentharborfs_sessions.read().await.get(session_id).is_none(),
+            "AgentHarborFS branch handle must be removed"
         );
         assert!(
             services.session_workdirs.read().await.get(session_id).is_none(),
@@ -11979,24 +12007,24 @@ diff --git a/y b/y
         assert!(ahr.exists(), "sidecar AHR must still be written");
     }
 
-    /// `prepare_agentfs_session` must NOT panic on a dev box without
-    /// an AgentFS daemon — it returns `Ok(None)` so the caller falls
+    /// `prepare_agentharborfs_session` must NOT panic on a dev box without
+    /// an AgentHarborFS daemon — it returns `Ok(None)` so the caller falls
     /// back. We can't drive a successful prep here because the daemon
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
-    fn sc31_prepare_agentfs_session_falls_back_when_daemon_absent() {
+    fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider
         // accidentally see a daemon. On a host where the developer
-        // happens to be running an AgentFS daemon, this test will
+        // happens to be running an AgentHarborFS daemon, this test will
         // succeed in materialising a workspace (Ok(Some(_))) — that's
         // also acceptable, the assertion just rejects panics/errors.
-        let result = super::prepare_agentfs_session(tmp.path(), AgentFsMode::Fuse);
+        let result = super::prepare_agentharborfs_session(tmp.path(), AgentHarborFsMode::Fuse);
         match result {
             Ok(None) => {}    // expected on a dev box
             Ok(Some(_)) => {} // also fine when a daemon happens to be running
-            Err(e) => panic!("prepare_agentfs_session must not surface an Err here: {e}"),
+            Err(e) => panic!("prepare_agentharborfs_session must not surface an Err here: {e}"),
         }
     }
 }

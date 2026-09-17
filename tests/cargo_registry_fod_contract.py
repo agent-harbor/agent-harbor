@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Fast, executable cold/warm contract for the real Cargo fixed-output gate."""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Callable
+from unittest.mock import patch
+
+import cargo_registry_contract as policy
+import yaml
+
+from nix_flake_output_contract import job_block, step_block, step_property_lines
+
+
+FIXTURE_ARCHIVE = b"agent-harbor-cargo-fod-cold-warm-fixture\n"
+FIXTURE_HASH = hashlib.sha256(FIXTURE_ARCHIVE).hexdigest()
+WORKFLOW = policy.ROOT / ".github/workflows/ci.yml"
+JUSTFILE = policy.ROOT / "Justfile"
+WRAPPER = policy.ROOT / "tests/cargo-registry-fod-contract-test"
+COLD_STEP = "Verify Cargo registry FOD cold-start protocol"
+ARTIFACT_STEP = "Verify Cargo registry failure artifact contract"
+POLICY_STEP = "Verify Cargo registry policy"
+JUST_TARGET = "test-cargo-registry-fod-contract"
+FAKE_NIX = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+output = Path(__OUTPUT__)
+other_output = Path(__OTHER_OUTPUT__)
+ledger = Path(__LEDGER__)
+scenario = __SCENARIO__
+archive = bytes.fromhex(__ARCHIVE_HEX__)
+static_url = __STATIC_URL__
+api_url = __API_URL__
+args = sys.argv[1:]
+rebuild = "--rebuild" in args
+record = {"args": args, "had_output": output.is_file(), "env": sorted(os.environ)}
+with ledger.open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps(record) + "\\n")
+
+if rebuild and not output.is_file():
+    print("some outputs are not valid, so checking is not possible", file=sys.stderr)
+    sys.exit(1)
+
+if not rebuild:
+    if scenario == "realize-not-file":
+        output.mkdir()
+    elif scenario == "realize-bad-hash":
+        output.write_bytes(b"incorrect first archive")
+    elif not output.exists():
+        output.write_bytes(archive)
+    print(str(output))
+    if scenario == "realize-extra-output":
+        print(str(other_output))
+    if scenario == "realize-api":
+        print(api_url, file=sys.stderr)
+    if scenario == "realize-error":
+        print("first realization failed", file=sys.stderr)
+        sys.exit(1)
+else:
+    if scenario == "realize-bad-hash":
+        output.write_bytes(archive)
+    if scenario == "rebuild-bad-hash":
+        output.write_bytes(b"incorrect rebuilt archive")
+    if scenario == "rebuild-not-file":
+        output.unlink()
+        output.mkdir()
+    if scenario == "rebuild-other-output":
+        other_output.write_bytes(archive)
+        print(str(other_output))
+    else:
+        print(str(output))
+    if scenario == "rebuild-extra-output":
+        print(str(other_output))
+    if scenario != "rebuild-no-static":
+        print(static_url, file=sys.stderr)
+    if scenario == "rebuild-api":
+        print(api_url, file=sys.stderr)
+    if scenario == "rebuild-error":
+        print("forced rebuild failed", file=sys.stderr)
+        sys.exit(1)
+'''
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise policy.ContractError(message)
+
+
+def active_shell_lines(source: str) -> list[str]:
+    """Compare executable commands rather than reassuring comments."""
+
+    return [
+        line.strip()
+        for line in source.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def validate_protected_wiring(
+    workflow: str, justfile: str, wrapper: str, mandatory_main: str
+) -> None:
+    """Bind the fast oracle to an unconditional *separate* protected CI step."""
+
+    try:
+        document = yaml.safe_load(workflow)
+    except yaml.YAMLError as error:
+        raise policy.ContractError(f"Cargo FOD protected CI is invalid YAML: {error}") from error
+    require(isinstance(document, dict), "Cargo FOD protected CI is not a workflow")
+    jobs = document.get("jobs")
+    require(isinstance(jobs, dict), "Cargo FOD protected CI has no jobs")
+    lint = jobs.get("lint")
+    require(
+        isinstance(lint, dict)
+        and lint.get("runs-on") == ["self-hosted", "nixos", "x86-64-v3", "bare-metal"]
+        and "if" not in lint
+        and "continue-on-error" not in lint,
+        "Cargo FOD protected lint job is skipped, masked, or moved",
+    )
+    steps = lint.get("steps")
+    require(isinstance(steps, list), "Cargo FOD protected lint steps disappeared")
+    parsed_steps: dict[str, dict] = {}
+    for name in (COLD_STEP, ARTIFACT_STEP, POLICY_STEP):
+        matches = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
+        require(len(matches) == 1, f"Cargo FOD protected CI needs one effective {name}")
+        parsed_steps[name] = matches[0]
+    cold, artifact, gate = (parsed_steps[name] for name in (COLD_STEP, ARTIFACT_STEP, POLICY_STEP))
+    require(
+        steps.index(cold) + 1 == steps.index(artifact)
+        and steps.index(artifact) + 1 == steps.index(gate),
+        "Cargo FOD protected step must precede the adjacent artifact oracle and policy",
+    )
+    raw_job = job_block(workflow, "lint", "ci.yml/Cargo FOD")
+    raw_cold = step_block(raw_job, COLD_STEP, "ci.yml/Cargo FOD")
+    raw_artifact = step_block(raw_job, ARTIFACT_STEP, "ci.yml/Cargo FOD")
+    require(
+        raw_job.index(raw_cold) < raw_job.index(raw_artifact)
+        and raw_job.count(f"run: just {JUST_TARGET}") == 1,
+        "Cargo FOD protected raw step is duplicated or reordered",
+    )
+    require(
+        set(cold) == {"name", "run"}
+        and cold["run"] == f"just {JUST_TARGET}"
+        and step_property_lines(raw_cold, "run") == [f"run: just {JUST_TARGET}"]
+        and step_property_lines(raw_cold, "uses") == []
+        and step_property_lines(raw_cold, "if") == []
+        and step_property_lines(raw_cold, "continue-on-error") == [],
+        "Cargo FOD protected step must run the exact oracle unconditionally",
+    )
+
+    lines = justfile.splitlines()
+    starts = [index for index, line in enumerate(lines) if line == f"{JUST_TARGET}:"]
+    require(len(starts) == 1, "Cargo FOD Just target is missing or duplicated")
+    end = starts[0] + 1
+    while end < len(lines) and (not lines[end].strip() or lines[end].startswith(" ")):
+        end += 1
+    active_body = [
+        line.rstrip()
+        for line in lines[starts[0] + 1 : end]
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    require(
+        active_body == ['    @"{{root-dir}}/tests/cargo-registry-fod-contract-test"'],
+        "Cargo FOD Just target disconnected or failure-masked its wrapper",
+    )
+    expected_wrapper = [
+        "set -euo pipefail",
+        'root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+        'log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"',
+        'mkdir -p "$log_dir"',
+        'log_file="$(mktemp "${log_dir}/cargo-registry-fod-contract.XXXXXX.log")"',
+        "fail() {",
+        "printf 'Cargo FOD cold/warm regression failed; log: %s (%s bytes)\\n' \\",
+        '"$log_file" "$(wc -c <"$log_file")" >&2',
+        "exit 1",
+        "}",
+        'python3 "${root}/tests/cargo_registry_fod_contract.py" >"$log_file" 2>&1 || fail',
+        "printf 'ok: Cargo fixed-output archive cold/warm and rebuild contract\\n'",
+    ]
+    require(
+        active_shell_lines(wrapper) == expected_wrapper,
+        "Cargo FOD protected wrapper weakened its log or nonzero exit",
+    )
+    import_line = "from cargo_registry_fod_contract import verify_fod_regressions"
+    call_line = "    verify_fod_regressions()\n"
+    source_line = "    sources = repository_sources()"
+    fod_line = "        build_exact_fod(crate_drv)"
+    offline_line = "        build_offline_package(package_drv, package_output, cargo_deps)"
+    require(
+        mandatory_main.count(import_line) == 1
+        and mandatory_main.count(call_line) == 1
+        and mandatory_main.count(source_line) == 1
+        and mandatory_main.count(fod_line) == 1
+        and mandatory_main.count(offline_line) == 1
+        and mandatory_main.index(import_line) < mandatory_main.index(call_line)
+        < mandatory_main.index(source_line)
+        and mandatory_main.index(fod_line) < mandatory_main.index(offline_line),
+        "mandatory real Cargo policy disconnected the cold/warm or offline oracle",
+    )
+
+
+def fake_nix_source(output: Path, ledger: Path, scenario: str) -> str:
+    """Embed all fixture paths: the real policy does not forward test vars."""
+
+    substitutions = {
+        "__OUTPUT__": repr(str(output)),
+        "__OTHER_OUTPUT__": repr(str(output) + ".other"),
+        "__LEDGER__": repr(str(ledger)),
+        "__SCENARIO__": repr(scenario),
+        "__ARCHIVE_HEX__": repr(FIXTURE_ARCHIVE.hex()),
+        "__STATIC_URL__": repr(policy.STATIC_URL),
+        "__API_URL__": repr(policy.API_URL),
+    }
+    source = FAKE_NIX
+    for marker, replacement in substitutions.items():
+        require(source.count(marker) == 1, f"fake Nix marker {marker} changed")
+        source = source.replace(marker, replacement)
+    return source
+
+
+def exercise(
+    build_fod: Callable[[str], None],
+    scenario: str,
+    *,
+    warm: bool = False,
+    expected_failure: str | None = None,
+    expected_calls: int = 2,
+) -> None:
+    """Run the unmodified policy through a disposable, stateful fake Nix."""
+
+    with tempfile.TemporaryDirectory(prefix="cargo-fod-cold-warm-") as temp:
+        directory = Path(temp)
+        bin_dir = directory / "bin"
+        bin_dir.mkdir()
+        output = directory / "crate-output.tar.gz"
+        ledger = directory / "nix-calls.jsonl"
+        fake_nix = bin_dir / "nix"
+        fake_nix.write_text(fake_nix_source(output, ledger, scenario), encoding="utf-8")
+        fake_nix.chmod(0o755)
+        if warm:
+            output.write_bytes(FIXTURE_ARCHIVE)
+
+        hostile_environment = {
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "HOME": str(directory / "sensitive-home"),
+            "XDG_CONFIG_HOME": str(directory / "sensitive-config"),
+            "GITHUB_TOKEN": "sensitive-runner-token",
+            "NIX_CONFIG": "access-tokens = sensitive-token",
+            "SSH_AUTH_SOCK": str(directory / "sensitive-ssh"),
+        }
+        with patch.dict(os.environ, hostile_environment), patch.object(
+            policy, "CRATE_CHECKSUM", FIXTURE_HASH
+        ):
+            error = None
+            try:
+                build_fod("/nix/store/exact-cargo-fod.drv")
+            except policy.ContractError as caught:
+                error = caught
+
+        if expected_failure is None:
+            require(error is None, f"{scenario} unexpectedly failed: {error}")
+        else:
+            require(error is not None, f"{scenario} accepted an invalid FOD stage")
+            require(
+                expected_failure in str(error),
+                f"{scenario} failed outside its intended check: {error}",
+            )
+
+        calls = (
+            [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+            if ledger.exists()
+            else []
+        )
+        require(
+            len(calls) == expected_calls,
+            f"{scenario} used {len(calls)} Nix stages rather than {expected_calls}",
+        )
+        exact_drv = "/nix/store/exact-cargo-fod.drv^out"
+        common = [
+            "build",
+            "--option",
+            "substitute",
+            "false",
+            "--no-link",
+            "--print-out-paths",
+            "--print-build-logs",
+            exact_drv,
+        ]
+        expected_argv = [common, common[:1] + ["--rebuild"] + common[1:]][
+            :expected_calls
+        ]
+        require(
+            [call["args"] for call in calls] == expected_argv,
+            f"{scenario} lost cold-first ordering, exact drv, or substitute confinement",
+        )
+        if calls:
+            require(
+                calls[0]["had_output"] == warm,
+                f"{scenario} did not exercise the intended cold/warm first stage",
+            )
+        if len(calls) == 2:
+            require(
+                calls[1]["had_output"],
+                f"{scenario} rebuilt without an already valid first output",
+            )
+        allowed_environment = {
+            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "NIX_REMOTE",
+            "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "http_proxy",
+            "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        }
+        for index, call in enumerate(calls):
+            require(
+                set(call["env"]).issubset(allowed_environment),
+                f"{scenario} stage {index + 1} inherited credential/config variables",
+            )
+
+
+def mutated_function(source: str, old: str, new: str) -> Callable[[str], None]:
+    """Compile one syntax-valid hostile edit without touching the worktree."""
+
+    require(old in source, f"FOD mutation anchor disappeared: {old!r}")
+    changed = source.replace(old, new, 1)
+    namespace = vars(policy).copy()
+    namespace["CRATE_CHECKSUM"] = FIXTURE_HASH
+    exec(compile(changed, "<cargo-fod-mutant>", "exec"), namespace)
+    return namespace["build_exact_fod"]
+
+
+def replace_once(source: str, old: str, new: str, mutation: str) -> str:
+    require(source.count(old) == 1, f"{mutation} source anchor is not unique")
+    return source.replace(old, new, 1)
+
+
+def verify_protected_wiring_mutations(
+    workflow: str, justfile: str, wrapper: str, mandatory_main: str
+) -> int:
+    """Reject deleting, masking, or disconnecting the independent CI step."""
+
+    raw_job = job_block(workflow, "lint", "ci.yml/Cargo FOD")
+    raw_cold = step_block(raw_job, COLD_STEP, "ci.yml/Cargo FOD")
+    raw_artifact = step_block(raw_job, ARTIFACT_STEP, "ci.yml/Cargo FOD")
+
+    def changed_step(old: str, new: str, name: str) -> str:
+        return replace_once(workflow, raw_cold, raw_cold.replace(old, new, 1), name)
+
+    removed_step = replace_once(workflow, raw_cold, "", "deleted protected step")
+    reordered_step = replace_once(
+        removed_step,
+        raw_artifact,
+        raw_artifact + raw_cold,
+        "reordered protected step",
+    )
+    mutations: list[tuple[str, str, str, str, str]] = [
+        ("step deleted", removed_step, justfile, wrapper, mandatory_main),
+        (
+            "step and policy oracle deleted",
+            removed_step,
+            justfile,
+            wrapper,
+            replace_once(
+                replace_once(
+                    mandatory_main,
+                    "    from cargo_registry_fod_contract import verify_fod_regressions\n",
+                    "",
+                    "policy oracle import deleted",
+                ),
+                "    verify_fod_regressions()\n",
+                "",
+                "policy oracle call deleted",
+            ),
+        ),
+        ("step reordered", reordered_step, justfile, wrapper, mandatory_main),
+        (
+            "step skipped",
+            changed_step("        run:", "        if: false\n        run:", "step skipped"),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "step masked",
+            changed_step(
+                f"run: just {JUST_TARGET}",
+                f"run: just {JUST_TARGET} || true",
+                "step masked",
+            ),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "step continue-on-error",
+            changed_step(
+                "        run:",
+                "        continue-on-error: true\n        run:",
+                "step continue-on-error",
+            ),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "step disconnected",
+            changed_step(f"run: just {JUST_TARGET}", "run: true", "step disconnected"),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "duplicate run key",
+            changed_step(
+                f"run: just {JUST_TARGET}",
+                f"run: just {JUST_TARGET}\n        run: just {JUST_TARGET}",
+                "duplicate run key",
+            ),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "duplicate effective step",
+            replace_once(workflow, raw_cold, raw_cold + raw_cold, "duplicate step"),
+            justfile,
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "Just disconnected",
+            workflow,
+            replace_once(
+                justfile,
+                '    @"{{root-dir}}/tests/cargo-registry-fod-contract-test"',
+                "    @true",
+                "Just disconnected",
+            ),
+            wrapper,
+            mandatory_main,
+        ),
+        (
+            "wrapper masked",
+            workflow,
+            justfile,
+            replace_once(wrapper, '2>&1 || fail', '2>&1 || true', "wrapper masked"),
+            mandatory_main,
+        ),
+        (
+            "real policy call removed",
+            workflow,
+            justfile,
+            wrapper,
+            replace_once(
+                mandatory_main,
+                "    verify_fod_regressions()\n",
+                "",
+                "real policy call removed",
+            ),
+        ),
+        (
+            "real offline gate removed",
+            workflow,
+            justfile,
+            wrapper,
+            replace_once(
+                mandatory_main,
+                "        build_offline_package(package_drv, package_output, cargo_deps)",
+                "        pass",
+                "real offline gate removed",
+            ),
+        ),
+    ]
+    for name, mutated_workflow, mutated_just, mutated_wrapper, mutated_main in mutations:
+        try:
+            validate_protected_wiring(
+                mutated_workflow, mutated_just, mutated_wrapper, mutated_main
+            )
+        except policy.ContractError:
+            continue
+        raise policy.ContractError(f"Cargo FOD protected oracle accepted {name}")
+    return len(mutations)
+
+
+def verify_fod_regressions() -> None:
+    """Reject fresh-runner regression, warm reuse, and control-flow waivers."""
+
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    justfile = JUSTFILE.read_text(encoding="utf-8")
+    wrapper = WRAPPER.read_text(encoding="utf-8")
+    mandatory_main = inspect.getsource(policy.main)
+    validate_protected_wiring(workflow, justfile, wrapper, mandatory_main)
+    wiring_mutants = verify_protected_wiring_mutations(
+        workflow, justfile, wrapper, mandatory_main
+    )
+
+    cases = (
+        ("cold", False, None, 2),
+        ("warm", True, None, 2),
+        ("realize-error", False, "realization failed", 1),
+        ("rebuild-error", False, "rebuild failed", 2),
+        ("realize-extra-output", False, "unexpected outputs", 1),
+        ("rebuild-extra-output", False, "unexpected output", 2),
+        ("rebuild-other-output", False, "unexpected output", 2),
+        ("realize-api", False, "contacted the crates.io API", 1),
+        ("rebuild-api", False, "contacted the crates.io API", 2),
+        ("rebuild-no-static", False, "did not fetch the static URL", 2),
+        ("realize-bad-hash", False, "checksum changed", 1),
+        ("rebuild-bad-hash", False, "checksum changed", 2),
+        ("realize-not-file", False, "not a regular file", 1),
+        ("rebuild-not-file", False, "not a regular file", 2),
+    )
+    for scenario, warm, failure, call_count in cases:
+        exercise(
+            policy.build_exact_fod,
+            scenario,
+            warm=warm,
+            expected_failure=failure,
+            expected_calls=call_count,
+        )
+
+    source = inspect.getsource(policy.build_exact_fod)
+    rebuilt_call = '''    rebuilt = run(
+        build_command[:2] + ["--rebuild"] + build_command[2:],
+        env=credential_free_environment(),
+    )'''
+    mutations = (
+        ("remove forced rebuild", rebuilt_call, "    rebuilt = realized", "warm", True),
+        (
+            "rebuild before first realization",
+            "    realized = run(build_command, env=credential_free_environment())",
+            '''    premature = run(build_command[:2] + ["--rebuild"] + build_command[2:],
+                    env=credential_free_environment())
+    realized = run(build_command, env=credential_free_environment())''',
+            "cold", False,
+        ),
+        (
+            "mask first exit", "realized.returncode == 0",
+            "realized.returncode == 0 or True", "realize-error", False,
+        ),
+        (
+            "mask rebuild exit", "rebuilt.returncode == 0",
+            "rebuilt.returncode == 0 or True", "rebuild-error", False,
+        ),
+        (
+            "permit substitutes", '        "false",',
+            '        "true",', "cold", False,
+        ),
+        (
+            "leak first-stage credentials",
+            "    realized = run(build_command, env=credential_free_environment())",
+            "    realized = run(build_command, env=os.environ.copy())",
+            "cold", False,
+        ),
+        (
+            "leak rebuild credentials",
+            "        env=credential_free_environment(),\n    )\n    require(rebuilt.returncode",
+            "        env=os.environ.copy(),\n    )\n    require(rebuilt.returncode",
+            "cold", False,
+        ),
+        (
+            "permit rebuild substitutes",
+            'build_command[:2] + ["--rebuild"] + build_command[2:]',
+            'build_command[:2] + ["--rebuild", "--option", "substitute", "true"] '
+            "+ build_command[2:]",
+            "cold", False,
+        ),
+        (
+            "weaken output equality", "rebuilt_outputs == realized_outputs",
+            "len(rebuilt_outputs) == 1", "rebuild-other-output", False,
+        ),
+        (
+            "waive static URL", "STATIC_URL in rebuilt.stderr",
+            "True", "rebuild-no-static", False,
+        ),
+        (
+            "waive first API ban", "API_URL not in realized.stderr",
+            "True", "realize-api", False,
+        ),
+        (
+            "waive rebuild API ban", "API_URL not in rebuilt.stderr",
+            "True", "rebuild-api", False,
+        ),
+        (
+            "waive first checksum",
+            "hashlib.sha256(realized_archive.read_bytes()).hexdigest() == CRATE_CHECKSUM",
+            "True", "realize-bad-hash", False,
+        ),
+        (
+            "waive rebuild checksum",
+            "hashlib.sha256(rebuilt_archive.read_bytes()).hexdigest() == CRATE_CHECKSUM",
+            "True", "rebuild-bad-hash", False,
+        ),
+    )
+    expected_by_scenario = {
+        scenario: (failure, call_count)
+        for scenario, _warm, failure, call_count in cases
+    }
+    for name, old, new, scenario, warm in mutations:
+        mutant = mutated_function(source, old, new)
+        expected_failure, expected_calls = expected_by_scenario[scenario]
+        try:
+            exercise(
+                mutant,
+                scenario,
+                warm=warm,
+                expected_failure=expected_failure,
+                expected_calls=expected_calls,
+            )
+        except policy.ContractError:
+            continue
+        raise policy.ContractError(f"FOD oracle accepted hostile mutation: {name}")
+
+    print(
+        f"validated {len(cases)} cold/warm and failure scenarios; "
+        f"rejected {len(mutations)} FOD and {wiring_mutants} protected-CI mutations"
+    )
+
+
+if __name__ == "__main__":
+    verify_fod_regressions()

@@ -15,7 +15,7 @@ just test-rust-single <test_name>
 For example:
 
 ```bash
-just test-rust-single agentfs_provider_matrix_runs_successfully
+just test-rust-single agentharborfs_provider_matrix_runs_successfully
 ```
 
 ### 2. Examine the Test Output for Session IDs
@@ -24,7 +24,7 @@ The test will print the provider-matrix stdout/stderr output, which includes ses
 
 ```
 SESSION_ID_LOGGING: ah-fs-snapshots-daemon generated session_id=corr-0
-SESSION_ID_LOGGING: agentfs-daemon received session_id=corr-0
+SESSION_ID_LOGGING: agentharborfs-daemon received session_id=corr-0
 ```
 
 ### 3. Check Daemon Log Files
@@ -40,7 +40,7 @@ Session IDs help correlate operations across the two daemon log files:
 **Log files:**
 
 - **FS Snapshots Daemon**: `{log-dir}/ah-fs-snapshots-daemon.log`
-- **AgentFS Daemon**: `{log-dir}/agentfs-daemon.log`
+- **AgentHarborFS Daemon**: `{log-dir}/agentharborfs-daemon.log`
 
 Search for the session ID in both files (examples):
 
@@ -86,11 +86,11 @@ Set `FS_SNAPSHOTS_HARNESS_DEBUG=1` to enable additional debug output from the ha
 - `tests/smoke.rs`: Basic provider-matrix tests for each supported filesystem
 - `src/scenarios.rs`: Provider-matrix test logic shared across providers
 - `src/lib.rs`: Helper functions for test setup and validation
-- `src/agentfs.rs`: AgentFS transport helpers (re-exports from `agentfs` crate)
+- `src/agentharborfs.rs`: AgentHarborFS transport helpers (re-exports from `agentharborfs` crate)
 
-## AgentFS Transport Support
+## AgentHarborFS Transport Support
 
-The harness supports both AgentFS transport modes via the `agentfs` crate:
+The harness supports both AgentHarborFS transport modes via the `agentharborfs` crate:
 
 - **Interpose mode** (macOS): Uses DYLD_INSERT_LIBRARIES injection
 - **FUSE mode** (macOS/Linux): Uses user-space filesystem mounting
@@ -110,5 +110,5 @@ just test-rust
 just test-rust-single <provider>_provider_matrix_runs_successfully
 
 # Run with verbose output
-RUST_LOG=debug just test-rust-single agentfs_provider_matrix_runs_successfully
+RUST_LOG=debug just test-rust-single agentharborfs_provider_matrix_runs_successfully
 ```

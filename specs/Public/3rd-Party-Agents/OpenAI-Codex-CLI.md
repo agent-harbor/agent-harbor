@@ -164,6 +164,15 @@ Codex CLI uses OpenAI authentication with the following precise storage location
 - **Config file**: `~/.codex/config.toml`
 - **Authentication tokens**: Stored within the config file or OS keychain (depending on authentication method)
 
+**Subscription-backed headless credential (AH).** Consumer plans (Free/Go/Plus/Pro) have **no
+portable token** — Codex uses rotating OAuth with **refresh-token reuse-detection**
+(`refresh_token_reused`/`_invalidated`, confirmed in source), so AH keeps consumer Codex as a
+**per-executor lineage** recovered by re-login, never shared live. **Business/Enterprise** workspaces
+can issue a `CODEX_ACCESS_TOKEN` (`codex login --with-access-token`, admin console) with a short,
+workspace-controlled expiry (~7–90d) — a shareable long-lived credential on the short cycle. See the
+[credential-kind taxonomy](../Credential-Automation-Discovery.md) and
+[Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
 ### Agent Harbor Output Options Mapping
 
 Codex supports JSON output via the `--json` flag when using the `exec` subcommand.

@@ -67,11 +67,14 @@ pub enum ContainmentTier {
     /// - The freezer controller is unavailable
     PartialContainment,
 
-    /// Process groups only - escapable via setsid().
+    /// No containment boundary — the platform offers process groups and nothing
+    /// stronger.
     ///
     /// This tier provides minimal containment:
-    /// - Signals can be sent to the process group
-    /// - Processes can escape by calling `setsid()` to create a new session
+    /// - There is no kernel object holding the processes together, so
+    ///   membership has to be discovered by enumeration
+    /// - A process can leave any grouping the platform *does* offer by calling
+    ///   `setsid()`
     /// - Not suitable for untrusted processes
     /// - Useful as a fallback when cgroups/Job Objects are unavailable
     ///
@@ -79,6 +82,36 @@ pub enum ContainmentTier {
     /// - cgroups are not available (e.g., on macOS)
     /// - Running without sufficient privileges
     /// - As a fallback for graceful degradation
+    ///
+    /// # This tier names a *capability bound*, not a kill mechanism
+    ///
+    /// Its two siblings are named for capability; this variant is, for
+    /// historical reasons, named for a mechanism. Read it as a statement about
+    /// the containment boundary — there isn't one — and **not** as a statement
+    /// that termination is performed with `killpg`. How strong the termination
+    /// built on top of a tier is, is separable from the tier, and on macOS the
+    /// two come apart. Were the enum ever renamed, `NoContainmentBoundary`
+    /// would be the name matching its siblings; the variant is left alone
+    /// because a fourth variant or a rename would split the code from
+    /// `specs/Public/Agent-Anti-Halting.md`, whose tier table and
+    /// `detect_containment_tier()` both enumerate exactly these three, while
+    /// answering every capability predicate identically.
+    ///
+    /// # macOS
+    ///
+    /// This is the tier macOS reports, from
+    /// `macos::ProcessTreeContainer`, and
+    /// all three capability predicates below are correct for it: no atomic
+    /// freeze, not escape-proof (a descendant that double-forks between two
+    /// observations is unreachable), and PID enumeration required.
+    ///
+    /// Its termination, however, is *not* `killpg`. It snapshots the root's
+    /// PPID tree before signalling and escalates SIGTERM → SIGKILL over that
+    /// snapshot, deliberately avoiding `killpg` since a process group is exactly
+    /// what a `setsid()` descendant escapes. `ah_mux_ah::AhPane::kill`
+    /// implements the same algorithm. See
+    /// `specs/Public/Agent-Anti-Halting.md`, "macOS: Process-Tree Snapshot
+    /// Termination".
     ProcessGroupOnly,
 }
 

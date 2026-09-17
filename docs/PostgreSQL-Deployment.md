@@ -67,8 +67,23 @@ deployments. The managed real-hosted plane uses a stricter process boundary:
 
 `DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
 in the real-hosted serving process. The serving URL authenticates directly as
-the request role, the worker URL as the tenant-global background role, and the
-maintenance URL as a distinct non-owner JIT login. No database DSN is accepted
+the request role, the worker URL as the product-owned
+`ah_session_delivery_worker` login, and the maintenance URL as a distinct
+non-owner JIT login. The delivery login inherits the audited `ah_worker` role
+so existing platform schedulers remain compatible, while the platform role is
+not granted membership in the delivery role and therefore gains no authority
+over the product journal. Migration creates the LOGIN role with every privileged
+bit disabled, rejects an existing role with any elevated bit, and converges its
+LOGIN/INHERIT attributes and exact operational membership without requiring the
+constrained migration principal to administer superuser-only role attributes.
+PostgreSQL 16 may retain at most one implicit creator edge on the delivery role:
+it must be `ADMIN TRUE, INHERIT FALSE, SET FALSE` and granted by a superuser, so
+it permits migration administration but conveys no serving authority. Zero such
+edges remains valid for superuser-created roles and older PostgreSQL versions;
+every other member edge is removed or rejected.
+It never sets a password; operators must provision
+its password, client certificate, or managed-database identity out of band and
+place that direct credential in `AH_WORKER_DATABASE_URL`. No database DSN is accepted
 in `ah-migrate` command-line arguments or rendered by the hosted NixOS module
 into the Nix store. Both disjoint environment files must carry the same exactly
 32-byte organization-context HMAC key (hex or base64). Migration installs the

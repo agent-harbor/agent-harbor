@@ -23,7 +23,7 @@ interface SnapshotMetadata {
   workspacePath: string;
 }
 
-interface AgentFsBranchInfo {
+interface AgentHarborFsBranchInfo {
   id: string;
   workspacePath: string;
 }
@@ -35,7 +35,7 @@ interface ManifestEntry {
   size: number;
 }
 
-interface AgentFsManifestResponse {
+interface AgentHarborFsManifestResponse {
   entries: ManifestEntry[];
   manifestHash: string;
 }
@@ -114,8 +114,8 @@ async function gitCapture(cwd: string, args: string[]): Promise<string> {
 }
 
 async function createRemoteBranch(source: DaemonHarness): Promise<{
-  branch: AgentFsBranchInfo;
-  manifest: AgentFsManifestResponse;
+  branch: AgentHarborFsBranchInfo;
+  manifest: AgentHarborFsManifestResponse;
   workspace: string;
 }> {
   const workspace = await createSourceWorkspace();
@@ -124,14 +124,14 @@ async function createRemoteBranch(source: DaemonHarness): Promise<{
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ workspacePath: workspace, name: 'm55-vscode-source' }),
   });
-  const branch = await fetchJson<AgentFsBranchInfo>(source.baseUrl, '/api/v1/branches', {
+  const branch = await fetchJson<AgentHarborFsBranchInfo>(source.baseUrl, '/api/v1/branches', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ fromSnapshot: snapshot.id, name: 'm55-vscode-remote' }),
   });
-  const manifest = await fetchJson<AgentFsManifestResponse>(
+  const manifest = await fetchJson<AgentHarborFsManifestResponse>(
     source.baseUrl,
-    `/api/v1/agentfs/branches/${encodeURIComponent(branch.id)}/manifest`,
+    `/api/v1/agentharborfs/branches/${encodeURIComponent(branch.id)}/manifest`,
   );
   return { branch, manifest, workspace };
 }
@@ -232,7 +232,7 @@ describe('Agent Harbor VS Code remote branch import URI', () => {
       };
     }>(
       process.env['AH_VSCODE_E2E_BASE_URL']!,
-      `/api/v1/agentfs/branches/${encodeURIComponent(remote.branch.id)}/status`,
+      `/api/v1/agentharborfs/branches/${encodeURIComponent(remote.branch.id)}/status`,
     );
     expect(remoteEntry?.kind).toBe('file');
     expect(status.materialization?.state).toBe('complete');

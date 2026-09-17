@@ -384,7 +384,7 @@ async fn emacs_uri_task_link_selects_branch_session_stream() -> Result<()> {
   (setq agent-harbor-sidebar--session-events (make-hash-table :test 'equal))
   (let* ((sessions '(((id . "implementation") (status . "running"))
                      ((id . "reviewer") (status . "completed")
-                      (agentfsBranchId . "branch-reviewer"))))
+                      (agentharborfsBranchId . "branch-reviewer"))))
          (branches '(((id . "branch-reviewer")
                       (sessionId . "reviewer")
                       (workspacePath . "/tmp/branch-reviewer"))))

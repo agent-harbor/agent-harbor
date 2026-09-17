@@ -108,7 +108,7 @@
   # of the submodule content differs between local checkouts and CI environments.
   # Always reference the upstream GitHub URL directly (e.g., `github:owner/repo`).
   inputs = {
-    nixos-modules.url = "github:metacraft-labs/nixos-modules";
+    nixos-modules.url = "github:metacraft-labs/devops-modules";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 

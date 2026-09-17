@@ -400,7 +400,7 @@ pub fn compose_recorder_env(config: &PassthroughRecorderConfig) -> Vec<(String, 
             let new_value =
                 if let Some(existing) = env.iter().find(|(k, _)| k == var_name).map(|(_, v)| v) {
                     // Prepend the shim so an already-injected library
-                    // (e.g. agentfs's interpose layer) keeps loading.
+                    // (e.g. agentharborfs's interpose layer) keeps loading.
                     if existing.is_empty() {
                         shim_str
                     } else {
@@ -1110,19 +1110,19 @@ impl portable_pty::ChildKiller for NoopChildKiller {
 }
 
 /// Session-Sharing M16: a terminal snapshot-moment injected into the recorder
-/// from outside the PTY event loop (the in-VM `AgentFsSnapshotTrigger`).
+/// from outside the PTY event loop (the in-VM `AgentHarborFsSnapshotTrigger`).
 ///
-/// When an AgentFS filesystem snapshot is captured, the trigger sends one of
+/// When an AgentHarborFS filesystem snapshot is captured, the trigger sends one of
 /// these so the recorder writes a correlated terminal `RecSnapshot` into the
 /// MAIN recording (`events.ahr`) at the current PTY byte anchor. The `label`
-/// carries the AgentFS snapshot id encoded via
+/// carries the AgentHarborFS snapshot id encoded via
 /// `ah_rest_api_contract::encode_fs_snapshot_moment_label`, so the M13
 /// moment-index renderer can decode the correlation back out. Keeping this type
 /// contract-agnostic (a plain label string) avoids a dependency edge from the
 /// recorder onto the label convention.
 #[derive(Debug, Clone)]
 pub struct RecorderSnapshotMoment {
-    /// The terminal moment label (carries the encoded AgentFS snapshot id).
+    /// The terminal moment label (carries the encoded AgentHarborFS snapshot id).
     pub label: String,
     /// Snapshot timestamp in nanoseconds since the UNIX epoch. `None` lets the
     /// recorder stamp it at write time.
@@ -1178,7 +1178,7 @@ pub struct PassthroughRecorder {
     /// and waits for the producer to close the feed before finalizing the AHR.
     session_event_source_stop: Option<Arc<AtomicBool>>,
     /// Session-Sharing M16: externally-injected terminal snapshot-moments
-    /// (in-VM AgentFS-snapshot correlation). `None` until a caller installs a
+    /// (in-VM AgentHarborFS-snapshot correlation). `None` until a caller installs a
     /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
     /// [`PassthroughRecorder::run`]; the host/leader recorder leaves it unset so
     /// its existing snapshot behavior is unchanged.
@@ -1342,7 +1342,7 @@ impl PassthroughRecorder {
     }
 
     /// Session-Sharing M16: install a receiver of externally-injected terminal
-    /// snapshot-moments (in-VM AgentFS-snapshot correlation). Call this after
+    /// snapshot-moments (in-VM AgentHarborFS-snapshot correlation). Call this after
     /// [`PassthroughRecorder::start`] and before [`PassthroughRecorder::run`].
     /// Each received [`RecorderSnapshotMoment`] causes the recorder to write a
     /// correlated `RecSnapshot` into the main recording at the current PTY byte
@@ -1808,9 +1808,10 @@ impl PassthroughRecorder {
         });
 
         // Background task: decode the remote TaskManagerMessage stream into
-        // PtyEvents for the RecordingSession. Server → client frames are
-        // PtyData / PtyResize / PtyExit. EOF without an explicit exit yields a
-        // PtyEvent::Exit { code: None } so the event loop terminates.
+        // PtyEvents for the RecordingSession. Server -> client frames are
+        // PtyData / PtyResize / PtyExit. A transport error is not equivalent to
+        // an observed child exit: report it separately so shutdown callers are
+        // never given false confirmation that the remote child terminated.
         let reader_task = tokio::spawn(async move {
             loop {
                 match TaskManagerMessage::read_from(&mut reader).await {
@@ -1838,8 +1839,9 @@ impl PassthroughRecorder {
                     }
                     Err(e) => {
                         debug!(error = %e, "remote command-exec stream closed");
-                        // Stream closed without an explicit exit code.
-                        let _ = event_tx.send(PtyEvent::Exit { code: None });
+                        let _ = event_tx.send(PtyEvent::Error(format!(
+                            "remote command-exec stream closed before PtyExit: {e}"
+                        )));
                         break;
                     }
                 }
@@ -1925,11 +1927,11 @@ impl PassthroughRecorder {
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
         // Session-Sharing M16: externally-injected terminal snapshot-moments
-        // (in-VM AgentFS-snapshot correlation). Taken out of `self` so the
+        // (in-VM AgentHarborFS-snapshot correlation). Taken out of `self` so the
         // select loop can borrow it mutably; `None` for the host/leader path.
         let mut snapshot_rx = self.snapshot_rx.take();
         // AHR-local monotonic snapshot id for the RecSnapshot records this loop
-        // writes; the AgentFS snapshot id it correlates with rides on the label.
+        // writes; the AgentHarborFS snapshot id it correlates with rides on the label.
         let mut next_correlated_snapshot_id: u64 = 1;
 
         // FM1 (passthrough): native session-file events fed by the caller's
@@ -1998,10 +2000,10 @@ impl PassthroughRecorder {
                 }
 
                 // Session-Sharing M16: externally-injected terminal
-                // snapshot-moments (in-VM AgentFS-snapshot correlation). Write a
+                // snapshot-moments (in-VM AgentHarborFS-snapshot correlation). Write a
                 // correlated `RecSnapshot` into the MAIN recording at the current
                 // PTY byte anchor so the M13 moment index is non-empty for in-VM
-                // sessions and each moment carries its AgentFS snapshot id.
+                // sessions and each moment carries its AgentHarborFS snapshot id.
                 maybe_moment = async {
                     match snapshot_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -2357,30 +2359,30 @@ impl PassthroughRecorder {
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
-        loop {
+        let mut shutdown_requested = false;
+        let event_loop_result = loop {
             trace!("Remote recorder event loop tick");
 
-            if !self.running.load(Ordering::SeqCst) {
+            if !self.running.load(Ordering::SeqCst) && !shutdown_requested {
                 info!("Received shutdown signal, terminating remote recording");
-                // Ask the remote daemon to terminate the child (SIGTERM).
-                let mut w = remote_writer.lock().await;
-                let _ = TaskManagerMessage::Signal(libc::SIGTERM as u32).write_to(&mut *w).await;
-                break;
+                match Self::request_remote_shutdown(&remote_writer).await {
+                    Ok(()) => shutdown_requested = true,
+                    Err(error) => break Err(error),
+                }
             }
 
             let recording_flush_deadline = session.recording_flush_deadline();
             tokio::select! {
-                _ = self.shutdown_notify.notified() => {
+                _ = self.shutdown_notify.notified(), if !shutdown_requested => {
                     info!("Received shutdown notification, terminating remote recording");
-                    let mut w = remote_writer.lock().await;
-                    let _ = TaskManagerMessage::Signal(libc::SIGTERM as u32)
-                        .write_to(&mut *w)
-                        .await;
-                    break;
+                    match Self::request_remote_shutdown(&remote_writer).await {
+                        Ok(()) => shutdown_requested = true,
+                        Err(error) => break Err(error),
+                    }
                 }
 
                 // Forward follower-injected input to the remote PTY.
-                injected = self.inject_rx.recv(), if inject_rx_open => {
+                injected = self.inject_rx.recv(), if inject_rx_open && !shutdown_requested => {
                     match injected {
                         Some(bytes) => {
                             debug!("Forwarding {} bytes of injected input to remote PTY", bytes.len());
@@ -2397,7 +2399,7 @@ impl PassthroughRecorder {
                 }
 
                 // Forward follower resize requests to the remote PTY.
-                resize = self.resize_rx.recv(), if resize_rx_open => {
+                resize = self.resize_rx.recv(), if resize_rx_open && !shutdown_requested => {
                     match resize {
                         Some((cols, rows)) => {
                             debug!("Forwarding resize {}x{} to remote PTY", cols, rows);
@@ -2440,10 +2442,10 @@ impl PassthroughRecorder {
                             if let Some(sock) = self.session_socket.as_ref() {
                                 sock.broadcast_exit(code);
                             }
-                            break;
+                            break Ok(());
                         }
                         Some(PtyEvent::Error(err)) => {
-                            error!(error = %err, "Remote PTY error");
+                            break Err(anyhow::anyhow!("Remote PTY error: {err}"));
                         }
                         Some(pty_event) => {
                             if let PtyEvent::Data(ref data) = pty_event {
@@ -2470,13 +2472,14 @@ impl PassthroughRecorder {
                             }
                         }
                         None => {
-                            debug!("Remote PTY event channel closed");
-                            break;
+                            break Err(anyhow::anyhow!(
+                                "Remote PTY event channel closed before PtyExit"
+                            ));
                         }
                     }
                 }
             }
-        }
+        };
 
         // The reader task exits on stream EOF / after PtyExit; make sure it is
         // not left running.
@@ -2492,9 +2495,23 @@ impl PassthroughRecorder {
         }
 
         info!("Finalizing remote recording");
-        session.finalize().await.context("Failed to finalize remote recording")?;
+        let finalize_result =
+            session.finalize().await.context("Failed to finalize remote recording");
+
+        event_loop_result?;
+        finalize_result?;
 
         Ok(RecordingResult { exit_status, stats })
+    }
+
+    async fn request_remote_shutdown(
+        remote_writer: &Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+    ) -> Result<()> {
+        let mut writer = remote_writer.lock().await;
+        TaskManagerMessage::Signal(libc::SIGTERM as u32)
+            .write_to(&mut *writer)
+            .await
+            .context("Failed to send shutdown signal to remote command-exec service")
     }
 
     /// Request graceful shutdown of the recorder
@@ -2614,6 +2631,102 @@ mod tests {
             "invalid remote configuration sent a spawn request"
         );
         assert_invalid_config_has_no_side_effects(&temp);
+    }
+
+    #[tokio::test]
+    async fn remote_shutdown_waits_for_explicit_exit_and_final_output() {
+        let mut log = TestLog::new("remote-shutdown-waits-for-explicit-exit");
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let request = SpawnRequest::read_from(&mut server).await.expect("read spawn request");
+            SpawnAck::ok(4242).write_to(&mut server).await.expect("write spawn ack");
+
+            let signal =
+                TaskManagerMessage::read_from(&mut server).await.expect("read shutdown signal");
+            let signal = match signal {
+                TaskManagerMessage::Signal(signal) => signal,
+                other => panic!("expected shutdown signal, got {other:?}"),
+            };
+
+            // Output and the explicit exit arrive only after the daemon has
+            // consumed the signal. Returning from `run()` before these frames
+            // would falsely confirm remote termination and lose final output.
+            TaskManagerMessage::PtyData(b"final remote output\n".to_vec())
+                .write_to(&mut server)
+                .await
+                .expect("write final remote output");
+            TaskManagerMessage::PtyExit(143)
+                .write_to(&mut server)
+                .await
+                .expect("write remote exit");
+            (request, signal)
+        });
+
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = PassthroughRecorderConfig {
+            command: "remote-command".to_string(),
+            args: vec!["argument".to_string()],
+            output_buffer: Some(Arc::clone(&output)),
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+        let mut recorder = PassthroughRecorder::from_remote_command_exec(client, config)
+            .await
+            .expect("start mock remote recorder");
+        let shutdown = recorder.shutdown_handle();
+
+        // Exercise the stored-notification path: shutdown can race ahead of the
+        // recorder event loop and must still result in exactly one remote signal.
+        shutdown.shutdown();
+        let result = recorder.run().await.expect("run remote recorder to explicit exit");
+        let (request, signal) = server_task.await.expect("mock remote server task");
+        let captured = output.lock().expect("lock output buffer").clone();
+        log.record(format!("request={request:?}"));
+        log.record(format!("signal={signal}"));
+        log.record(format!("result={result:?}"));
+        log.record(format!("captured={captured:?}"));
+
+        assert_eq!(signal, libc::SIGTERM as u32);
+        assert_eq!(result.exit_status.code, Some(143));
+        assert_eq!(result.stats.total_output_bytes, captured.len());
+        assert_eq!(captured, b"final remote output\n");
+    }
+
+    #[tokio::test]
+    async fn remote_shutdown_rejects_stream_close_without_exit() {
+        let mut log = TestLog::new("remote-shutdown-rejects-close-without-exit");
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let _request = SpawnRequest::read_from(&mut server).await.expect("read spawn request");
+            SpawnAck::ok(4242).write_to(&mut server).await.expect("write spawn ack");
+            let signal =
+                TaskManagerMessage::read_from(&mut server).await.expect("read shutdown signal");
+            drop(server);
+            signal
+        });
+
+        let config = PassthroughRecorderConfig {
+            command: "remote-command".to_string(),
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+        let mut recorder = PassthroughRecorder::from_remote_command_exec(client, config)
+            .await
+            .expect("start mock remote recorder");
+        recorder.shutdown();
+        let error = recorder
+            .run()
+            .await
+            .expect_err("stream close without PtyExit must not confirm shutdown");
+        let signal = server_task.await.expect("mock remote server task");
+        log.record(format!("signal={signal:?}"));
+        log.record(format!("error={error:#}"));
+
+        assert!(matches!(signal, TaskManagerMessage::Signal(_)));
+        assert!(
+            error.to_string().contains("closed before PtyExit"),
+            "unexpected remote shutdown error: {error:#}"
+        );
     }
 
     fn create_test_log(test_name: &str) -> PathBuf {
@@ -3059,8 +3172,8 @@ mod tests {
     }
 
     /// Session-Sharing M16 (part A): an externally-injected terminal
-    /// snapshot-moment (the in-VM `AgentFsSnapshotTrigger` path) is written into
-    /// the MAIN recording as a `RecSnapshot`, correlated with its AgentFS
+    /// snapshot-moment (the in-VM `AgentHarborFsSnapshotTrigger` path) is written into
+    /// the MAIN recording as a `RecSnapshot`, correlated with its AgentHarborFS
     /// snapshot id via the encoded label and anchored at the current PTY byte
     /// offset. This is the recorder-side wiring that makes the in-VM (M15
     /// delegated) moment index non-empty — proving the recorder emits the
@@ -3072,7 +3185,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("temp dir");
         let ahr = tmp.path().join("events.ahr");
-        let fs_id = "agentfs-snap-abc-123";
+        let fs_id = "agentharborfs-snap-abc-123";
         let human = "shim-file-write:/workspace/out.txt:12";
         let label = ah_rest_api_contract::encode_fs_snapshot_moment_label(fs_id, Some(human));
 
@@ -3140,14 +3253,14 @@ mod tests {
         assert_eq!(
             snap.label.as_deref(),
             Some(label.as_str()),
-            "the encoded AgentFS-correlation label survives into the AHR"
+            "the encoded AgentHarborFS-correlation label survives into the AHR"
         );
         let (decoded_fs, decoded_human) =
             ah_rest_api_contract::decode_fs_snapshot_moment_label(snap.label.as_deref().unwrap());
         assert_eq!(
             decoded_fs.as_deref(),
             Some(fs_id),
-            "the AgentFS snapshot id decodes back out of the moment label"
+            "the AgentHarborFS snapshot id decodes back out of the moment label"
         );
         assert_eq!(decoded_human.as_deref(), Some(human));
         assert!(
@@ -3378,7 +3491,7 @@ mod tests {
 
         let config = PassthroughRecorderConfig {
             command: "agent".to_string(),
-            env_vars: vec![(var_name.to_string(), "/lib/libagentfs.so".to_string())],
+            env_vars: vec![(var_name.to_string(), "/lib/libagentharborfs.so".to_string())],
             trace_shim_path: Some(shim.clone()),
             ..Default::default()
         };
@@ -3391,7 +3504,7 @@ mod tests {
             .clone();
         assert_eq!(
             loader_value,
-            format!("{}:{}", shim.display(), "/lib/libagentfs.so"),
+            format!("{}:{}", shim.display(), "/lib/libagentharborfs.so"),
             "shim should be prepended to existing loader value"
         );
     }

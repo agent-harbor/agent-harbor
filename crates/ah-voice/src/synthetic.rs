@@ -98,13 +98,13 @@ impl SyntheticVoiceManifest {
             DEFAULT_SAMPLE_RATE_HZ,
             vec![
                 SyntheticVoicePhrase::new(
-                    "leader-harbor-please-agentfs",
-                    "Harbor, please run the AgentFS integrity check.",
+                    "leader-harbor-please-agentharborfs",
+                    "Harbor, please run the AgentHarborFS integrity check.",
                     SyntheticVoicePhraseCategory::LeaderStripping,
                 ),
                 SyntheticVoicePhrase::new(
-                    "project-term-agentfs",
-                    "AgentFS should mount the workspace branch.",
+                    "project-term-agentharborfs",
+                    "AgentHarborFS should mount the workspace branch.",
                     SyntheticVoicePhraseCategory::ProjectTerm,
                 ),
                 SyntheticVoicePhrase::new(
@@ -148,8 +148,8 @@ impl SyntheticVoiceManifest {
                     SyntheticVoicePhraseCategory::ManagerTaskKickoff,
                 ),
                 SyntheticVoicePhrase::new(
-                    "manager-kickoff-agentfs-zfs",
-                    "Kick off an AgentFS repair task for the ZFS workspace.",
+                    "manager-kickoff-agentharborfs-zfs",
+                    "Kick off an AgentHarborFS repair task for the ZFS workspace.",
                     SyntheticVoicePhraseCategory::ManagerTaskKickoff,
                 ),
             ],

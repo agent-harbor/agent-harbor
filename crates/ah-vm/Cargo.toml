@@ -21,6 +21,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # Portable in-process $PATH lookup for every backend's "is this helper tool
@@ -31,4 +33,3 @@ which = { workspace = true }
 [dev-dependencies]
 scopeguard = { workspace = true }
 serial_test = { workspace = true }
-tempfile = { workspace = true }

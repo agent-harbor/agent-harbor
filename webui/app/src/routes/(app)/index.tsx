@@ -4,8 +4,9 @@
  */
 
 import { createAsync, type RouteDefinition, useSearchParams } from '@solidjs/router';
-import { Show } from 'solid-js';
+import { Show, onCleanup } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
+import { createRepositoryCatalog } from '~/state/repository-catalog';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
 import LivePluginInbox from '../../components/plugins/LivePluginInbox';
@@ -97,17 +98,24 @@ export default function Dashboard() {
   });
 
   const draftsData = createAsync(async () => {
-    // See tasksData above — drafts are also not tenant-partitioned in the
-    // mock server, so return empty for isolated test tenants.
-    const currentTenantId = tenantId();
-    if (currentTenantId) {
-      logger.log('[Dashboard CSR] Skipping drafts fetch for isolated test tenant', {
-        tenantId: currentTenantId,
-      });
-      return [];
-    }
+    // Drafts ARE tenant-partitioned now: the mock-control surface serves
+    // `GET /api/v1/drafts` from per-test seeded state for a supplied
+    // `?org_id=` (see `mock_control::mock_drafts_response`), and
+    // `listDrafts` forwards the scope. So pass it through, exactly as
+    // `sessionsData` above does.
+    //
+    // This previously returned [] whenever a tenant was present, which meant a
+    // scoped page got NO drafts and fell back to a synthesized local draft
+    // instead of the fixture it had seeded. Unlike `tasksData` above — which
+    // still has to bail out, because tasks have no mock-store path — drafts no
+    // longer need the workaround.
     logger.log('[Dashboard CSR] Fetching drafts from API...');
-    const result = await apiClient.listDrafts();
+    const params: Parameters<typeof apiClient.listDrafts>[0] = {};
+    const currentTenantId = tenantId();
+    const currentProjectId = projectId();
+    if (currentTenantId) params.tenantId = currentTenantId;
+    if (currentProjectId) params.projectId = currentProjectId;
+    const result = await apiClient.listDrafts(params);
     logger.log(`[Dashboard CSR] Fetched ${result.items.length} drafts`);
     return result.items;
   });
@@ -116,6 +124,35 @@ export default function Dashboard() {
     logger.log('[Dashboard CSR] Fetching agent capabilities from API...');
     return apiClient.listAgents();
   });
+
+  // Repository / branch catalog for the draft cards' TOM Select selectors.
+  //
+  // Scoped exactly like `sessionsData` / `draftsData` above: `GET /repos` and
+  // `GET /repositories/:id/branches` are tenant-partitioned, so an unscoped read
+  // would serve the default tenant's repositories to a scoped page.
+  //
+  // Client-only. The branch selector is a client-side TOM Select widget that
+  // only exists after hydration, so issuing these two requests during SSR would
+  // buy nothing and add latency to every dashboard render. Consumers treat an
+  // absent catalog as "no indexed repositories", which is the same rendering
+  // the server HTML produced before this wiring existed.
+  const repositoryCatalog =
+    typeof window === 'undefined'
+      ? undefined
+      : createRepositoryCatalog({
+          client: apiClient,
+          scope: () => {
+            const currentTenantId = tenantId();
+            const currentProjectId = projectId();
+            return {
+              ...(currentTenantId ? { tenantId: currentTenantId } : {}),
+              ...(currentProjectId ? { projectId: currentProjectId } : {}),
+            };
+          },
+        });
+  if (repositoryCatalog) {
+    onCleanup(() => repositoryCatalog.dispose());
+  }
 
   const availableModels = () =>
     agentsData()?.items?.flatMap(agent =>
@@ -148,6 +185,7 @@ export default function Dashboard() {
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
           availableModels={availableModels()}
+          {...(repositoryCatalog ? { repositoryCatalog } : {})}
           onDraftTaskCreated={taskId => {
             console.log(`Task created: ${taskId}`);
             // Could add announcement here if needed

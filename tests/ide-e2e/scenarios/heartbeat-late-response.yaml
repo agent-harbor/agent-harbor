@@ -122,7 +122,7 @@ editorAssertions:
   branches:
     - id: branch-heartbeat
       taskId: ide-task-heartbeat-late-response
-      mountPath: /agentfs/branches/branch-heartbeat
+      mountPath: /agentharborfs/branches/branch-heartbeat
       expectedFiles:
         - path: .ah/heartbeat/result.txt
           hashAlgorithm: sha256

@@ -21,18 +21,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_domain_types::starting_point::{
-    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifactKind,
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
+    StartingPointArtifactIdentityInput, StartingPointArtifactKind,
     StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+    StartingPointSourceMaterialization,
 };
 use ah_local_db::{
-    Database, RecordLayer3ProjectImageArtifactParams,
-    RecordLayer4BranchStartingPointArtifactParams, StartingPointRecord, StartingPointStore,
-    TenantContext,
+    Database, MAX_PERSISTED_RECIPE_TOML_BYTES, PersistedStartingPointBacking,
+    RecordLayer3ProjectImageArtifactParams, RecordLayer4BranchStartingPointArtifactParams,
+    SessionStore, StartingPointRecord, StartingPointStore, TenantContext,
 };
 use ah_vm::{VmError, VmOrchestrator};
 use ah_vm_recipe::{
@@ -48,18 +51,193 @@ const AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT: &str =
     "scripts/dev-vm/stages/agent-harbor-starting-point.sh";
 const AGENT_HARBOR_PROJECT_COMMON_SCRIPT: &str =
     "scripts/dev-vm/stages/agent-harbor-project-common.sh";
+const STARTING_POINT_PROJECT_COMMON_DEST: &str =
+    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh";
 const STARTING_POINT_BUNDLE_DIR: &str = "target/ah-vm-starting-point/git-bundles";
 const STARTING_POINT_GENERATED_DIR: &str = "target/ah-vm-starting-point";
 const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
 const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
     "/tmp/ah-vm-build/git-bundles/superproject.bundle";
+const STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST: &str =
+    "/tmp/ah-vm-build/git-bundles/checkout-materialized.marker";
+const STARTING_POINT_CHECKOUT_MARKER_FILE: &str = "checkout-materialized.marker";
+const STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH: &str = ".ah-layer3-checkout-materialized";
+const STARTING_POINT_CHECKOUT_MARKER_VERSION: &str = "ah-layer3-checkout-materialized/v1";
 const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-deltas";
 const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
 const VM_IMAGE_STORE_RESIDUE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
+pub(crate) const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
 const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
+const RECIPE_TOML_METADATA_KEY: &str = "recipe_toml";
+const MAX_INSPECT_SELECTOR_BYTES: usize = 16 * 1024;
+
+trait VmGcArtifactRegistry {
+    fn list_active(&self) -> Result<Vec<StartingPointRecord>>;
+    fn is_in_use(&self, record_id: &str, artifact_identity: &str) -> Result<bool>;
+    fn claim_if_not_in_use(
+        &self,
+        record_id: &str,
+        artifact_identity: &str,
+    ) -> Result<Option<String>>;
+    fn restore_claim(&self, record_id: &str, claim_token: &str) -> Result<bool>;
+    fn finalize_claim(&self, record_id: &str, claim_token: &str) -> Result<bool>;
+}
+
+#[derive(Clone)]
+struct PersistentVmGcArtifactRegistry {
+    database: Database,
+    tenant: TenantContext,
+}
+
+impl PersistentVmGcArtifactRegistry {
+    #[cfg(not(test))]
+    fn open() -> Result<Self> {
+        let database =
+            run_vm_gc_database_operation("ah-vm-gc-database-open", None, |database, _| async {
+                Ok(database)
+            })?;
+        Ok(Self {
+            database,
+            tenant: TenantContext::default(),
+        })
+    }
+
+    #[cfg(test)]
+    fn new(database: Database, tenant: TenantContext) -> Self {
+        Self { database, tenant }
+    }
+
+    fn run<T, F, Fut>(&self, name: &str, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Database, TenantContext) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        run_vm_gc_database_operation(
+            name,
+            Some((self.database.clone(), self.tenant.clone())),
+            operation,
+        )
+    }
+}
+
+fn run_vm_gc_database_operation<T, F, Fut>(
+    name: &str,
+    context: Option<(Database, TenantContext)>,
+    operation: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Database, TenantContext) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    let thread_name = name.to_string();
+    let handle = std::thread::Builder::new()
+        .name(thread_name.clone())
+        .spawn(move || -> Result<T> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .with_context(|| format!("build {thread_name} runtime"))?;
+            runtime.block_on(async move {
+                let (database, tenant) = match context {
+                    Some(context) => context,
+                    None => {
+                        let database = open_starting_point_database().await?;
+                        (database, TenantContext::default())
+                    }
+                };
+                operation(database, tenant).await
+            })
+        })
+        .with_context(|| format!("spawn {name} thread"))?;
+    handle.join().map_err(|_| anyhow::anyhow!("{name} thread panicked"))?
+}
+
+impl VmGcArtifactRegistry for PersistentVmGcArtifactRegistry {
+    fn list_active(&self) -> Result<Vec<StartingPointRecord>> {
+        self.run("ah-vm-gc-list-artifacts", |database, tenant| async move {
+            StartingPointStore::new(database.pool(), &tenant)
+                .list_all()
+                .await
+                .context("list active image-artifact records for VM GC")
+        })
+    }
+
+    fn is_in_use(&self, record_id: &str, artifact_identity: &str) -> Result<bool> {
+        let record_id = record_id.to_string();
+        let artifact_identity = artifact_identity.to_string();
+        self.run(
+            "ah-vm-gc-check-artifact-use",
+            move |database, tenant| async move {
+                let sessions = SessionStore::new(database.pool(), &tenant);
+                let by_record = sessions
+                    .starting_point_in_use(&record_id)
+                    .await
+                    .with_context(|| format!("check active sessions for record {record_id}"))?;
+                let by_artifact = sessions
+                    .starting_point_artifact_in_use(&artifact_identity)
+                    .await
+                    .with_context(|| {
+                        format!("check active sessions for artifact {artifact_identity}")
+                    })?;
+                Ok(by_record || by_artifact)
+            },
+        )
+    }
+
+    fn claim_if_not_in_use(
+        &self,
+        record_id: &str,
+        artifact_identity: &str,
+    ) -> Result<Option<String>> {
+        let record_id = record_id.to_string();
+        let artifact_identity = artifact_identity.to_string();
+        self.run(
+            "ah-vm-gc-claim-artifact",
+            move |database, tenant| async move {
+                StartingPointStore::new(database.pool(), &tenant)
+                    .claim_for_gc_if_not_in_use(&record_id, Some(&artifact_identity))
+                    .await
+                    .with_context(|| format!("claim image-artifact record {record_id} for VM GC"))
+            },
+        )
+    }
+
+    fn restore_claim(&self, record_id: &str, claim_token: &str) -> Result<bool> {
+        let record_id = record_id.to_string();
+        let claim_token = claim_token.to_string();
+        self.run(
+            "ah-vm-gc-restore-artifact",
+            move |database, tenant| async move {
+                StartingPointStore::new(database.pool(), &tenant)
+                    .restore_gc_claim(&record_id, &claim_token)
+                    .await
+                    .with_context(|| {
+                        format!("restore image-artifact record {record_id} after VM GC")
+                    })
+            },
+        )
+    }
+
+    fn finalize_claim(&self, record_id: &str, claim_token: &str) -> Result<bool> {
+        let record_id = record_id.to_string();
+        let claim_token = claim_token.to_string();
+        self.run(
+            "ah-vm-gc-finalize-artifact",
+            move |database, tenant| async move {
+                StartingPointStore::new(database.pool(), &tenant)
+                    .delete_gc_claim(&record_id, &claim_token)
+                    .await
+                    .with_context(|| {
+                        format!("finalize image-artifact GC claim for record {record_id}")
+                    })
+            },
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Args
@@ -202,12 +380,12 @@ pub struct VmInspectArgs {
     /// The image to inspect.
     pub image: String,
 
-    /// Print only the recipe TOML embedded in the image.
-    #[arg(long)]
+    /// Print only the recipe TOML from immutable image provenance.
+    #[arg(long, conflicts_with = "cache_key")]
     pub recipe: bool,
 
-    /// Print only the cache key.
-    #[arg(long)]
+    /// Print only the cache key from immutable image provenance.
+    #[arg(long, conflicts_with = "recipe")]
     pub cache_key: bool,
 }
 
@@ -573,7 +751,10 @@ fn ah_recipe_enabled_features() -> Vec<&'static str> {
         ("zfs", cfg!(feature = "zfs")),
         ("btrfs", cfg!(feature = "btrfs")),
         ("embeddings", cfg!(feature = "embeddings")),
-        ("agentfs-import-fuse", cfg!(feature = "agentfs-import-fuse")),
+        (
+            "agentharborfs-import-fuse",
+            cfg!(feature = "agentharborfs-import-fuse"),
+        ),
         ("test-support", cfg!(feature = "test-support")),
         ("local-whisper", cfg!(feature = "local-whisper")),
         ("cloud-whisper", cfg!(feature = "cloud-whisper")),
@@ -742,8 +923,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     // outside an `.ah/` directory we fall back to the recipe's
     // immediate parent.
     let recipe_root = recipe_root_for_path(&recipe_path);
-    let recipe_bytes = std::fs::read(&recipe_path)
-        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    let recipe_bytes = read_validated_recipe_bytes(&recipe_path)?;
     let recipe =
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
@@ -776,6 +956,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
     let build_duration = build_started.elapsed();
     if let Err(error) = record_layer3_project_image_artifact_from_build(
         &recipe,
+        std::str::from_utf8(&recipe_bytes).expect("recipe bytes were validated as UTF-8"),
         &recipe_root,
         &outcome,
         build_duration,
@@ -883,8 +1064,49 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn validate_recipe_provenance_size(recipe_bytes: &[u8], recipe_path: &Path) -> Result<()> {
+    if recipe_bytes.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+        bail!(
+            "recipe {} is {} bytes; immutable recipe provenance is limited to {} bytes",
+            recipe_path.display(),
+            recipe_bytes.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn read_validated_recipe_bytes(recipe_path: &Path) -> Result<Vec<u8>> {
+    let metadata = std::fs::metadata(recipe_path)
+        .with_context(|| format!("stat recipe {}", recipe_path.display()))?;
+    if !metadata.is_file() {
+        bail!("recipe {} is not a regular file", recipe_path.display());
+    }
+    if metadata.len() > MAX_PERSISTED_RECIPE_TOML_BYTES as u64 {
+        bail!(
+            "recipe {} is {} bytes; immutable recipe provenance is limited to {} bytes",
+            recipe_path.display(),
+            metadata.len(),
+            MAX_PERSISTED_RECIPE_TOML_BYTES
+        );
+    }
+
+    // The file can grow between stat and open. Limit the read to one byte past
+    // the accepted size so a racing writer cannot turn validation into an
+    // unbounded allocation.
+    let file = std::fs::File::open(recipe_path)
+        .with_context(|| format!("open recipe {}", recipe_path.display()))?;
+    let mut recipe_bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PERSISTED_RECIPE_TOML_BYTES as u64 + 1)
+        .read_to_end(&mut recipe_bytes)
+        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    validate_recipe_provenance_size(&recipe_bytes, recipe_path)?;
+    Ok(recipe_bytes)
+}
+
 fn record_layer3_project_image_artifact_from_build(
     recipe: &Recipe,
+    recipe_toml: &str,
     recipe_root: &Path,
     outcome: &BuildOutcome,
     build_duration: Duration,
@@ -909,9 +1131,14 @@ fn record_layer3_project_image_artifact_from_build(
         BaseKind::Devcontainer => StartingPointExecutionEnvironmentKind::Devcontainer,
         BaseKind::Vm => StartingPointExecutionEnvironmentKind::LocalVm,
     };
-    let resolved_source_commit =
-        resolve_git_commit(recipe_root, "HEAD").unwrap_or_else(|| "unknown".to_string());
+    let resolved_source_commit = resolve_git_commit(recipe_root, "HEAD")
+        .context("resolve the Git commit from which Layer-3 inputs were captured")?;
     let source_ref = resolve_git_source_ref(recipe_root);
+    let source_materialization = if recipe.has_dependency_only_layer3() {
+        StartingPointSourceMaterialization::DependencyInputsOnly
+    } else {
+        StartingPointSourceMaterialization::FullCheckout
+    };
     let repo_url = starting_point_repo_url(recipe_root);
     let params = RecordLayer3ProjectImageArtifactParams {
         repo_url,
@@ -919,6 +1146,8 @@ fn record_layer3_project_image_artifact_from_build(
         source_ref,
         recipe_cache_key: outcome.cache_key.clone(),
         recipe_name: recipe.recipe.name.clone(),
+        recipe_toml: recipe_toml.to_string(),
+        source_materialization,
         parent_base_image: outcome.base_image.clone(),
         parent_base_image_digest: outcome.base_image_digest.clone(),
         artifact_kind,
@@ -961,7 +1190,7 @@ fn layer3_artifact_recording_enabled() -> bool {
     }
 }
 
-async fn open_starting_point_database() -> Result<Database> {
+pub(crate) async fn open_starting_point_database() -> Result<Database> {
     if let Ok(url) = std::env::var(STARTING_POINT_DB_URL_ENV) {
         return Database::open(&url, &Default::default()).await.with_context(|| {
             format!("open starting-point database from {STARTING_POINT_DB_URL_ENV}")
@@ -1033,24 +1262,23 @@ fn artifact_provider_for_recipe(recipe: &Recipe, backend: &str) -> String {
 fn layer4_provider_metadata(
     recipe: &Recipe,
     artifact_kind: StartingPointArtifactKind,
+    recipe_toml: &str,
 ) -> BTreeMap<String, String> {
-    if artifact_kind != StartingPointArtifactKind::LocalVmImage {
-        return BTreeMap::new();
-    }
-
-    recipe
-        .base
-        .ssh_user
-        .as_deref()
-        .map(str::trim)
-        .filter(|user| !user.is_empty())
-        .map(|user| {
-            BTreeMap::from([(
+    let mut metadata = BTreeMap::from([(
+        RECIPE_TOML_METADATA_KEY.to_string(),
+        recipe_toml.to_string(),
+    )]);
+    if artifact_kind == StartingPointArtifactKind::LocalVmImage {
+        if let Some(user) =
+            recipe.base.ssh_user.as_deref().map(str::trim).filter(|user| !user.is_empty())
+        {
+            metadata.insert(
                 LOCAL_VM_TARGET_SSH_USER_METADATA_KEY.to_string(),
                 user.to_string(),
-            )])
-        })
-        .unwrap_or_default()
+            );
+        }
+    }
+    metadata
 }
 
 fn execution_environment_for_recipe(
@@ -1390,6 +1618,7 @@ fn layer3_lineage_identity(
     artifact_kind: StartingPointArtifactKind,
     environment: &StartingPointExecutionEnvironment,
     architecture: &StartingPointArchitecture,
+    dependency_only: bool,
 ) -> Option<Layer3LineageIdentity> {
     let mut next = candidate.parent_artifact_identity.as_deref()?;
     let mut seen = BTreeSet::new();
@@ -1404,9 +1633,13 @@ fn layer3_lineage_identity(
         }
         match starting_point_record_layer(record) {
             Some(3) => {
-                return Some(Layer3LineageIdentity {
-                    recipe_cache_key: record.recipe_cache_key.clone()?,
-                });
+                let recipe_cache_key = record.recipe_cache_key.clone()?;
+                if dependency_only
+                    && layer3_parent_decision_from_record(record, Some(&recipe_cache_key)).is_none()
+                {
+                    return None;
+                }
+                return Some(Layer3LineageIdentity { recipe_cache_key });
             }
             Some(4) => next = record.parent_artifact_identity.as_deref()?,
             _ => return None,
@@ -1451,9 +1684,52 @@ where
 
 fn layer3_parent_decision_from_record(
     record: &StartingPointRecord,
+    dependency_cache_key: Option<&str>,
 ) -> Option<Layer4ParentDecision> {
     if record.status != "active" || starting_point_record_layer(record) != Some(3) {
         return None;
+    }
+    if let Some(dependency_cache_key) = dependency_cache_key {
+        let artifact = match record.parse_persisted_backing().ok()? {
+            PersistedStartingPointBacking::ImageArtifact { artifact } => artifact,
+            PersistedStartingPointBacking::Filesystem(_) => return None,
+        };
+        let metadata = &artifact.provider_native_artifact_ref.metadata;
+        let valid_commit = matches!(artifact.resolved_source_commit.len(), 40 | 64)
+            && artifact
+                .resolved_source_commit
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+        if artifact.source_materialization
+            != StartingPointSourceMaterialization::DependencyInputsOnly
+            || artifact.recipe_cache_key.as_deref() != Some(dependency_cache_key)
+            || metadata.get("source_materialization").map(String::as_str)
+                != Some("dependency-inputs-only")
+            || metadata.get("dependency_cache_key").map(String::as_str)
+                != Some(dependency_cache_key)
+            || metadata.get("immutable_reference").map(String::as_str)
+                != Some("content-addressed-v1")
+            || !artifact
+                .provider_native_artifact_ref
+                .reference
+                .ends_with(&format!("layer3-{dependency_cache_key}"))
+            || !valid_commit
+        {
+            return None;
+        }
+        return Some(Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer3ProjectImage,
+            record_id: Some(record.id.clone()),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: artifact
+                .parent_layer
+                .as_ref()
+                .map(|identity| identity.as_str().to_string()),
+            provider_reference: artifact.provider_native_artifact_ref.reference.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            reason: "no reusable Layer-4 ancestor selected".to_string(),
+        });
     }
     Some(Layer4ParentDecision {
         kind: Layer4ParentKind::Layer3ProjectImage,
@@ -1510,6 +1786,7 @@ fn find_layer4_candidates_blocking(
     artifact_kind: StartingPointArtifactKind,
     environment: StartingPointExecutionEnvironment,
     architecture: StartingPointArchitecture,
+    dependency_only: bool,
 ) -> Result<Vec<Layer4ParentCandidate>> {
     let handle = std::thread::Builder::new()
         .name("ah-layer4-parent-selector".to_string())
@@ -1558,6 +1835,7 @@ fn find_layer4_candidates_blocking(
                             artifact_kind,
                             &environment,
                             &architecture,
+                            dependency_only,
                         );
                         candidate
                     })
@@ -1574,6 +1852,7 @@ fn find_layer3_parent_blocking(
     repo_urls: Vec<String>,
     resolved_commit: String,
     recipe_cache_key: String,
+    dependency_only: bool,
     artifact_kind: StartingPointArtifactKind,
     environment: StartingPointExecutionEnvironment,
     architecture: StartingPointArchitecture,
@@ -1592,38 +1871,82 @@ fn find_layer3_parent_blocking(
                 let mut records = Vec::new();
                 let mut seen = BTreeSet::new();
                 for repo_url in repo_urls {
-                    for record in store
-                        .find_by_commit(
-                            &repo_url,
-                            &resolved_commit,
-                            &ah_local_db::StartingPointFilter {
-                                kind: Some("clean-build".to_string()),
-                                limit: Some(100),
-                            },
-                        )
-                        .await
-                        .with_context(|| {
-                            format!("find Layer-3 project image artifacts for {repo_url} by commit")
-                        })?
-                    {
+                    let matches = if dependency_only {
+                        store
+                            .find_by_recipe_cache_key(&repo_url, &recipe_cache_key, 100)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "find dependency-addressed Layer-3 project images for {repo_url}"
+                                )
+                            })?
+                    } else {
+                        store
+                            .find_by_commit(
+                                &repo_url,
+                                &resolved_commit,
+                                &ah_local_db::StartingPointFilter {
+                                    kind: Some("clean-build".to_string()),
+                                    limit: Some(100),
+                                },
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "find source-bearing Layer-3 project images for {repo_url}"
+                                )
+                            })?
+                    };
+                    if dependency_only && matches.len() == 100 {
+                        bail!(
+                            "dependency-addressed Layer-3 lookup for repository {} reached its bounded limit; refusing selection because ambiguity cannot be excluded",
+                            repo_url
+                        );
+                    }
+                    for record in matches {
                         if seen.insert(record.id.clone()) {
                             records.push(record);
                         }
                     }
                 }
-                Ok(records.into_iter().find_map(|record| {
-                    if record.recipe_cache_key.as_deref() != Some(recipe_cache_key.as_str())
-                        || !record_matches_artifact_selectors(
+                let mut candidates = records
+                    .into_iter()
+                    .filter_map(|record| {
+                        if record.recipe_cache_key.as_deref() != Some(recipe_cache_key.as_str())
+                            || !record_matches_artifact_selectors(
                             &record,
                             artifact_kind,
                             &environment,
                             &architecture,
+                        ) {
+                            return None;
+                        }
+                        layer3_parent_decision_from_record(
+                            &record,
+                            dependency_only.then_some(recipe_cache_key.as_str()),
                         )
-                    {
-                        return None;
-                    }
-                    layer3_parent_decision_from_record(&record)
-                }))
+                    })
+                    .collect::<Vec<_>>();
+                if !dependency_only {
+                    return Ok(candidates.into_iter().next());
+                }
+                candidates.sort_by(|left, right| {
+                    left.artifact_identity
+                        .cmp(&right.artifact_identity)
+                        .then_with(|| left.provider_reference.cmp(&right.provider_reference))
+                });
+                candidates.dedup_by(|left, right| {
+                    left.artifact_identity == right.artifact_identity
+                        && left.provider_reference == right.provider_reference
+                });
+                if candidates.len() > 1 {
+                    bail!(
+                        "ambiguous Layer-3 artifact selection for dependency cache key {}: {} distinct immutable records",
+                        recipe_cache_key,
+                        candidates.len()
+                    );
+                }
+                Ok(candidates.pop())
             })
         })
         .context("spawn Layer-3 parent selector thread")?;
@@ -1777,20 +2100,50 @@ pub fn run_vm_gc_with_format(
     args: &VmGcArgs,
     json: bool,
 ) -> Result<String> {
-    run_vm_gc_with_format_and_stale_after(
+    #[cfg(test)]
+    let registry: Option<PersistentVmGcArtifactRegistry> = None;
+    #[cfg(not(test))]
+    let registry = Some(PersistentVmGcArtifactRegistry::open()?);
+    run_vm_gc_with_format_and_stale_after_and_registry(
         orchestrators,
         args,
         json,
         VM_IMAGE_STORE_RESIDUE_STALE_AFTER,
+        registry.as_ref().map(|registry| registry as &dyn VmGcArtifactRegistry),
     )
 }
 
+#[cfg(test)]
 fn run_vm_gc_with_format_and_stale_after(
     orchestrators: &[&dyn VmOrchestrator],
     args: &VmGcArgs,
     json: bool,
     residue_stale_after: Duration,
 ) -> Result<String> {
+    run_vm_gc_with_format_and_stale_after_and_registry(
+        orchestrators,
+        args,
+        json,
+        residue_stale_after,
+        None,
+    )
+}
+
+fn run_vm_gc_with_format_and_stale_after_and_registry(
+    orchestrators: &[&dyn VmOrchestrator],
+    args: &VmGcArgs,
+    json: bool,
+    residue_stale_after: Duration,
+    registry: Option<&dyn VmGcArtifactRegistry>,
+) -> Result<String> {
+    #[derive(Clone)]
+    struct MetadataArtifact {
+        record_id: String,
+        artifact_identity: String,
+        provider: String,
+        reference: String,
+    }
+
     struct GcCandidate {
         image: String,
         label: String,
@@ -1801,6 +2154,7 @@ fn run_vm_gc_with_format_and_stale_after(
         image: String,
         label: String,
         orch: &'a dyn VmOrchestrator,
+        artifacts: Vec<MetadataArtifact>,
     }
 
     struct StoppedExecutorTarget<'a> {
@@ -1829,12 +2183,102 @@ fn run_vm_gc_with_format_and_stale_after(
         error: String,
     }
 
+    #[derive(Clone)]
+    struct MetadataFailure {
+        record_id: Option<String>,
+        artifact_identity: Option<String>,
+        provider_reference: Option<String>,
+        orchestrator: String,
+        operation: &'static str,
+        error: String,
+    }
+
+    fn metadata_artifact_json(
+        kind: &'static str,
+        artifact: &MetadataArtifact,
+        orchestrator: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "kind": kind,
+            "record_id": artifact.record_id,
+            "artifact_identity": artifact.artifact_identity,
+            "provider": artifact.provider,
+            "provider_reference": artifact.reference,
+            "orchestrator": orchestrator,
+        })
+    }
+
+    fn restore_claims(
+        registry: &dyn VmGcArtifactRegistry,
+        claims: &[(MetadataArtifact, String)],
+        orchestrator: &str,
+        failures: &mut Vec<MetadataFailure>,
+    ) {
+        for (artifact, claim_token) in claims {
+            match registry.restore_claim(&artifact.record_id, claim_token) {
+                Ok(true) => {}
+                Ok(false) => failures.push(MetadataFailure {
+                    record_id: Some(artifact.record_id.clone()),
+                    artifact_identity: Some(artifact.artifact_identity.clone()),
+                    provider_reference: Some(artifact.reference.clone()),
+                    orchestrator: orchestrator.to_string(),
+                    operation: "restore-metadata-claim",
+                    error: "the exact GC claim could not be restored".to_string(),
+                }),
+                Err(error) => failures.push(MetadataFailure {
+                    record_id: Some(artifact.record_id.clone()),
+                    artifact_identity: Some(artifact.artifact_identity.clone()),
+                    provider_reference: Some(artifact.reference.clone()),
+                    orchestrator: orchestrator.to_string(),
+                    operation: "restore-metadata-claim",
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+    }
+
+    fn finalize_claims(
+        registry: &dyn VmGcArtifactRegistry,
+        claims: &[(MetadataArtifact, String)],
+        orchestrator: &str,
+        operation: &'static str,
+        failures: &mut Vec<MetadataFailure>,
+    ) -> Vec<MetadataArtifact> {
+        let mut finalized = Vec::new();
+        for (artifact, claim_token) in claims {
+            match registry.finalize_claim(&artifact.record_id, claim_token) {
+                Ok(true) => finalized.push(artifact.clone()),
+                Ok(false) => failures.push(MetadataFailure {
+                    record_id: Some(artifact.record_id.clone()),
+                    artifact_identity: Some(artifact.artifact_identity.clone()),
+                    provider_reference: Some(artifact.reference.clone()),
+                    orchestrator: orchestrator.to_string(),
+                    operation,
+                    error: "the exact GC claim changed before finalization".to_string(),
+                }),
+                Err(error) => failures.push(MetadataFailure {
+                    record_id: Some(artifact.record_id.clone()),
+                    artifact_identity: Some(artifact.artifact_identity.clone()),
+                    provider_reference: Some(artifact.reference.clone()),
+                    orchestrator: orchestrator.to_string(),
+                    operation,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
+        finalized
+    }
+
     let mut out = String::new();
     let mut to_delete: Vec<GcTarget<'_>> = Vec::new();
     let mut older_than_skipped_backends: Vec<&str> = Vec::new();
     let mut image_store_residue = Vec::new();
     let mut removed_image_store_residue = Vec::new();
     let mut image_store_reconcile_failures = Vec::new();
+    let mut metadata_failures = Vec::new();
+    let mut metadata_residue = Vec::new();
+    let mut metadata_residue_removed = Vec::new();
+    let mut metadata_records_removed = Vec::new();
 
     // Validate every argument before invoking backend reconciliation because
     // non-dry-run reconciliation can remove crash residue immediately.
@@ -1842,6 +2286,173 @@ fn run_vm_gc_with_format_and_stale_after(
         Some(s) => Some(chrono::Utc::now() - parse_human_duration(s)?),
         None => None,
     };
+
+    let records = registry.map(VmGcArtifactRegistry::list_active).transpose()?;
+    let selected_backend_ids = orchestrators.iter().map(|orch| orch.id()).collect::<BTreeSet<_>>();
+    let mut artifacts_by_orchestrator: BTreeMap<&'static str, Vec<MetadataArtifact>> =
+        BTreeMap::new();
+    let mut catalog_validation_failed_backends = BTreeSet::new();
+    if let Some(records) = records.as_ref() {
+        for record in records {
+            let scoped_backends = vm_gc_selected_backend_hints(record, &selected_backend_ids);
+            if scoped_backends.is_empty() {
+                continue;
+            }
+            let (layer, artifact) = match validated_image_artifact(record) {
+                Ok(validated) => validated,
+                Err(error) => {
+                    for backend in scoped_backends {
+                        catalog_validation_failed_backends.insert(backend);
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(record.id.clone()),
+                            artifact_identity: record.artifact_identity.clone(),
+                            provider_reference: None,
+                            orchestrator: backend.to_string(),
+                            operation: "validate-metadata",
+                            error: format!("{error:#}"),
+                        });
+                    }
+                    continue;
+                }
+            };
+            if !matches!(layer, 3 | 4) {
+                for backend in scoped_backends {
+                    catalog_validation_failed_backends.insert(backend);
+                    metadata_failures.push(MetadataFailure {
+                        record_id: Some(record.id.clone()),
+                        artifact_identity: Some(artifact.id.as_str().to_string()),
+                        provider_reference: Some(
+                            artifact.provider_native_artifact_ref.reference.clone(),
+                        ),
+                        orchestrator: backend.to_string(),
+                        operation: "validate-metadata",
+                        error: format!("unsupported persisted image layer {layer}"),
+                    });
+                }
+                continue;
+            }
+
+            let provider = artifact.provider_native_artifact_ref.provider.as_str();
+            let environment = &artifact.execution_environment;
+            let selected = orchestrators.iter().copied().find(|orch| match artifact.kind {
+                StartingPointArtifactKind::LocalVmImage => {
+                    environment.kind == StartingPointExecutionEnvironmentKind::LocalVm
+                        && environment.name == orch.id()
+                        && provider == orch.id()
+                }
+                StartingPointArtifactKind::OciImage => {
+                    environment.kind == StartingPointExecutionEnvironmentKind::Devcontainer
+                        && environment.name == "docker"
+                        && provider == "oci"
+                        && orch.id() == "docker"
+                }
+                _ => false,
+            });
+            let Some(orch) = selected else {
+                for backend in scoped_backends {
+                    catalog_validation_failed_backends.insert(backend);
+                    metadata_failures.push(MetadataFailure {
+                        record_id: Some(record.id.clone()),
+                        artifact_identity: Some(artifact.id.as_str().to_string()),
+                        provider_reference: Some(
+                            artifact.provider_native_artifact_ref.reference.clone(),
+                        ),
+                        orchestrator: backend.to_string(),
+                        operation: "validate-metadata-scope",
+                        error: "validated image ownership does not match the selected backend"
+                            .to_string(),
+                    });
+                }
+                continue;
+            };
+            artifacts_by_orchestrator.entry(orch.id()).or_default().push(MetadataArtifact {
+                record_id: record.id.clone(),
+                artifact_identity: artifact.id.as_str().to_string(),
+                provider: artifact.provider_native_artifact_ref.provider.clone(),
+                reference: artifact.provider_native_artifact_ref.reference.clone(),
+            });
+        }
+    }
+
+    let mut protected_records = BTreeSet::new();
+    let mut uncertain_records = BTreeSet::new();
+    if let Some(registry) = registry {
+        for artifacts in artifacts_by_orchestrator.values() {
+            for artifact in artifacts {
+                match registry.is_in_use(&artifact.record_id, &artifact.artifact_identity) {
+                    Ok(true) => {
+                        protected_records.insert(artifact.record_id.clone());
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        uncertain_records.insert(artifact.record_id.clone());
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(artifact.record_id.clone()),
+                            artifact_identity: Some(artifact.artifact_identity.clone()),
+                            provider_reference: Some(artifact.reference.clone()),
+                            orchestrator: "registry".to_string(),
+                            operation: "check-active-use",
+                            error: format!("{error:#}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut inventories: BTreeMap<&'static str, Option<Vec<String>>> = BTreeMap::new();
+    for orch in orchestrators {
+        match orch.list_images() {
+            Ok(images) => {
+                inventories.insert(orch.id(), Some(images));
+            }
+            Err(error) => {
+                inventories.insert(orch.id(), None);
+                metadata_failures.push(MetadataFailure {
+                    record_id: None,
+                    artifact_identity: None,
+                    provider_reference: None,
+                    orchestrator: orch.id().to_string(),
+                    operation: "inventory-images",
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    let mut absent_records = BTreeSet::new();
+    if registry.is_some() {
+        for orch in orchestrators {
+            if inventories.get(orch.id()).and_then(Option::as_ref).is_none() {
+                continue;
+            }
+            for artifact in artifacts_by_orchestrator.get(orch.id()).into_iter().flatten() {
+                if protected_records.contains(&artifact.record_id)
+                    || uncertain_records.contains(&artifact.record_id)
+                {
+                    continue;
+                }
+                match orch.image_exists(&artifact.reference) {
+                    Ok(true) => {}
+                    Ok(false) | Err(VmError::NotFound(_)) => {
+                        absent_records.insert(artifact.record_id.clone());
+                        metadata_residue.push((artifact.clone(), *orch));
+                    }
+                    Err(error) => {
+                        uncertain_records.insert(artifact.record_id.clone());
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(artifact.record_id.clone()),
+                            artifact_identity: Some(artifact.artifact_identity.clone()),
+                            provider_reference: Some(artifact.reference.clone()),
+                            orchestrator: orch.id().to_string(),
+                            operation: "probe-provider-reference",
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     for orch in orchestrators {
         match orch.reconcile_image_store(ah_vm::VmImageStoreReconcileOptions {
@@ -1875,19 +2486,18 @@ fn run_vm_gc_with_format_and_stale_after(
     }
 
     for orch in orchestrators {
-        let images = match orch.list_images() {
-            Ok(images) => images,
-            Err(_) => continue,
+        let Some(images) = inventories.get(orch.id()).and_then(Option::as_ref) else {
+            continue;
         };
 
         let mut candidates = Vec::new();
         for image in images {
-            let label = image_gc_label(&image);
+            let label = image_gc_label(image);
             if !image_gc_is_retention_candidate(&label) {
                 continue;
             }
 
-            let created_at = match orch.image_created_at(&image) {
+            let created_at = match orch.image_created_at(image) {
                 Ok(created_at) => Some(created_at),
                 Err(ah_vm::VmError::NotAvailable(_)) => {
                     if cutoff.is_some() {
@@ -1914,7 +2524,7 @@ fn run_vm_gc_with_format_and_stale_after(
             }
 
             candidates.push(GcCandidate {
-                image,
+                image: image.clone(),
                 label,
                 created_at,
             });
@@ -1927,25 +2537,46 @@ fn run_vm_gc_with_format_and_stale_after(
             (None, None) => a.label.cmp(&b.label),
         });
 
-        if let Some(keep) = args.keep {
-            if candidates.len() > keep {
-                let drop_count = candidates.len() - keep;
-                for image in candidates.into_iter().take(drop_count) {
-                    to_delete.push(GcTarget {
-                        image: image.image,
-                        label: image.label,
-                        orch: *orch,
-                    });
+        let selected_candidates = if let Some(keep) = args.keep {
+            let drop_count = candidates.len().saturating_sub(keep);
+            candidates.into_iter().take(drop_count).collect::<Vec<_>>()
+        } else if cutoff.is_some() {
+            // --older-than without --keep: queue every age-filtered candidate.
+            candidates
+        } else {
+            Vec::new()
+        };
+        for image in selected_candidates {
+            let mut associated = Vec::new();
+            let mut uncertain_match = catalog_validation_failed_backends.contains(orch.id());
+            for artifact in artifacts_by_orchestrator.get(orch.id()).into_iter().flatten() {
+                match orch.image_references_equivalent(&artifact.reference, &image.image) {
+                    Ok(true) => associated.push(artifact.clone()),
+                    Ok(false) | Err(VmError::NotFound(_)) => {}
+                    Err(error) => {
+                        uncertain_match = true;
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(artifact.record_id.clone()),
+                            artifact_identity: Some(artifact.artifact_identity.clone()),
+                            provider_reference: Some(artifact.reference.clone()),
+                            orchestrator: orch.id().to_string(),
+                            operation: "match-native-reference",
+                            error: error.to_string(),
+                        });
+                    }
                 }
             }
-        } else if cutoff.is_some() {
-            // --older-than without --keep: queue every age-filtered
-            // candidate for deletion.
-            for image in candidates {
+            let protected = associated.iter().any(|artifact| {
+                protected_records.contains(&artifact.record_id)
+                    || uncertain_records.contains(&artifact.record_id)
+                    || absent_records.contains(&artifact.record_id)
+            });
+            if !uncertain_match && !protected {
                 to_delete.push(GcTarget {
                     image: image.image,
                     label: image.label,
                     orch: *orch,
+                    artifacts: associated,
                 });
             }
         }
@@ -1998,15 +2629,227 @@ fn run_vm_gc_with_format_and_stale_after(
         }
     }
 
+    let mut pruned_stopped_executors = Vec::new();
+    if !args.dry_run {
+        for target in &stopped_executor_targets {
+            match target.orch.delete_vm(&target.vm_id, true) {
+                Ok(()) => pruned_stopped_executors.push((
+                    target.vm_id.clone(),
+                    target.name.clone(),
+                    target.kind,
+                    target.image.clone(),
+                    target.orch.id().to_string(),
+                )),
+                Err(error) => stopped_executor_failures.push(StoppedExecutorFailure {
+                    vm_id: Some(target.vm_id.clone()),
+                    name: Some(target.name.clone()),
+                    orchestrator: target.orch.id().to_string(),
+                    error: error.to_string(),
+                }),
+            }
+        }
+    }
+
+    if !args.dry_run {
+        if let Some(registry) = registry {
+            for (artifact, orch) in &metadata_residue {
+                let claim_token = match registry
+                    .claim_if_not_in_use(&artifact.record_id, &artifact.artifact_identity)
+                {
+                    Ok(Some(token)) => token,
+                    Ok(None) => {
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(artifact.record_id.clone()),
+                            artifact_identity: Some(artifact.artifact_identity.clone()),
+                            provider_reference: Some(artifact.reference.clone()),
+                            orchestrator: orch.id().to_string(),
+                            operation: "claim-metadata-residue",
+                            error: "record became in use or changed before deletion".to_string(),
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(artifact.record_id.clone()),
+                            artifact_identity: Some(artifact.artifact_identity.clone()),
+                            provider_reference: Some(artifact.reference.clone()),
+                            orchestrator: orch.id().to_string(),
+                            operation: "claim-metadata-residue",
+                            error: format!("{error:#}"),
+                        });
+                        continue;
+                    }
+                };
+                match orch.image_exists(&artifact.reference) {
+                    Ok(true) => {
+                        restore_claims(
+                            registry,
+                            &[(artifact.clone(), claim_token)],
+                            orch.id(),
+                            &mut metadata_failures,
+                        );
+                    }
+                    Ok(false) | Err(VmError::NotFound(_)) => {
+                        let claim = [(artifact.clone(), claim_token)];
+                        for finalized in finalize_claims(
+                            registry,
+                            &claim,
+                            orch.id(),
+                            "finalize-metadata-residue",
+                            &mut metadata_failures,
+                        ) {
+                            metadata_residue_removed.push((finalized, orch.id().to_string()));
+                        }
+                    }
+                    Err(error) => {
+                        restore_claims(
+                            registry,
+                            &[(artifact.clone(), claim_token)],
+                            orch.id(),
+                            &mut metadata_failures,
+                        );
+                        metadata_failures.push(MetadataFailure {
+                            record_id: Some(artifact.record_id.clone()),
+                            artifact_identity: Some(artifact.artifact_identity.clone()),
+                            provider_reference: Some(artifact.reference.clone()),
+                            orchestrator: orch.id().to_string(),
+                            operation: "confirm-provider-absence",
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut deleted_images = Vec::new();
+    let mut native_delete_failures = Vec::new();
+    if !args.dry_run {
+        for target in &to_delete {
+            let mut claims = Vec::new();
+            let mut claim_failed = false;
+            if let Some(registry) = registry {
+                for artifact in &target.artifacts {
+                    match registry
+                        .claim_if_not_in_use(&artifact.record_id, &artifact.artifact_identity)
+                    {
+                        Ok(Some(token)) => claims.push((artifact.clone(), token)),
+                        Ok(None) => {
+                            claim_failed = true;
+                            metadata_failures.push(MetadataFailure {
+                                record_id: Some(artifact.record_id.clone()),
+                                artifact_identity: Some(artifact.artifact_identity.clone()),
+                                provider_reference: Some(artifact.reference.clone()),
+                                orchestrator: target.orch.id().to_string(),
+                                operation: "claim-before-native-delete",
+                                error: "record became in use or changed before native deletion"
+                                    .to_string(),
+                            });
+                            break;
+                        }
+                        Err(error) => {
+                            claim_failed = true;
+                            metadata_failures.push(MetadataFailure {
+                                record_id: Some(artifact.record_id.clone()),
+                                artifact_identity: Some(artifact.artifact_identity.clone()),
+                                provider_reference: Some(artifact.reference.clone()),
+                                orchestrator: target.orch.id().to_string(),
+                                operation: "claim-before-native-delete",
+                                error: format!("{error:#}"),
+                            });
+                            break;
+                        }
+                    }
+                }
+                if claim_failed {
+                    restore_claims(registry, &claims, target.orch.id(), &mut metadata_failures);
+                    continue;
+                }
+            }
+
+            match target.orch.image_exists(&target.image) {
+                Ok(true) => {}
+                Ok(false) | Err(VmError::NotFound(_)) => {
+                    if let Some(registry) = registry {
+                        for artifact in finalize_claims(
+                            registry,
+                            &claims,
+                            target.orch.id(),
+                            "finalize-native-image-absence",
+                            &mut metadata_failures,
+                        ) {
+                            metadata_residue_removed.push((artifact, target.orch.id().to_string()));
+                        }
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    if let Some(registry) = registry {
+                        restore_claims(registry, &claims, target.orch.id(), &mut metadata_failures);
+                    }
+                    metadata_failures.push(MetadataFailure {
+                        record_id: None,
+                        artifact_identity: None,
+                        provider_reference: Some(target.image.clone()),
+                        orchestrator: target.orch.id().to_string(),
+                        operation: "confirm-native-image-before-delete",
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            }
+
+            match target.orch.delete_image(&target.image) {
+                Ok(()) => {
+                    deleted_images.push((
+                        target.image.clone(),
+                        target.label.clone(),
+                        target.orch.id().to_string(),
+                    ));
+                    if let Some(registry) = registry {
+                        for artifact in finalize_claims(
+                            registry,
+                            &claims,
+                            target.orch.id(),
+                            "finalize-metadata-after-native-delete",
+                            &mut metadata_failures,
+                        ) {
+                            metadata_records_removed.push((artifact, target.orch.id().to_string()));
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(registry) = registry {
+                        restore_claims(registry, &claims, target.orch.id(), &mut metadata_failures);
+                    }
+                    native_delete_failures.push((
+                        target.image.clone(),
+                        target.label.clone(),
+                        target.orch.id().to_string(),
+                        error.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
     if json {
         let mut candidates = to_delete
             .iter()
             .map(|target| {
+                let metadata_records = target
+                    .artifacts
+                    .iter()
+                    .map(|artifact| {
+                        metadata_artifact_json("native-image", artifact, target.orch.id())
+                    })
+                    .collect::<Vec<_>>();
                 serde_json::json!({
                     "kind": "image",
                     "image": target.image.as_str(),
                     "label": target.label.as_str(),
                     "orchestrator": target.orch.id(),
+                    "metadata_records": metadata_records,
                 })
             })
             .collect::<Vec<_>>();
@@ -2017,6 +2860,9 @@ fn run_vm_gc_with_format_and_stale_after(
                 "path": target.path,
                 "orchestrator": target.orch.id(),
             })
+        }));
+        candidates.extend(metadata_residue.iter().map(|(artifact, orch)| {
+            metadata_artifact_json("metadata-residue", artifact, orch.id())
         }));
         let stopped_executor_candidates = stopped_executor_targets
             .iter()
@@ -2040,6 +2886,19 @@ fn run_vm_gc_with_format_and_stale_after(
                 })
             })
             .collect::<Vec<_>>();
+        deleted.extend(deleted_images.iter().map(|(image, label, orchestrator)| {
+            serde_json::json!({
+                "kind": "image",
+                "image": image,
+                "label": label,
+                "orchestrator": orchestrator,
+            })
+        }));
+        deleted.extend(
+            metadata_residue_removed.iter().map(|(artifact, orchestrator)| {
+                metadata_artifact_json("metadata-residue", artifact, orchestrator)
+            }),
+        );
         let mut failures = image_store_reconcile_failures
             .iter()
             .map(|failure| {
@@ -2051,8 +2910,45 @@ fn run_vm_gc_with_format_and_stale_after(
                 })
             })
             .collect::<Vec<_>>();
-        let mut pruned_stopped_executors = Vec::new();
-        let mut stopped_executor_failures_json = stopped_executor_failures
+        failures.extend(native_delete_failures.iter().map(
+            |(image, label, orchestrator, error)| {
+                serde_json::json!({
+                    "kind": "image",
+                    "image": image,
+                    "label": label,
+                    "orchestrator": orchestrator,
+                    "error": error,
+                })
+            },
+        ));
+        let metadata_failures_json = metadata_failures
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "kind": "metadata-residue",
+                    "record_id": failure.record_id,
+                    "artifact_identity": failure.artifact_identity,
+                    "provider_reference": failure.provider_reference,
+                    "orchestrator": failure.orchestrator,
+                    "operation": failure.operation,
+                    "error": failure.error,
+                })
+            })
+            .collect::<Vec<_>>();
+        failures.extend(metadata_failures_json.iter().cloned());
+        let pruned_stopped_executors_json = pruned_stopped_executors
+            .iter()
+            .map(|(vm_id, name, kind, image, orchestrator)| {
+                serde_json::json!({
+                    "vm_id": vm_id,
+                    "name": name,
+                    "kind": kind,
+                    "image": image,
+                    "orchestrator": orchestrator,
+                })
+            })
+            .collect::<Vec<_>>();
+        let stopped_executor_failures_json = stopped_executor_failures
             .iter()
             .map(|failure| {
                 serde_json::json!({
@@ -2063,42 +2959,18 @@ fn run_vm_gc_with_format_and_stale_after(
                 })
             })
             .collect::<Vec<_>>();
-        if !args.dry_run {
-            for target in &stopped_executor_targets {
-                match target.orch.delete_vm(&target.vm_id, true) {
-                    Ok(()) => pruned_stopped_executors.push(serde_json::json!({
-                        "vm_id": target.vm_id.as_str(),
-                        "name": target.name.as_str(),
-                        "kind": target.kind,
-                        "image": target.image.as_deref(),
-                        "orchestrator": target.orch.id(),
-                    })),
-                    Err(e) => stopped_executor_failures_json.push(serde_json::json!({
-                        "vm_id": target.vm_id.as_str(),
-                        "name": target.name.as_str(),
-                        "kind": target.kind,
-                        "image": target.image.as_deref(),
-                        "orchestrator": target.orch.id(),
-                        "error": e.to_string(),
-                    })),
-                }
-            }
-            for target in &to_delete {
-                match target.orch.delete_image(&target.image) {
-                    Ok(()) => deleted.push(serde_json::json!({
-                        "image": target.image.as_str(),
-                        "label": target.label.as_str(),
-                        "orchestrator": target.orch.id(),
-                    })),
-                    Err(e) => failures.push(serde_json::json!({
-                        "image": target.image.as_str(),
-                        "label": target.label.as_str(),
-                        "orchestrator": target.orch.id(),
-                        "error": e.to_string(),
-                    })),
-                }
-            }
-        }
+        let metadata_residue_removed_json = metadata_residue_removed
+            .iter()
+            .map(|(artifact, orchestrator)| {
+                metadata_artifact_json("metadata-residue", artifact, orchestrator)
+            })
+            .collect::<Vec<_>>();
+        let metadata_records_removed_json = metadata_records_removed
+            .iter()
+            .map(|(artifact, orchestrator)| {
+                metadata_artifact_json("native-image", artifact, orchestrator)
+            })
+            .collect::<Vec<_>>();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "command": "ah vm gc",
             "dry_run": args.dry_run,
@@ -2108,18 +2980,25 @@ fn run_vm_gc_with_format_and_stale_after(
             "candidate_count": candidates.len(),
             "image_candidate_count": image_candidate_count,
             "image_store_residue_candidate_count": image_store_residue.len(),
+            "metadata_residue_candidate_count": metadata_residue.len(),
             "candidates": candidates,
             "stopped_executor_candidate_count": stopped_executor_candidates.len(),
             "stopped_executor_candidates": stopped_executor_candidates,
-            "pruned_stopped_executor_count": pruned_stopped_executors.len(),
-            "pruned_stopped_executors": pruned_stopped_executors,
+            "pruned_stopped_executor_count": pruned_stopped_executors_json.len(),
+            "pruned_stopped_executors": pruned_stopped_executors_json,
             "stopped_executor_failure_count": stopped_executor_failures_json.len(),
             "stopped_executor_failures": stopped_executor_failures_json,
             "deleted_count": deleted.len(),
             "image_store_residue_removed_count": removed_image_store_residue.len(),
+            "metadata_residue_removed_count": metadata_residue_removed_json.len(),
+            "metadata_residue_removed": metadata_residue_removed_json,
+            "metadata_record_removed_count": metadata_records_removed_json.len(),
+            "metadata_records_removed": metadata_records_removed_json,
             "deleted": deleted,
             "failure_count": failures.len(),
             "failures": failures,
+            "metadata_residue_failure_count": metadata_failures_json.len(),
+            "metadata_residue_failures": metadata_failures_json,
             "timestamp_skipped_backends": older_than_skipped_backends,
         }))? + "\n");
     }
@@ -2128,19 +3007,36 @@ fn run_vm_gc_with_format_and_stale_after(
         || !stopped_executor_targets.is_empty()
         || !stopped_executor_failures.is_empty()
         || !image_store_residue.is_empty()
-        || !image_store_reconcile_failures.is_empty();
+        || !image_store_reconcile_failures.is_empty()
+        || !metadata_residue.is_empty()
+        || !metadata_failures.is_empty();
     if !has_gc_work {
         out.push_str("Nothing to GC.\n");
     } else if args.dry_run {
         out.push_str("Would delete:\n");
         for target in &to_delete {
             out.push_str(&format!("  {} ({})\n", target.label, target.orch.id()));
+            for artifact in &target.artifacts {
+                out.push_str(&format!(
+                    "    metadata {} ({}, {})\n",
+                    artifact.record_id, artifact.artifact_identity, artifact.reference
+                ));
+            }
         }
         for target in &image_store_residue {
             out.push_str(&format!(
                 "  interrupted image operation {} ({})\n",
                 target.path.display(),
                 target.orch.id()
+            ));
+        }
+        for (artifact, orch) in &metadata_residue {
+            out.push_str(&format!(
+                "  metadata residue {} ({}, {}, {})\n",
+                artifact.record_id,
+                artifact.artifact_identity,
+                artifact.reference,
+                orch.id()
             ));
         }
         for failure in &image_store_reconcile_failures {
@@ -2174,6 +3070,14 @@ fn run_vm_gc_with_format_and_stale_after(
                 ));
             }
         }
+        for failure in &metadata_failures {
+            out.push_str(&format!(
+                "  Failed to inspect metadata residue {} on {}: {}\n",
+                failure.record_id.as_deref().unwrap_or("<inventory>"),
+                failure.orchestrator,
+                failure.error
+            ));
+        }
     } else {
         for target in &removed_image_store_residue {
             out.push_str(&format!(
@@ -2194,23 +3098,16 @@ fn run_vm_gc_with_format_and_stale_after(
                 failure.error
             ));
         }
-        for target in &stopped_executor_targets {
-            match target.orch.delete_vm(&target.vm_id, true) {
-                Ok(()) => out.push_str(&format!(
-                    "Deleted stopped {} {} ({}, {}).\n",
-                    target.kind,
-                    target.name,
-                    target.vm_id,
-                    target.orch.id()
-                )),
-                Err(e) => out.push_str(&format!(
-                    "Failed to delete stopped {} {} ({}, {}): {e}\n",
-                    target.kind,
-                    target.name,
-                    target.vm_id,
-                    target.orch.id()
-                )),
-            }
+        for (artifact, orchestrator) in &metadata_residue_removed {
+            out.push_str(&format!(
+                "Removed metadata residue {} ({}, {}, {}).\n",
+                artifact.record_id, artifact.artifact_identity, artifact.reference, orchestrator
+            ));
+        }
+        for (vm_id, name, kind, _, orchestrator) in &pruned_stopped_executors {
+            out.push_str(&format!(
+                "Deleted stopped {kind} {name} ({vm_id}, {orchestrator}).\n"
+            ));
         }
         for failure in &stopped_executor_failures {
             out.push_str(&format!(
@@ -2218,20 +3115,43 @@ fn run_vm_gc_with_format_and_stale_after(
                 failure.orchestrator, failure.error
             ));
         }
-        for target in &to_delete {
-            match target.orch.delete_image(&target.image) {
-                Ok(()) => out.push_str(&format!(
-                    "Deleted {} ({}).\n",
-                    target.label,
-                    target.orch.id()
-                )),
-                Err(e) => out.push_str(&format!(
-                    "Failed to delete {} ({}): {e}\n",
-                    target.label,
-                    target.orch.id()
-                )),
-            }
+        for (_, label, orchestrator) in &deleted_images {
+            out.push_str(&format!("Deleted {label} ({orchestrator}).\n"));
         }
+        for (artifact, orchestrator) in &metadata_records_removed {
+            out.push_str(&format!(
+                "Removed native-image metadata {} ({}, {}, {}).\n",
+                artifact.record_id, artifact.artifact_identity, artifact.reference, orchestrator
+            ));
+        }
+        for (_, label, orchestrator, error) in &native_delete_failures {
+            out.push_str(&format!(
+                "Failed to delete {label} ({orchestrator}): {error}\n"
+            ));
+        }
+        for failure in &metadata_failures {
+            out.push_str(&format!(
+                "Failed metadata operation {} for {} on {}: {}\n",
+                failure.operation,
+                failure.record_id.as_deref().unwrap_or("<inventory>"),
+                failure.orchestrator,
+                failure.error
+            ));
+        }
+    }
+    if has_gc_work {
+        out.push_str(&format!(
+            "Summary: image candidates={}, metadata residue candidates={}, images deleted={}, metadata residue removed={}, native-image metadata removed={}, failures={}.\n",
+            to_delete.len(),
+            metadata_residue.len(),
+            deleted_images.len(),
+            metadata_residue_removed.len(),
+            metadata_records_removed.len(),
+            image_store_reconcile_failures.len()
+                + stopped_executor_failures.len()
+                + native_delete_failures.len()
+                + metadata_failures.len(),
+        ));
     }
     if !older_than_skipped_backends.is_empty() {
         out.push_str(&format!(
@@ -2356,24 +3276,845 @@ pub fn run_vm_promote(
     )
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct VmInspectLineageEntry {
+    layer: u8,
+    artifact_identity: String,
+    provider: String,
+    reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_source_commit: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct VmInspectCatalogMetadata {
+    catalog_record_id: String,
+    layer: u8,
+    artifact: StartingPointArtifact,
+    recipe_name: Option<String>,
+    recipe_toml: Option<String>,
+    base_lineage: Vec<VmInspectLineageEntry>,
+}
+
+fn active_starting_point_records_blocking() -> Result<Vec<StartingPointRecord>> {
+    let handle = std::thread::Builder::new()
+        .name("ah-vm-inspect-catalog".to_string())
+        .spawn(|| -> Result<Vec<StartingPointRecord>> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build VM inspect catalog runtime")?;
+            runtime.block_on(async {
+                let db = open_starting_point_database().await?;
+                let tenant = TenantContext::default();
+                StartingPointStore::new(db.pool(), &tenant)
+                    .list_all()
+                    .await
+                    .context("list active starting-point artifacts for VM inspection")
+            })
+        })
+        .context("spawn VM inspect catalog thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("VM inspect catalog thread panicked"))?
+}
+
+fn record_mentions_image(record: &StartingPointRecord, image: &str) -> bool {
+    let indexed_reference = record
+        .provider_artifact_ref_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ProviderNativeArtifactRef>(json).ok())
+        .map(|provider_ref| provider_ref.reference);
+    let storage_reference = serde_json::from_str::<serde_json::Value>(&record.storage_json)
+        .ok()
+        .and_then(|storage| {
+            storage
+                .get("reference")
+                .and_then(|reference| reference.as_str())
+                .map(str::to_string)
+        });
+    let artifact_reference = record
+        .artifact_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArtifact>(json).ok())
+        .map(|artifact| artifact.provider_native_artifact_ref.reference);
+    indexed_reference.as_deref() == Some(image)
+        || storage_reference.as_deref() == Some(image)
+        || artifact_reference.as_deref() == Some(image)
+}
+
+fn record_mentions_artifact_identity(
+    record: &StartingPointRecord,
+    artifact_identity: &str,
+) -> bool {
+    let storage_identity = serde_json::from_str::<serde_json::Value>(&record.storage_json)
+        .ok()
+        .and_then(|storage| {
+            storage
+                .get("artifact_identity")
+                .and_then(|identity| identity.as_str())
+                .map(str::to_string)
+        });
+    let artifact_identity_from_json = record
+        .artifact_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArtifact>(json).ok())
+        .map(|artifact| artifact.id.as_str().to_string());
+    record.artifact_identity.as_deref() == Some(artifact_identity)
+        || storage_identity.as_deref() == Some(artifact_identity)
+        || artifact_identity_from_json.as_deref() == Some(artifact_identity)
+}
+
+fn provider_matches_orchestrator(provider: &str, orchestrator: &str) -> bool {
+    provider == orchestrator || (provider == "oci" && orchestrator == "docker")
+}
+
+fn validated_image_artifact(record: &StartingPointRecord) -> Result<(u8, StartingPointArtifact)> {
+    let layer = starting_point_record_layer(record).with_context(|| {
+        format!(
+            "starting-point record {} has no valid image layer",
+            record.id
+        )
+    })?;
+    let backing = record
+        .parse_persisted_backing()
+        .with_context(|| format!("validate starting-point record {}", record.id))?;
+    let PersistedStartingPointBacking::ImageArtifact { artifact } = backing else {
+        bail!("starting-point record {} is not image-backed", record.id);
+    };
+    validate_image_artifact_layer(record, layer, &artifact)?;
+    Ok((layer, *artifact))
+}
+
+fn vm_gc_selected_backend_hints(
+    record: &StartingPointRecord,
+    selected_backend_ids: &BTreeSet<&'static str>,
+) -> Vec<&'static str> {
+    let artifact = record
+        .artifact_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArtifact>(json).ok());
+    let indexed_kind = match record.artifact_kind.as_deref() {
+        Some("filesystem-snapshot") => Some(StartingPointArtifactKind::FilesystemSnapshot),
+        Some("cloud-vm-image") => Some(StartingPointArtifactKind::CloudVmImage),
+        Some("oci-image") => Some(StartingPointArtifactKind::OciImage),
+        Some("local-vm-image") => Some(StartingPointArtifactKind::LocalVmImage),
+        _ => None,
+    };
+    let storage = serde_json::from_str::<serde_json::Value>(&record.storage_json).ok();
+    let storage_declares_image = storage.as_ref().is_some_and(|value| {
+        value.get("type").and_then(serde_json::Value::as_str) == Some("image-artifact")
+    });
+    let kinds = artifact.as_ref().map(|artifact| artifact.kind).into_iter().chain(indexed_kind);
+    let mut has_local_image_kind = false;
+    let mut has_oci_image_kind = false;
+    let mut has_nonlocal_kind = false;
+    for kind in kinds {
+        match kind {
+            StartingPointArtifactKind::LocalVmImage => has_local_image_kind = true,
+            StartingPointArtifactKind::OciImage => has_oci_image_kind = true,
+            StartingPointArtifactKind::FilesystemSnapshot
+            | StartingPointArtifactKind::CloudVmImage => has_nonlocal_kind = true,
+        }
+    }
+    let indexed_provider = record
+        .provider_artifact_ref_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ProviderNativeArtifactRef>(json).ok())
+        .map(|reference| reference.provider);
+    let storage_provider = storage
+        .as_ref()
+        .filter(|_| storage_declares_image)
+        .and_then(|value| value.get("provider").and_then(serde_json::Value::as_str))
+        .map(str::to_owned);
+    let indexed_environment = record
+        .execution_environment_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok());
+
+    // Validation failures must fence every selected backend identified by any
+    // persisted ownership projection. Do not classify the record as a
+    // non-image before collecting these projections: its kind and storage may
+    // be the corrupt fields while an indexed provider still names its owner.
+    let providers = artifact
+        .as_ref()
+        .map(|artifact| artifact.provider_native_artifact_ref.provider.as_str())
+        .into_iter()
+        .chain(indexed_provider.as_deref())
+        .chain(storage_provider.as_deref())
+        .filter(|provider| !provider.is_empty())
+        .collect::<BTreeSet<_>>();
+    let environments = artifact
+        .as_ref()
+        .map(|artifact| &artifact.execution_environment)
+        .into_iter()
+        .chain(indexed_environment.as_ref())
+        .collect::<Vec<_>>();
+    let mut backends = BTreeSet::new();
+    if has_oci_image_kind || providers.contains("oci") {
+        backends.extend(selected_backend_ids.get("docker").copied());
+    }
+    for provider in &providers {
+        if let Some(selected) = selected_backend_ids.get(*provider) {
+            backends.insert(*selected);
+        }
+    }
+    for environment in &environments {
+        match environment.kind {
+            StartingPointExecutionEnvironmentKind::LocalVm => {
+                if let Some(selected) = selected_backend_ids.get(environment.name.as_str()) {
+                    backends.insert(*selected);
+                }
+            }
+            StartingPointExecutionEnvironmentKind::Devcontainer if environment.name == "docker" => {
+                backends.extend(selected_backend_ids.get("docker").copied());
+            }
+            _ => {}
+        }
+    }
+    let has_named_environment = environments.iter().any(|environment| !environment.name.is_empty());
+    if has_local_image_kind && providers.is_empty() && !has_named_environment {
+        backends
+            .extend(selected_backend_ids.iter().copied().filter(|backend| *backend != "docker"));
+    }
+    if backends.is_empty()
+        && storage_declares_image
+        && !has_nonlocal_kind
+        && providers.is_empty()
+        && !has_named_environment
+    {
+        backends.extend(selected_backend_ids.iter().copied());
+    }
+    backends.into_iter().collect()
+}
+
+fn required_unpadded_metadata<'a>(
+    artifact: &'a StartingPointArtifact,
+    key: &str,
+) -> Result<&'a str> {
+    let value = artifact
+        .provider_native_artifact_ref
+        .metadata
+        .get(key)
+        .with_context(|| format!("artifact {} has no {key:?} metadata", artifact.id))?;
+    validate_inspect_selector(artifact, key, value)?;
+    Ok(value)
+}
+
+fn validate_inspect_selector(
+    artifact: &StartingPointArtifact,
+    field: &str,
+    value: &str,
+) -> Result<()> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_INSPECT_SELECTOR_BYTES
+        || value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        bail!(
+            "artifact {} has invalid {field:?}: values must be non-empty, unpadded, single-line, and at most {} bytes",
+            artifact.id,
+            MAX_INSPECT_SELECTOR_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn validate_image_artifact_layer(
+    record: &StartingPointRecord,
+    layer: u8,
+    artifact: &StartingPointArtifact,
+) -> Result<()> {
+    for (field, value) in [
+        (
+            "provider",
+            artifact.provider_native_artifact_ref.provider.as_str(),
+        ),
+        (
+            "provider reference",
+            artifact.provider_native_artifact_ref.reference.as_str(),
+        ),
+        (
+            "resolved source commit",
+            artifact.resolved_source_commit.as_str(),
+        ),
+        (
+            "execution environment name",
+            artifact.execution_environment.name.as_str(),
+        ),
+        ("architecture OS", artifact.architecture.os.as_str()),
+        ("architecture", artifact.architecture.arch.as_str()),
+    ] {
+        validate_inspect_selector(artifact, field, value)?;
+    }
+    if let Some(source_ref) = artifact.source_ref.as_deref() {
+        validate_inspect_selector(artifact, "source ref", source_ref)?;
+    }
+    if let Some(variant) = artifact.architecture.variant.as_deref() {
+        validate_inspect_selector(artifact, "architecture variant", variant)?;
+    }
+    if let Some(cache_key) = artifact.recipe_cache_key.as_deref() {
+        validate_inspect_selector(artifact, "recipe cache key", cache_key)?;
+    } else {
+        bail!("image artifact {} has no recipe cache key", artifact.id);
+    }
+
+    let declared_layer = required_unpadded_metadata(artifact, "layer")?;
+    if declared_layer != layer.to_string() {
+        bail!(
+            "starting-point record {} stores Layer-{layer} ownership but artifact {} declares layer {declared_layer:?}",
+            record.id,
+            artifact.id
+        );
+    }
+
+    let expected_kind = match artifact.execution_environment.kind {
+        StartingPointExecutionEnvironmentKind::Devcontainer => StartingPointArtifactKind::OciImage,
+        StartingPointExecutionEnvironmentKind::LocalVm => StartingPointArtifactKind::LocalVmImage,
+        StartingPointExecutionEnvironmentKind::CloudVm => StartingPointArtifactKind::CloudVmImage,
+        other => bail!(
+            "image artifact {} uses incompatible execution environment kind {other:?}",
+            artifact.id
+        ),
+    };
+    if artifact.kind != expected_kind {
+        bail!(
+            "image artifact {} kind {:?} conflicts with execution environment kind {:?}",
+            artifact.id,
+            artifact.kind,
+            artifact.execution_environment.kind
+        );
+    }
+    match layer {
+        3 => {
+            let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                format!(
+                    "Layer-3 artifact {} has no Layer-2 parent identity",
+                    artifact.id
+                )
+            })?;
+            let parent_reference = required_unpadded_metadata(artifact, "parent_base_image")?;
+            let parent_digest = required_unpadded_metadata(artifact, "parent_base_image_digest")?;
+            let parent_ref = ProviderNativeArtifactRef {
+                provider: artifact.provider_native_artifact_ref.provider.clone(),
+                reference: parent_reference.to_string(),
+                metadata: BTreeMap::from([
+                    ("digest".to_string(), parent_digest.to_string()),
+                    ("layer".to_string(), "2".to_string()),
+                ]),
+            };
+            let expected_parent =
+                StartingPointArtifact::compute_identity(StartingPointArtifactIdentityInput {
+                    kind: artifact.kind,
+                    parent_layer: None,
+                    recipe_cache_key: None,
+                    source_materialization: StartingPointSourceMaterialization::FullCheckout,
+                    resolved_source_commit: parent_digest,
+                    source_ref: None,
+                    execution_environment: &artifact.execution_environment,
+                    architecture: &artifact.architecture,
+                    provider_native_artifact_ref: &parent_ref,
+                });
+            if parent_identity != &expected_parent {
+                bail!(
+                    "Layer-3 artifact {} names Layer-2 parent {}, but its base reference and digest derive {}",
+                    artifact.id,
+                    parent_identity,
+                    expected_parent
+                );
+            }
+        }
+        4 => {
+            let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                format!("Layer-4 artifact {} has no parent identity", artifact.id)
+            })?;
+            let metadata_parent = required_unpadded_metadata(artifact, "parent_artifact_identity")?;
+            if metadata_parent != parent_identity.as_str() {
+                bail!(
+                    "Layer-4 artifact {} has inconsistent parent metadata {metadata_parent:?}",
+                    artifact.id
+                );
+            }
+            let mode = required_unpadded_metadata(artifact, "mode")?;
+            let expected_record_kind = match mode {
+                "clean" => "clean-build",
+                "dirty" => "dirty",
+                other => bail!(
+                    "Layer-4 artifact {} has invalid mode {other:?}",
+                    artifact.id
+                ),
+            };
+            if record.kind != expected_record_kind {
+                bail!(
+                    "Layer-4 artifact {} mode {mode:?} conflicts with record kind {:?}",
+                    artifact.id,
+                    record.kind
+                );
+            }
+        }
+        other => bail!(
+            "image artifact {} has unsupported layer {other}",
+            artifact.id
+        ),
+    }
+    Ok(())
+}
+
+fn recipe_provenance(artifact: &StartingPointArtifact) -> Result<(Option<String>, Option<String>)> {
+    let metadata = &artifact.provider_native_artifact_ref.metadata;
+    let mut recipe_name = metadata.get("recipe_name").cloned();
+    if let Some(recipe_name) = recipe_name.as_deref() {
+        validate_inspect_selector(artifact, "recipe name", recipe_name)?;
+    }
+    let recipe_toml = metadata.get(RECIPE_TOML_METADATA_KEY).cloned();
+    if let Some(recipe_toml) = recipe_toml.as_deref() {
+        if recipe_toml.len() > MAX_PERSISTED_RECIPE_TOML_BYTES {
+            bail!(
+                "persisted recipe provenance is {} bytes; limit is {} bytes",
+                recipe_toml.len(),
+                MAX_PERSISTED_RECIPE_TOML_BYTES
+            );
+        }
+        let parsed = Recipe::from_str(recipe_toml).context("parse persisted recipe provenance")?;
+        if let Some(recipe_name) = recipe_name.as_deref() {
+            if parsed.recipe.name != recipe_name {
+                bail!(
+                    "persisted recipe provenance names recipe {:?}, but its TOML declares {:?}",
+                    recipe_name,
+                    parsed.recipe.name
+                );
+            }
+        } else {
+            validate_inspect_selector(artifact, "recipe name", &parsed.recipe.name)?;
+            recipe_name = Some(parsed.recipe.name);
+        }
+    }
+    Ok((recipe_name, recipe_toml))
+}
+
+fn validate_and_inherit_recipe_provenance(
+    artifact: &StartingPointArtifact,
+    recipe_name: &mut Option<String>,
+    recipe_toml: &mut Option<String>,
+) -> Result<()> {
+    let (candidate_name, candidate_toml) = recipe_provenance(artifact)?;
+    match (recipe_name.as_deref(), candidate_name.as_deref()) {
+        (Some(current), Some(candidate)) if current != candidate => {
+            bail!(
+                "artifact lineage has conflicting recipe-name provenance at ancestor {}",
+                artifact.id
+            );
+        }
+        (None, Some(_)) => *recipe_name = candidate_name,
+        _ => {}
+    }
+    match (recipe_toml.as_deref(), candidate_toml.as_deref()) {
+        (Some(current), Some(candidate)) if current != candidate => {
+            bail!(
+                "artifact lineage has conflicting recipe-TOML provenance at ancestor {}",
+                artifact.id
+            );
+        }
+        (None, Some(_)) => *recipe_toml = candidate_toml,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_parent_artifact_continuity(
+    child: &StartingPointArtifact,
+    parent_layer: u8,
+    parent: &StartingPointArtifact,
+) -> Result<()> {
+    if !matches!(parent_layer, 3 | 4) {
+        bail!(
+            "Layer-4 artifact {} points to unsupported Layer-{parent_layer} parent {}",
+            child.id,
+            parent.id
+        );
+    }
+    if child.kind != parent.kind {
+        bail!(
+            "artifact lineage changes kind from {:?} to {:?} between {} and {}",
+            child.kind,
+            parent.kind,
+            child.id,
+            parent.id
+        );
+    }
+    if child.execution_environment != parent.execution_environment {
+        bail!(
+            "artifact lineage changes execution environment between {} and {}",
+            child.id,
+            parent.id
+        );
+    }
+    if child.architecture != parent.architecture {
+        bail!(
+            "artifact lineage changes architecture between {} and {}",
+            child.id,
+            parent.id
+        );
+    }
+    if child.provider_native_artifact_ref.provider != parent.provider_native_artifact_ref.provider {
+        bail!(
+            "artifact lineage changes provider from {:?} to {:?} between {} and {}",
+            child.provider_native_artifact_ref.provider,
+            parent.provider_native_artifact_ref.provider,
+            child.id,
+            parent.id
+        );
+    }
+    Ok(())
+}
+
+fn inspect_lineage_entry(layer: u8, artifact: &StartingPointArtifact) -> VmInspectLineageEntry {
+    VmInspectLineageEntry {
+        layer,
+        artifact_identity: artifact.id.as_str().to_string(),
+        provider: artifact.provider_native_artifact_ref.provider.clone(),
+        reference: artifact.provider_native_artifact_ref.reference.clone(),
+        digest: None,
+        cache_key: artifact.recipe_cache_key.clone(),
+        resolved_source_commit: Some(artifact.resolved_source_commit.clone()),
+    }
+}
+
+fn inspect_catalog_metadata(
+    records: &[StartingPointRecord],
+    image: &str,
+    orchestrator: &str,
+) -> Result<Option<VmInspectCatalogMetadata>> {
+    let mut matches = Vec::new();
+    for record in records.iter().filter(|record| record_mentions_image(record, image)) {
+        let (layer, artifact) = validated_image_artifact(record)?;
+        let provider_ref = &artifact.provider_native_artifact_ref;
+        if provider_ref.reference == image
+            && provider_matches_orchestrator(&provider_ref.provider, orchestrator)
+        {
+            matches.push((record, layer, artifact));
+        }
+    }
+
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() != 1 {
+        bail!(
+            "image {image:?} has {} active provenance records for backend {orchestrator:?}; exactly one is required even when records repeat an artifact identity",
+            matches.len()
+        );
+    }
+
+    let (record, mut layer, mut artifact) = matches.remove(0);
+    let catalog_record_id = record.id.clone();
+    let selected_layer = layer;
+    let selected_artifact = artifact.clone();
+    if selected_artifact.execution_environment.name != orchestrator {
+        bail!(
+            "image {image:?} belongs to backend {orchestrator:?}, but catalog artifact {} targets execution environment {:?}",
+            selected_artifact.id,
+            selected_artifact.execution_environment.name
+        );
+    }
+    let (recipe_name, recipe_toml) = recipe_provenance(&artifact)?;
+    // Ancestor provenance is validated and compared for ambiguity, but it is
+    // never substituted for metadata missing from the selected image.
+    let mut lineage_recipe_name = recipe_name.clone();
+    let mut lineage_recipe_toml = recipe_toml.clone();
+    let mut base_lineage = Vec::new();
+    let mut seen = BTreeSet::from([artifact.id.as_str().to_string()]);
+
+    loop {
+        match layer {
+            4 => {
+                let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                    format!("Layer-4 artifact {} has no parent identity", artifact.id)
+                })?;
+                if !seen.insert(parent_identity.as_str().to_string()) {
+                    bail!("artifact lineage contains a cycle at {parent_identity}");
+                }
+                let parent_records = records
+                    .iter()
+                    .filter(|candidate| {
+                        record_mentions_artifact_identity(candidate, parent_identity.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                if parent_records.len() != 1 {
+                    bail!(
+                        "artifact {} requires exactly one active parent record {}, found {}",
+                        artifact.id,
+                        parent_identity,
+                        parent_records.len()
+                    );
+                }
+                let (parent_layer, parent_artifact) = validated_image_artifact(parent_records[0])?;
+                if !provider_matches_orchestrator(
+                    &parent_artifact.provider_native_artifact_ref.provider,
+                    orchestrator,
+                ) {
+                    bail!(
+                        "artifact {} crosses from backend {orchestrator:?} into incompatible parent provider {:?}",
+                        artifact.id,
+                        parent_artifact.provider_native_artifact_ref.provider
+                    );
+                }
+                validate_parent_artifact_continuity(&artifact, parent_layer, &parent_artifact)?;
+                validate_and_inherit_recipe_provenance(
+                    &parent_artifact,
+                    &mut lineage_recipe_name,
+                    &mut lineage_recipe_toml,
+                )?;
+                base_lineage.push(inspect_lineage_entry(parent_layer, &parent_artifact));
+                layer = parent_layer;
+                artifact = parent_artifact;
+            }
+            3 => {
+                let parent_identity = artifact.parent_layer.as_ref().with_context(|| {
+                    format!(
+                        "Layer-3 artifact {} has no Layer-2 parent identity",
+                        artifact.id
+                    )
+                })?;
+                let metadata = &artifact.provider_native_artifact_ref.metadata;
+                let reference = metadata.get("parent_base_image").cloned().with_context(|| {
+                    format!("Layer-3 artifact {} has no parent base image", artifact.id)
+                })?;
+                let digest =
+                    metadata.get("parent_base_image_digest").cloned().with_context(|| {
+                        format!("Layer-3 artifact {} has no parent base digest", artifact.id)
+                    })?;
+                base_lineage.push(VmInspectLineageEntry {
+                    layer: 2,
+                    artifact_identity: parent_identity.as_str().to_string(),
+                    provider: artifact.provider_native_artifact_ref.provider.clone(),
+                    reference,
+                    digest: Some(digest),
+                    cache_key: None,
+                    resolved_source_commit: None,
+                });
+                break;
+            }
+            other => bail!(
+                "image artifact {} has unsupported layer {other}",
+                artifact.id
+            ),
+        }
+    }
+
+    Ok(Some(VmInspectCatalogMetadata {
+        catalog_record_id,
+        layer: selected_layer,
+        artifact: selected_artifact,
+        recipe_name,
+        recipe_toml,
+        base_lineage,
+    }))
+}
+
+fn execution_environment_kind_json(kind: StartingPointExecutionEnvironmentKind) -> Result<String> {
+    let value = serde_json::to_value(kind)?;
+    value
+        .as_str()
+        .map(str::to_string)
+        .context("execution environment kind did not serialize as a string")
+}
+
 /// Implementation of `ah vm inspect`.
 pub fn run_vm_inspect(
     orchestrators: &[&dyn VmOrchestrator],
     args: &VmInspectArgs,
+    json: bool,
 ) -> Result<String> {
+    let mut found = None;
     for orch in orchestrators {
-        if let Ok(digest) = orch.image_digest(&args.image) {
-            let mut out = String::new();
-            out.push_str(&format!("image:  {}\n", args.image));
-            out.push_str(&format!("backend: {}\n", orch.id()));
-            out.push_str(&format!("digest: {digest}\n"));
-            return Ok(out);
+        match orch.image_digest(&args.image) {
+            Ok(digest) => {
+                found = Some((*orch, digest));
+                break;
+            }
+            Err(VmError::NotFound(_)) => continue,
+            Err(VmError::NotAvailable(_)) => {
+                let image_exists = orch
+                    .list_images()
+                    .with_context(|| format!("list images through backend {}", orch.id()))?
+                    .iter()
+                    .any(|image| image == &args.image);
+                if image_exists {
+                    bail!(
+                        "backend {} owns image {:?} but cannot provide the integrity digest required by `ah vm inspect`",
+                        orch.id(),
+                        args.image
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "inspect image {:?} through backend {}",
+                        args.image,
+                        orch.id()
+                    )
+                });
+            }
         }
     }
-    Ok(format!(
-        "image '{}' not found in any orchestrator's image store\n",
-        args.image
-    ))
+
+    let Some((orchestrator, digest)) = found else {
+        if args.recipe || args.cache_key {
+            bail!(
+                "image {:?} not found in any orchestrator's image store",
+                args.image
+            );
+        }
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "found": false,
+                "image": args.image,
+                "backend": serde_json::Value::Null,
+                "digest": serde_json::Value::Null,
+                "metadata_source": serde_json::Value::Null,
+                "artifact": serde_json::Value::Null,
+                "base_lineage": [],
+            }))? + "\n");
+        }
+        return Ok(format!(
+            "image '{}' not found in any orchestrator's image store\n",
+            args.image
+        ));
+    };
+
+    let records = active_starting_point_records_blocking()?;
+    let metadata = inspect_catalog_metadata(&records, &args.image, orchestrator.id())?;
+
+    if args.recipe {
+        let recipe_toml = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.recipe_toml.as_deref())
+            .with_context(|| {
+                format!(
+                    "image {:?} has no persisted recipe TOML provenance; rebuild or re-import it with a current Agent Harbor release",
+                    args.image
+                )
+            })?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "found": true,
+                "image": args.image,
+                "backend": orchestrator.id(),
+                "projection": "recipe",
+                "recipe_toml": recipe_toml,
+            }))? + "\n");
+        }
+        return Ok(recipe_toml.to_string());
+    }
+
+    if args.cache_key {
+        let cache_key = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.artifact.recipe_cache_key.as_deref())
+            .with_context(|| format!("image {:?} has no persisted recipe cache key", args.image))?;
+        if json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "found": true,
+                "image": args.image,
+                "backend": orchestrator.id(),
+                "projection": "cache-key",
+                "cache_key": cache_key,
+            }))? + "\n");
+        }
+        return Ok(format!("{cache_key}\n"));
+    }
+
+    if json {
+        let artifact = metadata.as_ref().map(|metadata| {
+            serde_json::json!({
+                "catalog_record_id": &metadata.catalog_record_id,
+                "artifact_identity": metadata.artifact.id.as_str(),
+                "layer": metadata.layer,
+                "kind": metadata.artifact.kind.as_str(),
+                "recipe_name": metadata.recipe_name.as_deref(),
+                "cache_key": metadata.artifact.recipe_cache_key.as_deref(),
+                "resolved_source_commit": &metadata.artifact.resolved_source_commit,
+                "source_ref": metadata.artifact.source_ref.as_deref(),
+                "execution_environment": &metadata.artifact.execution_environment,
+                "architecture": &metadata.artifact.architecture,
+                "provider": &metadata.artifact.provider_native_artifact_ref.provider,
+                "provider_reference": &metadata.artifact.provider_native_artifact_ref.reference,
+            })
+        });
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "found": true,
+            "image": args.image,
+            "backend": orchestrator.id(),
+            "digest": digest,
+            "metadata_source": metadata.as_ref().map(|_| "local-cache-index"),
+            "artifact": artifact,
+            "base_lineage": metadata
+                .as_ref()
+                .map(|metadata| metadata.base_lineage.as_slice())
+                .unwrap_or_default(),
+        }))? + "\n");
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("image:    {}\n", args.image));
+    out.push_str(&format!("backend:  {}\n", orchestrator.id()));
+    out.push_str(&format!("digest:   {digest}\n"));
+    let Some(metadata) = metadata else {
+        out.push_str("metadata: unavailable (image is not in the local starting-point catalog)\n");
+        return Ok(out);
+    };
+    let environment_kind =
+        execution_environment_kind_json(metadata.artifact.execution_environment.kind)?;
+    out.push_str("metadata: local-cache-index\n");
+    out.push_str(&format!("artifact: {}\n", metadata.artifact.id));
+    out.push_str(&format!("layer:    {}\n", metadata.layer));
+    out.push_str(&format!("kind:     {}\n", metadata.artifact.kind.as_str()));
+    if let Some(recipe_name) = metadata.recipe_name.as_deref() {
+        out.push_str(&format!("recipe:   {recipe_name}\n"));
+    }
+    if let Some(cache_key) = metadata.artifact.recipe_cache_key.as_deref() {
+        out.push_str(&format!("cache:    {cache_key}\n"));
+    }
+    out.push_str(&format!(
+        "source:   {}{}\n",
+        metadata.artifact.resolved_source_commit,
+        metadata
+            .artifact
+            .source_ref
+            .as_deref()
+            .map(|source_ref| format!(" ({source_ref})"))
+            .unwrap_or_default()
+    ));
+    out.push_str(&format!(
+        "target:   {environment_kind}/{} {}/{}\n",
+        metadata.artifact.execution_environment.name,
+        metadata.artifact.architecture.os,
+        metadata.artifact.architecture.arch
+    ));
+    out.push_str("base lineage:\n");
+    for entry in &metadata.base_lineage {
+        out.push_str(&format!(
+            "  layer {}: {} ({})\n",
+            entry.layer, entry.reference, entry.artifact_identity
+        ));
+        if let Some(digest) = entry.digest.as_deref() {
+            out.push_str(&format!("    digest: {digest}\n"));
+        }
+        if let Some(cache_key) = entry.cache_key.as_deref() {
+            out.push_str(&format!("    cache:  {cache_key}\n"));
+        }
+    }
+    Ok(out)
 }
 
 /// Implementation of `ah vm shell`.
@@ -2822,8 +4563,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         .and_then(|commit| short_git_commit(&workdir, commit))
         .unwrap_or_else(|| "unknown".to_string());
 
-    let recipe_bytes = std::fs::read(&recipe_path)
-        .with_context(|| format!("read recipe {}", recipe_path.display()))?;
+    let recipe_bytes = read_validated_recipe_bytes(&recipe_path)?;
     let recipe =
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
@@ -2840,6 +4580,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             layer3_fingerprint: None,
             ah_digest: &ah_digest,
             additional_host_files: &[],
+            checkout_marker: None,
         });
     let dry_run_tag_suffix =
         starting_point_tag_suffix(mode, &sha_output, &dry_run_materialization_key);
@@ -2873,6 +4614,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     "AH_STARTING_POINT_BUILD_COMMAND": recipe_stage_env_value(&recipe, "AH_STARTING_POINT_BUILD_COMMAND")
                         .unwrap_or_else(|| "cargo check --workspace --all-targets --locked".to_string()),
                     "AH_STARTING_POINT_BUNDLE_MANIFEST": STARTING_POINT_BUNDLE_MANIFEST_DEST,
+                    "AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER": STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST,
                     "AH_WORKSPACE_DELTA_FILE": STARTING_POINT_DELTA_DEST,
                     "AH_WORKSPACE_DELTA_APPLIED": "<optional dirty-mode override when the delta was already applied>",
                 },
@@ -2933,6 +4675,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             artifact_kind,
             execution_environment.clone(),
             architecture.clone(),
+            recipe.has_dependency_only_layer3(),
         )
         .context("query Layer-4 starting-point artifacts before cache selection")?
     };
@@ -3067,6 +4810,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 layer3_fingerprint: Some(parent_artifact_identity),
                 ah_digest: &ah_digest,
                 additional_host_files: &starting_point_host_files,
+                checkout_marker: Some(&git_bundle_plan.checkout_marker),
             })
         },
     );
@@ -3217,6 +4961,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             repo_url_aliases.clone(),
             resolved_commit.clone(),
             layer3_cache_key,
+            recipe.has_dependency_only_layer3(),
             artifact_kind,
             execution_environment.clone(),
             architecture.clone(),
@@ -3298,6 +5043,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     repo_url_aliases.clone(),
                     resolved_commit.clone(),
                     layer3_fingerprint.clone(),
+                    recipe.has_dependency_only_layer3(),
                     artifact_kind,
                     execution_environment.clone(),
                     architecture.clone(),
@@ -3337,6 +5083,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             layer3_fingerprint: Some(&parent_layer.artifact_identity),
             ah_digest: &ah_digest,
             additional_host_files: &starting_point_host_files,
+            checkout_marker: Some(&git_bundle_plan.checkout_marker),
         });
     let tag_suffix = starting_point_tag_suffix(mode, &sha_output, &materialization_key);
 
@@ -3351,7 +5098,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         mode,
         &resolved_commit,
         starting_point_host_files,
-    );
+    )?;
     let sp_recipe_bytes = toml::to_string(&sp_recipe)
         .context("serialize derived starting-point recipe")?
         .into_bytes();
@@ -3391,7 +5138,11 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         } else {
             resolve_git_source_ref(&workdir).or_else(|| Some("HEAD".to_string()))
         };
-        let provider_metadata = layer4_provider_metadata(&recipe, artifact_kind);
+        let provider_metadata = layer4_provider_metadata(
+            &recipe,
+            artifact_kind,
+            std::str::from_utf8(&recipe_bytes).expect("recipe bytes were validated as UTF-8"),
+        );
         let params = RecordLayer4BranchStartingPointArtifactParams {
             repo_url: repo_url.clone(),
             resolved_source_commit: resolved_commit.clone(),
@@ -3781,6 +5532,7 @@ struct StartingPointGitBundlePlan {
     bundle_root_rel: PathBuf,
     manifest: String,
     identity_json: Vec<u8>,
+    checkout_marker: Vec<u8>,
     submodules: Vec<StartingPointSubmoduleBundle>,
 }
 
@@ -3801,6 +5553,11 @@ fn plan_starting_point_git_bundles(
     let recipe_root = recipe_root
         .canonicalize()
         .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
+    ensure_starting_point_provider_path_available(
+        &recipe_root,
+        target_commit,
+        STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH,
+    )?;
     let gitlinks = gitlinks_at_commit(&recipe_root, target_commit)?;
     let source_identity = starting_point_git_source_identity(target_commit, &gitlinks);
     let bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(&source_identity);
@@ -3839,6 +5596,8 @@ fn plan_starting_point_git_bundles(
             .collect::<Vec<_>>(),
     }))
     .context("serialize clean starting-point Git source identity")?;
+    let checkout_marker =
+        format!("{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{source_identity}\n").into_bytes();
 
     Ok(StartingPointGitBundlePlan {
         recipe_root,
@@ -3847,6 +5606,7 @@ fn plan_starting_point_git_bundles(
         bundle_root_rel,
         manifest,
         identity_json,
+        checkout_marker,
         submodules,
     })
 }
@@ -4058,6 +5818,13 @@ fn materialize_starting_point_git_bundles(
                 tmp_bundle_root.join("source-identity.json").display()
             )
         })?;
+        let checkout_marker = tmp_bundle_root.join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+        write_private_regular_file(&checkout_marker, &plan.checkout_marker).with_context(|| {
+            format!(
+                "write private checkout marker carrier {}",
+                checkout_marker.display()
+            )
+        })?;
         validate_starting_point_git_bundles(plan, &tmp_bundle_root)
             .context("validate newly generated clean starting-point Git bundles")?;
         std::fs::rename(&tmp_bundle_root, &bundle_root).with_context(|| {
@@ -4106,6 +5873,16 @@ fn validate_starting_point_git_bundles(
         .with_context(|| format!("read bundle source identity in {}", bundle_root.display()))?;
     if identity != plan.identity_json {
         bail!("bundle source identity does not match the canonical Git source plan");
+    }
+    let checkout_marker = bundle_root.join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+    let marker = read_private_regular_file_no_follow(&checkout_marker).with_context(|| {
+        format!(
+            "read private checkout marker carrier in {}",
+            bundle_root.display()
+        )
+    })?;
+    if marker != plan.checkout_marker {
+        bail!("checkout marker carrier does not match the canonical Git source plan");
     }
 
     verify_git_bundle_contains_commit(
@@ -4260,8 +6037,14 @@ fn ensure_regular_file_no_symlink(path: &Path) -> Result<()> {
 }
 
 fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read as _;
+    let mut file = open_regular_file_no_follow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read regular file {}", path.display()))?;
+    Ok(bytes)
+}
 
+fn open_regular_file_no_follow(path: &Path) -> Result<std::fs::File> {
     ensure_regular_file_no_symlink(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -4270,7 +6053,7 @@ fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).with_context(|| {
+    let file = options.open(path).with_context(|| {
         format!(
             "open regular file without following symlinks {}",
             path.display()
@@ -4286,10 +6069,77 @@ fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
             path.display()
         );
     }
+    Ok(file)
+}
+
+fn read_private_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_regular_file_no_follow(path)?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect opened private file {}", path.display()))?;
+    validate_private_regular_file_metadata(path, &metadata)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
-        .with_context(|| format!("read regular file {}", path.display()))?;
+        .with_context(|| format!("read private regular file {}", path.display()))?;
     Ok(bytes)
+}
+
+fn write_private_regular_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // The creation mode is never broader than 0600, even before the
+        // exact mode is restored below in case the process umask removed bits.
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create private regular file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    }
+    file.write_all(contents)
+        .with_context(|| format!("write private regular file {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect created private file {}", path.display()))?;
+    validate_private_regular_file_metadata(path, &metadata)
+}
+
+fn validate_private_regular_file_metadata(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    if !metadata.file_type().is_file() {
+        bail!(
+            "{} is not a private regular non-symlink file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: geteuid is a thread-safe process identity query.
+        let current_uid = unsafe { libc::geteuid() };
+        if metadata.permissions().mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.uid() != current_uid
+        {
+            bail!(
+                "{} has unsafe owner, mode, or link count (owner={}, mode={:o}, links={})",
+                path.display(),
+                metadata.uid(),
+                metadata.permissions().mode() & 0o7777,
+                metadata.nlink()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn remove_bundle_cache_entry(path: &Path) -> Result<()> {
@@ -4357,6 +6207,18 @@ fn starting_point_host_files_for_plan(plan: &StartingPointGitBundlePlan) -> Vec<
         mode: "0644".to_string(),
         strip: false,
         cache_key: HostFileCacheKeyMode::Metadata,
+        optional: false,
+    });
+    host_files.push(StageHostFile {
+        source: plan
+            .bundle_root_rel
+            .join(STARTING_POINT_CHECKOUT_MARKER_FILE)
+            .display()
+            .to_string(),
+        dest: STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+        mode: "0600".to_string(),
+        strip: false,
+        cache_key: HostFileCacheKeyMode::Content,
         optional: false,
     });
     host_files
@@ -4628,6 +6490,47 @@ fn gitlinks_at_commit(repo_root: &Path, target_ref: &str) -> Result<Vec<(String,
     Ok(gitlinks)
 }
 
+fn ensure_starting_point_provider_path_available(
+    repo_root: &Path,
+    target_ref: &str,
+    reserved_path: &str,
+) -> Result<()> {
+    for (label, args) in [
+        (
+            "commit",
+            vec![
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                target_ref,
+                "--",
+                reserved_path,
+            ],
+        ),
+        ("index", vec!["ls-files", "-z", "--", reserved_path]),
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(&args)
+            .output()
+            .with_context(|| format!("inspect {label} for reserved path {reserved_path}"))?;
+        if !output.status.success() {
+            bail!(
+                "git {args:?} failed while inspecting reserved provider path '{reserved_path}': {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        if !output.stdout.is_empty() {
+            bail!(
+                "tracked source path '{reserved_path}' in the {label} conflicts with reserved provider metadata"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool> {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -4660,6 +6563,7 @@ struct StartingPointMaterializationKeyInput<'a> {
     layer3_fingerprint: Option<&'a str>,
     ah_digest: &'a str,
     additional_host_files: &'a [StageHostFile],
+    checkout_marker: Option<&'a [u8]>,
 }
 
 fn starting_point_materialization_key(input: StartingPointMaterializationKeyInput<'_>) -> String {
@@ -4680,73 +6584,108 @@ fn starting_point_materialization_key(input: StartingPointMaterializationKeyInpu
     hasher.update(b"\nrecipe=\n");
     hasher.update(input.recipe_bytes);
 
-    let mut derived_stage = derived_starting_point_stage_with_host_files(
-        input.recipe,
-        input.mode,
-        input.target_ref,
-        input.additional_host_files.to_vec(),
-    );
-    let host_files = std::mem::take(&mut derived_stage.host_files);
-    if let Ok(stage_toml) = toml::to_string(&derived_stage) {
-        hasher.update(b"\nderived-stage=\n");
-        hasher.update(stage_toml.as_bytes());
-    }
-
-    // Match the recipe driver's cache identity: host paths and mtimes are
-    // transport details. The logical destination and transfer semantics are
-    // stable, while content-mode carriers additionally contribute their bytes.
-    hasher.update(b"\nhost-files=\n");
-    for host_file in host_files {
-        for field in [
-            host_file.dest.as_bytes(),
-            host_file.mode.as_bytes(),
-            if host_file.strip {
-                b"strip"
-            } else {
-                b"no-strip"
-            },
-            if host_file.optional {
-                b"optional"
-            } else {
-                b"required"
-            },
-            match host_file.cache_key {
-                HostFileCacheKeyMode::Content => b"content",
-                HostFileCacheKeyMode::Metadata => b"metadata",
-            },
-        ] {
-            hasher.update((field.len() as u64).to_le_bytes());
-            hasher.update(field);
+    let explicit_layer4 = input.recipe.has_explicit_stage_groups();
+    let mut derived_stages = if explicit_layer4 {
+        let mut stages = input.recipe.layer4.stages.clone();
+        if let Some(first) = stages.first_mut() {
+            configure_starting_point_stage(
+                first,
+                input.recipe,
+                input.mode,
+                input.target_ref,
+                input.additional_host_files.to_vec(),
+            );
         }
-        match host_file.cache_key {
-            HostFileCacheKeyMode::Content => {
-                let source = Path::new(&host_file.source);
-                let resolved = if source.is_absolute() {
-                    source.to_path_buf()
+        stages
+    } else {
+        vec![derived_starting_point_stage_with_host_files(
+            input.recipe,
+            input.mode,
+            input.target_ref,
+            input.additional_host_files.to_vec(),
+        )]
+    };
+
+    for stage in &mut derived_stages {
+        let host_files = std::mem::take(&mut stage.host_files);
+        if let Ok(stage_toml) = toml::to_string(&stage) {
+            hasher.update(b"\nderived-stage=\n");
+            hasher.update(stage_toml.as_bytes());
+        }
+
+        // Match the recipe driver's cache identity: host paths and mtimes are
+        // transport details. Logical destinations and transfer semantics are
+        // stable, while content-mode carriers additionally contribute bytes.
+        hasher.update(b"\nhost-files=\n");
+        for host_file in host_files {
+            for field in [
+                host_file.dest.as_bytes(),
+                host_file.mode.as_bytes(),
+                if host_file.strip {
+                    b"strip"
                 } else {
-                    input.recipe_root.join(source)
-                };
-                match std::fs::read(resolved) {
-                    Ok(bytes) => {
-                        hasher.update((bytes.len() as u64).to_le_bytes());
-                        hasher.update(bytes);
-                    }
-                    Err(_) => hasher.update(b"<unreadable>"),
-                }
+                    b"no-strip"
+                },
+                if host_file.optional {
+                    b"optional"
+                } else {
+                    b"required"
+                },
+                match host_file.cache_key {
+                    HostFileCacheKeyMode::Content => b"content",
+                    HostFileCacheKeyMode::Metadata => b"metadata",
+                },
+            ] {
+                hasher.update((field.len() as u64).to_le_bytes());
+                hasher.update(field);
             }
-            HostFileCacheKeyMode::Metadata => hasher.update(b"<metadata-only>"),
+            match host_file.cache_key {
+                HostFileCacheKeyMode::Content => {
+                    if host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST {
+                        if let Some(marker) = input.checkout_marker {
+                            hasher.update((marker.len() as u64).to_le_bytes());
+                            hasher.update(marker);
+                            hasher.update(b"\n");
+                            continue;
+                        }
+                    }
+                    let source = Path::new(&host_file.source);
+                    let resolved = if source.is_absolute() {
+                        source.to_path_buf()
+                    } else {
+                        input.recipe_root.join(source)
+                    };
+                    match std::fs::read(resolved) {
+                        Ok(bytes) => {
+                            hasher.update((bytes.len() as u64).to_le_bytes());
+                            hasher.update(bytes);
+                        }
+                        Err(_) => hasher.update(b"<unreadable>"),
+                    }
+                }
+                HostFileCacheKeyMode::Metadata => hasher.update(b"<metadata-only>"),
+            }
+            hasher.update(b"\n");
         }
-        hasher.update(b"\n");
+
+        for script in stage.idempotence_script_paths() {
+            hasher.update(b"\nfile:");
+            hasher.update(script.as_bytes());
+            hasher.update(b"\n");
+            match std::fs::read(input.recipe_root.join(script)) {
+                Ok(bytes) => hasher.update(bytes),
+                Err(error) => hasher.update(format!("<missing:{error}>").as_bytes()),
+            }
+        }
     }
 
-    for rel in [
-        AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT,
-        AGENT_HARBOR_PROJECT_COMMON_SCRIPT,
-    ] {
+    // Preserve the legacy synthetic stage's shared-helper identity. Explicit
+    // recipes declare every helper as a normal stage input instead.
+    if !explicit_layer4 {
         hasher.update(b"\nfile:");
-        hasher.update(rel.as_bytes());
+        hasher.update(AGENT_HARBOR_PROJECT_COMMON_SCRIPT.as_bytes());
         hasher.update(b"\n");
-        match std::fs::read(input.recipe_root.join(rel)) {
+        match std::fs::read(input.recipe_root.join(AGENT_HARBOR_PROJECT_COMMON_SCRIPT)) {
             Ok(bytes) => hasher.update(bytes),
             Err(error) => hasher.update(format!("<missing:{error}>").as_bytes()),
         }
@@ -4767,7 +6706,7 @@ fn derived_starting_point_recipe(
     mode: &str,
     target_ref: &str,
     additional_host_files: Vec<StageHostFile>,
-) -> Recipe {
+) -> Result<Recipe> {
     let mut derived = recipe.clone();
     derived.base.image = parent_image.to_string();
     if derived.base.kind == BaseKind::Vm && !derived.recipe.output_image_pattern.contains("{tag}") {
@@ -4776,16 +6715,54 @@ fn derived_starting_point_recipe(
     }
     derived.output.tags = vec![tag.to_string()];
     derived.output.produce_running_variant = false;
+    let stages = if recipe.has_explicit_stage_groups() {
+        let mut stages = recipe.layer4.stages.clone();
+        let starting_point_stage = stages
+            .first_mut()
+            .context(
+                "explicit Layer-4 recipe must declare at least one stage for `ah vm starting-point` materialization",
+            )?;
+        configure_starting_point_stage(
+            starting_point_stage,
+            recipe,
+            mode,
+            target_ref,
+            additional_host_files,
+        );
+        stages
+    } else {
+        vec![derived_starting_point_stage_with_host_files(
+            recipe,
+            mode,
+            target_ref,
+            additional_host_files,
+        )]
+    };
     derived.layer3 = StageGroup::default();
     derived.layer4 = StageGroup::default();
     derived.layer3_source = None;
-    derived.stages = vec![derived_starting_point_stage_with_host_files(
-        recipe,
-        mode,
-        target_ref,
-        additional_host_files,
-    )];
-    derived
+    derived.stages = stages;
+    Ok(derived)
+}
+
+fn configure_starting_point_stage(
+    stage: &mut Stage,
+    recipe: &Recipe,
+    mode: &str,
+    target_ref: &str,
+    additional_host_files: Vec<StageHostFile>,
+) {
+    stage.env.0.extend(derived_starting_point_stage_env(recipe, mode, target_ref));
+    if additional_host_files
+        .iter()
+        .any(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+    {
+        stage.env.0.insert(
+            "AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER".to_string(),
+            STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+        );
+    }
+    stage.host_files.extend(additional_host_files);
 }
 
 fn derived_starting_point_stage_with_host_files(
@@ -4794,10 +6771,19 @@ fn derived_starting_point_stage_with_host_files(
     target_ref: &str,
     additional_host_files: Vec<StageHostFile>,
 ) -> Stage {
-    let env = derived_starting_point_stage_env(recipe, mode, target_ref);
+    let mut env = derived_starting_point_stage_env(recipe, mode, target_ref);
+    if additional_host_files
+        .iter()
+        .any(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+    {
+        env.insert(
+            "AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER".to_string(),
+            STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+        );
+    }
     let mut host_files = vec![StageHostFile {
         source: AGENT_HARBOR_PROJECT_COMMON_SCRIPT.to_string(),
-        dest: "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh".to_string(),
+        dest: STARTING_POINT_PROJECT_COMMON_DEST.to_string(),
         mode: "0755".to_string(),
         strip: false,
         cache_key: HostFileCacheKeyMode::Content,
@@ -5040,7 +7026,7 @@ tags = ["latest"]
             .unwrap_or_else(|error| panic!("append {}: {error}", log_path.display()));
     }
 
-    fn generated_dockerfile_final_stage_filesystem_layers(dockerfile: &str) -> anyhow::Result<u64> {
+    fn generated_dockerfile_stage_filesystem_layers(dockerfile: &str) -> anyhow::Result<Vec<u64>> {
         let parsed = Dockerfile::parse(dockerfile)
             .map_err(|error| anyhow::anyhow!("parse generated Dockerfile: {error}"))?;
         let mut stage_depths = Vec::<u64>::new();
@@ -5070,7 +7056,15 @@ tags = ["latest"]
                 .count() as u64;
             stage_depths.push(inherited_depth + local_layers);
         }
-        stage_depths
+        anyhow::ensure!(
+            !stage_depths.is_empty(),
+            "generated Dockerfile has no build stages"
+        );
+        Ok(stage_depths)
+    }
+
+    fn generated_dockerfile_final_stage_filesystem_layers(dockerfile: &str) -> anyhow::Result<u64> {
+        generated_dockerfile_stage_filesystem_layers(dockerfile)?
             .last()
             .copied()
             .ok_or_else(|| anyhow::anyhow!("generated Dockerfile has no build stages"))
@@ -5079,6 +7073,34 @@ tags = ["latest"]
     fn m66_log_context(log_path: &Path) -> String {
         let bytes = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("log={} ({bytes} bytes)", log_path.display())
+    }
+
+    struct VmGcTestLog {
+        path: PathBuf,
+    }
+
+    impl VmGcTestLog {
+        fn new(name: &str) -> Self {
+            Self {
+                path: write_m66_log(name, "test started\n"),
+            }
+        }
+
+        fn record(&self, body: impl AsRef<str>) {
+            append_m66_log(&self.path, body);
+        }
+
+        fn context(&self) -> String {
+            m66_log_context(&self.path)
+        }
+    }
+
+    impl Drop for VmGcTestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("VM GC test failure; {}", self.context());
+            }
+        }
     }
 
     fn expect_m66_result<T, E: std::fmt::Display>(
@@ -5337,6 +7359,7 @@ output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
 kind = "vm"
 image = "{}"
 family = "linux-nixos-24.11"
+bootstrap_carrier_policy = "allow-missing-for-local-image-build"
 ssh_user = "agent"
 cpus = 2
 memory_mb = 2048
@@ -5375,6 +7398,19 @@ set -eu
 
 source_root="${AH_PROJECT_SOURCE_ROOT:-/mnt/workspaces}"
 build_root="${AH_PROJECT_BUILD_ROOT:-$HOME/m66-live-qemu}"
+policy_dropin=/run/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-image-build.conf
+policy_wrapper=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier
+
+systemctl is-active --quiet ah-bootstrap-from-carrier.service
+test "$(systemctl show ah-bootstrap-from-carrier.service --property=Result --value)" = success
+test "$(systemctl show ah-bootstrap-from-carrier.service --property=ExecMainStatus --value)" = 0
+test -f "$policy_dropin"
+test -x "$policy_wrapper"
+grep -Fqx 'ExecStart=/run/agent-harbor/local-image-build-bootstrap/bootstrap-from-carrier' "$policy_dropin"
+grep -Fq -- '--allow-missing-carrier' "$policy_wrapper"
+test ! -e /etc/systemd/system/ah-bootstrap-from-carrier.service.d/10-local-image-build.conf
+printf 'bootstrap_service=active result=success status=0 policy_dropin=%s policy_wrapper=%s\n' \
+  "$policy_dropin" "$policy_wrapper"
 
 rm -rf "$build_root"
 mkdir -p "$(dirname "$build_root")"
@@ -5664,9 +7700,19 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             root.join("run_vm_build_records_layer3_artifact_in_starting_point_store.log");
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
         write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["config", "commit.gpgSign", "false"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "init"]);
+        let resolved_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
         write_file(
             &log_path,
-            &format!("ah_home={}\n", ah_home.path().display()),
+            &format!(
+                "ah_home={}\nresolved_commit={resolved_commit}\n",
+                ah_home.path().display()
+            ),
         );
 
         let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
@@ -5698,7 +7744,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         let records = store
             .find_by_commit(
                 &root.display().to_string(),
-                "unknown",
+                &resolved_commit,
                 &ah_local_db::StartingPointFilter {
                     kind: Some("clean-build".to_string()),
                     limit: Some(10),
@@ -5725,6 +7771,12 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         assert_eq!(
             artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image"],
             expected_recipe.base.image.as_str()
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"][RECIPE_TOML_METADATA_KEY],
+            SIMPLE_RECIPE,
+            "Layer-3 provenance must retain the exact validated recipe bytes; log={}",
+            log_path.display()
         );
     }
 
@@ -5850,6 +7902,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             layer3_fingerprint: Some("layer3-cache-key"),
             ah_digest: "ah-digest",
             additional_host_files: &[],
+            checkout_marker: None,
         });
         write_file(
             &root
@@ -5869,6 +7922,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             layer3_fingerprint: Some("layer3-cache-key"),
             ah_digest: "ah-digest",
             additional_host_files: &[],
+            checkout_marker: None,
         });
 
         assert_ne!(
@@ -5877,6 +7931,87 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         );
         assert_eq!(before.len(), 12);
         assert_eq!(after.len(), 12);
+    }
+
+    #[test]
+    fn starting_point_materialization_key_hashes_planned_marker_without_cache_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/usr/bin/env bash\n",
+        );
+        let recipe = Recipe::from_str(LINUX_VM_RECIPE).expect("recipe parses");
+        let nonexistent_source = PathBuf::from(STARTING_POINT_BUNDLE_DIR)
+            .join("not-materialized")
+            .join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+        let carrier = StageHostFile {
+            source: nonexistent_source.display().to_string(),
+            dest: STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST.to_string(),
+            mode: "0600".to_string(),
+            strip: false,
+            cache_key: HostFileCacheKeyMode::Content,
+            optional: false,
+        };
+        let marker_a = format!(
+            "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+            "a".repeat(64)
+        )
+        .into_bytes();
+        let marker_b = format!(
+            "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+            "b".repeat(64)
+        )
+        .into_bytes();
+        let log_path = write_m66_log(
+            "starting_point_materialization_key_hashes_planned_marker_without_cache_file",
+            format!(
+                "root={}\nnonexistent_source={}\n",
+                root.display(),
+                root.join(&nonexistent_source).display()
+            ),
+        );
+        let key_for = |marker: &[u8]| {
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: LINUX_VM_RECIPE.as_bytes(),
+                recipe: &recipe,
+                recipe_root: root,
+                mode: "clean",
+                target_ref: "1111111111111111111111111111111111111111",
+                sha_output: "1111111",
+                layer3_fingerprint: Some("layer3-cache-key"),
+                ah_digest: "ah-digest",
+                additional_host_files: std::slice::from_ref(&carrier),
+                checkout_marker: Some(marker),
+            })
+        };
+
+        assert!(
+            !root.join(&nonexistent_source).exists(),
+            "fixture must not materialize the transient cache carrier; {}",
+            m66_log_context(&log_path)
+        );
+        let key_a = key_for(&marker_a);
+        let key_b = key_for(&marker_b);
+        append_m66_log(&log_path, format!("key_a={key_a}\nkey_b={key_b}"));
+        assert_ne!(
+            key_a,
+            key_b,
+            "planned marker bytes must participate in exact materialization identity without a cache file; {}",
+            m66_log_context(&log_path)
+        );
     }
 
     #[test]
@@ -5919,6 +8054,21 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 && host_file.cache_key == HostFileCacheKeyMode::Metadata),
             "bundle manifest must be copied into the starting-point stage"
         );
+        let marker_carrier = host_files
+            .iter()
+            .find(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+            .expect("provider checkout marker carrier host file");
+        assert_eq!(marker_carrier.mode, "0600");
+        assert_eq!(marker_carrier.cache_key, HostFileCacheKeyMode::Content);
+        assert!(!marker_carrier.optional);
+        assert_eq!(
+            std::fs::read(root.join(&marker_carrier.source)).unwrap(),
+            format!(
+                "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+                starting_point_git_source_identity(&new_commit, &[])
+            )
+            .as_bytes()
+        );
 
         let stale_checkout = tmp.path().join("stale-checkout");
         let clone_status = std::process::Command::new("git")
@@ -5951,6 +8101,75 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         assert_eq!(
             std::fs::read_to_string(stale_checkout.join("tracked.txt")).unwrap(),
             "new\n"
+        );
+    }
+
+    #[test]
+    fn production_derived_starting_point_recipe_carries_checkout_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "source\n");
+        run_git_for_test(root, &["add", "tracked.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "source"]);
+        let commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let plan = plan_starting_point_git_bundles(root, &commit).unwrap();
+        let host_files = materialize_starting_point_git_bundles(&plan).unwrap();
+        let source_recipe = Recipe::from_str(LINUX_VM_RECIPE).expect("production-shaped recipe");
+        let derived = derived_starting_point_recipe(
+            &source_recipe,
+            "ah-layer3-parent:immutable",
+            "startingpoint-test",
+            "clean",
+            &commit,
+            host_files,
+        )
+        .expect("derive starting-point recipe");
+        let log_path = write_m66_log(
+            "production_derived_starting_point_recipe_carries_checkout_marker",
+            format!(
+                "root={}\ncommit={commit}\nsource_identity={}\nderived={derived:#?}\n",
+                root.display(),
+                plan.source_identity
+            ),
+        );
+
+        assert!(
+            derived.layer3_source.is_none(),
+            "derived Layer 4 must clear layer3_source; {}",
+            m66_log_context(&log_path)
+        );
+        let stage = derived.stages.first().expect("derived starting-point stage");
+        assert_eq!(
+            stage.env.0.get("AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER").map(String::as_str),
+            Some(STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        let carrier = stage
+            .host_files
+            .iter()
+            .find(|host_file| host_file.dest == STARTING_POINT_CHECKOUT_MARKER_CARRIER_DEST)
+            .expect("derived stage marker carrier");
+        assert_eq!(carrier.mode, "0600", "{}", m66_log_context(&log_path));
+        assert_eq!(
+            carrier.cache_key,
+            HostFileCacheKeyMode::Content,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert!(!carrier.optional, "{}", m66_log_context(&log_path));
+        assert_eq!(
+            std::fs::read(root.join(&carrier.source)).unwrap(),
+            format!(
+                "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+                plan.source_identity
+            )
+            .as_bytes(),
+            "{}",
+            m66_log_context(&log_path)
         );
     }
 
@@ -6001,6 +8220,51 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    fn starting_point_git_bundle_plan_rejects_reserved_marker_in_index_or_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "source\n");
+        run_git_for_test(root, &["add", "tracked.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "source"]);
+        let clean_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_plan_rejects_reserved_marker_in_index_or_commit",
+            format!("root={}\nclean_commit={clean_commit}\n", root.display()),
+        );
+
+        write_file(
+            &root.join(STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH),
+            "checkout-controlled collision\n",
+        );
+        run_git_for_test(root, &["add", STARTING_POINT_CHECKOUT_MARKER_PROJECT_PATH]);
+        let index_error = plan_starting_point_git_bundles(root, &clean_commit)
+            .expect_err("indexed reserved provider marker must be rejected");
+        append_m66_log(&log_path, format!("index_error={index_error:#}"));
+        assert!(
+            format!("{index_error:#}").contains("in the index"),
+            "unexpected indexed collision error: {index_error:#}; {}",
+            m66_log_context(&log_path)
+        );
+
+        run_git_for_test(root, &["commit", "--quiet", "-m", "reserved collision"]);
+        let colliding_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let commit_error = plan_starting_point_git_bundles(root, &colliding_commit)
+            .expect_err("committed reserved provider marker must be rejected");
+        append_m66_log(
+            &log_path,
+            format!("colliding_commit={colliding_commit}\ncommit_error={commit_error:#}"),
+        );
+        assert!(
+            format!("{commit_error:#}").contains("in the commit"),
+            "unexpected committed collision error: {commit_error:#}; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
     fn layer3_lineage_identity_rejects_missing_records_cycles_and_selector_mismatches() {
         let artifact_kind = StartingPointArtifactKind::LocalVmImage;
         let environment = StartingPointExecutionEnvironment {
@@ -6044,6 +8308,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 artifact_kind,
                 &environment,
                 &architecture,
+                false,
             )
             .map(|identity| identity.recipe_cache_key),
             Some("layer3-key".to_string()),
@@ -6058,6 +8323,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 artifact_kind,
                 &environment,
                 &architecture,
+                false,
             ),
             None,
             "missing parent record must fail closed; {}",
@@ -6097,6 +8363,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 artifact_kind,
                 &environment,
                 &architecture,
+                false,
             ),
             None,
             "cyclic lineage must fail closed; {}",
@@ -6125,6 +8392,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 artifact_kind,
                 &environment,
                 &architecture,
+                false,
             ),
             None,
             "cross-architecture lineage must fail closed; {}",
@@ -6426,7 +8694,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     #[test]
     #[cfg(unix)]
     fn starting_point_git_bundle_cache_rejects_symlink_and_file_type_attacks() {
-        use std::os::unix::fs::{MetadataExt as _, symlink};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -6482,6 +8750,68 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             std::fs::read(&external_manifest).unwrap(),
             plan.manifest.as_bytes(),
             "cache repair must not modify an external symlink target; {}",
+            m66_log_context(&log_path)
+        );
+
+        let marker_path = bundle_root.join(STARTING_POINT_CHECKOUT_MARKER_FILE);
+        std::fs::write(
+            &marker_path,
+            format!(
+                "{STARTING_POINT_CHECKOUT_MARKER_VERSION}\n{}\n",
+                "f".repeat(64)
+            ),
+        )
+        .unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert_eq!(
+            std::fs::read(&marker_path).unwrap(),
+            plan.checkout_marker,
+            "tampered marker bytes must force a cache rebuild; {}",
+            m66_log_context(&log_path)
+        );
+
+        let external_marker = tmp.path().join("external-checkout-marker");
+        std::fs::write(&external_marker, &plan.checkout_marker).unwrap();
+        std::fs::set_permissions(&external_marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&marker_path).unwrap();
+        symlink(&external_marker, &marker_path).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&marker_path).unwrap().file_type().is_file(),
+            "marker symlink must be rebuilt as a real file; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            std::fs::read(&external_marker).unwrap(),
+            plan.checkout_marker,
+            "marker repair must not modify a symlink target; {}",
+            m66_log_context(&log_path)
+        );
+
+        std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o4600)).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(&marker_path).unwrap().permissions().mode() & 0o7777,
+            0o600,
+            "marker cache mode including special bits must force a rebuild; {}",
+            m66_log_context(&log_path)
+        );
+
+        std::fs::remove_file(&marker_path).unwrap();
+        std::fs::hard_link(&external_marker, &marker_path).unwrap();
+        assert_eq!(std::fs::metadata(&marker_path).unwrap().nlink(), 2);
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(&marker_path).unwrap().nlink(),
+            1,
+            "hard-linked marker cache must be rebuilt as a private single-link file; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&marker_path).unwrap().uid(),
+            // SAFETY: geteuid is a thread-safe process identity query.
+            unsafe { libc::geteuid() },
+            "rebuilt marker cache must belong to the current user; {}",
             m66_log_context(&log_path)
         );
 
@@ -6788,15 +9118,225 @@ tags = ["latest"]
     }
 
     #[test]
+    fn derived_explicit_layer4_uses_recipe_stage_without_project_specific_name() {
+        let log_path = write_m66_log(
+            "derived_explicit_layer4_uses_recipe_stage_without_project_specific_name",
+            "validating generic explicit Layer-4 derivation\n",
+        );
+        let recipe_toml = r#"
+[recipe]
+name = "portable-project"
+description = "portable project"
+output_image_pattern = "portable-{family}-{project}"
+
+[base]
+image = "portable-base:latest"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "dependencies"
+script = "stages/dependencies.sh"
+
+[layer3.stage.idempotence.check]
+script = "stages/dependencies-check.sh"
+[layer3.stage.idempotence.repair]
+script = "stages/dependencies.sh"
+[layer3.stage.idempotence.verify]
+script = "stages/dependencies-verify.sh"
+
+[[layer4.stage]]
+name = "checkout-and-build"
+script = "stages/checkout-and-build.sh"
+
+[layer4.stage.idempotence.check]
+script = "stages/checkout-check.sh"
+[layer4.stage.idempotence.repair]
+script = "stages/checkout-and-build.sh"
+[layer4.stage.idempotence.verify]
+script = "stages/checkout-verify.sh"
+
+[[layer4.stage]]
+name = "post-build"
+script = "stages/post-build.sh"
+
+[layer4.stage.idempotence.check]
+script = "stages/post-build-check.sh"
+[layer4.stage.idempotence.repair]
+script = "stages/post-build.sh"
+[layer4.stage.idempotence.verify]
+script = "stages/post-build-verify.sh"
+
+[[layer4.stage.host_file]]
+source = "carriers/post-build-tool"
+dest = "/tmp/portable/post-build-tool"
+mode = "0755"
+strip = false
+cache_key = "content"
+optional = false
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).expect("generic explicit recipe parses");
+        let recipe_root = tempfile::tempdir().expect("create generic recipe root");
+        for script in [
+            "dependencies.sh",
+            "dependencies-check.sh",
+            "dependencies-verify.sh",
+            "checkout-and-build.sh",
+            "checkout-check.sh",
+            "checkout-verify.sh",
+            "post-build.sh",
+            "post-build-check.sh",
+            "post-build-verify.sh",
+        ] {
+            write_file(
+                &recipe_root.path().join("stages").join(script),
+                &format!("#!/bin/sh\necho {script}\n"),
+            );
+        }
+        write_file(
+            &recipe_root.path().join("carriers/post-build-tool"),
+            "post-build-tool-v1\n",
+        );
+        let carrier = StageHostFile {
+            source: "target/generated/source.bundle".to_string(),
+            dest: "/tmp/portable/source.bundle".to_string(),
+            mode: "0644".to_string(),
+            strip: false,
+            cache_key: HostFileCacheKeyMode::Metadata,
+            optional: false,
+        };
+
+        let derived = derived_starting_point_recipe(
+            &recipe,
+            "portable-layer3:immutable",
+            "startingpoint-deadbee",
+            "clean",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            vec![carrier.clone()],
+        )
+        .expect("derive generic Layer-4 recipe");
+        append_m66_log(&log_path, format!("derived={derived:#?}\n"));
+
+        assert_eq!(derived.stages.len(), 2, "{}", m66_log_context(&log_path));
+        let stage = &derived.stages[0];
+        assert_eq!(
+            stage.name,
+            "checkout-and-build",
+            "generic derivation must not require an Agent Harbor-specific stage name; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            stage.env.0.get("AH_STARTING_POINT_REF").map(String::as_str),
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(stage.host_files.len(), 1, "{}", m66_log_context(&log_path));
+        let derived_carrier = &stage.host_files[0];
+        assert_eq!(derived_carrier.source, carrier.source);
+        assert_eq!(derived_carrier.dest, carrier.dest);
+        assert_eq!(derived_carrier.mode, carrier.mode);
+        assert_eq!(derived_carrier.strip, carrier.strip);
+        assert_eq!(derived_carrier.cache_key, carrier.cache_key);
+        assert_eq!(derived_carrier.optional, carrier.optional);
+        assert!(
+            stage
+                .host_files
+                .iter()
+                .all(|host_file| !host_file.source.contains("agent-harbor")),
+            "generic derivation injected an Agent Harbor-specific helper; {}",
+            m66_log_context(&log_path)
+        );
+        let post_build = &derived.stages[1];
+        assert_eq!(
+            post_build.name,
+            "post-build",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            post_build.host_files.len(),
+            1,
+            "later Layer-4 stages must retain their declared carriers; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(post_build.host_files[0].source, "carriers/post-build-tool");
+
+        let materialization_key = || {
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: recipe_toml.as_bytes(),
+                recipe: &recipe,
+                recipe_root: recipe_root.path(),
+                mode: "clean",
+                target_ref: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                sha_output: "deadbee",
+                layer3_fingerprint: Some("layer3-cache-key"),
+                ah_digest: "sha256:portable-ah",
+                additional_host_files: std::slice::from_ref(&carrier),
+                checkout_marker: None,
+            })
+        };
+        let before = materialization_key();
+        write_file(
+            &recipe_root.path().join("stages/post-build-verify.sh"),
+            "#!/bin/sh\necho post-build-verify-v2\n",
+        );
+        let after_action = materialization_key();
+        append_m66_log(
+            &log_path,
+            format!(
+                "materialization_key_before={before}\n\
+                 materialization_key_after_later_action={after_action}\n"
+            ),
+        );
+        assert_ne!(
+            before,
+            after_action,
+            "a later generic Layer-4 action must participate in materialization identity; {}",
+            m66_log_context(&log_path)
+        );
+
+        write_file(
+            &recipe_root.path().join("stages/post-build-verify.sh"),
+            "#!/bin/sh\necho post-build-verify.sh\n",
+        );
+        assert_eq!(
+            materialization_key(),
+            before,
+            "restoring the later action must restore the materialization identity; {}",
+            m66_log_context(&log_path)
+        );
+        write_file(
+            &recipe_root.path().join("carriers/post-build-tool"),
+            "post-build-tool-v2\n",
+        );
+        let after_carrier = materialization_key();
+        append_m66_log(
+            &log_path,
+            format!("materialization_key_after_later_carrier={after_carrier}\n"),
+        );
+        assert_ne!(
+            before,
+            after_carrier,
+            "a later generic Layer-4 content carrier must participate in materialization identity; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
     fn production_derived_layer4_dockerfile_obeys_starting_point_layer_budget() {
         const EXPECTED_LAYER2_MAX_LAYERS: u64 = 48;
         const EXPECTED_DOWNSTREAM_RESERVE: u64 = 77;
         const EXPECTED_SUPPORTED_IMAGE_LAYERS: u64 = 125;
         const EXPECTED_OVERLAY2_MAX_DEPTH: u64 = 128;
         const EXPECTED_LAYER2_5_FILESYSTEM_LAYERS: u64 = 17;
-        const EXPECTED_LAYER3_FILESYSTEM_LAYERS: u64 = 14;
-        const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 20;
-        const EXPECTED_LAYER4_HOST_FILES: usize = 5;
+        const EXPECTED_LAYER3_FILESYSTEM_LAYERS: u64 = 6;
+        // The checkout marker carrier adds a private host-file mkdir/COPY/chmod
+        // sequence while retaining 25 layers of future image-depth headroom.
+        const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 29;
+        const EXPECTED_LAYER4_HOST_FILES: usize = 6;
         const MINIMUM_FUTURE_HEADROOM: u64 = 24;
 
         struct MeasuredBudget {
@@ -6885,38 +9425,50 @@ in
                 label_u64("com.agent-harbor.layer-budget.supported-image-max-layers")?;
             let overlay2_max_depth = label_u64("com.agent-harbor.layer-budget.overlay2-max-depth")?;
 
-            let mut render_recipe_layers =
-                |label: &str, recipe_path: &Path, recipe_root: &Path| -> anyhow::Result<u64> {
-                    let recipe_text = std::fs::read_to_string(recipe_path)
-                        .with_context(|| format!("read {}", recipe_path.display()))?;
-                    let recipe = Recipe::from_str(&recipe_text)
-                        .with_context(|| format!("parse {}", recipe_path.display()))?;
-                    let context = tempfile::tempdir()
-                        .with_context(|| format!("create {label} render context"))?;
-                    let outcome = ah_vm_recipe::build_devcontainer_image(
-                        &recipe,
-                        recipe_root,
-                        &format!("ah-{label}-budget-test:latest"),
-                        &ah_vm_recipe::DockerBuildOptions {
-                            build_context_dir: Some(context.path().join("context")),
-                            render_only: true,
-                            ..ah_vm_recipe::DockerBuildOptions::default()
-                        },
-                    )
-                    .with_context(|| format!("render production {label} Dockerfile"))?;
-                    let layers =
-                        generated_dockerfile_final_stage_filesystem_layers(&outcome.dockerfile)?;
-                    evidence.push_str(&format!(
-                        "\n{label}-filesystem-layers={layers}\n{label}-dockerfile:\n{}\n",
+            let mut render_recipe_layers = |label: &str,
+                                            recipe_path: &Path,
+                                            recipe_root: &Path,
+                                            stage_index: Option<usize>|
+             -> anyhow::Result<u64> {
+                let recipe_text = std::fs::read_to_string(recipe_path)
+                    .with_context(|| format!("read {}", recipe_path.display()))?;
+                let recipe = Recipe::from_str(&recipe_text)
+                    .with_context(|| format!("parse {}", recipe_path.display()))?;
+                let context = tempfile::tempdir()
+                    .with_context(|| format!("create {label} render context"))?;
+                let outcome = ah_vm_recipe::build_devcontainer_image(
+                    &recipe,
+                    recipe_root,
+                    &format!("ah-{label}-budget-test:latest"),
+                    &ah_vm_recipe::DockerBuildOptions {
+                        build_context_dir: Some(context.path().join("context")),
+                        render_only: true,
+                        ..ah_vm_recipe::DockerBuildOptions::default()
+                    },
+                )
+                .with_context(|| format!("render production {label} Dockerfile"))?;
+                let stage_depths =
+                    generated_dockerfile_stage_filesystem_layers(&outcome.dockerfile)?;
+                let layers = match stage_index {
+                    Some(index) => *stage_depths.get(index).with_context(|| {
+                        format!("production {label} Dockerfile has no stage at index {index}")
+                    })?,
+                    None => {
+                        *stage_depths.last().context("generated Dockerfile has no build stages")?
+                    }
+                };
+                evidence.push_str(&format!(
+                        "\n{label}-filesystem-layers={layers}\n{label}-stage-depths={stage_depths:?}\n{label}-dockerfile:\n{}\n",
                         outcome.dockerfile
                     ));
-                    Ok(layers)
-                };
+                Ok(layers)
+            };
             let agents_root = root.join("packaging/devcontainers/agents-base");
             let layer2_5 = render_recipe_layers(
                 "layer2-5",
                 &agents_root.join("vm-recipe.toml"),
                 &agents_root,
+                None,
             )?;
             let recipe_path = root.join(".ah/devcontainer-recipe.toml");
             let recipe_text = std::fs::read_to_string(&recipe_path)
@@ -6927,7 +9479,10 @@ in
                 recipe.base.kind == BaseKind::Devcontainer,
                 "production project recipe must remain a devcontainer recipe"
             );
-            let layer3 = render_recipe_layers("layer3", &recipe_path, &root)?;
+            // A full-graph render also contains the source carrier and Layer 4.
+            // The first generated stage is the separately published dependency
+            // image and therefore is the only depth charged to Layer 3.
+            let layer3 = render_recipe_layers("layer3", &recipe_path, &root, Some(0))?;
 
             let git_output = std::process::Command::new("git")
                 .arg("-C")
@@ -6954,7 +9509,7 @@ in
                 "clean",
                 &commit,
                 additional_host_files,
-            );
+            )?;
             let host_file_count = layer4_recipe.stages[0].host_files.len();
 
             let context = tempfile::tempdir().context("create Layer-4 render context")?;
@@ -7063,7 +9618,7 @@ in
         assert_eq!(
             measured.layer4,
             EXPECTED_LAYER4_FILESYSTEM_LAYERS,
-            "the production-derived Layer-4 Dockerfile changed from its 20-layer drift sentinel; {}",
+            "the production-derived Layer-4 Dockerfile changed from its reviewed drift sentinel; {}",
             m66_log_context(&log_path)
         );
         assert_eq!(
@@ -7209,6 +9764,7 @@ in
                 layer3_fingerprint: Some("stable-layer3-identity"),
                 ah_digest: "stable-ah-digest",
                 additional_host_files: &host_files,
+                checkout_marker: None,
             })
         };
         let clean_delta_key = key_for_current_delta();
@@ -7266,6 +9822,7 @@ in
                 layer3_fingerprint: Some("stable-layer3-identity"),
                 ah_digest: "stable-ah-digest",
                 additional_host_files: &relocated_host_files,
+                checkout_marker: None,
             });
         assert_eq!(
             relocated_carrier_key,
@@ -7856,6 +10413,12 @@ in
                 .map(String::as_str),
             Some("agent"),
             "QEMU-style recipe must persist the recipe SSH user for live local-VM bootstrap; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            provider_ref.metadata.get(RECIPE_TOML_METADATA_KEY).map(String::as_str),
+            Some(LINUX_VM_RECIPE),
+            "QEMU-style Layer-4 provenance must retain the exact validated recipe bytes; log={}",
             log_path.display()
         );
     }
@@ -8590,6 +11153,8 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key.clone(),
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
+                    source_materialization: StartingPointSourceMaterialization::FullCheckout,
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -8684,6 +11249,214 @@ optional = false
 
     #[tokio::test]
     #[serial_test::serial(env)]
+    async fn dependency_layer3_selection_rejects_historical_mutable_records() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let log_path = write_m66_log(
+            "dependency_layer3_selection_rejects_historical_mutable_records",
+            format!("ah_home={}\n", ah_home.path().display()),
+        );
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let historical = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: "https://example.invalid/dependency-selection.git".to_string(),
+                    resolved_source_commit: "1111111111111111111111111111111111111111".to_string(),
+                    source_ref: Some("refs/heads/main".to_string()),
+                    recipe_cache_key: key.to_string(),
+                    recipe_name: "dependency-selection".to_string(),
+                    recipe_toml: "[recipe]\nname = \"dependency-selection\"\n".to_string(),
+                    source_materialization: StartingPointSourceMaterialization::FullCheckout,
+                    parent_base_image: "base:latest".to_string(),
+                    parent_base_image_digest: "sha256:base".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "dependency-selection:latest".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 4096,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(4096),
+                    build_duration: Duration::from_millis(10),
+                    created_at: chrono::Utc::now() - chrono::Duration::minutes(1),
+                },
+            )
+            .await
+            .expect("seed historical mutable Layer-3 record");
+        assert!(
+            layer3_parent_decision_from_record(&historical, Some(key)).is_none(),
+            "a historical mutable provider reference must not be upgraded by inference; {}",
+            m66_log_context(&log_path)
+        );
+
+        let immutable_reference = format!("dependency-selection:layer3-{key}");
+        let immutable = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: "https://example.invalid/dependency-selection.git".to_string(),
+                    resolved_source_commit: "2222222222222222222222222222222222222222".to_string(),
+                    source_ref: Some("refs/heads/feature".to_string()),
+                    recipe_cache_key: key.to_string(),
+                    recipe_name: "dependency-selection".to_string(),
+                    recipe_toml: "[recipe]\nname = \"dependency-selection\"\n".to_string(),
+                    source_materialization:
+                        StartingPointSourceMaterialization::DependencyInputsOnly,
+                    parent_base_image: "base:latest".to_string(),
+                    parent_base_image_digest: "sha256:base".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: immutable_reference.clone(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 4096,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(4096),
+                    build_duration: Duration::from_millis(10),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed marked immutable Layer-3 record");
+        let decision = layer3_parent_decision_from_record(&immutable, Some(key))
+            .expect("marked immutable Layer-3 record must be eligible");
+        assert_eq!(decision.provider_reference, immutable_reference);
+
+        let lineage_candidate = |parent_artifact_identity: String| Layer4ParentCandidate {
+            record_id: "candidate-layer4".to_string(),
+            record_kind: "clean-build".to_string(),
+            artifact_identity: "candidate-layer4-artifact".to_string(),
+            parent_artifact_identity: Some(parent_artifact_identity),
+            provider_reference: "candidate-layer4-provider-ref".to_string(),
+            resolved_source_commit: "4444444444444444444444444444444444444444".to_string(),
+            recipe_cache_key: Some("layer4-key".to_string()),
+            layer3_lineage_identity: None,
+            created_at: "2026-09-03T00:00:00Z".to_string(),
+        };
+        let historical_identity =
+            historical.artifact_identity.clone().expect("historical artifact identity");
+        let immutable_identity =
+            immutable.artifact_identity.clone().expect("immutable artifact identity");
+        assert_eq!(
+            layer3_lineage_identity(
+                &lineage_candidate(historical_identity.clone()),
+                &BTreeMap::from([(historical_identity, &historical)]),
+                StartingPointArtifactKind::LocalVmImage,
+                &environment,
+                &architecture,
+                true,
+            ),
+            None,
+            "dependency-only Layer-4 ancestry must reject a historical mutable Layer-3 parent; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            layer3_lineage_identity(
+                &lineage_candidate(immutable_identity.clone()),
+                &BTreeMap::from([(immutable_identity, &immutable)]),
+                StartingPointArtifactKind::LocalVmImage,
+                &environment,
+                &architecture,
+                true,
+            )
+            .map(|identity| identity.recipe_cache_key),
+            Some(key.to_string()),
+            "dependency-only Layer-4 ancestry must retain an explicitly immutable Layer-3 parent; {}",
+            m66_log_context(&log_path)
+        );
+
+        let records = store
+            .find_by_recipe_cache_key("https://example.invalid/dependency-selection.git", key, 100)
+            .await
+            .expect("query dependency-keyed Layer-3 records");
+        let eligible = records
+            .iter()
+            .filter_map(|record| layer3_parent_decision_from_record(record, Some(key)))
+            .collect::<Vec<_>>();
+        append_m66_log(
+            &log_path,
+            format!(
+                "historical_id={}\nimmutable_id={}\nrecords={}\neligible={eligible:#?}",
+                historical.id,
+                immutable.id,
+                records.len()
+            ),
+        );
+        assert_eq!(
+            eligible.len(),
+            1,
+            "dependency selection must admit exactly one explicitly immutable record; {}",
+            m66_log_context(&log_path)
+        );
+
+        let ambiguous_params = ah_local_db::RecordLayer3ProjectImageArtifactParams {
+            repo_url: "https://example.invalid/dependency-selection.git".to_string(),
+            resolved_source_commit: "3333333333333333333333333333333333333333".to_string(),
+            source_ref: Some("refs/heads/other".to_string()),
+            recipe_cache_key: key.to_string(),
+            recipe_name: "dependency-selection-alt".to_string(),
+            recipe_toml: "[recipe]\nname = \"dependency-selection-alt\"\n".to_string(),
+            source_materialization: StartingPointSourceMaterialization::DependencyInputsOnly,
+            parent_base_image: "base:latest".to_string(),
+            parent_base_image_digest: "sha256:base-alt".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "mock".to_string(),
+            provider_reference: format!("dependency-selection-alt:layer3-{key}"),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "mock".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                variant: None,
+            },
+            size_bytes: 4096,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(4096),
+            build_duration: Duration::from_millis(10),
+            created_at: chrono::Utc::now() + chrono::Duration::seconds(1),
+        };
+        let ambiguous = store
+            .record_layer3_project_image_artifact(&ambiguous_params)
+            .await
+            .expect("seed second immutable Layer-3 record");
+        append_m66_log(&log_path, format!("ambiguous_id={}\n", ambiguous.id));
+        let ambiguity = find_layer3_parent_blocking(
+            vec![ambiguous_params.repo_url.clone()],
+            ambiguous_params.resolved_source_commit.clone(),
+            key.to_string(),
+            true,
+            StartingPointArtifactKind::LocalVmImage,
+            ambiguous_params.execution_environment.clone(),
+            ambiguous_params.architecture.clone(),
+        )
+        .expect_err("two distinct immutable Layer-3 records must be ambiguous");
+        assert!(
+            ambiguity.to_string().contains("ambiguous Layer-3 artifact selection"),
+            "unexpected ambiguity failure: {ambiguity:#}; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
     async fn run_vm_starting_point_stale_layer4_ancestor_falls_back_to_layer3() {
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
@@ -8748,6 +11521,8 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key,
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
+                    source_materialization: StartingPointSourceMaterialization::FullCheckout,
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -8915,6 +11690,8 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key,
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
+                    source_materialization: StartingPointSourceMaterialization::FullCheckout,
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -9213,6 +11990,12 @@ optional = false
             provider_ref.metadata.get("layer").map(String::as_str),
             Some("4")
         );
+        assert_eq!(
+            provider_ref.metadata.get(RECIPE_TOML_METADATA_KEY).map(String::as_str),
+            Some(recipe.as_str()),
+            "devcontainer Layer-4 provenance must retain the exact validated recipe bytes; log={}",
+            log_path.display()
+        );
     }
 
     #[tokio::test]
@@ -9296,6 +12079,8 @@ optional = false
                     source_ref: Some("refs/heads/master".to_string()),
                     recipe_cache_key: layer3_cache_key,
                     recipe_name: "demo".to_string(),
+                    recipe_toml: "[recipe]\nname = \"demo\"\n".to_string(),
+                    source_materialization: StartingPointSourceMaterialization::FullCheckout,
                     parent_base_image: recipe.base.image.clone(),
                     parent_base_image_digest: "sha256:mock-base-image".to_string(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
@@ -10532,6 +13317,1293 @@ mod tests { fn actual_test() {} }
         assert!(
             parse_human_duration("d").is_err(),
             "missing number must error"
+        );
+    }
+
+    async fn vm_gc_registry_fixture() -> (
+        tempfile::TempDir,
+        Database,
+        TenantContext,
+        PersistentVmGcArtifactRegistry,
+    ) {
+        let temp = tempfile::tempdir().expect("create VM GC registry fixture");
+        let database = Database::open(
+            &format!("sqlite:{}", temp.path().join("state.db").display()),
+            &Default::default(),
+        )
+        .await
+        .expect("open migrated VM GC registry");
+        let tenant = TenantContext::default();
+        let registry = PersistentVmGcArtifactRegistry::new(database.clone(), tenant.clone());
+        (temp, database, tenant, registry)
+    }
+
+    async fn seed_vm_gc_artifact(
+        database: &Database,
+        tenant: &TenantContext,
+        provider: &str,
+        reference: &str,
+        kind: StartingPointArtifactKind,
+        environment_kind: StartingPointExecutionEnvironmentKind,
+        environment_name: &str,
+    ) -> StartingPointRecord {
+        use sha2::{Digest as _, Sha256};
+        let suffix = hex::encode(Sha256::digest(format!("{provider}:{reference}").as_bytes()));
+        StartingPointStore::new(database.pool(), tenant)
+            .record_layer3_project_image_artifact(&RecordLayer3ProjectImageArtifactParams {
+                repo_url: format!("https://example.invalid/vm-gc-{suffix}.git"),
+                resolved_source_commit: "1111111111111111111111111111111111111111".to_string(),
+                source_ref: Some("refs/heads/dev".to_string()),
+                recipe_cache_key: suffix.to_string(),
+                recipe_name: "vm-gc-fixture".to_string(),
+                recipe_toml: "[recipe]\nname = \"vm-gc-fixture\"\n".to_string(),
+                source_materialization: StartingPointSourceMaterialization::FullCheckout,
+                parent_base_image: "ah-linux-base".to_string(),
+                parent_base_image_digest:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                artifact_kind: kind,
+                provider: provider.to_string(),
+                provider_reference: reference.to_string(),
+                execution_environment: StartingPointExecutionEnvironment {
+                    kind: environment_kind,
+                    name: environment_name.to_string(),
+                },
+                architecture: StartingPointArchitecture {
+                    os: "linux".to_string(),
+                    arch: "x86_64".to_string(),
+                    variant: None,
+                },
+                size_bytes: 4096,
+                actual_size_bytes: Some(2048),
+                logical_size_bytes: Some(4096),
+                build_duration: Duration::from_millis(10),
+                created_at: chrono::Utc::now(),
+            })
+            .await
+            .expect("seed persisted image artifact")
+    }
+
+    fn vm_gc_reconcile_args(dry_run: bool) -> VmGcArgs {
+        VmGcArgs {
+            keep: None,
+            older_than: None,
+            dry_run,
+            prune_stopped_executors: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_gc_metadata_residue_dry_run_is_nonmutating_and_preserves_existing_images() {
+        let log = VmGcTestLog::new("vm-gc-metadata-residue-dry-run");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let stale = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-stale-qemu",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let existing = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-existing-qemu",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let mock = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-existing-qemu");
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &vm_gc_reconcile_args(true),
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("dry-run metadata reconciliation");
+        let table = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &vm_gc_reconcile_args(true),
+            false,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("human-readable dry-run metadata reconciliation");
+        log.record(format!(
+            "json_output={output}\ntable_output={table}\ncalls={:#?}\n",
+            mock.calls()
+        ));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).expect("parse GC JSON");
+
+        assert_eq!(
+            json["metadata_residue_candidate_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["metadata_residue_removed_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["candidates"][0]["record_id"],
+            stale.id,
+            "log={}",
+            log_path.display()
+        );
+        let store = StartingPointStore::new(database.pool(), &tenant);
+        assert!(
+            store.get(&stale.id).await.unwrap().is_some(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get(&existing.id).await.unwrap().is_some(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            mock.calls_for("delete_image").is_empty(),
+            "log={}",
+            log_path.display()
+        );
+        for identity in [
+            stale.id.as_str(),
+            stale.artifact_identity.as_deref().expect("artifact identity"),
+            "ah-stale-qemu",
+            "qemu",
+        ] {
+            assert!(
+                table.contains(identity),
+                "table output must audit metadata identity {identity:?}; {}",
+                m66_log_context(&log_path)
+            );
+        }
+        assert!(
+            table.contains(
+                "Summary: image candidates=0, metadata residue candidates=1, images deleted=0, metadata residue removed=0, native-image metadata removed=0, failures=0."
+            ),
+            "table output must audit reconciliation counts; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_metadata_residue_apply_is_idempotent() {
+        let log = VmGcTestLog::new("vm-gc-metadata-residue-idempotence");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let stale = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-stale-idempotent",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let mock = ah_vm::mock::MockVmOrchestrator::new().with_id("qemu");
+        let apply = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &vm_gc_reconcile_args(false),
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("apply metadata reconciliation");
+        let repeat = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &vm_gc_reconcile_args(false),
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("repeat metadata reconciliation");
+        log.record(format!(
+            "apply={apply}\nrepeat={repeat}\ncalls={:#?}\n",
+            mock.calls()
+        ));
+        let log_path = log.path.clone();
+        let apply: serde_json::Value = serde_json::from_str(&apply).unwrap();
+        let repeat: serde_json::Value = serde_json::from_str(&repeat).unwrap();
+
+        assert_eq!(
+            apply["metadata_residue_candidate_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            apply["metadata_residue_removed_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            apply["metadata_residue_removed"][0]["record_id"],
+            stale.id,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeat["metadata_residue_candidate_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeat["metadata_residue_removed_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get_including_tombstoned(&stale.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            mock.calls_for("image_exists").len(),
+            2,
+            "apply must probe before and after its atomic claim; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_metadata_residue_restores_claim_when_image_reappears() {
+        let log = VmGcTestLog::new("vm-gc-metadata-reappears-after-claim");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-reappearing-image",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let mock = ah_vm::mock::MockVmOrchestrator::new().with_id("qemu");
+        mock.set_image_exists_results("ah-reappearing-image", [false, true]);
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &vm_gc_reconcile_args(false),
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("reappearing-image reconciliation report");
+        log.record(format!("output={output}\ncalls={:#?}\n", mock.calls()));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log_path))
+        });
+
+        assert_eq!(
+            json["metadata_residue_candidate_count"],
+            1,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            json["metadata_residue_removed_count"],
+            0,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.calls_for("image_exists").len(),
+            2,
+            "the second probe must happen after the claim; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&record.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a reappearing provider image must restore active metadata; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_metadata_residue_scopes_provider_backend_and_excludes_cloud() {
+        let log = VmGcTestLog::new("vm-gc-metadata-provider-scope");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let store = StartingPointStore::new(database.pool(), &tenant);
+        let qemu = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-stale-qemu-scope",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let docker = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "oci",
+            "ah-project:stale-docker-scope",
+            StartingPointArtifactKind::OciImage,
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            "docker",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE starting_points SET artifact_json = '{', storage_json = '{' WHERE id = ?",
+        )
+        .bind(&docker.id)
+        .execute(database.pool())
+        .await
+        .expect("corrupt unselected Docker ownership fixture");
+        let cloud = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "aws-ec2",
+            "ami-stale-cloud-scope",
+            StartingPointArtifactKind::CloudVmImage,
+            StartingPointExecutionEnvironmentKind::CloudVm,
+            "aws-ec2",
+        )
+        .await;
+        let filesystem = store
+            .insert(&ah_local_db::CreateStartingPointParams {
+                id: Some("vm-gc-filesystem-scope".to_string()),
+                kind: "clean-clone".to_string(),
+                repo_url: "https://example.invalid/vm-gc-filesystem-scope.git".to_string(),
+                base_commit: "2222222222222222222222222222222222222222".to_string(),
+                working_copy_patch: None,
+                storage_json: serde_json::json!({
+                    "type": "fs-snapshot",
+                    "snapshot_id": "vm-gc-filesystem-scope",
+                    "provider_kind": "git",
+                    "snapshot_meta": {},
+                })
+                .to_string(),
+                disk_usage_bytes: 1024,
+                creation_duration_ms: 1,
+                artifact: None,
+            })
+            .await
+            .expect("seed non-image starting-point record");
+        let mock = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-native-scope");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("scoped QEMU reconciliation");
+        log.record(format!("output={output}\ncalls={:#?}\n", mock.calls()));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log_path))
+        });
+
+        assert!(
+            store.get_including_tombstoned(&qemu.id).await.unwrap().is_none(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get(&docker.id).await.unwrap().is_some(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get(&cloud.id).await.unwrap().is_some(),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            store.get(&filesystem.id).await.unwrap().is_some(),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            json["image_candidate_count"],
+            1,
+            "unselected and non-image records must not suppress selected-backend GC; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            0,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            mock.list_images().unwrap().is_empty(),
+            "the selected native image must be deleted; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_malformed_image_ownership_blocks_native_deletion() {
+        let log = VmGcTestLog::new("vm-gc-malformed-ownership-fails-closed");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let malformed = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-malformed-ownership",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE starting_points \
+             SET artifact_json = '{', artifact_kind = NULL, artifact_identity = NULL, \
+                 provider_artifact_ref_json = NULL, execution_environment_json = NULL, \
+                 storage_json = ? \
+             WHERE id = ?",
+        )
+        .bind(serde_json::json!({ "type": "image-artifact" }).to_string())
+        .bind(&malformed.id)
+        .execute(database.pool())
+        .await
+        .expect("corrupt image ownership fixture");
+        let qemu = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-native-with-uncertain-owner-qemu");
+        let docker = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("docker")
+            .with_image("ah-native-with-uncertain-owner-docker");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&qemu, &docker],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("malformed-ownership fail-closed report");
+        log.record(format!(
+            "output={output}\nqemu_calls={:#?}\ndocker_calls={:#?}\n",
+            qemu.calls(),
+            docker.calls()
+        ));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log_path))
+        });
+
+        assert_eq!(
+            json["image_candidate_count"],
+            0,
+            "untrusted ownership must suppress native retention deletion; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            2,
+            "ambiguous ownership must be auditable for every selected backend; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            qemu.calls_for("delete_image").is_empty()
+                && docker.calls_for("delete_image").is_empty(),
+            "every selected native backend must fail closed on ambiguous catalog ownership; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&malformed.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "malformed ownership must remain available for diagnosis; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_surviving_ownership_projection_fences_only_its_selected_backend() {
+        struct CorruptionCase {
+            name: &'static str,
+            artifact_json: Option<&'static str>,
+            artifact_kind: Option<&'static str>,
+            storage_json: &'static str,
+            keep_provider_projection: bool,
+            keep_environment_projection: bool,
+        }
+
+        let log = VmGcTestLog::new("vm-gc-surviving-ownership-projection-fails-closed");
+        let cases = [
+            CorruptionCase {
+                name: "provider-with-absent-discriminators",
+                artifact_json: None,
+                artifact_kind: None,
+                storage_json: "{}",
+                keep_provider_projection: true,
+                keep_environment_projection: false,
+            },
+            CorruptionCase {
+                name: "provider-with-malformed-json-discriminators",
+                artifact_json: Some("{"),
+                artifact_kind: None,
+                storage_json: "{",
+                keep_provider_projection: true,
+                keep_environment_projection: false,
+            },
+            CorruptionCase {
+                name: "provider-with-contradictory-filesystem-discriminators",
+                artifact_json: Some("{"),
+                artifact_kind: Some("filesystem-snapshot"),
+                storage_json: r#"{"type":"fs-snapshot","snapshot_id":"wrong-kind","provider_kind":"git","snapshot_meta":{}}"#,
+                keep_provider_projection: true,
+                keep_environment_projection: false,
+            },
+            CorruptionCase {
+                name: "environment-with-absent-discriminators",
+                artifact_json: None,
+                artifact_kind: None,
+                storage_json: "{}",
+                keep_provider_projection: false,
+                keep_environment_projection: true,
+            },
+        ];
+
+        for case in cases {
+            let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+            let reference = format!("ah-surviving-ownership-{}", case.name);
+            let malformed = seed_vm_gc_artifact(
+                &database,
+                &tenant,
+                "qemu",
+                &reference,
+                StartingPointArtifactKind::LocalVmImage,
+                StartingPointExecutionEnvironmentKind::LocalVm,
+                "qemu",
+            )
+            .await;
+            let provider_projection = case
+                .keep_provider_projection
+                .then(|| malformed.provider_artifact_ref_json.clone())
+                .flatten();
+            let environment_projection = case
+                .keep_environment_projection
+                .then(|| malformed.execution_environment_json.clone())
+                .flatten();
+            sqlx::query(
+                "UPDATE starting_points \
+                 SET artifact_json = ?, artifact_kind = ?, artifact_identity = NULL, \
+                     provider_artifact_ref_json = ?, execution_environment_json = ?, \
+                     storage_json = ? \
+                 WHERE id = ?",
+            )
+            .bind(case.artifact_json)
+            .bind(case.artifact_kind)
+            .bind(provider_projection.as_deref())
+            .bind(environment_projection.as_deref())
+            .bind(case.storage_json)
+            .bind(&malformed.id)
+            .execute(database.pool())
+            .await
+            .unwrap_or_else(|error| panic!("corrupt {} fixture: {error}", case.name));
+            let qemu =
+                ah_vm::mock::MockVmOrchestrator::new().with_id("qemu").with_image(&reference);
+            let docker_reference = format!("ah-unrelated-docker-{}", case.name);
+            let docker = ah_vm::mock::MockVmOrchestrator::new()
+                .with_id("docker")
+                .with_image(&docker_reference);
+            let args = VmGcArgs {
+                keep: Some(0),
+                ..vm_gc_reconcile_args(false)
+            };
+            let output = run_vm_gc_with_format_and_stale_after_and_registry(
+                &[&qemu, &docker],
+                &args,
+                true,
+                Duration::ZERO,
+                Some(&registry),
+            )
+            .unwrap_or_else(|error| panic!("reconcile {} fixture: {error}", case.name));
+            log.record(format!(
+                "case={}\noutput={output}\nqemu_calls={:#?}\ndocker_calls={:#?}\n",
+                case.name,
+                qemu.calls(),
+                docker.calls()
+            ));
+            let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+                panic!(
+                    "parse {} GC JSON: {error}; {}",
+                    case.name,
+                    m66_log_context(&log.path)
+                )
+            });
+
+            assert_eq!(
+                json["image_candidate_count"],
+                1,
+                "{} ownership projection must suppress only QEMU deletion; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                json["metadata_residue_failure_count"],
+                1,
+                "{} ownership projection must report its malformed record; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            let failure = &json["metadata_residue_failures"][0];
+            assert_eq!(
+                failure["record_id"],
+                malformed.id,
+                "{} audit failure must identify the malformed row; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                failure["orchestrator"],
+                "qemu",
+                "{} ownership projection must attribute the failure to QEMU; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                failure["operation"],
+                "validate-metadata",
+                "{} audit failure must identify metadata validation; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert!(
+                failure["error"].as_str().is_some_and(|error| !error.is_empty()),
+                "{} audit failure must explain why validation failed; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert!(
+                qemu.calls_for("delete_image").is_empty(),
+                "{} ownership projection must fence QEMU deletion; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                docker.calls_for("delete_image").len(),
+                1,
+                "{} must not fence an unrelated selected backend; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                qemu.list_images().expect("list retained QEMU image"),
+                vec![reference],
+                "{} native image must remain present; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert!(
+                docker.list_images().expect("list collected Docker image").is_empty(),
+                "{} unrelated Docker image must be collected; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            let reloaded = StartingPointStore::new(database.pool(), &tenant)
+                .get(&malformed.id)
+                .await
+                .unwrap_or_else(|error| panic!("reload {} fixture: {error}", case.name))
+                .unwrap_or_else(|| panic!("{} malformed metadata was removed", case.name));
+            assert_eq!(
+                reloaded.artifact_json.as_deref(),
+                case.artifact_json,
+                "{} malformed artifact metadata must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.artifact_kind.as_deref(),
+                case.artifact_kind,
+                "{} malformed kind projection must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.provider_artifact_ref_json,
+                provider_projection,
+                "{} provider projection must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.execution_environment_json,
+                environment_projection,
+                "{} environment projection must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+            assert_eq!(
+                reloaded.storage_json,
+                case.storage_json,
+                "{} malformed storage metadata must remain unchanged; {}",
+                case.name,
+                m66_log_context(&log.path)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_gc_unselected_ownership_projections_do_not_fence_selected_backend() {
+        let log = VmGcTestLog::new("vm-gc-unselected-ownership-does-not-fence");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let unselected = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "lima",
+            "ah-unselected-lima",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "lima",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE starting_points \
+             SET artifact_json = NULL, artifact_kind = NULL, artifact_identity = NULL, \
+                 storage_json = '{}' \
+             WHERE id = ?",
+        )
+        .bind(&unselected.id)
+        .execute(database.pool())
+        .await
+        .expect("corrupt unselected ownership fixture");
+        let qemu = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-selected-qemu-candidate");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&qemu],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("unselected ownership reconciliation report");
+        log.record(format!("output={output}\nqemu_calls={:#?}\n", qemu.calls()));
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log.path))
+        });
+
+        assert_eq!(
+            json["image_candidate_count"],
+            1,
+            "unselected ownership must not suppress selected-backend collection; {}",
+            m66_log_context(&log.path)
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            0,
+            "unselected ownership must not be attributed to QEMU; {}",
+            m66_log_context(&log.path)
+        );
+        assert_eq!(
+            qemu.calls_for("delete_image").len(),
+            1,
+            "selected QEMU candidate must be deleted; {}",
+            m66_log_context(&log.path)
+        );
+        assert!(
+            qemu.list_images().expect("list collected QEMU image").is_empty(),
+            "selected QEMU candidate must not remain; {}",
+            m66_log_context(&log.path)
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&unselected.id)
+                .await
+                .expect("reload unselected ownership fixture")
+                .is_some(),
+            "unselected malformed metadata must remain untouched; {}",
+            m66_log_context(&log.path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_conflicting_ownership_fences_every_named_backend() {
+        let log = VmGcTestLog::new("vm-gc-conflicting-ownership-fails-closed");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let conflicting = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-conflicting-ownership",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let docker_reference = ProviderNativeArtifactRef {
+            provider: "oci".to_string(),
+            reference: "ah-conflicting-ownership:latest".to_string(),
+            metadata: BTreeMap::new(),
+        };
+        let docker_environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+            name: "docker".to_string(),
+        };
+        sqlx::query(
+            "UPDATE starting_points \
+             SET provider_artifact_ref_json = ?, execution_environment_json = ? \
+             WHERE id = ?",
+        )
+        .bind(serde_json::to_string(&docker_reference).expect("serialize conflicting provider"))
+        .bind(
+            serde_json::to_string(&docker_environment).expect("serialize conflicting environment"),
+        )
+        .bind(&conflicting.id)
+        .execute(database.pool())
+        .await
+        .expect("corrupt indexed ownership projections");
+        let qemu = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-native-conflicting-owner-qemu");
+        let docker = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("docker")
+            .with_image("ah-native-conflicting-owner-docker");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&qemu, &docker],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("conflicting-ownership fail-closed report");
+        log.record(format!(
+            "output={output}\nqemu_calls={:#?}\ndocker_calls={:#?}\n",
+            qemu.calls(),
+            docker.calls()
+        ));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log_path))
+        });
+
+        assert_eq!(
+            json["image_candidate_count"],
+            0,
+            "conflicting projections must suppress native retention deletion; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            2,
+            "every selected backend named by a projection must report the conflict; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            qemu.calls_for("delete_image").is_empty()
+                && docker.calls_for("delete_image").is_empty(),
+            "conflicting ownership must fence both selected backends; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&conflicting.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "conflicting ownership must remain available for diagnosis; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_metadata_residue_fails_closed_on_inventory_and_probe_errors() {
+        let log = VmGcTestLog::new("vm-gc-metadata-inventory-probe-failures");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let qemu_record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-qemu-inventory-uncertain",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let docker_record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "oci",
+            "ah-project:probe-uncertain",
+            StartingPointArtifactKind::OciImage,
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            "docker",
+        )
+        .await;
+        let qemu = ah_vm::mock::MockVmOrchestrator::new().with_id("qemu");
+        qemu.set_list_images_error("synthetic inventory failure");
+        let docker = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("docker")
+            .with_image("ah-project:probe-uncertain");
+        docker.set_image_exists_error("ah-project:probe-uncertain", "synthetic probe failure");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&qemu, &docker],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("fail-closed reconciliation report");
+        log.record(format!(
+            "output={output}\nqemu_calls={:#?}\ndocker_calls={:#?}\n",
+            qemu.calls(),
+            docker.calls()
+        ));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let store = StartingPointStore::new(database.pool(), &tenant);
+
+        assert_eq!(
+            json["metadata_residue_candidate_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["image_candidate_count"],
+            0,
+            "provider probe uncertainty must suppress native deletion; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["metadata_residue_failure_count"],
+            2,
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get(&qemu_record.id).await.unwrap().is_some(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get(&docker_record.id).await.unwrap().is_some(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            qemu.calls_for("delete_image").is_empty(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            docker.calls_for("delete_image").is_empty(),
+            "log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_native_delete_failure_restores_persisted_metadata() {
+        let log = VmGcTestLog::new("vm-gc-native-delete-failure-ordering");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-native-delete-fails",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let mock = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-native-delete-fails");
+        mock.set_delete_image_error("ah-native-delete-fails", "synthetic native delete failure")
+            .unwrap();
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("native-delete failure report");
+        log.record(format!("output={output}\ncalls={:#?}\n", mock.calls()));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+
+        assert_eq!(json["deleted_count"], 0, "log={}", log_path.display());
+        assert_eq!(json["failure_count"], 1, "log={}", log_path.display());
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&record.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "failed native deletion must restore active metadata; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            mock.list_images().unwrap(),
+            vec!["ah-native-delete-fails"],
+            "log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_successful_native_delete_removes_persisted_metadata() {
+        let log = VmGcTestLog::new("vm-gc-native-delete-metadata-cleanup");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-native-delete-succeeds",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let mock = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-native-delete-succeeds");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("successful native-delete report");
+        log.record(format!("output={output}\ncalls={:#?}\n", mock.calls()));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+
+        assert_eq!(json["deleted_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            json["metadata_record_removed_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["metadata_records_removed"][0]["record_id"],
+            record.id,
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get_including_tombstoned(&record.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            mock.list_images().unwrap().is_empty(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            mock.calls_for("image_exists").len(),
+            2,
+            "native cleanup must re-probe after claiming metadata; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_native_candidate_disappearing_after_claim_finalizes_metadata_only() {
+        let log = VmGcTestLog::new("vm-gc-native-disappears-after-claim");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-native-disappears",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        let mock = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-native-disappears");
+        mock.set_image_exists_results("ah-native-disappears", [true, false]);
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("native disappearance reconciliation report");
+        log.record(format!("output={output}\ncalls={:#?}\n", mock.calls()));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap_or_else(|error| {
+            panic!("parse GC JSON: {error}; {}", m66_log_context(&log_path))
+        });
+
+        assert_eq!(json["deleted_count"], 1, "{}", m66_log_context(&log_path));
+        assert_eq!(
+            json["metadata_residue_removed_count"],
+            1,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            mock.calls_for("delete_image").is_empty(),
+            "an already-absent image must not be deleted from a stale inventory snapshot; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get_including_tombstoned(&record.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "authoritatively absent provider state must finalize the exact claim; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_gc_preserves_native_image_and_metadata_used_by_active_session() {
+        let log = VmGcTestLog::new("vm-gc-active-session-protection");
+        let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
+        let record = seed_vm_gc_artifact(
+            &database,
+            &tenant,
+            "qemu",
+            "ah-active-session-image",
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "qemu",
+        )
+        .await;
+        ah_local_db::test_insert_minimal_session_row(
+            database.pool(),
+            "vm-gc-active-session",
+            tenant.org_id().as_str(),
+        )
+        .await
+        .expect("insert active session fixture");
+        let sessions = SessionStore::new(database.pool(), &tenant);
+        let mut session = sessions
+            .get("vm-gc-active-session")
+            .await
+            .unwrap()
+            .expect("active session fixture exists");
+        session.base_snapshot_id = Some(record.id.clone());
+        session.starting_point_artifact_identity = record.artifact_identity.clone();
+        sessions.update(&session).await.expect("bind active session to image artifact");
+        let mock = ah_vm::mock::MockVmOrchestrator::new()
+            .with_id("qemu")
+            .with_image("ah-active-session-image");
+        let args = VmGcArgs {
+            keep: Some(0),
+            ..vm_gc_reconcile_args(false)
+        };
+        let output = run_vm_gc_with_format_and_stale_after_and_registry(
+            &[&mock],
+            &args,
+            true,
+            Duration::ZERO,
+            Some(&registry),
+        )
+        .expect("active-session protection report");
+        log.record(format!("output={output}\ncalls={:#?}\n", mock.calls()));
+        let log_path = log.path.clone();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+
+        assert_eq!(
+            json["image_candidate_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["metadata_residue_candidate_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            StartingPointStore::new(database.pool(), &tenant)
+                .get(&record.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            mock.list_images().unwrap(),
+            vec!["ah-active-session-image"],
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            mock.calls_for("delete_image").is_empty(),
+            "log={}",
+            log_path.display()
         );
     }
 

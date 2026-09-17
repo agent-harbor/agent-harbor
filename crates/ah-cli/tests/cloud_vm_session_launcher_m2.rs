@@ -22,8 +22,8 @@ use ah_cloud_vm::CloudOrchestrator;
 use ah_local_db::{AnyPool, Database, IntendParams, LeaseKind, LeaseState, LeaseStore};
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use ah_vm::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
-    VmState,
+    BootstrapCarrierPolicy, ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId,
+    VmInfo, VmOrchestrator, VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -136,6 +136,16 @@ impl VmOrchestrator for MockCloudOrchestrator {
     }
     fn create_vm(&self, _opts: &VmCreateOptions) -> Result<VmId, VmError> {
         Err(VmError::NotAvailable(self.cloud_id))
+    }
+    fn create_vm_with_bootstrap_carrier_policy(
+        &self,
+        _opts: &VmCreateOptions,
+        _policy: BootstrapCarrierPolicy,
+    ) -> Result<VmId, VmError> {
+        self.record("create_vm_with_bootstrap_carrier_policy");
+        Err(VmError::Other(
+            "production cloud launcher selected local image-build bootstrap policy".to_string(),
+        ))
     }
     fn start_vm(&self, _vm: &VmId) -> Result<(), VmError> {
         Ok(())
@@ -343,6 +353,10 @@ async fn cloud_launcher_records_lease_then_creates() {
     // And the substrate create did run (it returned a vm id recorded on
     // the lease).
     assert!(mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"));
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap_carrier_policy"),
+        "production cloud sessions must use the provider carrier-bearing create path"
+    );
     let lease = store.get(&lease_id).await.unwrap().expect("lease row");
     assert_eq!(lease.state, LeaseState::Creating);
     assert_eq!(lease.vm_id.as_deref(), Some(handle.vm_id.as_str()));

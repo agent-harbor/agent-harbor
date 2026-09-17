@@ -49,7 +49,7 @@ async fn e2e_ah_harness_vm_test_isolation_mode_runs_smoke_test() {
         host_junit_output: junit.clone(),
         // Use a single-crate selector so the recorded guest command
         // matches what `just test-in-vm <crate>` will produce.
-        crate_selector: Some("agentfs".to_string()),
+        crate_selector: Some("agentharborfs".to_string()),
         ..TestIsolationConfig::new(ws.path())
     };
 
@@ -57,7 +57,7 @@ async fn e2e_ah_harness_vm_test_isolation_mode_runs_smoke_test() {
     // and avoid --workspace.
     let guest_cmd = config.guest_test_command();
     assert!(
-        guest_cmd.windows(2).any(|w| w == ["-p", "agentfs"]),
+        guest_cmd.windows(2).any(|w| w == ["-p", "agentharborfs"]),
         "smoke probe: guest command should target the requested crate, got {:?}",
         guest_cmd,
     );

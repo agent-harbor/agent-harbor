@@ -26,7 +26,7 @@ family = "linux-ubuntu-24.04"
 flavor = "ubuntu"
 min_ah_version = "1.6.0"
 
-[[stage]]
+[[layer3.stage]]
 name = "agent-harbor-dependency-warmup"
 script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
 user = "agent"
@@ -80,46 +80,91 @@ cache_key_inputs = [
   "webui/mock-server/package.json",
   "webui/shared/package.json",
   "scripts/webui-build-lock.sh",
+  "scripts/rustc-workspace-wrapper.sh",
   "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh",
   "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+  "scripts/dev-vm/stages/agent-harbor-stage-state.sh",
 ]
 
-[stage.env]
+[layer3.stage.idempotence.check]
+script = "scripts/dev-vm/stages/agent-harbor-stage-state.sh"
+
+[layer3.stage.idempotence.repair]
+script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+
+[layer3.stage.idempotence.verify]
+script = "scripts/dev-vm/stages/agent-harbor-stage-state.sh"
+
+[layer3.stage.env]
+AH_RECIPE_STAGE_NAME = "agent-harbor-dependency-warmup"
 AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
 # Ubuntu flavor has no Nix; the bootstrap script honours this and
 # skips the `nix develop` warmup step.
 AH_BASE_FLAVOR = "ubuntu"
 
-[[stage.share]]
+[[layer3.stage.share]]
 host = "."
 tag = "workspaces"
 mode = "ro"
 
-[[stage]]
+[[layer4.stage]]
+name = "agent-harbor-starting-point"
+script = "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+user = "agent"
+timeout_secs = 0
+
+[layer4.stage.idempotence.check]
+script = "scripts/dev-vm/stages/agent-harbor-stage-state.sh"
+
+[layer4.stage.idempotence.repair]
+script = "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+
+[layer4.stage.idempotence.verify]
+script = "scripts/dev-vm/stages/agent-harbor-stage-state.sh"
+
+[layer4.stage.env]
+AH_RECIPE_STAGE_NAME = "agent-harbor-starting-point"
+AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
+AH_BASE_FLAVOR = "ubuntu"
+AH_STARTING_POINT_BUILD_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins --quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
+
+[[layer4.stage.host_file]]
+source = "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+dest = "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+mode = "0755"
+strip = false
+optional = false
+
+[[layer4.stage]]
 name = "agent-harbor-devcontainer-bootstrap"
 script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
 user = "agent"
 timeout_secs = 0
 
-[stage.env]
-AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+[layer4.stage.idempotence.check]
+script = "scripts/dev-vm/stages/agent-harbor-stage-state.sh"
+
+[layer4.stage.idempotence.repair]
+script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+
+[layer4.stage.idempotence.verify]
+script = "scripts/dev-vm/stages/agent-harbor-stage-state.sh"
+
+[layer4.stage.env]
+AH_RECIPE_STAGE_NAME = "agent-harbor-devcontainer-bootstrap"
+AH_PROJECT_SOURCE_ROOT = "/home/agent/agent-harbor"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
-AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
+AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "0"
 AH_PROJECT_DEPENDENCIES_PRIMED = "1"
+AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED = "1"
 AH_BASE_FLAVOR = "ubuntu"
 CARGO_BUILD_JOBS = "2"
 CARGO_PROFILE_DEV_DEBUG = "0"
-AH_STARTING_POINT_BUILD_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
-AH_STARTING_POINT_VERIFY_COMMAND = "CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 scripts/run-test-suite.sh cargo check --lib --bins --quiet -p ah-cli -p ah-rest-server -p ah-vm -p ah-vm-recipe --locked"
 
-[[stage.share]]
-host = "."
-tag = "workspaces"
-mode = "ro"
-
-[[stage.host_file]]
-source = "target/debug/ah"
+[[layer4.stage.host_file]]
+source = "${CARGO_TARGET_DIR:-target}/debug/ah"
 dest = "/tmp/ah-vm-build/host-ah"
 mode = "0755"
 strip = true

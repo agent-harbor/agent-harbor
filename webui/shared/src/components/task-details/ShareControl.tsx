@@ -30,8 +30,8 @@ import type {
   ShareListResponse,
   SessionParticipantsResponse,
   DowngradeParticipantRequest,
-  CreateAgentFsShareRequest,
-  CreateAgentFsShareResponse,
+  CreateAgentHarborFsShareRequest,
+  CreateAgentHarborFsShareResponse,
 } from '../../api.js';
 
 // =============================================================================
@@ -56,20 +56,22 @@ export interface ShareControlClient {
   ): Promise<RosterEntry>;
   /**
    * Mints a **branch/snapshot** (code-state) share link via `POST
-   * /api/v1/agentfs/share` — distinct from a session share (Session-Sharing M10,
-   * AgentFS Cross-Machine Branch Sharing). Returns an `agent-harbor://fs/...`
+   * /api/v1/agentharborfs/share` — distinct from a session share (Session-Sharing M10,
+   * AgentHarborFS Cross-Machine Branch Sharing). Returns an `agent-harbor://fs/...`
    * URL another machine can materialize.
    */
-  createAgentFsShare(request: CreateAgentFsShareRequest): Promise<CreateAgentFsShareResponse>;
+  createAgentHarborFsShare(
+    request: CreateAgentHarborFsShareRequest,
+  ): Promise<CreateAgentHarborFsShareResponse>;
 }
 
 /**
- * The AgentFS branch/snapshot a session exposes, for the "Share the code /
+ * The AgentHarborFS branch/snapshot a session exposes, for the "Share the code /
  * branch" menu entry. Either or both may be present; the entry is disabled when
  * neither is.
  */
 export interface BranchShareTarget {
-  /** The AgentFS branch id, if the session has one. */
+  /** The AgentHarborFS branch id, if the session has one. */
   branchId?: string;
   /** The head/base filesystem snapshot id, if the session has one. */
   snapshotId?: string;
@@ -96,7 +98,7 @@ export interface ShareControlProps {
   /** The REST client seam. */
   client: ShareControlClient;
   /**
-   * The AgentFS branch/snapshot this session exposes, enabling the "Share the
+   * The AgentHarborFS branch/snapshot this session exposes, enabling the "Share the
    * code / branch" entry. When omitted, that entry is present but disabled.
    */
   branchShare?: BranchShareTarget;
@@ -235,7 +237,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   // The menu presents "Share the session" and "Share the code / branch" as two
   // distinct entries that mint and copy *independently*: the session entry mints
   // a `/s/<id>` permalink via `POST /sessions/{id}/shares`; the branch entry
-  // mints an `agent-harbor://fs/...` URL via `POST /api/v1/agentfs/share`.
+  // mints an `agent-harbor://fs/...` URL via `POST /api/v1/agentharborfs/share`.
   // ---------------------------------------------------------------------------
   const [shareTarget, setShareTarget] = createSignal<'session' | 'branch'>('session');
   const [branchScope, setBranchScope] = createSignal<'branch' | 'snapshot'>('branch');
@@ -368,13 +370,13 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
     void doMintAndCopy();
   }
 
-  // AgentFS branch shares are short-lived; there is no "no expiry" option.
+  // AgentHarborFS branch shares are short-lived; there is no "no expiry" option.
   const branchTtlString = (t: ShareTtl): string => (t === 'none' ? '7d' : t);
 
   async function doBranchMintAndCopy(): Promise<void> {
     const target = selectedBranchTarget();
     if (!target) {
-      setBranchError('This session has no AgentFS branch or snapshot to share.');
+      setBranchError('This session has no AgentHarborFS branch or snapshot to share.');
       return;
     }
     setBranchBusy(true);
@@ -384,12 +386,12 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
       const key = `${target.scope}|${branchTtl()}`;
       let url = branchLinks.get(key);
       if (!url) {
-        const request: CreateAgentFsShareRequest = {
+        const request: CreateAgentHarborFsShareRequest = {
           identifier: target.identifier,
           scope: target.scope,
           ttl: branchTtlString(branchTtl()),
         };
-        const response = await props.client.createAgentFsShare(request);
+        const response = await props.client.createAgentHarborFsShare(request);
         url = response.url;
         branchLinks.set(key, url);
       }
@@ -534,7 +536,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 title={
                   hasBranchShare()
                     ? 'Share the code / branch (filesystem state)'
-                    : 'This session has no AgentFS branch or snapshot to share'
+                    : 'This session has no AgentHarborFS branch or snapshot to share'
                 }
                 data-testid="share-target-branch"
               >

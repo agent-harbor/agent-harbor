@@ -1,0 +1,95 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The hosted access-point fixture must boot the real PostgreSQL/NixOS VM on a
+# KVM-capable runner. Source-only contracts and an evaluated derivation do not
+# establish that the restricted migration/serving startup actually succeeds.
+
+name: Access Point VM CI
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/access-point-vm-ci.yml
+      - crates/ah-migrate/**
+      - crates/ah-rest-server/**
+      - flake.nix
+      - flake.lock
+      - nix/nixos-modules.nix
+      - nix/nixos-modules/ah-access-point.nix
+      - nix/nixos-modules/tests/ah-access-point-test.nix
+      - nix/packages.nix
+      - platform
+      - scripts/nix-override-shim.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  access-point-vm:
+    name: Real hosted access-point VM
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout product and platform sources
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix without a development shell
+        uses: metacraft-labs/devops-modules/.github/setup-nix@962ba91df7dc0acf7edefd031a3a3a45f26888cb
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          # The locked historical bridge inputs use private git+https; keep
+          # fetch authority scoped to the same read-only app token as checkout.
+          nix-github-token: ${{ steps.submodule-token.outputs.token }}
+
+      - name: Boot the real hosted access-point VM
+        shell: bash
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+        run: |
+          set -euo pipefail
+          test -d "${AH_PLATFORM_DIR}/crates"
+          # Use the authenticated, gitlink-pinned platform checkout instead
+          # of asking credential-free Nix to refetch the private archive.
+          source scripts/nix-override-shim.sh
+          log_path="${RUNNER_TEMP}/ah-access-point-vm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.log"
+          if nix build -L ".#checks.x86_64-linux.ah-access-point-test" >"${log_path}" 2>&1; then
+            printf 'Real hosted access-point VM passed; complete log: %s\n' "${log_path}"
+          else
+            printf 'Real hosted access-point VM failed; complete log: %s (%s bytes)\n' \
+              "${log_path}" "$(wc -c <"${log_path}")" >&2
+            exit 1
+          fi
+
+      - name: Preserve complete VM log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ah-access-point-vm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ah-access-point-vm-${{ github.run_id }}-${{ github.run_attempt }}.log
+          if-no-files-found: warn
+          retention-days: 30

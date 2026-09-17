@@ -8,7 +8,7 @@
 //! fabricate an acknowledgement for a ticket it never stored: if the insert
 //! fails the caller gets an error, not a ticket number for a ticket nobody has.
 
-use crate::portal::audit::record_portal_audit_event;
+use crate::portal::audit::record_portal_audit_event_on;
 use crate::portal::auth::PortalActor;
 use crate::portal::models::{CreateSupportTicketRequest, CreateSupportTicketResponse};
 use crate::tenants::{AdminApiError, AdminApiState};
@@ -69,7 +69,8 @@ pub async fn create_support_ticket(
 ) -> Result<impl IntoResponse, AdminApiError> {
     request.validate()?;
 
-    let response = persist_support_ticket(&state, actor.org_id(), &request).await?;
+    let mut tx = state.begin_tenant_operation(actor.org_id()).await?;
+    let response = persist_support_ticket_on(&state, tx.as_mut(), actor.org_id(), &request).await?;
     let ticket_id = response.id.clone();
     let ticket_number = response.ticket_number.clone();
 
@@ -78,8 +79,9 @@ pub async fn create_support_ticket(
     // The subject and description stay out of the audit log: they are
     // customer free-form text and may contain exactly the sensitive detail a
     // "security concern" ticket is about. The ticket row is the record.
-    record_portal_audit_event(
+    record_portal_audit_event_on(
         &state,
+        tx.as_mut(),
         &actor,
         "create_support_ticket",
         format!("portal:support_ticket:{}", ticket_id),
@@ -90,70 +92,99 @@ pub async fn create_support_ticket(
         }),
     )
     .await?;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// Persist one support ticket inside the caller's signed organization
-/// transaction. Auditing remains a separate required step in the HTTP handler:
-/// the real-hosted request-role test exercises this registered relation without
-/// granting or pretending support for the still-unported `audit_events` table.
-pub(crate) async fn persist_support_ticket(
-    state: &Arc<AdminApiState>,
+/// Persist one support ticket on the caller-owned signed organization
+/// transaction. The HTTP handler writes the corresponding audit event on the
+/// same transaction before committing either row.
+pub(crate) async fn persist_support_ticket_on(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
     org_id: &str,
     request: &CreateSupportTicketRequest,
 ) -> Result<CreateSupportTicketResponse, AdminApiError> {
+    persist_support_ticket_on_with_generator(state, conn, org_id, request, || {
+        Some(generate_ticket_number())
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn persist_support_ticket_on_with_candidates<I>(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    request: &CreateSupportTicketRequest,
+    candidates: I,
+) -> Result<CreateSupportTicketResponse, AdminApiError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut candidates = candidates.into_iter();
+    persist_support_ticket_on_with_generator(state, conn, org_id, request, || candidates.next())
+        .await
+}
+
+async fn persist_support_ticket_on_with_generator<F>(
+    state: &AdminApiState,
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    request: &CreateSupportTicketRequest,
+    mut next_ticket_number: F,
+) -> Result<CreateSupportTicketResponse, AdminApiError>
+where
+    F: FnMut() -> Option<String>,
+{
     let ticket_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let mut tx = state.begin_tenant_operation(org_id).await?;
 
-    let mut ticket_number = None;
+    // Allocation and insertion are one statement. A preceding SELECT would be
+    // both racy and incomplete under organization RLS (another org's globally
+    // unique handle is intentionally invisible to this request). PostgreSQL
+    // and SQLite both support this conflict form; a collision simply draws a
+    // fresh handle while the caller-owned transaction remains usable.
     for _ in 0..TICKET_NUMBER_ATTEMPTS {
-        let candidate = generate_ticket_number();
-        let sql = state.portable_sql_conn(
-            tx.as_mut(),
-            "SELECT COUNT(*) FROM support_tickets WHERE ticket_number = ?",
-        );
-        let taken: i64 = sqlx::query_scalar(&sql).bind(&candidate).fetch_one(tx.as_mut()).await?;
-        if taken == 0 {
-            ticket_number = Some(candidate);
+        let Some(ticket_number) = next_ticket_number() else {
             break;
+        };
+        let sql = state.portable_sql_conn(
+            conn,
+            "INSERT INTO support_tickets
+                 (id, org_id, ticket_number, subject, description, priority, category,
+                  contact_email, status, created_at, updated_at)
+             VALUES (?, @UUID@, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+             ON CONFLICT(ticket_number) DO NOTHING",
+        );
+        let inserted = sqlx::query(&sql)
+            .bind(&ticket_id)
+            .bind(org_id)
+            .bind(&ticket_number)
+            .bind(&request.subject)
+            .bind(&request.description)
+            .bind(request.priority.as_str())
+            .bind(request.category.as_str())
+            .bind(&request.contact_email)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *conn)
+            .await?;
+        if inserted.rows_affected() == 1 {
+            return Ok(CreateSupportTicketResponse {
+                id: ticket_id,
+                ticket_number,
+                message: "Your support ticket has been received. Our team will follow up by email."
+                    .to_string(),
+                estimated_response_time: request.priority.estimated_response_time().to_string(),
+            });
         }
     }
 
-    let ticket_number = ticket_number.ok_or_else(|| {
-        AdminApiError::BadRequest("Could not allocate a ticket number, please retry".to_string())
-    })?;
-
-    let sql = state.portable_sql_conn(
-        tx.as_mut(),
-        "INSERT INTO support_tickets
-             (id, org_id, ticket_number, subject, description, priority, category,
-              contact_email, status, created_at, updated_at)
-         VALUES (?, @UUID@, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-    );
-    sqlx::query(&sql)
-        .bind(&ticket_id)
-        .bind(org_id)
-        .bind(&ticket_number)
-        .bind(&request.subject)
-        .bind(&request.description)
-        .bind(request.priority.as_str())
-        .bind(request.category.as_str())
-        .bind(&request.contact_email)
-        .bind(&now)
-        .bind(&now)
-        .execute(tx.as_mut())
-        .await?;
-    tx.commit().await?;
-
-    Ok(CreateSupportTicketResponse {
-        id: ticket_id,
-        ticket_number,
-        message: "Your support ticket has been received. Our team will follow up by email."
-            .to_string(),
-        estimated_response_time: request.priority.estimated_response_time().to_string(),
-    })
+    Err(AdminApiError::Conflict(
+        "Could not allocate a ticket number, please retry".to_string(),
+    ))
 }
 
 #[cfg(test)]

@@ -132,7 +132,7 @@ async fn run_emacs_stress(
       (puthash task-id
                (list `(("id" . ,session-id)
                        ("status" . "running")
-                       ("agentfsBranchId" . ,(format "branch-%03d" index))))
+                       ("agentharborfsBranchId" . ,(format "branch-%03d" index))))
                agent-harbor-sidebar--task-sessions)
       (puthash session-id nil agent-harbor-sidebar--session-events)
       (puthash session-id 0 agent-harbor-sidebar--session-history-counts)
@@ -249,7 +249,7 @@ for index = 1, {tasks} do
     {{
       id = session_id,
       status = "running",
-      agentfsBranchId = ("branch-%03d"):format(index - 1),
+      agentharborfsBranchId = ("branch-%03d"):format(index - 1),
     }},
   }}
   state.session_events[session_id] = {{}}

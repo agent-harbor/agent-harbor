@@ -77,7 +77,7 @@ export interface SharedSessionViewProps {
   /**
    * The M13 recording RPC + snapshot-diff boundary. When provided, the read-only
    * viewer renders the timeline scrubber (seek-by-moment) beneath the reused
-   * timeline and, for a scrubbed moment correlated with an AgentFS filesystem
+   * timeline and, for a scrubbed moment correlated with an AgentHarborFS filesystem
    * snapshot, an affordance to browse/diff that snapshot. Omitted in drive-mode
    * or when the session has no recording.
    */
@@ -238,7 +238,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
           />
 
           {/* Follower seek control (Session-Sharing M16): timeline scrubber +
-              moment↔AgentFS-snapshot browse/diff. Only mounted when the route
+              moment↔AgentHarborFS-snapshot browse/diff. Only mounted when the route
               wires the recording boundary. */}
           <Show when={props.recording}>
             <SharedSessionTimeline sessionId={props.sessionId} recording={props.recording!} />

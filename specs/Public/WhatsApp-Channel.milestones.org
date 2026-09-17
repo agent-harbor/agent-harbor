@@ -196,7 +196,7 @@
       description: After several inbound + outbound cycles, the GET /api/v1/chat/whatsapp/metrics?install_id=<id> endpoint surfaces session_messages_sent, template_messages_sent, and rate_limit_hits counters per install
       status: passed
     - test_name: whatsapp_e2e_real_business_canary
-      file: docs/operations/whatsapp-cutover.md (manual test plan)
+      file: docs/operations/whatsapp-cutover.md
       description: Operator-driven manual cutover: register a real Meta app, provision a test phone number, install via /chat/whatsapp/install, send a real WhatsApp message from a personal phone, observe the agent's reply
       status: passed
     - test_name: chat_matrix_addressed_only_whatsapp

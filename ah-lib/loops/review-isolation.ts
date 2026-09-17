@@ -46,7 +46,7 @@
  *    session, refusing a snapshot that belongs to any other session;
  * 2. `child_workspace_path` computes a DISTINCT workspace for the child;
  * 3. `materialize_snapshot` restores the snapshot into it;
- * 4. `create_branch` records the AgentFS branch —
+ * 4. `create_branch` records the AgentHarborFS branch —
  *
  * all while the child session record is being created, so the session's
  * `workspace.mount_path` IS the child workspace and the executor launches the
@@ -217,7 +217,7 @@ export interface ReviewerWorkspace {
   taskBranch: string;
   /** The snapshot THIS branch recorded. Every reviewer's must be the same one. */
   snapshotId: string;
-  /** The AgentFS branch backing the child session. */
+  /** The AgentHarborFS branch backing the child session. */
   branchId?: string;
   workingCopy?: string;
   provider?: string;
@@ -294,7 +294,7 @@ async function parentSessionForBranching(): Promise<string | null> {
  *
  * `cleanupToken` is `null` for a branched workspace and that is honest rather
  * than lazy: nothing in the LOCAL provider ledger owns that directory — the
- * server materialised it and the AgentFS branch record owns it — so
+ * server materialised it and the AgentHarborFS branch record owns it — so
  * `cleanup_review_workspaces` correctly skips it and {@link cleanupReviewRound}
  * releases the branch instead.
  */
@@ -489,7 +489,7 @@ export async function prepareReviewRound(
         snapshotId: recordedSnapshot,
         ...(typeof branched.branchId === 'string' ? { branchId: branched.branchId } : {}),
         workingCopy,
-        provider: 'agentfs',
+        provider: 'agentharborfs',
         reportFile,
       });
     } catch (err) {
@@ -509,8 +509,13 @@ export async function prepareReviewRound(
 }
 
 /** Wait for every branched reviewer session to finish. */
-export async function awaitBranchedReviewers(round: PreparedReviewRound): Promise<void> {
-  await Promise.all(round.workspaces.map(workspace => waitForSession(workspace.sessionId)));
+export async function awaitBranchedReviewers(
+  round: PreparedReviewRound,
+  timeoutMs?: number,
+): Promise<void> {
+  await Promise.all(
+    round.workspaces.map(workspace => waitForSession(workspace.sessionId, timeoutMs)),
+  );
 }
 
 /**
@@ -631,7 +636,7 @@ export async function landCoordinatorBranch(
  * Two commands because two things own resources here, and neither owns the
  * other's. `ah review cleanup` reads the manifest and reclaims anything the
  * LOCAL provider ledger owns (nothing, for a branched workspace) plus the
- * temporary review branches; `ah branch delete` releases the AgentFS branch the
+ * temporary review branches; `ah branch delete` releases the AgentHarborFS branch the
  * server created, which is what owns a materialised child workspace.
  */
 export async function cleanupReviewRound(round: PreparedReviewRound): Promise<void> {

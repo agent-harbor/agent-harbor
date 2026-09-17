@@ -94,6 +94,11 @@ export interface Milestone {
 
 /**
  * Accepted milestone status values in milestone/status files.
+ *
+ * `superseded` is terminal like `completed`/`blocked`: the milestone's product
+ * path was retired and will never be implemented. It is deliberately absent
+ * from `INCOMPLETE_MILESTONE_STATUSES`, so it never enters default work
+ * selection. See `ah-lib/specs/Milestones-Files.md` §"Terminal statuses".
  */
 export type MilestoneStatus =
   | 'planned'
@@ -101,6 +106,7 @@ export type MilestoneStatus =
   | 'partially_completed'
   | 'completed'
   | 'blocked'
+  | 'superseded'
   | 'done';
 
 /** Accepted milestone complexity hints. */

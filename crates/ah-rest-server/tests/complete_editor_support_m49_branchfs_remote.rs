@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Windows: this test exercises the AgentFS import filesystem mount, which is
-// FUSE/FSKit-based. The server returns 501 "AgentFS import filesystem mounts are
+// Windows: this test exercises the AgentHarborFS import filesystem mount, which is
+// FUSE/FSKit-based. The server returns 501 "AgentHarborFS import filesystem mounts are
 // implemented on Linux and macOS" because the WinFSP port does not yet cover it,
 // so this suite is gated off on Windows.
 #![cfg(not(target_os = "windows"))]
@@ -15,8 +15,8 @@ use std::{
 };
 
 use ah_rest_api_contract::{
-    CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsShareRequest,
-    CreateSnapshotRequest, ProblemDetails,
+    CreateAgentHarborFsBranchRequest, CreateAgentHarborFsImportRequest,
+    CreateAgentHarborFsShareRequest, CreateSnapshotRequest, ProblemDetails,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -127,7 +127,7 @@ async fn create_source_branch(client: &RestClient, workspace: &Path) -> anyhow::
         })
         .await?;
     let branch = client
-        .create_agentfs_branch(&CreateAgentFsBranchRequest {
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id,
             session_id: None,
             name: Some("m49-remote-branch".to_string()),
@@ -138,9 +138,9 @@ async fn create_source_branch(client: &RestClient, workspace: &Path) -> anyhow::
 
 #[tokio::test]
 async fn e2e_branchfs_remote_write_capability() -> anyhow::Result<()> {
-    if !ah_rest_server::agentfs_snapshots::agentfs_import_mounts_available() {
+    if !ah_rest_server::agentharborfs_snapshots::agentharborfs_import_mounts_available() {
         ci_skip_tracker::skip!(
-            "AgentFS remote branch import tests require loaded macFUSE on macOS"
+            "AgentHarborFS remote branch import tests require loaded macFUSE on macOS"
         );
     }
 
@@ -156,21 +156,21 @@ async fn e2e_branchfs_remote_write_capability() -> anyhow::Result<()> {
     let import_client = RestClient::from_url(&import_server.base_url, AuthConfig::default())?;
     let source_branch_id = create_source_branch(&source_client, &workspace).await?;
     let share = source_client
-        .create_agentfs_share(&CreateAgentFsShareRequest {
+        .create_agentharborfs_share(&CreateAgentHarborFsShareRequest {
             identifier: source_branch_id.clone(),
             scope: "branch".to_string(),
             ttl: "5m".to_string(),
         })
         .await?;
     let imported = import_client
-        .create_agentfs_import(&CreateAgentFsImportRequest {
+        .create_agentharborfs_import(&CreateAgentHarborFsImportRequest {
             url: share.url.clone(),
             token: None,
             materialization_mode: None,
         })
         .await?;
 
-    let status = import_client.get_agentfs_branch_status(&imported.branch_id).await?;
+    let status = import_client.get_agentharborfs_branch_status(&imported.branch_id).await?;
     assert!(!status.writable);
     assert_eq!(status.mutation_mode, "read-only-import");
     assert_eq!(status.source, "import");
@@ -188,8 +188,9 @@ async fn e2e_branchfs_remote_write_capability() -> anyhow::Result<()> {
     let problem = response.json::<ProblemDetails>().await?;
     assert!(problem.detail.contains("read-only imported branch"));
 
-    let source_file =
-        source_client.read_agentfs_branch_file(&source_branch_id, "remote.txt").await?;
+    let source_file = source_client
+        .read_agentharborfs_branch_file(&source_branch_id, "remote.txt")
+        .await?;
     assert_eq!(source_file.bytes, b"remote source\n");
 
     log.record(format!(

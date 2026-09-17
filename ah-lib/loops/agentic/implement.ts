@@ -46,6 +46,7 @@ import {
   runLoop,
   writeSupervisorPrompt,
 } from '../utils.js';
+import { rejectAgenticSessionTimeout } from '../milestone-execution.js';
 
 /** The driver playbook the supervising agent is given. */
 const DRIVER_WORKFLOW = 'subagent-milestone-execution.md';
@@ -58,6 +59,8 @@ function agentPolicyLine(agent: string, pinned: boolean): string {
 
 function executeLoop(): void {
   const args = parseArgs();
+
+  rejectAgenticSessionTimeout(args);
 
   const workspace = path.resolve(flagString(args, 'workspace', process.cwd()));
   const milestoneFile = path.resolve(flagString(args, 'file', 'plan.milestones.org'));

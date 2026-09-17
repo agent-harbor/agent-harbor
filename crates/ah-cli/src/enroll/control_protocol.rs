@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use ah_enroll_config::{EnrollmentRegistry, EnrollmentState};
+use ah_enroll_config::{EnrollmentRegistry, EnrollmentSource, EnrollmentState};
 
 use crate::server::enrollment_agent::DaemonState;
 
@@ -67,6 +67,13 @@ pub struct EnrollmentStatus {
     pub is_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Provenance of the row (Executor-Enrollment.md §2.4.4), so
+    /// `ah enroll list` can tag which enrollments the user manages and which
+    /// the daemon manages on their behalf. `#[serde(default)]` keeps a client
+    /// talking to a pre-Fleet-Connect daemon working: the absent field reads
+    /// back as `operator`, which is all such a daemon could have had.
+    #[serde(default)]
+    pub source: EnrollmentSource,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

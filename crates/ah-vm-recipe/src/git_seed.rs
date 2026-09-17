@@ -27,6 +27,9 @@ const CARRIER_SCHEMA: &str = "ah-layer3-checkout-carrier/v2";
 const DEPENDENCY_CONTEXT_SCHEMA: &str = "ah-layer3-dependency-context/v1";
 const DEPENDENCY_CONTEXT_PRODUCER: &str = "ah-vm-recipe";
 pub(crate) const DEPENDENCY_CONTEXT_MANIFEST: &str = ".ah-layer3-dependency-context.json";
+const CHECKOUT_MATERIALIZED_MARKER: &str = ".ah-layer3-checkout-materialized";
+const CHECKOUT_MATERIALIZED_CARRIER_FILE: &str = "checkout-materialized.marker";
+const CHECKOUT_MATERIALIZED_VERSION: &str = "ah-layer3-checkout-materialized/v1";
 const CARRIER_TEMP_PREFIX: &str = ".ah-layer3-checkout-seed-";
 const DEPENDENCY_TEMP_PREFIX: &str = ".ah-layer3-dependencies-";
 
@@ -116,10 +119,10 @@ impl Layer3SourcePlan {
     pub(crate) fn frozen_checkout_file_path(&self, relative: &Path) -> Result<PathBuf> {
         let relative = normalize_relative_path(relative)?;
         let tracked = tracked_path_modes(self.checkout_seed.snapshot.workspace_path())?;
-        let relative_text = relative
-            .to_str()
-            .with_context(|| format!("tracked source path {} is not UTF-8", relative.display()))?;
-        let mode = tracked.get(relative_text).with_context(|| {
+        // `tracked` is keyed by Git paths, which always use `/`.
+        let relative_text = path_text(&relative)
+            .with_context(|| format!("tracked source path {} is not usable", relative.display()))?;
+        let mode = tracked.get(&relative_text).with_context(|| {
             format!(
                 "frozen source snapshot does not track {}",
                 relative.display()
@@ -206,7 +209,16 @@ pub(crate) fn plan_layer3_checkout_seed(root: &Path) -> Result<Layer3CheckoutSee
     let superproject_format = git_object_format(frozen_root)?;
     validate_oid(&superproject_commit, &superproject_format)?;
     ensure_supported_index_state(frozen_root)?;
-    ensure_dependency_manifest_path_is_available(frozen_root, &superproject_commit)?;
+    ensure_provider_path_is_available(
+        frozen_root,
+        &superproject_commit,
+        DEPENDENCY_CONTEXT_MANIFEST,
+    )?;
+    ensure_provider_path_is_available(
+        frozen_root,
+        &superproject_commit,
+        CHECKOUT_MATERIALIZED_MARKER,
+    )?;
     ensure_no_staged_gitlink_changes(frozen_root, &superproject_commit)?;
 
     let direct_gitlinks = gitlinks_at_commit(frozen_root, &superproject_commit)?;
@@ -398,8 +410,8 @@ fn capture_layer3_source_plan_with_hook(
     let frozen_checkout = checkout_seed.snapshot.workspace_path();
     let dependency_inputs = tracked_layer3_dependency_inputs(recipe, frozen_checkout)?;
     let stage_dependency_inputs = recipe
-        .layer3_stages()
-        .iter()
+        .execution_stages()
+        .into_iter()
         .map(|stage| {
             tracked_dependency_inputs_for_globs(&stage.cache_key_inputs, frozen_checkout)
                 .map(|inputs| (stage.name.clone(), inputs))
@@ -485,10 +497,11 @@ fn tracked_dependency_input_at_relative(
             relative.display()
         );
     }
-    let relative_text = relative
-        .to_str()
-        .with_context(|| format!("dependency input path {} is not UTF-8", relative.display()))?;
-    let indexed_mode = tracked.get(relative_text).with_context(|| {
+    // `tracked` is keyed by Git paths, which always use `/`. Rendering the
+    // platform spelling would miss every nested path on Windows.
+    let relative_text = path_text(relative)
+        .with_context(|| format!("dependency input path {} is not usable", relative.display()))?;
+    let indexed_mode = tracked.get(&relative_text).with_context(|| {
         format!(
             "dependency input '{}' is not tracked by Git",
             relative.display()
@@ -500,7 +513,7 @@ fn tracked_dependency_input_at_relative(
             relative.display()
         )
     })?;
-    let digest = dependency_input_digest(root, relative, &metadata)?;
+    let digest = dependency_input_digest(root, relative, &metadata, &git_mode)?;
     Ok(TrackedDependencyInput {
         relative_path: relative.to_path_buf(),
         git_mode,
@@ -640,8 +653,12 @@ fn write_dependency_context_contents(
             )
         })?;
         let copied_metadata = fs::symlink_metadata(&target)?;
-        let copied_digest =
-            dependency_input_digest(destination, &input.relative_path, &copied_metadata)?;
+        let copied_digest = dependency_input_digest(
+            destination,
+            &input.relative_path,
+            &copied_metadata,
+            &input.git_mode,
+        )?;
         if copied_digest != input.digest {
             bail!(
                 "Layer-3 source race: dependency input '{}' changed while being captured",
@@ -691,6 +708,15 @@ pub(crate) fn materialize_layer3_checkout_seed(
     fs::create_dir_all(temp_root.join("repos/submodules"))?;
     fs::create_dir_all(temp_root.join("patches/submodules"))?;
     fs::create_dir_all(temp_root.join("payloads/submodules"))?;
+    let materialized_marker_payload = temp_root.join(CHECKOUT_MATERIALIZED_CARRIER_FILE);
+    fs::write(
+        &materialized_marker_payload,
+        format!(
+            "{CHECKOUT_MATERIALIZED_VERSION}\n{}\n",
+            plan.source_identity
+        ),
+    )?;
+    set_private(&materialized_marker_payload)?;
 
     let mut manifest = String::new();
     let mut metadata_repositories = Vec::new();
@@ -744,15 +770,14 @@ pub(crate) fn materialize_layer3_checkout_seed(
         let required_directories = required_carrier_directories(&repository.tracked_entries);
         let all_parent_directories = all_carrier_parent_directories(&repository.tracked_entries);
         for directory in sorted_paths_by_depth(&all_parent_directories, false) {
-            let directory = path_text(directory)?;
-            let operation = if required_directories.contains(Path::new(directory)) {
+            let operation = if required_directories.contains(directory) {
                 "ah_ensure_directory"
             } else {
                 "ah_remove_unsafe_parent"
             };
             materializer.push_str(&format!(
                 "{operation} \"$repo_target\" {}\n",
-                shell_single_quote(directory)
+                shell_single_quote(&path_text(directory)?)
             ));
         }
 
@@ -765,7 +790,7 @@ pub(crate) fn materialize_layer3_checkout_seed(
         for relative in sorted_paths_by_depth(&removable_paths, true) {
             materializer.push_str(&format!(
                 "ah_remove_path \"$repo_target\" {}\n",
-                shell_single_quote(path_text(relative)?)
+                shell_single_quote(&path_text(relative)?)
             ));
         }
         removable_paths.clear();
@@ -788,7 +813,7 @@ pub(crate) fn materialize_layer3_checkout_seed(
                     let chmod = if git_mode == "100755" { "0755" } else { "0644" };
                     materializer.push_str(&format!(
                         "ah_copy_regular \"$carrier/{payload_rel}\" \"$repo_target\" {} {chmod}\n",
-                        shell_single_quote(relative)
+                        shell_single_quote(&relative)
                     ));
                     serde_json::json!({
                         "path": relative,
@@ -807,7 +832,7 @@ pub(crate) fn materialize_layer3_checkout_seed(
                     )?;
                     materializer.push_str(&format!(
                         "ah_copy_symlink \"$carrier/{payload_rel}\" \"$repo_target\" {}\n",
-                        shell_single_quote(relative)
+                        shell_single_quote(&relative)
                     ));
                     serde_json::json!({
                         "path": relative,
@@ -831,7 +856,12 @@ pub(crate) fn materialize_layer3_checkout_seed(
             "tracked_entries": entry_metadata,
         }));
     }
-    materializer.push_str("rm -f \"$destination/.ah-layer3-dependency-context.json\"\n");
+    materializer.push_str(&format!(
+        "rm -f \"$destination/{DEPENDENCY_CONTEXT_MANIFEST}\"\n\
+         ah_publish_materialization_marker \
+           \"$carrier/{CHECKOUT_MATERIALIZED_CARRIER_FILE}\" \
+           \"$destination/{CHECKOUT_MATERIALIZED_MARKER}\"\n",
+    ));
 
     fs::write(temp_root.join("manifest.tsv"), manifest.as_bytes())?;
     fs::write(
@@ -866,7 +896,7 @@ fn append_checkout_directory_preparation(
     for prefix in path_prefixes(&relative) {
         materializer.push_str(&format!(
             "ah_ensure_directory \"$destination\" {}\n",
-            shell_single_quote(path_text(&prefix)?)
+            shell_single_quote(&path_text(&prefix)?)
         ));
     }
     Ok(())
@@ -920,9 +950,37 @@ fn sorted_paths_by_depth(paths: &BTreeSet<PathBuf>, reverse: bool) -> Vec<&Path>
     paths
 }
 
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .with_context(|| format!("Layer-3 carrier path {} is not UTF-8", path.display()))
+/// Render a repository-relative path the way Git always spells it: components
+/// joined with `/`.
+///
+/// `Path`/`PathBuf` use the *platform* separator, so a path parsed out of Git
+/// output and rebuilt by [`normalize_relative_path`] comes back with
+/// backslashes on Windows. Every consumer of this text is either Git itself
+/// (the `git ls-files` mode maps are keyed by Git paths) or the Linux guest
+/// (the materializer script and the carrier/dependency manifests), and both
+/// require `/`. Rendering the platform spelling would look up the wrong key on
+/// the host and emit an unusable path in the guest.
+fn path_text(path: &Path) -> Result<String> {
+    let mut text = String::new();
+    for component in path.components() {
+        let Component::Normal(value) = component else {
+            bail!(
+                "repository-relative path {} has an unsupported component",
+                path.display()
+            );
+        };
+        let value = value
+            .to_str()
+            .with_context(|| format!("Layer-3 carrier path {} is not UTF-8", path.display()))?;
+        if !text.is_empty() {
+            text.push('/');
+        }
+        text.push_str(value);
+    }
+    if text.is_empty() {
+        bail!("expected a non-empty repository-relative path");
+    }
+    Ok(text)
 }
 
 fn shell_single_quote(value: &str) -> String {
@@ -978,6 +1036,22 @@ fn capture_tracked_carrier_entries(repo: &Path, commit: &str) -> Result<Vec<Trac
         let relative = normalize_relative_path(Path::new(relative_text))
             .with_context(|| format!("tracked carrier path {relative_text:?} is unsafe"))?;
         let path = repo.join(&relative);
+        // A `120000` index entry is a symbolic link no matter how the host
+        // filesystem happens to store it. Git-for-Windows checks such an entry
+        // out as a *plain file whose bytes are the link target* whenever
+        // `core.symlinks=false`, which is its default, so classifying by
+        // `symlink_metadata` alone would ship the entry to the Linux guest as a
+        // `100644` regular file — a typechange in the guest, and a
+        // `source_identity` that silently partitions the Layer-3 cache between
+        // a Windows and a Linux host for the very same repository.
+        //
+        // This override is deliberately `not(unix)`-only. On unix the
+        // filesystem type is authoritative and a plain file at a `120000` path
+        // is a genuine typechange that must keep travelling as a regular file.
+        #[cfg(not(unix))]
+        let index_says_symlink = indexed_mode.is_some_and(|mode| mode == "120000");
+        #[cfg(unix)]
+        let index_says_symlink = false;
         // A path removed from the index is no longer tracked source even when
         // raw worktree bytes remain at that name (for example after
         // `git rm --cached`). Treat it as a deletion without inspecting those
@@ -995,9 +1069,14 @@ fn capture_tracked_carrier_entries(repo: &Path, commit: &str) -> Result<Vec<Trac
                         format!("inspect frozen tracked path {}", relative.display())
                     });
                 }
-                Ok(metadata) if metadata.file_type().is_symlink() => TrackedCarrierState::Symlink {
-                    digest: raw_carrier_entry_digest(repo, &relative, &metadata)?,
-                },
+                Ok(metadata)
+                    if metadata.file_type().is_symlink()
+                        || (index_says_symlink && metadata.file_type().is_file()) =>
+                {
+                    TrackedCarrierState::Symlink {
+                        digest: carrier_symlink_digest(repo, &relative, &metadata)?,
+                    }
+                }
                 Ok(metadata) if metadata.file_type().is_file() => {
                     let mode = effective_dependency_git_mode(
                         indexed_mode.or(head_mode).map(String::as_str).unwrap_or("100644"),
@@ -1067,15 +1146,44 @@ fn raw_carrier_entry_digest(
     relative: &Path,
     metadata: &fs::Metadata,
 ) -> Result<String> {
-    let mut hasher = Sha256::new();
     if metadata.file_type().is_symlink() {
-        hasher.update(b"symlink\0");
-        hasher.update(fs::read_link(root.join(relative))?.as_os_str().as_encoded_bytes());
-    } else {
-        hasher.update(b"file\0");
-        hasher.update(fs::read(root.join(relative))?);
+        return carrier_symlink_digest(root, relative, metadata);
     }
+    let mut hasher = Sha256::new();
+    hasher.update(b"file\0");
+    hasher.update(fs::read(root.join(relative))?);
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Digest a tracked symbolic link from its *target bytes*, whichever way the
+/// host stores the link.
+///
+/// Hashing the target rather than the on-disk representation is what keeps
+/// `Layer3CheckoutSeedPlan::source_identity` — a Layer-3 image cache key —
+/// identical between a Linux host, where the frozen entry is a real symbolic
+/// link, and a Windows host with `core.symlinks=false`, where Git materializes
+/// the identical bytes as a plain file. Both read back the same `120000` blob,
+/// so both must hash the same.
+fn carrier_symlink_digest(root: &Path, relative: &Path, metadata: &fs::Metadata) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"symlink\0");
+    hasher.update(carrier_symlink_target_bytes(root, relative, metadata)?);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The exact bytes Git stores in a tracked entry's `120000` blob.
+fn carrier_symlink_target_bytes(
+    root: &Path,
+    relative: &Path,
+    metadata: &fs::Metadata,
+) -> Result<Vec<u8>> {
+    let path = root.join(relative);
+    if metadata.file_type().is_symlink() {
+        return Ok(fs::read_link(&path)?.into_os_string().into_encoded_bytes());
+    }
+    // The `core.symlinks=false` representation: the file's bytes *are* the
+    // target text, with no trailing newline, exactly as Git wrote them.
+    Ok(fs::read(&path)?)
 }
 
 fn ensure_no_staged_gitlink_changes(repo: &Path, commit: &str) -> Result<()> {
@@ -1115,23 +1223,20 @@ fn ensure_supported_index_state(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_dependency_manifest_path_is_available(repo: &Path, commit: &str) -> Result<()> {
+fn ensure_provider_path_is_available(repo: &Path, commit: &str, reserved_path: &str) -> Result<()> {
     let committed = git_bytes(
         repo,
-        &[
-            "ls-tree",
-            "-z",
-            "--name-only",
-            commit,
-            "--",
-            DEPENDENCY_CONTEXT_MANIFEST,
-        ],
+        &["ls-tree", "-z", "--name-only", commit, "--", reserved_path],
     )?;
     let indexed = tracked_path_modes(repo)?;
-    if !committed.is_empty() || indexed.contains_key(DEPENDENCY_CONTEXT_MANIFEST) {
+    let indexed_collision = indexed.keys().any(|path| {
+        path == reserved_path
+            || path.strip_prefix(reserved_path).is_some_and(|suffix| suffix.starts_with('/'))
+    });
+    if !committed.is_empty() || indexed_collision {
         bail!(
-            "tracked source path '{}' conflicts with the reserved provider manifest path",
-            DEPENDENCY_CONTEXT_MANIFEST
+            "tracked source path '{}' conflicts with a reserved provider metadata path",
+            reserved_path
         );
     }
     Ok(())
@@ -1177,22 +1282,49 @@ fn tracked_path_modes(root: &Path) -> Result<BTreeMap<String, String>> {
     Ok(paths)
 }
 
+/// Digest one tracked dependency input, and reject an escaping symbolic link
+/// while doing it.
+///
+/// `git_mode` — not the raw filesystem type — decides whether this is a link,
+/// because on a host that stores `120000` entries as plain files the
+/// filesystem type would silently skip [`validate_symlink_target`] and let an
+/// escaping link through. The digest is taken over the link *target bytes* so
+/// it is identical on every host, matching [`carrier_symlink_digest`].
 fn dependency_input_digest(
     root: &Path,
     relative: &Path,
     metadata: &fs::Metadata,
+    git_mode: &str,
 ) -> Result<String> {
     let mut hasher = Sha256::new();
-    if metadata.file_type().is_symlink() {
-        let target = fs::read_link(root.join(relative))?;
-        validate_symlink_target(relative, &target)?;
+    if git_mode == "120000" || metadata.file_type().is_symlink() {
+        let target_bytes = carrier_symlink_target_bytes(root, relative, metadata)?;
+        validate_symlink_target(relative, &symlink_target_path(&target_bytes)?)?;
         hasher.update(b"symlink\0");
-        hasher.update(target.as_os_str().as_encoded_bytes());
+        hasher.update(&target_bytes);
     } else {
         hasher.update(b"file\0");
         hasher.update(fs::read(root.join(relative))?);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Decode the bytes of a Git `120000` blob into a path for validation.
+fn symlink_target_path(bytes: &[u8]) -> Result<PathBuf> {
+    if bytes.contains(&0) {
+        bail!("tracked symlink target contains a NUL byte");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(std::str::from_utf8(bytes).context(
+            "non-UTF-8 symlink targets require a Unix host",
+        )?))
+    }
 }
 
 fn effective_dependency_git_mode(indexed_mode: &str, metadata: &fs::Metadata) -> Result<String> {
@@ -1204,6 +1336,15 @@ fn effective_dependency_git_mode(indexed_mode: &str, metadata: &fs::Metadata) ->
     }
     if !matches!(indexed_mode, "100644" | "100755" | "120000") {
         bail!("unsupported index mode {indexed_mode}");
+    }
+    // On a host that cannot represent symbolic links the index mode is the
+    // only surviving statement that this entry *is* one: Git-for-Windows
+    // checks a `120000` entry out as a plain file holding the target text when
+    // `core.symlinks=false`. On unix the filesystem type already answered
+    // above, so a plain file at a `120000` path stays a genuine typechange.
+    #[cfg(not(unix))]
+    if indexed_mode == "120000" {
+        return Ok("120000".to_string());
     }
     #[cfg(unix)]
     {
@@ -1224,8 +1365,10 @@ fn write_dependency_context_manifest(root: &Path, inputs: &[TrackedDependencyInp
     let entries = inputs
         .iter()
         .map(|input| {
-            let path =
-                input.relative_path.to_str().context("dependency manifest path is not UTF-8")?;
+            // The manifest is consumed by the Linux guest, so it must carry
+            // Git's `/`-separated spelling rather than the host's.
+            let path = path_text(&input.relative_path)
+                .context("dependency manifest path is not usable")?;
             let kind = match input.git_mode.as_str() {
                 "100644" | "100755" => "file",
                 "120000" => "symlink",
@@ -1481,6 +1624,20 @@ fn set_executable(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -
     Ok(())
 }
 
+/// Make provider metadata private before it enters a carrier. The guest
+/// materializer independently recreates this mode instead of trusting archive
+/// or cross-platform permission preservation.
+fn set_private(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(0o600);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
 /// The carrier is mounted read-only from a scratch build stage. The script
 /// replaces only tracked paths in the guest-local checkout. Unrelated caches
 /// remain in place, while raw files, symlinks, modes, deletions, and the
@@ -1498,6 +1655,10 @@ esac
 test -r "$carrier/manifest.tsv"
 test -r "$carrier/source-identity.json"
 mkdir -p "$destination"
+if test -d "$destination/.ah-layer3-checkout-materialized" && test ! -L "$destination/.ah-layer3-checkout-materialized"; then
+  echo "unsafe directory at reserved checkout marker path: $destination/.ah-layer3-checkout-materialized" >&2
+  exit 66
+fi
 
 ah_ensure_directory() {
   root=$1
@@ -1549,8 +1710,20 @@ ah_copy_symlink() {
   source=$1
   root=$2
   relative=$3
-  test -L "$source"
-  cp -P "$source" "$root/$relative"
+  if test -L "$source"; then
+    cp -P "$source" "$root/$relative"
+  else
+    # A carrier frozen on a host that cannot create symbolic links (Windows
+    # without SeCreateSymbolicLinkPrivilege, where Git sets core.symlinks=false)
+    # stores the target as the payload's plain bytes -- exactly the bytes Git
+    # itself writes into the worktree for a 120000 entry there. Reconstruct the
+    # link from them so the guest checkout is identical either way.
+    test -f "$source"
+    target=$(cat "$source")
+    test -n "$target"
+    rm -f "$root/$relative"
+    ln -s -- "$target" "$root/$relative"
+  fi
   test -L "$root/$relative"
 }
 
@@ -1561,6 +1734,31 @@ ah_replace_git() {
   rm -rf "$root/.git"
   cp -R "$source" "$root/.git"
   test -d "$root/.git"
+}
+
+ah_publish_materialization_marker() {
+  marker_source=$1
+  marker_destination=$2
+  marker_parent=${marker_destination%/*}
+  test -f "$marker_source" && test ! -L "$marker_source"
+  test -d "$marker_parent" && test ! -L "$marker_parent"
+
+  # The provider owns this reserved path. Populate a private temporary and
+  # atomically replace a stale regular file or symlink without following it. A
+  # directory fails closed: recursively removing it could cross a hostile
+  # nested mount. GNU mv's -T is load-bearing: a racing directory or
+  # symlink-to-directory must never turn the marker into a child file or
+  # redirect publication outside the checkout.
+  marker_temporary=$(mktemp "$marker_parent/.ah-layer3-checkout-materialized.XXXXXX")
+  trap 'test -z "${marker_temporary:-}" || rm -f -- "$marker_temporary"' EXIT
+  trap 'test -z "${marker_temporary:-}" || rm -f -- "$marker_temporary"; exit 1' HUP INT TERM
+  cp -- "$marker_source" "$marker_temporary"
+  chmod 0600 "$marker_temporary"
+  test -f "$marker_temporary" && test ! -L "$marker_temporary"
+  mv -fT -- "$marker_temporary" "$marker_destination"
+  marker_temporary=
+  trap - EXIT HUP INT TERM
+  test -f "$marker_destination" && test ! -L "$marker_destination"
 }
 
 "#;
@@ -1629,9 +1827,23 @@ mod tests {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<String> {
+        command_with_env(log, cwd, program, args, stdin, &[])
+    }
+
+    fn command_with_env(
+        log: &mut File,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        env: &[(&str, &str)],
+    ) -> Result<String> {
         writeln!(log, "cwd={} command={} {:?}", cwd.display(), program, args)?;
         let mut child = Command::new(program);
         child.current_dir(cwd).args(args);
+        for (key, value) in env {
+            child.env(key, value);
+        }
         if stdin.is_some() {
             child.stdin(Stdio::piped());
         }
@@ -1657,6 +1869,13 @@ mod tests {
         command(log, repo, "git", args, None)
     }
 
+    const FIXTURE_GIT_IDENTITY: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "M68 Test"),
+        ("GIT_AUTHOR_EMAIL", "m68@example.invalid"),
+        ("GIT_COMMITTER_NAME", "M68 Test"),
+        ("GIT_COMMITTER_EMAIL", "m68@example.invalid"),
+    ];
+
     fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1671,20 +1890,56 @@ mod tests {
         carrier: &Path,
         checkout: &Path,
     ) -> Result<()> {
-        command(
-            log,
-            working_directory,
-            carrier
-                .join("materialize.sh")
-                .to_str()
-                .context("carrier materializer path UTF-8")?,
-            &[
-                carrier.to_str().context("carrier path UTF-8")?,
-                checkout.to_str().context("checkout path UTF-8")?,
-            ],
-            None,
-        )?;
+        let script = carrier.join("materialize.sh");
+        let script = script.to_str().context("carrier materializer path UTF-8")?;
+        let carrier_argument = carrier.to_str().context("carrier path UTF-8")?;
+        let checkout_argument = checkout.to_str().context("checkout path UTF-8")?;
+        #[cfg(unix)]
+        {
+            command(
+                log,
+                working_directory,
+                script,
+                &[carrier_argument, checkout_argument],
+                None,
+            )?;
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows cannot `exec` a `#!/bin/sh` script, so hand it to the
+            // shell the way the guest kernel's shebang handling would, and
+            // give it POSIX paths: the script fails closed on a destination
+            // that is not absolute (`case "$destination" in /*`), and a
+            // `D:\...` path is not. Translating the argument keeps that
+            // guard intact instead of relaxing it for the host.
+            //
+            // `MSYS=winsymlinks:nativestrict` is load-bearing, not cosmetic:
+            // without it MSYS silently turns `ln -s` and `cp -P` into plain
+            // copies, so the script's own `test -L` guards would fail and a
+            // real symlink regression would be indistinguishable from the
+            // emulation. `nativestrict` makes the host reproduce the guest.
+            let script = posix_path(log, working_directory, script)?;
+            let carrier_argument = posix_path(log, working_directory, carrier_argument)?;
+            let checkout_argument = posix_path(log, working_directory, checkout_argument)?;
+            command_with_env(
+                log,
+                working_directory,
+                "sh",
+                &[&script, &carrier_argument, &checkout_argument],
+                None,
+                &[("MSYS", "winsymlinks:nativestrict")],
+            )?;
+        }
         Ok(())
+    }
+
+    /// Translate a host path into the POSIX spelling the guest materializer
+    /// expects. `cygpath` ships with the same Git-for-Windows install that
+    /// provides `sh`, so it is the authoritative mapping rather than a guess
+    /// at MSYS's mount table.
+    #[cfg(not(unix))]
+    fn posix_path(log: &mut File, working_directory: &Path, path: &str) -> Result<String> {
+        command(log, working_directory, "cygpath", &["-u", path], None)
     }
 
     fn init_repo(log: &mut File, path: &Path, object_format: &str) -> Result<()> {
@@ -1699,15 +1954,50 @@ mod tests {
                 &format!("--object-format={object_format}"),
             ],
         )?;
-        git(log, path, &["config", "user.name", "M68 Test"])?;
-        git(log, path, &["config", "user.email", "m68@example.invalid"])?;
         Ok(())
     }
 
     fn commit_all(log: &mut File, repo: &Path, message: &str) -> Result<String> {
-        git(log, repo, &["add", "-A"])?;
-        git(log, repo, &["commit", "--quiet", "-m", message])?;
-        git(log, repo, &["rev-parse", "HEAD"])
+        commit_all_with_environment(log, repo, message, &[])
+    }
+
+    fn commit_all_with_environment(
+        log: &mut File,
+        repo: &Path,
+        message: &str,
+        environment: &[(&str, &str)],
+    ) -> Result<String> {
+        command_with_env(log, repo, "git", &["add", "-A"], None, environment)?;
+
+        commit_index_with_environment(log, repo, message, environment)?;
+        command_with_env(log, repo, "git", &["rev-parse", "HEAD"], None, environment)
+    }
+
+    fn commit_index(log: &mut File, repo: &Path, message: &str) -> Result<()> {
+        commit_index_with_environment(log, repo, message, &[])
+    }
+
+    fn commit_index_with_environment(
+        log: &mut File,
+        repo: &Path,
+        message: &str,
+        environment: &[(&str, &str)],
+    ) -> Result<()> {
+        // A clone, including the clone made by `git submodule add`, does not
+        // inherit the source repository's local identity. Supply both Git
+        // identities on the commit process itself so fixture creation never
+        // consults repository, host, or developer configuration for them.
+        let mut commit_environment = environment.to_vec();
+        commit_environment.extend(FIXTURE_GIT_IDENTITY);
+        command_with_env(
+            log,
+            repo,
+            "git",
+            &["commit", "--quiet", "-m", message],
+            None,
+            &commit_environment,
+        )?;
+        Ok(())
     }
 
     fn add_direct_submodule(
@@ -1810,6 +2100,179 @@ mod tests {
     }
 
     #[test]
+    fn fixture_commits_use_command_local_identity_without_git_config() {
+        run_logged_test("fixture-commit-hermetic-identity", |log| -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let isolated_home = temp.path().join("home");
+            let isolated_xdg = temp.path().join("xdg");
+            let isolated_global_config = temp.path().join("global.gitconfig");
+            fs::create_dir_all(&isolated_home)?;
+            fs::create_dir_all(&isolated_xdg)?;
+            let home = isolated_home.to_str().context("isolated HOME path UTF-8")?;
+            let xdg = isolated_xdg.to_str().context("isolated XDG_CONFIG_HOME path UTF-8")?;
+            let global_config_path = isolated_global_config
+                .to_str()
+                .context("isolated global Git config path UTF-8")?;
+            let environment = [
+                ("HOME", home),
+                ("USERPROFILE", home),
+                ("XDG_CONFIG_HOME", xdg),
+                ("GIT_CONFIG_GLOBAL", global_config_path),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_CONFIG_PARAMETERS", ""),
+                ("GIT_AUTHOR_NAME", ""),
+                ("GIT_AUTHOR_EMAIL", ""),
+                ("GIT_COMMITTER_NAME", ""),
+                ("GIT_COMMITTER_EMAIL", ""),
+                ("EMAIL", ""),
+            ];
+
+            // Prohibit Git from synthesizing an identity while leaving the
+            // isolated global configuration deliberately free of one.
+            command_with_env(
+                log,
+                temp.path(),
+                "git",
+                &["config", "--global", "user.useConfigOnly", "true"],
+                None,
+                &environment,
+            )?;
+
+            let source = temp.path().join("source");
+            init_repo(log, &source, "sha1")?;
+            let source_local_config = command_with_env(
+                log,
+                &source,
+                "git",
+                &["config", "--local", "--list"],
+                None,
+                &environment,
+            )?;
+            if config_contains_identity(&source_local_config) {
+                bail!(
+                    "repository initialization unexpectedly installed a local Git identity: \
+                     {source_local_config}"
+                );
+            }
+            write_file(&source.join("tracked.txt"), b"source\n")?;
+            commit_all_with_environment(log, &source, "source", &environment)?;
+
+            let clone = temp.path().join("clone");
+            command_with_env(
+                log,
+                temp.path(),
+                "git",
+                &[
+                    "clone",
+                    "--quiet",
+                    source.to_str().context("source repository path UTF-8")?,
+                    clone.to_str().context("clone repository path UTF-8")?,
+                ],
+                None,
+                &environment,
+            )?;
+            let local_config = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["config", "--local", "--list"],
+                None,
+                &environment,
+            )?;
+            if config_contains_identity(&local_config) {
+                bail!("clone unexpectedly inherited a local Git identity: {local_config}");
+            }
+            let global_config = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["config", "--global", "--list"],
+                None,
+                &environment,
+            )?;
+            if config_contains_identity(&global_config) {
+                bail!("isolated HOME unexpectedly contains a Git identity: {global_config}");
+            }
+
+            write_file(&clone.join("tracked.txt"), b"clone\n")?;
+            commit_all_with_environment(log, &clone, "clone", &environment)?;
+            assert_fixture_commit_identity(log, &clone, &environment)?;
+
+            write_file(&clone.join("staged.txt"), b"staged\n")?;
+            command_with_env(
+                log,
+                &clone,
+                "git",
+                &["add", "--", "staged.txt"],
+                None,
+                &environment,
+            )?;
+            write_file(&clone.join("unstaged.txt"), b"unstaged\n")?;
+            commit_index_with_environment(log, &clone, "staged only", &environment)?;
+            assert_fixture_commit_identity(log, &clone, &environment)?;
+
+            let committed_paths = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                None,
+                &environment,
+            )?;
+            assert_eq!(committed_paths, "staged.txt");
+            let status = command_with_env(
+                log,
+                &clone,
+                "git",
+                &["status", "--porcelain=v1", "--untracked-files=all"],
+                None,
+                &environment,
+            )?;
+            assert_eq!(status, "?? unstaged.txt");
+            Ok(())
+        });
+    }
+
+    fn config_contains_identity(config: &str) -> bool {
+        config.lines().any(|line| {
+            let Some((key, _value)) = line.split_once('=') else {
+                return false;
+            };
+            [
+                "user.name",
+                "user.email",
+                "author.name",
+                "author.email",
+                "committer.name",
+                "committer.email",
+            ]
+            .iter()
+            .any(|identity_key| key.eq_ignore_ascii_case(identity_key))
+        })
+    }
+
+    fn assert_fixture_commit_identity(
+        log: &mut File,
+        repo: &Path,
+        environment: &[(&str, &str)],
+    ) -> Result<()> {
+        let identity = command_with_env(
+            log,
+            repo,
+            "git",
+            &["show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", "HEAD"],
+            None,
+            environment,
+        )?;
+        assert_eq!(
+            identity.as_bytes(),
+            b"M68 Test\0m68@example.invalid\0M68 Test\0m68@example.invalid"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bounded_carrier_preserves_dirty_superproject_submodule_and_layer4_advance() {
         run_logged_test(
             "bounded-carrier-dirty-submodule-layer4",
@@ -1893,16 +2356,18 @@ mod tests {
                 assert_carrier_omits_host_state(&carrier, &root, secret)?;
 
                 let checkout = temp.path().join("checkout");
-                command(
-                    log,
-                    temp.path(),
-                    carrier.join("materialize.sh").to_str().context("materializer path UTF-8")?,
-                    &[
-                        carrier.to_str().context("carrier path UTF-8")?,
-                        checkout.to_str().context("checkout path UTF-8")?,
-                    ],
-                    None,
-                )?;
+                materialize_checkout(log, temp.path(), &carrier, &checkout)?;
+                let materialized_marker =
+                    fs::read_to_string(checkout.join(CHECKOUT_MATERIALIZED_MARKER))?;
+                let expected_marker = format!(
+                    "{CHECKOUT_MATERIALIZED_VERSION}\n{}\n",
+                    plan.source_identity()
+                );
+                if materialized_marker != expected_marker {
+                    bail!(
+                        "checkout materializer did not publish its frozen source identity: {materialized_marker:?}"
+                    );
+                }
                 if git(log, &checkout, &["rev-parse", "HEAD"])? != root_v1 {
                     bail!("materialized superproject did not retain selected commit");
                 }
@@ -1923,14 +2388,10 @@ mod tests {
 
                 let submodule_checkout = root.join("platform");
                 git(log, &submodule_checkout, &["add", "platform.txt"])?;
-                git(
-                    log,
-                    &submodule_checkout,
-                    &["commit", "--quiet", "-m", "platform v2"],
-                )?;
+                commit_index(log, &submodule_checkout, "platform v2")?;
                 let submodule_v2 = git(log, &submodule_checkout, &["rev-parse", "HEAD"])?;
                 git(log, &root, &["add", "tracked.txt", "platform"])?;
-                git(log, &root, &["commit", "--quiet", "-m", "root v2"])?;
+                commit_index(log, &root, "root v2")?;
                 let root_v2 = git(log, &root, &["rev-parse", "HEAD"])?;
 
                 let root_bundle = temp.path().join("root.bundle");
@@ -2012,20 +2473,219 @@ mod tests {
             let carrier = temp.path().join("carrier");
             materialize_layer3_checkout_seed(&plan, &carrier)?;
             let checkout = temp.path().join("checkout");
-            command(
-                log,
-                temp.path(),
-                carrier.join("materialize.sh").to_str().context("materializer path UTF-8")?,
-                &[
-                    carrier.to_str().context("carrier path UTF-8")?,
-                    checkout.to_str().context("checkout path UTF-8")?,
-                ],
-                None,
-            )?;
+            materialize_checkout(log, temp.path(), &carrier, &checkout)?;
             if git(log, &checkout, &["rev-parse", "--show-object-format"])? != "sha256"
                 || git(log, &checkout, &["rev-parse", "HEAD"])? != commit
             {
                 bail!("SHA-256 carrier did not materialize the exact source commit");
+            }
+            Ok(())
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn materialized_marker_publication_replaces_collisions_without_following_links() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        run_logged_test("materialized-marker-publication", |log| -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("source");
+            init_repo(log, &root, "sha1")?;
+            write_file(&root.join("tracked.txt"), b"tracked source\n")?;
+            commit_all(log, &root, "marker publication fixture")?;
+
+            let plan = plan_layer3_checkout_seed(&root)?;
+            let expected_marker = format!(
+                "{CHECKOUT_MATERIALIZED_VERSION}\n{}\n",
+                plan.source_identity()
+            );
+            let carrier = temp.path().join("carrier");
+            materialize_layer3_checkout_seed(&plan, &carrier)?;
+
+            for collision in ["regular", "symlink", "hardlink", "directory"] {
+                let checkout = temp.path().join(format!("checkout-{collision}"));
+                fs::create_dir_all(&checkout)?;
+                let marker = checkout.join(CHECKOUT_MATERIALIZED_MARKER);
+                let outside = temp.path().join(format!("outside-{collision}"));
+                write_file(&outside, b"outside sentinel\n")?;
+                match collision {
+                    "regular" => write_file(&marker, b"stale marker\n")?,
+                    "symlink" => symlink(&outside, &marker)?,
+                    "hardlink" => fs::hard_link(&outside, &marker)?,
+                    "directory" => {
+                        fs::create_dir(&marker)?;
+                        write_file(&marker.join("collision-sentinel"), b"directory sentinel\n")?;
+                        write_file(&checkout.join("tracked.txt"), b"preflight sentinel\n")?;
+                    }
+                    _ => unreachable!(),
+                }
+
+                if collision == "directory" {
+                    let output = Command::new(carrier.join("materialize.sh"))
+                        .arg(&carrier)
+                        .arg(&checkout)
+                        .current_dir(temp.path())
+                        .output()?;
+                    writeln!(
+                        log,
+                        "collision={collision} status={}\nstdout:\n{}\nstderr:\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )?;
+                    if output.status.success()
+                        || !marker.is_dir()
+                        || fs::read(marker.join("collision-sentinel"))? != b"directory sentinel\n"
+                        || fs::read(checkout.join("tracked.txt"))? != b"preflight sentinel\n"
+                    {
+                        bail!("directory collision did not fail closed without traversal");
+                    }
+                    if fs::read(&outside)? != b"outside sentinel\n" {
+                        bail!("directory collision modified content outside the marker");
+                    }
+                    for entry in fs::read_dir(&checkout)? {
+                        if entry?
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".ah-layer3-checkout-materialized.")
+                        {
+                            bail!("failed directory collision left a publication temporary behind");
+                        }
+                    }
+                    continue;
+                }
+
+                materialize_checkout(log, temp.path(), &carrier, &checkout)?;
+                let marker_metadata = fs::symlink_metadata(&marker)?;
+                let checkout_metadata = fs::metadata(&checkout)?;
+                if !marker_metadata.file_type().is_file()
+                    || marker_metadata.file_type().is_symlink()
+                    || marker_metadata.permissions().mode() & 0o777 != 0o600
+                    || marker_metadata.uid() != checkout_metadata.uid()
+                    || marker_metadata.nlink() != 1
+                    || marker_metadata.len() != expected_marker.len() as u64
+                    || fs::read_to_string(&marker)? != expected_marker
+                {
+                    bail!(
+                        "{collision} collision did not become the exact private, single-link provider marker"
+                    );
+                }
+                if fs::read(&outside)? != b"outside sentinel\n" {
+                    bail!("{collision} collision redirected marker publication outside checkout");
+                }
+            }
+
+            // Exercise the race-relevant case that the initial directory
+            // preflight cannot see: a directory arrives immediately before
+            // the atomic replacement. The `-T` move must fail instead of
+            // treating it as a destination directory, and cleanup must never
+            // traverse the collision.
+            let checkout = temp.path().join("checkout-racing-directory");
+            let wrapper_bin = temp.path().join("wrapper-bin");
+            fs::create_dir_all(&checkout)?;
+            fs::create_dir(&wrapper_bin)?;
+            write_file(&checkout.join("tracked.txt"), b"before race\n")?;
+            let real_mv = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|directory| directory.join("mv"))
+                .find(|candidate| candidate.is_file())
+                .context("find real mv for marker publication race fixture")?;
+            let mv_wrapper = wrapper_bin.join("mv");
+            write_file(
+                &mv_wrapper,
+                br#"#!/bin/sh
+set -eu
+destination=
+for argument in "$@"; do destination=$argument; done
+if test "${1:-}" = -fT; then
+  mkdir -p -- "$destination"
+  printf 'race sentinel\n' >"$destination/collision-sentinel"
+fi
+exec "$AH_TEST_REAL_MV" "$@"
+"#,
+            )?;
+            set_executable(&mv_wrapper)?;
+            let original_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut wrapper_path = vec![wrapper_bin.clone()];
+            wrapper_path.extend(std::env::split_paths(&original_path));
+            let output = Command::new(carrier.join("materialize.sh"))
+                .arg(&carrier)
+                .arg(&checkout)
+                .current_dir(temp.path())
+                .env("PATH", std::env::join_paths(wrapper_path)?)
+                .env("AH_TEST_REAL_MV", &real_mv)
+                .output()?;
+            writeln!(
+                log,
+                "collision=racing-directory status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            let marker = checkout.join(CHECKOUT_MATERIALIZED_MARKER);
+            if output.status.success()
+                || !marker.is_dir()
+                || fs::read(marker.join("collision-sentinel"))? != b"race sentinel\n"
+            {
+                bail!("racing directory collision did not fail closed without traversal");
+            }
+            for entry in fs::read_dir(&checkout)? {
+                if entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".ah-layer3-checkout-materialized.")
+                {
+                    bail!("racing directory collision left a publication temporary behind");
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn checkout_materialization_marker_is_reserved_from_committed_and_indexed_source() {
+        run_logged_test("materialized-marker-reserved-path", |log| -> Result<()> {
+            for reserved_path in [DEPENDENCY_CONTEXT_MANIFEST, CHECKOUT_MATERIALIZED_MARKER] {
+                for state in [
+                    "committed",
+                    "committed-directory",
+                    "indexed",
+                    "indexed-directory",
+                ] {
+                    let temp = tempfile::tempdir()?;
+                    let root = temp.path().join(reserved_path.trim_start_matches('.')).join(state);
+                    init_repo(log, &root, "sha1")?;
+                    write_file(&root.join("tracked.txt"), b"tracked source\n")?;
+                    commit_all(log, &root, "base source")?;
+                    let reserved_entry = if state.ends_with("-directory") {
+                        format!("{reserved_path}/child")
+                    } else {
+                        reserved_path.to_string()
+                    };
+                    write_file(
+                        &root.join(&reserved_entry),
+                        b"project-controlled collision\n",
+                    )?;
+                    git(log, &root, &["add", &reserved_entry])?;
+                    if state.starts_with("committed") {
+                        commit_index(log, &root, "commit reserved provider path")?;
+                    }
+
+                    let error = plan_layer3_checkout_seed(&root)
+                        .expect_err("tracked provider metadata path must fail carrier planning");
+                    let diagnostic = format!("{error:#}");
+                    writeln!(
+                        log,
+                        "reserved_path={reserved_path} state={state} diagnostic={diagnostic}"
+                    )?;
+                    if !diagnostic.contains(reserved_path)
+                        || !diagnostic.contains("reserved provider metadata path")
+                    {
+                        bail!(
+                            "{reserved_path} {state} reserved-path failure lost its diagnostic: {diagnostic}"
+                        );
+                    }
+                }
             }
             Ok(())
         });
@@ -2080,19 +2740,7 @@ mod tests {
             let carrier = temp.path().join("carrier");
             plan.materialize_frozen_checkout_carrier(&carrier)?;
             let checkout = temp.path().join("checkout");
-            command(
-                log,
-                temp.path(),
-                carrier
-                    .join("materialize.sh")
-                    .to_str()
-                    .context("carrier materializer path UTF-8")?,
-                &[
-                    carrier.to_str().context("carrier path UTF-8")?,
-                    checkout.to_str().context("checkout path UTF-8")?,
-                ],
-                None,
-            )?;
+            materialize_checkout(log, temp.path(), &carrier, &checkout)?;
             if fs::read(checkout.join("source.txt"))? != b"source-v1\n" {
                 bail!("checkout carrier reread the live worktree after capture");
             }
@@ -2519,6 +3167,118 @@ tags = ["latest"]
         });
     }
 
+    /// A `120000` index entry must reach the carrier as a symbolic link even
+    /// when the host filesystem stores it as a plain file.
+    ///
+    /// This is the cross-crate half of the Windows source-snapshot port. If
+    /// `capture_tracked_carrier_entries` classified by `symlink_metadata`
+    /// alone, this repository would ship to the Linux guest as a `100644`
+    /// regular file — a typechange in the guest — and, worse, the digest folded
+    /// into `Layer3CheckoutSeedPlan::source_identity` would differ from the one
+    /// a Linux host computes for the identical repository, silently
+    /// partitioning the Layer-3 image cache per host. The expected digest below
+    /// is therefore written out longhand from the link *target bytes*: it is
+    /// exactly the value the unix arm produces from `fs::read_link`.
+    #[cfg(windows)]
+    #[test]
+    fn carrier_classifies_core_symlinks_false_entries_as_symlinks() {
+        run_logged_test(
+            "carrier-core-symlinks-false-classification",
+            |log| -> Result<()> {
+                let temp = tempfile::tempdir()?;
+                let root = temp.path().join("source");
+                init_repo(log, &root, "sha1")?;
+                git(log, &root, &["config", "core.symlinks", "false"])?;
+                write_file(&root.join("nested/file.txt"), b"nested payload\n")?;
+                git(log, &root, &["add", "-A"])?;
+                let target: &[u8] = b"nested/file.txt";
+                let oid = command(
+                    log,
+                    &root,
+                    "git",
+                    &["hash-object", "-w", "--stdin"],
+                    Some(target),
+                )?;
+                git(
+                    log,
+                    &root,
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("120000,{oid},tracked-link"),
+                    ],
+                )?;
+                commit_index(log, &root, "link fixture")?;
+                git(log, &root, &["checkout", "--", "tracked-link"])?;
+
+                // The fixture only proves anything if Git really materialized
+                // the link as a plain file.
+                if fs::symlink_metadata(root.join("tracked-link"))?.file_type().is_symlink() {
+                    bail!(
+                        "fixture created a native symbolic link; this test must exercise the \
+                         core.symlinks=false representation"
+                    );
+                }
+
+                let plan = plan_layer3_checkout_seed(&root)?;
+                let superproject = plan
+                    .repositories
+                    .iter()
+                    .find(|repository| repository.checkout_path == ".")
+                    .context("frozen plan has no superproject")?;
+                let entry = superproject
+                    .tracked_entries
+                    .iter()
+                    .find(|entry| entry.relative_path == Path::new("tracked-link"))
+                    .context("frozen plan has no tracked-link entry")?;
+
+                let mut hasher = Sha256::new();
+                hasher.update(b"symlink\0");
+                hasher.update(target);
+                let expected_digest = hex::encode(hasher.finalize());
+                match &entry.state {
+                    TrackedCarrierState::Symlink { digest } if *digest == expected_digest => {}
+                    other => bail!(
+                        "tracked-link was classified as {other:?}, expected \
+                         Symlink {{ digest: {expected_digest} }}"
+                    ),
+                }
+
+                // The carrier payload and its metadata must agree with that
+                // classification, because the guest materializer reconstructs
+                // the link from the payload.
+                let carrier = temp.path().join("carrier");
+                materialize_layer3_checkout_seed(&plan, &carrier)?;
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(&fs::read(carrier.join("source-identity.json"))?)?;
+                let recorded = metadata["repositories"]
+                    .as_array()
+                    .context("carrier metadata has no repositories")?
+                    .iter()
+                    .flat_map(|repository| {
+                        repository["tracked_entries"].as_array().cloned().unwrap_or_default()
+                    })
+                    .find(|entry| entry["path"] == "tracked-link")
+                    .context("carrier metadata has no tracked-link entry")?;
+                if recorded["state"] != "symlink" || recorded["git_mode"] != "120000" {
+                    bail!("carrier metadata recorded tracked-link as {recorded}");
+                }
+                let payload = carrier.join(
+                    recorded["payload"].as_str().context("carrier entry has no payload path")?,
+                );
+                if fs::read(&payload)? != target {
+                    bail!(
+                        "carrier payload {} does not carry the link target bytes",
+                        payload.display()
+                    );
+                }
+                writeln!(log, "tracked-link digest={expected_digest}")?;
+                Ok(())
+            },
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn carrier_restores_raw_tracked_state_and_preserves_unrelated_caches() {
@@ -2666,6 +3426,18 @@ tags = ["latest"]
         .map_err(Into::into)
     }
 
+    // POSIX-host only, like `carrier_restores_raw_tracked_state_and_preserves_
+    // unrelated_caches` above. This does not exercise the carrier: it executes the
+    // production LINUX GUEST script `scripts/dev-vm/stages/agent-harbor-dependency-
+    // warmup.sh` directly on the host, under a `BASH_ENV` and a restricted PATH of
+    // unix binaries. That script's embedded Python opens with
+    // `os.O_DIRECTORY | os.O_NOFOLLOW`, neither of which exists in Windows Python.
+    //
+    // The alternative -- relaxing that open so a Windows host can run a guest
+    // script -- would delete a fail-closed guarantee in the guest for the sake of a
+    // host that never runs the guest, so it is not on the table. The warmup
+    // verifier's real coverage is on the platform that actually runs it.
+    #[cfg(unix)]
     #[test]
     fn dependency_context_manifest_matches_warmup_verifier_and_rejects_tampering() {
         run_logged_test(
@@ -2930,6 +3702,10 @@ builtin export "PATH=${AH_TEST_RESTRICTED_PATH:?}"
         );
     }
 
+    // POSIX-host only, for the same reason as
+    // `dependency_context_manifest_matches_warmup_verifier_and_rejects_tampering`
+    // above: it runs the Linux guest warmup script on the host.
+    #[cfg(unix)]
     #[test]
     fn dependency_warmup_cleans_failed_placeholders_before_raw_checkout_materialization() {
         run_logged_test(
@@ -3118,6 +3894,11 @@ tags = ["latest"]
         );
     }
 
+    // Both helpers exist only for the two `#[cfg(unix)]` warmup-verifier tests
+    // above -- they run the Linux guest script on the host -- so they carry the
+    // same gate. Without it they are dead code on Windows, and `prek` runs clippy
+    // with `-D warnings`.
+    #[cfg(unix)]
     fn run_dependency_warmup_verifier(
         log: &mut File,
         warmup: &Path,
@@ -3127,6 +3908,7 @@ tags = ["latest"]
         run_dependency_warmup_verifier_with_environment(log, warmup, source_root, project_root, &[])
     }
 
+    #[cfg(unix)]
     fn run_dependency_warmup_verifier_with_environment(
         log: &mut File,
         warmup: &Path,

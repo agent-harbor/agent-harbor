@@ -31,9 +31,9 @@ Resolved. Three issues were fixed:
 2. **`winfsp-x64.dll` not on PATH.** Fixed: `env.ps1` adds WinFsp's
    bin directory to PATH.
 3. **FsConfig required all JSON fields.** Fixed: added
-   `#[serde(default)]` to all `FsConfig` fields in agentfs-core.
+   `#[serde(default)]` to all `FsConfig` fields in agentharborfs-core.
 
-Verified: `create-test-filesystems.sh` mounts T: with `.agentfs/control`,
+Verified: `create-test-filesystems.sh` mounts T: with `.agentharborfs/control`,
 `cleanup-test-filesystems.sh` kills the process via `taskkill /f /t`.
 
 ---
@@ -41,7 +41,7 @@ Verified: `create-test-filesystems.sh` mounts T: with `.agentfs/control`,
 ## 2. Overlay Working Copy Mode in E2E Matrix
 
 `TestFilesystemCapabilities::detect()` checks for
-`AGENTFS_FUSE_MOUNT_POINT` and `.agentfs/control`, but no E2E scenario
+`AGENTHARBORFS_FUSE_MOUNT_POINT` and `.agentharborfs/control`, but no E2E scenario
 currently exercises `WorkingCopyMode::CowOverlay` on Windows.
 
 ### What exists
@@ -49,11 +49,11 @@ currently exercises `WorkingCopyMode::CowOverlay` on Windows.
 - `test_filesystem_detection.rs`: detects overlay capability when mount
   point is present (decoupled from daemon socket).
 - `sandboxed_matrix_runner.rs` line ~735: sets `temp_base` to the
-  AgentFS mount for overlay mode.
+  AgentHarborFS mount for overlay mode.
 
 ### What to do
 
-1. With T: mounted and `AGENTFS_FUSE_MOUNT_POINT=T:\` set, run the
+1. With T: mounted and `AGENTHARBORFS_FUSE_MOUNT_POINT=T:\` set, run the
    E2E matrix and confirm overlay mode appears in detected capabilities.
 2. Run at least one ACP scenario with `--working-copy overlay` on
    Windows and validate isolation (writes go to a branch, originals
@@ -149,7 +149,7 @@ signing is partially wired. No Electron E2E tests run on Windows yet.
 
 1. Port the Electron E2E test suite to run on Windows.
 2. Validate installer/uninstaller flows (NSIS and MSI).
-3. Verify AgentFS WinFsp host is bundled and launched correctly by the
+3. Verify AgentHarborFS WinFsp host is bundled and launched correctly by the
    Electron app on Windows.
 
 ### Files

@@ -2,7 +2,7 @@
 
 ## Browser Automation
 
-Each document in this folder describes an automation targeting a specific site that agents‑workflow interacts with. Automations share the Agent Browser Profiles convention in [../Agent Browsers/Agent-Browser-Profiles.md](../Agent Browsers/Agent-Browser-Profiles.md) for persistent, named profiles.
+Each document in this folder describes an automation targeting a specific site that agents‑workflow interacts with. Automations share the Agent Browser Profiles convention in [../Agent-Browsers/Agent-Browser-Profiles.md](../Agent-Browsers/Agent-Browser-Profiles.md) for persistent, named profiles.
 
 Browser automation serves as the foundation for cloud agent support, enabling seamless integration between local CLI workflows and cloud-based AI platforms. All cloud agents currently require browser automation for authentication, task submission, and progress monitoring.
 
@@ -41,6 +41,15 @@ Electron is the required browser host for all automations — standalone Playwri
 > anti-MITM control), which UA/fingerprint spoofing cannot reliably defeat. Session
 > _acquisition_ therefore follows a different path than session _use_; see
 > [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy).
+>
+> **Field refinement (2026-09).** Even for session _use_, the Electron host is sometimes flagged by
+> vendor anti-bot — the "presents as a normal app, evades detection" premise is not absolute
+> (Electron UA token, missing components). The mitigations (hardened real-stock-Chrome for
+> acquisition, automation-signal suppression, minimal-interaction + AH-managed login passkey, keeping
+> the login origin out of the MITM, and a **real-Chrome fallback for session use** when a vendor flags
+> Electron), plus the fix for the awkward chromeless-window UX (real-browser chrome + synthetic
+> remote-view navigation controls), are specified in
+> [Credential-Automation.md](../Credential-Automation.md) §"Login-browser engine & anti-detection".
 
 ### Session Acquisition and Browser Strategy
 

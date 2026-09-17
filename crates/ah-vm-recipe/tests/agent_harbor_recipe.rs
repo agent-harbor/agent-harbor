@@ -29,12 +29,26 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ah_vm_recipe::{BaseKind, CacheInputs, ExprContext, Recipe, compute_cache_key};
+use ah_vm_recipe::{
+    BaseKind, BootstrapCarrierPolicy, BuildOptions, CacheInputs, DockerBuildOptions, ExprContext,
+    MockOrchestrator, Recipe, RecipeDriver, build_devcontainer_image, compute_cache_key,
+    compute_layer3_project_input_key, materialize_layer3_dependency_context,
+};
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
+
+// `FileTypeExt::is_socket` is only reached from the
+// `#[cfg(target_os = "linux")]` VM-bootstrap regression below, which asserts
+// that the AgentHarborFS daemon really created its Unix socket. Importing the
+// trait unconditionally trips `-D unused-imports` on macOS, so gate the import
+// on the same predicate as its sole user instead of dropping it (which would
+// break the Linux CI leg).
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileTypeExt;
 
 const OVERLAY2_MAX_DEPTH: u64 = 128;
 const DOCKER_RUNNABLE_IMAGE_MAX_LAYERS: u64 = 125;
@@ -161,6 +175,17 @@ fn docker_run_block_containing(dockerfile: &str, needle: &str, source: &Path) ->
             )
         })
         .to_owned()
+}
+
+fn extract_shell_here_doc_assignment(script: &str, variable: &str) -> String {
+    let start_marker = format!("{variable}=\"$(\n    cat <<'EOF'\n");
+    let (_, remainder) = script
+        .split_once(&start_marker)
+        .unwrap_or_else(|| panic!("expected {variable} here-doc assignment in stage script"));
+    let (body, _) = remainder
+        .split_once("\nEOF\n  )\"")
+        .unwrap_or_else(|| panic!("expected {variable} here-doc terminator in stage script"));
+    body.to_owned()
 }
 
 fn append_command_output(
@@ -371,6 +396,161 @@ PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
             path.display()
         )
     });
+}
+
+fn write_fake_nix_print_dev_env(dir: &Path) {
+    let path = dir.join("nix");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$#" -ne 3 || "${1:-}" != "print-dev-env" || "${2:-}" != "path:.#default" || "${3:-}" != "--accept-flake-config" ]]; then
+  if [[ "$#" -eq 3 && "${1:-}" == "print-dev-env" && "${2:-}" == path:.* && "${3:-}" == "--accept-flake-config" ]]; then
+    :
+  else
+    echo "FAIL: fake nix expected 'print-dev-env path:. --accept-flake-config', got: $*" >&2
+    exit 64
+  fi
+fi
+
+cat <<'ENV'
+export PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}:$PATH"
+export IN_NIX_SHELL="${IN_NIX_SHELL:-impure}"
+export AH_DEV_MODE="${AH_DEV_MODE:-1}"
+ENV
+"#,
+    )
+    .unwrap_or_else(|error| panic!("failed to write fake nix {}: {error}", path.display()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("failed to chmod fake nix {}: {error}", path.display()));
+}
+
+fn install_starting_point_stage_common_script(repo_path: &Path, common_script: &Path) {
+    fs::create_dir_all(repo_path).unwrap_or_else(|error| {
+        panic!(
+            "create stage test directory {}: {error}",
+            repo_path.display()
+        )
+    });
+    let common_dest = repo_path.join("scripts/dev-vm/stages/agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common script parent")).unwrap_or_else(
+        |error| {
+            panic!(
+                "create stage test script dir {}: {error}",
+                common_dest.display()
+            )
+        },
+    );
+    fs::copy(common_script, &common_dest).unwrap_or_else(|error| {
+        panic!(
+            "copy common script fixture {} -> {}: {error}",
+            common_script.display(),
+            common_dest.display()
+        )
+    });
+}
+
+fn init_starting_point_stage_repo(repo_path: &Path, common_script: &Path) {
+    fs::create_dir_all(repo_path)
+        .unwrap_or_else(|error| panic!("create stage test repo {}: {error}", repo_path.display()));
+    run_command_for_test(
+        "git init stage test repo",
+        Command::new("git").arg("-C").arg(repo_path).arg("init"),
+    );
+    install_starting_point_stage_common_script(repo_path, common_script);
+}
+
+fn git_binary_path() -> PathBuf {
+    PathBuf::from(
+        command_stdout_for_test(
+            "resolve git binary",
+            Command::new("sh").args(["-c", "command -v git"]),
+        )
+        .trim(),
+    )
+}
+
+fn write_fake_git_wrapper(dir: &Path) {
+    let path = dir.join("git");
+    let real_git = git_binary_path();
+    fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+
+real_git={real_git:?}
+subcommand=""
+args=("$@")
+index=0
+while (( index < $# )); do
+  case "${{args[index]}}" in
+    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+      (( index += 2 ))
+      ;;
+    --)
+      (( index += 1 ))
+      break
+      ;;
+    -*)
+      (( index += 1 ))
+      ;;
+    *)
+      subcommand="${{args[index]}}"
+      break
+      ;;
+  esac
+done
+if [[ "$subcommand" == "status" && "${{AH_TEST_FAIL_GIT_STATUS:-0}}" == "1" ]]; then
+  echo "synthetic git status failure for testing" >&2
+  exit 91
+fi
+
+if [[ "$subcommand" == "config" && "${{AH_TEST_FAIL_GIT_SUBMODULE_PATH_CONFIG:-0}}" == "1" ]]; then
+  saw_nul_output=0
+  saw_gitmodules_file=0
+  saw_get_regexp=0
+  config_pattern=""
+  index=0
+  while (( index < $# )); do
+    case "${{args[index]}}" in
+      -z)
+        saw_nul_output=1
+        (( index += 1 ))
+        ;;
+      -f)
+        if (( index + 1 < $# )) && [[ "${{args[index + 1]}}" == ".gitmodules" ]]; then
+          saw_gitmodules_file=1
+        fi
+        (( index += 2 ))
+        ;;
+      --get-regexp)
+        saw_get_regexp=1
+        if (( index + 1 < $# )); then
+          config_pattern="${{args[index + 1]}}"
+        fi
+        (( index += 2 ))
+        ;;
+      *)
+        (( index += 1 ))
+        ;;
+    esac
+  done
+  if [[ "$saw_nul_output" == "1" && "$saw_gitmodules_file" == "1" && "$saw_get_regexp" == "1" &&
+    "$config_pattern" == '^submodule\..*\.path$' ]]; then
+    echo "synthetic git config failure for testing" >&2
+    exit 92
+  fi
+fi
+
+exec "$real_git" "$@"
+"#
+        ),
+    )
+    .unwrap_or_else(|error| panic!("failed to write fake git {}: {error}", path.display()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("failed to chmod fake git {}: {error}", path.display()));
 }
 
 #[test]
@@ -666,13 +846,18 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert_eq!(recipe.base.kind, BaseKind::Vm);
     assert_eq!(recipe.base.family, "linux-nixos-24.11");
     assert_eq!(
+        recipe.base.bootstrap_carrier_policy,
+        BootstrapCarrierPolicy::AllowMissingForLocalImageBuild,
+        "the Agent Harbor local QEMU image builder must explicitly opt into its carrierless first boot"
+    );
+    assert_eq!(
         recipe.base.effective_flavor().map(|flavor| flavor.to_string()),
         Some("nixos".to_string())
     );
     assert_eq!(
         recipe.base.ssh_user.as_deref(),
         Some("agent"),
-        "Linux QEMU project recipes must use the base image's sudo-capable agent user"
+        "Linux VM project recipes must use the base image's sudo-capable agent user"
     );
     let cpus = recipe.base.cpus.expect("Linux VM recipe must declare [base].cpus");
     assert!(
@@ -709,22 +894,59 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
 
     assert_eq!(
         recipe.stages.len(),
-        2,
-        "Linux VM recipe must split dependency warmup from source finalization"
+        0,
+        "Linux VM recipe must not retain legacy Layer-3 stages"
     );
-    let warmup = &recipe.stages[0];
-    let stage = &recipe.stages[1];
+    assert_eq!(recipe.layer3_stages().len(), 1);
+    assert_eq!(recipe.layer4_stages().len(), 2);
+    let warmup = &recipe.layer3_stages()[0];
+    let starting_point = &recipe.layer4_stages()[0];
+    let stage = &recipe.layer4_stages()[1];
     assert_eq!(warmup.name, "agent-harbor-dependency-warmup");
     assert_eq!(
         warmup.script,
         "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
     );
+    assert_eq!(starting_point.name, "agent-harbor-starting-point");
+    assert_eq!(
+        starting_point.script,
+        "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+    );
+    let project_common = starting_point
+        .host_files
+        .iter()
+        .find(|host_file| {
+            host_file.source == "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+        })
+        .expect("Agent Harbor Layer 4 must carry its project-specific helper explicitly");
+    assert_eq!(
+        project_common.dest,
+        "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+    );
+    assert_eq!(project_common.mode, "0755");
+    assert!(!project_common.optional);
     assert_eq!(stage.name, "agent-harbor-linux-vm-bootstrap");
     assert_eq!(
         stage.script,
         "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"
     );
     assert_eq!(stage.user.as_deref(), Some("agent"));
+    let source_root = stage
+        .env
+        .0
+        .get("AH_PROJECT_SOURCE_ROOT")
+        .expect("Linux VM finalizer must declare AH_PROJECT_SOURCE_ROOT");
+    let build_root = stage
+        .env
+        .0
+        .get("AH_PROJECT_BUILD_ROOT")
+        .expect("Linux VM finalizer must declare AH_PROJECT_BUILD_ROOT");
+    assert_eq!(source_root, build_root);
+    assert_eq!(build_root, &source.destination);
+    assert!(
+        recipe.layer4_stages().iter().all(|layer4_stage| layer4_stage.shares.is_empty()),
+        "Linux VM Layer 4 must not expose a host share to the guest-local checkout"
+    );
     assert_eq!(
         warmup.timeout_secs, 0,
         "Linux VM recipe bootstrap warms the CI devshell and dependency graph; \
@@ -758,7 +980,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     }
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "target/debug/ah"
+            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/ah"
                 && host_file.dest == "/tmp/ah-vm-build/host-ah"
                 && host_file.strip
                 && host_file.optional
@@ -767,12 +989,12 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     );
     assert!(
         stage.host_files.iter().any(|host_file| {
-            host_file.source == "target/debug/agentfs-daemon"
-                && host_file.dest == "/tmp/ah-vm-build/host-agentfs-daemon"
+            host_file.source == "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon"
+                && host_file.dest == "/tmp/ah-vm-build/host-agentharborfs-daemon"
                 && host_file.strip
                 && host_file.optional
         }),
-        "Linux VM recipe must optionally inject a stripped host-built agentfs-daemon \
+        "Linux VM recipe must optionally inject a stripped host-built agentharborfs-daemon \
          so stale Layer-2 systemd units can be repaired without rebuilding the base image"
     );
     assert_eq!(
@@ -800,6 +1022,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         "post-warmup VM bootstrap must verify rather than repeat dependency realization"
     );
     assert_eq!(
+        stage.env.0.get("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED").map(String::as_str),
+        Some("1"),
+        "Linux VM finalizer must explicitly identify equal roots as the provider-materialized Layer-4 checkout"
+    );
+    assert_eq!(
         stage.env.0.get("CARGO_BUILD_JOBS").map(String::as_str),
         Some("2"),
         "Linux VM recipe must cap cargo parallelism so starting-point warmups stay bounded"
@@ -809,7 +1036,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("0"),
         "Linux VM recipe must disable dev debuginfo for starting-point warmups to reduce guest I/O and memory pressure"
     );
-    let build_command = stage
+    let build_command = starting_point
         .env
         .0
         .get("AH_STARTING_POINT_BUILD_COMMAND")
@@ -844,7 +1071,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         !build_command.contains("--workspace"),
         "Linux VM recipe must not warm the full workspace in starting points; got {build_command}"
     );
-    let verify_command = stage
+    let verify_command = starting_point
         .env
         .0
         .get("AH_STARTING_POINT_VERIFY_COMMAND")
@@ -902,7 +1129,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert!(
         script.contains("ah_linux_vm_systemd_override_root")
             && script.contains("ah_linux_vm_install_local_ah_systemd_overrides")
-            && script.contains("ah_linux_vm_install_agentfs_daemon_systemd_override")
+            && script.contains("ah_linux_vm_install_agentharborfs_daemon_systemd_override")
             && script.contains("local build_policy=\"${1:-build}\"")
             && script.contains("deferring in-VM build until after nix develop warmup")
             && script.contains("/etc/systemd/system.control")
@@ -910,26 +1137,36 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("/run/systemd/system")
             && script.contains("$override_root/ah-bootstrap-from-carrier.service.d")
             && script.contains("$override_root/ah-enrollment-daemon.service.d")
-            && script.contains("$override_root/agentfs-daemon.service.d")
-            && script.contains("ExecStart=/usr/local/bin/agentfs-daemon")
+            && script.contains("$override_root/agentharborfs-daemon.service")
+            && script.contains("$override_root/multi-user.target.d/50-agentharborfs-daemon.conf")
+            && script.contains("Wants=agentharborfs-daemon.service")
+            && script.contains("install -d -o root -g root -m 0755 /usr/local/bin")
+            && script.contains("install -o root -g root -m 0755")
+            && script.contains("install -o root -g root -m 0644 \"$unit_tmp\" \"$unit_path\"")
+            && script.contains("ExecStart=/usr/local/bin/agentharborfs-daemon")
             && script.contains("ExecStartPre=/run/current-system/sw/bin/sh -c")
-            && script.contains("/run/current-system/sw/bin/rm -f /var/lib/agentfs-daemon/agentfs.sock")
+            && script.contains("/run/current-system/sw/bin/chmod g-s /var/lib/agentharborfs-daemon/backstore")
+            && script.contains("/run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("UMask=0007")
-            && script.contains("agentfs_group=ah-enroll-client")
-            && script.contains("-m 2750 /var/lib/agentfs-daemon")
-            && script.contains("enable --now agentfs-daemon.service")
-            && script.contains("sudo -n test -S /var/lib/agentfs-daemon/agentfs.sock")
-            && script.contains("sudo -n -u ah-enroll test -w /var/lib/agentfs-daemon/agentfs.sock")
-            && script.contains("deferring strict agentfs-daemon verification until after nix develop warmup")
+            && script.contains("agentharborfs_group=ah-enroll-client")
+            && script.contains("-m 2750 /var/lib/agentharborfs-daemon")
+            && script.contains("show --property=FragmentPath --value agentharborfs-daemon.service")
+            && script.contains("enable --runtime agentharborfs-daemon.service")
+            && script.contains("restart agentharborfs-daemon.service")
+            && script.contains("is-enabled --quiet agentharborfs-daemon.service")
+            && script.contains("sudo -n test -S /var/lib/agentharborfs-daemon/agentharborfs.sock")
+            && script.contains("sudo -n -u ah-enroll test -w /var/lib/agentharborfs-daemon/agentharborfs.sock")
+            && script.contains("deferring strict agentharborfs-daemon verification until after nix develop warmup")
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
-            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
+            && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && !script.contains("--allow-missing-carrier")
             && script.contains("Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json")
             && script.contains("Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime")
             && script.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never")
             && script.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin")
-            && script.contains("Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock")
+            && script.contains("Environment=AGENTHARBORFS_INTERPOSE_SOCKET=/var/lib/agentharborfs-daemon/agentharborfs.sock")
             && script.contains("Environment=AH_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVSHELL=$runtime_nix_devshell")
             && script.contains("Environment=AH_AGENT_NIX_DEVELOP=$runtime_nix_develop")
@@ -947,34 +1184,462 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("AmbientCapabilities=CAP_CHOWN")
             && script.contains("/etc/sudoers.d/ah-enroll-local-ah")
             && script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-            && script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES")
+            && script.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES")
             && script.contains("ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"),
         "Linux VM bootstrap must repair stale Layer-2 systemd units to use the host-built ah binary and keep the sudo drop-privs bridge authorized and usable"
     );
-    let early_agentfs_repair = script
-        .find("ah_linux_vm_install_agentfs_daemon_systemd_override no-build")
-        .expect("Linux VM bootstrap must repair agentfs-daemon before expensive nix warmup");
+    let early_agentharborfs_repair = script
+        .find("ah_linux_vm_install_agentharborfs_daemon_systemd_override no-build")
+        .expect("Linux VM bootstrap must repair agentharborfs-daemon before expensive nix warmup");
     let warm_nix_develop = script
         .find("    ah_project_warm_nix_develop \"$PROJECT_ROOT\"")
         .expect("Linux VM bootstrap must warm the configured nix devshell");
-    let fallback_agentfs_repair = script
-        .rfind("    ah_linux_vm_install_agentfs_daemon_systemd_override\n")
+    let fallback_agentharborfs_repair = script
+        .rfind("    ah_linux_vm_install_agentharborfs_daemon_systemd_override\n")
         .expect(
-            "Linux VM bootstrap must keep the build-capable agentfs-daemon repair after nix warmup",
+            "Linux VM bootstrap must keep the build-capable agentharborfs-daemon repair after nix warmup",
         );
     assert!(
-        early_agentfs_repair < warm_nix_develop,
-        "Linux VM bootstrap must repair stale agentfs-daemon.service before nix develop warmup so the service does not crash-loop during slow image materialization"
+        early_agentharborfs_repair < warm_nix_develop,
+        "Linux VM bootstrap must repair stale agentharborfs-daemon.service before nix develop warmup so the service does not crash-loop during slow image materialization"
     );
     assert!(
-        warm_nix_develop < fallback_agentfs_repair,
-        "Linux VM bootstrap must keep a build-capable agentfs-daemon repair after nix develop warmup when no host binary was injected"
+        warm_nix_develop < fallback_agentharborfs_repair,
+        "Linux VM bootstrap must keep a build-capable agentharborfs-daemon repair after nix develop warmup when no host binary was injected"
     );
     assert!(
-        !script.contains("/etc/systemd/system/agentfs-daemon.service.d"),
-        "agentfs-daemon repair must use the writable systemd override-root fallback; \
+        !script.contains("/etc/systemd/system/agentharborfs-daemon.service.d"),
+        "agentharborfs-daemon repair must use the writable systemd override-root fallback; \
          /etc/systemd/system is read-only in the Linux VM image-build stage"
     );
+}
+
+const HOST_FILE_PROBE_SCENARIO_ENV: &str = "AH_VM_RECIPE_HOST_FILE_PROBE_SCENARIO";
+const HOST_FILE_PROBE_ROOT_ENV: &str = "AH_VM_RECIPE_HOST_FILE_PROBE_ROOT";
+const HOST_FILE_TARGET_SOURCE: &str = "${CARGO_TARGET_DIR:-target}/debug/ah";
+
+#[test]
+fn production_host_file_carriers_follow_cargo_target_dir() {
+    if let Some(scenario) = std::env::var_os(HOST_FILE_PROBE_SCENARIO_ENV) {
+        let scenario = scenario.to_string_lossy();
+        run_host_file_resolution_probe(&scenario)
+            .unwrap_or_else(|error| panic!("host-file probe {scenario} failed: {error:#}"));
+        return;
+    }
+
+    run_logged_dependency_recipe_test("production-host-file-target-selection", |log| {
+        assert_production_host_file_source_contract(log)?;
+
+        let temp = tempfile::tempdir()?;
+        let current_test = std::env::current_exe()?;
+        for scenario in ["external", "fallback", "empty", "errors"] {
+            let scenario_root = temp.path().join(scenario);
+            let mut command = Command::new(&current_test);
+            command
+                .args([
+                    "--exact",
+                    "production_host_file_carriers_follow_cargo_target_dir",
+                    "--nocapture",
+                ])
+                .env(HOST_FILE_PROBE_SCENARIO_ENV, scenario)
+                .env(HOST_FILE_PROBE_ROOT_ENV, &scenario_root)
+                .env_remove("AH_VM_RECIPE_TEST_UNSET");
+            if scenario == "external" {
+                command.env("CARGO_TARGET_DIR", scenario_root.join("external-target"));
+            } else if scenario == "empty" {
+                command.env("CARGO_TARGET_DIR", "");
+            } else {
+                command.env_remove("CARGO_TARGET_DIR");
+            }
+            let output = command.output()?;
+            writeln!(
+                log,
+                "scenario={scenario}\nstatus={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{scenario} host-file probe failed with {}",
+                output.status
+            );
+        }
+        Ok(())
+    });
+}
+
+fn assert_production_host_file_source_contract(log: &mut Vec<u8>) -> anyhow::Result<()> {
+    let repo = repo_root();
+    for (relative, expected) in [
+        (
+            ".ah/vm-recipe-linux.toml",
+            vec![
+                (
+                    "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                ),
+                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+                (
+                    "${CARGO_TARGET_DIR:-target}/debug/agentharborfs-daemon",
+                    "/tmp/ah-vm-build/host-agentharborfs-daemon",
+                ),
+            ],
+        ),
+        (
+            ".ah/devcontainer-recipe.toml",
+            vec![
+                (
+                    "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                ),
+                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+            ],
+        ),
+        (
+            ".ah/devcontainer-recipe-ubuntu.toml",
+            vec![
+                (
+                    "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                    "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh",
+                ),
+                (HOST_FILE_TARGET_SOURCE, "/tmp/ah-vm-build/host-ah"),
+            ],
+        ),
+    ] {
+        let text = fs::read_to_string(repo.join(relative))?;
+        let recipe = Recipe::from_str(&text)?;
+        let actual = recipe
+            .execution_stages()
+            .into_iter()
+            .flat_map(|stage| &stage.host_files)
+            .map(|host_file| (host_file.source.as_str(), host_file.dest.as_str()))
+            .collect::<Vec<_>>();
+        writeln!(log, "recipe={relative} host_files={actual:?}")?;
+        anyhow::ensure!(
+            actual == expected,
+            "{relative} host carriers must exactly match the project helper and target-dir fallback contract"
+        );
+    }
+    Ok(())
+}
+
+fn run_host_file_resolution_probe(scenario: &str) -> anyhow::Result<()> {
+    let root = PathBuf::from(
+        std::env::var_os(HOST_FILE_PROBE_ROOT_ENV)
+            .ok_or_else(|| anyhow::anyhow!("{HOST_FILE_PROBE_ROOT_ENV} is missing"))?,
+    );
+    fs::create_dir_all(&root)?;
+    match scenario {
+        "external" | "fallback" | "empty" => run_host_file_selection_probe(&root, scenario),
+        "errors" => run_host_file_error_probe(&root),
+        other => anyhow::bail!("unknown host-file probe scenario {other:?}"),
+    }
+}
+
+fn run_host_file_selection_probe(root: &Path, scenario: &str) -> anyhow::Result<()> {
+    let external_target = root.join("external-target");
+    let fallback_target = root.join("target");
+    fs::create_dir_all(external_target.join("debug"))?;
+    fs::create_dir_all(fallback_target.join("debug"))?;
+    fs::write(external_target.join("debug/ah"), b"external-carrier-v1\n")?;
+    fs::write(fallback_target.join("debug/ah"), b"fallback-carrier-v1\n")?;
+    fs::write(root.join("stage.sh"), b"#!/bin/sh\nexit 0\n")?;
+
+    let (selected, unselected, expected_bytes) = if scenario == "external" {
+        (
+            external_target.join("debug/ah"),
+            fallback_target.join("debug/ah"),
+            b"external-carrier-v1\n".as_slice(),
+        )
+    } else {
+        (
+            fallback_target.join("debug/ah"),
+            external_target.join("debug/ah"),
+            b"fallback-carrier-v1\n".as_slice(),
+        )
+    };
+
+    let vm_toml = host_file_probe_recipe("vm", HOST_FILE_TARGET_SOURCE, false);
+    let vm_recipe = Recipe::from_str(&vm_toml)?;
+    let initial_key = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+
+    let mock = Arc::new(MockOrchestrator::new());
+    let work_dir = tempfile::tempdir_in(root)?;
+    RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).build(
+        &vm_recipe,
+        vm_toml.as_bytes(),
+        root.to_path_buf(),
+        BuildOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+        "sha256:test-ah",
+    )?;
+    let copied = mock
+        .copied_host_files()
+        .into_iter()
+        .find(|(_, guest)| guest == "/tmp/host-file-probe-ah")
+        .ok_or_else(|| anyhow::anyhow!("VM driver did not materialize the host carrier"))?;
+    anyhow::ensure!(
+        copied.0 == selected,
+        "VM selected {}, expected {}",
+        copied.0.display(),
+        selected.display()
+    );
+
+    let docker_toml = host_file_probe_recipe("devcontainer", HOST_FILE_TARGET_SOURCE, false);
+    let docker_recipe = Recipe::from_str(&docker_toml)?;
+    let context = tempfile::tempdir_in(root)?;
+    let outcome = build_devcontainer_image(
+        &docker_recipe,
+        root,
+        "host-file-probe:latest",
+        &DockerBuildOptions {
+            build_context_dir: Some(context.path().to_path_buf()),
+            render_only: true,
+            ..Default::default()
+        },
+    )?;
+    let materialized = context.path().join("_ah_host_files/bootstrap/0/ah");
+    anyhow::ensure!(
+        fs::read(&materialized)? == expected_bytes,
+        "Docker materialized bytes from the wrong target directory"
+    );
+    anyhow::ensure!(
+        outcome.dockerfile.contains("_ah_host_files/bootstrap/0/ah"),
+        "Dockerfile omitted the selected carrier"
+    );
+
+    fs::write(&unselected, b"unselected-carrier-mutated\n")?;
+    let after_unselected = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+    anyhow::ensure!(
+        initial_key == after_unselected,
+        "cache key hashed the unselected fallback branch"
+    );
+    fs::write(&selected, b"selected-carrier-mutated\n")?;
+    let after_selected = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+    anyhow::ensure!(
+        initial_key != after_selected,
+        "cache key did not hash the carrier consumed by materialization"
+    );
+
+    writeln!(
+        std::io::stdout().lock(),
+        "scenario={scenario} selected={} vm_copy={} docker_bytes={} cache_tracks_selected=true",
+        selected.display(),
+        copied.0.display(),
+        expected_bytes.len()
+    )?;
+    Ok(())
+}
+
+fn run_host_file_error_probe(root: &Path) -> anyhow::Result<()> {
+    fs::write(root.join("stage.sh"), b"#!/bin/sh\nexit 0\n")?;
+    fs::create_dir(root.join("directory-carrier"))?;
+    fs::write(root.join("unreadable-carrier"), b"must not be consumed\n")?;
+    fs::set_permissions(
+        root.join("unreadable-carrier"),
+        fs::Permissions::from_mode(0o000),
+    )?;
+    for (label, source, optional) in [
+        ("malformed-empty", "${}", true),
+        ("malformed-unclosed", "${CARGO_TARGET_DIR", true),
+        (
+            "malformed-shell-default",
+            "${CARGO_TARGET_DIR-target}/debug/ah",
+            true,
+        ),
+        ("malformed-empty-fallback", "${CARGO_TARGET_DIR:-}", true),
+        (
+            "malformed-expanding-fallback",
+            "${CARGO_TARGET_DIR:-$HOME}/debug/ah",
+            true,
+        ),
+        (
+            "malformed-nested-fallback",
+            "${CARGO_TARGET_DIR:-${HOME}}/debug/ah",
+            true,
+        ),
+        ("malformed-named-home", "~another-user/debug/ah", true),
+        (
+            "unresolved-required",
+            "${AH_VM_RECIPE_TEST_UNSET}/debug/ah",
+            false,
+        ),
+        (
+            "missing-required-fallback",
+            "${AH_VM_RECIPE_TEST_UNSET:-missing-target}/debug/ah",
+            false,
+        ),
+        ("optional-directory", "directory-carrier", true),
+        ("optional-unreadable", "unreadable-carrier", true),
+    ] {
+        assert_host_file_probe_fails_all_paths(root, label, source, optional)?;
+    }
+
+    for (label, source) in [
+        ("optional-unresolved", "${AH_VM_RECIPE_TEST_UNSET}/debug/ah"),
+        (
+            "optional-missing-fallback",
+            "${AH_VM_RECIPE_TEST_UNSET:-missing-target}/debug/ah",
+        ),
+    ] {
+        let vm_toml = host_file_probe_recipe("vm", source, true);
+        let vm_recipe = Recipe::from_str(&vm_toml)?;
+        host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")?;
+        let mock = Arc::new(MockOrchestrator::new());
+        RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir_in(root)?.path().to_path_buf(),
+        )
+        .build(
+            &vm_recipe,
+            vm_toml.as_bytes(),
+            root.to_path_buf(),
+            BuildOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            "sha256:test-ah",
+        )?;
+        anyhow::ensure!(
+            !mock
+                .copied_host_files()
+                .iter()
+                .any(|(_, guest)| guest == "/tmp/host-file-probe-ah"),
+            "{label}: VM copied an absent optional carrier"
+        );
+
+        let docker_toml = host_file_probe_recipe("devcontainer", source, true);
+        let docker_recipe = Recipe::from_str(&docker_toml)?;
+        let context = tempfile::tempdir_in(root)?;
+        let outcome = build_devcontainer_image(
+            &docker_recipe,
+            root,
+            "host-file-probe:latest",
+            &DockerBuildOptions {
+                build_context_dir: Some(context.path().to_path_buf()),
+                render_only: true,
+                ..Default::default()
+            },
+        )?;
+        anyhow::ensure!(
+            !outcome.dockerfile.contains("host-file-probe-ah"),
+            "{label}: Dockerfile referenced an absent optional carrier"
+        );
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "scenario=errors malformed_and_required_rejected=true optional_absence_skipped=true"
+    )?;
+    Ok(())
+}
+
+fn assert_host_file_probe_fails_all_paths(
+    root: &Path,
+    label: &str,
+    source: &str,
+    optional: bool,
+) -> anyhow::Result<()> {
+    let vm_toml = host_file_probe_recipe("vm", source, optional);
+    let vm_recipe = Recipe::from_str(&vm_toml)?;
+    let cache_error = host_file_probe_cache_key(&vm_recipe, &vm_toml, root, "qemu")
+        .expect_err("cache identity must reject an invalid required/malformed host source");
+
+    let mock = Arc::new(MockOrchestrator::new());
+    let driver_error = RecipeDriver::new(mock, tempfile::tempdir_in(root)?.path().to_path_buf())
+        .build(
+            &vm_recipe,
+            vm_toml.as_bytes(),
+            root.to_path_buf(),
+            BuildOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            "sha256:test-ah",
+        )
+        .expect_err("VM driver must reject an invalid required/malformed host source");
+
+    let docker_toml = host_file_probe_recipe("devcontainer", source, optional);
+    let docker_recipe = Recipe::from_str(&docker_toml)?;
+    let docker_error = build_devcontainer_image(
+        &docker_recipe,
+        root,
+        "host-file-probe:latest",
+        &DockerBuildOptions {
+            build_context_dir: Some(tempfile::tempdir_in(root)?.path().to_path_buf()),
+            render_only: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("Docker lowering must reject an invalid required/malformed host source");
+
+    for (surface, error) in [
+        ("cache", format!("{cache_error:#}")),
+        ("vm", format!("{driver_error:#}")),
+        ("docker", format!("{docker_error:#}")),
+    ] {
+        anyhow::ensure!(
+            error.contains("stage 'bootstrap'") && error.contains(source),
+            "{label}: {surface} error lacks stage/source context: {error}"
+        );
+    }
+    Ok(())
+}
+
+fn host_file_probe_recipe(kind: &str, source: &str, optional: bool) -> String {
+    format!(
+        r#"
+[recipe]
+name = "host-file-probe"
+description = "host file path resolution probe"
+output_image_pattern = "host-file-probe"
+
+[base]
+kind = "{kind}"
+image = "host-file-probe-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "stage.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "{source}"
+dest = "/tmp/host-file-probe-ah"
+mode = "0755"
+optional = {optional}
+
+[output]
+tags = ["latest"]
+"#
+    )
+}
+
+fn host_file_probe_cache_key(
+    recipe: &Recipe,
+    recipe_toml: &str,
+    root: &Path,
+    backend: &str,
+) -> anyhow::Result<String> {
+    let context = ExprContext {
+        platform: "linux".to_string(),
+        family: "linux-nixos-24.11".to_string(),
+        arch: "x86_64".to_string(),
+        backend: backend.to_string(),
+    };
+    compute_cache_key(&CacheInputs {
+        recipe,
+        recipe_toml_bytes: recipe_toml.as_bytes(),
+        base_image_digest: "sha256:test-base",
+        recipe_root: root,
+        ah_self_digest: "sha256:test-ah",
+        arch: "x86_64",
+        backend,
+        expr_context: &context,
+    })
 }
 
 #[test]
@@ -992,7 +1657,7 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             let recipe_text = fs::read_to_string(&path)?;
             let recipe = Recipe::from_str(&recipe_text)?;
             let warmup = recipe
-                .stages
+                .layer3_stages()
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("{relative} has no dependency warmup stage"))?;
             anyhow::ensure!(
@@ -1004,8 +1669,22 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
                 "{relative} must keep host-file carriers out of the warmup boundary"
             );
             anyhow::ensure!(
-                recipe.stages[1..].iter().any(|stage| {
-                    stage.host_files.iter().any(|file| file.source == "target/debug/ah")
+                recipe.layer3_stages().len() == 1,
+                "{relative} must publish a dependency-only Layer-3 artifact"
+            );
+            anyhow::ensure!(
+                recipe
+                    .layer4_stages()
+                    .first()
+                    .is_some_and(|stage| { stage.name == "agent-harbor-starting-point" }),
+                "{relative} must materialize the bounded checkout first in Layer 4"
+            );
+            anyhow::ensure!(
+                recipe.layer4_stages().iter().any(|stage| {
+                    stage
+                        .host_files
+                        .iter()
+                        .any(|file| file.source == "${CARGO_TARGET_DIR:-target}/debug/ah")
                 }),
                 "{relative} must keep target/debug/ah post-warmup"
             );
@@ -1017,19 +1696,22 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             recipes.push((relative, recipe));
         }
 
-        let reference_inputs = &recipes[0].1.stages[0].cache_key_inputs;
+        let reference_inputs = &recipes[0].1.layer3_stages()[0].cache_key_inputs;
         for (relative, recipe) in &recipes[1..] {
             anyhow::ensure!(
-                &recipe.stages[0].cache_key_inputs == reference_inputs,
+                &recipe.layer3_stages()[0].cache_key_inputs == reference_inputs,
                 "{relative} must declare the same dependency realization surface as {}",
                 recipes[0].0
             );
         }
 
-        // Use the exact traversal used by production materialization. Pattern
-        // matching against an already enumerated path set differs for `**`
-        // and separators and can produce a false-positive declaration test.
-        let expanded_inputs = expand_dependency_input_globs(&repo, reference_inputs, log)?;
+        // Limit completeness checks to version-controlled inputs. Production
+        // materialization applies the same glob semantics to the checkout;
+        // the dedicated regression below exercises that implementation.
+        // Rewalking untracked build trees here makes this index-level check
+        // depend on local target/cache sizes and exceed the suite timeout.
+        let tracked = tracked_paths(&repo, "", log)?;
+        let expanded_inputs = expand_dependency_input_globs(reference_inputs, &tracked, log)?;
         let is_covered = |path: &Path| expanded_inputs.contains(path);
 
         for path in [
@@ -1054,9 +1736,12 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
         // nix/**/* owns in-tree Nix modules. Anything that a tracked Nix
         // expression reaches outside nix/ must have a separately declared
         // input, otherwise the compact context cannot evaluate the CI shell.
-        for nix_file in tracked_files_with_extension(&repo, "nix", "nix", log)? {
-            let text = fs::read_to_string(repo.join(&nix_file))?;
-            for external in nix_external_nix_paths(&repo, &nix_file, &text) {
+        for nix_file in tracked.iter().filter(|path| {
+            path.starts_with("nix")
+                && path.extension().and_then(|value| value.to_str()) == Some("nix")
+        }) {
+            let text = fs::read_to_string(repo.join(nix_file))?;
+            for external in nix_external_nix_paths(&repo, nix_file, &text) {
                 writeln!(
                     log,
                     "nix_external={} referenced_by={}",
@@ -1072,9 +1757,12 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
             }
         }
 
-        for manifest in tracked_files(&repo, "", "Cargo.toml", log)? {
+        for manifest in tracked
+            .iter()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("Cargo.toml"))
+        {
             anyhow::ensure!(
-                is_covered(&manifest),
+                is_covered(manifest),
                 "Cargo dependency fetch requires tracked manifest {} in the bounded context",
                 manifest.display()
             );
@@ -1105,19 +1793,935 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
 }
 
 #[test]
+fn dependency_warmup_recipes_materialize_executable_workspace_compiler_wrapper() {
+    run_logged_dependency_recipe_test(
+        "dependency-warmup-executable-workspace-compiler-wrapper",
+        |log| {
+            let repo = repo_root();
+            let warmup_script = "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh";
+            let wrapper_relative = Path::new("scripts/rustc-workspace-wrapper.sh");
+            let wrapper_source = repo.join(wrapper_relative);
+            let expected_contents = fs::read(&wrapper_source)?;
+            let source_metadata = fs::symlink_metadata(&wrapper_source)?;
+            anyhow::ensure!(
+                source_metadata.file_type().is_file()
+                    && source_metadata.permissions().mode() & 0o111 != 0,
+                "tracked workspace compiler wrapper must be a regular executable"
+            );
+
+            let expected_recipes = BTreeSet::from([
+                PathBuf::from(".ah/devcontainer-recipe.toml"),
+                PathBuf::from(".ah/devcontainer-recipe-ubuntu.toml"),
+                PathBuf::from(".ah/vm-recipe-linux.toml"),
+            ]);
+            let mut affected_recipes = BTreeSet::new();
+            let mut recipes = Vec::new();
+            let contexts = tempfile::tempdir()?;
+
+            let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            recipe_paths.sort();
+            for recipe_path in recipe_paths {
+                if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+                {
+                    continue;
+                }
+                let recipe_text = fs::read_to_string(&recipe_path)?;
+                let recipe = Recipe::from_str(&recipe_text)?;
+                if !recipe.layer3_stages().iter().any(|stage| stage.script == warmup_script) {
+                    continue;
+                }
+
+                let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+                affected_recipes.insert(relative_recipe.clone());
+                recipes.push((relative_recipe, recipe_text, recipe));
+            }
+
+            anyhow::ensure!(
+                affected_recipes == expected_recipes,
+                "Agent Harbor dependency-warmup recipe set changed: expected {expected_recipes:?}, found {affected_recipes:?}"
+            );
+
+            // The live Nix test below materializes the complete production
+            // workspace and evaluates the CI shell. This regression instead
+            // feeds every production recipe through the same Git capture and
+            // materialization implementation using a bounded repository with
+            // one tracked match for each declared input. That preserves the
+            // production contract while avoiding three redundant captures of
+            // the multi-gigabyte checkout in the default workspace suite.
+            let fixture = tempfile::tempdir()?;
+            materialization_fixture_from_recipes(
+                fixture.path(),
+                &recipes,
+                wrapper_relative,
+                &expected_contents,
+                log,
+            )?;
+
+            for (relative_recipe, recipe_text, recipe) in recipes {
+                let context_name = relative_recipe
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| anyhow::anyhow!("recipe path has no UTF-8 stem"))?;
+                let context = contexts.path().join(context_name);
+                materialize_layer3_dependency_context(&recipe, fixture.path(), &context)?;
+
+                let materialized_wrapper = context.join(wrapper_relative);
+                let materialized_metadata = fs::symlink_metadata(&materialized_wrapper)?;
+                anyhow::ensure!(
+                    materialized_metadata.file_type().is_file(),
+                    "{} materialized the workspace compiler wrapper as a non-file",
+                    relative_recipe.display()
+                );
+                anyhow::ensure!(
+                    materialized_metadata.permissions().mode() & 0o111 != 0,
+                    "{} omitted executable mode from the materialized workspace compiler wrapper",
+                    relative_recipe.display()
+                );
+                anyhow::ensure!(
+                    fs::read(&materialized_wrapper)? == expected_contents,
+                    "{} did not materialize the tracked workspace compiler wrapper contents",
+                    relative_recipe.display()
+                );
+
+                let manifest: serde_json::Value = serde_json::from_slice(&fs::read(
+                    context.join(".ah-layer3-dependency-context.json"),
+                )?)?;
+                let wrapper_entry = manifest["entries"]
+                    .as_array()
+                    .and_then(|entries| {
+                        entries.iter().find(|entry| {
+                            entry["path"].as_str() == Some("scripts/rustc-workspace-wrapper.sh")
+                        })
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{} dependency manifest omitted the workspace compiler wrapper",
+                            relative_recipe.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    wrapper_entry["kind"].as_str() == Some("file")
+                        && wrapper_entry["git_mode"].as_str() == Some("100755"),
+                    "{} dependency manifest did not preserve the wrapper's executable file contract: {wrapper_entry}",
+                    relative_recipe.display()
+                );
+
+                let backend = match recipe.base.kind {
+                    BaseKind::Devcontainer => "docker",
+                    BaseKind::Vm => "qemu",
+                };
+                let expr_context = ExprContext {
+                    platform: "linux".to_string(),
+                    family: recipe.base.family.clone(),
+                    arch: "x86_64".to_string(),
+                    backend: backend.to_string(),
+                };
+                let cache_inputs = CacheInputs {
+                    recipe: &recipe,
+                    recipe_toml_bytes: recipe_text.as_bytes(),
+                    base_image_digest: "sha256:test-base",
+                    recipe_root: &context,
+                    ah_self_digest: "sha256:test-ah",
+                    arch: "x86_64",
+                    backend,
+                    expr_context: &expr_context,
+                };
+                let original_project_key = compute_layer3_project_input_key(&cache_inputs)?;
+                let mut changed_contents = expected_contents.clone();
+                changed_contents.extend_from_slice(b"\n# cache-key-regression-probe\n");
+                fs::write(&materialized_wrapper, changed_contents)?;
+                let changed_project_key = compute_layer3_project_input_key(&cache_inputs)?;
+                anyhow::ensure!(
+                    changed_project_key != original_project_key,
+                    "{} Layer-3 project key ignored workspace compiler wrapper contents",
+                    relative_recipe.display()
+                );
+                writeln!(
+                    log,
+                    "recipe={} wrapper_bytes={} wrapper_mode={:o} original_key={} changed_key={}",
+                    relative_recipe.display(),
+                    expected_contents.len(),
+                    materialized_metadata.permissions().mode() & 0o777,
+                    original_project_key,
+                    changed_project_key
+                )?;
+            }
+
+            Ok(())
+        },
+    );
+}
+
+fn materialization_fixture_from_recipes(
+    root: &Path,
+    recipes: &[(PathBuf, String, Recipe)],
+    wrapper_relative: &Path,
+    wrapper_contents: &[u8],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let mut files = BTreeMap::<PathBuf, Vec<u8>>::new();
+    let mut executables = BTreeSet::new();
+    for (_, _, recipe) in recipes {
+        for stage in recipe.execution_stages() {
+            for pattern in &stage.cache_key_inputs {
+                let path = dependency_fixture_path(pattern)?;
+                files.entry(path).or_insert_with(|| b"fixture\n".to_vec());
+            }
+            for script in [
+                Some(stage.script.as_str()),
+                stage.idempotence.check.as_ref().map(|action| action.script.as_str()),
+                stage.idempotence.repair.as_ref().map(|action| action.script.as_str()),
+                stage.idempotence.verify.as_ref().map(|action| action.script.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let path = PathBuf::from(script);
+                files.entry(path.clone()).or_insert_with(|| b"#!/bin/sh\nexit 0\n".to_vec());
+                executables.insert(path);
+            }
+        }
+    }
+    files.insert(wrapper_relative.to_path_buf(), wrapper_contents.to_vec());
+    executables.insert(wrapper_relative.to_path_buf());
+
+    for (relative, contents) in &files {
+        let path = root.join(relative);
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("dependency fixture file has no parent"))?;
+        fs::create_dir_all(parent)?;
+        fs::write(&path, contents)?;
+        if executables.contains(relative) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    run_dependency_fixture_git(root, &["init"], log)?;
+    run_dependency_fixture_git(root, &["add", "--all"], log)?;
+    run_dependency_fixture_git(
+        root,
+        &[
+            "-c",
+            "user.name=Agent Harbor Tests",
+            "-c",
+            "user.email=tests@agent-harbor.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "dependency materialization fixture",
+        ],
+        log,
+    )?;
+    writeln!(log, "fixture_tracked_files={}", files.len())?;
+    Ok(())
+}
+
+fn dependency_fixture_path(pattern: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !pattern.contains(['?', '[', ']']),
+        "dependency fixture does not support pattern {pattern:?}"
+    );
+    let path = PathBuf::from(pattern.replace("**", "fixture").replace('*', "fixture"));
+    let glob = glob::Pattern::new(pattern)?;
+    anyhow::ensure!(
+        glob.matches_path(&path),
+        "generated dependency fixture path {} does not match {pattern:?}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn run_dependency_fixture_git(
+    root: &Path,
+    arguments: &[&str],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let output = Command::new("git").arg("-C").arg(root).args(arguments).output()?;
+    writeln!(
+        log,
+        "git {:?} status={} stdout={} stderr={}",
+        arguments,
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    anyhow::ensure!(output.status.success(), "git {arguments:?} failed");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn dependency_fixture_git_bytes(
+    root: &Path,
+    arguments: &[&str],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<Vec<u8>> {
+    let output = Command::new("git").arg("-C").arg(root).args(arguments).output()?;
+    writeln!(
+        log,
+        "git {:?} status={} stdout_bytes={} stderr={}",
+        arguments,
+        output.status,
+        output.stdout.len(),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    anyhow::ensure!(output.status.success(), "git {arguments:?} failed");
+    Ok(output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn executable_on_path(name: &str) -> anyhow::Result<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| anyhow::anyhow!("required executable {name:?} is not available on PATH"))
+}
+
+#[cfg(target_os = "linux")]
+fn configure_spoofed_boundary_functions(command: &mut Command) {
+    for name in [
+        "ah",
+        "cat",
+        "cd",
+        "chmod",
+        "cmp",
+        "command",
+        "findmnt",
+        "git",
+        "id",
+        "install",
+        "mktemp",
+        "mv",
+        "printf",
+        "pwd",
+        "read",
+        "return",
+        "rm",
+        "sha256sum",
+        "stat",
+    ] {
+        command.env(
+            format!("BASH_FUNC_{name}%%"),
+            format!("() {{ echo {name} >>\"${{AH_TEST_SPOOF_LOG:?}}\"; }}"),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_spoofed_boundary_functions_are_imported(log: &mut Vec<u8>) -> anyhow::Result<()> {
+    const SPOOFED: [&str; 19] = [
+        "ah",
+        "cat",
+        "cd",
+        "chmod",
+        "cmp",
+        "command",
+        "findmnt",
+        "git",
+        "id",
+        "install",
+        "mktemp",
+        "mv",
+        "printf",
+        "pwd",
+        "read",
+        "return",
+        "rm",
+        "sha256sum",
+        "stat",
+    ];
+    let mut probe = Command::new("bash");
+    probe.args([
+        "--noprofile",
+        "--norc",
+        "-c",
+        "declare -F ah cat cd chmod cmp command findmnt git id install mktemp mv printf pwd read return rm sha256sum stat",
+    ]);
+    configure_spoofed_boundary_functions(&mut probe);
+    probe.env("AH_TEST_SPOOF_LOG", "/dev/null");
+    let output = probe.output()?;
+    writeln!(
+        log,
+        "spoof-probe status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    anyhow::ensure!(output.status.success(), "exported-function probe failed");
+    let stdout = String::from_utf8(output.stdout)?;
+    for name in SPOOFED {
+        anyhow::ensure!(
+            stdout.lines().any(|line| line == name),
+            "Bash did not import the hostile {name} fixture function: {stdout:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn provider_boundary_function_sanitizers_stay_synchronized() {
+    run_logged_dependency_recipe_test("provider-boundary-function-sanitizers", |log| {
+        let stage_root = repo_root().join("scripts/dev-vm/stages");
+        let mut reference: Option<String> = None;
+        for script_name in [
+            "agent-harbor-stage-state.sh",
+            "agent-harbor-linux-vm-bootstrap.sh",
+            "agent-harbor-devcontainer-bootstrap.sh",
+        ] {
+            let script = fs::read_to_string(stage_root.join(script_name))?;
+            anyhow::ensure!(
+                script.starts_with("#!/usr/bin/env -S bash -p\n"),
+                "{script_name} must enter privileged Bash through its production shebang"
+            );
+            let start = script
+                .find("# Keep this bootstrap byte-for-byte synchronized")
+                .ok_or_else(|| anyhow::anyhow!("{script_name} lost the sanitizer rationale"))?;
+            let terminator = "ah_provider_sanitize_exported_functions \"$@\" || exit 1\n";
+            let end = script[start..]
+                .find(terminator)
+                .map(|offset| start + offset + terminator.len())
+                .ok_or_else(|| anyhow::anyhow!("{script_name} lost the sanitizer invocation"))?;
+            let sanitizer = &script[start..end];
+            writeln!(
+                log,
+                "script={script_name} sanitizer_bytes={}",
+                sanitizer.len()
+            )?;
+            if let Some(reference) = &reference {
+                anyhow::ensure!(
+                    sanitizer == reference.as_str(),
+                    "{script_name} provider-boundary sanitizer diverged from its peers"
+                );
+            } else {
+                reference = Some(sanitizer.to_string());
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Run a production Linux guest stage in a private mount namespace whose
+/// checkout lives on the namespace's root filesystem. Host test temporary
+/// directories are normally mounts themselves, so running there would not
+/// exercise the accepted guest-root case.
+#[cfg(target_os = "linux")]
+fn run_bootstrap_in_guest_root(
+    bootstrap: &Path,
+    guest_home_fixture: &Path,
+    results: &Path,
+    source_root: &str,
+    project_root: &str,
+) -> anyhow::Result<std::process::Output> {
+    run_bootstrap_in_guest_root_with_overrides(
+        bootstrap,
+        guest_home_fixture,
+        results,
+        source_root,
+        project_root,
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_bootstrap_in_guest_root_with_overrides(
+    bootstrap: &Path,
+    guest_home_fixture: &Path,
+    results: &Path,
+    source_root: &str,
+    project_root: &str,
+    boundary_overrides: &[(&str, &Path)],
+) -> anyhow::Result<std::process::Output> {
+    let bwrap = executable_on_path("bwrap")?;
+    let bash = executable_on_path("bash")?.canonicalize()?;
+    let mut command = Command::new(bwrap);
+    configure_spoofed_boundary_functions(&mut command);
+    command.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        "/nix",
+        "/nix",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dir",
+        "/tmp",
+        "--dir",
+        "/home",
+        "--dir",
+        "/home/agent",
+        "--dir",
+        "/provider",
+        "--dir",
+        "/results",
+        "--dir",
+        "/usr",
+        "--dir",
+        "/usr/local",
+        "--dir",
+        "/usr/local/bin",
+    ]);
+    for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
+        if system_root == "/usr" && !boundary_overrides.is_empty() {
+            continue;
+        }
+        if Path::new(system_root).exists() {
+            command.args(["--ro-bind", system_root, system_root]);
+        }
+    }
+    for (name, executable) in boundary_overrides {
+        command.arg("--ro-bind").arg(executable).arg(format!("/usr/local/bin/{name}"));
+    }
+    command
+        .arg("--ro-bind")
+        .arg(guest_home_fixture)
+        .arg("/fixture")
+        .arg("--ro-bind")
+        .arg(bootstrap)
+        .arg("/provider/bootstrap.sh")
+        .arg("--bind")
+        .arg(results)
+        .arg("/results")
+        .arg(&bash)
+        .args([
+            "-c",
+            "cp -R /fixture/. /home/agent/; \"$1\" -p /provider/bootstrap.sh; status=$?; if test -x /home/agent/capture-state.sh; then \"$1\" -p /home/agent/capture-state.sh; fi; exit \"$status\"",
+            "--",
+        ])
+        .arg(&bash)
+        .env("HOME", "/home/agent")
+        .env("AH_PROJECT_SOURCE_ROOT", source_root)
+        .env("AH_PROJECT_BUILD_ROOT", project_root)
+        .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+        .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+        .env("AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT", "0")
+        .env("AH_BASE_FLAVOR", "ubuntu")
+        .env("AH_TEST_CALL_LOG", "/results/calls.log")
+        .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
+        .env("BASH_ENV", "/home/agent/hostile-bash-env")
+        .env("AH_HOST_AH_BINARY", "/home/agent/missing-host-ah")
+        .env("CARGO_TARGET_DIR", "/home/agent/empty-target")
+        .output()
+        .map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn run_bootstrap_beneath_non_root_mount(
+    bootstrap: &Path,
+    guest_home_fixture: &Path,
+    results: &Path,
+    mount_kind: &str,
+) -> anyhow::Result<std::process::Output> {
+    let bwrap = executable_on_path("bwrap")?;
+    let bash = executable_on_path("bash")?.canonicalize()?;
+    let mut command = Command::new(bwrap);
+    configure_spoofed_boundary_functions(&mut command);
+    command.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        "/nix",
+        "/nix",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dir",
+        "/tmp",
+        "--dir",
+        "/mnt",
+        "--dir",
+        "/provider",
+        "--dir",
+        "/results",
+    ]);
+    for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
+        if Path::new(system_root).exists() {
+            command.args(["--ro-bind", system_root, system_root]);
+        }
+    }
+    let setup = match mount_kind {
+        "bind" => {
+            command.arg("--bind").arg(guest_home_fixture).arg("/mnt/host-share");
+            "exec \"$1\" -p /provider/bootstrap.sh"
+        }
+        "tmpfs" => {
+            command
+                .args(["--tmpfs", "/mnt/guest-volume", "--ro-bind"])
+                .arg(guest_home_fixture)
+                .arg("/fixture");
+            "cp -R /fixture/. /mnt/guest-volume/ && exec \"$1\" -p /provider/bootstrap.sh"
+        }
+        _ => anyhow::bail!("unknown mount fixture kind {mount_kind:?}"),
+    };
+    let project_root = match mount_kind {
+        "bind" => "/mnt/host-share/project",
+        "tmpfs" => "/mnt/guest-volume/project",
+        _ => unreachable!(),
+    };
+    command
+        .arg("--ro-bind")
+        .arg(bootstrap)
+        .arg("/provider/bootstrap.sh")
+        .arg("--bind")
+        .arg(results)
+        .arg("/results")
+        .arg(&bash)
+        .args(["-c", setup, "--"])
+        .arg(&bash)
+        .env("HOME", "/tmp/home")
+        .env("AH_PROJECT_SOURCE_ROOT", project_root)
+        .env("AH_PROJECT_BUILD_ROOT", project_root)
+        .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+        .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+        .env("AH_BASE_FLAVOR", "ubuntu")
+        .env("AH_TEST_CALL_LOG", "/results/calls.log")
+        .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
+        .output()
+        .map_err(Into::into)
+}
+
+/// Exercise a bind mount whose source and target share a device ID. GNU
+/// `stat -c %m` reports only the containing filesystem in this layout, so this
+/// fixture proves the finalizer consults the kernel mount table instead.
+#[cfg(target_os = "linux")]
+fn run_bootstrap_beneath_same_device_bind(
+    bootstrap: &Path,
+    guest_home_fixture: &Path,
+    results: &Path,
+) -> anyhow::Result<std::process::Output> {
+    let bwrap = executable_on_path("bwrap")?;
+    let bash = executable_on_path("bash")?.canonicalize()?;
+    let mount = executable_on_path("mount")?.canonicalize()?;
+    let stat = executable_on_path("stat")?.canonicalize()?;
+    let mut command = Command::new(bwrap);
+    configure_spoofed_boundary_functions(&mut command);
+    command.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--cap-add",
+        "CAP_SYS_ADMIN",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        "/nix",
+        "/nix",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dir",
+        "/tmp",
+        "--dir",
+        "/home",
+        "--tmpfs",
+        "/home",
+        "--dir",
+        "/provider",
+        "--dir",
+        "/results",
+    ]);
+    for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
+        if Path::new(system_root).exists() {
+            command.args(["--ro-bind", system_root, system_root]);
+        }
+    }
+    command
+        .arg("--ro-bind")
+        .arg(guest_home_fixture)
+        .arg("/fixture")
+        .arg("--ro-bind")
+        .arg(bootstrap)
+        .arg("/provider/bootstrap.sh")
+        .arg("--ro-bind")
+        .arg(&stat)
+        .arg("/provider/stat")
+        .arg("--bind")
+        .arg(results)
+        .arg("/results")
+        .arg(&bash)
+        .args([
+            "-c",
+            "mkdir -p /mnt/volume/source /mnt/volume/share; cp -R /fixture/. /mnt/volume/source/; \"$2\" --bind /mnt/volume/source /mnt/volume/share; /provider/stat -c '%d' /mnt/volume/source /mnt/volume/share > /results/device-ids; exec \"$1\" -p /provider/bootstrap.sh",
+            "--",
+        ])
+        .arg(&bash)
+        .arg(&mount)
+        .env("HOME", "/tmp/home")
+        .env("AH_PROJECT_SOURCE_ROOT", "/mnt/volume/share/project")
+        .env("AH_PROJECT_BUILD_ROOT", "/mnt/volume/share/project")
+        .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+        .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+        .env("AH_BASE_FLAVOR", "ubuntu")
+        .env("AH_TEST_CALL_LOG", "/results/calls.log")
+        .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
+        .output()
+        .map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn run_bootstrap_without_boundary_stat(
+    bootstrap: &Path,
+    project_fixture: &Path,
+    results: &Path,
+) -> anyhow::Result<std::process::Output> {
+    let bwrap = executable_on_path("bwrap")?;
+    let bash = executable_on_path("bash")?.canonicalize()?;
+    let env = executable_on_path("env")?.canonicalize()?;
+    Command::new(bwrap)
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--tmpfs",
+            "/",
+            "--ro-bind",
+            "/nix",
+            "/nix",
+            "--tmpfs",
+            "/nix/var/nix/profiles",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--dir",
+            "/tmp",
+            "--dir",
+            "/home",
+            "--dir",
+            "/home/agent",
+            "--dir",
+            "/usr",
+            "--dir",
+            "/usr/local",
+            "--dir",
+            "/usr/local/sbin",
+            "--dir",
+            "/usr/local/bin",
+            "--dir",
+            "/usr/sbin",
+            "--dir",
+            "/usr/bin",
+            "--dir",
+            "/sbin",
+            "--dir",
+            "/bin",
+            "--dir",
+            "/run",
+            "--dir",
+            "/run/current-system",
+            "--dir",
+            "/run/current-system/sw",
+            "--dir",
+            "/run/current-system/sw/bin",
+            "--dir",
+            "/provider",
+            "--dir",
+            "/results",
+        ])
+        .arg("--ro-bind")
+        .arg(project_fixture)
+        .arg("/home/agent/project")
+        .arg("--ro-bind")
+        .arg(bootstrap)
+        .arg("/provider/bootstrap.sh")
+        .arg("--ro-bind")
+        .arg(env)
+        .arg("/usr/bin/env")
+        .arg("--bind")
+        .arg(results)
+        .arg("/results")
+        .arg(&bash)
+        .arg("-p")
+        .arg("/provider/bootstrap.sh")
+        .env("HOME", "/home/agent")
+        .env("AH_PROJECT_SOURCE_ROOT", "/home/agent/project")
+        .env("AH_PROJECT_BUILD_ROOT", "/home/agent/project")
+        .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+        .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+        .env("AH_BASE_FLAVOR", "ubuntu")
+        .env("AH_TEST_CALL_LOG", "/results/calls.log")
+        .output()
+        .map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn run_stage_state_in_mount_namespace(
+    guest_home_fixture: &Path,
+    results: &Path,
+    action: &str,
+    mount_guest_home: bool,
+) -> anyhow::Result<std::process::Output> {
+    let bwrap = executable_on_path("bwrap")?;
+    let bash = executable_on_path("bash")?.canonicalize()?;
+    let original_path = std::env::var("PATH").unwrap_or_default();
+    let mut command = Command::new(bwrap);
+    configure_spoofed_boundary_functions(&mut command);
+    command.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        "/nix",
+        "/nix",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dir",
+        "/tmp",
+        "--dir",
+        "/home",
+        "--dir",
+        "/home/agent",
+        "--dir",
+        "/results",
+    ]);
+    for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
+        if Path::new(system_root).exists() {
+            command.args(["--ro-bind", system_root, system_root]);
+        }
+    }
+    let setup = if mount_guest_home {
+        command.arg("--bind").arg(guest_home_fixture).arg("/home/agent");
+        "exec \"$1\" -p /home/agent/actions/check.sh \"$2\""
+    } else {
+        command.arg("--ro-bind").arg(guest_home_fixture).arg("/fixture");
+        "cp -R /fixture/. /home/agent/ && exec \"$1\" -p /home/agent/actions/check.sh \"$2\""
+    };
+    command
+        .arg("--bind")
+        .arg(results)
+        .arg("/results")
+        .arg(&bash)
+        .args(["-c", setup, "--"])
+        .arg(&bash)
+        .arg(action)
+        .env("HOME", "/home/agent")
+        .env("PATH", format!("/home/agent/.local/bin:{original_path}"))
+        .env("AH_PROJECT_SOURCE_ROOT", "/home/agent/project")
+        .env("AH_PROJECT_BUILD_ROOT", "/home/agent/project")
+        .env("AH_RECIPE_STAGE_MARKER_ROOT", "/results/stage-markers")
+        .env(
+            "AH_RECIPE_STAGE_NAME",
+            "agent-harbor-devcontainer-bootstrap",
+        )
+        .env("AH_RECIPE_STAGE_DEFINITION_SHA256", "f".repeat(64))
+        .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+        .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+        .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
+        .output()
+        .map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn run_stage_state_beneath_same_device_bind(
+    guest_home_fixture: &Path,
+    results: &Path,
+    action: &str,
+) -> anyhow::Result<std::process::Output> {
+    let bwrap = executable_on_path("bwrap")?;
+    let bash = executable_on_path("bash")?.canonicalize()?;
+    let mount = executable_on_path("mount")?.canonicalize()?;
+    let stat = executable_on_path("stat")?.canonicalize()?;
+    let mut command = Command::new(bwrap);
+    configure_spoofed_boundary_functions(&mut command);
+    command.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--cap-add",
+        "CAP_SYS_ADMIN",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        "/nix",
+        "/nix",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dir",
+        "/tmp",
+        "--dir",
+        "/mnt",
+        "--tmpfs",
+        "/mnt/volume",
+        "--dir",
+        "/provider",
+        "--dir",
+        "/results",
+    ]);
+    for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
+        if Path::new(system_root).exists() {
+            command.args(["--ro-bind", system_root, system_root]);
+        }
+    }
+    command
+        .arg("--ro-bind")
+        .arg(guest_home_fixture)
+        .arg("/fixture")
+        .arg("--bind")
+        .arg(results)
+        .arg("/results")
+        .arg("--ro-bind")
+        .arg(&stat)
+        .arg("/provider/stat")
+        .arg(&bash)
+        .args([
+            "-c",
+            "mkdir -p /home/source /home/agent; cp -R /fixture/. /home/source/; \"$2\" --bind /home/source /home/agent; /provider/stat -c '%d' /home/source /home/agent > /results/stage-device-ids; exec \"$1\" -p /home/agent/actions/check.sh \"$3\"",
+            "--",
+        ])
+        .arg(&bash)
+        .arg(&mount)
+        .arg(action)
+        .env("HOME", "/home/agent")
+        .env(
+            "PATH",
+            "/home/agent/.local/bin:/run/current-system/sw/bin:/usr/bin:/bin",
+        )
+        .env("AH_PROJECT_SOURCE_ROOT", "/home/agent/project")
+        .env("AH_PROJECT_BUILD_ROOT", "/home/agent/project")
+        .env("AH_RECIPE_STAGE_MARKER_ROOT", "/results/stage-markers")
+        .env(
+            "AH_RECIPE_STAGE_NAME",
+            "agent-harbor-devcontainer-bootstrap",
+        )
+        .env("AH_RECIPE_STAGE_DEFINITION_SHA256", "f".repeat(64))
+        .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+        .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+        .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
+        .output()
+        .map_err(Into::into)
+}
+
+#[test]
 fn dependency_first_linux_vm_bootstrap_uses_the_materialized_checkout() {
     run_logged_dependency_recipe_test("dependency-first-vm-materialized-checkout", |log| {
         let temp = tempfile::tempdir()?;
         let bounded_source = temp.path().join("bounded-source");
         let project = temp.path().join("project");
-        let bin = temp.path().join("bin");
         let home = temp.path().join("home");
         let calls = temp.path().join("calls.log");
         fs::create_dir_all(bounded_source.join("scripts/dev-vm/stages"))?;
         fs::create_dir_all(project.join(".git"))?;
         fs::create_dir_all(project.join("platform/.git"))?;
-        fs::create_dir_all(&bin)?;
-        fs::create_dir_all(&home)?;
+        fs::create_dir_all(home.join(".local/bin"))?;
         fs::write(
             bounded_source.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
             br#"ah_project_verify_source_root() {
@@ -1129,14 +2733,14 @@ ah_project_checkout_from_source() {
   printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
   return 97
 }
-ah_project_install_agentfs_interpose_shim() { :; }
+ah_project_install_agentharborfs_interpose_shim() { :; }
 "#,
         )?;
         fs::write(
             project.join(".ah-layer3-dependencies-primed"),
             b"ah-layer3-dependencies/v1\n",
         )?;
-        let fake_ah = bin.join("ah");
+        let fake_ah = home.join(".local/bin/ah");
         fs::write(&fake_ah, b"#!/bin/sh\nprintf 'ah 0.0-test\\n'\n")?;
         let mut permissions = fs::metadata(&fake_ah)?.permissions();
         permissions.set_mode(0o755);
@@ -1146,9 +2750,10 @@ ah_project_install_agentfs_interpose_shim() { :; }
             repo_root().join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh");
         let original_path = std::env::var("PATH").unwrap_or_default();
         let output = Command::new("bash")
+            .arg("-p")
             .arg(&bootstrap)
             .env("HOME", &home)
-            .env("PATH", format!("{}:{original_path}", bin.display()))
+            .env("PATH", original_path)
             .env("AH_PROJECT_SOURCE_ROOT", &bounded_source)
             .env("AH_PROJECT_BUILD_ROOT", &project)
             .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
@@ -1178,24 +2783,1428 @@ ah_project_install_agentfs_interpose_shim() { :; }
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_finalizers_accept_only_the_materialized_frozen_checkout_in_place() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-frozen-checkout", |log| {
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        let bash = executable_on_path("bash")?.canonicalize()?;
+        for canonical_alias in [false, true] {
+            for (label, script_name) in [
+                ("linux-vm", "agent-harbor-linux-vm-bootstrap.sh"),
+                ("devcontainer", "agent-harbor-devcontainer-bootstrap.sh"),
+            ] {
+                let temp = tempfile::tempdir()?;
+                let guest_home = temp.path().join("guest-home");
+                let project = guest_home.join("project");
+                let results = temp.path().join("results");
+                fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+                fs::create_dir_all(project.join(".git"))?;
+                fs::create_dir_all(project.join("platform/.git"))?;
+                fs::create_dir_all(guest_home.join(".local/bin"))?;
+                fs::create_dir_all(&results)?;
+                fs::write(
+                    project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+                    br#"ah_project_verify_source_root() {
+  printf 'verify:%s\n' "$1" >>"$AH_TEST_CALL_LOG"
+  test "$1" = "$AH_PROJECT_BUILD_ROOT"
+  test -d "$1/.git"
+}
+ah_project_checkout_from_source() {
+  printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
+  return 97
+}
+ah_project_install_agentharborfs_interpose_shim() { :; }
+ah_project_can_sudo() { return 1; }
+"#,
+                )?;
+                fs::write(
+                    project.join(".ah-layer3-dependencies-primed"),
+                    b"ah-layer3-dependencies/v1\n",
+                )?;
+                let materialized_marker = project.join(".ah-layer3-checkout-materialized");
+                fs::write(
+                    &materialized_marker,
+                    format!("ah-layer3-checkout-materialized/v1\n{}\n", "a".repeat(64)),
+                )?;
+                fs::set_permissions(&materialized_marker, fs::Permissions::from_mode(0o600))?;
+                fs::write(
+                    guest_home.join("hostile-bash-env"),
+                    b"echo bash-env >>\"${AH_TEST_SPOOF_LOG:?}\"\n",
+                )?;
+                if canonical_alias {
+                    std::os::unix::fs::symlink("/home/agent/project", guest_home.join("source"))?;
+                }
+
+                let fake_ah = guest_home.join(".local/bin/ah");
+                fs::write(
+                    &fake_ah,
+                    format!("#!{}\nprintf 'ah 0.0-test\\n'\n", bash.display()),
+                )?;
+                fs::set_permissions(&fake_ah, fs::Permissions::from_mode(0o755))?;
+
+                let bootstrap = repo_root().join("scripts/dev-vm/stages").join(script_name);
+                let source_root = if canonical_alias {
+                    "/home/agent/source"
+                } else {
+                    "/home/agent/project"
+                };
+                let output = run_bootstrap_in_guest_root(
+                    &bootstrap,
+                    &guest_home,
+                    &results,
+                    source_root,
+                    "/home/agent/project",
+                )?;
+                writeln!(
+                    log,
+                    "case={label} canonical_alias={canonical_alias} status={}\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{label} finalizer rejected a provider-materialized guest-root checkout (alias={canonical_alias})"
+                );
+                anyhow::ensure!(
+                    !results.join("spoof.log").exists(),
+                    "{label} finalizer invoked an inherited hostile Bash function"
+                );
+                let calls = fs::read_to_string(results.join("calls.log"))?;
+                anyhow::ensure!(
+                    calls == "verify:/home/agent/project\n",
+                    "{label} finalizer refreshed its source in place instead of verifying the frozen checkout: {calls:?}"
+                );
+            }
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_finalizers_preserve_exact_carrier_git_state_and_platform_submodule() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-exact-git-state", |log| {
+        let temp = tempfile::tempdir()?;
+        let guest_home = temp.path().join("guest-home");
+        let project = guest_home.join("project");
+        let platform_source = temp.path().join("platform-source");
+        fs::create_dir_all(&platform_source)?;
+        fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+        fs::create_dir_all(guest_home.join(".local/bin"))?;
+
+        run_dependency_fixture_git(&platform_source, &["init"], log)?;
+        fs::write(platform_source.join("platform.txt"), b"platform base\n")?;
+        run_dependency_fixture_git(&platform_source, &["add", "--all"], log)?;
+        run_dependency_fixture_git(
+            &platform_source,
+            &[
+                "-c",
+                "user.name=Agent Harbor Tests",
+                "-c",
+                "user.email=tests@agent-harbor.local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "platform base",
+            ],
+            log,
+        )?;
+
+        run_dependency_fixture_git(&project, &["init"], log)?;
+        fs::write(project.join("tracked.txt"), b"root base\n")?;
+        fs::write(
+            project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+            br#"ah_project_verify_source_root() {
+  printf 'verify:%s\n' "$1" >>"$AH_TEST_CALL_LOG"
+  git -C "$1" rev-parse --is-inside-work-tree >/dev/null
+}
+ah_project_checkout_from_source() {
+  printf 'checkout:%s:%s\n' "$1" "$2" >>"$AH_TEST_CALL_LOG"
+  return 97
+}
+ah_project_install_agentharborfs_interpose_shim() { :; }
+ah_project_can_sudo() { return 1; }
+"#,
+        )?;
+        run_dependency_fixture_git(
+            &project,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                platform_source
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("platform fixture path is not UTF-8"))?,
+                "platform",
+            ],
+            log,
+        )?;
+        run_dependency_fixture_git(&project, &["add", "--all"], log)?;
+        run_dependency_fixture_git(
+            &project,
+            &[
+                "-c",
+                "user.name=Agent Harbor Tests",
+                "-c",
+                "user.email=tests@agent-harbor.local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "root base",
+            ],
+            log,
+        )?;
+
+        fs::write(project.join("tracked.txt"), b"root staged\n")?;
+        run_dependency_fixture_git(&project, &["add", "tracked.txt"], log)?;
+        fs::write(project.join("tracked.txt"), b"root unstaged\n")?;
+        fs::write(project.join("platform/platform.txt"), b"platform staged\n")?;
+        run_dependency_fixture_git(&project.join("platform"), &["add", "platform.txt"], log)?;
+        fs::write(
+            project.join("platform/platform.txt"),
+            b"platform unstaged\n",
+        )?;
+
+        fs::write(
+            project.join(".ah-layer3-dependencies-primed"),
+            b"ah-layer3-dependencies/v1\n",
+        )?;
+        let marker = project.join(".ah-layer3-checkout-materialized");
+        let marker_contents = format!("ah-layer3-checkout-materialized/v1\n{}\n", "e".repeat(64));
+        fs::write(&marker, &marker_contents)?;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+        let fake_ah = guest_home.join(".local/bin/ah");
+        fs::write(&fake_ah, b"#!/bin/sh\nprintf 'ah 0.0-test\\n'\n")?;
+        fs::set_permissions(&fake_ah, fs::Permissions::from_mode(0o755))?;
+        let capture = guest_home.join("capture-state.sh");
+        fs::write(
+            &capture,
+            br#"#!/usr/bin/env bash
+set -euo pipefail
+git -C /home/agent/project diff --cached --binary --no-ext-diff > /results/root.cached
+git -C /home/agent/project diff --binary --no-ext-diff > /results/root.unstaged
+git -C /home/agent/project status --porcelain=v2 -z --untracked-files=no > /results/root.status
+git -C /home/agent/project/platform diff --cached --binary --no-ext-diff > /results/platform.cached
+git -C /home/agent/project/platform diff --binary --no-ext-diff > /results/platform.unstaged
+git -C /home/agent/project/platform status --porcelain=v2 -z --untracked-files=no > /results/platform.status
+git -C /home/agent/project rev-parse HEAD:platform > /results/platform.gitlink
+git -C /home/agent/project/platform rev-parse HEAD > /results/platform.head
+test -e /home/agent/project/platform/.git
+"#,
+        )?;
+        fs::set_permissions(&capture, fs::Permissions::from_mode(0o755))?;
+
+        let expected = [
+            (
+                "root.cached",
+                dependency_fixture_git_bytes(
+                    &project,
+                    &["diff", "--cached", "--binary", "--no-ext-diff"],
+                    log,
+                )?,
+            ),
+            (
+                "root.unstaged",
+                dependency_fixture_git_bytes(
+                    &project,
+                    &["diff", "--binary", "--no-ext-diff"],
+                    log,
+                )?,
+            ),
+            (
+                "root.status",
+                dependency_fixture_git_bytes(
+                    &project,
+                    &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
+                    log,
+                )?,
+            ),
+            (
+                "platform.cached",
+                dependency_fixture_git_bytes(
+                    &project.join("platform"),
+                    &["diff", "--cached", "--binary", "--no-ext-diff"],
+                    log,
+                )?,
+            ),
+            (
+                "platform.unstaged",
+                dependency_fixture_git_bytes(
+                    &project.join("platform"),
+                    &["diff", "--binary", "--no-ext-diff"],
+                    log,
+                )?,
+            ),
+            (
+                "platform.status",
+                dependency_fixture_git_bytes(
+                    &project.join("platform"),
+                    &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
+                    log,
+                )?,
+            ),
+            (
+                "platform.gitlink",
+                dependency_fixture_git_bytes(&project, &["rev-parse", "HEAD:platform"], log)?,
+            ),
+            (
+                "platform.head",
+                dependency_fixture_git_bytes(
+                    &project.join("platform"),
+                    &["rev-parse", "HEAD"],
+                    log,
+                )?,
+            ),
+        ];
+
+        for (label, script_name) in [
+            ("linux-vm", "agent-harbor-linux-vm-bootstrap.sh"),
+            ("devcontainer", "agent-harbor-devcontainer-bootstrap.sh"),
+        ] {
+            let results = temp.path().join(format!("results-{label}"));
+            fs::create_dir(&results)?;
+            let bootstrap = repo_root().join("scripts/dev-vm/stages").join(script_name);
+            let output = run_bootstrap_in_guest_root(
+                &bootstrap,
+                &guest_home,
+                &results,
+                "/home/agent/project",
+                "/home/agent/project",
+            )?;
+            writeln!(
+                log,
+                "finalizer={label} status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            anyhow::ensure!(output.status.success(), "{label} finalizer failed");
+            anyhow::ensure!(
+                fs::read_to_string(results.join("calls.log"))? == "verify:/home/agent/project\n",
+                "{label} finalizer attempted an in-place checkout refresh"
+            );
+            for (name, expected_bytes) in &expected {
+                let actual = fs::read(results.join(name))?;
+                anyhow::ensure!(
+                    &actual == expected_bytes,
+                    "{label} changed exact carrier Git state {name}: expected {} bytes, got {}",
+                    expected_bytes.len(),
+                    actual.len()
+                );
+            }
+        }
+        Ok(())
+    });
+}
+
+fn run_equal_root_rejection_cases(log: &mut Vec<u8>, cases: &[&str]) -> anyhow::Result<()> {
+    for (label, script_name) in [
+        ("linux-vm", "agent-harbor-linux-vm-bootstrap.sh"),
+        ("devcontainer", "agent-harbor-devcontainer-bootstrap.sh"),
+    ] {
+        for &case in cases {
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            let source_alias = temp.path().join("source-alias");
+            let home = temp.path().join("home");
+            let sourced = temp.path().join("common-sourced");
+            fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+            fs::create_dir_all(project.join(".git"))?;
+            fs::create_dir_all(project.join("platform/.git"))?;
+            fs::create_dir_all(home.join(".local/bin"))?;
+            fs::write(
+                project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+                format!("touch '{}'\n", sourced.display()),
+            )?;
+            if case == "canonical-alias" {
+                std::os::unix::fs::symlink(&project, &source_alias)?;
+            }
+
+            let mut command = Command::new("bash");
+            command
+                .arg("-p")
+                .arg(repo_root().join("scripts/dev-vm/stages").join(script_name))
+                .env("HOME", &home)
+                .env(
+                    "AH_PROJECT_SOURCE_ROOT",
+                    if case == "canonical-alias" {
+                        &source_alias
+                    } else {
+                        &project
+                    },
+                )
+                .env("AH_PROJECT_BUILD_ROOT", &project)
+                .env("AH_BASE_FLAVOR", "ubuntu");
+            #[cfg(target_os = "linux")]
+            if !matches!(case, "ordinary" | "canonical-alias") {
+                configure_spoofed_boundary_functions(&mut command);
+                command.env("AH_TEST_SPOOF_LOG", temp.path().join("spoof.log"));
+            }
+            if !matches!(case, "ordinary" | "canonical-alias") {
+                fs::write(
+                    project.join(".ah-layer3-dependencies-primed"),
+                    b"ah-layer3-dependencies/v1\n",
+                )?;
+                command
+                    .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+                    .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1");
+            }
+            if case.starts_with("marker-") {
+                let marker = project.join(".ah-layer3-checkout-materialized");
+                let valid = format!("ah-layer3-checkout-materialized/v1\n{}\n", "b".repeat(64));
+                match case {
+                    "marker-symlink" => {
+                        let target = temp.path().join("outside-marker");
+                        fs::write(&target, &valid)?;
+                        std::os::unix::fs::symlink(target, &marker)?;
+                    }
+                    "marker-directory" => fs::create_dir(&marker)?,
+                    "marker-mode" => {
+                        fs::write(&marker, &valid)?;
+                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
+                    }
+                    "marker-missing-newline" => {
+                        fs::write(&marker, valid.trim_end_matches('\n'))?;
+                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+                    }
+                    "marker-extra-line" => {
+                        fs::write(&marker, format!("{valid}extra\n"))?;
+                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+                    }
+                    "marker-uppercase" => {
+                        fs::write(
+                            &marker,
+                            format!("ah-layer3-checkout-materialized/v1\n{}\n", "B".repeat(64)),
+                        )?;
+                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+                    }
+                    "marker-hardlink" => {
+                        fs::write(&marker, &valid)?;
+                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+                        fs::hard_link(&marker, temp.path().join("marker-alias"))?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            let output = command.output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            writeln!(
+                log,
+                "finalizer={label} case={case} status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            )?;
+            anyhow::ensure!(
+                output.status.code() == Some(2),
+                "{label} {case} equality returned {} instead of status 2",
+                output.status
+            );
+            anyhow::ensure!(
+                stderr.contains("project build root may equal the source root only"),
+                "{label} {case} equality did not emit the isolation diagnostic: {stderr}"
+            );
+            let expected_reason = match case {
+                "ordinary" | "canonical-alias" => {
+                    "dependency-first Layer-4 checkout flags are absent"
+                }
+                "unmaterialized" => "frozen-checkout materialization marker is missing or unsafe",
+                "marker-symlink" | "marker-directory" => {
+                    "frozen-checkout materialization marker is missing or unsafe"
+                }
+                "marker-mode"
+                | "marker-missing-newline"
+                | "marker-extra-line"
+                | "marker-hardlink" => {
+                    "frozen-checkout materialization marker owner, mode, size, or link count is unsafe"
+                }
+                "marker-uppercase" => "frozen-checkout materialization marker is invalid",
+                _ => unreachable!(),
+            };
+            anyhow::ensure!(
+                stderr.contains(expected_reason),
+                "{label} {case} equality reported the wrong reason: {stderr}"
+            );
+            anyhow::ensure!(
+                !sourced.exists(),
+                "{label} {case} equality sourced project-controlled bootstrap code before rejecting the root"
+            );
+            #[cfg(target_os = "linux")]
+            anyhow::ensure!(
+                !temp.path().join("spoof.log").exists(),
+                "{label} {case} equality invoked an inherited hostile Bash function"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dependency_first_finalizers_reject_default_equal_source_and_build_roots() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-default-isolation", |log| {
+        run_equal_root_rejection_cases(log, &["ordinary", "canonical-alias"])
+    });
+}
+
+#[test]
+fn devcontainer_finalizer_accepts_explicit_in_place_without_provider_materialization() {
+    run_logged_dependency_recipe_test("devcontainer-finalizer-explicit-in-place", |log| {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+        fs::create_dir_all(project.join(".git"))?;
+        fs::create_dir_all(project.join("platform/.git"))?;
+        fs::create_dir_all(home.join(".local/bin"))?;
+        fs::write(
+            project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+            br#"ah_project_checkout_from_source() {
+  printf 'checkout:%s:%s:%s\n' "$1" "$2" "$3" >>"$AH_TEST_CALL_LOG"
+}
+ah_project_install_agentharborfs_interpose_shim() { :; }
+ah_project_can_sudo() { return 1; }
+"#,
+        )?;
+        let fake_ah = home.join(".local/bin/ah");
+        fs::write(&fake_ah, b"#!/bin/sh\nprintf 'ah 0.0-test\\n'\n")?;
+        fs::set_permissions(&fake_ah, fs::Permissions::from_mode(0o755))?;
+
+        let bootstrap =
+            repo_root().join("scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh");
+        for dependencies_primed in [false, true] {
+            let case = if dependencies_primed {
+                "primed"
+            } else {
+                "unprimed"
+            };
+            let calls = temp.path().join(format!("calls-{case}.log"));
+            if dependencies_primed {
+                fs::write(
+                    project.join(".ah-layer3-dependencies-primed"),
+                    b"ah-layer3-dependencies/v1\n",
+                )?;
+            }
+            let mut command = Command::new("bash");
+            command
+                .arg("-p")
+                .arg(&bootstrap)
+                .env("HOME", &home)
+                .env("AH_PROJECT_SOURCE_ROOT", &project)
+                .env("AH_PROJECT_BUILD_ROOT", &project)
+                .env("AH_WORKSPACE_ISOLATION_MODE", "in-place")
+                .env("AH_BASE_FLAVOR", "ubuntu")
+                .env("AH_TEST_CALL_LOG", &calls)
+                .env("AH_HOST_AH_BINARY", temp.path().join("missing-host-ah"))
+                .env("CARGO_TARGET_DIR", temp.path().join("empty-target"));
+            if dependencies_primed {
+                command.env("AH_PROJECT_DEPENDENCIES_PRIMED", "1");
+            }
+            let output = command.output()?;
+            writeln!(
+                log,
+                "case={case} status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "explicit devcontainer in-place mode was rejected for the {case} case"
+            );
+            anyhow::ensure!(
+                fs::read_to_string(&calls)? == format!("checkout:{0}:{0}:1\n", project.display()),
+                "explicit {case} in-place mode did not use the normal checkout path"
+            );
+        }
+        anyhow::ensure!(
+            !project.join(".ah-layer3-checkout-materialized").exists(),
+            "explicit in-place mode created or required a provider marker"
+        );
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_finalizers_reject_tampered_materialization_markers() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-marker-tampering", |log| {
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        run_equal_root_rejection_cases(
+            log,
+            &[
+                "unmaterialized",
+                "marker-symlink",
+                "marker-directory",
+                "marker-mode",
+                "marker-missing-newline",
+                "marker-extra-line",
+                "marker-uppercase",
+                "marker-hardlink",
+            ],
+        )
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_finalizers_reject_nested_mounts_and_unavailable_inspection() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-mount-boundary", |log| {
+        for (label, script_name) in [
+            ("linux-vm", "agent-harbor-linux-vm-bootstrap.sh"),
+            ("devcontainer", "agent-harbor-devcontainer-bootstrap.sh"),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let guest_home = temp.path().join("guest-home");
+            let project = guest_home.join("project");
+            let results = temp.path().join("results");
+            fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+            fs::create_dir_all(project.join(".git"))?;
+            fs::create_dir_all(project.join("platform/.git"))?;
+            fs::create_dir_all(&results)?;
+            fs::write(
+                project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+                b"touch \"$AH_TEST_CALL_LOG\"\n",
+            )?;
+            fs::write(
+                project.join(".ah-layer3-dependencies-primed"),
+                b"ah-layer3-dependencies/v1\n",
+            )?;
+            let marker = project.join(".ah-layer3-checkout-materialized");
+            fs::write(
+                &marker,
+                format!("ah-layer3-checkout-materialized/v1\n{}\n", "d".repeat(64)),
+            )?;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+            let bootstrap = repo_root().join("scripts/dev-vm/stages").join(script_name);
+
+            for mount_kind in ["bind", "tmpfs"] {
+                let calls = results.join("calls.log");
+                if calls.exists() {
+                    fs::remove_file(&calls)?;
+                }
+                let output = run_bootstrap_beneath_non_root_mount(
+                    &bootstrap,
+                    &guest_home,
+                    &results,
+                    mount_kind,
+                )?;
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                writeln!(
+                    log,
+                    "finalizer={label} mount={mount_kind} status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                )?;
+                anyhow::ensure!(
+                    output.status.code() == Some(2)
+                        && stderr.contains("is on a non-root mounted filesystem at"),
+                    "{label} accepted a checkout nested below a {mount_kind} mount: {stderr}"
+                );
+                anyhow::ensure!(
+                    !calls.exists(),
+                    "{label} sourced project code before rejecting the {mount_kind} boundary"
+                );
+            }
+
+            let calls = results.join("calls.log");
+            if calls.exists() {
+                fs::remove_file(&calls)?;
+            }
+            let output = run_bootstrap_beneath_same_device_bind(&bootstrap, &guest_home, &results)?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            writeln!(
+                log,
+                "finalizer={label} mount=same-device-bind status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            )?;
+            let device_ids = fs::read_to_string(results.join("device-ids"))?;
+            let device_ids = device_ids.lines().collect::<Vec<_>>();
+            anyhow::ensure!(
+                device_ids.len() == 2 && device_ids[0] == device_ids[1],
+                "same-device bind fixture unexpectedly crossed filesystems"
+            );
+            anyhow::ensure!(
+                output.status.code() == Some(2)
+                    && stderr.contains("is on a non-root mounted filesystem at"),
+                "{label} accepted a checkout nested below a same-device bind: {stderr}"
+            );
+            anyhow::ensure!(
+                !calls.exists(),
+                "{label} sourced project code before rejecting the same-device bind boundary"
+            );
+
+            let unavailable_results = temp.path().join("unavailable-results");
+            fs::create_dir(&unavailable_results)?;
+            let output =
+                run_bootstrap_without_boundary_stat(&bootstrap, &project, &unavailable_results)?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            writeln!(
+                log,
+                "finalizer={label} mount=uninspectable status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            )?;
+            anyhow::ensure!(
+                output.status.code() == Some(2)
+                    && stderr.contains("trusted mount-boundary inspection tooling is unavailable"),
+                "{label} did not fail closed without trusted stat: {stderr}"
+            );
+            anyhow::ensure!(
+                !unavailable_results.join("calls.log").exists(),
+                "{label} sourced project code before rejecting unavailable inspection"
+            );
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_finalizers_reject_foreign_owned_checkout_marker() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-marker-owner", |log| {
+        let unshare = executable_on_path("unshare")?;
+        let bash = executable_on_path("bash")?.canonicalize()?;
+        for (label, script_name) in [
+            ("linux-vm", "agent-harbor-linux-vm-bootstrap.sh"),
+            ("devcontainer", "agent-harbor-devcontainer-bootstrap.sh"),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            let home = temp.path().join("home");
+            let sourced = temp.path().join("common-sourced");
+            fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+            fs::create_dir_all(project.join(".git"))?;
+            fs::create_dir_all(project.join("platform/.git"))?;
+            fs::create_dir_all(&home)?;
+            fs::write(
+                project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+                format!("touch '{}'\n", sourced.display()),
+            )?;
+            fs::write(
+                project.join(".ah-layer3-dependencies-primed"),
+                b"ah-layer3-dependencies/v1\n",
+            )?;
+            let marker = project.join(".ah-layer3-checkout-materialized");
+            fs::write(
+                &marker,
+                format!("ah-layer3-checkout-materialized/v1\n{}\n", "f".repeat(64)),
+            )?;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+
+            let bootstrap = repo_root().join("scripts/dev-vm/stages").join(script_name);
+            let output = Command::new(&unshare)
+                .args(["--user", "--map-auto", "--map-root-user"])
+                .arg(&bash)
+                .args(["-c", "chown 1 \"$1\" && exec \"$2\" -p \"$3\"", "--"])
+                .arg(&marker)
+                .arg(&bash)
+                .arg(&bootstrap)
+                .env("HOME", &home)
+                .env("AH_PROJECT_SOURCE_ROOT", &project)
+                .env("AH_PROJECT_BUILD_ROOT", &project)
+                .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
+                .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
+                .env("AH_BASE_FLAVOR", "ubuntu")
+                .output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            writeln!(
+                log,
+                "finalizer={label} status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            )?;
+            anyhow::ensure!(
+                output.status.code() == Some(2)
+                    && stderr.contains(
+                        "frozen-checkout materialization marker owner, mode, size, or link count is unsafe"
+                    ),
+                "{label} did not reject a foreign-owned provider marker: {stderr}"
+            );
+            anyhow::ensure!(
+                !sourced.exists(),
+                "{label} sourced project code before rejecting marker ownership"
+            );
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_finalizers_reject_malformed_fixed_tool_output() {
+    run_logged_dependency_recipe_test("dependency-first-finalizer-malformed-tool-output", |log| {
+        let bash = executable_on_path("bash")?.canonicalize()?;
+        for (label, script_name) in [
+            ("linux-vm", "agent-harbor-linux-vm-bootstrap.sh"),
+            ("devcontainer", "agent-harbor-devcontainer-bootstrap.sh"),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let guest_home = temp.path().join("guest-home");
+            let project = guest_home.join("project");
+            let results = temp.path().join("results");
+            let malformed_id = temp.path().join("id");
+            fs::create_dir_all(project.join("scripts/dev-vm/stages"))?;
+            fs::create_dir_all(project.join(".git"))?;
+            fs::create_dir_all(project.join("platform/.git"))?;
+            fs::create_dir_all(&results)?;
+            fs::write(
+                project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+                b"touch /results/common-sourced\n",
+            )?;
+            fs::write(
+                project.join(".ah-layer3-dependencies-primed"),
+                b"ah-layer3-dependencies/v1\n",
+            )?;
+            let materialized_marker = project.join(".ah-layer3-checkout-materialized");
+            fs::write(
+                &materialized_marker,
+                format!("ah-layer3-checkout-materialized/v1\n{}\n", "a".repeat(64)),
+            )?;
+            fs::set_permissions(&materialized_marker, fs::Permissions::from_mode(0o600))?;
+            fs::write(
+                &malformed_id,
+                format!("#!{}\nprintf 'invalid user name\\n'\n", bash.display()),
+            )?;
+            fs::set_permissions(&malformed_id, fs::Permissions::from_mode(0o755))?;
+
+            let bootstrap = repo_root().join("scripts/dev-vm/stages").join(script_name);
+            let output = run_bootstrap_in_guest_root_with_overrides(
+                &bootstrap,
+                &guest_home,
+                &results,
+                "/home/agent/project",
+                "/home/agent/project",
+                &[("id", malformed_id.as_path())],
+            )?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            writeln!(
+                log,
+                "finalizer={label} status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            )?;
+            anyhow::ensure!(
+                output.status.code() == Some(2)
+                    && stderr.contains("current guest user identity is malformed"),
+                "{label} did not fail closed on malformed fixed id output: {stderr}"
+            );
+            anyhow::ensure!(
+                !results.join("common-sourced").exists(),
+                "{label} sourced project code after malformed boundary-tool output"
+            );
+            anyhow::ensure!(
+                !results.join("spoof.log").exists(),
+                "{label} invoked an inherited hostile Bash function while rejecting malformed output"
+            );
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn dependency_first_starting_point_preserves_checkout_identity_across_clean_and_dirty_refreshes() {
+    run_logged_dependency_recipe_test("dependency-first-starting-point-marker", |log| {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        let common_relative = Path::new("scripts/dev-vm/stages/agent-harbor-project-common.sh");
+        let common_destination = project.join(common_relative);
+        fs::create_dir_all(
+            common_destination
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("common script has no parent"))?,
+        )?;
+        fs::create_dir_all(&home)?;
+        fs::copy(repo_root().join(common_relative), &common_destination)?;
+        fs::write(project.join("tracked.txt"), b"tracked\n")?;
+        run_dependency_fixture_git(&project, &["init"], log)?;
+        run_dependency_fixture_git(&project, &["add", "--all"], log)?;
+        run_dependency_fixture_git(
+            &project,
+            &[
+                "-c",
+                "user.name=Agent Harbor Tests",
+                "-c",
+                "user.email=tests@agent-harbor.local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "starting-point marker fixture",
+            ],
+            log,
+        )?;
+
+        fs::write(
+            project.join(".ah-layer3-dependencies-primed"),
+            b"ah-layer3-dependencies/v1\n",
+        )?;
+        let marker = project.join(".ah-layer3-checkout-materialized");
+        let marker_contents = format!("ah-layer3-checkout-materialized/v1\n{}\n", "c".repeat(64));
+        fs::write(&marker, &marker_contents)?;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+        let delta = temp.path().join("dirty.json");
+        fs::write(&delta, b"{}\n")?;
+        let fake_ah = temp.path().join("delta-ah");
+        fs::write(&fake_ah, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&fake_ah, fs::Permissions::from_mode(0o755))?;
+
+        for mode in ["clean", "dirty"] {
+            let output = Command::new("bash")
+                .arg(repo_root().join("scripts/dev-vm/stages/agent-harbor-starting-point.sh"))
+                .env("HOME", &home)
+                .env("AH_PROJECT_BUILD_ROOT", &project)
+                .env("AH_STARTING_POINT_MODE", mode)
+                .env("AH_STARTING_POINT_REF", "HEAD")
+                .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+                .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+                .env("AH_WORKSPACE_DELTA_AH", &fake_ah)
+                .env("AH_WORKSPACE_DELTA_FILE", &delta)
+                .output()?;
+            writeln!(
+                log,
+                "mode={mode} status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{mode} starting-point refresh failed before the finalizer could consume its checkout"
+            );
+            anyhow::ensure!(
+                fs::read_to_string(&marker)? == marker_contents,
+                "{mode} starting-point cleanup deleted or rewrote the provider checkout identity"
+            );
+            anyhow::ensure!(
+                fs::read_to_string(project.join(".ah-layer3-dependencies-primed"))?
+                    == "ah-layer3-dependencies/v1\n",
+                "{mode} starting-point cleanup deleted the dependency warmup marker"
+            );
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+const STARTING_POINT_MARKER_VERSION: &str = "ah-layer3-checkout-materialized/v1";
+
+#[cfg(target_os = "linux")]
+fn starting_point_marker_bytes(identity: &str) -> Vec<u8> {
+    format!("{STARTING_POINT_MARKER_VERSION}\n{identity}\n").into_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn init_starting_point_marker_repo(
+    project: &Path,
+    common_contents: &[u8],
+    log: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let common = project.join("scripts/dev-vm/stages/agent-harbor-project-common.sh");
+    fs::create_dir_all(
+        common
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("starting-point common fixture has no parent"))?,
+    )?;
+    fs::write(&common, common_contents)?;
+    fs::write(project.join("tracked.txt"), b"tracked\n")?;
+    run_dependency_fixture_git(project, &["init"], log)?;
+    run_dependency_fixture_git(project, &["add", "--all"], log)?;
+    run_dependency_fixture_git(
+        project,
+        &[
+            "-c",
+            "user.name=Agent Harbor Tests",
+            "-c",
+            "user.email=tests@agent-harbor.local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "starting-point carrier fixture",
+        ],
+        log,
+    )?;
+    let status = append_command_output(
+        log,
+        "starting-point fixture git status",
+        Command::new("git").arg("-C").arg(project).args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ]),
+    )?;
+    anyhow::ensure!(
+        status.stdout.is_empty(),
+        "starting-point fixture repository was not clean"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_starting_point_marker_stage(
+    project: &Path,
+    home: &Path,
+    carrier: &Path,
+    side_effect: Option<&Path>,
+    log: &mut Vec<u8>,
+) -> anyhow::Result<std::process::Output> {
+    let stage = repo_root().join("scripts/dev-vm/stages/agent-harbor-starting-point.sh");
+    let spoof_log = home.join("spoofed-provider-functions.log");
+    let mut command = Command::new(stage);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", project)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_SPOOF_LOG", &spoof_log)
+        .env("AH_STARTING_POINT_CHECKOUT_MARKER_CARRIER", carrier);
+    configure_spoofed_boundary_functions(&mut command);
+    if let Some(path) = side_effect {
+        command.env("AH_TEST_COMMON_SIDE_EFFECT", path);
+    }
+    writeln!(log, "\nstarting-point command={command:?}")?;
+    let output = command.output()?;
+    writeln!(
+        log,
+        "status={}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )?;
+    if let Ok(spoofed) = fs::read_to_string(&spoof_log) {
+        writeln!(log, "spoofed provider functions executed:\n{spoofed}")?;
+    }
+    anyhow::ensure!(
+        !spoof_log.exists(),
+        "starting-point stage executed an inherited provider-boundary function"
+    );
+    Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_harbor_starting_point_publishes_valid_private_checkout_marker_carrier() {
+    run_logged_dependency_recipe_test("starting-point-private-marker-publication", |log| {
+        use std::os::unix::fs::MetadataExt as _;
+
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        let carrier = temp.path().join("checkout-marker-carrier");
+        fs::create_dir_all(&home)?;
+        init_starting_point_marker_repo(
+            &project,
+            &fs::read(repo_root().join("scripts/dev-vm/stages/agent-harbor-project-common.sh"))?,
+            log,
+        )?;
+
+        let expected = starting_point_marker_bytes(&"0123456789abcdef".repeat(4));
+        fs::write(&carrier, &expected)?;
+        fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+
+        let output = run_starting_point_marker_stage(&project, &home, &carrier, None, log)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "starting-point stage rejected a valid private marker carrier"
+        );
+
+        let marker = project.join(".ah-layer3-checkout-materialized");
+        let metadata = fs::symlink_metadata(&marker)?;
+        anyhow::ensure!(
+            metadata.file_type().is_file(),
+            "published marker was not a file"
+        );
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o7777 == 0o600,
+            "published marker mode was {:o}, expected 600",
+            metadata.permissions().mode() & 0o7777
+        );
+        anyhow::ensure!(
+            metadata.nlink() == 1,
+            "published marker link count was {}, expected 1",
+            metadata.nlink()
+        );
+        anyhow::ensure!(
+            fs::read(&marker)? == expected,
+            "published marker bytes differed from the validated carrier"
+        );
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_harbor_starting_point_rejects_unsafe_checkout_marker_inputs_before_common() {
+    run_logged_dependency_recipe_test("starting-point-unsafe-marker-rejection", |log| {
+        #[derive(Clone, Copy)]
+        enum UnsafeMarkerCase {
+            Mode,
+            Symlink,
+            Hardlink,
+            InvalidBytes,
+            DestinationDirectory,
+        }
+
+        let cases = [
+            (
+                "unsafe-mode",
+                UnsafeMarkerCase::Mode,
+                "owner, mode, size, or link count is unsafe",
+            ),
+            (
+                "carrier-symlink",
+                UnsafeMarkerCase::Symlink,
+                "carrier is missing or unsafe",
+            ),
+            (
+                "carrier-hardlink",
+                UnsafeMarkerCase::Hardlink,
+                "owner, mode, size, or link count is unsafe",
+            ),
+            (
+                "invalid-bytes",
+                UnsafeMarkerCase::InvalidBytes,
+                "provider checkout marker carrier is invalid",
+            ),
+            (
+                "destination-directory",
+                UnsafeMarkerCase::DestinationDirectory,
+                "unsafe directory at reserved checkout marker path",
+            ),
+        ];
+
+        for (label, case, expected_error) in cases {
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            let home = temp.path().join("home");
+            let carrier = temp.path().join("checkout-marker-carrier");
+            let side_effect = temp.path().join("checkout-common-was-sourced");
+            fs::create_dir_all(&home)?;
+            init_starting_point_marker_repo(
+                &project,
+                b"#!/usr/bin/env bash\nprintf 'sourced\\n' >\"${AH_TEST_COMMON_SIDE_EFFECT:?}\"\nreturn 97\n",
+                log,
+            )?;
+
+            let valid = starting_point_marker_bytes(&"abcdef0123456789".repeat(4));
+            match case {
+                UnsafeMarkerCase::Mode => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o4600))?;
+                }
+                UnsafeMarkerCase::Symlink => {
+                    let target = temp.path().join("checkout-marker-target");
+                    fs::write(&target, &valid)?;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+                    std::os::unix::fs::symlink(&target, &carrier)?;
+                }
+                UnsafeMarkerCase::Hardlink => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                    fs::hard_link(&carrier, temp.path().join("checkout-marker-alias"))?;
+                }
+                UnsafeMarkerCase::InvalidBytes => {
+                    fs::write(&carrier, starting_point_marker_bytes(&"g".repeat(64)))?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                }
+                UnsafeMarkerCase::DestinationDirectory => {
+                    fs::write(&carrier, &valid)?;
+                    fs::set_permissions(&carrier, fs::Permissions::from_mode(0o600))?;
+                    fs::create_dir(project.join(".ah-layer3-checkout-materialized"))?;
+                }
+            }
+
+            let output = run_starting_point_marker_stage(
+                &project,
+                &home,
+                &carrier,
+                Some(&side_effect),
+                log,
+            )?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::ensure!(
+                !output.status.success(),
+                "{label} unexpectedly passed starting-point carrier validation"
+            );
+            anyhow::ensure!(
+                stderr.contains(expected_error),
+                "{label} did not report {expected_error:?}; stderr={stderr:?}"
+            );
+            anyhow::ensure!(
+                !side_effect.exists(),
+                "{label} sourced checkout-controlled common code before rejecting the marker"
+            );
+            let marker = project.join(".ah-layer3-checkout-materialized");
+            match case {
+                UnsafeMarkerCase::DestinationDirectory => anyhow::ensure!(
+                    marker.is_dir(),
+                    "destination collision fixture was unexpectedly replaced"
+                ),
+                _ => anyhow::ensure!(
+                    !marker.exists(),
+                    "{label} published a marker despite rejecting its carrier"
+                ),
+            }
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_first_stage_state_invalidates_on_checkout_marker_change_and_rejects_tampering() {
+    run_logged_dependency_recipe_test("dependency-first-stage-state-marker", |log| {
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        let temp = tempfile::tempdir()?;
+        let guest_home = temp.path().join("guest-home");
+        let project = guest_home.join("project");
+        let action_dir = guest_home.join("actions");
+        let marker_root = temp.path().join("results/stage-markers");
+        let results = temp.path().join("results");
+        let bin = guest_home.join(".local/bin");
+        fs::create_dir_all(&project)?;
+        fs::create_dir_all(&action_dir)?;
+        fs::create_dir_all(&results)?;
+        fs::create_dir_all(&bin)?;
+
+        let stage_state = repo_root().join("scripts/dev-vm/stages/agent-harbor-stage-state.sh");
+        for action in ["check.sh", "verify.sh"] {
+            fs::copy(&stage_state, action_dir.join(action))?;
+            fs::set_permissions(action_dir.join(action), fs::Permissions::from_mode(0o755))?;
+        }
+        fs::write(action_dir.join("repair.sh"), b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(
+            action_dir.join("repair.sh"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        let fake_ah = bin.join("ah");
+        fs::write(&fake_ah, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&fake_ah, fs::Permissions::from_mode(0o755))?;
+
+        let marker = project.join(".ah-layer3-checkout-materialized");
+        let write_marker = |identity: char| -> anyhow::Result<()> {
+            fs::write(
+                &marker,
+                format!(
+                    "ah-layer3-checkout-materialized/v1\n{}\n",
+                    identity.to_string().repeat(64)
+                ),
+            )?;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        };
+        write_marker('a')?;
+
+        let run_state = |action: &str| -> anyhow::Result<std::process::Output> {
+            run_stage_state_in_mount_namespace(&guest_home, &results, action, false)
+        };
+        let log_output =
+            |label: &str, output: &std::process::Output, log: &mut Vec<u8>| -> anyhow::Result<()> {
+                writeln!(
+                    log,
+                    "case={label} status={}\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )?;
+                Ok(())
+            };
+
+        let initial_record = run_state("record")?;
+        log_output("initial-record", &initial_record, log)?;
+        anyhow::ensure!(
+            initial_record.status.success(),
+            "initial state record failed"
+        );
+        anyhow::ensure!(
+            !results.join("spoof.log").exists(),
+            "stage-state record invoked an inherited hostile Bash function"
+        );
+        let state_marker = marker_root.join("agent-harbor-devcontainer-bootstrap.sha256");
+        let identity_a = fs::read_to_string(&state_marker)?;
+        let initial_check = run_state("check")?;
+        log_output("initial-check", &initial_check, log)?;
+        anyhow::ensure!(
+            initial_check.status.success(),
+            "fresh stage state was not reusable"
+        );
+
+        write_marker('b')?;
+        let changed_check = run_state("check")?;
+        log_output("changed-identity-check", &changed_check, log)?;
+        anyhow::ensure!(
+            !changed_check.status.success(),
+            "changed checkout identity reused stale finalizer state"
+        );
+        let changed_record = run_state("record")?;
+        log_output("changed-identity-record", &changed_record, log)?;
+        anyhow::ensure!(
+            changed_record.status.success(),
+            "changed identity could not be recorded"
+        );
+        let identity_b = fs::read_to_string(&state_marker)?;
+        anyhow::ensure!(
+            identity_a != identity_b,
+            "checkout identity did not participate in the stage-state cache key"
+        );
+        let mounted_check =
+            run_stage_state_in_mount_namespace(&guest_home, &results, "check", true)?;
+        log_output("cached-state-on-mounted-checkout", &mounted_check, log)?;
+        anyhow::ensure!(
+            !mounted_check.status.success(),
+            "cached finalizer state bypassed the non-root mount boundary"
+        );
+        let same_device_mounted_check =
+            run_stage_state_beneath_same_device_bind(&guest_home, &results, "check")?;
+        log_output(
+            "cached-state-on-same-device-bind",
+            &same_device_mounted_check,
+            log,
+        )?;
+        let stage_device_ids = fs::read_to_string(results.join("stage-device-ids"))?;
+        let stage_device_ids = stage_device_ids.lines().collect::<Vec<_>>();
+        anyhow::ensure!(
+            stage_device_ids.len() == 2 && stage_device_ids[0] == stage_device_ids[1],
+            "stage-state same-device bind fixture unexpectedly crossed filesystems"
+        );
+        anyhow::ensure!(
+            !same_device_mounted_check.status.success(),
+            "cached finalizer state bypassed a same-device bind boundary"
+        );
+
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
+        let unsafe_mode = run_state("check")?;
+        log_output("unsafe-mode", &unsafe_mode, log)?;
+        anyhow::ensure!(
+            !unsafe_mode.status.success(),
+            "stage state accepted a non-private checkout marker"
+        );
+
+        fs::write(
+            &marker,
+            format!("ah-layer3-checkout-materialized/v1\n{}", "b".repeat(64)),
+        )?;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+        let malformed_record = run_state("record")?;
+        log_output("unterminated-record", &malformed_record, log)?;
+        anyhow::ensure!(
+            !malformed_record.status.success(),
+            "stage state recorded a non-canonical marker shape"
+        );
+
+        fs::remove_file(&marker)?;
+        let missing_check = run_state("check")?;
+        log_output("missing-marker", &missing_check, log)?;
+        anyhow::ensure!(
+            !missing_check.status.success(),
+            "stage state reused a finalizer after marker removal"
+        );
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devcontainer_stage_state_accepts_explicit_in_place_without_provider_marker() {
+    run_logged_dependency_recipe_test("devcontainer-stage-state-explicit-in-place", |log| {
+        verify_spoofed_boundary_functions_are_imported(log)?;
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let action_dir = temp.path().join("actions");
+        let marker_root = temp.path().join("stage-markers");
+        let bin = temp.path().join(".local/bin");
+        fs::create_dir_all(&project)?;
+        fs::create_dir_all(&action_dir)?;
+        fs::create_dir_all(&bin)?;
+
+        let stage_state = repo_root().join("scripts/dev-vm/stages/agent-harbor-stage-state.sh");
+        for action in ["check.sh", "verify.sh"] {
+            fs::copy(&stage_state, action_dir.join(action))?;
+            fs::set_permissions(action_dir.join(action), fs::Permissions::from_mode(0o755))?;
+        }
+        fs::write(action_dir.join("repair.sh"), b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(
+            action_dir.join("repair.sh"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        let fake_ah = bin.join("ah");
+        fs::write(&fake_ah, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&fake_ah, fs::Permissions::from_mode(0o755))?;
+        let original_path = std::env::var("PATH").unwrap_or_default();
+
+        for action in ["record", "check"] {
+            let mut command = Command::new("bash");
+            command
+                .arg("-p")
+                .arg(action_dir.join("check.sh"))
+                .arg(action)
+                .env("HOME", temp.path())
+                .env("PATH", format!("{}:{original_path}", bin.display()))
+                .env("AH_PROJECT_SOURCE_ROOT", &project)
+                .env("AH_PROJECT_BUILD_ROOT", &project)
+                .env("AH_WORKSPACE_ISOLATION_MODE", "in-place")
+                .env("AH_RECIPE_STAGE_MARKER_ROOT", &marker_root)
+                .env(
+                    "AH_RECIPE_STAGE_NAME",
+                    "agent-harbor-devcontainer-bootstrap",
+                )
+                .env("AH_RECIPE_STAGE_DEFINITION_SHA256", "9".repeat(64));
+            configure_spoofed_boundary_functions(&mut command);
+            command.env("AH_TEST_SPOOF_LOG", temp.path().join("spoof.log"));
+            let output = command.output()?;
+            writeln!(
+                log,
+                "action={action} status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "explicit in-place stage-state {action} failed"
+            );
+        }
+        anyhow::ensure!(
+            !project.join(".ah-layer3-checkout-materialized").exists(),
+            "explicit in-place stage state required or synthesized provider materialization"
+        );
+        anyhow::ensure!(
+            !temp.path().join("spoof.log").exists(),
+            "explicit in-place stage state invoked an inherited hostile Bash function"
+        );
+        Ok(())
+    });
+}
+
 fn expand_dependency_input_globs(
-    repo: &Path,
     patterns: &[String],
+    tracked: &[PathBuf],
     log: &mut Vec<u8>,
 ) -> anyhow::Result<BTreeSet<PathBuf>> {
     let mut paths = BTreeSet::new();
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
     for pattern in patterns {
-        let full_pattern = repo.join(pattern).to_string_lossy().to_string();
+        let glob = glob::Pattern::new(pattern)?;
         let mut matched = false;
-        for entry in glob::glob(&full_pattern)? {
-            let path = entry?;
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
-                continue;
-            }
-            let relative = path.strip_prefix(repo)?.to_path_buf();
-            writeln!(log, "glob={pattern:?} matched={}", relative.display())?;
-            paths.insert(relative);
+        for path in tracked.iter().filter(|path| glob.matches_path_with(path, options)) {
+            writeln!(log, "glob={pattern:?} matched={}", path.display())?;
+            paths.insert(path.clone());
             matched = true;
         }
         anyhow::ensure!(
@@ -1204,30 +4213,6 @@ fn expand_dependency_input_globs(
         );
     }
     Ok(paths)
-}
-
-fn tracked_files(
-    repo: &Path,
-    directory: &str,
-    file_name: &str,
-    log: &mut Vec<u8>,
-) -> anyhow::Result<Vec<PathBuf>> {
-    Ok(tracked_paths(repo, directory, log)?
-        .into_iter()
-        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
-        .collect())
-}
-
-fn tracked_files_with_extension(
-    repo: &Path,
-    directory: &str,
-    extension: &str,
-    log: &mut Vec<u8>,
-) -> anyhow::Result<Vec<PathBuf>> {
-    Ok(tracked_paths(repo, directory, log)?
-        .into_iter()
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension))
-        .collect())
 }
 
 fn tracked_paths(repo: &Path, directory: &str, log: &mut Vec<u8>) -> anyhow::Result<Vec<PathBuf>> {
@@ -1321,11 +4306,14 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert_eq!(
             recipe.stages.len(),
-            2,
-            "{recipe_name} must separate dependency warmup from checkout finalization"
+            0,
+            "{recipe_name} must not retain legacy Layer-3 stages"
         );
-        let warmup = &recipe.stages[0];
-        let stage = &recipe.stages[1];
+        assert_eq!(recipe.layer3_stages().len(), 1);
+        assert_eq!(recipe.layer4_stages().len(), 2);
+        let warmup = &recipe.layer3_stages()[0];
+        let starting_point = &recipe.layer4_stages()[0];
+        let stage = &recipe.layer4_stages()[1];
         assert_eq!(
             warmup.script,
             "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
@@ -1334,6 +4322,26 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             stage.script,
             "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
         );
+        assert_eq!(starting_point.name, "agent-harbor-starting-point");
+        assert_eq!(
+            starting_point.script,
+            "scripts/dev-vm/stages/agent-harbor-starting-point.sh"
+        );
+        let project_common = starting_point
+            .host_files
+            .iter()
+            .find(|host_file| {
+                host_file.source == "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+            })
+            .unwrap_or_else(|| {
+                panic!("{recipe_name} Layer 4 must carry its project-specific helper explicitly")
+            });
+        assert_eq!(
+            project_common.dest,
+            "/tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh"
+        );
+        assert_eq!(project_common.mode, "0755");
+        assert!(!project_common.optional);
         assert_eq!(
             warmup.timeout_secs, 0,
             "{recipe_name} bootstrap warms project dependencies and must opt out of the static stage execution timeout"
@@ -1377,11 +4385,11 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 panic!("{recipe_name} must declare AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT")
             });
         let build_command =
-            stage.env.0.get("AH_STARTING_POINT_BUILD_COMMAND").unwrap_or_else(|| {
+            starting_point.env.0.get("AH_STARTING_POINT_BUILD_COMMAND").unwrap_or_else(|| {
                 panic!("{recipe_name} must declare AH_STARTING_POINT_BUILD_COMMAND")
             });
         let verify_command =
-            stage.env.0.get("AH_STARTING_POINT_VERIFY_COMMAND").unwrap_or_else(|| {
+            starting_point.env.0.get("AH_STARTING_POINT_VERIFY_COMMAND").unwrap_or_else(|| {
                 panic!("{recipe_name} must declare AH_STARTING_POINT_VERIFY_COMMAND")
             });
         let cargo_build_jobs = stage
@@ -1394,26 +4402,31 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             .0
             .get("CARGO_PROFILE_DEV_DEBUG")
             .unwrap_or_else(|| panic!("{recipe_name} must declare CARGO_PROFILE_DEV_DEBUG"));
-        assert_ne!(
+        assert_eq!(
             source_root, build_root,
-            "{recipe_name} must not build in the mounted source checkout"
-        );
-        assert!(
-            build_root.starts_with("/home/agent/"),
-            "{recipe_name} must use an agent-owned guest-local build root, got {build_root}"
+            "{recipe_name} bootstrap must consume the Layer-4 guest-local checkout"
         );
         assert_eq!(
-            embedded_context, "1",
-            "{recipe_name} must recognize the checkout carrier already materialized at the guest-local destination"
+            build_root, &source.destination,
+            "{recipe_name} must build only in the bounded guest-local checkout"
+        );
+        assert_eq!(
+            embedded_context, "0",
+            "{recipe_name} finalizer must not treat its guest-local checkout as a movable embedded source context"
         );
         assert_eq!(
             stage.env.0.get("AH_PROJECT_DEPENDENCIES_PRIMED").map(String::as_str),
             Some("1"),
             "{recipe_name} finalizer must verify rather than repeat dependency realization"
         );
+        assert_eq!(
+            stage.env.0.get("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED").map(String::as_str),
+            Some("1"),
+            "{recipe_name} finalizer must explicitly identify equal roots as the provider-materialized Layer-4 checkout"
+        );
         assert!(
-            stage.shares.iter().any(|share| share.tag == "workspaces" && share.mode == "ro"),
-            "{recipe_name} must mount the host checkout read-only"
+            recipe.layer4_stages().iter().all(|layer4_stage| layer4_stage.shares.is_empty()),
+            "{recipe_name} Layer 4 must consume the bounded checkout carrier without a host share"
         );
         assert!(
             warmup.host_files.is_empty(),
@@ -1421,7 +4434,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         );
         assert!(
             stage.host_files.iter().any(|host_file| {
-                host_file.source == "target/debug/ah"
+                host_file.source == "${CARGO_TARGET_DIR:-target}/debug/ah"
                     && host_file.dest == "/tmp/ah-vm-build/host-ah"
                     && host_file.mode == "0755"
                     && host_file.strip
@@ -1524,7 +4537,7 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")
                 && bootstrap_script.contains("/usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
                 && bootstrap_script.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-                && bootstrap_script.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+                && bootstrap_script.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "devcontainer bootstrap must grant the narrow drop-privs bridge for the host-built ah binary"
         );
         assert!(
@@ -1535,9 +4548,14 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
             "devcontainer bootstrap must repair stale Layer-2 bases where ah-enroll is missing from the socket ownership groups"
         );
         assert!(
-            bootstrap_script
-                .contains("ah_project_checkout_from_source \"$SOURCE_ROOT\" \"$PROJECT_ROOT\" 1"),
-            "devcontainer bootstrap must use the shared checkout helper so embedded contexts are moved instead of cloned"
+            bootstrap_script.contains(
+                "if [[ \"$DEPENDENCIES_PRIMED\" == \"1\" && \"$FROZEN_CHECKOUT_MATERIALIZED\" == \"1\" ]]"
+            )
+                && bootstrap_script.contains("ah_project_verify_source_root \"$PROJECT_ROOT\"")
+                && bootstrap_script.contains(
+                    "ah_project_checkout_from_source \"$SOURCE_ROOT\" \"$PROJECT_ROOT\" 1"
+                ),
+            "devcontainer bootstrap must verify a primed checkout in place and reserve checkout/refresh for non-primed sources"
         );
         assert!(
             bootstrap_script.contains("/run/wrappers/bin"),
@@ -1586,9 +4604,62 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         stage.contains("AH_WORKSPACE_DELTA_FILE")
             && stage.contains("AH_WORKSPACE_DELTA_AH")
             && stage.contains("ah_starting_point_materialize_vcs_baseline")
+            && stage.contains("ah_starting_point_force_refresh_tracked_checkouts")
+            && stage.contains("checkout-index --force -z --stdin")
+            && !stage.contains("checkout-index --all --force")
+            && stage.contains("-e .ah-layer3-checkout-materialized")
+            && stage.contains("ah_starting_point_require_clean_tracked_source")
             && stage.contains("workspace delta apply --help")
             && stage.contains("\"$AH_DELTA_BIN\" workspace delta apply"),
-        "dirty starting-point stage must materialize the requested VCS baseline, then apply the generated workspace delta with a verified guest ah binary"
+        "dirty starting-point stage must materialize the requested VCS baseline, preserve the provider checkout marker, then apply the generated workspace delta with a verified guest ah binary"
+    );
+    let submodule_cleanliness_check =
+        extract_shell_here_doc_assignment(&stage, "submodule_cleanliness_check");
+    assert!(
+        stage
+            .contains("git submodule foreach --quiet --recursive \"$submodule_cleanliness_check\""),
+        "recursive submodule cleanliness checks must hand the defined nested script directly to git submodule foreach"
+    );
+    assert!(
+        submodule_cleanliness_check.contains("git config --global --add safe.directory \"$(pwd -P)\" >/dev/null 2>&1 || true")
+            && submodule_cleanliness_check.contains(
+                "if status=\"$(git status --short --untracked-files=no --ignore-submodules=none 2>&1)\"; then"
+            )
+            && submodule_cleanliness_check.contains("if [ \"$status_code\" != \"0\" ]; then")
+            && submodule_cleanliness_check.contains("if [ -n \"$status\" ]; then")
+            && submodule_cleanliness_check.contains("exit \"$status_code\"")
+            && submodule_cleanliness_check.contains("exit 1"),
+        "recursive submodule cleanliness checks must define the nested status audit, preserve diagnostics, and propagate exact non-1 failures"
+    );
+    assert!(
+        !submodule_cleanliness_check.contains("[["),
+        "nested recursive submodule cleanliness checks must stay POSIX-shell compatible because git submodule foreach does not guarantee bash"
+    );
+    let posix_check_dir = tempfile::tempdir().expect("create temp dir");
+    let posix_check_script = posix_check_dir.path().join("submodule-cleanliness-check.sh");
+    fs::write(
+        &posix_check_script,
+        format!("displaypath='platform tools'\n{submodule_cleanliness_check}\n"),
+    )
+    .expect("write extracted submodule cleanliness check");
+    let posix_parse = Command::new("sh")
+        .arg("-n")
+        .arg(&posix_check_script)
+        .output()
+        .expect("parse extracted submodule cleanliness check with sh");
+    if !posix_parse.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_stage_submodule_cleanliness_check_is_posix_shell",
+            &posix_parse,
+        );
+        panic!(
+            "recursive submodule cleanliness check must parse under /bin/sh; full output written to {}",
+            log.display()
+        );
+    }
+    assert!(
+        !stage.contains("submodule_paths=\"$(git submodule foreach"),
+        "recursive submodule cleanliness checks must run inside git submodule foreach rather than reparsing emitted path lists"
     );
     let dirty_baseline_pos = stage
         .find(
@@ -1688,6 +4759,17 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && !stage.contains("starting point will still be tagged"),
         "starting-point stage must fail closed when build or verification fails"
     );
+    let cached_verify_pos = stage.find("ah_project_verify_cached_devshell_agent_clis").expect(
+        "starting-point stage must verify the cached devshell before the final clean check",
+    );
+    let final_clean_check_pos =
+        stage.rfind("ah_starting_point_require_clean_tracked_source").expect(
+            "starting-point stage must perform a final tracked-source clean check in clean mode",
+        );
+    assert!(
+        cached_verify_pos < final_clean_check_pos,
+        "clean starting-point stage must fail closed only after build, verify, and cached-devshell activity completes"
+    );
     assert!(
         !stage.contains("rsync"),
         "dirty starting-point stage must not copy the host share into the guest workspace"
@@ -1740,6 +4822,176 @@ printf 'unexpected success\n'
 }
 
 #[test]
+fn agent_harbor_starting_point_clean_mode_requires_usable_git_checkout() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+
+    install_starting_point_stage_common_script(&guest, &common_script);
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must reject a non-git build root; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("has no checkout and no bounded superproject bundle was provided"),
+        "clean starting-point stage must fail closed when neither Layer-3 checkout nor bounded Layer-4 carrier is available; stderr={stderr}"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_rejects_git_status_failures() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    write_fake_git_wrapper(&home_local_bin_dir);
+    fs::write(guest.join("tracked.txt"), "clean\n").expect("write tracked source");
+    run_command_for_test(
+        "git add git-status-failure fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            "tracked.txt",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed git status failure fixture");
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_FAIL_GIT_STATUS", "1")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail closed when git status fails; stderr={stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(91),
+        "non-1 git status failures must propagate their exit status instead of being flattened; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("unable to determine tracked-source cleanliness in superproject")
+            && stderr.contains("synthetic git status failure for testing"),
+        "clean starting-point stage must surface git-status failures instead of treating them as clean; stderr={stderr}"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_rejects_git_config_failures() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    write_fake_git_wrapper(&home_local_bin_dir);
+    fs::write(
+        guest.join(".gitmodules"),
+        "[submodule \"platform tools\"]\n\tpath = platform tools\n\turl = ../platform-source\n",
+    )
+    .expect("write synthetic gitmodules");
+    run_command_for_test(
+        "git add git-config-failure fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            ".gitmodules",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed git config failure fixture");
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .env("AH_TEST_FAIL_GIT_SUBMODULE_PATH_CONFIG", "1")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail closed when git config lookup fails; stderr={stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(92),
+        "non-1 git config failures must propagate their exit status instead of being converted to success; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("synthetic git config failure for testing"),
+        "clean starting-point stage must preserve non-1 git config failures; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("ready at"),
+        "git config failures must stop the starting-point stage before it reports success; stderr={stderr}"
+    );
+}
+
+#[test]
 fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
     let repo = repo_root();
     let stage_script = repo
@@ -1755,6 +5007,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let submodule_source = temp.path().join("platform-source");
     let superproject = temp.path().join("agent-harbor");
+    let submodule_path = "platform tools";
 
     fs::create_dir_all(&submodule_source).expect("create submodule source");
     run_command_for_test(
@@ -1824,13 +5077,13 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
             .arg(&superproject)
             .args(["-c", "protocol.file.allow=always", "submodule", "add"])
             .arg(&submodule_source)
-            .arg("platform"),
+            .arg(submodule_path),
     );
     run_command_for_test(
         "checkout pinned platform gitlink",
         Command::new("git")
             .arg("-C")
-            .arg(superproject.join("platform"))
+            .arg(superproject.join(submodule_path))
             .args(["checkout", pinned_platform_commit.trim()]),
     );
     run_command_for_test(
@@ -1838,7 +5091,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         Command::new("git").arg("-C").arg(&superproject).args([
             "add",
             ".gitmodules",
-            "platform",
+            submodule_path,
             "scripts/dev-vm/stages/agent-harbor-project-common.sh",
         ]),
     );
@@ -1848,20 +5101,20 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         "dirty platform submodule checkout",
         Command::new("git")
             .arg("-C")
-            .arg(superproject.join("platform"))
+            .arg(superproject.join(submodule_path))
             .args(["checkout", newer_platform_commit.trim()]),
     );
     run_command_for_test(
         "point submodule config at credentialed remote",
         Command::new("git").arg("-C").arg(&superproject).args([
             "config",
-            "submodule.platform.url",
+            &format!("submodule.{submodule_path}.url"),
             "https://github.com/agent-harbor/platform.git",
         ]),
     );
     run_command_for_test(
         "point submodule origin at credentialed remote",
-        Command::new("git").arg("-C").arg(superproject.join("platform")).args([
+        Command::new("git").arg("-C").arg(superproject.join(submodule_path)).args([
             "config",
             "remote.origin.url",
             "https://github.com/agent-harbor/platform.git",
@@ -1872,7 +5125,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         Command::new("git").arg("-C").arg(&superproject).args(["status", "--short"]),
     );
     assert!(
-        dirty_status.contains("platform"),
+        dirty_status.contains(submodule_path),
         "fixture must start with a dirty submodule gitlink; status={dirty_status:?}"
     );
 
@@ -1897,7 +5150,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("platform ->") && stderr.contains("(local object)"),
+        stderr.contains(&format!("{submodule_path} ->")) && stderr.contains("(local object)"),
         "clean starting point should reset dirty submodules from local objects before trying credentialed remotes; stderr={stderr}"
     );
     assert!(
@@ -1918,13 +5171,881 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         "git rev-parse cleaned platform commit",
         Command::new("git")
             .arg("-C")
-            .arg(superproject.join("platform"))
+            .arg(superproject.join(submodule_path))
             .args(["rev-parse", "HEAD"]),
     );
     assert_eq!(
         actual_platform_commit.trim(),
         pinned_platform_commit.trim(),
         "clean starting point must reset platform to the superproject gitlink"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes() {
+    run_logged_dependency_recipe_test(
+        "agent-harbor-starting-point-selective-checkout-refresh",
+        |log| {
+            writeln!(
+                log,
+                "executing real Git attribute and recursive-submodule fixture"
+            )?;
+            agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl(
+                log,
+            );
+            Ok(())
+        },
+    );
+}
+
+fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtimes_impl(
+    log: &mut Vec<u8>,
+) {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let direct_source = temp.path().join("direct-source");
+    let nested_source = temp.path().join("nested-source");
+    let unusual_wrapper = ":(glob)odd*?\tname\nwrapper.cmd";
+    // Sort before the binary fixture so the unfixed helper reaches the exact
+    // i/none w/none regression before its independent binary misclassification.
+    let no_newline_file = "a-no-newline.txt";
+    let binary_file = "binary.dat";
+    let executable_wrapper = "executable.cmd";
+    let legacy_crlf_file = "legacy-crlf.txt";
+    let legacy_mixed_crlf_file = "legacy-mixed-crlf.txt";
+    let missing_wrapper = "missing.cmd";
+    let source_link = "ordinary-link";
+    let binary_contents = b"binary\0payload\r\nwith-lf\n";
+
+    let seed = |path: &Path, label: &str| {
+        fs::create_dir_all(path).expect("create checkout fixture");
+        run_command_for_test(
+            &format!("git init {label}"),
+            Command::new("git").arg("-C").arg(path).arg("init"),
+        );
+        fs::write(
+            path.join(".gitattributes"),
+            "* text=auto eol=lf\n\
+             *.cmd text eol=crlf\n\
+             legacy-crlf.txt -text\n\
+             legacy-mixed-crlf.txt -text\n",
+        )
+        .expect("write gitattributes");
+        fs::write(path.join("wrapper.cmd"), b"@echo off\r\nexit /b 0\r\n")
+            .expect("write CRLF wrapper");
+        fs::write(
+            path.join(unusual_wrapper),
+            b"@echo unusual\r\nexit /b 0\r\n",
+        )
+        .expect("write unusual-path CRLF wrapper");
+        fs::write(
+            path.join(missing_wrapper),
+            b"@echo missing\r\nexit /b 0\r\n",
+        )
+        .expect("write CRLF wrapper that will be removed from the worktree");
+        fs::write(
+            path.join(executable_wrapper),
+            b"@echo executable\r\nexit /b 0\r\n",
+        )
+        .expect("write executable CRLF wrapper");
+        fs::set_permissions(
+            path.join(executable_wrapper),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("mark executable wrapper executable");
+        fs::write(path.join(no_newline_file), b"Test task").expect("write regular no-newline file");
+        fs::write(path.join(binary_file), binary_contents).expect("write binary file");
+        fs::write(path.join(legacy_crlf_file), b"legacy\r\ncrlf\r\n")
+            .expect("write legacy CRLF file");
+        fs::write(path.join(legacy_mixed_crlf_file), b"legacy\nmixed-crlf\r\n")
+            .expect("write legacy mixed-EOL file with requested CRLF checkout");
+        fs::write(path.join("ordinary.rs"), b"pub fn unchanged() {}\n")
+            .expect("write ordinary source");
+        std::os::unix::fs::symlink("ordinary.rs", path.join(source_link))
+            .expect("write tracked source symlink");
+        run_command_for_test(
+            &format!("git add {label}"),
+            Command::new("git").arg("-C").arg(path).args(["add", "-A"]),
+        );
+        git_commit_all_for_test(path, &format!("seed {label}"));
+        fs::write(
+            path.join(".gitattributes"),
+            "* text=auto eol=lf\n\
+             *.cmd text eol=crlf\n\
+             legacy-mixed-crlf.txt text=auto eol=crlf\n",
+        )
+        .expect("enable automatic EOL handling without renormalizing legacy index blobs");
+        run_command_for_test(
+            &format!("git add final attributes {label}"),
+            Command::new("git").arg("-C").arg(path).args(["add", ".gitattributes"]),
+        );
+        git_commit_all_for_test(
+            path,
+            &format!("enable automatic EOL attributes for {label}"),
+        );
+    };
+
+    seed(&nested_source, "nested attribute fixture");
+    seed(&direct_source, "direct attribute fixture");
+    run_command_for_test(
+        "add nested attribute submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&direct_source)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&nested_source)
+            .arg("nested"),
+    );
+    git_commit_all_for_test(&direct_source, "add nested submodule");
+
+    seed(&guest, "superproject attribute fixture");
+    run_command_for_test(
+        "add direct attribute submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&guest)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&direct_source)
+            .arg("direct"),
+    );
+    git_commit_all_for_test(&guest, "add direct submodule");
+    run_command_for_test(
+        "initialize recursive attribute submodules",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ]),
+    );
+
+    let checkouts = [
+        guest.clone(),
+        guest.join("direct"),
+        guest.join("direct/nested"),
+    ];
+    let gitlink_report = command_stdout_for_test(
+        "inspect direct submodule gitlink EOL state",
+        Command::new("git")
+            .arg("-C")
+            .arg(&guest)
+            .args(["ls-files", "--stage", "--eol", "--", "direct"]),
+    );
+    assert!(
+        gitlink_report.starts_with("160000 ")
+            && gitlink_report.contains(" 0\ti/      w/")
+            && gitlink_report.ends_with("\tdirect\n"),
+        "fixture must expose the recursive submodule root as a mode-160000 gitlink; report={gitlink_report:?}"
+    );
+    for checkout in &checkouts {
+        fs::write(checkout.join("wrapper.cmd"), b"@echo off\nexit /b 0\n")
+            .expect("write normalized-but-attribute-mismatched wrapper");
+        fs::write(
+            checkout.join(unusual_wrapper),
+            b"@echo unusual\nexit /b 0\r\n",
+        )
+        .expect("write unusual-path mixed-EOL attribute-mismatched wrapper");
+        fs::write(
+            checkout.join(executable_wrapper),
+            b"@echo executable\nexit /b 0\n",
+        )
+        .expect("write executable LF attribute-mismatched wrapper");
+        fs::remove_file(checkout.join(missing_wrapper))
+            .expect("remove tracked wrapper from worktree");
+        for wrapper in ["wrapper.cmd", unusual_wrapper, executable_wrapper] {
+            let normalized_diff = Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .arg("--literal-pathspecs")
+                .args(["diff", "--quiet", "--"])
+                .arg(wrapper)
+                .output()
+                .expect("run git diff --quiet for LF wrapper");
+            assert!(
+                normalized_diff.status.success(),
+                "fixture must be Git-clean despite the wrong checkout EOL for {wrapper:?} at {}",
+                checkout.display()
+            );
+        }
+        let unusual_eol_report = command_stdout_for_test(
+            "inspect literal unusual-path EOL state",
+            Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .arg("--literal-pathspecs")
+                .args(["ls-files", "--eol", "-z", "--"])
+                .arg(unusual_wrapper),
+        );
+        assert!(
+            unusual_eol_report.contains("i/lf")
+                && unusual_eol_report.contains("w/mixed")
+                && unusual_eol_report.contains("attr/text eol=crlf")
+                && unusual_eol_report.ends_with(&format!("\t{unusual_wrapper}\0")),
+            "fixture must require CRLF checkout conversion for a literal tab/newline path in {}; report={unusual_eol_report:?}",
+            checkout.display()
+        );
+
+        let eol_report = command_stdout_for_test(
+            "inspect checkout EOL state matrix",
+            Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .args(["ls-files", "--eol", "--"])
+                .args([
+                    no_newline_file,
+                    binary_file,
+                    source_link,
+                    missing_wrapper,
+                    legacy_crlf_file,
+                    legacy_mixed_crlf_file,
+                ]),
+        );
+        let source_link_stage = command_stdout_for_test(
+            "inspect symlink index mode",
+            Command::new("git").arg("-C").arg(checkout).args([
+                "ls-files",
+                "--stage",
+                "--",
+                source_link,
+            ]),
+        );
+        assert!(
+            source_link_stage.starts_with("120000 "),
+            "fixture must store the source link as mode 120000 in {}; stage={source_link_stage:?}",
+            checkout.display()
+        );
+        let executable_stage = command_stdout_for_test(
+            "inspect executable index mode",
+            Command::new("git").arg("-C").arg(checkout).args([
+                "ls-files",
+                "--stage",
+                "--",
+                executable_wrapper,
+            ]),
+        );
+        assert!(
+            executable_stage.starts_with("100755 "),
+            "fixture must store the executable wrapper as mode 100755 in {}; stage={executable_stage:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/none")
+                    && line.contains("w/none")
+                    && line.contains("attr/text=auto eol=lf")
+                    && line.ends_with(no_newline_file)
+            }),
+            "fixture must reproduce Git's regular no-newline state in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        let no_newline_stage = command_stdout_for_test(
+            "inspect regular no-newline index mode",
+            Command::new("git").arg("-C").arg(checkout).args([
+                "ls-files",
+                "--stage",
+                "--",
+                no_newline_file,
+            ]),
+        );
+        assert!(
+            no_newline_stage.starts_with("100644 ")
+                && no_newline_stage.trim_end().ends_with(no_newline_file),
+            "fixture must store the nine-byte no-newline file as a regular mode-100644 blob in {}; stage={no_newline_stage:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/-text")
+                    && line.contains("w/-text")
+                    && line.contains("attr/text=auto eol=lf")
+                    && line.ends_with(binary_file)
+            }),
+            "fixture must expose Git's binary state in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/  ")
+                    && line.contains("w/  ")
+                    && line.contains("attr/text=auto eol=lf")
+                    && line.ends_with(source_link)
+            }),
+            "fixture must expose Git's non-regular symlink state in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        assert!(
+            eol_report.lines().any(|line| {
+                line.contains("i/lf")
+                    && line.split_whitespace().any(|field| field == "w/")
+                    && line.contains("attr/text eol=crlf")
+                    && line.ends_with(missing_wrapper)
+            }),
+            "fixture must expose an absent regular worktree file in {}; report={eol_report:?}",
+            checkout.display()
+        );
+        for (legacy_file, index_and_worktree_eol, attribute) in [
+            (legacy_crlf_file, "crlf", "attr/text=auto eol=lf"),
+            (legacy_mixed_crlf_file, "mixed", "attr/text=auto eol=crlf"),
+        ] {
+            assert!(
+                eol_report.lines().any(|line| {
+                    line.contains(&format!("i/{index_and_worktree_eol}"))
+                        && line.contains(&format!("w/{index_and_worktree_eol}"))
+                        && line.contains(attribute)
+                        && line.ends_with(legacy_file)
+                }),
+                "fixture must expose Git's preserved text=auto index semantics for {legacy_file} in {}; report={eol_report:?}",
+                checkout.display()
+            );
+        }
+    }
+    let preserved_mtimes = checkouts
+        .iter()
+        .flat_map(|checkout| {
+            [
+                "ordinary.rs",
+                no_newline_file,
+                binary_file,
+                legacy_crlf_file,
+                legacy_mixed_crlf_file,
+            ]
+            .into_iter()
+            .map(move |preserved_file| {
+                let source_path = checkout.join(preserved_file);
+                let historical_mtime = std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_000_000_000);
+                fs::File::open(&source_path)
+                    .and_then(|file| file.set_modified(historical_mtime))
+                    .expect("set deterministic historical source mtime");
+                let mtime = fs::metadata(&source_path)
+                    .and_then(|metadata| metadata.modified())
+                    .expect("read historical source mtime");
+                (source_path, mtime)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+eval "$(awk '/^ah_starting_point_force_refresh_tracked_checkouts\(\)/ { emit = 1 } /^ah_starting_point_require_git_checkout\(\)/ { exit } emit' "$1")"
+cd "$2"
+ah_starting_point_force_refresh_tracked_checkouts
+"#,
+        )
+        .arg("--")
+        .arg(&stage_script)
+        .arg(&guest)
+        .output()
+        .expect("run tracked checkout refresh helper");
+    writeln!(log, "refresh_status={}", output.status).expect("write helper status to test log");
+    writeln!(log, "refresh_stdout:").expect("write helper stdout header to test log");
+    log.extend_from_slice(&output.stdout);
+    writeln!(log, "refresh_stderr:").expect("write helper stderr header to test log");
+    log.extend_from_slice(&output.stderr);
+    if !output.status.success() {
+        panic!("tracked checkout refresh helper failed");
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refreshing mismatched attribute-dependent checkout files"),
+        "refresh helper should log the selective checkout refresh; stderr={stderr}"
+    );
+    for checkout in &checkouts {
+        let expected_files: [(&str, &[u8], &str); 8] = [
+            ("wrapper.cmd", b"@echo off\r\nexit /b 0\r\n", "CRLF wrapper"),
+            (
+                unusual_wrapper,
+                b"@echo unusual\r\nexit /b 0\r\n",
+                "literal unusual-path wrapper",
+            ),
+            (
+                executable_wrapper,
+                b"@echo executable\r\nexit /b 0\r\n",
+                "executable wrapper",
+            ),
+            (
+                missing_wrapper,
+                b"@echo missing\r\nexit /b 0\r\n",
+                "missing regular file",
+            ),
+            (no_newline_file, b"Test task", "nine-byte no-newline blob"),
+            (binary_file, binary_contents, "binary blob"),
+            (legacy_crlf_file, b"legacy\r\ncrlf\r\n", "legacy CRLF blob"),
+            (
+                legacy_mixed_crlf_file,
+                b"legacy\nmixed-crlf\r\n",
+                "legacy mixed-EOL blob",
+            ),
+        ];
+        for (path, expected, description) in expected_files {
+            assert_eq!(
+                fs::read(checkout.join(path)).expect("read selectively refreshed file"),
+                expected,
+                "selective refresh produced wrong bytes for {description} in {}",
+                checkout.display()
+            );
+        }
+        assert_ne!(
+            fs::metadata(checkout.join(executable_wrapper))
+                .expect("read executable wrapper metadata")
+                .permissions()
+                .mode()
+                & 0o111,
+            0,
+            "selective refresh must preserve the executable mode in {}",
+            checkout.display()
+        );
+        assert_eq!(
+            fs::read_link(checkout.join(source_link)).expect("read tracked source symlink"),
+            Path::new("ordinary.rs"),
+            "non-regular symlinks must remain untouched in {}",
+            checkout.display()
+        );
+        let clean_status = command_stdout_for_test(
+            "inspect checkout status after selective refresh",
+            Command::new("git").arg("-C").arg(checkout).args(["status", "--short"]),
+        );
+        assert_eq!(
+            clean_status,
+            "",
+            "selective refresh must leave the checkout clean in {}",
+            checkout.display()
+        );
+    }
+    for (source_path, original_mtime) in preserved_mtimes {
+        assert_eq!(
+            fs::metadata(&source_path)
+                .and_then(|metadata| metadata.modified())
+                .expect("read preserved source mtime after refresh"),
+            original_mtime,
+            "unchanged tracked source mtime was rewritten for {}",
+            source_path.display()
+        );
+    }
+}
+
+#[test]
+fn agent_harbor_starting_point_refresh_fails_closed_on_invalid_git_plumbing() {
+    run_logged_dependency_recipe_test(
+        "agent-harbor-starting-point-refresh-fails-closed-on-invalid-git-plumbing",
+        |log| {
+            let repo = repo_root();
+            let stage_script = repo
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh");
+            let temp = tempfile::tempdir()?;
+            let checkout = temp.path().join("checkout");
+            let bin_dir = temp.path().join("bin");
+            fs::create_dir_all(&checkout)?;
+            fs::create_dir_all(&bin_dir)?;
+            run_command_for_test(
+                "git init malformed-EOL fixture",
+                Command::new("git").arg("-C").arg(&checkout).arg("init"),
+            );
+            write_executable_script(
+                &bin_dir.join("git"),
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+command=""
+for arg in "$@"; do
+  case "$arg" in
+  ls-files | checkout-index) command="$arg" ;;
+  esac
+done
+case "$command:${AH_FAKE_GIT_SCENARIO:?}" in
+ls-files:unterminated)
+  printf '100644\t0\tnone\tnone\ttext=auto eol=lf\ttruncated.txt'
+  ;;
+ls-files:malformed)
+  printf '100644\t0\tmissing-fields\0'
+  ;;
+ls-files:unmerged)
+  printf '100644\t2\tlf\tlf\ttext eol=lf\tconflict.txt\0'
+  ;;
+ls-files:ls-files-error)
+  echo 'synthetic ls-files failure' >&2
+  exit 73
+  ;;
+ls-files:checkout-error)
+  printf '100644\t0\tlf\t\ttext eol=crlf\t:(glob)literal*.cmd\0'
+  ;;
+checkout-index:checkout-error)
+  echo 'synthetic checkout-index failure' >&2
+  exit 74
+  ;;
+ls-files:forced-binary-crlf)
+  printf '100644\t0\t-text\t-text\ttext eol=crlf\tforced.bin\0'
+  ;;
+*)
+  echo "unexpected fake git invocation for ${AH_FAKE_GIT_SCENARIO:-unset}: $*" >&2
+  exit 97
+  ;;
+esac
+"#,
+            );
+
+            for (scenario, expected_status, expected_diagnostic) in [
+                ("unterminated", 2, "unterminated git ls-files record"),
+                ("malformed", 2, "malformed git ls-files record"),
+                (
+                    "unmerged",
+                    2,
+                    "malformed or non-stage-zero regular index entry",
+                ),
+                ("ls-files-error", 73, "unable to inspect checkout EOL state"),
+                ("checkout-error", 74, "synthetic checkout-index failure"),
+                (
+                    "forced-binary-crlf",
+                    2,
+                    "cannot verify forced-text CRLF conversion for binary index entry",
+                ),
+            ] {
+                let output = Command::new("bash")
+                    .arg("-c")
+                    .arg(
+                        r#"
+set -euo pipefail
+eval "$(awk '/^ah_starting_point_force_refresh_tracked_checkouts\(\)/ { emit = 1 } /^ah_starting_point_require_git_checkout\(\)/ { exit } emit' "$1")"
+cd "$2"
+ah_starting_point_force_refresh_tracked_checkouts
+"#,
+                    )
+                    .arg("--")
+                    .arg(&stage_script)
+                    .arg(&checkout)
+                    .env("AH_FAKE_GIT_SCENARIO", scenario)
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}",
+                            bin_dir.display(),
+                            std::env::var("PATH").unwrap_or_default()
+                        ),
+                    )
+                    .output()?;
+                writeln!(log, "scenario={scenario} status={}", output.status)?;
+                writeln!(log, "stdout:")?;
+                log.extend_from_slice(&output.stdout);
+                writeln!(log, "stderr:")?;
+                log.extend_from_slice(&output.stderr);
+
+                anyhow::ensure!(
+                    output.status.code() == Some(expected_status),
+                    "{scenario} must fail closed with status {expected_status}, got {}",
+                    output.status
+                );
+                anyhow::ensure!(
+                    String::from_utf8_lossy(&output.stderr).contains(expected_diagnostic),
+                    "{scenario} must report diagnostic {expected_diagnostic:?}"
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_rejects_tracked_source_mutated_by_build_command() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    let sanitized_bin_dir =
+        home.join(".local").join("state").join("nix").join("profile").join("bin");
+    let devshell_dir = home.join(".cache").join("agent-devshells");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::create_dir_all(&home).expect("create fake HOME");
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized PATH dir");
+    fs::create_dir_all(&devshell_dir).expect("create fake devshell cache dir");
+    write_fake_nix_print_dev_env(&home_local_bin_dir);
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
+
+    fs::write(guest.join("flake.nix"), "{ }\n").expect("write flake marker");
+    fs::write(guest.join("tracked.txt"), "clean\n").expect("write tracked source");
+    run_command_for_test(
+        "git add clean mutation fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            "flake.nix",
+            "tracked.txt",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed clean mutation fixture");
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_AGENT_SANITIZED_TOOL_BIN_DIR", &sanitized_bin_dir)
+        .env("AH_PROJECT_CODEX_SANITIZED_PATH", &sanitized_bin_dir)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env(
+            "AH_STARTING_POINT_BUILD_COMMAND",
+            "printf 'build-ran\\n'; printf 'mutated\\n' > tracked.txt",
+        )
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "printf 'verify-ran\\n'")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail when the build command mutates tracked source; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("build-ran")
+            && stderr.contains("verify-ran")
+            && stderr.contains("verification: PASS")
+            && stderr.contains("caching nix develop environment path:.")
+            && stderr.contains("verifying cached agent devshell command surface")
+            && stderr.contains("verifying cached agent devshell shims on Codex sanitized PATH")
+            && stderr.contains("tracked source cleanliness check"),
+        "clean-mode failure must happen after build, verify, and cached-devshell activity; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("tracked.txt"),
+        "clean-mode failure must identify the tracked file that was mutated; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(guest.join("tracked.txt")).expect("read mutated tracked source"),
+        "mutated\n",
+        "failing clean mode should leave the mutated tracked source in place for diagnosis"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_clean_mode_recursively_reports_dirty_submodule_paths() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let submodule_source = temp.path().join("platform-source");
+    let superproject = temp.path().join("agent-harbor");
+    let home = temp.path().join("home");
+    let home_local_bin_dir = home.join(".local").join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    let sanitized_bin_dir =
+        home.join(".local").join("state").join("nix").join("profile").join("bin");
+    let devshell_dir = home.join(".cache").join("agent-devshells");
+    let submodule_path = "platform tools";
+
+    fs::create_dir_all(&submodule_source).expect("create submodule source");
+    run_command_for_test(
+        "git init recursive submodule source",
+        Command::new("git").arg("-C").arg(&submodule_source).arg("init"),
+    );
+    fs::write(submodule_source.join("platform.txt"), "pinned\n").expect("write submodule file");
+    run_command_for_test(
+        "git add recursive submodule source file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&submodule_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&submodule_source, "seed recursive submodule source");
+
+    fs::create_dir_all(&superproject).expect("create superproject");
+    run_command_for_test(
+        "git init recursive superproject",
+        Command::new("git").arg("-C").arg(&superproject).arg("init"),
+    );
+    let common_dest = superproject
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common parent"))
+        .expect("create common script parent");
+    fs::copy(&common_script, &common_dest).expect("copy common script fixture");
+    fs::write(superproject.join("flake.nix"), "{ }\n").expect("write flake marker");
+    run_command_for_test(
+        "git add recursive submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&submodule_source)
+            .arg(submodule_path),
+    );
+    run_command_for_test(
+        "git add recursive superproject fixture",
+        Command::new("git").arg("-C").arg(&superproject).args([
+            "add",
+            ".gitmodules",
+            "flake.nix",
+            submodule_path,
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&superproject, "seed recursive submodule fixture");
+
+    fs::create_dir_all(&home).expect("create fake HOME");
+    fs::create_dir_all(&home_local_bin_dir).expect("create fake HOME bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized PATH dir");
+    fs::create_dir_all(&devshell_dir).expect("create fake devshell cache dir");
+    write_fake_nix_print_dev_env(&home_local_bin_dir);
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_AGENT_SANITIZED_TOOL_BIN_DIR", &sanitized_bin_dir)
+        .env("AH_PROJECT_CODEX_SANITIZED_PATH", &sanitized_bin_dir)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+        .env("AH_PROJECT_BUILD_ROOT", &superproject)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env(
+            "AH_STARTING_POINT_BUILD_COMMAND",
+            "printf 'submodule-mutated\\n' > 'platform tools/platform.txt'",
+        )
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "clean starting-point stage must fail when a submodule tracked file is mutated; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("tracked source cleanliness check")
+            && stderr.contains("clean starting-point materialization left tracked source dirty in submodule 'platform tools'")
+            && stderr.contains("platform.txt"),
+        "recursive clean-mode failure must identify the dirty submodule path and tracked file; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("left tracked source dirty in superproject"),
+        "submodule worktree dirtiness must be reported from the recursive submodule audit instead of being flattened into the superproject; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(superproject.join(submodule_path).join("platform.txt"))
+            .expect("read mutated submodule file"),
+        "submodule-mutated\n",
+        "failing clean mode should leave the mutated submodule file in place for diagnosis"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_dirty_mode_allows_preapplied_tracked_delta() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let guest = temp.path().join("guest-agent-harbor");
+
+    init_starting_point_stage_repo(&guest, &common_script);
+    fs::write(guest.join("tracked.txt"), "baseline\n").expect("write baseline tracked source");
+    run_command_for_test(
+        "git add dirty fixture",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "add",
+            "tracked.txt",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&guest, "seed dirty fixture");
+
+    fs::write(guest.join("tracked.txt"), "dirty delta\n").expect("write preapplied dirty delta");
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "dirty")
+        .env("AH_STARTING_POINT_REF", "HEAD")
+        .env("AH_WORKSPACE_DELTA_APPLIED", "1")
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_dirty_mode_allows_preapplied_tracked_delta",
+            &output,
+        );
+        panic!(
+            "dirty starting-point stage failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("dirty mode: using pre-applied ah-workspace-delta state"),
+        "dirty starting-point stage must accept an already-applied tracked delta; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(guest.join("tracked.txt")).expect("read dirty tracked source"),
+        "dirty delta\n",
+        "dirty mode must preserve its preapplied tracked delta"
+    );
+    let dirty_status = command_stdout_for_test(
+        "git status after dirty starting-point stage",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "status",
+            "--short",
+            "--untracked-files=no",
+        ]),
+    );
+    assert!(
+        dirty_status.contains("tracked.txt"),
+        "dirty mode must remain allowed to contain the preapplied tracked delta; status={dirty_status:?}"
     );
 }
 
@@ -5217,7 +9338,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             && nix_module.contains("/usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
             && nix_module.contains("NoNewPrivileges = false")
             && nix_module.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-            && nix_module.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+            && nix_module.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
@@ -5310,15 +9431,15 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          devshell warmup substitutes cached dependencies instead of building them from source"
     );
     assert!(
-        nix_base.contains("package = pkgs.agentfs-daemon;")
-            && !nix_base.contains("package = pkgs.agentfs-daemon or ahPackage;"),
-        "NixOS VM base must use the split agentfs-daemon package and must not fall back \
-         to the CLI package, which does not provide bin/agentfs-daemon"
+        nix_base.contains("package = pkgs.agentharborfs-daemon;")
+            && !nix_base.contains("package = pkgs.agentharborfs-daemon or ahPackage;"),
+        "NixOS VM base must use the split agentharborfs-daemon package and must not fall back \
+         to the CLI package, which does not provide bin/agentharborfs-daemon"
     );
     assert!(
-        nix_base.contains("pkgs.agentfs-interpose-shim"),
-        "NixOS VM base must install the AgentFS interpose shim package so in-VM \
-         AgentFS sessions can preload file-I/O interception without source-tree repair"
+        nix_base.contains("pkgs.agentharborfs-interpose-shim"),
+        "NixOS VM base must install the AgentHarborFS interpose shim package so in-VM \
+         AgentHarborFS sessions can preload file-I/O interception without source-tree repair"
     );
     assert!(
         nix_base.contains("--idle-shutdown never"),
@@ -5326,55 +9447,57 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          owns session cleanup and long-running reviews must not lose their control stream"
     );
     assert!(
-        nix_base
-            .contains("systemd.services.ah-enrollment-daemon.environment.AGENTFS_INTERPOSE_SOCKET")
-            && nix_base.contains("config.services.agentfs-daemon.socketPath"),
-        "NixOS VM base must pass the AgentFS daemon socket into ah-enrollment-daemon so VM sessions can prepare AgentFS branches"
+        nix_base.contains(
+            "systemd.services.ah-enrollment-daemon.environment.AGENTHARBORFS_INTERPOSE_SOCKET"
+        ) && nix_base.contains("config.services.agentharborfs-daemon.socketPath"),
+        "NixOS VM base must pass the AgentHarborFS daemon socket into ah-enrollment-daemon so VM sessions can prepare AgentHarborFS branches"
     );
     let packages_nix =
         fs::read_to_string(repo.join("nix/packages.nix")).expect("read packages.nix");
     assert!(
-        packages_nix.contains("agentfs-interpose-shim-portable")
-            && packages_nix.contains("agentfs-daemon-portable")
-            && packages_nix.contains("agentfs-interpose-shim-binary")
-            && packages_nix.contains("agentfs-daemon-binary"),
-        "Nix package outputs must expose both Nix-native and portable AgentFS daemon/shim \
+        packages_nix.contains("agentharborfs-interpose-shim-portable")
+            && packages_nix.contains("agentharborfs-daemon-portable")
+            && packages_nix.contains("agentharborfs-interpose-shim-binary")
+            && packages_nix.contains("agentharborfs-daemon-binary"),
+        "Nix package outputs must expose both Nix-native and portable AgentHarborFS daemon/shim \
          artifacts for VM images, devcontainers, nFPM packages, and portable tarballs"
     );
     let sc27_base_images =
         fs::read_to_string(repo.join("nix/sc27-base-images.nix")).expect("read SC27 image wiring");
     assert!(
-        sc27_base_images.contains("agentfs-daemon = self'.packages.agentfs-daemon;")
-            && sc27_base_images
-                .contains("agentfs-interpose-shim = self'.packages.agentfs-interpose-shim;"),
-        "SC27 NixOS image overlay must provide split AgentFS daemon and shim packages so \
-         in-VM AgentFS services have executable/control-plane and preload payloads"
+        sc27_base_images.contains("agentharborfs-daemon = self'.packages.agentharborfs-daemon;")
+            && sc27_base_images.contains(
+                "agentharborfs-interpose-shim = self'.packages.agentharborfs-interpose-shim;"
+            ),
+        "SC27 NixOS image overlay must provide split AgentHarborFS daemon and shim packages so \
+         in-VM AgentHarborFS services have executable/control-plane and preload payloads"
     );
-    let agentfs_module = fs::read_to_string(repo.join("nix/nixos-modules/agentfs-daemon.nix"))
-        .expect("read AgentFS daemon module");
+    let agentharborfs_module =
+        fs::read_to_string(repo.join("nix/nixos-modules/agentharborfs-daemon.nix"))
+            .expect("read AgentHarborFS daemon module");
     assert!(
-        agentfs_module.contains("requires a package providing bin/agentfs-daemon")
-            && !agentfs_module.contains("pkgs.agent-harbor or pkgs.ah"),
-        "AgentFS daemon NixOS module must fail loudly when the daemon package is missing \
+        agentharborfs_module.contains("requires a package providing bin/agentharborfs-daemon")
+            && !agentharborfs_module.contains("pkgs.agent-harbor or pkgs.ah"),
+        "AgentHarborFS daemon NixOS module must fail loudly when the daemon package is missing \
          instead of silently selecting an AH CLI package"
     );
     assert!(
-        agentfs_module.contains(
-            "unitConfig.ConditionPathIsExecutable = \"${cfg.package}/bin/agentfs-daemon\";"
+        agentharborfs_module.contains(
+            "unitConfig.ConditionPathIsExecutable = \"${cfg.package}/bin/agentharborfs-daemon\";"
         ),
-        "AgentFS daemon NixOS service must skip cleanly when a cached base image carries \
+        "AgentHarborFS daemon NixOS service must skip cleanly when a cached base image carries \
          a stale daemon store path instead of restart-looping before project bootstrap can repair it"
     );
     assert!(
-        agentfs_module.contains("socketGroup = lib.mkOption")
-            && agentfs_module.contains("default = \"ah-enroll-client\"")
-            && agentfs_module.contains(
-                "\"d /var/lib/agentfs-daemon                 2750 root ${cfg.socketGroup} -\""
+        agentharborfs_module.contains("socketGroup = lib.mkOption")
+            && agentharborfs_module.contains("default = \"ah-enroll-client\"")
+            && agentharborfs_module.contains(
+                "\"d /var/lib/agentharborfs-daemon                 2750 root ${cfg.socketGroup} -\""
             )
-            && agentfs_module.contains("ExecStartPre = [")
-            && agentfs_module.contains("-${pkgs.coreutils}/bin/rm -f ${cfg.socketPath}")
-            && agentfs_module.contains("UMask = \"0007\""),
-        "AgentFS daemon NixOS service must create and repair a group-reachable socket \
+            && agentharborfs_module.contains("ExecStartPre = [")
+            && agentharborfs_module.contains("-${pkgs.coreutils}/bin/rm -f ${cfg.socketPath}")
+            && agentharborfs_module.contains("UMask = \"0007\""),
+        "AgentHarborFS daemon NixOS service must create and repair a group-reachable socket \
          directory with a cooperative umask so in-VM enrollment clients can connect \
          without falling back to raw workspace execution"
     );
@@ -5411,14 +9534,14 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS devcontainer sudoers must preserve the agent devshell runtime env through the drop-privs bridge"
     );
     assert!(
-        sc28.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
-        "NixOS devcontainer sudoers must preserve AgentFS interpose branch and preload env through the drop-privs bridge"
+        sc28.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+        "NixOS devcontainer sudoers must preserve AgentHarborFS interpose branch and preload env through the drop-privs bridge"
     );
     assert!(
-        sc28.contains("agentfsInterposeShimPackage")
-            && sc28.contains("agentfs-interpose-shim-binary"),
-        "NixOS devcontainer images must include the AgentFS interpose shim package so \
-         containerized sessions can preload AgentFS branches without host filesystem access"
+        sc28.contains("agentharborfsInterposeShimPackage")
+            && sc28.contains("agentharborfs-interpose-shim-binary"),
+        "NixOS devcontainer images must include the AgentHarborFS interpose shim package so \
+         containerized sessions can preload AgentHarborFS branches without host filesystem access"
     );
     assert!(
         sc28.contains("includeNixDB = true;"),
@@ -5513,7 +9636,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             ) && text.contains(
                 "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"
             ) && text.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-                && text.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+                && text.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
             "{dockerfile} must grant only the internal drop-privs helper to ah-enroll"
         );
     }
@@ -5525,9 +9648,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         let text = fs::read_to_string(repo.join(dockerfile))
             .unwrap_or_else(|error| panic!("read {dockerfile}: {error}"));
         assert!(
-            text.contains("AH_AGENTFS_INTERPOSE_SHIM_PATH")
-                && text.contains("install-agentfs-interpose-shim.sh"),
-            "{dockerfile} must accept and install a build-time AgentFS interpose shim \
+            text.contains("AH_AGENTHARBORFS_INTERPOSE_SHIM_PATH")
+                && text.contains("install-agentharborfs-interpose-shim.sh"),
+            "{dockerfile} must accept and install a build-time AgentHarborFS interpose shim \
              instead of requiring write access to the host source tree"
         );
     }
@@ -5535,10 +9658,10 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         fs::read_to_string(repo.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"))
             .expect("read shared project bootstrap helper");
     assert!(
-        project_common.contains("ah_project_install_agentfs_interpose_shim")
-            && project_common.contains("AH_HOST_AGENTFS_INTERPOSE_SHIM_PATH")
-            && project_common.contains("/usr/local/lib/libagentfs_interpose_shim.so"),
-        "shared VM/devcontainer project bootstrap must install a provided AgentFS interpose \
+        project_common.contains("ah_project_install_agentharborfs_interpose_shim")
+            && project_common.contains("AH_HOST_AGENTHARBORFS_INTERPOSE_SHIM_PATH")
+            && project_common.contains("/usr/local/lib/libagentharborfs_interpose_shim.so"),
+        "shared VM/devcontainer project bootstrap must install a provided AgentHarborFS interpose \
          shim at the runtime path used by in-guest ah launches"
     );
     for bootstrap in [
@@ -5548,9 +9671,9 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         let text = fs::read_to_string(repo.join(bootstrap))
             .unwrap_or_else(|error| panic!("read {bootstrap}: {error}"));
         assert!(
-            text.contains("ah_project_install_agentfs_interpose_shim \"$SOURCE_ROOT\""),
-            "{bootstrap} must install the AgentFS interpose shim before sessions prepare \
-             AgentFS branches"
+            text.contains("ah_project_install_agentharborfs_interpose_shim \"$SOURCE_ROOT\""),
+            "{bootstrap} must install the AgentHarborFS interpose shim before sessions prepare \
+             AgentHarborFS branches"
         );
     }
     let linux_vm_bootstrap =
@@ -5577,7 +9700,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/bin/ah --log-file /dev/null server drop-privs-exec *")
             && postinstall.contains("$USER_AH_ENROLL ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *")
             && postinstall.contains("AH_AGENT_NIX_DEVSHELL AH_AGENT_NIX_DEVELOP")
-            && postinstall.contains("AGENTFS_INTERPOSE_EXE AGENTFS_INTERPOSE_RUNTIME_DIR AGENTFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
+            && postinstall.contains("AGENTHARBORFS_INTERPOSE_EXE AGENTHARBORFS_INTERPOSE_RUNTIME_DIR AGENTHARBORFS_BRANCH_ID LD_PRELOAD DYLD_INSERT_LIBRARIES"),
         "Linux postinstall must install the same narrow drop-privs sudoers bridge"
     );
 
@@ -5770,8 +9893,11 @@ fn qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state() {
             "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
         ) && bootstrap_dropin.contains("ReadWritePaths=")
             && bootstrap_dropin.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
-            && bootstrap_dropin.contains("ProtectHome=false"),
-        "QEMU stale-image bootstrap repair must stage and scrub the transient handoff and retain creator-key home access under the short-lived unit; full script: {}",
+            && bootstrap_dropin.contains("ProtectHome=false")
+            && bootstrap_dropin
+                .contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier")
+            && !bootstrap_dropin.contains("--allow-missing-carrier"),
+        "QEMU stale-image bootstrap repair must stage and scrub the transient handoff, retain creator-key home access, and remain strict after image capture; full script: {}",
         log.display()
     );
 
@@ -5794,6 +9920,541 @@ fn qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state() {
         "QEMU stale-image enrollment repair must grant exactly the service state tree, not /var/lib/ah; full script: {}",
         log.display()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently() {
+    run_logged_dependency_recipe_test("linux-vm-missing-agentharborfs-service", |log| {
+        let script_path =
+            repo_root().join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh");
+        let script = fs::read_to_string(&script_path)?;
+        let systemd_helpers_start = script
+            .find("ah_linux_vm_systemd_override_root() {")
+            .ok_or_else(|| anyhow::anyhow!("systemd override-root helper is missing"))?;
+        let systemd_helpers_end = script[systemd_helpers_start..]
+            .find("ah_linux_vm_nix_conf_has_cache_trust() {")
+            .map(|offset| systemd_helpers_start + offset)
+            .ok_or_else(|| anyhow::anyhow!("systemd helper boundary is missing"))?;
+        let installer_start = script
+            .find("ah_linux_vm_install_agentharborfs_daemon_systemd_override() {")
+            .ok_or_else(|| anyhow::anyhow!("AgentHarborFS service installer is missing"))?;
+        let installer_end_marker = "\n}\n\nif ah_linux_vm_project_roots_are_equal; then";
+        let installer_end = script[installer_start..]
+            .find(installer_end_marker)
+            .map(|offset| installer_start + offset + 3)
+            .ok_or_else(|| {
+                anyhow::anyhow!("AgentHarborFS service installer boundary is missing")
+            })?;
+
+        let temp = tempfile::tempdir()?;
+        let etc = temp.path().join("etc");
+        let systemd_control = etc.join("systemd/system.control");
+        let obsolete_dropin = systemd_control
+            .join("agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf");
+        let runtime_systemd = temp.path().join("run/systemd/system");
+        let usr_local = temp.path().join("usr-local");
+        let var_lib = temp.path().join("var-lib");
+        let input = temp.path().join("input");
+        let test_bin = temp.path().join("test-bin");
+        let results = temp.path().join("results");
+        for directory in [
+            obsolete_dropin.parent().expect("drop-in parent"),
+            runtime_systemd.as_path(),
+            usr_local.as_path(),
+            var_lib.as_path(),
+            input.as_path(),
+            test_bin.as_path(),
+            results.as_path(),
+        ] {
+            fs::create_dir_all(directory)?;
+        }
+        fs::write(
+            etc.join("passwd"),
+            b"root:x:0:0:root:/root:/bin/sh\nah-enroll:x:0:0:AH enrollment:/nonexistent:/bin/false\n",
+        )?;
+        fs::write(
+            etc.join("group"),
+            // Bubblewrap maps only the invoking user to namespace UID/GID 0.
+            // Give the named fixture group that mapped GID so GNU install can
+            // exercise the production group-selection path inside the namespace.
+            b"root:x:0:\nah-enroll-client:x:0:ah-enroll\n",
+        )?;
+        fs::write(
+            &obsolete_dropin,
+            b"[Service]\nExecStart=\nExecStart=/missing/stale-daemon\n",
+        )?;
+
+        let daemon = input.join("agentharborfs-daemon");
+        let bash = executable_on_path("bash")?.canonicalize()?;
+        let python = executable_on_path("python3")?.canonicalize()?;
+        fs::write(
+            &daemon,
+            format!(
+                "#!{}\n{}",
+                python.display(),
+                r#"import os
+import signal
+import socket
+import sys
+
+expected = [
+    "/var/lib/agentharborfs-daemon/agentharborfs.sock",
+    "--backstore-mode",
+    "HostFs",
+    "--backstore-root",
+    "/var/lib/agentharborfs-daemon/backstore",
+]
+if sys.argv[1:] != expected:
+    raise SystemExit(f"unexpected daemon argv: {sys.argv[1:]!r}")
+
+path = expected[0]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(path)
+listener.listen(4)
+with open(os.environ["AH_TEST_DAEMON_LOG"], "a", encoding="utf-8") as log:
+    log.write("start argv=" + " ".join(sys.argv[1:]) + "\n")
+
+def stop(_signum, _frame):
+    listener.close()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, stop)
+while True:
+    connection, _ = listener.accept()
+    with connection:
+        request = connection.recv(128)
+        with open(os.environ["AH_TEST_DAEMON_LOG"], "a", encoding="utf-8") as log:
+            log.write("request=" + request.decode("ascii") + "\n")
+        if request != b"agentharborfs-ping":
+            raise SystemExit(f"unexpected socket request: {request!r}")
+        connection.sendall(b"agentharborfs-pong")
+"#,
+            ),
+        )?;
+        fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755))?;
+
+        for executable in [
+            "cat", "chmod", "install", "ln", "mkdir", "mktemp", "readlink", "rm", "sleep", "stat",
+            "timeout",
+        ] {
+            std::os::unix::fs::symlink(
+                executable_on_path(executable)?.canonicalize()?,
+                test_bin.join(executable),
+            )?;
+        }
+
+        let shebang = format!("#!{}\n", bash.display());
+        fs::write(
+            test_bin.join("sudo"),
+            format!(
+                "{shebang}{}",
+                r#"set -euo pipefail
+test "${1:-}" = -n
+shift
+run_as=root
+if test "${1:-}" = -u; then
+  run_as="${2:?missing sudo user}"
+  shift 2
+fi
+printf 'user=%s command=' "$run_as" >>"${AH_TEST_SUDO_LOG:?}"
+printf ' %q' "$@" >>"$AH_TEST_SUDO_LOG"
+printf '\n' >>"$AH_TEST_SUDO_LOG"
+if test "$run_as" = ah-enroll; then
+  socket=/var/lib/agentharborfs-daemon/agentharborfs.sock
+  group_entry="$(getent group ah-enroll-client)"
+  group_gid="${group_entry#*:*:}"
+  group_gid="${group_gid%%:*}"
+  members="${group_entry##*:}"
+  test "$group_gid" = "$(stat -c %g "$socket")"
+  case ",$members," in
+    *,ah-enroll,*) ;;
+    *) exit 81 ;;
+  esac
+  socket_mode="$(stat -c %a "$socket")"
+  directory_mode="$(stat -c %a "${socket%/*}")"
+  (( (8#$socket_mode & 0020) != 0 ))
+  (( (8#$directory_mode & 0010) != 0 ))
+fi
+"$@"
+"#,
+            ),
+        )?;
+        fs::write(
+            test_bin.join("getent"),
+            format!(
+                "{shebang}{}",
+                "test \"$#\" -eq 2\ntest \"$1\" = group\ntest \"$2\" = ah-enroll-client\nprintf '%s\\n' 'ah-enroll-client:x:0:ah-enroll'\n",
+            ),
+        )?;
+        fs::write(
+            test_bin.join("id"),
+            format!("{shebang}{}", "test \"${1:-}\" = ah-enroll\n",),
+        )?;
+        fs::write(
+            test_bin.join("systemctl"),
+            format!(
+                "{shebang}{}",
+                r#"set -euo pipefail
+unit=/etc/systemd/system.control/agentharborfs-daemon.service
+target_dropin=/etc/systemd/system.control/multi-user.target.d/50-agentharborfs-daemon.conf
+socket=/var/lib/agentharborfs-daemon/agentharborfs.sock
+pid_file=/run/agentharborfs-daemon-test.pid
+printf '%s\n' "$*" >>"${AH_TEST_SYSTEMCTL_LOG:?}"
+case "$*" in
+  daemon-reload)
+    test -f "$unit"
+    test ! -e /etc/systemd/system.control/agentharborfs-daemon.service.d/10-local-agentharborfs-daemon.conf
+    test "$(stat -c '%u:%g:%a' "$unit")" = 0:0:644
+    test "$(stat -c '%u:%g:%a' "$target_dropin")" = 0:0:644
+    test "$(cat "$target_dropin")" = $'[Unit]\nWants=agentharborfs-daemon.service'
+    test "$(stat -c '%u:%g:%a' /usr/local/bin)" = 0:0:755
+    test "$(stat -c '%u:%g:%a' /usr/local/bin/agentharborfs-daemon)" = 0:0:755
+    test "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon)" = 0:0:2750
+    test "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon/backstore)" = 0:0:750
+    printf 'bin_dir=%s daemon=%s state=%s backstore=%s unit=%s target=%s\n' \
+      "$(stat -c '%u:%g:%a' /usr/local/bin)" \
+      "$(stat -c '%u:%g:%a' /usr/local/bin/agentharborfs-daemon)" \
+      "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon)" \
+      "$(stat -c '%u:%g:%a' /var/lib/agentharborfs-daemon/backstore)" \
+      "$(stat -c '%u:%g:%a' "$unit")" \
+      "$(stat -c '%u:%g:%a' "$target_dropin")" \
+      >>"${AH_TEST_SYSTEMD_VALIDATION_LOG:?}"
+    ;;
+  'show --property=FragmentPath --value agentharborfs-daemon.service')
+    test -f "$unit"
+    printf '%s\n' "$unit"
+    ;;
+  'reset-failed agentharborfs-daemon.service')
+    test -f "$unit"
+    ;;
+  'enable --runtime agentharborfs-daemon.service')
+    mkdir -p /run/systemd/system/multi-user.target.wants
+    ln -sfn "$unit" /run/systemd/system/multi-user.target.wants/agentharborfs-daemon.service
+    ;;
+  'restart agentharborfs-daemon.service')
+    enabled=/run/systemd/system/multi-user.target.wants/agentharborfs-daemon.service
+    test -L "$enabled"
+    test "$(readlink "$enabled")" = "$unit"
+    if test -s "$pid_file"; then
+      previous_pid="$(cat "$pid_file")"
+      kill "$previous_pid" 2>/dev/null || true
+      for _attempt in {1..50}; do
+        if ! kill -0 "$previous_pid" 2>/dev/null; then
+          break
+        fi
+        sleep 0.02
+      done
+    fi
+    rm -f "$socket"
+    (
+      umask 0007
+      exec /usr/local/bin/agentharborfs-daemon \
+        "$socket" \
+        --backstore-mode HostFs \
+        --backstore-root /var/lib/agentharborfs-daemon/backstore
+    ) </dev/null >>"${AH_TEST_DAEMON_STDERR_LOG:?}" 2>&1 &
+    daemon_pid=$!
+    printf '%s\n' "$daemon_pid" >"$pid_file"
+    for _attempt in {1..100}; do
+      if test -S "$socket" && kill -0 "$daemon_pid" 2>/dev/null; then
+        exit 0
+      fi
+      sleep 0.02
+    done
+    exit 82
+    ;;
+  'is-enabled --quiet agentharborfs-daemon.service')
+    enabled=/run/systemd/system/multi-user.target.wants/agentharborfs-daemon.service
+    test -L "$enabled"
+    test "$(readlink "$enabled")" = "$unit"
+    ;;
+  'is-active --quiet agentharborfs-daemon.service')
+    test -S "$socket"
+    test -s "$pid_file"
+    kill -0 "$(cat "$pid_file")"
+    ;;
+  *)
+    printf 'unexpected systemctl invocation: %s\n' "$*" >&2
+    exit 90
+    ;;
+esac
+"#,
+            ),
+        )?;
+        for fixture in ["sudo", "getent", "id", "systemctl"] {
+            fs::set_permissions(test_bin.join(fixture), fs::Permissions::from_mode(0o755))?;
+        }
+
+        let harness = temp.path().join("harness.sh");
+        let mut harness_body = String::from("set -euo pipefail\n");
+        harness_body.push_str(&script[systemd_helpers_start..systemd_helpers_end]);
+        harness_body.push_str(&script[installer_start..installer_end]);
+        harness_body.push_str(
+            r#"
+BASE_FLAVOR=nixos
+SOURCE_TARGET_ROOT=/missing-source-target
+TARGET_ROOT=/missing-target
+id_bin=/test-bin/id
+AH_HOST_AGENTHARBORFS_DAEMON_BINARY=/input/agentharborfs-daemon
+ah_project_can_sudo() { return 0; }
+ah_project_run_devshell_command() { return 99; }
+cleanup_daemon() {
+  if test -s /run/agentharborfs-daemon-test.pid; then
+    kill "$(cat /run/agentharborfs-daemon-test.pid)" 2>/dev/null || true
+  fi
+}
+probe_daemon_as_enrollment_user() {
+  local response
+  response="$(sudo -n -u ah-enroll "${AH_TEST_PYTHON:?}" -c 'import socket; client = socket.socket(socket.AF_UNIX); client.connect("/var/lib/agentharborfs-daemon/agentharborfs.sock"); client.sendall(b"agentharborfs-ping"); print(client.recv(128).decode("ascii"))')"
+  test "$response" = agentharborfs-pong
+  printf '%s\n' "$response" >>/results/socket-probes.log
+}
+trap cleanup_daemon EXIT
+test ! -e /etc/systemd/system.control/agentharborfs-daemon.service
+ah_linux_vm_install_agentharborfs_daemon_systemd_override
+probe_daemon_as_enrollment_user
+ah_linux_vm_install_agentharborfs_daemon_systemd_override
+probe_daemon_as_enrollment_user
+"#,
+        );
+        fs::write(&harness, harness_body)?;
+
+        let bwrap = executable_on_path("bwrap")?;
+        let output = Command::new(bwrap)
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+                "--tmpfs",
+                "/",
+                "--ro-bind",
+                "/nix",
+                "/nix",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--dir",
+                "/tmp",
+                "--dir",
+                "/usr",
+                "--dir",
+                "/var",
+                "--dir",
+                "/provider",
+                "--dir",
+                "/input",
+                "--dir",
+                "/results",
+            ])
+            .arg("--bind")
+            .arg(&etc)
+            .arg("/etc")
+            .arg("--bind")
+            .arg(temp.path().join("run"))
+            .arg("/run")
+            .arg("--bind")
+            .arg(&usr_local)
+            .arg("/usr/local")
+            .arg("--bind")
+            .arg(&var_lib)
+            .arg("/var/lib")
+            .arg("--ro-bind")
+            .arg(&input)
+            .arg("/input")
+            .arg("--ro-bind")
+            .arg(&test_bin)
+            .arg("/test-bin")
+            .arg("--bind")
+            .arg(&results)
+            .arg("/results")
+            .arg("--ro-bind")
+            .arg(&harness)
+            .arg("/provider/harness.sh")
+            .arg(&bash)
+            .arg("-p")
+            .arg("/provider/harness.sh")
+            .env("PATH", "/test-bin")
+            .env("TMPDIR", "/tmp")
+            .env("AH_TEST_PYTHON", &python)
+            .env("AH_TEST_DAEMON_LOG", "/results/daemon.log")
+            .env("AH_TEST_DAEMON_STDERR_LOG", "/results/daemon-stderr.log")
+            .env("AH_TEST_SUDO_LOG", "/results/sudo.log")
+            .env("AH_TEST_SYSTEMCTL_LOG", "/results/systemctl.log")
+            .env(
+                "AH_TEST_SYSTEMD_VALIDATION_LOG",
+                "/results/systemd-validation.log",
+            )
+            .output()?;
+
+        writeln!(
+            log,
+            "status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )?;
+        for artifact in [
+            "daemon.log",
+            "daemon-stderr.log",
+            "socket-probes.log",
+            "sudo.log",
+            "systemctl.log",
+            "systemd-validation.log",
+        ] {
+            let contents = fs::read_to_string(results.join(artifact))
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+            writeln!(log, "{artifact}:\n{contents}")?;
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "missing-unit AgentHarborFS bootstrap fixture failed"
+        );
+
+        let unit_path = systemd_control.join("agentharborfs-daemon.service");
+        let unit = fs::read_to_string(&unit_path)?;
+        writeln!(log, "installed unit:\n{unit}")?;
+        let expected_unit = r#"[Unit]
+Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
+Documentation=https://github.com/blocksense-network/agent-harbor
+After=local-fs.target
+ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
+
+[Service]
+Type=simple
+ExecStartPre=/run/current-system/sw/bin/sh -c 'agentharborfs_group=root; if /run/current-system/sw/bin/getent group ah-enroll-client >/dev/null 2>&1; then agentharborfs_group=ah-enroll-client; fi; /run/current-system/sw/bin/install -d -o root -g "$agentharborfs_group" -m 2750 /var/lib/agentharborfs-daemon; /run/current-system/sw/bin/install -d -o root -g root -m 0750 /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/chmod g-s /var/lib/agentharborfs-daemon/backstore; /run/current-system/sw/bin/rm -f /var/lib/agentharborfs-daemon/agentharborfs.sock'
+ExecStart=/usr/local/bin/agentharborfs-daemon /var/lib/agentharborfs-daemon/agentharborfs.sock --backstore-mode HostFs --backstore-root /var/lib/agentharborfs-daemon/backstore
+User=root
+Group=root
+Restart=on-failure
+RestartSec=5
+UMask=0007
+ProtectSystem=strict
+ProtectHome=false
+PrivateTmp=false
+ReadWritePaths=/var/lib/agentharborfs-daemon /run
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agentharborfs-daemon
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
+"#;
+        anyhow::ensure!(
+            unit == expected_unit,
+            "installed compatibility unit did not match the complete audited unit"
+        );
+        anyhow::ensure!(
+            fs::metadata(&unit_path)?.permissions().mode() & 0o7777 == 0o644,
+            "compatibility unit is not mode 0644"
+        );
+        anyhow::ensure!(
+            fs::read_to_string(
+                systemd_control.join("multi-user.target.d/50-agentharborfs-daemon.conf")
+            )? == "[Unit]\nWants=agentharborfs-daemon.service\n",
+            "persistent target dependency is incomplete"
+        );
+        let runtime_enable =
+            runtime_systemd.join("multi-user.target.wants/agentharborfs-daemon.service");
+        anyhow::ensure!(
+            fs::read_link(&runtime_enable)?
+                == Path::new("/etc/systemd/system.control/agentharborfs-daemon.service"),
+            "runtime enablement did not target the installed compatibility unit"
+        );
+        anyhow::ensure!(
+            !obsolete_dropin.exists(),
+            "obsolete daemon drop-in survived complete-unit installation"
+        );
+
+        let installed_daemon = usr_local.join("bin/agentharborfs-daemon");
+        anyhow::ensure!(
+            fs::read(&installed_daemon)? == fs::read(&daemon)?,
+            "host-built daemon was not installed byte-for-byte"
+        );
+        anyhow::ensure!(
+            fs::metadata(&installed_daemon)?.permissions().mode() & 0o7777 == 0o755,
+            "installed daemon is not mode 0755"
+        );
+        let socket = var_lib.join("agentharborfs-daemon/agentharborfs.sock");
+        let socket_metadata = fs::metadata(&socket)?;
+        anyhow::ensure!(
+            socket_metadata.file_type().is_socket(),
+            "service restart did not create an AgentHarborFS Unix socket"
+        );
+        anyhow::ensure!(
+            socket_metadata.permissions().mode() & 0o7777 == 0o770,
+            "AgentHarborFS socket does not preserve cooperative group access"
+        );
+        anyhow::ensure!(
+            fs::read_to_string(results.join("socket-probes.log"))?
+                == "agentharborfs-pong\nagentharborfs-pong\n",
+            "the enrollment-user probes did not use the live daemon socket on both runs"
+        );
+        let expected_daemon_log = concat!(
+            "start argv=/var/lib/agentharborfs-daemon/agentharborfs.sock ",
+            "--backstore-mode HostFs --backstore-root ",
+            "/var/lib/agentharborfs-daemon/backstore\n",
+            "request=agentharborfs-ping\n",
+            "start argv=/var/lib/agentharborfs-daemon/agentharborfs.sock ",
+            "--backstore-mode HostFs --backstore-root ",
+            "/var/lib/agentharborfs-daemon/backstore\n",
+            "request=agentharborfs-ping\n",
+        );
+        anyhow::ensure!(
+            fs::read_to_string(results.join("daemon.log"))? == expected_daemon_log,
+            "the installed daemon fixture did not start with the production argv and serve both probes"
+        );
+
+        let expected_systemctl = [
+            "daemon-reload",
+            "show --property=FragmentPath --value agentharborfs-daemon.service",
+            "reset-failed agentharborfs-daemon.service",
+            "enable --runtime agentharborfs-daemon.service",
+            "restart agentharborfs-daemon.service",
+            "is-enabled --quiet agentharborfs-daemon.service",
+            "is-active --quiet agentharborfs-daemon.service",
+        ]
+        .repeat(2)
+        .join("\n")
+            + "\n";
+        anyhow::ensure!(
+            fs::read_to_string(results.join("systemctl.log"))? == expected_systemctl,
+            "bootstrap did not execute the exact reload/load/enable/restart/verify sequence twice"
+        );
+        let validation_log = fs::read_to_string(results.join("systemd-validation.log"))?;
+        let validation_line = concat!(
+            "bin_dir=0:0:755 daemon=0:0:755 state=0:0:2750 ",
+            "backstore=0:0:750 unit=0:0:644 target=0:0:644\n",
+        );
+        anyhow::ensure!(
+            validation_log == validation_line.repeat(2),
+            "systemd observed non-root ownership or unsafe installed modes: {validation_log:?}"
+        );
+        let sudo_log = fs::read_to_string(results.join("sudo.log"))?;
+        anyhow::ensure!(
+            sudo_log
+                .matches(
+                "user=ah-enroll command= test -w /var/lib/agentharborfs-daemon/agentharborfs.sock"
+                )
+                .count()
+                == 2,
+            "bootstrap did not validate enrollment-client write access on both runs"
+        );
+        anyhow::ensure!(
+            sudo_log.matches("user=ah-enroll command=").count() == 4,
+            "both bootstrap checks and both live socket probes must cross the enrollment-user boundary"
+        );
+        Ok(())
+    });
 }
 
 #[test]
@@ -5833,7 +10494,7 @@ fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
         .env("NIX_CONFIG", "experimental-features = nix-command flakes")
         .env("AH_NIX_DEVSHELL", "ci")
         .env("AH_AGENT_NIX_DEVELOP", "always")
-        .env("AGENTFS_INTERPOSE_SOCKET", "/run/agentfs.sock")
+        .env("AGENTHARBORFS_INTERPOSE_SOCKET", "/run/agentharborfs.sock")
         .env("AH_EXTRAS_BUNDLE_BASE64", "extras")
         .output()
         .expect("execute extracted tini entrypoint");
@@ -5865,7 +10526,7 @@ fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
         "NIX_CONFIG=experimental-features = nix-command flakes".to_string(),
         "AH_NIX_DEVSHELL=ci".to_string(),
         "AH_AGENT_NIX_DEVELOP=always".to_string(),
-        "AGENTFS_INTERPOSE_SOCKET=/run/agentfs.sock".to_string(),
+        "AGENTHARBORFS_INTERPOSE_SOCKET=/run/agentharborfs.sock".to_string(),
         "AH_EXTRAS_BUNDLE_BASE64=extras".to_string(),
         "/usr/local/bin/ah".to_string(),
         "server".to_string(),
@@ -6880,17 +11541,27 @@ fn nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap() {
             r#"nixos:
 let
   trustedPython = nixos.pkgs.python3;
+  trustedTar = nixos.pkgs.gnutar;
   directPython = builtins.filter
     (package: package.outPath == trustedPython.outPath)
     nixos.config.environment.systemPackages;
   exposedPython = builtins.filter
     (package: package.outPath == trustedPython.outPath)
     nixos.config.system.path.paths;
+  directTar = builtins.filter
+    (package: package.outPath == trustedTar.outPath)
+    nixos.config.environment.systemPackages;
+  exposedTar = builtins.filter
+    (package: package.outPath == trustedTar.outPath)
+    nixos.config.system.path.paths;
 in
 {
   trustedPythonOutPath = trustedPython.outPath;
   directPythonOutPaths = map (package: package.outPath) directPython;
   exposedPythonOutPaths = map (package: package.outPath) exposedPython;
+  trustedTarOutPath = trustedTar.outPath;
+  directTarOutPaths = map (package: package.outPath) directTar;
+  exposedTarOutPaths = map (package: package.outPath) exposedTar;
   pathsToLink = nixos.config.system.path.pathsToLink;
 }"#,
         )
@@ -6929,6 +11600,22 @@ in
         evaluated["exposedPythonOutPaths"],
         expected_python,
         "the QEMU Layer-2 system path must expose exactly its trusted pkgs.python3 output before project devshell execution; see {}",
+        log.display()
+    );
+    let trusted_tar = evaluated["trustedTarOutPath"]
+        .as_str()
+        .expect("trusted tar output path is a string");
+    let expected_tar = serde_json::json!([trusted_tar]);
+    assert_eq!(
+        evaluated["directTarOutPaths"],
+        expected_tar,
+        "the QEMU Layer-2 systemPackages must contain exactly its trusted pkgs.gnutar output before the first upload; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["exposedTarOutPaths"],
+        expected_tar,
+        "the QEMU Layer-2 system path must expose exactly its trusted pkgs.gnutar output before the first upload; see {}",
         log.display()
     );
     assert!(

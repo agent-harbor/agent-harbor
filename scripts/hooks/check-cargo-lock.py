@@ -7,26 +7,63 @@
 #
 # Why this exists
 # ---------------
-# `Cargo.lock` has been broken at HEAD five separate times in recent history,
-# always the same way: a `"cc",` entry appears in the `detours-rs` package
-# block. The pinned revision
-# (blocksense-network/detours-rs @ d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014)
-# declares no build-dependencies at all, so that edge cannot be produced by
-# resolution — it is carried forward by merges and rebases from the one commit
-# that introduced it by hand. While it is present, `cargo metadata --locked`
-# exits 101 and NOTHING in the workspace builds `--locked`.
+# The `detours-rs -> cc` edge in `Cargo.lock` has flip-flopped for months. It is
+# spurious, and it must NOT be in the lock. The pinned d2551ceb manifest is the
+# authority, and it declares exactly one dependency:
 #
-# Nothing caught it, because nothing ran the check. That is what this is.
+#     [dependencies.windows]
+#     version = "0.48"
+#
+# There is no `[build-dependencies]` section at all. The crate does ship a
+# `build.rs`, but it shells out to `nmake` to build Detours and then emits
+# `cargo:rustc-link-*`; it never calls `cc::Build::new()`. So `cc` is not a
+# dependency of this package by any route.
+#
+# An earlier revision of this header asserted the opposite -- that `cc` was a
+# real build dependency and that cargo would "put it straight back" if removed.
+# That was checked and is false. With the edge deleted, `cargo metadata` over
+# the complete unfiltered graph re-resolves and *keeps* it deleted, and this
+# hook then passes for the complete graph and for all nine production targets,
+# including both `*-pc-windows-msvc` targets -- the ones the edge was supposed
+# to be required for. The regression tests in `scripts/test_check_cargo_lock.py`
+# derive the expected edge set from Cargo metadata rather than from assumptions,
+# and they pass with the edge absent.
+#
+# So: if `cc` reappears under `detours-rs`, it was reintroduced by a merge, a
+# stale lock, or a MODIFIED CARGO CHECKOUT -- not by cargo resolving the pinned
+# revision. Remove it and re-run this hook.
+#
+# That third cause is worth naming because it is the convincing one. Cargo reads
+# `CARGO_HOME/git/checkouts/detours-rs-*/<short-rev>/` as a working tree, so if
+# anything edits a file there, `cargo metadata` faithfully reports a manifest
+# that does not exist at the pinned revision and `--locked` then insists the lock
+# match it. That happened on a Windows dev box: the checkout had gained a
+# hand-added `[build-dependencies] cc = "1"`, which made every tool agree the
+# edge was required and produced a very convincing wrong answer. Check the
+# checkout before believing the tool:
+#
+#     git -C <checkout> status --porcelain          # must be empty
+#     git -C <checkout> show <rev>:Cargo.toml       # object store, not worktree
+#
+# and restore it with `git -C <checkout> checkout -- .` if it is dirty.
+#
+# Historically nothing caught the drift because the relevant hosts did not run
+# the same check. This gate makes the contract identical everywhere. Its
+# regression tests compare the pinned package's manifest and resolved
+# dependency node from Cargo metadata with the lock entry, rather than
+# assigning dependencies based on assumptions about what a build script does.
 #
 # Cargo's own diagnostic is:
 #
 #     error: the lock file <path> needs to be updated but --locked was passed
 #     to prevent this
 #
-# which names neither the package nor the edge. That is why the same defect
-# was misdiagnosed and re-introduced repeatedly. So on failure this hook
-# re-resolves against a scratch copy of the lock and prints the exact diff
-# cargo wanted to make, which turns a generic refusal into a specific one.
+# which names neither the package nor the edge. That is why the same defect was
+# repeatedly misdiagnosed as host-specific. This hook checks the authoritative
+# unfiltered graph, then proves the same lock is accepted when metadata is
+# filtered for each production target. On failure it re-resolves against a
+# scratch copy of the lock and prints the exact diff cargo wanted to make,
+# which turns a generic refusal into a specific one.
 
 from __future__ import annotations
 
@@ -42,6 +79,23 @@ ROOT = Path(__file__).resolve().parents[2]
 # Workspaces that carry their own lock file. `platform/` is a submodule with an
 # independent workspace; a check that only covered the root would let it rot.
 DEFAULT_WORKSPACES = ("Cargo.toml", "platform/Cargo.toml")
+
+# Cargo.lock is global, so the complete-graph check is the lock-integrity gate.
+# The filtered calls are compatibility probes: they refute the historical claim
+# that the lock differs by host/target and exercise Cargo's target-filtered
+# metadata path without requiring that target's standard library or linker.
+# Keep this list aligned with the production Rust targets in nix/packages.nix,
+# the macOS release, and the native Windows environment.
+PORTABILITY_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+)
 
 
 def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -60,21 +114,48 @@ def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
-def check_locked(manifest: Path, cargo: str = "cargo") -> subprocess.CompletedProcess:
-    """Run `cargo metadata --locked` against ``manifest``."""
+def check_locked(
+    manifest: Path,
+    cargo: str = "cargo",
+    filter_platform: str | None = None,
+) -> subprocess.CompletedProcess:
+    """Run `cargo metadata --locked` against ``manifest``.
 
-    return _run(
-        [
-            cargo,
-            "metadata",
-            "--locked",
-            "--format-version",
-            "1",
-            "--manifest-path",
-            str(manifest),
-        ],
-        cwd=manifest.parent,
-    )
+    ``filter_platform`` exercises another target's dependency graph without
+    requiring that target's compiler, standard library, linker, or operating
+    system. Leaving it unset checks Cargo's complete, target-independent lock.
+    """
+
+    command = [
+        cargo,
+        "metadata",
+        "--locked",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(manifest),
+    ]
+    if filter_platform is not None:
+        command.extend(["--filter-platform", filter_platform])
+    return _run(command, cwd=manifest.parent)
+
+
+def check_portable(
+    manifest: Path,
+    cargo: str = "cargo",
+    targets: tuple[str, ...] = PORTABILITY_TARGETS,
+) -> list[tuple[str | None, subprocess.CompletedProcess]]:
+    """Check the complete lock and every requested target metadata filter."""
+
+    complete = check_locked(manifest, cargo=cargo)
+    if complete.returncode != 0:
+        # A global lock mismatch necessarily invalidates every filtered call.
+        # Avoid printing the same Cargo diagnostic once per target.
+        return [(None, complete)]
+    return [(None, complete)] + [
+        (target, check_locked(manifest, cargo=cargo, filter_platform=target))
+        for target in targets
+    ]
 
 
 def explain(manifest: Path, cargo: str = "cargo") -> str:
@@ -146,24 +227,37 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     for manifest in manifests:
         if not manifest.exists():
-            # `platform/` is a submodule; an un-initialised checkout is not a
-            # lock-file defect and must not fail the commit.
-            print(f"skipping {manifest} (not present)")
+            failed = True
+            print(
+                f"FAIL: cannot verify Cargo lock because {manifest} is not present",
+                file=sys.stderr,
+            )
             continue
-        result = check_locked(manifest, cargo=args.cargo)
-        if result.returncode == 0:
-            print(f"ok: cargo metadata --locked ({manifest})")
+        checks = check_portable(manifest, cargo=args.cargo)
+        failures = [(target, result) for target, result in checks if result.returncode != 0]
+        for target, result in checks:
+            label = target or "complete graph"
+            stream = sys.stderr if result.returncode != 0 else sys.stdout
+            status = "FAIL" if result.returncode != 0 else "ok"
+            print(
+                f"{status}: cargo metadata --locked ({manifest}; {label})",
+                file=stream,
+            )
+        if not failures:
             continue
+
         failed = True
-        print(f"FAIL: cargo metadata --locked ({manifest})", file=sys.stderr)
-        for line in (result.stderr or "").strip().splitlines():
-            print(f"    {line}", file=sys.stderr)
+        for target, result in failures:
+            label = target or "complete graph"
+            print(f"    [{label}]", file=sys.stderr)
+            for line in (result.stderr or "").strip().splitlines():
+                print(f"        {line}", file=sys.stderr)
         print(explain(manifest, cargo=args.cargo), file=sys.stderr)
 
     if failed:
         print(
-            "\nThe lock file does not satisfy --locked, so no --locked build in\n"
-            "this workspace can succeed. See scripts/hooks/check-cargo-lock.py.",
+            "\nCargo lock verification failed. Every configured workspace must be\n"
+            "present and satisfy --locked. See scripts/hooks/check-cargo-lock.py.",
             file=sys.stderr,
         )
     return 1 if failed else 0
