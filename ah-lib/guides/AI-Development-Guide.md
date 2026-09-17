@@ -107,6 +107,7 @@ When applicable, the first step is always:
 
 ## References
 
+- [Authoring-Prose-For-Agents.md](Authoring-Prose-For-Agents.md) - Best practices for writing specifications and instructions for LLM agents
 - [Milestones-Files.md](../specs/Milestones-Files.md) - Format specification for `.milestones.org` files
 - [Long-Horizon Task Execution](../../specs/Public/Long-Horizon-Task-Execution.md) - Full specification for autonomous multi-milestone execution
 - [Sub-Agent Milestone Execution](../workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern
