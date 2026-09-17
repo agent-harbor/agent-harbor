@@ -16,6 +16,8 @@ pub mod linux_pointer;
 pub mod linux_substrate;
 pub mod login_session_cmd;
 pub mod login_surface_registry;
+#[cfg(target_os = "macos")]
+pub mod macos_appium;
 pub mod macos_substrate;
 pub mod mcp_server;
 pub mod mcp_tools;

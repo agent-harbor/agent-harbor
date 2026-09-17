@@ -858,14 +858,14 @@
 
 ** M3.a: macOS current-user read/write
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M1.a2 M1.b M1.e
    :END:
 
 *** Deliverables
     - [X] Pin and launch Appium Mac2 from the Electron-bundled Node runtime.
-    - [ ] Implement the macOS current-user read and write tools against the AppKit fixture.
-    - [ ] Reuse the Linux JSON contracts unchanged wherever possible.
+    - [X] Implement the macOS current-user read and write tools against the AppKit fixture.
+    - [X] Reuse the Linux JSON contracts unchanged wherever possible.
 
 *** Verification
     - test_name: just computer-use-macos-appium-mac2
@@ -874,21 +874,24 @@
       file: Justfile
 
     - test_name: just computer-use-macos-xcode-toolchain
-      description: Smoke test (=tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh=). Assert that the dev shell satisfies both halves of the DEVELOPER_DIR conflict at once, since either is trivially restored by breaking the other. Xcode half: a full Xcode developer dir resolves, it is a genuine Xcode bundle (CFBundleIdentifier =com.apple.dt.Xcode=, the same identity check appium-xcode applies), =xcodebuild= on PATH is the =dev-bin= shim, plain =xcodebuild -version= reports Xcode >= 13 with no caller-supplied environment, a stub toolchain confirms the shim hands its child the Xcode =DEVELOPER_DIR= and no =SDKROOT= at all, and =appium driver doctor mac2= reports zero required fixes (which only passes if the =bin/appium= launcher itself corrects the variable, because appium-xcode reads =process.env.DEVELOPER_DIR= in-process). Nix-SDK half: the ambient =DEVELOPER_DIR= and =SDKROOT= still point into =/nix/store=, =xcrun --sdk macosx= still resolves there without "unable to find sdk: 'macosx'" (SC23 B4), a real =cc= link still stamps the pinned SDK version into =LC_BUILD_VERSION=, and =xcodebuild= resolves an SDK that is not the Nix one so an Xcode compiler is never paired with a foreign SDK. Verified non-vacuous by repointing the dev shell's =DEVELOPER_DIR= at Xcode (3 failures, including the Mach-O reading SDK 26.2 instead of 15.5) and by removing the shim (4 failures).
+      description: Smoke test (=tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh=). Assert that the dev shell satisfies both halves of the DEVELOPER_DIR conflict at once, since either is trivially restored by breaking the other. Xcode half: a full Xcode developer dir resolves, it is a genuine Xcode bundle (CFBundleIdentifier =com.apple.dt.Xcode=, the same identity check appium-xcode applies), =xcodebuild= on PATH is the =dev-bin= shim, plain =xcodebuild -version= reports Xcode >= 13 with no caller-supplied environment, a stub toolchain confirms the shim hands its child the Xcode =DEVELOPER_DIR= and no =SDKROOT= at all, and =appium driver doctor mac2= reports zero required fixes (which only passes if the =bin/appium= launcher itself corrects the variable, because appium-xcode reads =process.env.DEVELOPER_DIR= in-process). Nix-SDK half: the ambient =DEVELOPER_DIR= and =SDKROOT= still point into =/nix/store=, =xcrun --sdk macosx= still resolves there without "unable to find sdk: 'macosx'" (SC23 B4), a real =cc= link still stamps the pinned SDK version into =LC_BUILD_VERSION=, and =xcodebuild= resolves an SDK that is not the Nix one so an Xcode compiler is never paired with a foreign SDK. Toolchain-variable half: the shim's child receives none of the sixteen Nix stdenv variables =xcodebuild= would read as build-setting overrides (=CC=, =CXX=, =LD=, =AR=, =AS=, =RANLIB=, =NM=, =STRIP=, =SIZE=, =STRINGS=, =OBJCOPY=, =OBJDUMP=, and the four =NIX_CFLAGS_COMPILE=/=NIX_LDFLAGS= injection channels), while the dev shell itself still carries them so cargo keeps building with the Nix cc-wrapper. Verified non-vacuous by repointing the dev shell's =DEVELOPER_DIR= at Xcode (3 failures, including the Mach-O reading SDK 26.2 instead of 15.5), by removing the shim (4 failures), by restoring the shim's pre-M3.a =env -u SDKROOT= line (1 failure naming all sixteen leaked variables), and by stripping =CC=/=CXX=/=NIX_CFLAGS_COMPILE= from the suite's own environment (1 failure). 13 checks.
       status: passing
       file: Justfile
 
     - test_name: e2e_macos_current_user_tree_query_against_appkit_fixture
-      description: Integration test. On a managed macOS runner, launch the AppKit fixture in the current user session, call `desktop_get_tree`, and assert the normalized tree contains the expected root, labels, buttons, and role names. Construct by using the real Mac2 session end to end on the actual runner image.
-      status: pending
+      description: Integration test. On a managed macOS runner, launch the AppKit fixture in the current user session, call `desktop_get_tree`, and assert the normalized tree contains the expected root, labels, buttons, and role names. Construct by using the real Mac2 session end to end on the actual runner image. Realized as: build the AppKit fixture with the dev-shell clang, register the bundle with LaunchServices, launch it with =open(1)=, create a real current-user desktop session with =ah desktop session new= (which starts the session's own Appium server), and read the tree with =ah desktop tree --app "Agent Harbor Test Fixture" --json=. The expectations are read out of =fixtures/computer-use/appkit/golden-contract.json= rather than restated, so the test cannot drift from the frozen contract: the root role/name, every child the contract names with its required states, the whole =requiredRoles= vocabulary, and real screen geometry on the Login button. The JSON is deserialized into =ah_domain_types::desktop_protocol::AccessibilityNode=, so a macOS-specific node shape would fail to parse. Verified non-vacuous by mapping =XCUIElementTypeSecureTextField= to =text= instead of =password text=: the test fails with =no `password text` named `Password` in the tree= and a dump of the live tree.
+      status: passing
+      file: crates/ah-cli/tests/desktop_macos_current_user.rs
 
     - test_name: e2e_macos_current_user_form_fill_and_shortcut
-      description: Integration test. Fill the AppKit fixture form via accessibility actions, trigger Save through the production keyboard path, and assert the fixture status text changes to the expected value through a follow-up accessibility read. Construct by using the public desktop API only and never relying on an in-process callback.
-      status: pending
+      description: Integration test. Fill the AppKit fixture form via accessibility actions, trigger Save through the production keyboard path, and assert the fixture status text changes to the expected value through a follow-up accessibility read. Construct by using the public desktop API only and never relying on an in-process callback. Realized as: =ah desktop action <path> set_value --value= into the username and the secure password field, =ah desktop focus= on the username field, =ah desktop action <path> click= on Login, then =ah desktop key cmd+s=; every observation is a fresh =ah desktop tree --json= read. The fixture is a separate process, so there is no in-process channel to rely on. Additionally asserts that the secure field publishes one obscured character per typed character and never its plaintext, and that the focused control reports the golden contract's fourth required state, =focused= (the other three appear in the static tree). Verified non-vacuous by making the focus marker a no-op: the test fails with =the focused field must report the `focused` state, it reports ["enabled", "focusable"]=.
+      status: passing
+      file: crates/ah-cli/tests/desktop_macos_current_user.rs
 
     - test_name: e2e_macos_current_user_driver_restart_recovers_cleanly
-      description: Integration test. Create a current-user macOS desktop session, perform one successful read, stop the Appium server unexpectedly, restart it through the public session manager, and assert a second read succeeds without rebuilding the entire fixture session. Construct by killing the real Appium process and validating recovery through the public API.
-      status: pending
+      description: Integration test. Create a current-user macOS desktop session, perform one successful read, stop the Appium server unexpectedly, restart it through the public session manager, and assert a second read succeeds without rebuilding the entire fixture session. Construct by killing the real Appium process and validating recovery through the public API. Realized as: read the session's Appium record, =kill -9= that real pid (SIGKILL, so nothing runs an orderly teardown), assert a read now *fails* and that its diagnostic names =restart-appium=, recover with =ah desktop session restart-appium --session <id> --json=, and assert the session id and endpoint are unchanged while the pid changed and =restartCount= advanced to 1. The failing read in the middle is what keeps the test honest: if a read transparently resurrected the server, the recovery step would be unobservable. "Without rebuilding the fixture session" is asserted by pid: the AppKit fixture must be the same process before and after. Verified non-vacuous by making recovery bind a different endpoint: the test fails with =recovery must re-use the session's endpoint=.
+      status: passing
+      file: crates/ah-cli/tests/desktop_macos_current_user.rs
 
 *** Implementation Details
 
@@ -959,6 +962,188 @@
      (=ELECTRON_RUN_AS_NODE=1 electron <appium>/index.js=, Electron 41.3.0 /
      Node 24.15.0) with identical results, which is the runtime the deliverable
      names.
+
+**** Deliverables 2 and 3: the read/write tools, on the shared contract (done)
+
+     *Reads go through Mac2, not through =AXUIElement=.* The macOS substrate
+     already had an in-process =AXUIElement= reader
+     (=macos_substrate.rs=), and the cheap move would have been to point
+     =desktop_get_tree= at it and call M3.a done. Deliverable 1 exists precisely
+     so that does not happen: routing reads over the same WebDriver contract
+     Linux uses is what makes =AccessibilityNode= a single shared shape rather
+     than two parallel ones, and it is what turns the automation's liveness into
+     an observable property of a server process instead of an in-process API
+     that answers an empty tree when the Accessibility grant is missing. So
+     =crates/ah-cli/src/use_cmd/desktop/macos_appium.rs= is the read/write path,
+     and =macos_substrate.rs= keeps only the jobs with no WebDriver equivalent:
+     =CGEvent= keyboard and pointer synthesis (the production input path),
+     window enumeration for the GUI launchers, and the Accessibility-permission
+     probe =ah desktop doctor= uses.
+
+     *Nothing macOS-shaped was added to the contract (deliverable 3).* The
+     output type is =ah_domain_types::desktop_protocol::AccessibilityNode=
+     unchanged, and the vocabulary poured into it is the AT-SPI spelling the CLI
+     already documents. =macos_appium::normalize_role= is the only translation
+     layer and a unit test pins it against
+     =macos_substrate::normalize_role= role for role, so the two macOS readers
+     cannot drift. The e2e test deserializes the CLI's JSON straight into
+     =AccessibilityNode=, so a platform-specific shape would fail to parse.
+     Even the XML attribute lexer is shared: =tree::parse_xml_attributes= is now
+     compiled for both Linux and macOS rather than duplicated.
+
+     *Measured shape of the Mac2 source document, and what it forced.* Mac2's
+     =GET /session/{id}/source= returns XML whose element names are XCUI types
+     and whose attributes carry the state. Two properties decided the design:
+
+     - *The secure field is its own element type.* Through the raw
+       =AXUIElement= API a password field reports role =AXTextField= and is
+       distinguishable only by its =AXSecureTextField= *subrole*; Mac2 has
+       already resolved it to =XCUIElementTypeSecureTextField=, so the golden
+       contract's =password text= role falls out of a plain type mapping. The
+       =AXUIElement= reader was fixed to agree
+       (=normalize_role_with_subrole=), because two macOS readers disagreeing
+       about a password field is a contract bug whichever one you read.
+     - *=focused= is not in the source.* The XML carries =enabled= and
+       =selected= but no focus flag, though every element answers
+       =GET /element/{id}/attribute/focused=. Probing every node would cost one
+       round trip per element, so the reader asks =GET /element/active= once and
+       marks the single node matching it on *role and bounds*; bounds alone
+       collide (the window controls, and the zero-sized menu items, share
+       rectangles). An ambiguous or absent match leaves the tree untouched:
+       reporting no focus is recoverable, reporting the wrong element is not.
+
+     =enabled=/=disabled= are both emitted positively rather than treating the
+     absence of =enabled= as disabled, because the golden contracts assert
+     =disabled= on inert controls and an omission cannot express that. The same
+     fix landed in the =AXUIElement= reader's =collect_states=.
+
+     *Element paths, and why writes can use them.* Paths keep the scheme the
+     =AXUIElement= reader established — =/{app}/{role}[{child_index}]= with an
+     *absolute* child index — so a path read from one macOS reader means the
+     same thing to the other. Measured: Mac2 evaluates XPath with the
+     application element as the query root, so =/= addresses its children;
+     =/*[1]= is the window and =/*[1]/*[4]= the secure text field, while
+     =/XCUIElementTypeApplication/...= matches nothing. =path_to_xcui_xpath=
+     therefore drops the application segment and emits one =*[n]= step per
+     remaining segment. The role token is not discarded: the resolved element's
+     =amType= is re-read and a mismatch is reported as a stale path, so a tree
+     that changed shape fails loudly instead of acting on whatever now occupies
+     that index. Paths are positional, so an application name can never be
+     interpolated into an XPath expression.
+
+     *The advertised =actions= list is derived from what the writer dispatches*
+     (=click=, =focus=, =set_value=), not copied out of the source — Mac2's
+     source carries no action list at all, and advertising an action the macOS
+     writer cannot perform would be a contract lie.
+
+**** The session owns an Appium server, and can replace it (done)
+
+     A macOS desktop session now starts its own Appium Mac2 server, exactly as a
+     Linux session starts its AT-SPI WebDriver, and records it in a sidecar
+     =<session>.appium.json= next to the session metadata. The sidecar rather
+     than a new =DesktopSession= field: the domain type is a cross-platform
+     contract with many struct-literal construction sites, and this is a
+     platform-local fact.
+
+     =ah desktop session restart-appium= is the public recovery surface. Reads
+     deliberately do *not* start a server that is not running — if they did, a
+     crash would be invisible and the recovery contract untestable — so a read
+     against a dead server fails with a diagnostic naming the recovery command.
+
+     Three defects had to be fixed to make that work, each found by the e2e
+     tests rather than by inspection:
+
+     - *=endpoint_from_entity= never stripped the =local:= tag.* The registry
+       stores the endpoint behind a backend tag, and =appium:=/=mock:= were
+       stripped but =local:= was not, so every command on a local session
+       silently fell back to =http://127.0.0.1:4723=. Harmless while local
+       sessions always used the default port; a hard failure the moment macOS
+       sessions started allocating one server each. Now covered by a unit test
+       that round-trips *every* tag =rpc_endpoint_for_backend= can write.
+     - *Local macOS sessions kept the default port.* =resolve_session_endpoint=
+       allocated a private loopback port only for isolated Linux sessions. A
+       macOS local session owns a server process, so two concurrent sessions on
+       4723 would drive each other's automation. Linux local sessions are
+       unchanged.
+     - *A detached-but-not-reparented server becomes a zombie.* The first
+       implementation used =Command::spawn= plus =mem::forget=, leaving the
+       server a child of the lifecycle host, which never calls =waitpid=. Kill
+       it and =kill(pid, 0)= keeps succeeding forever, so every liveness check
+       and every "wait for the old process to go away" loop hangs on a dead
+       process. The server is now started through the classic double fork (a
+       =/bin/sh= that backgrounds Appium, prints its pid and exits), so it is
+       reparented to launchd and reaped there.
+
+**** Two environment defects that blocked a Mac2 session entirely
+
+     Deliverable 1 proved the driver *loads*; creating a session exercises far
+     more, and two dev-shell defects made it impossible.
+
+     - *=xcodebuild= promotes environment variables into build settings.* Any
+       variable whose name matches a build setting becomes a command-line-level
+       override, and the Nix stdenv exports =CC=, =CXX=, =LD=, =AR=, ... — all
+       of which are build settings. Their values are bare command names
+       (=CC=clang=), so Xcode resolved them through the dev shell's PATH and
+       compiled WebDriverAgentMac with the Nix cc-wrapper, which then injected
+       =NIX_CFLAGS_COMPILE= (=-isystem <libcxx+apple-sdk-26>=) on top of the
+       Xcode SDK. The two header sets collide:
+       =Conflicting types for 'unctrl'=, =Could not build module 'Darwin'=,
+       =Could not build module 'CoreFoundation'=, with Xcode logging
+       =Candidate '<Xcode>/usr/lib/libclang.dylib' skipped because it did not
+       match the configured compiler=; =xcodebuild= exits 65. =dev-bin/xcodebuild=
+       now unsets those sixteen variables for its own child only, and the same
+       command reports =** TEST BUILD SUCCEEDED **=. The dev shell keeps them,
+       so cargo is bit-for-bit unaffected; both halves are asserted by
+       =just computer-use-macos-xcode-toolchain=.
+     - *appium-mac2-driver needs the BSD =ps=.* It tracks its WebDriverAgentMac
+       host process with =exec('ps', ['axu', '-o', 'ppid'])=, resolved by bare
+       name. The dev shell puts nixpkgs' procps ahead of =/bin=, and that build
+       refuses the entitlement-gated columns
+       (=ps: %mem: requires entitlement=, and =vsz=/=rss=/=time=), exiting 1 —
+       so session creation died with
+       =Command 'ps axu -o ppid' exited with code 1= *after* WebDriverAgentMac
+       had already come up. =ps= is the only external tool the driver resolves
+       this way, so =nix/package-sets/appium-launcher.sh= shims exactly that one
+       name rather than prefixing PATH with =/bin= and re-resolving everything
+       else Appium spawns — notably =xcodebuild=, which must keep resolving to
+       the =dev-bin= shim. The shim directory sits *beside* the projected
+       APPIUM_HOME, not inside it, so the pin smoke test's "APPIUM_HOME gains
+       nothing but the manifest" assertion stays meaningful.
+
+**** Host preconditions for a Mac2 session (operator-facing)
+
+     These are properties of the machine, not of the repository, and a runner
+     image has to provide them. The e2e tests assert each one up front with an
+     actionable message rather than skipping, because a skipped macOS UI test is
+     indistinguishable from a passing one in CI output.
+
+     - *A GUI login session owned by the test user.* Checked via the console
+       user.
+     - *The Accessibility privilege* for the automating binary.
+     - *Automation Mode without interactive authentication*:
+       =sudo automationmodetool enable-automationmode-without-authentication=.
+       Without it, =testmanagerd= logs
+       =Test session with pid N requesting automation mode= and the XCTest
+       runner fails 60s later with
+       =Timed out while enabling automation mode=.
+     - *No pending LocalAuthentication dialog.* Worth stating because it cost
+       real time: a stale =coreautha= prompt left on screen by an earlier
+       attempt holds *Secure Input* (visible as =kCGSSessionSecureInputPID= in
+       =CGSessionCopyCurrentDictionary=) and blocks automation mode from ever
+       being granted, with the same 60s timeout and no other diagnostic.
+       Dismissing it was the difference between failure and success; enabling
+       Automation Mode alone was not enough.
+     - *The fixture bundle must not live under =/private/tmp=.* Mac2 resolves
+       the target through =XCUIApplication(bundleIdentifier:)=. A bundle under
+       =/private/tmp= is registered by =lsregister= and resolvable by
+       =osascript=, yet Mac2 still fails with
+       =The app representing dev.agentharbor.computer-use.fixture.appkit could
+       not be found=; the identical bundle elsewhere resolves immediately. The
+       e2e harness therefore builds it under the workspace =target/=.
+
+     Running under =launchctl asuser= (an Aqua-domain launchd session) was
+     investigated and is *not* required: once the stale authentication dialog was
+     cleared, an ordinary SSH/tmux session creates Mac2 sessions fine.
 
 **** Dev-shell access to the Xcode toolchain (resolved)
 
@@ -1038,6 +1223,13 @@
      macosx -version Path= resolves =MacOSX26.2.sdk=, never the Nix SDK.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/macos_appium.rs= — Mac2 WebDriver client, source normalizer, element paths, and the session-scoped Appium server lifecycle
+    - =crates/ah-cli/src/use_cmd/desktop/provider.rs= — platform dispatch; macOS reads/actions route to Mac2, input stays on =CGEvent=
+    - =crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs= — =AXUIElement= reader (subrole-aware password role, =disabled= state), =CGEvent= input, bundle-id resolution
+    - =crates/ah-cli/src/use_cmd/desktop/session.rs= — macOS session starts/stops its Appium server; =ah desktop session restart-appium=; backend-tagged endpoint round-trip
+    - =crates/ah-cli/src/use_cmd/desktop/tree.rs= — XML attribute lexer, now shared with the macOS reader
+    - =crates/ah-cli/tests/desktop_macos_current_user.rs= — the three M3.a end-to-end tests
+    - =.config/nextest.toml= — =macos-current-user-desktop= serialization group (WebDriverAgentMac binds a fixed port)
     - =nix/npm/appium/package.json= — vendored Appium runtime dependencies (=appium=, =appium-mac2-driver=)
     - =nix/npm/appium/package-lock.json= — pinned, platform-complete dependency closure
     - =nix/package-sets/computer-use.nix= — =appium= derivation, Mac2 version pin, build-time manifest generation
@@ -1052,6 +1244,9 @@
 *** Outstanding Tasks
     - [X] Decide how Mac2 sessions reach a real =xcodebuild=. Resolved: the dev shell keeps =DEVELOPER_DIR= on the Nix SDK (it is what selects the sysroot for every cargo build) and gives Xcode tooling the real toolchain per invocation, via =dev-bin/xcodebuild= and the =bin/appium= launcher. See "Dev-shell access to the Xcode toolchain (resolved)" above.
     - [ ] Keep the current-user contract green before broadening macOS isolated-session features.
+    - [ ] Provision the host preconditions on the managed macOS runner image (Accessibility grant, =automationmodetool enable-automationmode-without-authentication=, Xcode). They were set by hand on the development Mac; nothing in this repository configures them yet, and the e2e tests fail rather than skip without them. See "Host preconditions for a Mac2 session" above.
+    - [ ] Extend the macOS write path beyond =click=/=focus=/=set_value= as later milestones need it. Mac2 exposes more (gestures, AppleScript, clipboard); only the actions the read contract advertises are implemented.
+    - [ ] Scope =ah desktop tree= without =--app= on macOS. Mac2 sessions are per-application, so a desktop-wide read still has no Mac2 equivalent; the =AXUIElement= reader's synthesized desktop root is the only thing that spans applications.
 
 ** M3.b1: macOS custom speech synthesis provider
    :PROPERTIES:

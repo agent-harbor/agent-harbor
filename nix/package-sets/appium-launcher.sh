@@ -89,6 +89,34 @@ if [ "$("$coreutils/uname" -s)" = "Darwin" ]; then
     export DEVELOPER_DIR="$developer_dir"
     unset SDKROOT
   fi
+
+  # macOS: give the Mac2 driver the BSD `ps`, not the Nix one.
+  #
+  # appium-mac2-driver tracks its WebDriverAgentMac host process with
+  # `exec('ps', ['axu', '-o', 'ppid'])` (build/lib/wda-mac.js) — BSD syntax,
+  # resolved by bare name through PATH. The dev shell puts nixpkgs' procps
+  # ahead of /bin, and that build refuses the entitlement-gated columns:
+  #
+  #   ps: %mem: requires entitlement       (and vsz, rss, time)
+  #
+  # which is a hard exit 1, so creating a Mac2 session dies with
+  # `Command 'ps axu -o ppid' exited with code 1` *after* WebDriverAgentMac has
+  # already come up. `ps` is the only external tool the driver resolves this
+  # way, so shim exactly that one name rather than prefixing PATH with /bin and
+  # silently re-resolving everything else Appium spawns — notably `xcodebuild`,
+  # which must keep resolving to the repo's dev-bin shim.
+  #
+  # The shim lives *beside* APPIUM_HOME, not inside it: the pin smoke test
+  # asserts that APPIUM_HOME gains nothing but the projected manifest, because
+  # a run-time driver download is exactly what would show up in there. Keeping
+  # that directory pristine keeps the assertion meaningful.
+  if [ -x /bin/ps ]; then
+    shim_dir="$cache_base/agent-harbor/appium-bin/${appium_root##*/}"
+    "$coreutils/mkdir" -p "$shim_dir"
+    "$coreutils/ln" -sf /bin/ps "$shim_dir/ps"
+    PATH="$shim_dir:${PATH:-}"
+    export PATH
+  fi
 fi
 
 exec "$appium_root/lib/appium/node_modules/appium/index.js" "$@"

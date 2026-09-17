@@ -502,7 +502,16 @@ impl DoActionArgs {
     pub async fn run(self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            super::provider::perform_action(&self.path, &self.action).await?;
+            super::provider::perform_action(
+                self.session.as_deref(),
+                self.new_session,
+                &self.endpoint,
+                self.app.as_deref(),
+                &self.path,
+                &self.action,
+                self.value.as_deref(),
+            )
+            .await?;
             self.report_ok(&format!("performed {} on {}", self.action, self.path))
         }
 
@@ -708,7 +717,14 @@ impl FocusArgs {
     pub async fn run(self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            super::provider::focus_element(&self.path).await?;
+            super::provider::focus_element(
+                self.session.as_deref(),
+                self.new_session,
+                &self.endpoint,
+                self.app.as_deref(),
+                &self.path,
+            )
+            .await?;
             self.report_ok(&format!("focused {}", self.path))
         }
 

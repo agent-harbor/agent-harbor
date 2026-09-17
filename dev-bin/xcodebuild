@@ -23,9 +23,29 @@
 #     SDK in place would pair an Xcode-versioned compiler with a differently
 #     versioned SDK; Objective-C tolerates that, Swift does not (it fails with
 #     `no such module 'SwiftShims'`), and the repo's Xcode projects are Swift.
+#   * The Nix stdenv's toolchain variables are UNSET. `xcodebuild` promotes any
+#     environment variable whose name is a build setting into a command-line
+#     level setting override, and the Nix stdenv exports CC/CXX/LD/AR/... —
+#     every one of which is also an Xcode build setting. Their values are bare
+#     command names (`CC=clang`), so Xcode resolves them through the dev shell's
+#     PATH and compiles with the Nix cc-wrapper instead of its own clang. The
+#     wrapper then injects NIX_CFLAGS_COMPILE (`-isystem <libcxx+apple-sdk-26>`)
+#     on top of the Xcode SDK, and the two header sets collide:
 #
-# The ambient DEVELOPER_DIR/SDKROOT are untouched, so cargo keeps linking the
-# Nix-pinned SDK. tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh
+#       Conflicting types for 'unctrl'
+#       Could not build module 'Darwin'
+#       Could not build module 'CoreFoundation'
+#
+#     Measured against appium-mac2-driver's WebDriverAgentMac project: with
+#     these variables inherited the build fails with exit code 65 and Xcode logs
+#     `Candidate '<Xcode>/usr/lib/libclang.dylib' skipped because it did not
+#     match the configured compiler`; with them removed the same command reports
+#     `** TEST BUILD SUCCEEDED **`. That is what makes a Mac2 session possible at
+#     all, since Mac2 builds and runs WebDriverAgentMac through `xcodebuild`.
+#
+# The ambient DEVELOPER_DIR/SDKROOT and the ambient toolchain variables are
+# untouched, so cargo keeps linking the Nix-pinned SDK with the Nix cc-wrapper.
+# tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh
 # asserts both halves of that.
 #
 # Override the Xcode selection with AH_XCODE_DEVELOPER_DIR=<...>/Contents/Developer.
@@ -58,5 +78,13 @@ if [ -z "$developer_dir" ]; then
   exit 127
 fi
 
-exec /usr/bin/env -u SDKROOT DEVELOPER_DIR="$developer_dir" \
+# Toolchain-selection variables the Nix stdenv exports that are also Xcode build
+# settings, plus the cc-wrapper's own flag-injection channel. See the header.
+exec /usr/bin/env \
+  -u SDKROOT \
+  -u CC -u CXX -u LD -u AR -u AS -u RANLIB -u NM -u STRIP \
+  -u SIZE -u STRINGS -u OBJCOPY -u OBJDUMP \
+  -u NIX_CFLAGS_COMPILE -u NIX_CFLAGS_COMPILE_FOR_TARGET \
+  -u NIX_LDFLAGS -u NIX_LDFLAGS_FOR_TARGET \
+  DEVELOPER_DIR="$developer_dir" \
   "$developer_dir/usr/bin/xcodebuild" "$@"

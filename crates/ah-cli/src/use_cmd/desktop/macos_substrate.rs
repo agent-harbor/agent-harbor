@@ -516,11 +516,37 @@ fn denormalize_action_name(action: &str) -> String {
     }
 }
 
+/// Refine an `AXRole` with its `AXSubrole` where the subrole is what carries
+/// the meaning the contract needs.
+///
+/// The password field is the case that forces this. AppKit's
+/// `NSSecureTextField` reports role `AXTextField` — indistinguishable from a
+/// plain field by role alone — and only its `AXSecureTextField` *subrole* says
+/// it is a password entry. The golden contract requires role `password text`
+/// there, so the subrole has to be consulted. Measured on the AppKit fixture:
+/// role `AXTextField`, subrole `AXSecureTextField`.
+///
+/// Mac2 has no equivalent problem because it resolves the same control to
+/// `XCUIElementTypeSecureTextField`; keeping both readers on `password text`
+/// is what lets a script move between them.
+pub fn normalize_role_with_subrole(ax_role: &str, ax_subrole: Option<&str>) -> String {
+    match (ax_role, ax_subrole) {
+        ("AXTextField", Some("AXSecureTextField")) => "password text".to_string(),
+        _ => normalize_role(ax_role),
+    }
+}
+
 /// Collect the boolean state attributes that are set on an element.
 fn collect_states(element: &AxElement) -> Vec<String> {
     let mut states = Vec::new();
-    if element.bool_attribute("AXEnabled").ok().flatten().unwrap_or(false) {
-        states.push("enabled".to_string());
+    // `enabled` and `disabled` are both emitted rather than treating the
+    // absence of `enabled` as disabled: the shared read-node contract names
+    // `disabled` as a required state, and the golden contracts assert it
+    // positively on inert controls.
+    match element.bool_attribute("AXEnabled").ok().flatten() {
+        Some(true) => states.push("enabled".to_string()),
+        Some(false) => states.push("disabled".to_string()),
+        None => {}
     }
     if element.bool_attribute("AXFocused").ok().flatten().unwrap_or(false) {
         states.push("focused".to_string());
@@ -554,7 +580,10 @@ pub fn build_node(
 ) -> Result<AccessibilityNode> {
     let role = element
         .string_attribute("AXRole")?
-        .map(|r| normalize_role(&r))
+        .map(|r| {
+            let subrole = element.string_attribute("AXSubrole").ok().flatten();
+            normalize_role_with_subrole(&r, subrole.as_deref())
+        })
         .unwrap_or_else(|| "unknown".to_string());
 
     let name = element
@@ -603,7 +632,10 @@ pub fn build_node(
                 .string_attribute("AXRole")
                 .ok()
                 .flatten()
-                .map(|r| normalize_role(&r))
+                .map(|r| {
+                    let subrole = child.string_attribute("AXSubrole").ok().flatten();
+                    normalize_role_with_subrole(&r, subrole.as_deref())
+                })
                 .unwrap_or_else(|| "unknown".to_string());
             let child_path = format!("{path}/{}[{index}]", child_role.replace(' ', "_"));
             built.push(build_node(child, child_path, depth_remaining - 1)?);
@@ -628,6 +660,14 @@ pub fn build_node(
 pub struct RunningApp {
     pub pid: i32,
     pub name: String,
+    /// `CFBundleIdentifier`, when the process has one.
+    ///
+    /// Appium Mac2 addresses an application by bundle identifier, never by
+    /// display name, so the identifier has to travel with the name from the
+    /// one place that knows both. `lsappinfo list` already prints it on the
+    /// record's `bundleID=` line, which is why this is captured during parsing
+    /// instead of costing a second `lsappinfo info` call per lookup.
+    pub bundle_id: Option<String>,
 }
 
 /// List applications that currently have a GUI presence.
@@ -661,6 +701,7 @@ pub fn list_running_apps() -> Result<Vec<RunningApp>> {
 fn parse_lsappinfo(text: &str) -> Vec<RunningApp> {
     let mut apps = Vec::new();
     let mut pending_name: Option<String> = None;
+    let mut pending_bundle_id: Option<String> = None;
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -671,9 +712,17 @@ fn parse_lsappinfo(text: &str) -> Vec<RunningApp> {
             if ordinal.chars().all(|c| c.is_ascii_digit()) && !ordinal.is_empty() {
                 if let Some(name) = quoted_prefix(rest.trim_start()) {
                     pending_name = Some(name);
+                    pending_bundle_id = None;
                     continue;
                 }
             }
+        }
+
+        // `bundleID="com.example.app"`, or `bundleID=[ NULL ]` for a process
+        // that has no bundle at all.
+        if let Some(rest) = trimmed.strip_prefix("bundleID=") {
+            pending_bundle_id = quoted_prefix(rest.trim_start());
+            continue;
         }
 
         let Some(pid_at) = trimmed.find("pid =") else {
@@ -682,6 +731,7 @@ fn parse_lsappinfo(text: &str) -> Vec<RunningApp> {
         let Some(name) = pending_name.take() else {
             continue;
         };
+        let bundle_id = pending_bundle_id.take();
 
         let digits: String = trimmed[pid_at + "pid =".len()..]
             .trim_start()
@@ -697,7 +747,11 @@ fn parse_lsappinfo(text: &str) -> Vec<RunningApp> {
             continue;
         }
 
-        apps.push(RunningApp { pid, name });
+        apps.push(RunningApp {
+            pid,
+            name,
+            bundle_id,
+        });
     }
 
     apps
@@ -710,21 +764,50 @@ fn quoted_prefix(text: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Resolve an application by name to its accessibility element.
-pub fn application_element(app_name: &str) -> Result<AxElement> {
+/// Resolve a running application by accessibility name.
+///
+/// An exact, case-insensitive name wins outright; a substring match is the
+/// fallback so `--app chrome` keeps working. Every caller that addresses an
+/// application by the name a human reads goes through here, so the two macOS
+/// readers cannot disagree about which process `--app X` means.
+pub fn resolve_running_app(app_name: &str) -> Result<RunningApp> {
     let apps = list_running_apps()?;
     let wanted = app_name.to_lowercase();
-    let app = apps
+    let index = apps
         .iter()
-        .find(|app| app.name.to_lowercase() == wanted)
-        .or_else(|| apps.iter().find(|app| app.name.to_lowercase().contains(&wanted)))
+        .position(|app| app.name.to_lowercase() == wanted)
+        .or_else(|| apps.iter().position(|app| app.name.to_lowercase().contains(&wanted)))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "no running application matches `{app_name}`; running: {}",
                 apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
             )
         })?;
-    Ok(AxElement::application(app.pid))
+    Ok(apps.into_iter().nth(index).expect("index came from the same vector"))
+}
+
+/// Resolve an application by name to its accessibility element.
+pub fn application_element(app_name: &str) -> Result<AxElement> {
+    Ok(AxElement::application(resolve_running_app(app_name)?.pid))
+}
+
+/// Resolve an application by name to the bundle identifier Appium Mac2 needs.
+///
+/// Mac2's `appium:bundleId` capability is the only way to scope a session to an
+/// application, and it takes an identifier, not a display name. A GUI process
+/// without a bundle (a bare executable launched from a shell) cannot be
+/// targeted at all, and saying so plainly beats letting Mac2 fail later with
+/// "The app representing (null) could not be found".
+pub fn bundle_id_for_app(app_name: &str) -> Result<String> {
+    let app = resolve_running_app(app_name)?;
+    app.bundle_id.ok_or_else(|| {
+        anyhow::anyhow!(
+            "running application `{}` (pid {}) has no CFBundleIdentifier, so Appium Mac2 \
+             cannot scope a session to it. Launch it from a real .app bundle.",
+            app.name,
+            app.pid
+        )
+    })
 }
 
 /// Build the desktop-wide tree, or the tree for one application.
@@ -1263,6 +1346,57 @@ mod tests {
         // BackgroundOnly processes answer no accessibility query, so they are
         // omitted rather than listed as automatable.
         assert!(!names.contains(&"universalaccessd"));
+
+        // The bundle identifier rides along with the name, because Appium Mac2
+        // can only target an application by identifier.
+        assert_eq!(apps[0].bundle_id.as_deref(), Some("com.apple.loginwindow"));
+        assert_eq!(
+            apps[1].bundle_id.as_deref(),
+            Some("com.microsoft.autoupdate2")
+        );
+    }
+
+    #[test]
+    fn bundle_id_is_none_for_a_process_without_a_bundle() {
+        // `bundleID=[ NULL ]` must not be mistaken for an identifier, and must
+        // not leak from the preceding record either.
+        let sample = r#" 1) "Bundled" ASN:0x0-0x1:
+    bundleID="com.example.bundled"
+    pid = 101 type="Foreground"
+ 2) "Bare" ASN:0x0-0x2:
+    bundleID=[ NULL ]
+    pid = 202 type="Foreground"
+"#;
+        let apps = parse_lsappinfo(sample);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].bundle_id.as_deref(), Some("com.example.bundled"));
+        assert_eq!(apps[1].name, "Bare");
+        assert_eq!(apps[1].bundle_id, None);
+    }
+
+    /// The subrole is what distinguishes a password field on macOS: AppKit
+    /// reports `NSSecureTextField` with role `AXTextField`, exactly like a
+    /// plain field, and only the `AXSecureTextField` subrole differs.
+    #[test]
+    fn secure_text_field_subrole_becomes_the_password_role() {
+        assert_eq!(
+            normalize_role_with_subrole("AXTextField", Some("AXSecureTextField")),
+            "password text"
+        );
+        assert_eq!(
+            normalize_role_with_subrole("AXTextField", None),
+            "text",
+            "a plain text field must not be reported as a password field"
+        );
+        assert_eq!(
+            normalize_role_with_subrole("AXTextField", Some("AXSearchField")),
+            "text"
+        );
+        // Every other role is unaffected by whatever subrole it carries.
+        assert_eq!(
+            normalize_role_with_subrole("AXButton", Some("AXCloseButton")),
+            "push button"
+        );
     }
 
     #[test]

@@ -53,6 +53,8 @@ pub enum SessionCommands {
     Bind(SessionBindArgs),
     /// Show stored desktop session metadata
     Show(SessionShowArgs),
+    /// Restart the session's Appium server, preserving the session identity
+    RestartAppium(RestartAppiumArgs),
 }
 
 impl SessionArgs {
@@ -66,6 +68,7 @@ impl SessionArgs {
             SessionCommands::Kill(args) => args.run(),
             SessionCommands::Bind(args) => args.run().await,
             SessionCommands::Show(args) => args.run().await,
+            SessionCommands::RestartAppium(args) => args.run().await,
         }
     }
 }
@@ -194,6 +197,24 @@ pub struct SessionBindArgs {
     pub json: bool,
 }
 
+/// `ah desktop session restart-appium` — replace a session's automation server.
+///
+/// The public recovery surface for an Appium server that has crashed, been
+/// killed, or wedged. It is a *session manager* operation, not a read
+/// operation, precisely so that a read can keep failing while the server is
+/// down: if reads silently restarted the server, a crash would be invisible and
+/// the recovery contract would be untestable.
+#[derive(Debug, Clone, Args)]
+pub struct RestartAppiumArgs {
+    /// Session id or friendly name. Defaults to the resolved session.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Emit JSON output instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// `ah desktop session show` — print stored session metadata.
 #[derive(Debug, Clone, Args)]
 pub struct SessionShowArgs {
@@ -262,7 +283,7 @@ impl DesktopTargetSession {
 
 /// Per-session metadata directory. Honors `AH_DESKTOP_SESSION_METADATA_DIR` so
 /// nextest can isolate concurrent CLI processes.
-fn metadata_dir() -> PathBuf {
+pub(crate) fn metadata_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("AH_DESKTOP_SESSION_METADATA_DIR") {
         return PathBuf::from(path);
     }
@@ -518,6 +539,74 @@ impl SessionBindArgs {
     }
 }
 
+impl RestartAppiumArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &self;
+            bail!(
+                "the session's automation server is owned by the desktop lifecycle host on \
+                 this platform; restart the session instead"
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let target =
+                resolve_existing_target_session(self.session.as_deref(), DEFAULT_APPIUM_ENDPOINT)?;
+            let session_id = target.entity.id.clone();
+            let endpoint = target.endpoint().to_string();
+
+            let previous = super::macos_appium::load_record(&session_id);
+            let log_path = macos_appium_log_path(&session_id);
+            let record =
+                super::macos_appium::restart_server(&session_id, &endpoint, &log_path).await?;
+
+            // The session identity is what recovery must preserve; assert it
+            // here rather than trusting the call above, so a regression that
+            // rebound the session to a new id cannot pass silently.
+            if let Some(mut metadata) = load_metadata(&session_id)? {
+                debug_assert_eq!(metadata.session_id, session_id);
+                metadata.appium_endpoint = endpoint.clone();
+                metadata.state = DesktopSessionState::Ready;
+                save_metadata(&metadata)?;
+            }
+
+            if self.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "sessionId": session_id,
+                        "endpoint": endpoint,
+                        "previousPid": previous.as_ref().map(|r| r.pid),
+                        "pid": record.pid,
+                        "restartCount": record.restart_count,
+                        "log": log_path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Restarted Appium for desktop session {session_id} at {endpoint} \
+                     (pid {} -> {}, restart #{})",
+                    previous
+                        .as_ref()
+                        .map(|r| r.pid.to_string())
+                        .unwrap_or_else(|| "none".to_string()),
+                    record.pid,
+                    record.restart_count,
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Where a macOS session's Appium server writes its log.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_appium_log_path(session_id: &str) -> PathBuf {
+    desktop_session_artifacts_dir(session_id).join("appium.log")
+}
+
 impl SessionShowArgs {
     pub async fn run(self) -> Result<()> {
         match load_metadata(&self.session)? {
@@ -614,6 +703,59 @@ impl InternalSessionHostArgs {
             );
         }
 
+        // macOS: the session owns an Appium Mac2 server.
+        //
+        // The Linux branch below starts the AT-SPI WebDriver for the same
+        // reason — on each platform the session's automation endpoint is what
+        // makes the session usable, and it has to exist before the session is
+        // registered as Ready. The macOS server is detached rather than held as
+        // a child handle, because `ah desktop session restart-appium` runs in a
+        // different process and must be able to replace it.
+        #[cfg(target_os = "macos")]
+        if backend.is_local() {
+            eprintln!(
+                "warning: desktop session {} attaches to your LOCAL macOS login session; \
+                 automation will move the real cursor and type into the focused window",
+                self.id
+            );
+            let artifacts_dir = desktop_session_artifacts_dir(&self.id);
+            std::fs::create_dir_all(&artifacts_dir).with_context(|| {
+                format!("create desktop artifacts dir {}", artifacts_dir.display())
+            })?;
+            super::macos_appium::start_server(
+                &self.id,
+                &self.endpoint,
+                0,
+                &macos_appium_log_path(&self.id),
+            )
+            .await?;
+
+            let metadata = DesktopSession {
+                session_id: self.id.clone(),
+                host_id: gethostname::gethostname().to_string_lossy().to_string(),
+                // macOS admits no second GUI login session for the same user,
+                // so a macOS desktop session is always the current user's.
+                execution_mode: ExecutionMode::CurrentUser,
+                owner_account: std::env::var("USER").unwrap_or_else(|_| "agent".to_string()),
+                display_handle: "macos-aqua".to_string(),
+                accessibility_handle: "macos-axuielement".to_string(),
+                appium_endpoint: self.endpoint.clone(),
+                remote_view: RemoteView {
+                    provider: "rustdesk".to_string(),
+                    state: RemoteViewState::Stopped,
+                },
+                artifacts_dir: artifacts_dir.display().to_string(),
+                state: DesktopSessionState::Ready,
+                platform_account: None,
+                platform_bindings: Vec::new(),
+                fingerprint: None,
+            };
+            if let Err(error) = save_metadata(&metadata) {
+                super::macos_appium::stop_server(&self.id);
+                return Err(error);
+            }
+        }
+
         let self_ref = self_process_ref()?;
         #[cfg(target_os = "linux")]
         // Local mode needs the AT-SPI WebDriver just as much as an isolated
@@ -690,6 +832,8 @@ impl InternalSessionHostArgs {
                 if let Some(child) = webdriver.as_mut() {
                     terminate_managed_child(child, "AT-SPI WebDriver");
                 }
+                #[cfg(target_os = "macos")]
+                super::macos_appium::stop_server(&self.id);
                 let _ = std::fs::remove_file(metadata_path(&self.id));
                 return Err(error.into());
             }
@@ -727,6 +871,11 @@ impl InternalSessionHostArgs {
         if let Some(child) = webdriver.as_mut() {
             terminate_managed_child(child, "AT-SPI WebDriver");
         }
+        // The macOS server was detached on purpose, so nothing reaps it
+        // implicitly when this host exits; the session that started it is the
+        // one that has to stop it.
+        #[cfg(target_os = "macos")]
+        super::macos_appium::stop_server(&self.id);
         let _ = std::fs::remove_file(metadata_path(&self.id));
         Ok(())
     }
@@ -740,9 +889,18 @@ pub(crate) struct CreateDesktopSessionOptions {
 }
 
 fn resolve_session_endpoint(requested: &str) -> Result<String> {
-    if DesktopSessionBackend::from_env() != DesktopSessionBackend::Real
-        || requested != DEFAULT_APPIUM_ENDPOINT
-    {
+    if requested != DEFAULT_APPIUM_ENDPOINT {
+        return Ok(requested.to_string());
+    }
+    let backend = DesktopSessionBackend::from_env();
+    // An isolated Linux session always gets its own port. So does a macOS
+    // local session: it owns an Appium server process of its own, and two
+    // concurrent sessions sharing the default 4723 would silently drive each
+    // other's automation. Linux local sessions keep the historical default,
+    // since there the WebDriver binds to the operator's existing desktop.
+    let needs_private_port =
+        backend == DesktopSessionBackend::Real || (cfg!(target_os = "macos") && backend.is_local());
+    if !needs_private_port {
         return Ok(requested.to_string());
     }
     allocate_loopback_endpoint()
@@ -792,7 +950,7 @@ fn wait_for_webdriver_endpoint(endpoint: &str, timeout: Duration) -> Result<()> 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
     std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)
 }
@@ -1373,12 +1531,23 @@ fn backend_from_entity_kind(entity: &Entity) -> DesktopSessionBackend {
     }
 }
 
+/// Recover the automation endpoint a session was registered with.
+///
+/// The registry stores it behind the backend tag `rpc_endpoint_for_backend`
+/// wrote, so every tag this codebase can produce has to be strippable here.
+/// `local:` used to be missing, which was invisible while local sessions always
+/// used the default port and became a real defect once macOS local sessions
+/// started allocating one server per session: every command silently fell back
+/// to `http://127.0.0.1:4723` instead of the port the session actually owns.
 fn endpoint_from_entity(entity: &Entity, fallback: &str) -> String {
     entity
         .rpc_endpoint
         .as_deref()
         .and_then(|endpoint| {
-            endpoint.strip_prefix("appium:").or_else(|| endpoint.strip_prefix("mock:"))
+            endpoint
+                .strip_prefix("appium:")
+                .or_else(|| endpoint.strip_prefix("local:"))
+                .or_else(|| endpoint.strip_prefix("mock:"))
         })
         .filter(|endpoint| !endpoint.is_empty())
         .unwrap_or(fallback)
@@ -1667,6 +1836,67 @@ fn exit_session_not_found(target: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every backend tag `rpc_endpoint_for_backend` can write must round-trip
+    /// back through `endpoint_from_entity`. A tag that is not stripped silently
+    /// downgrades the session to the CLI default port, which is exactly how a
+    /// macOS session ends up talking to another session's Appium server — or,
+    /// as observed, to no server at all.
+    #[test]
+    fn every_backend_tag_round_trips_through_the_registry_endpoint() {
+        for backend in [
+            DesktopSessionBackend::Real,
+            DesktopSessionBackend::Local,
+            DesktopSessionBackend::Mock,
+        ] {
+            let endpoint = "http://127.0.0.1:53217";
+            let tagged = rpc_endpoint_for_backend(backend, endpoint);
+            let entity = Entity {
+                rpc_endpoint: Some(tagged.clone()),
+                ..sample_entity()
+            };
+            assert_eq!(
+                endpoint_from_entity(&entity, DEFAULT_APPIUM_ENDPOINT),
+                endpoint,
+                "`{tagged}` must resolve back to the endpoint it encodes"
+            );
+            assert_eq!(
+                backend_from_entity_kind(&entity),
+                backend,
+                "`{tagged}` must resolve back to the backend it encodes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_recorded_endpoint_falls_back() {
+        let entity = Entity {
+            rpc_endpoint: None,
+            ..sample_entity()
+        };
+        assert_eq!(
+            endpoint_from_entity(&entity, DEFAULT_APPIUM_ENDPOINT),
+            DEFAULT_APPIUM_ENDPOINT
+        );
+    }
+
+    fn sample_entity() -> Entity {
+        Entity {
+            id: "d-test".to_string(),
+            name: None,
+            kind: EntityKind::Desktop,
+            profile: "local".to_string(),
+            pid: 1,
+            started_at: Utc::now(),
+            pid_start_time: 1,
+            owner_pid: 1,
+            owner_pid_start_time: 1,
+            rpc_endpoint: None,
+            idle_timeout_seconds: 0,
+            last_active_at: Utc::now(),
+            schema_version: 1,
+        }
+    }
 
     fn isolated_metadata_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
