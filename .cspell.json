@@ -760,6 +760,7 @@
     "EXWM",
     "faccessat",
     "fallocate",
+    "falsifier",
     "fanotify",
     "fanout",
     "fastcore",

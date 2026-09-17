@@ -95,6 +95,10 @@ pub struct VerificationEntry {
     pub file: Option<String>,
     pub description: Option<String>,
     pub status: Option<String>,
+    pub vacuity_guard: Option<String>,
+    pub negative_control: Option<String>,
+    pub falsifying_mutation: Option<String>,
+    pub allowed_mocks: Option<String>,
     pub start_line: usize,
 }
 
@@ -376,6 +380,10 @@ fn parse_verification_text(text: &str, start_line: usize) -> Option<Verification
         file: None,
         description: None,
         status: None,
+        vacuity_guard: None,
+        negative_control: None,
+        falsifying_mutation: None,
+        allowed_mocks: None,
         start_line,
     };
 
@@ -388,6 +396,16 @@ fn parse_verification_text(text: &str, start_line: usize) -> Option<Verification
             "file" => entry.file = Some(value.trim().to_string()),
             "description" => entry.description = Some(value.trim().to_string()),
             "status" => entry.status = Some(value.trim().to_string()),
+            "vacuity_guard" | "anti_vacuity" => {
+                entry.vacuity_guard = Some(value.trim().to_string())
+            }
+            "negative_control" | "control_arm" => {
+                entry.negative_control = Some(value.trim().to_string())
+            }
+            "falsifying_mutation" | "mutation" | "falsifier" => {
+                entry.falsifying_mutation = Some(value.trim().to_string())
+            }
+            "allowed_mocks" => entry.allowed_mocks = Some(value.trim().to_string()),
             _ => {}
         }
     }
@@ -395,7 +413,11 @@ fn parse_verification_text(text: &str, start_line: usize) -> Option<Verification
     (entry.test_name.is_some()
         || entry.file.is_some()
         || entry.description.is_some()
-        || entry.status.is_some())
+        || entry.status.is_some()
+        || entry.vacuity_guard.is_some()
+        || entry.negative_control.is_some()
+        || entry.falsifying_mutation.is_some()
+        || entry.allowed_mocks.is_some())
     .then_some(entry)
 }
 
@@ -634,6 +656,101 @@ mod tests {
         assert_eq!(
             verification.verification_entries[1].status,
             Some("pending".to_string())
+        );
+    }
+
+    /// Verifies that parser extracts high-assurance verification properties and their aliases.
+    #[test]
+    fn test_parse_verification_entries_extended_properties() {
+        let content = r#"#+TITLE: Test
+
+* Milestones
+
+** M0: Test Milestone
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Verification
+    - test_name: test_with_canonical_fields
+      file: crates/foo/src/lib.rs
+      description: Tests with canonical fields
+      status: passing
+      vacuity_guard: Asserts non-empty output
+      negative_control: Empty input produces error
+      falsifying_mutation: Removing write loop breaks assertion
+      allowed_mocks: Simulated clock to avoid sleep
+
+    - test_name: test_with_aliases
+      file: crates/foo/src/lib.rs
+      description: Tests with aliases
+      status: passing
+      anti_vacuity: Asserts list count > 0
+      control_arm: Baseline unaffected
+      mutation: Inverting condition fails test
+"#;
+        let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
+        let milestones = file.find_section("Milestones").unwrap();
+        let m0 = &milestones.subsections[0];
+        let verification = m0.subsections.iter().find(|s| s.title == "Verification").unwrap();
+
+        assert_eq!(verification.verification_entries.len(), 2);
+
+        let e0 = &verification.verification_entries[0];
+        assert_eq!(
+            e0.vacuity_guard,
+            Some("Asserts non-empty output".to_string())
+        );
+        assert_eq!(
+            e0.negative_control,
+            Some("Empty input produces error".to_string())
+        );
+        assert_eq!(
+            e0.falsifying_mutation,
+            Some("Removing write loop breaks assertion".to_string())
+        );
+        assert_eq!(
+            e0.allowed_mocks,
+            Some("Simulated clock to avoid sleep".to_string())
+        );
+
+        let e1 = &verification.verification_entries[1];
+        assert_eq!(e1.vacuity_guard, Some("Asserts list count > 0".to_string()));
+        assert_eq!(e1.negative_control, Some("Baseline unaffected".to_string()));
+        assert_eq!(
+            e1.falsifying_mutation,
+            Some("Inverting condition fails test".to_string())
+        );
+        assert_eq!(e1.allowed_mocks, None);
+    }
+
+    /// Verifies that falsifier alias is also parsed.
+    #[test]
+    fn test_parse_verification_entries_falsifier_alias() {
+        let content = r#"#+TITLE: Test
+
+* Milestones
+
+** M0: Test Milestone
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Verification
+    - test_name: test_falsifier
+      description: Tests falsifier alias
+      status: pending
+      falsifier: Deleting handler makes route 404
+"#;
+        let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
+        let milestones = file.find_section("Milestones").unwrap();
+        let m0 = &milestones.subsections[0];
+        let verification = m0.subsections.iter().find(|s| s.title == "Verification").unwrap();
+
+        let e = &verification.verification_entries[0];
+        assert_eq!(
+            e.falsifying_mutation,
+            Some("Deleting handler makes route 404".to_string())
         );
     }
 }
