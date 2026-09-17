@@ -114,21 +114,24 @@ static copy_session_list_fn g_copy_list = NULL;
 /* Enumerate sessions. Fills ids[] with kCGSSessionIDKey values (up to cap),
  * prints one line per session, and reports (via *console_id, if non-NULL) the
  * id of the session currently holding the console. Returns the count, or -1. */
+/* `tag` may be NULL, which enumerates silently. The release poll needs to
+ * re-read the list once a second without emitting a screenful of duplicate
+ * session dumps. */
 static long enumerate(const char *tag, uint32_t *ids, long cap,
                       uint32_t *console_id) {
   if (console_id) *console_id = 0;
   CFArrayRef list = g_copy_list();
   if (list == NULL) {
-    printf("%s ENUMERATE null\n", tag);
+    if (tag) printf("%s ENUMERATE null\n", tag);
     return -1;
   }
   if (CFGetTypeID(list) != CFArrayGetTypeID()) {
-    printf("%s ENUMERATE not-an-array\n", tag);
+    if (tag) printf("%s ENUMERATE not-an-array\n", tag);
     CFRelease(list);
     return -1;
   }
   CFIndex count = CFArrayGetCount(list);
-  printf("%s SESSION-COUNT %ld\n", tag, (long)count);
+  if (tag) printf("%s SESSION-COUNT %ld\n", tag, (long)count);
   CFStringRef key = CFSTR("kCGSSessionIDKey");
   long nids = 0;
   for (CFIndex i = 0; i < count; i++) {
@@ -148,7 +151,8 @@ static long enumerate(const char *tag, uint32_t *ids, long cap,
       if (on_console == 1 && console_id && sid >= 0)
         *console_id = (uint32_t)sid;
     }
-    printf("%s SESSION %ld id=%lld auditid=%lld uid=%lld onConsole=%d\n", tag,
+    if (tag)
+      printf("%s SESSION %ld id=%lld auditid=%lld uid=%lld onConsole=%d\n", tag,
            (long)i, sid, auditid, uid, on_console);
   }
   CFRelease(list);
@@ -169,8 +173,16 @@ static void on_alarm(int sig) {
   _exit(42);
 }
 
-/* Run release(target), re-enumerate, and report whether the list shrank to
- * baseline. Returns the post-release count. */
+/* Seconds to wait for the post-release shrink. WindowServer reaps an
+ * off-console session asynchronously: measured at +6.04s and +6.07s on
+ * macOS 26.5 across two independent runs. Reading the count synchronously
+ * right after the call is what made an earlier run of this probe conclude
+ * teardown had failed, so poll rather than sample once. */
+#define RELEASE_POLL_SECONDS 30
+
+/* Run release(target), then poll the session list until it returns to
+ * baseline or the deadline passes, and report the verdict with the observed
+ * latency. Returns the final count. */
 static long try_release(release_session_fn release, uint32_t target,
                         long baseline, const char *tag) {
   printf("RELEASE-CALL(%s) ATTEMPTING SLSReleaseSession(%u)\n", tag, target);
@@ -185,10 +197,26 @@ static long try_release(release_session_fn release, uint32_t target,
     printf("RELEASE-CALL(%s) CRASHED signal=%d\n", tag, (int)g_signal);
   }
   fflush(stdout);
+
   uint32_t ids[64];
   long n = enumerate("AFTER-RELEASE", ids, 64, NULL);
-  printf("RELEASE-VERDICT(%s) final=%ld baseline=%ld shrunk=%s\n", tag, n,
-         baseline, n == baseline ? "yes" : "no");
+  double waited = 0.0;
+  /* `rc` is not a success signal — SLSReleaseSession returns 0 whatever
+   * happens — so the shrink is the only evidence that the reap landed. */
+  for (int i = 0; i < RELEASE_POLL_SECONDS && n != baseline; i++) {
+    sleep(1);
+    waited += 1.0;
+    n = enumerate(NULL, ids, 64, NULL);
+  }
+  if (n == baseline) {
+    printf("RELEASE-VERDICT(%s) final=%ld baseline=%ld shrunk=yes "
+           "after=%.0fs\n",
+           tag, n, baseline, waited);
+  } else {
+    printf("RELEASE-VERDICT(%s) final=%ld baseline=%ld shrunk=no "
+           "waited=%ds\n",
+           tag, n, baseline, RELEASE_POLL_SECONDS);
+  }
   return n;
 }
 
