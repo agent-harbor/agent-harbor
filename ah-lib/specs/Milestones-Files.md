@@ -850,12 +850,12 @@ The linter enforces that **only these sections** are present:
 
 #### Cold-Start Agent Execution Principle (`*** Modules to Study & Entry Points`)
 
-Autonomous agents dispatched on milestone execution start cold with near-zero prior context. Without specific guidance, agents waste substantial time and token budgets blindly grepping large codebases, risk confusing legacy code paths with modern ones, and fail to see non-obvious entry points.
+Autonomous agents dispatched on milestone execution start cold with near-zero prior context. Without specific guidance, agents waste substantial time and token budgets blindly searching large codebases, risk confusing legacy code paths with modern ones, and fail to see non-obvious entry points.
 
 The `*** Modules to Study & Entry Points` subsection directly remedies this by providing:
-1. Exact file paths, line ranges, and function/struct symbols to study before writing code.
-2. Cross-references to predecessor milestones or companion specs that established the architectural patterns in use.
-3. Explicit callouts of legacy paths to avoid or retire versus modern dispatch engines to use.
+1. **Symbol-anchored entry points**: Exact file paths paired with concrete function, struct, trait, or method names (e.g. `run_via_engine()`, `AhLib::new()`, `prepareAuthoringWorkspace()`). Pointers MUST anchor on named symbols rather than brittle line numbers alone, which drift quickly as files evolve. Line ranges may be noted as approximate context, but the symbol name is the durable identifier.
+2. **Architectural lineage**: Cross-references to predecessor milestones or companion specs that established the subsystem or patterns in use.
+3. **Dispatch clarity**: Explicit callouts of legacy paths to avoid or retire versus modern dispatch engines to use.
 
 The following additional subsections are also permitted (matched by title
 prefix, so parenthetical qualifiers like `Verification (E.3)` or
