@@ -5,7 +5,7 @@
   :next_steps: Cache publication is closed — all 35 packages are in the shared cache, the six that were over the request-body limit included. What remains is the from-source half of the target model: M2, M3 and M4 still realize their tools from upstream release archives rather than building them, so `reprobuild-packages` has no `packages/source/` entry for this campaign's tools and there is no alternative realization to select against. Start with M2's `from-source-cargo` recipe shape, which M3 and M4 both depend on.
   :last_updated: 2026-09-17
   :current_milestone: M8
-  :executive_summary: Every package published — 35 of 35 in the shared cache after payload compression and prefix pruning; 39 tools resolve from the store, the full 27-hook lint gate passes on Windows against the same config every platform uses, and ah-core runs 702 green with env.ps1 absent.
+  :executive_summary: All four test legs green on Windows with env.ps1 absent — ah-core 702 passed, the platform submodule 595 passed with 0 skipped, the WebUI type-check clean, and the full 27-hook lint gate passing against the same config every platform uses. All 35 packages are in the shared cache.
   :END:
 
 * Introduction
@@ -420,7 +420,7 @@
 
 ** M5: The platform submodule leg and its ephemeral Postgres
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1
    :complexity: large
    :END:
@@ -431,25 +431,48 @@
    is exactly the dependency this campaign removes.
 
 *** Deliverables
-    - [ ] A canonical =postgresql= interface with a Windows realization at the
-          pinned =DIY_POSTGRESQL_VERSION=.
+    - [X] A canonical =postgresql= package with a Windows realization at the
+          pinned version, pruned to the 139 MB a server and its client tools
+          need out of EnterpriseDB's 820 MB installer payload, and published
+          to the shared cache.
     - [ ] Express the ephemeral instance as a =servicePlaceholder= in
           =devEnv:= so the dev session owns its lifecycle, reducing
-          =with-ephemeral-postgres.sh= to a compatibility shim.
+          =with-ephemeral-postgres.sh= to a compatibility shim. The script
+          still drives the cluster; what changed is that the binaries it
+          drives come from the store instead of from =PATH=.
     - [ ] Model =mailpit= and the identity-stack services in
-          =process-compose.identity.yaml= the same way.
-    - [ ] The platform suite passes under the activated dev env.
+          =process-compose.identity.yaml= the same way. Both are packages
+          now; neither is a declared service.
+    - [X] The platform suite passes under the activated dev env: =just
+          test-platform= reports 595 run, 595 passed, 0 skipped. Zero
+          skipped is the load-bearing number — it is what says the forced-RLS
+          =*_pg= cases executed against a real cluster rather than taking
+          their skip path.
 
 *** Verification
-    - test_name: e2e_platform_workspace_with_repro_managed_postgres
-      description: The platform suite runs its forced-RLS cases against a Postgres the dev env provisioned and tore down.
-      status: pending
+    - test_name: just test-platform
+      description: The platform suite runs its forced-RLS cases against a Postgres the dev env provisioned and tore down — 595 passed, 0 skipped.
+      status: passing
 
 *** Implementation Details
+    - The leg was blocked by a linker, not by a database. Every build script
+      in the platform workspace died with =/usr/bin/link: extra operand
+      '...rcgu.o'= — Git for Windows ships a POSIX =link= in its =usr/bin=,
+      and it was reached before the Visual Studio toolset. The recipe
+      prepends MSVC for exactly this reason; what defeated it was
+      reprobuild's own =prependPath=, which had been changed to skip an entry
+      already present in PATH and so made the reorder a no-op on a host that
+      already carried Visual Studio somewhere behind msys. Prepending moves
+      an entry now.
 
 *** Key Source Files
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/postgresql.nim
+    - ../reprobuild/libs/repro_dev_env_activation/src/repro_dev_env_activation.nim
+    - scripts/with-ephemeral-postgres.sh
 
 *** Outstanding Tasks
+    - [ ] Declare the ephemeral Postgres, mailpit and the identity stack as
+          dev-env services so the session owns their lifecycle.
 
 ** M6: Coding-agent packages
    :PROPERTIES:
