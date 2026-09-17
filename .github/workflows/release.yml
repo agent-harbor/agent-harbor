@@ -1419,9 +1419,9 @@ jobs:
           # against the exact `ah` that ships in the cli/portable artifacts.
           # If verify-{deb,rpm}-install.sh is ever pointed at an ah-bearing
           # package, it now strictly fails on a missing embed.
-          DEB_FILE=$(find dist/ -name 'agent-harbor-fs-*.deb' -type f | sort | head -1)
-          RPM_FILE=$(find dist/ -name 'agent-harbor-fs-*.rpm' -type f | sort | head -1)
-          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | sort | head -1)
+          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -type f | sort | head -1)
+          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -type f | sort | head -1)
+          APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
@@ -1432,16 +1432,26 @@ jobs:
           echo "  RPM: ${RPM_FILE:-not found}"
           echo "  AppImage: ${APPIMAGE_FILE:-not found}"
 
+          if [[ -z "${DEB_FILE}" ]]; then
+            echo "Error: agent-harbor-fs .deb package not found in dist/" >&2
+            exit 1
+          fi
+          if [[ -z "${RPM_FILE}" ]]; then
+            echo "Error: agent-harbor-fs .rpm package not found in dist/" >&2
+            exit 1
+          fi
+          if [[ -z "${APPIMAGE_FILE}" ]]; then
+            echo "Error: AppImage not found in dist/" >&2
+            exit 1
+          fi
+
       - name: Verify .deb package (Ubuntu 24.04)
-        if: steps.find-packages.outputs.deb_file != ''
         run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
 
       - name: Verify .rpm package (Fedora 40)
-        if: steps.find-packages.outputs.rpm_file != ''
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
 
       - name: Verify AppImage (Ubuntu 24.04)
-        if: steps.find-packages.outputs.appimage_file != ''
         run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------
