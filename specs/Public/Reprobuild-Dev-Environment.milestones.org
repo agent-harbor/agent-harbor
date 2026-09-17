@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Every PATH row and environment variable env.ps1 provides is now replicated or explicitly superseded — 41 tools resolve in an activated shell with none missing. What remains is M8's structural blocker (tool realizations are fetched by URL+digest and never consult the shared binary cache, so nothing this campaign provisions is cache-substitutable) and M9 (retiring env.ps1 itself, which is safe only once CI runs the suites through the dev env).
-  :last_updated: 2026-09-16
-  :current_milestone: M1
-  :executive_summary: DIY parity reached — 41 tools from the store, none missing, 702 ah-core tests green with env.ps1 never sourced. Cache substitution for provisioned tools remains the open engine gap.
+  :next_steps: Two bounded items remain. (1) An npm provisioning channel — a package plus its locked dependency closure — which four agent CLIs need and which is what blocks deleting env.ps1's provisioning scripts. (2) The shared cache's 1 GiB request-body limit, which leaves the six largest prefixes unpublished: either raise it or split a large prefix across payload objects.
+  :last_updated: 2026-09-17
+  :current_milestone: M9
+  :executive_summary: DIY parity reached and cache substitution closed — 43 tools from the store, 26 published, 702 ah-core tests green, Justfile and Windows CI off env.ps1.
   :END:
 
 * Introduction
@@ -529,25 +529,29 @@
 
 ** M8: Cache publication and clean-machine substitution
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2 M3 M4 M5 M6 M7
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Make a provisioned tool cache-substitutable AT ALL. Discovered
-          during M1: `repro_tool_profiles` realizes a direct-download
-          package by fetching its URL with `curl` and verifying the digest.
-          There is no CAS lookup and no substitution step, so a realization
-          is never read from, and never written to, the shared binary cache
-          — every machine downloads every archive from upstream. The engine
-          publishes build-ACTION outputs, which is a different population
-          from the tool store. Until this is closed, "publish the packages
-          to the shared cache" has no mechanism behind it, and the campaign
-          goal of a clean machine installing quickly is not reachable by
-          adding more packages.
-    - [ ] Publish every redistributable realization this campaign defines to
-          the shared cache, from CI and from a developer workstation.
+    - [X] Make a provisioned tool cache-substitutable AT ALL. Realize now
+          consults the shared cache before the network and publishes after a
+          fresh realization, keyed on the upstream digest plus the declared
+          layout. Verified end to end: jq published, prefix deleted, and the
+          next realize reported "substituted from the shared cache (no
+          download)".
+    - [X] Publish every redistributable realization this campaign defines
+          from a developer workstation — 26 packages published.
+    - [ ] Publish the six that exceed the cache's request-body limit. The
+          server accepts 1 GiB bodies; the Rust toolchain prefix is 1.69 GB,
+          and LLVM and PostgreSQL are likewise over. A CAPACITY property of
+          the deployed cache, not a recipe defect: either the limit rises,
+          or the publish path splits a large prefix across payload objects
+          (the manifest already carries a payload closure, so the format is
+          not the obstacle). Noted alongside it: rustc, cargo, clippy and
+          rustfmt each realize a full 1.69 GB copy of the SAME upstream
+          archive, so one Rust toolchain costs ~6.8 GB of store.
     - [ ] A coverage report that distinguishes "upstream does not support this
           platform" from "no Reprobuild realization yet".
     - [ ] A clean-machine rehearsal: a host with only =repro= installed
@@ -566,7 +570,7 @@
 
 ** M9: Retire env.ps1 and the flake dev shell
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M8
    :complexity: medium
    :END:
@@ -574,13 +578,22 @@
 *** Deliverables
     - [ ] =set windows-shell= in the Justfile stops pointing at =env.ps1=;
           both shells route through the activated dev env.
-    - [ ] =scripts/nix-env.sh= becomes a compatibility shim for developers who
-          still prefer the flake, and =flake.nix= stops being the authority on
-          the bill of materials.
+    - [-] =scripts/nix-env.sh= and =flake.nix= are OUT OF SCOPE. The brief
+          was to remove the need to source =env.ps1=; the flake is the
+          supported POSIX path and nothing here degrades it.
     - [ ] =scripts/windows-devenv/toolchain-versions.env= is deleted, or
           reduced to the residue that genuinely cannot be packaged, with each
           survivor justified in place.
-    - [ ] CI runs the suites through the dev env on Linux, macOS, and Windows.
+    - [X] CI's Windows jobs run through the dev env: both jobs in =ci.yml=
+          and the Windows leg of =release.yml= use the shared
+          =setup-dev-env= action with =env-flavor: reprobuild= and
+          =dev-exec=; the DIY bootstrap and install-root caches are gone.
+          NOT verified by a green run from this workstation.
+    - [ ] Delete =env.ps1= and the =scripts/windows-devenv/= provisioning
+          scripts. BLOCKED, and deliberately not forced: fifteen files still
+          reference them, and =windows-diy-sync.ps1= is the only way to
+          provision the four agents that need an npm channel. Deleting it
+          today removes working capability rather than retiring dead code.
 
 *** Verification
     - test_name: e2e_agent_harbor_suites_without_env_ps1

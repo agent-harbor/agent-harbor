@@ -125,7 +125,11 @@ import "../reprobuild-llm-agent-packages/packages/interfaces/opencode/repro" as 
 import "../reprobuild-llm-agent-packages/packages/vendor/claude-code/repro" as claudeCodeVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/codex/repro" as codexVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/goose/repro" as gooseVendor
+import "../reprobuild-llm-agent-packages/packages/interfaces/copilot/repro" as copilotInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/codex-acp/repro" as codexAcpInterface
 import "../reprobuild-llm-agent-packages/packages/vendor/opencode/repro" as opencodeVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/copilot/repro" as copilotVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/codex-acp/repro" as codexAcpVendor
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -235,6 +239,15 @@ package agentHarbor:
     "codex >=0.154"
     "goose >=1.50"
     "opencode >=1.18"
+    "copilot >=1.0"
+
+    ## The ACP adapter the acp-client-runs-scenario suite drives. Its
+    ## sibling ``claude-code-acp`` is not here: it is published only to npm,
+    ## and an npm package needs its dependency closure — a provisioning
+    ## channel the catalog does not have yet. Same for ``gemini-cli``,
+    ## ``qwen-code`` and ``amp``, which publish no Windows release binary at
+    ## the versions this repo pins.
+    "codex-acp >=0.14"
 
   devEnv:
     ## ---------------------------------------------------------------
