@@ -1,0 +1,17 @@
+# Agent Harbor Standard Library (`ah-lib`)
+
+Root index for coding agents in Agent Harbor environments. Consult this directory to locate relevant guidance without bloating the active context. Read the specific guide when tackling a corresponding task.
+
+## Topic Index
+
+| Task / Problem Domain          | Consult Document                                                             | Purpose & Scope                                                                                                                                                              |
+| ------------------------------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Specifications & Design**    | [guides/Spec-Driven-Development.md](guides/Spec-Driven-Development.md)       | Spec vs. milestone separation, modular wiki layout (Karpathy pattern), DRY cross-linking, early vs. mature spec lifecycle (`## Implementation`, `## Key Integration Tests`). |
+| **Milestone Planning & Gates** | [specs/Milestones-Files.md](specs/Milestones-Files.md)                       | Authoritative `.milestones.org` schema, test pointers, mutation testing (`falsifying_mutation`), anti-vacuity, and allowed mock declarations.                                |
+| **Authoring for Agents**       | [guides/Authoring-Prose-For-Agents.md](guides/Authoring-Prose-For-Agents.md) | Token-efficient authoring: associative density, trigger terms, nudges over brittle bans, unambiguous orthogonal vocabulary.                                                  |
+| **Testing Architecture**       | [guides/Testing-Architecture.md](guides/Testing-Architecture.md)             | Thick integration testing layer, ViewModel/View separation, real OS boundaries, scenario-driven test patterns.                                                               |
+| **Development & Quality**      | [guides/AI-Development-Guide.md](guides/AI-Development-Guide.md)             | Core AI development principles, dependency ordering, small reviewable milestones, test infrastructure prerequisites.                                                         |
+| **Iterative Planning**         | [guides/Iterative-Planning-Pattern.md](guides/Iterative-Planning-Pattern.md) | Discovery → draft → review → repair loops for generating high-assurance milestone plans.                                                                                     |
+| **Visual & UI Design**         | [guides/Visual-Design-Iteration.md](guides/Visual-Design-Iteration.md)       | Visual design iteration, brand identity, stories, snapshots, and headless UI verification.                                                                                   |
+| **Code Review Harness**        | [review-agents/README.md](review-agents/README.md)                           | 12 specialized reviewer personas, review isolation, grading criteria, and project instruction overlays.                                                                      |
+| **Workflow Prompts**           | [workflows/README.md](workflows/README.md)                                   | Template catalog and variable substitution for `ah spec`, `ah plan`, `ah implement`, and `ah review`.                                                                        |
