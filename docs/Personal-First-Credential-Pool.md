@@ -269,6 +269,20 @@ minutes, so later requests skip it instead of each rediscovering the failure. A
 success clears the streak. The member's **own** account is never skipped this
 way and never triggers borrowing: a broken own login is surfaced as-is.
 
+An **unreachable** donor is different from a rejected login: a holder on a
+manager's own machine is reached over the tailnet, and a path change there drops
+connections for seconds. On 2026-09-17 such a blip, with every other account
+used up, refused two sessions' calls at once. So when no other account can take
+the request, a donor whose holder could not be reached, by this request or by an
+earlier one during its cooldown, is waited for like a busy slot, within the same
+`admission_wait_seconds`. The request probes that holder again after 1, 2, 5, 10
+and then every 20 seconds, ignoring the cooldown for the probe, and a success
+clears the cooldown for everyone. Another usable account is still taken at once,
+and limits that persist, such as a spent budget, are still refused at once. A
+request that waits out the whole budget is refused with the account described as
+"offline, its holder not reachable". A donor cooling down after a 401 or 403 is
+not waited for.
+
 A transient provider overload is waited out on the same account rather than
 failed back to the client or moved to a colleague. Detection is Agent Harbor's
 `proxy::overload_retry_wait`, so the pool and the proxy agree on what is an

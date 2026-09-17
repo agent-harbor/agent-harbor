@@ -117,6 +117,20 @@ const DEFAULT_ADMISSION_WAIT_SECONDS: u64 = 180;
 /// as insurance against a missed wake-up.
 const ADMISSION_RECHECK: Duration = Duration::from_secs(5);
 
+/// Pauses before probing a donor's holder again after it could not be
+/// reached, while a request waits for it; the last repeats. A holder on a
+/// manager's own machine is reached over the tailnet, and a path change there
+/// drops connections for seconds, so the first probes come quickly. On
+/// 2026-09-17 such a blip ended two sessions' turns at once, because the only
+/// donor with allowance left was refused on its first failed connection.
+const UNREACHABLE_PROBE_DELAYS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+
 /// Relative cost of each kind of token, with uncached input counted as one.
 ///
 /// The defaults follow OpenAI's API prices for GPT-5-class models, where
@@ -1037,7 +1051,7 @@ impl CredentialPool {
         self: &Arc<Self>,
         snapshot: &Snapshot,
         member_index: usize,
-        attempted: &HashSet<String>,
+        attempts: &Attempts<'_>,
         allow_borrow: bool,
         thread: Option<[u8; 32]>,
         now: u64,
@@ -1094,7 +1108,7 @@ impl CredentialPool {
             let lending = Lending {
                 member,
                 borrowed,
-                attempted,
+                attempts,
                 placed: placed.as_deref(),
             };
             if let Some(blocked) = Self::obstacle(&runtime, account, &lending, now) {
@@ -1142,7 +1156,7 @@ impl CredentialPool {
         lending: &Lending<'_>,
         now: u64,
     ) -> Option<Blocked> {
-        if lending.attempted.contains(&account.id) {
+        if lending.attempts.tried.contains(&account.id) {
             return Some(Blocked::Tried);
         }
         if is_exhausted(runtime, account, now) {
@@ -1153,11 +1167,22 @@ impl CredentialPool {
         } else {
             None
         };
+        // A donor whose holder could not be reached, by this request or, during
+        // its cooldown, by an earlier one. Unlike a rejected login, that tends
+        // to clear by itself, so it is waited out rather than refused (see
+        // `forward`); a probing request tries it again despite the cooldown.
+        let holder_down = lending.borrowed
+            && (lending.attempts.unreachable.contains(&account.id)
+                || usage(runtime, &account.id).is_some_and(|u| {
+                    u.unhealthy_until > now
+                        && u.observed.as_ref().is_some_and(|o| o.outcome == UNREACHABLE)
+                }));
         if lending.borrowed {
             // A donor that recently looked broken sits out its cooldown. The
             // member's own account is always tried: they should see its real
             // error, and see it recover the moment it does.
-            if usage(runtime, &account.id).is_some_and(|u| u.unhealthy_until > now) {
+            if !holder_down && usage(runtime, &account.id).is_some_and(|u| u.unhealthy_until > now)
+            {
                 return Some(Blocked::CoolingDown);
             }
             if let Some(limit @ (BorrowLimit::Requests { .. } | BorrowLimit::Tokens { .. })) =
@@ -1181,6 +1206,11 @@ impl CredentialPool {
                 !already_here && live_threads(runtime, &account.id, Some(true), now) >= cap
             }) {
                 return Some(Blocked::ThreadCap { cap });
+            }
+            // Checked after every limit that persists, so a request is never
+            // kept waiting for a holder that would refuse it anyway.
+            if holder_down && !lending.attempts.probe {
+                return Some(Blocked::Unreachable);
             }
         }
         if let Some(limit @ BorrowLimit::Concurrent { .. }) = member_limit {
@@ -1322,11 +1352,26 @@ struct Lending<'a> {
     member: &'a PoolMember,
     /// Someone else's account, as opposed to the member's own subscription.
     borrowed: bool,
-    /// Accounts this request already tried and found unusable.
-    attempted: &'a HashSet<String>,
+    /// What this request already found out about accounts.
+    attempts: &'a Attempts<'a>,
     /// The account the calling thread is placed on, if any.
     placed: Option<&'a str>,
 }
+
+/// What one request already found out about accounts, for its next
+/// admission check.
+struct Attempts<'a> {
+    /// Accounts this request tried and found unusable.
+    tried: &'a HashSet<String>,
+    /// Donors whose holders this request could not reach.
+    unreachable: &'a HashSet<String>,
+    /// Try unreachable donors even during their cooldown: the request has
+    /// waited a probe interval for them.
+    probe: bool,
+}
+
+/// The observation outcome recorded when an account's holder cannot be reached.
+const UNREACHABLE: &str = "unreachable";
 
 /// The outcome of one admission check.
 enum Admission {
@@ -1364,6 +1409,9 @@ enum Blocked {
     Exhausted,
     /// A donor that recently looked broken, sitting out its cooldown.
     CoolingDown,
+    /// A donor whose holder could not be reached. Waited out: it is usually a
+    /// passing network problem between this router and that holder.
+    Unreachable,
     /// A limit on how much this member may borrow.
     MemberLimit(BorrowLimit),
     /// The account does not share with this member.
@@ -1389,12 +1437,19 @@ impl Blocked {
         }
     }
 
+    /// Whether a request should wait instead of being refused: a slot may
+    /// free up, or an unreachable holder may come back.
+    fn worth_waiting_for(self) -> bool {
+        self == Self::Unreachable || self.clears_when_a_call_finishes()
+    }
+
     /// A short label for the operator's log, where account names may appear.
     fn label(self) -> String {
         match self {
             Self::Tried => "tried".to_owned(),
             Self::Exhausted => "used up".to_owned(),
             Self::CoolingDown => "cooling down".to_owned(),
+            Self::Unreachable => "holder unreachable".to_owned(),
             Self::MemberLimit(BorrowLimit::Requests { cap }) => {
                 format!("member request budget {cap} spent")
             }
@@ -1481,15 +1536,16 @@ fn refusal_message(obstacles: &[Obstacle], window_seconds: u64, waited: Duration
     if let Some(limit) = member_limit {
         reasons.push(limit.describe(window_seconds));
     } else if !shared.is_empty() {
-        const STATES: [&str; 6] = [
+        const STATES: [&str; 7] = [
             "busy, with every lending slot in use",
             "used up",
             "sitting out a cooldown after failing",
             "out of sharing budget for this window",
             "at its limit of borrowed threads",
             "unavailable",
+            "offline, its holder not reachable",
         ];
-        let mut counts = [0_usize; 6];
+        let mut counts = [0_usize; 7];
         for blocked in &shared {
             counts[match blocked {
                 Blocked::AccountFull { .. } | Blocked::BorrowerSlotsFull { .. } => 0,
@@ -1498,6 +1554,7 @@ fn refusal_message(obstacles: &[Obstacle], window_seconds: u64, waited: Duration
                 Blocked::SharingBudget => 3,
                 Blocked::ThreadCap { .. } => 4,
                 Blocked::MemberLimit(_) | Blocked::NotShared => 5,
+                Blocked::Unreachable => 6,
             }] += 1;
         }
         if shared.len() == 1 {
@@ -1527,12 +1584,17 @@ fn refusal_message(obstacles: &[Obstacle], window_seconds: u64, waited: Duration
         "No account can take this request right now: {}.",
         reasons.join("; ")
     );
-    if obstacles.iter().any(|obstacle| obstacle.blocked.clears_when_a_call_finishes()) {
+    if obstacles.iter().any(|obstacle| obstacle.blocked.worth_waiting_for()) {
+        let awaited = if obstacles.iter().any(|o| o.blocked.clears_when_a_call_finishes()) {
+            "a slot to free up"
+        } else {
+            "the shared account to come back"
+        };
         match waited.as_secs() {
             0 => {}
-            1 => message.push_str(" The pool waited 1 second for a slot to free up."),
+            1 => message.push_str(&format!(" The pool waited 1 second for {awaited}.")),
             seconds => message.push_str(&format!(
-                " The pool waited {seconds} seconds for a slot to free up."
+                " The pool waited {seconds} seconds for {awaited}."
             )),
         }
         message.push_str(" Try again in a moment.");
@@ -2126,6 +2188,10 @@ async fn forward(
         .flatten()
         .map(Bytes::from);
     let mut attempted = HashSet::new();
+    // Donors this request could not reach, and how often it has probed them.
+    let mut unreachable = HashSet::new();
+    let mut probe = false;
+    let mut probes = 0_usize;
     // One wait budget for the whole request, however many accounts it tries.
     let admission_wait = Duration::from_secs(snapshot.config.admission_wait_seconds);
     let mut slot_wait = Duration::ZERO;
@@ -2140,11 +2206,17 @@ async fn forward(
             let admission_pool = pool.clone();
             let admission_snapshot = snapshot.clone();
             let attempted_copy = attempted.clone();
+            let unreachable_copy = unreachable.clone();
+            let probing = std::mem::take(&mut probe);
             let admission = tokio::task::spawn_blocking(move || {
                 admission_pool.acquire(
                     &admission_snapshot,
                     member,
-                    &attempted_copy,
+                    &Attempts {
+                        tried: &attempted_copy,
+                        unreachable: &unreachable_copy,
+                        probe: probing,
+                    },
                     portable,
                     thread,
                     now_seconds()?,
@@ -2156,25 +2228,40 @@ async fn forward(
                 Admission::Unavailable(obstacles) => obstacles,
             };
             // Codex ends the turn on a pool refusal, so a moment when every
-            // slot is busy is waited out instead. Nothing else is: a spent
-            // budget or a used-up account will not clear within minutes.
-            if slot_wait < admission_wait
-                && obstacles.iter().any(|obstacle| obstacle.blocked.clears_when_a_call_finishes())
-            {
+            // slot is busy, or a donor's holder is briefly unreachable, is
+            // waited out instead. Nothing else is: a spent budget or a used-up
+            // account will not clear within minutes.
+            let slots_busy =
+                obstacles.iter().any(|obstacle| obstacle.blocked.clears_when_a_call_finishes());
+            let holder_down =
+                obstacles.iter().any(|obstacle| obstacle.blocked == Blocked::Unreachable);
+            if slot_wait < admission_wait && (slots_busy || holder_down) {
                 if !announced_wait {
                     announced_wait = true;
                     tracing::info!(
                         member = %member_id,
                         obstacles = %obstacle_summary(&obstacles),
-                        "Credential pool is holding a request until a slot frees"
+                        "Credential pool is holding a request until an account can take it"
                     );
                 }
+                let remaining = admission_wait - slot_wait;
                 let paused = tokio::time::Instant::now();
-                let _ = tokio::time::timeout(
-                    (admission_wait - slot_wait).min(ADMISSION_RECHECK),
-                    freed,
-                )
-                .await;
+                if holder_down {
+                    let delay = UNREACHABLE_PROBE_DELAYS
+                        [probes.min(UNREACHABLE_PROBE_DELAYS.len() - 1)]
+                    .min(remaining);
+                    if slots_busy {
+                        // A finished call may free a slot sooner; take it.
+                        let _ = tokio::time::timeout(delay, freed).await;
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                    // The next check tries unreachable donors again.
+                    probe = paused.elapsed() >= delay;
+                    probes += usize::from(probe);
+                } else {
+                    let _ = tokio::time::timeout(remaining.min(ADMISSION_RECHECK), freed).await;
+                }
                 slot_wait += paused.elapsed();
                 continue;
             }
@@ -2324,7 +2411,7 @@ async fn forward(
                 // (password reset, "log out everywhere"); no status means the
                 // holder was unreachable. Either way the account needs a human.
                 let outcome = status.map_or_else(
-                    || "unreachable".to_owned(),
+                    || UNREACHABLE.to_owned(),
                     |s| format!("rejected:{}", s.as_u16()),
                 );
                 let _ = pool.record_observation(
@@ -2338,6 +2425,17 @@ async fn forward(
                     // login is no reason to fail this turn: try the next donor.
                     // The donor now sits out a cooldown, so later requests skip
                     // it instead of each rediscovering that it is broken.
+                    if status.is_none() {
+                        // Unreachable, not refused: this request may wait for
+                        // it and try it again if nothing else can serve.
+                        tracing::warn!(
+                            member = %member_id,
+                            account = %lease.account_id,
+                            "Credential pool could not reach a donor's holder"
+                        );
+                        attempted.remove(&lease.account_id);
+                        unreachable.insert(lease.account_id.clone());
+                    }
                     drop(lease);
                     continue;
                 }

@@ -135,8 +135,19 @@ impl Fixture {
     fn acquire(&self, pool: &Arc<CredentialPool>, member: usize, now: u64) -> Option<Lease> {
         let snapshot = pool.snapshot().expect("policy snapshot");
         let result = leased(
-            pool.acquire(&snapshot, member, &HashSet::new(), true, None, now)
-                .expect("admission"),
+            pool.acquire(
+                &snapshot,
+                member,
+                &Attempts {
+                    tried: &HashSet::new(),
+                    unreachable: &HashSet::new(),
+                    probe: false,
+                },
+                true,
+                None,
+                now,
+            )
+            .expect("admission"),
         );
         self.log.record((
             "admission",
@@ -260,7 +271,18 @@ fn pool_concurrent_sessions_share_one_atomic_admission_limit() {
             let pool = pool.clone();
             std::thread::spawn(move || {
                 let snapshot = pool.snapshot().expect("policy snapshot");
-                pool.acquire(&snapshot, 0, &HashSet::new(), true, None, 1000)
+                pool.acquire(
+                    &snapshot,
+                    0,
+                    &Attempts {
+                        tried: &HashSet::new(),
+                        unreachable: &HashSet::new(),
+                        probe: false,
+                    },
+                    true,
+                    None,
+                    1000,
+                )
             })
         })
         .collect();
@@ -288,9 +310,34 @@ fn pool_persistence_failure_closes_further_admission() {
     // fail on every platform, without relying on root-sensitive chmod behavior.
     std::fs::create_dir(&f.config.state_file).expect("unwritable ledger destination");
     let snapshot = pool.snapshot().expect("policy snapshot");
-    assert!(pool.acquire(&snapshot, 0, &HashSet::new(), true, None, 1000).is_err());
+    assert!(
+        pool.acquire(
+            &snapshot,
+            0,
+            &Attempts {
+                tried: &HashSet::new(),
+                unreachable: &HashSet::new(),
+                probe: false
+            },
+            true,
+            None,
+            1000
+        )
+        .is_err()
+    );
     std::fs::remove_dir(&f.config.state_file).expect("restore destination");
-    let result = pool.acquire(&snapshot, 0, &HashSet::new(), true, None, 1000);
+    let result = pool.acquire(
+        &snapshot,
+        0,
+        &Attempts {
+            tried: &HashSet::new(),
+            unreachable: &HashSet::new(),
+            probe: false,
+        },
+        true,
+        None,
+        1000,
+    );
     f.log.record(result.as_ref().err().map(ToString::to_string));
     assert!(result.is_err());
 }
@@ -402,6 +449,10 @@ impl Drop for Server {
 
 async fn serve(router: Router) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind fixture");
+    serve_on(listener, router)
+}
+
+fn serve_on(listener: tokio::net::TcpListener, router: Router) -> Server {
     let url = format!(
         "http://{}/v1/responses",
         listener.local_addr().expect("address")
@@ -419,6 +470,15 @@ async fn fake_holder(
     status: StatusCode,
     payload: &'static str,
 ) -> (Server, SeenRequests) {
+    let (router, seen) = fake_holder_router(log, status, payload);
+    (serve(router).await, seen)
+}
+
+fn fake_holder_router(
+    log: Arc<TestLog>,
+    status: StatusCode,
+    payload: &'static str,
+) -> (Router, SeenRequests) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let capture = seen.clone();
     let router = Router::new()
@@ -447,7 +507,7 @@ async fn fake_holder(
         )
         // Stands in for the provider, which is not bound by the pool's own cap.
         .layer(DefaultBodyLimit::disable());
-    (serve(router).await, seen)
+    (router, seen)
 }
 
 async fn request(
@@ -1717,6 +1777,196 @@ async fn pool_http_dead_donor_is_routed_around_and_sits_out_a_cooldown() {
     assert_eq!(request(&f, &pool, &alice, CONTEXT).await.0, StatusCode::OK);
     assert_eq!(calls(&dead_calls), 1, "cooling-down donor must be skipped");
     assert_eq!(healthy_seen.lock().expect("healthy").len(), 2);
+}
+
+/// A holder address nothing listens on yet, and a way to start a holder there.
+async fn vacant_holder_address() -> (String, std::net::SocketAddr) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    drop(listener);
+    (format!("http://{address}/v1/responses"), address)
+}
+
+/// Record a donor as having just failed to connect, as an earlier request would.
+fn seed_failure(pool: &CredentialPool, account: &str, outcome: &str) {
+    let now = now_seconds().expect("clock");
+    let mut runtime = pool.runtime.lock().expect("ledger");
+    let usage = runtime.ledger.accounts.entry(account.to_owned()).or_default();
+    usage.consecutive_failures = 3;
+    usage.unhealthy_until = now + 600;
+    usage.observed = Some(AccountObservation {
+        at: now,
+        outcome: outcome.to_owned(),
+        primary_used_percent: None,
+        secondary_used_percent: None,
+        primary_reset_after_seconds: None,
+        primary_window_minutes: None,
+    });
+}
+
+#[tokio::test]
+async fn pool_http_unreachable_donor_is_waited_for_until_it_answers() {
+    // Regression: on 2026-09-17 a few seconds without a tailnet path to the
+    // only donor with allowance left refused two sessions' calls at once, and
+    // Codex never retries that refusal. The request now waits and probes.
+    let mut f = Fixture::new("unreachable-donor-returns");
+    f.config.admission_wait_seconds = 30;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor_url, donor_address) = vacant_holder_address().await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor_url;
+    let pool = f.open();
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+    let (router, donor_seen) = fake_holder_router(f.log.clone(), StatusCode::OK, SUCCESS);
+    let returning = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let listener = tokio::net::TcpListener::bind(donor_address).await.expect("rebind");
+        serve_on(listener, router)
+    });
+
+    let started = std::time::Instant::now();
+    let (status, body) = request(&f, &pool, &alice, CONTEXT).await;
+    let elapsed = started.elapsed();
+    f.log.record(("served after", elapsed));
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), SUCCESS.as_bytes());
+    assert!(
+        elapsed >= Duration::from_millis(1_500),
+        "waited for the holder"
+    );
+    assert_eq!(donor_seen.lock().expect("donor").len(), 1);
+    {
+        let runtime = pool.runtime.lock().expect("ledger");
+        let bob = &runtime.ledger.accounts["bob-account"];
+        assert_eq!(
+            bob.consecutive_failures, 0,
+            "success clears the failure streak"
+        );
+        assert_eq!(bob.observed.as_ref().expect("observed").outcome, "ok");
+    }
+    drop(returning.await.expect("holder task"));
+}
+
+#[tokio::test]
+async fn pool_http_donor_that_stays_unreachable_is_refused_after_the_wait_and_says_so() {
+    let mut f = Fixture::new("unreachable-donor-stays-down");
+    f.config.admission_wait_seconds = 3;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor_url, _) = vacant_holder_address().await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor_url;
+    let pool = f.open();
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+
+    let started = std::time::Instant::now();
+    let (status, body) = request(&f, &pool, &alice, CONTEXT).await;
+    let elapsed = started.elapsed();
+    f.log.record(("refused after", elapsed));
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(elapsed >= Duration::from_secs(3), "held for the whole wait");
+    assert!(elapsed < Duration::from_secs(15), "and no longer");
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("structured error");
+    assert_eq!(error["error"]["code"], "no_eligible_account");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("offline, its holder not reachable"),
+        "{message}"
+    );
+    assert!(
+        message.contains("for the shared account to come back"),
+        "{message}"
+    );
+    let runtime = pool.runtime.lock().expect("ledger");
+    let bob = &runtime.ledger.accounts["bob-account"];
+    assert!(bob.consecutive_failures >= 2, "the holder was probed again");
+    assert_eq!(
+        bob.observed.as_ref().expect("observed").outcome,
+        "unreachable"
+    );
+}
+
+#[tokio::test]
+async fn pool_http_unreachable_donor_is_not_waited_for_when_another_can_serve() {
+    let mut f = Fixture::new("unreachable-donor-alternative");
+    f.config.admission_wait_seconds = 30;
+    add_carol(&mut f);
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor_url, _) = vacant_holder_address().await;
+    let (healthy, healthy_seen) = fake_holder(f.log.clone(), StatusCode::OK, SUCCESS).await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor_url;
+    f.config.accounts[2].responses_url = healthy.url.clone();
+    let pool = f.open();
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+
+    let started = std::time::Instant::now();
+    let (status, _) = request(&f, &pool, &alice, CONTEXT).await;
+    f.log.record(("served after", started.elapsed()));
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "no wait while carol can serve"
+    );
+    assert_eq!(healthy_seen.lock().expect("healthy").len(), 1);
+}
+
+#[tokio::test]
+async fn pool_http_donor_cooling_down_after_a_lost_connection_is_probed_not_refused() {
+    // Regression: a request arriving during the cooldown an earlier
+    // unreachable attempt started was refused at once ("cooling down") even
+    // though the holder was back.
+    let mut f = Fixture::new("unreachable-cooldown-probed");
+    f.config.admission_wait_seconds = 30;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor, donor_seen) = fake_holder(f.log.clone(), StatusCode::OK, SUCCESS).await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor.url.clone();
+    let pool = f.open();
+    seed_failure(&pool, "bob-account", "unreachable");
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+
+    let started = std::time::Instant::now();
+    let (status, body) = request(&f, &pool, &alice, CONTEXT).await;
+    f.log.record(("served after", started.elapsed()));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), SUCCESS.as_bytes());
+    assert_eq!(donor_seen.lock().expect("donor").len(), 1);
+    assert_eq!(
+        pool.runtime.lock().expect("ledger").ledger.accounts["bob-account"].unhealthy_until,
+        0,
+        "the probe's success ends the cooldown for everyone"
+    );
+}
+
+#[tokio::test]
+async fn pool_http_donor_cooling_down_after_a_rejected_login_is_still_refused_at_once() {
+    let mut f = Fixture::new("rejected-login-cooldown");
+    f.config.admission_wait_seconds = 30;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor, donor_seen) = fake_holder(f.log.clone(), StatusCode::OK, SUCCESS).await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor.url.clone();
+    let pool = f.open();
+    seed_failure(&pool, "bob-account", "rejected:401");
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+
+    let started = std::time::Instant::now();
+    let (status, body) = request(&f, &pool, &alice, CONTEXT).await;
+    f.log.record(("refused after", started.elapsed(), &body));
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "a dead login is not waited for"
+    );
+    assert!(donor_seen.lock().expect("donor").is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("structured error");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("sitting out a cooldown after failing"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -3556,8 +3806,19 @@ fn pool_admission_separates_busy_slots_from_limits_that_persist() {
     pool.mark_exhausted("alice-account", 2000).expect("quota fault");
     let snapshot = pool.snapshot().expect("policy snapshot");
     let check = || {
-        pool.acquire(&snapshot, 0, &HashSet::new(), true, None, 1000)
-            .expect("admission")
+        pool.acquire(
+            &snapshot,
+            0,
+            &Attempts {
+                tried: &HashSet::new(),
+                unreachable: &HashSet::new(),
+                probe: false,
+            },
+            true,
+            None,
+            1000,
+        )
+        .expect("admission")
     };
     let borrowed = leased(check()).expect("borrow bob's lending slot");
 
