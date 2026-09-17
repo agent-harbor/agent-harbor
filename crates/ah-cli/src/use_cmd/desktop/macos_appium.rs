@@ -109,7 +109,7 @@ pub fn normalize_role(xcui_type: &str) -> String {
     let bare = xcui_type.strip_prefix("XCUIElementType").unwrap_or(xcui_type);
     match bare {
         "Application" => "application",
-        "Window" | "Sheet" if bare == "Window" => "frame",
+        "Window" => "frame",
         "Sheet" => "dialog",
         "Dialog" => "dialog",
         "Drawer" | "Group" | "Other" | "LayoutArea" | "LayoutItem" => "panel",
@@ -1187,6 +1187,24 @@ mod tests {
         assert_eq!(password.name, "Password");
         assert!(password.states.iter().any(|s| s == "enabled"));
         assert!(password.states.iter().any(|s| s == "focusable"));
+    }
+
+    /// `Window` and `Sheet` are distinct container roles and must not collapse
+    /// into one. An earlier guard arm — `"Window" | "Sheet" if bare == "Window"`
+    /// — made the `Sheet` alternative unreachable, so the mapping only worked
+    /// because a later `"Sheet"` arm happened to catch it. Nothing covered
+    /// either role, so the redundancy was invisible.
+    #[test]
+    fn window_and_sheet_normalize_to_distinct_roles() {
+        assert_eq!(normalize_role("XCUIElementTypeWindow"), "frame");
+        assert_eq!(normalize_role("XCUIElementTypeSheet"), "dialog");
+        assert_eq!(normalize_role("XCUIElementTypeDialog"), "dialog");
+        // The prefix is optional, and the fallback lowercases what it cannot map.
+        assert_eq!(normalize_role("Window"), "frame");
+        assert_eq!(
+            normalize_role("XCUIElementTypeNotARealRole"),
+            "notarealrole"
+        );
     }
 
     #[test]
