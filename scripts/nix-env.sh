@@ -24,7 +24,8 @@ _nix_env_repo_root="$(cd "${_nix_env_script_dir}/.." && pwd -P)"
 # inherited workspace wrapper; user compiler caches belong in RUSTC_WRAPPER,
 # which Cargo nests outside this repository-safety wrapper.
 #
-# Native Windows recipes enter through env.ps1 instead of this script and use
+# Native Windows recipes enter through the Reprobuild dev env (`repro exec`)
+# instead of this script and use
 # Cargo's checkout-local target/ by default. Do not give native Cargo a Bash
 # compiler wrapper when this script is invoked from MSYS manually.
 case "$(uname -s 2>/dev/null || echo unknown)" in

@@ -429,7 +429,7 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
   # Check if WinFsp is installed
   if [ ! -d "/c/Program Files (x86)/WinFsp" ] && [ ! -d "/c/Program Files/WinFsp" ]; then
     echo "WinFsp not installed. Run the DIY toolchain sync to install it:"
-    echo "  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\windows-devenv\\windows-diy-sync.ps1"
+    echo "  Install WinFsp from https://github.com/winfsp/winfsp/releases"
     echo "Or download manually from https://winfsp.dev"
     echo "Skipping WinFsp setup."
   else

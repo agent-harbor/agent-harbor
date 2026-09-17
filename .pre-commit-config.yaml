@@ -49,14 +49,6 @@ repos:
       # ========================================================================
       # Sanity checks (portable, no Python deps)
       # ========================================================================
-      - id: verify-windows-toolchain-locks
-        name: verify Windows toolchain locks
-        entry: >-
-          bash -lc 'case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) scripts/windows-devenv/verify-toolchain-locks.sh ;;
-          *) exit 0 ;; esac'
-        language: system
-        pass_filenames: false
-
       - id: check-added-large-files
         name: check added large files (>1MB)
         # Python instead of inline bash because prek on Windows funnels the

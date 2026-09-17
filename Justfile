@@ -1534,7 +1534,7 @@ voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-sam
 # The nextest `-E` filterset uses `(` and `/` which a shell parses as syntax if
 # the argument is ever re-evaluated as a script. The previous form wrapped the
 # command in `bash -c '... -E "test(...)" ...'`; the inner double quotes were
-# stripped by the windows-shell -> env.ps1 -> `bash -lc` -> run-test-suite.sh
+# stripped by the windows-shell -> `repro exec -- bash` -> run-test-suite.sh
 # -> `bash -c` layering, leaving a bare `test(...)` that bash rejected with
 # "syntax error near unexpected token `('". The fix: drop the `bash -c` wrapper
 # entirely and pass the command to run-test-suite.sh as plain argv via `env`
@@ -6464,7 +6464,7 @@ build-cli-linux-arm64:
 # `ah.exe` is built with `--features voice` (ah-cli `voice` = local-whisper +
 # cloud-whisper + neural-vad-onnx) so the shipped CLI has offline + cloud STT
 # and VAD compiled in. whisper.cpp (via whisper-rs) is built from source by the
-# DIY env's LLVM 21 (libclang) + the VS-bundled CMake exposed by msvc-env.ps1.
+# the dev env's LLVM 21 (libclang) + the MSVC toolchain repro.nim locates.
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:

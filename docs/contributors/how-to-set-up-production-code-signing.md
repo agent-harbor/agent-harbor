@@ -646,17 +646,17 @@ build-windows:
       shell: pwsh
       run: |
         & powershell -NoProfile -ExecutionPolicy Bypass `
-          -File .\scripts\bootstrap-windows-diy.ps1
+          uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
 
     - name: Install JS dependencies
       shell: pwsh
       run: |
-        & .\env.ps1 "yarn install --immutable"
+        dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
     - name: Build Rust CLI binaries
       shell: pwsh
       run: |
-        & .\env.ps1 "just build-cli-windows-x64"
+        dev-exec bash -euo pipefail -c 'just build-cli-windows-x64'
 
     - name: Sign Rust CLI binaries
       uses: azure/artifact-signing-action@v1
@@ -676,7 +676,7 @@ build-windows:
     - name: Build Electron app (NSIS + MSI)
       shell: pwsh
       run: |
-        & .\env.ps1 "just electron-build-webui"
+        dev-exec bash -euo pipefail -c 'just electron-build-webui'
         cd electron-app
         & ..\env.ps1 "yarn build:dev"
         & ..\env.ps1 "yarn electron-builder --win --x64"

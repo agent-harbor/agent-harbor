@@ -41,11 +41,12 @@
 ##   | just     | 1.51.0     | ``JUST_VERSION=1.46.0`` (catalog ahead) |
 ##   | node     | 20.18.0    | ``DIY_NODE_VERSION`` (catalog behind) |
 ##
-## The remaining floor — ``clippy``, ``cargo-nextest``, the MSVC link half,
-## ``yarn``, ``uv`` at the pinned version, the lint tier, PostgreSQL, WinFsp,
-## and the ten coding-agent CLIs — is M1 through M7 of the campaign. Until
-## those land this file does NOT claim to build the repo; ``env.ps1`` and the
-## flake remain the supported paths and are untouched.
+## That floor has since grown to the whole toolchain: the Rust tier, the
+## Node stack, the contributor gate, the native toolchain, the servers the
+## suites run against, and all ten coding agents. ``env.ps1`` and its
+## provisioning scripts are DELETED; this file and the package catalogs are
+## what provision a Windows checkout now. The nix flake remains the
+## supported path on Linux and macOS and is untouched.
 ##
 ## **No ``build:`` block yet, deliberately.** Agent Harbor's build is a
 ## Cargo workspace plus a yarn PnP tree plus an Electron packaging step, all
@@ -191,7 +192,7 @@ package agentHarbor:
     ## The native toolchain beside MSVC. ``clang`` brings the whole LLVM
     ## bin dir, which several build scripts reach into for ``llvm-ar`` and
     ## friends; ``mingw-gcc`` is the GNU ABI some sources need and goes
-    ## FIRST on PATH, as it does under env.ps1.
+    ## FIRST on PATH, as it did under the retired env.ps1.
     "clang >=21"
     "mingw-gcc"
     "ninja >=1.13"
@@ -212,7 +213,8 @@ package agentHarbor:
     "piper"
 
     ## The remaining two contributor-gate hooks. ``nixpkgs-fmt-rnix`` is
-    ## deliberately NOT here: env.ps1 cargo-installs it, but nothing in the
+    ## deliberately NOT here: the retired env.ps1 cargo-installed it, but
+    ## nothing in the
     ## repository runs it — the Windows hook config has no nix formatting
     ## hook at all and the root one uses ``nixfmt``, which short-circuits on
     ## Windows. It is a residual of the old system rather than a capability
@@ -554,7 +556,7 @@ package agentHarbor:
       proc pinnedVersion(pins, key: string): string =
         ## The value of ``key`` in a ``KEY=VALUE`` pin file, or "" when the
         ## key is absent. Comment and blank lines are skipped, matching the
-        ## reader in ``scripts/windows-devenv/msvc-env.ps1``.
+        ## reader the retired ``msvc-env.ps1`` used.
         for rawLine in pins.splitLines():
           let line = rawLine.strip()
           if line.len == 0 or line.startsWith("#"):
@@ -583,7 +585,8 @@ package agentHarbor:
 
         # Visual Studio's install root is not discoverable from a registry
         # value that survives side-by-side installs, which is why Microsoft
-        # ships `vswhere.exe` — and why `msvc-env.ps1` shells out to it. A
+        # ships `vswhere.exe` — and why the retired `msvc-env.ps1` shelled
+        # out to it. A
         # dev-env provider deliberately does NOT spawn a process to find out
         # about its own environment: that is ambient execution, it is
         # unmonitored, and it would make every activation pay for it. The

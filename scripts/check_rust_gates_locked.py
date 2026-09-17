@@ -376,7 +376,7 @@ class CargoCall(NamedTuple):
 #:
 #: `.exe` alone is not enough, and the gap was concrete: `dev-bin/cargo.cmd` is
 #: the *intended* cargo intercept on Windows -- both environment scripts prepend
-#: `dev-bin` to PATH for exactly that reason (`env.ps1`, `windows-devenv/env.sh`)
+#: `dev-bin` to PATH for exactly that reason (see `repro.nim`)
 #: -- so a hook spelled `cargo.cmd build` reads as the program `cargo.cmd`, which
 #: is not `cargo`, and the whole invocation becomes invisible to this guard.
 #: `.bat` and `.com` are the remaining PATHEXT entries that name a program the
