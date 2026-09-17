@@ -525,6 +525,205 @@ out, returning the environment it would have handed the child."""
         self.assertNotIn("AH_AGENTHARBORFS_BACKSTORE_ROOT", env)
 
 
+class WindowsInterposeSafetyNetCellTests(LoggedBenchTestCase):
+    """The `-no-safety-net` interpose arm must be a real cell, not a hand hack.
+
+    `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-16 entry, the 2x2
+    decomposition table) records that the campaign's central number — FsCore's
+    cost with no transport in the data path — had never been measured on a real
+    workload, because with the section 5.8 device map installed everything the
+    shim does not hook transits `agentharborfs-winfsp-host`. The harness had no
+    knowledge of `AGENTHARBORFS_INTERPOSE_SAFETY_NET`, so the only way to get
+    that number was an operator-side env export — which applies to every cell
+    and leaves the report unable to say which posture produced which number.
+
+    These tests pin the four properties that make it a cell instead:
+    the variant parses, it is Windows-only, it forwards the env var through the
+    `--run-script` arm that every real-compilation workload uses, and its
+    number cannot reach a report without the warning attached.
+    """
+
+    def test_variant_suffix_decomposes_to_the_interpose_transport(self) -> None:
+        variant = ah_bench._decompose_provider(
+            "agentharborfs-interpose-no-safety-net"
+        )
+        self.log(f"variant={variant!r}")
+        self.assertEqual(variant.base, "agentharborfs-interpose", self.failure_hint())
+        self.assertTrue(variant.safety_net_off, self.failure_hint())
+        self.assertIsNone(variant.backstore, self.failure_hint())
+
+    def test_backstore_and_safety_net_suffixes_compose(self) -> None:
+        """Both variant axes are independent and must not shadow each other."""
+        variant = ah_bench._decompose_provider(
+            "agentharborfs-interpose-hostfs-no-safety-net"
+        )
+        self.log(f"variant={variant!r}")
+        self.assertEqual(variant.base, "agentharborfs-interpose")
+        self.assertEqual(variant.backstore, "hostfs")
+        self.assertTrue(variant.safety_net_off, self.failure_hint())
+
+    def test_plain_provider_names_are_unchanged_by_decomposition(self) -> None:
+        for name in ("disable", "git", "zfs", "btrfs", "agentharborfs-winfsp"):
+            variant = ah_bench._decompose_provider(name)
+            self.assertEqual(variant.base, name, self.failure_hint())
+            self.assertIsNone(variant.backstore, self.failure_hint())
+            self.assertFalse(variant.safety_net_off, self.failure_hint())
+
+    def test_cell_is_windows_only(self) -> None:
+        """The safety net is the section 5.8 DOS device map — Windows-only.
+
+        Offering the cell on POSIX would advertise a distinction the platform
+        does not have (the shim there redirects unaided), so the number would
+        be identical to `sandbox-agentharborfs-interpose` while claiming to
+        isolate something.
+        """
+        with patch.object(ah_bench, "IS_WINDOWS", True):
+            supported, reason = ah_bench._provider_platform_support(
+                "agentharborfs-interpose-no-safety-net"
+            )
+        self.log(f"windows: supported={supported} reason={reason}")
+        self.assertTrue(supported, self.failure_hint())
+
+        for linux, macos in ((True, False), (False, True)):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(ah_bench, "IS_WINDOWS", False))
+                stack.enter_context(patch.object(ah_bench, "IS_LINUX", linux))
+                stack.enter_context(patch.object(ah_bench, "IS_MACOS", macos))
+                supported, reason = ah_bench._provider_platform_support(
+                    "agentharborfs-interpose-no-safety-net"
+                )
+            self.log(f"posix(linux={linux}): supported={supported} reason={reason}")
+            self.assertFalse(supported, self.failure_hint())
+            self.assertIn("Windows-only", reason, self.failure_hint())
+
+    def test_suffix_is_rejected_on_other_transports(self) -> None:
+        """There is no safety net to remove from the kernel-mount transport."""
+        with patch.object(ah_bench, "IS_WINDOWS", True):
+            supported, reason = ah_bench._provider_platform_support(
+                "agentharborfs-winfsp-no-safety-net"
+            )
+        self.log(f"supported={supported} reason={reason}")
+        self.assertFalse(supported, self.failure_hint())
+        self.assertIn("agentharborfs-interpose", reason, self.failure_hint())
+
+    def test_matrix_cell_carries_env_override_and_caveat(self) -> None:
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(ah_bench, "IS_WINDOWS", True))
+            stack.enter_context(
+                patch.object(ah_bench, "_provider_availability", return_value=(True, "stub"))
+            )
+            matrix = ah_bench._build_script_matrix(
+                sandbox="yes", fs_arg="agentharborfs-interpose-no-safety-net"
+            )
+        self.log(f"matrix={[(c.name, c.windows_interpose_safety_net) for c in matrix]}")
+        self.assertEqual(len(matrix), 1, self.failure_hint())
+        cell = matrix[0]
+        self.assertEqual(
+            cell.name, "sandbox-agentharborfs-interpose-no-safety-net",
+            self.failure_hint(),
+        )
+        self.assertEqual(
+            cell.fs_snapshots, "agentharborfs-interpose",
+            "the cell must still drive the interpose transport — only the "
+            f"safety-net posture differs. {self.failure_hint()}",
+        )
+        self.assertIs(cell.windows_interpose_safety_net, False, self.failure_hint())
+        self.assertIsNotNone(
+            cell.report_caveat,
+            "a cell that is not a shippable posture must carry the warning in "
+            f"its own metadata. {self.failure_hint()}",
+        )
+        self.assertIn("NOT A SHIPPABLE POSTURE", cell.report_caveat)
+        self.assertIn("HOST", cell.report_caveat)
+
+    def test_scripted_cell_forwards_the_safety_net_override(self) -> None:
+        """`just bench-nim` runs entirely through `run_custom_script`.
+
+        An override that reaches only `run_ah_sandbox` reaches none of the
+        real-compilation workloads — exactly the defect that made every
+        `*-in-memory` cell silently measure the default backstore.
+        """
+        env = ScriptedCellBackstoreTests._capture_sandbox_env(
+            ah_bench.BenchConfig(
+                name="sandbox-agentharborfs-interpose-no-safety-net",
+                description="AH sandbox, fs-snapshots=agentharborfs-interpose",
+                fs_snapshots="agentharborfs-interpose",
+                windows_interpose_safety_net=False,
+            )
+        )
+        self.log(f"AGENTHARBORFS_INTERPOSE_SAFETY_NET={env.get('AGENTHARBORFS_INTERPOSE_SAFETY_NET')!r}")
+        self.assertEqual(
+            env.get("AGENTHARBORFS_INTERPOSE_SAFETY_NET"),
+            "0",
+            "without this the cell silently measures the DEFAULT posture "
+            "(device map installed, WinFsp host in the path) while its name "
+            f"claims to isolate FsCore. {self.failure_hint()}",
+        )
+
+    def test_default_posture_cell_leaves_the_env_untouched(self) -> None:
+        """The bench must never be the thing that changes the shipping default."""
+        env = ScriptedCellBackstoreTests._capture_sandbox_env(
+            ah_bench.BenchConfig(
+                name="sandbox-agentharborfs-interpose",
+                description="AH sandbox, fs-snapshots=agentharborfs-interpose",
+                fs_snapshots="agentharborfs-interpose",
+            )
+        )
+        self.assertNotIn(
+            "AGENTHARBORFS_INTERPOSE_SAFETY_NET", env, self.failure_hint()
+        )
+
+    def test_caveat_reaches_both_report_artifacts(self) -> None:
+        """The number must not be quotable without the warning.
+
+        `--run-script` labels cells `"<warmup>/<snap>/<config>"`, so this also
+        pins that the caveat survives that relabelling — the detailed JSON and
+        the HTML row both key off it.
+        """
+        cell = ah_bench.BenchConfig(
+            name="sandbox-agentharborfs-interpose-no-safety-net",
+            description="AH sandbox",
+            fs_snapshots="agentharborfs-interpose",
+            windows_interpose_safety_net=False,
+            report_caveat="MEASUREMENT CONFIGURATION, NOT A SHIPPABLE POSTURE.",
+        )
+        caveats = ah_bench.cell_caveats_for([cell])
+        label = f"none/none/{cell.name}"
+        results = {
+            "nim-bootstrap": {
+                label: [
+                    ah_bench.RunResult(
+                        config_name=label,
+                        project_name="nim-bootstrap",
+                        wall_clock_ms=1000.0,
+                        exit_code=0,
+                        phases={},
+                    )
+                ]
+            }
+        }
+        detailed = ah_bench.build_detailed_json(results, caveats)
+        summary = ah_bench.build_benchmark_json(results, caveats)
+        self.log(f"detailed={detailed!r}\nsummary={summary!r}")
+        self.assertEqual(
+            detailed["projects"]["nim-bootstrap"][label].get("caveat"),
+            cell.report_caveat,
+            self.failure_hint(),
+        )
+        wall = [e for e in summary if e["name"].endswith("wall_clock")]
+        self.assertEqual(len(wall), 1, self.failure_hint())
+        self.assertIn(cell.report_caveat, wall[0]["extra"], self.failure_hint())
+
+    def test_html_template_renders_the_caveat_visibly(self) -> None:
+        """A tooltip is not enough — the warning must be on the page."""
+        template = (REPO_ROOT / "bench" / "report" / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("cfg.caveat", template, self.failure_hint())
+        self.assertIn("config-caveat", template, self.failure_hint())
+        self.assertIn("escapeHtml(cfg.caveat)", template, self.failure_hint())
+
+
 class BuiltinRecipeProviderTests(LoggedBenchTestCase):
     def test_bench_nim_uses_posix_fuse_labels_off_windows(self) -> None:
         with patch.object(ah_bench, "IS_WINDOWS", False):
@@ -545,6 +744,12 @@ class BuiltinRecipeProviderTests(LoggedBenchTestCase):
             self.failure_hint(),
         )
         self.assertNotIn("agentharborfs-winfsp", providers, self.failure_hint())
+        self.assertNotIn(
+            "agentharborfs-interpose-no-safety-net",
+            providers,
+            "the safety net is the Windows section 5.8 device map; there is "
+            f"no POSIX counterpart to ablate. {self.failure_hint()}",
+        )
 
     def test_bench_nim_uses_windows_native_winfsp_labels(self) -> None:
         with patch.object(ah_bench, "IS_WINDOWS", True):
@@ -561,6 +766,11 @@ class BuiltinRecipeProviderTests(LoggedBenchTestCase):
                 "agentharborfs-winfsp-in-memory",
                 "agentharborfs-fskit",
                 "agentharborfs-interpose",
+                # The cell that decomposes the Windows overhead: interpose
+                # with the section 5.8 device map removed, so FD forwarding
+                # is alone in the path and the difference against the cell
+                # above is the transport's contribution.
+                "agentharborfs-interpose-no-safety-net",
             ],
             self.failure_hint(),
         )

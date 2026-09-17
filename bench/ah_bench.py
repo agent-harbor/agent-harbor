@@ -114,6 +114,25 @@ class BenchConfig:
     # `ensure_process_winfsp_host` translates into a `--backstore`
     # CLI flag.
     agentharborfs_backstore: str | None = None
+    # Windows-only.  `None` means "use the shipping posture" (the § 5.8
+    # per-process device map is installed — see
+    # `ah_fs_snapshots::windows_interpose_safety_net_enabled`, which
+    # defaults ON).  `False` requests the *measurement* posture: no device
+    # map, therefore no WinFsp mount behind the interpose session, so the
+    # cell prices FsCore plus FD forwarding with no transport anywhere in
+    # the path.  Forwarded to the launcher via
+    # `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`.
+    #
+    # This is deliberately a per-cell field rather than an operator-exported
+    # env var: the whole point is that the resulting number lands in the same
+    # JSON/HTML report as the cells it must be compared against, under a name
+    # that says which posture produced it.
+    windows_interpose_safety_net: bool | None = None
+    # Free-text warning rendered next to this cell's name in the HTML report
+    # and carried in the detailed JSON.  Exists for cells whose number is
+    # only meaningful alongside a caveat — a reader who sees the ratio must
+    # also see why it is not a shippable configuration.
+    report_caveat: str | None = None
 
 
 CONFIGS: list[BenchConfig] = [
@@ -1213,6 +1232,62 @@ def apply_agentharborfs_backstore_env(config: BenchConfig, env: dict[str, str]) 
         env["AH_AGENTHARBORFS_BACKSTORE_ROOT"] = str(backstore_root)
 
 
+def apply_windows_interpose_safety_net_env(
+    config: BenchConfig, env: dict[str, str]
+) -> None:
+    """Translate ``BenchConfig.windows_interpose_safety_net`` into the env var.
+
+    ``AGENTHARBORFS_INTERPOSE_SAFETY_NET`` is read by
+    ``ah_fs_snapshots::windows_interpose_safety_net_enabled`` — the single
+    source of truth consulted by *both* the AgentHarborFS provider (which
+    only mounts a WinFsp volume when the redirect will target it) and
+    ``ah-cli``'s launcher (which installs the map).  Setting it to ``0``
+    therefore removes the § 5.8 whole-drive device map **and** the WinFsp
+    host behind it, leaving FD forwarding as the only mechanism in the path.
+
+    Why the bench needs this as a cell rather than as an operator-exported
+    variable: with the map installed, everything the shim does not hook
+    transits ``agentharborfs-winfsp-host`` (observation O3 in
+    ``docs/AgentHarborFS-Overhead-Research-Log.md``), so the default
+    interpose cell prices the WinFsp transport too and cannot isolate
+    FsCore's own cost.  A run-level env export would produce a number that
+    looks like the ordinary interpose cell in the report.
+
+    **This cell is a measurement configuration, not a shippable posture.**
+    With the safety net off there is no second line of defence behind the
+    shim: a syscall that escapes the shim's hook coverage reaches the *host*
+    workspace instead of landing in the session's overlay.  See
+    ``specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`` § 5.8 and
+    ``AgentHarborFsProvider::prepare_windows_interpose_workspace``.  The
+    cell exists to attribute cost; ``report_caveat`` carries that warning
+    into the report so a reader cannot see the ratio without it.
+
+    ``None`` leaves the environment untouched so the cell inherits the
+    shipping default (net ON) — the bench must never be the thing that
+    quietly changes the production posture.
+    """
+    if config.windows_interpose_safety_net is None:
+        return
+    env["AGENTHARBORFS_INTERPOSE_SAFETY_NET"] = (
+        "1" if config.windows_interpose_safety_net else "0"
+    )
+
+
+def apply_agentharborfs_cell_env(config: BenchConfig, env: dict[str, str]) -> None:
+    """Apply every AgentHarborFS per-cell env override in one call.
+
+    Both sandbox entry points (``run_ah_sandbox`` and ``run_custom_script``)
+    must apply the identical set, otherwise a cell measures something other
+    than what its name claims.  That has already happened once: the scripted
+    path silently dropped ``agentharborfs_backstore``, so every
+    ``*-in-memory`` cell ran with the host's default HostFs backstore.  One
+    aggregating function makes a future override impossible to add to only
+    one arm.
+    """
+    apply_agentharborfs_backstore_env(config, env)
+    apply_windows_interpose_safety_net_env(config, env)
+
+
 def run_ah_sandbox(
     project: ProjectDef,
     repo_dir: Path,
@@ -1261,7 +1336,7 @@ def run_ah_sandbox(
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
 
-    apply_agentharborfs_backstore_env(config, env)
+    apply_agentharborfs_cell_env(config, env)
 
     # Capture the pre-run change-set (post-warmup baseline) so the
     # post-run integrity check flags only artifacts the sandboxed run
@@ -1578,11 +1653,14 @@ def run_custom_script(
         socket = _find_daemon_socket(ah_binary)
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
-    # Same backstore selection the non-scripted sandbox arm applies.
-    # Without this the `sandbox-agentharborfs-*-in-memory` cells ran with the
-    # host's *default* backstore, and every scripted AgentHarborFS cell wrote
-    # its upper layer into the measured checkout.
-    apply_agentharborfs_backstore_env(config, env)
+    # Same per-cell AgentHarborFS selections the non-scripted sandbox arm
+    # applies (backstore mode, Windows interpose safety-net posture).
+    # Without the backstore half the `sandbox-agentharborfs-*-in-memory`
+    # cells ran with the host's *default* backstore, and every scripted
+    # AgentHarborFS cell wrote its upper layer into the measured checkout.
+    # `just bench-nim` runs entirely through this arm, so an override that
+    # reaches only `run_ah_sandbox` reaches none of the real workloads.
+    apply_agentharborfs_cell_env(config, env)
 
     try:
         spawn_ns = time.time_ns()
@@ -2036,9 +2114,18 @@ def aggregate_disk(runs: list[RunResult]) -> int | None:
 
 def build_benchmark_json(
     all_results: dict[str, dict[str, list[RunResult]]],
+    cell_caveats: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build ``customSmallerIsBetter`` JSON for github-action-benchmark."""
+    """Build ``customSmallerIsBetter`` JSON for github-action-benchmark.
+
+    ``cell_caveats`` is appended to the wall-clock entry's ``extra`` string
+    (the only free-text field the ``customSmallerIsBetter`` schema offers),
+    so a cell whose number is not a shippable configuration cannot appear in
+    the summary artifact — or on a dashboard rendering it — stripped of that
+    fact. See `cell_caveats_for`.
+    """
     entries: list[dict[str, Any]] = []
+    caveats = cell_caveats or {}
 
     for project_name, configs in sorted(all_results.items()):
         vanilla_agg = aggregate_runs(configs.get("vanilla", []))
@@ -2055,11 +2142,15 @@ def build_benchmark_json(
                 ratio = median / vanilla_median
                 ratio_str = f" ({ratio:.2f}x vs vanilla)"
 
+            caveat = caveats.get(config_name.split("/")[-1])
+            extra = f"{median:.0f} ms{ratio_str}"
+            if caveat:
+                extra = f"{extra} -- {caveat}"
             entries.append({
                 "name": f"{project_name} / {config_name} / wall_clock",
                 "unit": "ms",
                 "value": median,
-                "extra": f"{median:.0f} ms{ratio_str}",
+                "extra": extra,
             })
 
             # Per-phase entries.
@@ -2085,10 +2176,31 @@ def build_benchmark_json(
     return entries
 
 
+def cell_caveats_for(configs: list[BenchConfig]) -> dict[str, str]:
+    """Collect ``BenchConfig.report_caveat`` keyed by bare config name.
+
+    Separated from the matrix so both report pipelines (standard and
+    ``--run-script``) can attach the same warnings without either having to
+    know how the other labels its cells.
+    """
+    return {c.name: c.report_caveat for c in configs if c.report_caveat}
+
+
 def build_detailed_json(
     all_results: dict[str, dict[str, list[RunResult]]],
+    cell_caveats: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build a detailed results JSON with all timing and phase data."""
+    """Build a detailed results JSON with all timing and phase data.
+
+    ``cell_caveats`` maps a **bare** config name (as in ``BenchConfig.name``)
+    to a warning that must travel with the number. The ``--run-script``
+    pipeline labels its cells ``"<warmup>/<snap>/<config>"``, so the lookup
+    matches on the last path component — that way one caveat table serves
+    both pipelines and a cell cannot lose its warning by being run through
+    the scripted path (which is the path every real-compilation workload,
+    including ``just bench-nim``, takes).
+    """
+    caveats = cell_caveats or {}
     output: dict[str, Any] = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "platform": {
@@ -2148,6 +2260,9 @@ def build_detailed_json(
                 # that want a single representative figure per phase
                 # without folding through `runs[*].phase_snap_usage`.
                 cell["phase_snap_usage"] = phase_snap_usage_agg
+            caveat = caveats.get(config_name.split("/")[-1])
+            if caveat:
+                cell["caveat"] = caveat
             project_data[config_name] = cell
         output["projects"][project_name] = project_data
 
@@ -2937,6 +3052,60 @@ def _agentharborfs_interpose_available() -> tuple[bool, str]:
     return False, f"interpose not supported on this platform ({platform.system()})"
 
 
+# Suffixes a provider name may carry to select a *variant* of one transport,
+# in the order they are stripped: `<base>[-<backstore>][-no-safety-net]`.
+#
+# They live here, in one place, because four separate functions have to strip
+# them identically — `_provider_platform_support`, `_provider_availability`,
+# `_provider_required_fs_key` and `_build_script_matrix`. A suffix understood
+# by only some of them yields the worst possible failure: a cell that appears
+# in the report under the variant's name while having silently run the base
+# configuration. That has happened before with `-in-memory` (see
+# `ScriptedCellBackstoreTests`), which is why the parsing is shared rather
+# than repeated.
+_BACKSTORE_SUFFIXES = ("-in-memory", "-hostfs")
+
+# Windows measurement variant: drop the § 5.8 per-process device map (and with
+# it the WinFsp mount it targets) from an interpose session, so the cell prices
+# FsCore + FD forwarding with no transport in the path. See
+# `apply_windows_interpose_safety_net_env` for why this is a measurement
+# configuration and not a shippable posture.
+_NO_SAFETY_NET_SUFFIX = "-no-safety-net"
+
+
+@dataclass(frozen=True)
+class ProviderVariant:
+    """A provider name split into its transport and its variant selectors."""
+
+    base: str
+    backstore: str | None
+    safety_net_off: bool
+
+
+def _decompose_provider(name: str) -> ProviderVariant:
+    """Split a `--fs` provider name into base transport plus variant flags.
+
+    Only `agentharborfs-*` names carry variant suffixes; every other provider
+    is returned unchanged so a filesystem literally named `foo-hostfs` could
+    never be silently reinterpreted.
+    """
+    base = name
+    safety_net_off = False
+    backstore: str | None = None
+    if base.startswith("agentharborfs-") and base.endswith(_NO_SAFETY_NET_SUFFIX):
+        base = base[: -len(_NO_SAFETY_NET_SUFFIX)]
+        safety_net_off = True
+    if base.startswith("agentharborfs-"):
+        for suffix in _BACKSTORE_SUFFIXES:
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                backstore = suffix[1:]
+                break
+    return ProviderVariant(
+        base=base, backstore=backstore, safety_net_off=safety_net_off
+    )
+
+
 def _provider_platform_support(name: str) -> tuple[bool, str]:
     """Return whether a provider is meaningful on the current platform.
 
@@ -2993,18 +3162,34 @@ def _provider_platform_support(name: str) -> tuple[bool, str]:
             if ok:
                 return True, f"auto-select can use {variant}: {reason}"
         return False, "no AgentHarborFS transport is supported on this platform"
-    if name == "agentharborfs-interpose-in-memory":
-        return False, "supervised AgentHarborFS interpose currently supports HostFs backstores only"
-    for suffix in ("-in-memory", "-hostfs"):
-        if name.endswith(suffix) and name.startswith("agentharborfs-"):
-            base = name[: -len(suffix)]
-            if base == "agentharborfs-interpose" and suffix == "-in-memory":
-                return (
-                    False,
-                    "supervised AgentHarborFS interpose currently supports HostFs backstores only",
-                )
-            return _provider_platform_support(base)
-    return False, f"unknown provider '{name}'"
+    variant = _decompose_provider(name)
+    if variant.base == name:
+        # No variant suffix was recognised, so recursing would loop forever.
+        return False, f"unknown provider '{name}'"
+    if variant.base == "agentharborfs-interpose" and variant.backstore == "in-memory":
+        return (
+            False,
+            "supervised AgentHarborFS interpose currently supports HostFs backstores only",
+        )
+    if variant.safety_net_off:
+        # The safety net *is* the § 5.8 Windows device map; there is no such
+        # mechanism to disable on POSIX, where the interpose shim redirects
+        # unaided. Offering the cell elsewhere would advertise a distinction
+        # the platform does not have.
+        if variant.base != "agentharborfs-interpose":
+            return (
+                False,
+                f"'{_NO_SAFETY_NET_SUFFIX.lstrip('-')}' applies only to "
+                "agentharborfs-interpose (it removes the Windows § 5.8 "
+                f"device map), not to '{variant.base}'",
+            )
+        if not IS_WINDOWS:
+            return False, (
+                f"'{name}' is Windows-only: the safety net it removes is the "
+                "§ 5.8 per-process DOS device map, which has no POSIX "
+                f"counterpart (current OS: {platform.system()})"
+            )
+    return _provider_platform_support(variant.base)
 
 
 _TEST_FS_ROOT_DESCRIPTIONS: dict[str, tuple[str, str]] = {
@@ -3025,11 +3210,7 @@ _TEST_FS_ROOT_DESCRIPTIONS: dict[str, tuple[str, str]] = {
 
 def _provider_required_fs_key(name: str) -> str | None:
     """Return the dedicated benchmark-root key required by a provider."""
-    normalized = name
-    for suffix in ("-in-memory", "-hostfs"):
-        if normalized.endswith(suffix) and normalized.startswith("agentharborfs-"):
-            normalized = normalized[: -len(suffix)]
-            break
+    normalized = _decompose_provider(name).base
     normalized = _FS_PROVIDER_ALIASES.get(normalized, normalized)
     if normalized == "zfs":
         return "zfs"
@@ -3162,15 +3343,11 @@ def _provider_availability(
     if not supported:
         return False, support_reason
 
-    # Resolve backstore suffixes for transport-specific runtime probes while
-    # preserving the suffix in the final reason.
-    base_name = name
-    backstore: str | None = None
-    for suffix in ("-in-memory", "-hostfs"):
-        if base_name.endswith(suffix) and base_name.startswith("agentharborfs-"):
-            base_name = base_name[: -len(suffix)]
-            backstore = suffix[1:]
-            break
+    # Resolve variant suffixes for transport-specific runtime probes while
+    # preserving them in the final reason.
+    variant = _decompose_provider(name)
+    base_name = variant.base
+    backstore = variant.backstore
 
     if base_name in ("disable", "git"):
         runtime_reason = "always available"
@@ -3239,6 +3416,11 @@ def _provider_availability(
 
     if backstore is not None:
         runtime_reason = f"{runtime_reason}; backstore={backstore}"
+    if variant.safety_net_off:
+        runtime_reason = (
+            f"{runtime_reason}; § 5.8 safety net OFF (measurement posture — "
+            "no device map, no WinFsp mount, reduced defence-in-depth)"
+        )
     return True, runtime_reason
 
 
@@ -3691,6 +3873,7 @@ _ALL_FS_PROVIDERS = [
     "agentharborfs-winfsp-in-memory",
     "agentharborfs-fskit",
     "agentharborfs-interpose",
+    "agentharborfs-interpose-no-safety-net",
 ]
 
 # Map the Windows alias to the canonical name so the BenchConfig name
@@ -3718,6 +3901,17 @@ def _bench_nim_fs_providers() -> list[str]:
     else:
         providers.extend(("agentharborfs-fuse", "agentharborfs-fuse-in-memory"))
     providers.extend(("agentharborfs-fskit", "agentharborfs-interpose"))
+    if IS_WINDOWS:
+        # The cell that decomposes the Windows overhead. With the § 5.8 device
+        # map installed (the default, and the previous last entry above),
+        # everything the shim does not hook transits the WinFsp host — so
+        # `sandbox-agentharborfs-interpose` prices FsCore *plus* the transport
+        # and the two cannot be separated from it. Removing the map leaves FD
+        # forwarding alone in the path, and the difference between the two
+        # interpose cells in the same run is the transport's contribution.
+        # `_provider_platform_support` gates it to Windows, so it is absent
+        # from the POSIX axis rather than skipped there.
+        providers.append("agentharborfs-interpose-no-safety-net")
     return providers
 
 
@@ -3916,30 +4110,46 @@ def _build_script_matrix(
             if not available:
                 print(f"  Skipping {_script_cell_name(provider)}: {reason}")
                 continue
-            backstore_override: str | None = None
-            real_provider = provider
-            if provider.endswith("-in-memory") and provider.startswith("agentharborfs-"):
-                backstore_override = "in-memory"
-                real_provider = provider[: -len("-in-memory")]
-            elif provider.endswith("-hostfs") and provider.startswith("agentharborfs-"):
-                backstore_override = "hostfs"
-                real_provider = provider[: -len("-hostfs")]
+            variant = _decompose_provider(provider)
+            backstore_override = variant.backstore
             # Resolve Windows-friendly alias (agentharborfs-winfsp →
             # agentharborfs-fuse) so the ah CLI / daemon receives the
             # canonical name they understand.  We keep `name` (the
             # cell label) at the alias so report output reads
             # "sandbox-agentharborfs-winfsp" on Windows.
-            real_provider = _FS_PROVIDER_ALIASES.get(real_provider, real_provider)
+            real_provider = _FS_PROVIDER_ALIASES.get(variant.base, variant.base)
             name = _script_cell_name(provider)
             desc = f"AH sandbox, fs-snapshots={real_provider}"
             if backstore_override:
                 desc += f", backstore={backstore_override}"
+            safety_net: bool | None = None
+            caveat: str | None = None
+            if variant.safety_net_off:
+                safety_net = False
+                desc += ", § 5.8 safety net OFF"
+                # Stated in the cell's own metadata, not only in this comment,
+                # because the number is only interpretable with the caveat
+                # attached. `report_caveat` reaches the detailed JSON and the
+                # HTML row; a reader who sees the ratio sees this next to it.
+                caveat = (
+                    "MEASUREMENT CONFIGURATION, NOT A SHIPPABLE POSTURE. "
+                    "AGENTHARBORFS_INTERPOSE_SAFETY_NET=0 removes the § 5.8 "
+                    "per-process device map and the WinFsp mount it targets, so "
+                    "this cell prices FsCore + FD forwarding with no transport in "
+                    "the path. The cost of that: with no safety net, a syscall "
+                    "that escapes the shim's hook coverage reaches the HOST "
+                    "workspace instead of the session overlay. Compare against "
+                    "sandbox-agentharborfs-interpose (same run) to attribute the "
+                    "transport's share; do not read it as a shipping option."
+                )
             configs.append(BenchConfig(
                 name=name,
                 description=desc,
                 fs_snapshots=real_provider,
                 sandbox=True,
                 agentharborfs_backstore=backstore_override,
+                windows_interpose_safety_net=safety_net,
+                report_caveat=caveat,
             ))
 
     return configs
@@ -4727,8 +4937,9 @@ def main() -> None:
             label = f"{warmup}/{snap}/{config_tail}"
             script_results_nested.setdefault(proj, {}).setdefault(label, []).append(r)
 
-        benchmark_json = build_benchmark_json(script_results_nested)
-        detailed_json = build_detailed_json(script_results_nested)
+        script_caveats = cell_caveats_for(script_configs)
+        benchmark_json = build_benchmark_json(script_results_nested, script_caveats)
+        detailed_json = build_detailed_json(script_results_nested, script_caveats)
 
         output_path = Path(args.output)
         output_path.write_text(json.dumps(benchmark_json, indent=2) + "\n", encoding="utf-8")
@@ -4955,9 +5166,11 @@ def main() -> None:
 
         print()
 
-    # Build output.
-    benchmark_json = build_benchmark_json(all_results)
-    detailed_json = build_detailed_json(all_results)
+    # Build output. Caveats come from the same config list that produced the
+    # cells, so a cell can never reach a report without its warning.
+    standard_caveats = cell_caveats_for(configs)
+    benchmark_json = build_benchmark_json(all_results, standard_caveats)
+    detailed_json = build_detailed_json(all_results, standard_caveats)
 
     output_path = Path(args.output)
     output_path.write_text(json.dumps(benchmark_json, indent=2) + "\n", encoding="utf-8")

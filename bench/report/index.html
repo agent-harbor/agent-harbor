@@ -153,6 +153,22 @@
       .inplace-row .config-name {
         color: var(--text-dim);
       }
+      /* A cell whose number is only meaningful with a warning attached
+         (for example the AgentHarborFS interpose arm run with the Windows
+         section 5.8 safety net off, which is a measurement configuration
+         and not a shippable posture). Rendered inline under the config
+         name rather than as a tooltip, because a reader who sees the
+         ratio must see the caveat without hovering. */
+      .config-caveat {
+        display: block;
+        margin-top: 3px;
+        font-weight: 400;
+        font-size: 11px;
+        line-height: 1.35;
+        max-width: 34em;
+        white-space: normal;
+        color: var(--orange, #d29922);
+      }
 
       .num {
         text-align: right;
@@ -328,6 +344,23 @@
 
         function fmtMs(v) {
           return v != null ? v.toFixed(0) : '--';
+        }
+        // The report interpolates JSON-sourced strings into innerHTML.
+        // Every such string must be escaped: a caveat, phase name or config
+        // label is free text that reaches this page from a benchmark run,
+        // and an unescaped `<` would let report data rewrite the document.
+        function escapeHtml(s) {
+          return String(s).replace(
+            /[&<>"']/g,
+            c =>
+              ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;',
+              })[c],
+          );
         }
         function fmtBytes(b) {
           if (b == null) return '--';
@@ -518,8 +551,13 @@
                 : '';
 
             const rowClass = isVanilla ? 'vanilla-row' : isInPlace ? 'inplace-row' : '';
+            // `caveat` is emitted by `build_detailed_json` from
+            // `BenchConfig.report_caveat`. Escaped, since it is free text.
+            const caveatHtml = cfg.caveat
+              ? `<span class="config-caveat">⚠ ${escapeHtml(cfg.caveat)}</span>`
+              : '';
             rows += `<tr class="${rowClass}">
-        <td class="config-name">${configName}</td>
+        <td class="config-name">${configName}${caveatHtml}</td>
         <td class="num">${fmtMs(median)}</td>
         ${legacyCells}
         ${extraCells}
