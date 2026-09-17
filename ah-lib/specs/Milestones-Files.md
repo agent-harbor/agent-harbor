@@ -379,6 +379,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`, `superseded` (the alias `done` ≡ `completed` is also accepted). See [Terminal statuses](#terminal-statuses-completed-blocked-superseded) |
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                                                            |
+| `:prior_milestones:` | No       | Space- or comma-separated references to prior milestone campaigns or IDs that established relevant groundwork (orients cold-start agents)                                                                                 |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
 | `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
@@ -842,15 +843,26 @@ The linter enforces that **only these sections** are present:
 
 - `*** Deliverables` (required)
 - `*** Verification` (required)
+- `*** Modules to Study & Entry Points` (strongly recommended for non-trivial milestones)
 - `*** Implementation Details` (optional, required when milestone started)
 - `*** Key Source Files` (optional, required when milestone has implementation)
 - `*** Outstanding Tasks` (optional)
+
+#### Cold-Start Agent Execution Principle (`*** Modules to Study & Entry Points`)
+
+Autonomous agents dispatched on milestone execution start cold with near-zero prior context. Without specific guidance, agents waste substantial time and token budgets blindly grepping large codebases, risk confusing legacy code paths with modern ones, and fail to see non-obvious entry points.
+
+The `*** Modules to Study & Entry Points` subsection directly remedies this by providing:
+1. Exact file paths, line ranges, and function/struct symbols to study before writing code.
+2. Cross-references to predecessor milestones or companion specs that established the architectural patterns in use.
+3. Explicit callouts of legacy paths to avoid or retire versus modern dispatch engines to use.
 
 The following additional subsections are also permitted (matched by title
 prefix, so parenthetical qualifiers like `Verification (E.3)` or
 `Out of scope (later milestones)` are accepted): `Goal`, `Current Reality`,
 `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`,
-`Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`.
+`Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`,
+`Modules to Study`.
 
 **Prohibited sections** (will cause linter failure):
 

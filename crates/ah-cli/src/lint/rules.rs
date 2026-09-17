@@ -340,6 +340,7 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             "Implementation Details",
             "Implementation Notes",
             "Key Source Files",
+            "Modules to Study",
             "Outstanding Tasks",
             "Goal",
             "Current Reality",

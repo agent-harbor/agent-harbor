@@ -1,4 +1,4 @@
-#+TITLE: AH-Lib Standard Library Modernization, Prompt Delivery, and Program Scaffold
+#+TITLE: AH-Lib Standard Library Modernization, Prompt Delivery, and Program Scaffold Milestones
 
 * Document
   :PROPERTIES:
@@ -61,9 +61,11 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Refactor legacy monolithic prompts in ~ah-lib/agents/Implementation-Agent.md~ and ~ah-lib/agents/Manager-Agent.md~ to reference ~ah-lib/roles/~.
 
 *** Verification
-    - command: cargo test -p ah-cli --test implement
+    - test_name: cargo test -p ah-cli --test implement
+      status: pending
       description: Assert that ah-cli implementation tests compile and pass without referencing --mode transparent or stays_on_the_native_driver.
-    - command: git grep "stays_on_the_native_driver" crates/ah-cli/src/
+    - test_name: git grep "stays_on_the_native_driver" crates/ah-cli/src/
+      status: pending
       vacuity_guard: false
       negative_control: true
       description: Negative check asserting that stays_on_the_native_driver has been completely removed from ah-cli.
@@ -101,7 +103,8 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Add unit tests in ~ah-lib/tests/role-prompt-resolution.test.ts~ validating resolution precedence, overlay overrides, and fallback behavior.
 
 *** Verification
-    - command: node node_modules/typescript/bin/tsc -p ah-lib && vitest run --root ah-lib tests/role-prompt-resolution.test.ts
+    - test_name: node node_modules/typescript/bin/tsc -p ah-lib && vitest run --root ah-lib tests/role-prompt-resolution.test.ts
+      status: pending
       description: Compile TypeScript in ah-lib and run Vitest suite asserting role prompt resolution across base and overlay paths.
 
 ** AHLIB-M2: Program Mode Ready-to-Run Project Scaffold
@@ -144,7 +147,8 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Add integration test in ~ah-lib/tests/program-scaffold.test.ts~ proving the seeded workspace runs out-of-the-box.
 
 *** Verification
-    - command: vitest run --root ah-lib tests/program-scaffold.test.ts
+    - test_name: vitest run --root ah-lib tests/program-scaffold.test.ts
+      status: pending
       description: Verify that prepareAuthoringWorkspace creates all project modules and that npm start executes the default campaign cleanly.
 
 ** AHLIB-M3: ah-lib-loader Rust Modernization (Roles & Guides Accessors)
@@ -175,7 +179,8 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Add unit tests in ~crates/ah-lib-loader/tests/roles_and_guides.rs~ verifying loading across embedded, filesystem base, and overlay directories.
 
 *** Verification
-    - command: cargo test -p ah-lib-loader --test roles_and_guides
+    - test_name: cargo test -p ah-lib-loader --test roles_and_guides
+      status: pending
       description: Run unit test suite in ah-lib-loader confirming typed loading of role prompts, root prompts, and guides.
 
 ** AHLIB-M4: Rust Agent Adapters: CLI System Prompt Delivery & Fallback Assembly
@@ -213,7 +218,8 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Add unit tests in ~crates/ah-agents/tests/system_prompt_argv.rs~ asserting exact argv construction per agent.
 
 *** Verification
-    - command: cargo test -p ah-agents --test system_prompt_argv
+    - test_name: cargo test -p ah-agents --test system_prompt_argv
+      status: pending
       description: Verify exact CLI argument generation (--append-system-prompt, --system-prompt, --instruction) and assembly fallback across agent adapters.
 
 ** AHLIB-M5: Sandbox Zero-Copy Remounting & Extras Skill Interop
@@ -241,7 +247,8 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Add integration test in ~tests/sandboxing-tests/ah_lib_mount.rs~ asserting that child agent processes in isolated sandboxes can read ~.ah/ah-lib/guides/AI-Development-Guide.md~.
 
 *** Verification
-    - command: cargo test -p ah-core --test ah_lib_mount
+    - test_name: cargo test -p ah-core --test ah_lib_mount
+      status: pending
       description: Verify that isolated sandboxes mount .ah/ah-lib read-only with correct file permissions and zero-copy performance.
 
 ** AHLIB-M6: Flagship E2E Integration via LLM API Proxy & Agentic Performance Evaluation
@@ -271,5 +278,6 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
     - [ ] Conduct comparative evaluation: benchmark agent task success and token consumption between Prompt-as-Index vs. Native Skill Materialization.
 
 *** Verification
-    - command: cargo test -p acp-client-runs-scenario --test prompts_live_launch -- --nocapture
+    - test_name: cargo test -p acp-client-runs-scenario --test prompts_live_launch -- --nocapture
+      status: pending
       description: Execute the flagship E2E integration test across the agent matrix through the LLM API Proxy.
