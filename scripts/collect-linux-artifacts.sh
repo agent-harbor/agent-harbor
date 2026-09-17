@@ -23,8 +23,8 @@ for appimage_src in result-appimage-nix result-appimage; do
   elif [[ -e "${appimage_src}" ]]; then
     base=$(basename "$(readlink -f "${appimage_src}" 2>/dev/null || echo "${appimage_src}")")
     case "${base}" in
-      *.AppImage|*.appimage) cp -L "${appimage_src}" "dist/${base}" 2>/dev/null || true ;;
-      *) cp -L "${appimage_src}" dist/agent-harbor.AppImage 2>/dev/null || true ;;
+    *.AppImage | *.appimage) cp -L "${appimage_src}" "dist/${base}" 2>/dev/null || true ;;
+    *) cp -L "${appimage_src}" dist/agent-harbor.AppImage 2>/dev/null || true ;;
     esac
   fi
 done

@@ -760,7 +760,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
@@ -857,7 +856,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-
 
       - name: Install required Visual Studio components
         run: |

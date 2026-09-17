@@ -53,12 +53,23 @@ _CMD_JS_TOKEN_RE = None  # lazy-init to keep import light
 def _find_js_from_cmd_shim(cmd_path: Path) -> str | None:
     """Read `<bin>.cmd` and extract the `.cjs`/`.js`/`.mjs` file it invokes.
 
-    npm's shim template ends with `"%_prog%" "%dp0%\\..\\<pkg>\\bin\\<tool>.cjs" %*`;
-    resolve the `%dp0%` relative path against the shim's directory."""
+    npm's shim template writes the BATCH-PARAMETER form:
+
+        @IF EXIST "%~dp0\\node.exe" (
+          "%~dp0\\node.exe"  "%~dp0\\..\\prettier\\bin\\prettier.cjs" %*
+
+    Older generators emit the environment-variable form `%dp0%` after an
+    intermediate `SET`. Both are accepted here. Matching only `%dp0%` — as
+    this did — never matched a single shim npm actually writes, so every
+    lookup fell through to the last-resort `.cmd` branch, which is the one
+    thing this helper exists to avoid: it re-enters cmd.exe, which mangles
+    `(` in paths and truncates PATH at 8191 characters, so its bare `node`
+    fallback dies with "node is not recognized" on a host with a long PATH
+    no matter how correctly node was provisioned."""
     global _CMD_JS_TOKEN_RE
     if _CMD_JS_TOKEN_RE is None:
         import re
-        _CMD_JS_TOKEN_RE = re.compile(r'"%dp0%[\\/]([^"]+\.[cm]?js)"', re.IGNORECASE)
+        _CMD_JS_TOKEN_RE = re.compile(r'"%~?dp0%?[\\/]+([^"]+\.[cm]?js)"', re.IGNORECASE)
     try:
         text = cmd_path.read_text(encoding="utf-8", errors="replace")
     except OSError:

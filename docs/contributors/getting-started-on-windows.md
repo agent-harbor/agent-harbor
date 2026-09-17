@@ -111,7 +111,7 @@ the same reason — they cannot live in a per-user content-addressed store:
   precisely what is missing when it cannot find them.
 - **WinFsp**, a kernel-mode filesystem driver, loaded by the OS from a
   signed machine-wide install. Get it from
-  https://github.com/winfsp/winfsp/releases. Without it the AgentHarborFS
+  <https://github.com/winfsp/winfsp/releases>. Without it the AgentHarborFS
   WinFSP cases skip rather than run.
 
 ### Notes
@@ -177,7 +177,8 @@ the same reason — they cannot live in a per-user content-addressed store:
     "test has been running for over 60 seconds" budget timeouts in the
     matrix / real-agent / session-format / agent-resume suites.
 - Default install root is shared across worktrees:
-  `%LOCALAPPDATA%epro\store` (the shared, content-addressed tool store).
+  `%LOCALAPPDATA%
+epro\store` (the shared, content-addressed tool store).
 - To use a non-default install root in PowerShell, set
   `WINDOWS_DIY_INSTALL_ROOT` before sourcing:
   `$env:WINDOWS_DIY_INSTALL_ROOT = 'D:\toolchains\agent-harbor-diy'`.
