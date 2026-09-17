@@ -69,10 +69,11 @@ EXPECTED_PORTABILITY_TARGETS = (
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 )
-HOOK_CONFIGS = (
-    ROOT / ".pre-commit-config.yaml",
-    ROOT / "scripts" / "windows-devenv" / "pre-commit-config.yaml",
-)
+# One configuration, every platform. Windows used to run a reduced hook file
+# of its own; the Reprobuild dev environment provisions the same tools on all
+# three, so there is no second file to keep in step. The loops below still
+# iterate, so a second configuration can be added back here alone.
+HOOK_CONFIGS = (ROOT / ".pre-commit-config.yaml",)
 CARGO_FILES_PATTERN = r"^(?:.*/)?Cargo\.(?:lock|toml)$"
 # `scripts/hook_test_env.py` is in this list because these fixtures import the
 # `GIT_*` scrub from there: weakening that scrub would otherwise re-expose the
@@ -80,8 +81,7 @@ CARGO_FILES_PATTERN = r"^(?:.*/)?Cargo\.(?:lock|toml)$"
 GUARD_FILES_PATTERN = (
     r"^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|"
     r"scripts/hooks/check-cargo-lock\.py|"
-    r"scripts/test_check_cargo_lock\.py|"
-    r"scripts/windows-devenv/pre-commit-config\.yaml)$"
+    r"scripts/test_check_cargo_lock\.py)$"
 )
 
 ROOT_MANIFEST = """\
@@ -485,7 +485,7 @@ class CargoLockGateTests(LoggedCargoTestCase):
 
 
 class ThisRepositoryTests(LoggedCargoTestCase):
-    def test_both_hook_configs_enforce_the_same_lock_contract(self) -> None:
+    def test_the_hook_config_enforces_the_lock_contract(self) -> None:
         expected = {
             "cargo-lock-is-locked": {
                 "entry": "python3 scripts/hooks/check-cargo-lock.py",

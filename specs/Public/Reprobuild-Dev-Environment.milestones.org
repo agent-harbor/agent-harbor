@@ -5,7 +5,7 @@
   :next_steps: Cache publication is closed — all 35 packages are in the shared cache, the six that were over the request-body limit included. What remains is the from-source half of the target model: M2, M3 and M4 still realize their tools from upstream release archives rather than building them, so `reprobuild-packages` has no `packages/source/` entry for this campaign's tools and there is no alternative realization to select against. Start with M2's `from-source-cargo` recipe shape, which M3 and M4 both depend on.
   :last_updated: 2026-09-17
   :current_milestone: M8
-  :executive_summary: Every package published — 35 of 35 in the shared cache after payload compression and prefix pruning; 39 tools resolve from the store with env.ps1 absent.
+  :executive_summary: Every package published — 35 of 35 in the shared cache after payload compression and prefix pruning; 39 tools resolve from the store, the full 27-hook lint gate passes on Windows against the same config every platform uses, and ah-core runs 702 green with env.ps1 absent.
   :END:
 
 * Introduction
@@ -732,29 +732,62 @@
       status: passing
 
 *** Implementation Details
-    - The activated PATH on this workstation is 8591 characters across 130
-      entries, of which the tool store contributes 35 entries and 3665
-      characters; the remaining ~4900 are the host's own. cmd.exe truncates
-      the environment block at 8191 characters, so anything that transits a
-      =.cmd= shim silently loses the tail of PATH — and the tail is where a
-      scoop-installed =pwsh= and the store's later entries live. Two distinct
-      failures in the =webui type-check= hook traced back to exactly this,
-      and both are fixed where they surfaced rather than by shortening PATH:
-      =scripts/hooks/run-node-tool.py= now recognises npm's =%~dp0= shim
-      template (it only matched =%dp0%=, which npm never writes) and so
-      invokes =node <tool>.cjs= directly instead of falling through to the
-      =.cmd= shim; and reprobuild's long-command branch resolves Windows
-      PowerShell at its fixed =%SystemRoot%= location when PATH lookup fails.
+    - **The whole hook gate runs on Windows now**, against the same
+      =.pre-commit-config.yaml= every platform uses: =prek run --all-files=
+      reports 27 hooks passed, 0 failed. The Windows-specific reduced config
+      at =scripts/windows-devenv/pre-commit-config.yaml= existed because the
+      DIY toolchain could not run most of the gate; it carried 19 of the 28
+      hooks, and it is deleted. That split is also how the invalid
+      =detours-rs -> cc= edge once reached the tree from Windows while the
+      Nix hook rejected it.
+    - **PATH length was the single biggest obstacle, and it was invisible.**
+      cmd.exe truncates the environment block it hands a child at 8191
+      characters, cutting from the end and saying nothing, so anything
+      launched through an npm =.cmd= shim or a =VsDevCmd.bat= lost whatever
+      sat at the tail. The activated PATH here was 8591 characters across
+      130 entries — 35 of them, 3665 characters, from the tool store; the
+      rest the host's own. It presented as =node is not recognized=, =tsc is
+      not recognized=, and =pwsh/powershell required= on a machine with two
+      PowerShells installed. Four independent fixes, in reprobuild except
+      where noted:
+
+      1. Realized store PATH entries are routed through short directory
+         junctions onto their prefix roots (=shortenStoreBinDir=), which
+         took PATH to 7199. A junction rather than a merged bin directory
+         because clang, node and python all resolve resources relative to
+         their own executable.
+      2. Activation is idempotent. A =just= recipe whose Windows shell is
+         =repro exec -- bash= re-enters the environment it is already
+         inside, and each re-entry used to prepend the same 35 entries
+         again.
+      3. The MSVC probe honours an inherited activation instead of re-running
+         =vswhere= + =VsDevCmd.bat= through cmd.exe with the full inherited
+         environment — the nested probe lost =ProgramFiles(x86)= to the same
+         truncation and reported ='vswhere.exe' is not recognized=.
+      4. reprobuild's long-command branch resolves Windows PowerShell at its
+         fixed =%SystemRoot%= location when a PATH lookup fails, because
+         PATH is the one thing that branch cannot trust.
+    - =scripts/hooks/run-node-tool.py= never once took its intended path: it
+      matched npm's shim template as =%dp0%= while npm writes =%~dp0=, so
+      every lookup fell through to the =.cmd= shim the file exists to avoid.
+    - =lint-specs= reported =MD047/single-trailing-newline= at =1:38= on two
+      documents. Both are symlinks, and a checkout with =core.symlinks=false=
+      materialises each of this repository's 23 symlinked documents as a
+      one-line text file holding its target path.
+    - =clippy --all-targets= filled the disk: =target/debug/incremental=
+      reached 76 GB, after which clippy and cspell reported =os error 112=
+      and =ENOSPC= rather than anything about the code. A lint pass is
+      one-shot, so =CARGO_INCREMENTAL=0=.
 
 *** Key Source Files
+    - Justfile — one hook configuration for every platform
     - scripts/hooks/run-node-tool.py
-    - ../reprobuild/libs/repro_interface_artifacts/src/repro_interface_artifacts.nim
+    - ../reprobuild/libs/repro_tool_profiles/src/repro_tool_profiles.nim
+    - ../reprobuild/libs/repro_dev_env_activation/src/repro_dev_env_activation.nim
+    - ../reprobuild/libs/repro_platform/src/repro_platform.nim
 
 *** Outstanding Tasks
-    - [ ] Shrink the store's PATH contribution. 35 prefix bin directories is
-          the structural cause of the truncation above, and call-site fixes
-          do not remove it — the next tool whose launcher passes through
-          cmd.exe hits the same wall. A merged bin directory is the obvious
-          shape and the dangerous one: clang, node and python all resolve
-          resources relative to their own executable, so the merge has to be
-          shims or hardlinks, not copies of the binaries.
+    - [ ] Headroom on PATH is 1 KB, not 5. The junction farm bought 1392
+          characters and the host's own 95 entries are untouched; a machine
+          with a longer ambient PATH than this one still crosses the limit.
+          Worth revisiting if it bites again.

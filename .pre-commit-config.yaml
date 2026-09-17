@@ -125,7 +125,7 @@ repos:
         # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-refresher
@@ -146,7 +146,7 @@ repos:
         # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh)$
         pass_filenames: false
 
       - id: verify-rust-gates-locked
@@ -162,7 +162,7 @@ repos:
           bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
         pass_filenames: false
 
       - id: verify-drift-watcher-is-passive

@@ -32,7 +32,11 @@ REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 # tree) via CARGO_TARGET_DIR; fall back to the in-tree `target` when unset.
 target_dir := env('CARGO_TARGET_DIR', 'target')
 PRECOMMIT_CMD := "prek"
-PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
+# One hook configuration, every platform. The Windows-specific reduced config
+# existed because the DIY toolchain could not run most of the gate there; the
+# Reprobuild dev environment provisions the same tools on all three, and the
+# full gate now passes on Windows.
+PRECOMMIT_CONFIG := ""
 
 # Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
 # The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
