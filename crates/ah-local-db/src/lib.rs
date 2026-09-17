@@ -379,7 +379,7 @@ pub use executor_policy::{
 /// `policy_decision_log` (Executor-Enrollment.md §3.4.1).
 pub use policy_decision_log::{
     ChainBreak, PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome, PolicyDecisionRow,
-    hash_actor,
+    hash_actor, hash_unauthenticated_actor,
 };
 
 /// Database models and operations.
