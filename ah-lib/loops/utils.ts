@@ -411,6 +411,10 @@ export function requireNamedAgent(args: ParsedArgs, handoff: string): string {
 export function ahLibCandidates(...segments: string[]): string[] {
   const roots: string[] = [];
   if (process.env.AH_LIB_OVERLAY_DIR) roots.push(process.env.AH_LIB_OVERLAY_DIR);
+  const authoringDir = path.join(process.cwd(), '.ah', 'program-authoring');
+  if (fs.existsSync(path.join(authoringDir, 'workflows'))) roots.push(authoringDir);
+  const localOverlay = path.join(process.cwd(), '.ah', 'ah-lib-overlay');
+  if (fs.existsSync(localOverlay)) roots.push(localOverlay);
   if (process.env.AH_LIB_DIR) roots.push(process.env.AH_LIB_DIR);
   roots.push(path.join(process.cwd(), 'ah-lib'));
   roots.push(process.cwd());

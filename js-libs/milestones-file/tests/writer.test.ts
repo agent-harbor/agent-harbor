@@ -559,4 +559,33 @@ describe('surgical single-file updates (non-destructive)', () => {
 
     await fs.rm(tempDir, { recursive: true, force: true });
   });
+
+  it('formats and round-trips high-assurance verification fields', () => {
+    const original = createTestStatusFile();
+    original.milestones[0]!.verification = [
+      {
+        testName: 'test_with_all_fields',
+        file: 'tests/all.test.ts',
+        description: 'Verifies all fields',
+        status: 'passing',
+        vacuityGuard: 'Asserts count > 0',
+        negativeControl: 'Invalid input fails',
+        falsifyingMutation: 'Inverting condition fails',
+        allowedMocks: 'Simulated network socket',
+      },
+    ];
+
+    const content = writeStatusFile(original);
+    expect(content).toContain('vacuity_guard: Asserts count > 0');
+    expect(content).toContain('negative_control: Invalid input fails');
+    expect(content).toContain('falsifying_mutation: Inverting condition fails');
+    expect(content).toContain('allowed_mocks: Simulated network socket');
+
+    const parsed = parseStatusFile(content);
+    const v = parsed.milestones[0]?.verification[0];
+    expect(v?.vacuityGuard).toBe('Asserts count > 0');
+    expect(v?.negativeControl).toBe('Invalid input fails');
+    expect(v?.falsifyingMutation).toBe('Inverting condition fails');
+    expect(v?.allowedMocks).toBe('Simulated network socket');
+  });
 });

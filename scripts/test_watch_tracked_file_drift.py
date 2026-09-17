@@ -275,14 +275,22 @@ class WatcherPassivityTests(unittest.TestCase):
     # indistinguishable from "nothing interesting was running".
 
     def _canned_ps(self, *results: tuple[int, str, str]):
-        """Return a `subprocess.run` stand-in yielding ``results`` in order."""
+        """Return a `subprocess.run` stand-in yielding ``results`` in order.
+
+        The last result repeats once the caller runs out, so a test that
+        describes an outcome ("every spelling is rejected") stays a statement
+        about the OUTCOME rather than a count of the spellings that happened
+        to exist when it was written. Adding the Windows entry to
+        `PS_COMMANDS` otherwise turned these into `IndexError: pop from empty
+        list` — a failure that says nothing about the behaviour under test.
+        """
 
         recorded: list[list[str]] = []
         pending = list(results)
 
         def fake_run(command, **_kwargs):  # type: ignore[no-untyped-def]
             recorded.append(list(command))
-            returncode, stdout, stderr = pending.pop(0)
+            returncode, stdout, stderr = pending.pop(0) if len(pending) > 1 else pending[0]
             return subprocess.CompletedProcess(command, returncode, stdout, stderr)
 
         return fake_run, recorded
@@ -309,7 +317,10 @@ class WatcherPassivityTests(unittest.TestCase):
         # actionable; a bare "unavailable" would not say which spelling failed.
         self.assertIn("exit 1", listing, self.context())
         self.assertIn("unsupported SysV option", listing, self.context())
-        self.assertEqual(len(recorded), 2, self.context())
+        # Every spelling must be tried before the listing is given up on.
+        self.assertEqual(
+            len(recorded), len(watcher_module.PS_COMMANDS), self.context()
+        )
 
     def test_a_rejected_first_spelling_falls_back_to_the_second(self) -> None:
         """One `ps` dialect failing must not cost the record its process list."""
@@ -348,20 +359,40 @@ class WatcherPassivityTests(unittest.TestCase):
         self.assertIn("unavailable", listing, self.context())
         self.assertIn("No such file or directory", listing, self.context())
 
-    def test_the_first_ps_spelling_works_on_this_host(self) -> None:
+    def test_some_ps_spelling_works_on_this_host(self) -> None:
         """The portability claim, tested against the real `ps` we are running on.
 
-        Only this host's `ps` is reachable from here, so this proves the primary
-        spelling on macOS and (when CI runs it) on Linux; the fallback above is
-        what covers the dialect this host is not.
+        Only this host's `ps` is reachable from here, so the assertion is that
+        the CHAIN covers this host — not that any particular entry does. It
+        used to pin `PS_COMMANDS[0]`, which reads as the stronger claim and is
+        simply false on Windows: msys2's `ps`, the one Git for Windows ships,
+        implements neither `-o` nor `-x`. Pinning the first entry made the
+        gate fail on a host the chain handles correctly, while saying nothing
+        about whether the listing was usable.
         """
 
-        completed = subprocess.run(
-            list(watcher_module.PS_COMMANDS[0]), capture_output=True, text=True, check=False
+        attempts: list[str] = []
+        working = None
+        for command in watcher_module.PS_COMMANDS:
+            completed = subprocess.run(
+                list(command),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            attempts.append(f"{command} -> exit {completed.returncode}")
+            if completed.returncode == 0 and completed.stdout.strip():
+                working = completed
+                break
+        self.record("; ".join(attempts))
+        self.assertIsNotNone(
+            working,
+            f"no PS_COMMANDS spelling works on this host; {self.context()}",
         )
-        self.record(f"{watcher_module.PS_COMMANDS[0]} -> exit {completed.returncode}")
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("PID", completed.stdout.splitlines()[0], self.context())
+        assert working is not None  # narrows the type for the lines below
+        self.assertIn("PID", working.stdout.splitlines()[0], self.context())
         listing = watcher_module.process_listing()
         self.record(f"live listing ({len(listing)} bytes):\n{listing}")
         # `assertFalse`, not `assertNotIn`: the listing is kilobytes of live

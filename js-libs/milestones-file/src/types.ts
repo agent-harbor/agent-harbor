@@ -184,6 +184,18 @@ export interface VerificationEntry {
 
   /** Path to the file containing the test (required when not pending) */
   file?: string;
+
+  /** Proof that the test does not pass vacuously (alias: anti_vacuity) */
+  vacuityGuard?: string;
+
+  /** Counter-case verifying no false positives on baseline/unaffected inputs (alias: control_arm) */
+  negativeControl?: string;
+
+  /** Concrete mutation applied to confirm the test turns red (aliases: mutation, falsifier) */
+  falsifyingMutation?: string;
+
+  /** Rationale for mocked boundaries */
+  allowedMocks?: string;
 }
 
 /**

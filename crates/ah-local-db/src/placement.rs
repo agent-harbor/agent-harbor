@@ -167,12 +167,28 @@ impl SessionPlacementRequest {
 /// Without a scope the matcher enumerates every executor with advertised
 /// inventory (the pre-OT5 no-filter behavior), so existing callers are
 /// unaffected.
+/// Fleet Connect M1 (§2.4.5) layers an **owner** predicate on top of the team
+/// predicate above. A self-enrolled executor carries `issued_svids.owner_user_id`;
+/// such an executor is a candidate only when
+///
+/// * the requesting principal **is** its owner, or
+/// * it has been **widened** — an `executor_team_authorizations` row grants it
+///   to a team the requesting principal is a live member of (`ah enroll share
+///   --team <id>`).
+///
+/// An executor with a NULL `owner_user_id` (every operator and cloud-VM
+/// enrollment) is unaffected. A scope with no `requesting_user_id` excludes
+/// every owner-scoped executor, which is the fail-closed direction: a caller
+/// that cannot name a principal cannot borrow someone's laptop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementScope {
     /// The org (RLS isolation boundary) the candidate must be enrolled for.
     pub org_id: String,
     /// The active team refinement, or `None` for org-level selection.
     pub team_id: Option<String>,
+    /// The principal the session is being placed for. `None` ⇒ no owner-scoped
+    /// executor is a candidate.
+    pub requesting_user_id: Option<String>,
 }
 
 impl PlacementScope {
@@ -181,6 +197,7 @@ impl PlacementScope {
         Self {
             org_id: org_id.into(),
             team_id: None,
+            requesting_user_id: None,
         }
     }
 
@@ -190,9 +207,45 @@ impl PlacementScope {
         Self {
             org_id: org_id.into(),
             team_id: Some(team_id.into()),
+            requesting_user_id: None,
         }
     }
+
+    /// Name the principal the session is being placed for, unlocking that
+    /// principal's own self-enrolled executors (and any that have been widened
+    /// to a team they belong to).
+    pub fn for_user(mut self, user_id: impl Into<String>) -> Self {
+        self.requesting_user_id = Some(user_id.into());
+        self
+    }
 }
+
+/// The owner predicate, shared verbatim by both scoped branches of
+/// `list_executor_ids` so the two can never drift apart. It expects two
+/// bindings in order: the requesting user id (twice — once for the direct
+/// ownership test, once for the live-team-membership test).
+///
+/// `team_members.status = 'active'` is part of the grant: widening an
+/// enrollment to a team must stop taking effect for a person the moment that
+/// person is removed from the team, without anyone having to revisit the
+/// `executor_team_authorizations` row.
+const OWNER_SCOPE_PREDICATE: &str = r#"
+                           AND (
+                                s.owner_user_id IS NULL
+                             OR s.owner_user_id = ?
+                             OR EXISTS (
+                                    SELECT 1
+                                      FROM executor_team_authorizations a
+                                      JOIN team_members tm
+                                        ON tm.team_id = a.team_id
+                                       AND tm.org_id = a.org_id
+                                     WHERE a.executor_id = ef.executor_id
+                                       AND a.org_id = s.tenant
+                                       AND tm.user_id = ?
+                                       AND tm.status = 'active'
+                                )
+                           )
+"#;
 
 /// Phase E.2: typed unmet-constraint kind.
 ///
@@ -587,10 +640,12 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
             Some(PlacementScope {
                 org_id,
                 team_id: None,
+                requesting_user_id,
             }) => {
                 let sql = portable(
                     self.pool,
-                    r#"
+                    &format!(
+                        r#"
                     SELECT DISTINCT ef.executor_id
                     FROM executor_features ef
                     WHERE EXISTS (
@@ -598,12 +653,19 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
+                           {OWNER_SCOPE_PREDICATE}
                     )
                     ORDER BY ef.executor_id ASC
-                    "#,
+                    "#
+                    ),
                 )
                 .await?;
-                sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await?
+                sqlx::query(&sql)
+                    .bind(org_id)
+                    .bind(requesting_user_id.as_deref())
+                    .bind(requesting_user_id.as_deref())
+                    .fetch_all(self.pool)
+                    .await?
             }
             // Team-scoped selection: org-enrolled (enrollment team NULL) OR
             // team-enrolled for the active team OR authorized-for-team via
@@ -611,10 +673,12 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
             Some(PlacementScope {
                 org_id,
                 team_id: Some(team_id),
+                requesting_user_id,
             }) => {
                 let sql = portable(
                     self.pool,
-                    r#"
+                    &format!(
+                        r#"
                     SELECT DISTINCT ef.executor_id
                     FROM executor_features ef
                     WHERE EXISTS (
@@ -632,9 +696,11 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                                        AND a.team_id = ?
                                 )
                            )
+                           {OWNER_SCOPE_PREDICATE}
                     )
                     ORDER BY ef.executor_id ASC
-                    "#,
+                    "#
+                    ),
                 )
                 .await?;
                 sqlx::query(&sql)
@@ -642,6 +708,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     .bind(team_id)
                     .bind(org_id)
                     .bind(team_id)
+                    .bind(requesting_user_id.as_deref())
+                    .bind(requesting_user_id.as_deref())
                     .fetch_all(self.pool)
                     .await?
             }

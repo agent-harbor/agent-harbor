@@ -22,6 +22,7 @@ pub mod event_spool;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
+pub mod executor_policy;
 pub mod executor_team_authorizations;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
@@ -34,6 +35,7 @@ pub mod org_cell_directory;
 mod org_schema_compatibility;
 pub mod pending_drafts;
 pub mod placement;
+pub mod policy_decision_log;
 pub mod quarantine;
 pub mod resource_intents;
 pub mod safety_action_store;
@@ -362,8 +364,22 @@ pub use team_members::{
 /// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{
     ExecutorPlacementMatcher, ExecutorUnmetReport, ExplainUnmetReport, InFlightSessionCounts,
-    PlacementCandidate, PlacementError, SessionPlacementRequest, UnmetConstraint,
+    PlacementCandidate, PlacementError, PlacementScope, SessionPlacementRequest, UnmetConstraint,
     UnmetConstraintKind, UnmetFeatureReason,
+};
+
+/// Fleet Connect M1: the per-org executor-plane policy that can withhold
+/// `executor.self_enroll` org-wide, and the tenant's `access_epoch`.
+pub use executor_policy::{
+    DEFAULT_POLICY_VERSION, DEFAULT_SELF_ENROLL_POLICY_NAME, OrgExecutorPolicy,
+    OrgExecutorPolicyStore,
+};
+
+/// Fleet Connect M1: the executor plane's writer side of the tamper-evident
+/// `policy_decision_log` (Executor-Enrollment.md §3.4.1).
+pub use policy_decision_log::{
+    ChainBreak, PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome, PolicyDecisionRow,
+    hash_actor,
 };
 
 /// Database models and operations.

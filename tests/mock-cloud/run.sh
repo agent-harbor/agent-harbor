@@ -75,6 +75,9 @@ PIDS=()
 WORKDIR=""
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  if [ -n "${AH_MOCK_BIN:-}" ] && [ -x "${AH_MOCK_BIN:-}" ]; then
+    "$AH_MOCK_BIN" daemon stop 2>/dev/null || true
+  fi
   [ -n "$WORKDIR" ] && rm -rf "$WORKDIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -112,7 +115,7 @@ start_mocks() {
       cp "$HERE/mappings/$c"/*.json "$WORKDIR/$c/mappings/" 2>/dev/null || true
     fi
     log "starting wiremock for $c on :$port"
-    "$tools/bin/wiremock-java" -jar "$tools/share/wiremock-standalone.jar" \
+    "$tools/bin/wiremock-java" -Xmx64m -jar "$tools/share/wiremock-standalone.jar" \
       --port "$port" --root-dir "$WORKDIR/$c" >"$WORKDIR/$c.log" 2>&1 &
     PIDS+=("$!")
   done
@@ -143,7 +146,7 @@ run_scenario() {
   [ -f "$script" ] || fail "scenario '$name' not found"
   log "running scenario: $name"
   set +e
-  AH_MOCK_BIN="$AH_MOCK_BIN" MOCK_HOST="$MOCK_HOST" PTY_PYTHON="$PTY_PYTHON" bash "$script"
+  AH_MOCK_BIN="$AH_MOCK_BIN" MOCK_HOST="$MOCK_HOST" PTY_PYTHON="$PTY_PYTHON" MOCK_WORKDIR="$WORKDIR" bash "$script"
   local rc=$?
   set -e
   case "$rc" in
@@ -190,6 +193,29 @@ main() {
   # Isolate ah state from the developer's real config/daemon.
   export AH_HOME="$(mktemp -d)"
   trap 'cleanup; rm -rf "$AH_HOME" 2>/dev/null || true' EXIT
+
+  # Export mock cloud endpoints and credentials so any background daemon
+  # spawned during the test run inherits all mock cloud configurations.
+  export TERM=xterm
+  export AH_VM_ENROLLMENT_TIMEOUT_MS=3000
+  export JAVA_TOOL_OPTIONS="-Xmx64m"
+  export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1
+  export AWS_EC2_ENDPOINT="http://$MOCK_HOST:$PORT_aws"
+  export GOOGLE_CLOUD_PROJECT=ah-test-project GCP_ZONE=us-central1-a
+  export GCP_COMPUTE_ENDPOINT="http://$MOCK_HOST:$PORT_gcp"
+  export AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000000
+  export AZURE_RESOURCE_GROUP=ah-rg AZURE_LOCATION=eastus AZURE_ACCESS_TOKEN=ah-mock-token
+  export AZURE_ENDPOINT="http://$MOCK_HOST:$PORT_azure"
+  export OCI_TENANCY_OCID=ocid1.tenancy.oc1..ahmock OCI_COMPARTMENT_OCID=ocid1.compartment.oc1..ahmock OCI_REGION=us-ashburn-1
+  export OCI_ENDPOINT="http://$MOCK_HOST:$PORT_oci"
+  export HCLOUD_TOKEN=test-token HCLOUD_LOCATION=fsn1
+  export HCLOUD_ENDPOINT="http://$MOCK_HOST:$PORT_hetzner/v1"
+  export DIGITALOCEAN_TOKEN=test-token DO_REGION=nyc3
+  export DO_ENDPOINT="http://$MOCK_HOST:$PORT_digitalocean/v2"
+  export OVH_APPLICATION_KEY=test-appkey OVH_APPLICATION_SECRET=test-appsecret OVH_CONSUMER_KEY=test-consumer OVH_PROJECT_ID=project-test OVH_REGION=GRA
+  export OVH_ENDPOINT="http://$MOCK_HOST:$PORT_ovh"
+  export OS_PROJECT_NAME=ah-mock OS_USERNAME=ah-mock OS_PASSWORD=ah-mock OS_REGION_NAME=RegionOne
+  export OS_AUTH_URL="http://$MOCK_HOST:$PORT_openstack/v3" OS_NOVA_ENDPOINT="http://$MOCK_HOST:$PORT_openstack"
 
   start_mocks
 

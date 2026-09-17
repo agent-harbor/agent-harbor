@@ -77,14 +77,16 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parent.parent
 
-#: Hook configurations to scan, relative to the repository root. The Windows
-#: developer environment uses its own hook file; keeping it out of this list is
-#: what previously let the invalid detours-rs -> cc edge be committed from
-#: Windows even though the Nix hook rejected it.
-_CONFIG_PATHS = (
-    Path(".pre-commit-config.yaml"),
-    Path("scripts/windows-devenv/pre-commit-config.yaml"),
-)
+#: Hook configurations to scan, relative to the repository root.
+#:
+#: There is one now. Windows used to run a reduced hook file of its own,
+#: which is what let the invalid detours-rs -> cc edge be committed from
+#: Windows even though the Nix hook rejected it; the Reprobuild dev
+#: environment provisions the same tools everywhere, so every platform runs
+#: `.pre-commit-config.yaml` and there is no second file to keep in step.
+#: `extra_config_text` below stays supported for callers that pass a second
+#: configuration explicitly, which is what the focused unit tests do.
+_CONFIG_PATHS = (Path(".pre-commit-config.yaml"),)
 
 _JUSTFILE_PATH = Path("Justfile")
 
@@ -376,7 +378,7 @@ class CargoCall(NamedTuple):
 #:
 #: `.exe` alone is not enough, and the gap was concrete: `dev-bin/cargo.cmd` is
 #: the *intended* cargo intercept on Windows -- both environment scripts prepend
-#: `dev-bin` to PATH for exactly that reason (`env.ps1`, `windows-devenv/env.sh`)
+#: `dev-bin` to PATH for exactly that reason (see `repro.nim`)
 #: -- so a hook spelled `cargo.cmd build` reads as the program `cargo.cmd`, which
 #: is not `cargo`, and the whole invocation becomes invisible to this guard.
 #: `.bat` and `.com` are the remaining PATHEXT entries that name a program the
@@ -1040,11 +1042,11 @@ def _check_commands(source: str, text: str, line_offset: int = 0) -> list[str]:
 def validate_policy(
     config_text: str,
     justfile_text: str,
-    windows_config_text: str | None = None,
+    extra_config_text: str | None = None,
 ) -> list[str]:
     """Return policy violations for unlocked Rust gates.
 
-    ``config_text`` is the Nix hook configuration, ``windows_config_text`` the
+    ``config_text`` is the Nix hook configuration, ``extra_config_text`` the
     Windows one (optional so callers that only care about the primary config, and
     the focused unit tests, stay readable).
     """
@@ -1053,8 +1055,8 @@ def validate_policy(
     recipes = just_recipes(justfile_text)
 
     configs: list[tuple[str, str]] = [(".pre-commit-config.yaml", config_text)]
-    if windows_config_text is not None:
-        configs.append(("scripts/windows-devenv/pre-commit-config.yaml", windows_config_text))
+    if extra_config_text is not None:
+        configs.append(("<additional hook configuration>", extra_config_text))
 
     delegated: list[str] = []
     for config_name, text in configs:
@@ -1109,7 +1111,13 @@ def validate_policy(
 def main() -> int:
     justfile = (_ROOT / _JUSTFILE_PATH).read_text(encoding="utf-8")
     texts = [(_ROOT / path).read_text(encoding="utf-8") for path in _CONFIG_PATHS]
-    errors = validate_policy(texts[0], justfile, texts[1])
+    # `_CONFIG_PATHS` held two entries while Windows ran a hook file of its
+    # own; it holds one now, and indexing past the end was an IndexError
+    # rather than a policy result. Pass whatever is there, so adding a second
+    # configuration back needs no change here.
+    errors = validate_policy(
+        texts[0], justfile, texts[1] if len(texts) > 1 else None
+    )
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

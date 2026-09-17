@@ -363,14 +363,25 @@ EOF
       error "Attic login failed"
       return "$attic_status"
     fi
-    if
-      "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \
-        "$attic_cache" "${out_path_array[@]}"
-    then
-      :
-    else
-      attic_status=$?
-      error "Attic push failed"
+    local max_attic_retries=3
+    local attic_retry_delay=5
+    local attic_pushed=0
+    for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do
+      if "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \
+        "$attic_cache" "${out_path_array[@]}"; then
+        attic_pushed=1
+        break
+      else
+        attic_status=$?
+        if [[ $attempt -lt $max_attic_retries ]]; then
+          warn "Attic push failed (attempt $attempt/$max_attic_retries with exit code $attic_status), retrying in ${attic_retry_delay}s..."
+          sleep "$attic_retry_delay"
+          attic_retry_delay=$((attic_retry_delay * 2))
+        fi
+      fi
+    done
+    if [[ $attic_pushed -ne 1 ]]; then
+      error "Attic push failed after $max_attic_retries attempts"
       return "$attic_status"
     fi
     success "Built and pushed to Attic"

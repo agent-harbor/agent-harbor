@@ -9937,7 +9937,9 @@ impl AgentStartArgs {
                 parent_session_id,
                 org_id: tenant_id_env.as_deref(),
                 project_id: project_id_env.as_deref(),
-                enrollment_timeout_ms: None,
+                enrollment_timeout_ms: std::env::var("AH_VM_ENROLLMENT_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok()),
                 credential_files,
                 credential_env,
                 runtime_env,

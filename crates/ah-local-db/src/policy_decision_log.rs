@@ -1,0 +1,544 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tamper-evident policy decision record (Executor-Enrollment.md §3.4.1).
+//!
+//! Every authorization decision on a privileged executor verb — **allow and
+//! deny alike** — appends one row here. The executor plane is one writer of the
+//! hosted control plane's `policy_decision_log` contract and adds the
+//! executor-specific `verb` / `executor_id` columns.
+//!
+//! Two properties are load-bearing and are enforced here rather than left to
+//! caller discipline:
+//!
+//! 1. **The actor is never stored raw.** [`hash_actor`] is the only way to
+//!    produce an `actor_id_hash`, and it is tenant-scoped: the same principal
+//!    in two tenants hashes differently, so a leaked log from tenant A cannot
+//!    be joined against one from tenant B to track a person across
+//!    organizations. [`PolicyDecision`] has no field that could carry a raw
+//!    subject, so a caller cannot bypass the hash by accident.
+//!
+//! 2. **The chain is computed, not supplied.** [`PolicyDecisionLogStore::append`]
+//!    allocates `seq`, reads the tenant's current head, and derives
+//!    `event_hash` inside one transaction. A caller cannot choose a sequence
+//!    number, a `prev_hash`, or an `event_hash`, so it cannot fork or rewrite
+//!    the chain through the public API — and the table's append-only trigger
+//!    stops it from rewriting history through SQL either.
+//!
+//! The hash covers every field of the row, so altering any one of them (the
+//! verb, the decision, the timestamp) breaks [`verify_chain`].
+
+use sha2::{Digest, Sha256};
+use sqlx::{AnyPool, Row};
+
+use crate::db_time::backend_is_postgres;
+use crate::dialect::portable;
+use crate::{Error, Result};
+
+/// Domain separator for the tenant-scoped actor hash. Changing it rotates every
+/// actor pseudonym, which is why it is versioned.
+const ACTOR_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-actor/v1\0";
+
+/// Domain separator for the per-row event hash.
+const EVENT_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-event/v1\0";
+
+/// The `prev_hash` of a tenant's first row. Thirty-two zero bytes, so a genesis
+/// row is still a full-width link rather than a special case the verifier has
+/// to branch on.
+pub const GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
+
+/// `allow` or `deny`. Modeled as an enum so a caller cannot log the string
+/// `"allowed"` and quietly fall outside every query that filters on decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyDecisionOutcome {
+    Allow,
+    Deny,
+}
+
+impl PolicyDecisionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "allow" => Ok(Self::Allow),
+            "deny" => Ok(Self::Deny),
+            other => Err(Error::generic(format!(
+                "policy_decision_log.decision has unknown value `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Tenant-scoped pseudonym for a principal.
+///
+/// The raw principal (an OIDC subject, a SPIFFE id, a platform user id) goes in
+/// and 64 hex characters come out. The tenant is bound into the digest, so the
+/// pseudonym is meaningless outside its own tenant's log.
+pub fn hash_actor(org_id: &str, principal_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ACTOR_HASH_DOMAIN);
+    // Length-prefixing the tenant makes the concatenation unambiguous: without
+    // it, tenant "ab" + principal "c" and tenant "a" + principal "bc" would
+    // hash identically, and a tenant that could choose its own id could
+    // manufacture a collision with another tenant's actor.
+    hasher.update((org_id.len() as u64).to_be_bytes());
+    hasher.update(org_id.as_bytes());
+    hasher.update(principal_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// The decision a caller asks to record. Deliberately free of `seq`,
+/// `prev_hash` and `event_hash`: those are the store's to compute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDecision {
+    pub org_id: String,
+    pub decision_id: String,
+    pub request_id: String,
+    /// Produced by [`hash_actor`]. There is no constructor that takes a raw id.
+    pub actor_id_hash: String,
+    pub executor_id: Option<String>,
+    pub verb: String,
+    pub decision: PolicyDecisionOutcome,
+    pub reason_code: String,
+    pub policy_version: String,
+    pub access_epoch: i64,
+    pub trace_id: String,
+    pub decided_at: i64,
+}
+
+/// One persisted row, including the chain fields the store derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDecisionRow {
+    pub org_id: String,
+    pub seq: i64,
+    pub decision_id: String,
+    pub request_id: String,
+    pub actor_id_hash: String,
+    pub executor_id: Option<String>,
+    pub verb: String,
+    pub decision: PolicyDecisionOutcome,
+    pub reason_code: String,
+    pub policy_version: String,
+    pub access_epoch: i64,
+    pub trace_id: String,
+    pub decided_at: i64,
+    pub prev_hash: Vec<u8>,
+    pub event_hash: Vec<u8>,
+}
+
+/// Why a tenant's chain failed verification. The variants name the exact link
+/// so an operator does not have to diff the whole log to find the edit.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChainBreak {
+    #[error("row seq={seq} should have seq={expected}: the chain has a gap or a duplicate")]
+    SequenceGap { seq: i64, expected: i64 },
+    #[error("row seq={seq} does not link to the previous row's event_hash")]
+    BrokenLink { seq: i64 },
+    #[error("row seq={seq} has an event_hash that does not match its contents")]
+    ContentTampered { seq: i64 },
+}
+
+/// Compute the event hash for a row. Every field is covered, each
+/// length-prefixed so no pair of distinct rows can serialize to the same bytes.
+fn compute_event_hash(decision: &PolicyDecision, seq: i64, prev_hash: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(EVENT_HASH_DOMAIN);
+    hasher.update(prev_hash);
+    hasher.update(seq.to_be_bytes());
+    hasher.update(decision.access_epoch.to_be_bytes());
+    hasher.update(decision.decided_at.to_be_bytes());
+    for field in [
+        decision.org_id.as_str(),
+        decision.decision_id.as_str(),
+        decision.request_id.as_str(),
+        decision.actor_id_hash.as_str(),
+        decision.executor_id.as_deref().unwrap_or(""),
+        decision.verb.as_str(),
+        decision.decision.as_str(),
+        decision.reason_code.as_str(),
+        decision.policy_version.as_str(),
+        decision.trace_id.as_str(),
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    // `executor_id` is NULL-vs-empty-string ambiguous after the `unwrap_or`
+    // above, so the discriminant is hashed separately.
+    hasher.update([u8::from(decision.executor_id.is_some())]);
+    hasher.finalize().to_vec()
+}
+
+/// Append + read operations over `policy_decision_log`.
+pub struct PolicyDecisionLogStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> PolicyDecisionLogStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Append one decision, allocating `seq` and linking it into the tenant's
+    /// chain.
+    ///
+    /// Runs in a transaction that reads the tenant's head row `FOR UPDATE` on
+    /// PostgreSQL, so two concurrent decisions for one tenant serialize instead
+    /// of both claiming the same `seq`. On SQLite the write lock provides the
+    /// same guarantee. The `(org_id, seq)` primary key is the final
+    /// backstop: a lost race surfaces as a UNIQUE violation rather than a
+    /// silently forked chain.
+    pub async fn append(&self, decision: &PolicyDecision) -> Result<PolicyDecisionRow> {
+        let head_template = if backend_is_postgres(self.pool).await? {
+            r#"
+            SELECT seq, event_hash FROM policy_decision_log
+            WHERE org_id = ?
+            ORDER BY seq DESC
+            LIMIT 1
+            FOR UPDATE
+            "#
+        } else {
+            r#"
+            SELECT seq, event_hash FROM policy_decision_log
+            WHERE org_id = ?
+            ORDER BY seq DESC
+            LIMIT 1
+            "#
+        };
+        let head_sql = portable(self.pool, head_template).await?;
+        let insert_sql = portable(
+            self.pool,
+            r#"
+            INSERT INTO policy_decision_log (
+                org_id, seq, decision_id, request_id, actor_id_hash,
+                executor_id, verb, decision, reason_code, policy_version,
+                access_epoch, trace_id, decided_at, prev_hash, event_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        let head = sqlx::query(&head_sql).bind(&decision.org_id).fetch_optional(&mut *tx).await?;
+        let (seq, prev_hash) = match head {
+            None => (1i64, GENESIS_PREV_HASH.to_vec()),
+            Some(row) => {
+                let prev_seq: i64 = row.try_get("seq").map_err(Error::Database)?;
+                let prev_hash: Vec<u8> = row.try_get("event_hash").map_err(Error::Database)?;
+                (prev_seq + 1, prev_hash)
+            }
+        };
+        let event_hash = compute_event_hash(decision, seq, &prev_hash);
+
+        sqlx::query(&insert_sql)
+            .bind(&decision.org_id)
+            .bind(seq)
+            .bind(&decision.decision_id)
+            .bind(&decision.request_id)
+            .bind(&decision.actor_id_hash)
+            .bind(decision.executor_id.as_deref())
+            .bind(&decision.verb)
+            .bind(decision.decision.as_str())
+            .bind(&decision.reason_code)
+            .bind(&decision.policy_version)
+            .bind(decision.access_epoch)
+            .bind(&decision.trace_id)
+            .bind(decision.decided_at)
+            .bind(prev_hash.as_slice())
+            .bind(event_hash.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        Ok(PolicyDecisionRow {
+            org_id: decision.org_id.clone(),
+            seq,
+            decision_id: decision.decision_id.clone(),
+            request_id: decision.request_id.clone(),
+            actor_id_hash: decision.actor_id_hash.clone(),
+            executor_id: decision.executor_id.clone(),
+            verb: decision.verb.clone(),
+            decision: decision.decision,
+            reason_code: decision.reason_code.clone(),
+            policy_version: decision.policy_version.clone(),
+            access_epoch: decision.access_epoch,
+            trace_id: decision.trace_id.clone(),
+            decided_at: decision.decided_at,
+            prev_hash,
+            event_hash,
+        })
+    }
+
+    /// Every row for one tenant, in chain order.
+    pub async fn list_for_tenant(&self, org_id: &str) -> Result<Vec<PolicyDecisionRow>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT org_id, seq, decision_id, request_id, actor_id_hash,
+                   executor_id, verb, decision, reason_code, policy_version,
+                   access_epoch, trace_id, decided_at, prev_hash, event_hash
+            FROM policy_decision_log
+            WHERE org_id = ?
+            ORDER BY seq ASC
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await?;
+        rows.iter().map(row_to_decision).collect()
+    }
+
+    /// Count this tenant's ALLOW decisions for one actor and verb since
+    /// `since_unix` (inclusive).
+    ///
+    /// This is the per-user mint rate limit's counter. Deriving it from the
+    /// decision log rather than from a process-local bucket means the limit
+    /// holds across replicas and survives a restart — and it cannot drift from
+    /// the record, because the record *is* the counter. Denials deliberately do
+    /// not count: a user being refused must not extend their own cool-off.
+    pub async fn count_allows_since(
+        &self,
+        org_id: &str,
+        actor_id_hash: &str,
+        verb: &str,
+        since_unix: i64,
+    ) -> Result<i64> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT COUNT(*) AS n FROM policy_decision_log
+            WHERE org_id = ? AND actor_id_hash = ? AND verb = ?
+              AND decision = 'allow' AND decided_at >= ?
+            "#,
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(actor_id_hash)
+            .bind(verb)
+            .bind(since_unix)
+            .fetch_one(self.pool)
+            .await?;
+        row.try_get::<i64, _>("n").map_err(Error::Database)
+    }
+
+    /// Recompute the tenant's hash chain from its rows.
+    ///
+    /// Returns `Ok(())` when every row's sequence, link and content hash agree,
+    /// and the first [`ChainBreak`] otherwise. An empty log verifies trivially.
+    pub async fn verify_chain(&self, org_id: &str) -> Result<std::result::Result<(), ChainBreak>> {
+        let rows = self.list_for_tenant(org_id).await?;
+        let mut expected_prev = GENESIS_PREV_HASH.to_vec();
+        for (index, row) in rows.iter().enumerate() {
+            let expected_seq = index as i64 + 1;
+            if row.seq != expected_seq {
+                return Ok(Err(ChainBreak::SequenceGap {
+                    seq: row.seq,
+                    expected: expected_seq,
+                }));
+            }
+            if row.prev_hash != expected_prev {
+                return Ok(Err(ChainBreak::BrokenLink { seq: row.seq }));
+            }
+            let recomputed = compute_event_hash(
+                &PolicyDecision {
+                    org_id: row.org_id.clone(),
+                    decision_id: row.decision_id.clone(),
+                    request_id: row.request_id.clone(),
+                    actor_id_hash: row.actor_id_hash.clone(),
+                    executor_id: row.executor_id.clone(),
+                    verb: row.verb.clone(),
+                    decision: row.decision,
+                    reason_code: row.reason_code.clone(),
+                    policy_version: row.policy_version.clone(),
+                    access_epoch: row.access_epoch,
+                    trace_id: row.trace_id.clone(),
+                    decided_at: row.decided_at,
+                },
+                row.seq,
+                &row.prev_hash,
+            );
+            if recomputed != row.event_hash {
+                return Ok(Err(ChainBreak::ContentTampered { seq: row.seq }));
+            }
+            expected_prev = row.event_hash.clone();
+        }
+        Ok(Ok(()))
+    }
+}
+
+fn row_to_decision(row: &sqlx::any::AnyRow) -> Result<PolicyDecisionRow> {
+    let decision: String = row.try_get("decision").map_err(Error::Database)?;
+    Ok(PolicyDecisionRow {
+        org_id: row.try_get("org_id").map_err(Error::Database)?,
+        seq: row.try_get("seq").map_err(Error::Database)?,
+        decision_id: row.try_get("decision_id").map_err(Error::Database)?,
+        request_id: row.try_get("request_id").map_err(Error::Database)?,
+        actor_id_hash: row.try_get("actor_id_hash").map_err(Error::Database)?,
+        executor_id: row.try_get("executor_id").map_err(Error::Database)?,
+        verb: row.try_get("verb").map_err(Error::Database)?,
+        decision: PolicyDecisionOutcome::parse(&decision)?,
+        reason_code: row.try_get("reason_code").map_err(Error::Database)?,
+        policy_version: row.try_get("policy_version").map_err(Error::Database)?,
+        access_epoch: row.try_get("access_epoch").map_err(Error::Database)?,
+        trace_id: row.try_get("trace_id").map_err(Error::Database)?,
+        decided_at: row.try_get("decided_at").map_err(Error::Database)?,
+        prev_hash: row.try_get("prev_hash").map_err(Error::Database)?,
+        event_hash: row.try_get("event_hash").map_err(Error::Database)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Database;
+
+    fn decision(tenant: &str, actor: &str, outcome: PolicyDecisionOutcome) -> PolicyDecision {
+        PolicyDecision {
+            org_id: tenant.to_string(),
+            decision_id: uuid::Uuid::new_v4().to_string(),
+            request_id: "req-1".to_string(),
+            actor_id_hash: hash_actor(tenant, actor),
+            executor_id: Some("byo-abc-device".to_string()),
+            verb: "executor.self_enroll".to_string(),
+            decision: outcome,
+            reason_code: "ok".to_string(),
+            policy_version: "v1".to_string(),
+            access_epoch: 7,
+            trace_id: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
+            decided_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn actor_hash_is_tenant_scoped_and_never_contains_the_raw_id() {
+        let a = hash_actor("tenant-a", "user-alice");
+        let b = hash_actor("tenant-b", "user-alice");
+        assert_ne!(
+            a, b,
+            "the same principal must pseudonymize differently per tenant"
+        );
+        assert_eq!(
+            a,
+            hash_actor("tenant-a", "user-alice"),
+            "hash must be stable"
+        );
+        assert_eq!(a.len(), 64);
+        assert!(!a.contains("alice"));
+        // Length prefixing: a shifted tenant/principal split must not collide.
+        assert_ne!(hash_actor("ab", "c"), hash_actor("a", "bc"));
+    }
+
+    #[tokio::test]
+    async fn append_links_rows_into_a_verifiable_per_tenant_chain() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = PolicyDecisionLogStore::new(db.pool());
+
+        let first = store
+            .append(&decision("tenant-a", "alice", PolicyDecisionOutcome::Allow))
+            .await
+            .expect("append first");
+        let second = store
+            .append(&decision("tenant-a", "alice", PolicyDecisionOutcome::Deny))
+            .await
+            .expect("append second");
+        // A second tenant starts its own chain at seq 1 with the genesis link.
+        let other = store
+            .append(&decision("tenant-b", "alice", PolicyDecisionOutcome::Allow))
+            .await
+            .expect("append other tenant");
+
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.prev_hash, GENESIS_PREV_HASH.to_vec());
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.prev_hash, first.event_hash);
+        assert_eq!(other.seq, 1);
+        assert_eq!(other.prev_hash, GENESIS_PREV_HASH.to_vec());
+
+        assert_eq!(
+            store.verify_chain("tenant-a").await.expect("verify"),
+            Ok(())
+        );
+        assert_eq!(
+            store.verify_chain("tenant-b").await.expect("verify"),
+            Ok(())
+        );
+        assert_eq!(
+            store.verify_chain("tenant-none").await.expect("verify"),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_update_and_delete() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = PolicyDecisionLogStore::new(db.pool());
+        store
+            .append(&decision("tenant-a", "alice", PolicyDecisionOutcome::Allow))
+            .await
+            .expect("append");
+
+        let update = sqlx::query("UPDATE policy_decision_log SET decision = 'allow'")
+            .execute(db.pool())
+            .await;
+        assert!(update.is_err(), "append-only table must refuse UPDATE");
+        let delete = sqlx::query("DELETE FROM policy_decision_log").execute(db.pool()).await;
+        assert!(delete.is_err(), "append-only table must refuse DELETE");
+
+        // The refusals left the evidence intact.
+        assert_eq!(
+            store.list_for_tenant("tenant-a").await.expect("list").len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn count_allows_since_counts_only_this_actors_allows_in_window() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = PolicyDecisionLogStore::new(db.pool());
+
+        let mut old_allow = decision("tenant-a", "alice", PolicyDecisionOutcome::Allow);
+        old_allow.decided_at = 1_000;
+        store.append(&old_allow).await.expect("append old");
+
+        let mut recent_allow = decision("tenant-a", "alice", PolicyDecisionOutcome::Allow);
+        recent_allow.decided_at = 5_000;
+        store.append(&recent_allow).await.expect("append recent");
+
+        let mut recent_deny = decision("tenant-a", "alice", PolicyDecisionOutcome::Deny);
+        recent_deny.decided_at = 5_001;
+        store.append(&recent_deny).await.expect("append deny");
+
+        let mut other_actor = decision("tenant-a", "bob", PolicyDecisionOutcome::Allow);
+        other_actor.decided_at = 5_002;
+        store.append(&other_actor).await.expect("append other actor");
+
+        let alice = hash_actor("tenant-a", "alice");
+        assert_eq!(
+            store
+                .count_allows_since("tenant-a", &alice, "executor.self_enroll", 4_000)
+                .await
+                .expect("count"),
+            1,
+            "only the in-window allow for this actor counts"
+        );
+        assert_eq!(
+            store
+                .count_allows_since("tenant-a", &alice, "executor.self_enroll", 0)
+                .await
+                .expect("count"),
+            2
+        );
+        assert_eq!(
+            store
+                .count_allows_since("tenant-a", &alice, "executor.admin", 0)
+                .await
+                .expect("count"),
+            0,
+            "the limit is per-verb"
+        );
+    }
+}

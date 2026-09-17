@@ -220,6 +220,7 @@ mod hosted_tests {
         let minted = replica_a
             .token_issuer
             .mint(BootstrapTokenScope {
+                owner_user_id: None,
                 vm_id: "executor-1".to_string(),
                 org_id: "tenant-1".to_string(),
                 team_id: None,

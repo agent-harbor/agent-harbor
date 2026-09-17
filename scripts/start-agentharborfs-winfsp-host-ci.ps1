@@ -38,9 +38,9 @@ if (Test-Path "${DriveLetter}\") {
 # WinFsp's MSI ships winfsp-x64.dll under "Program Files (x86)\WinFsp\bin"
 # (or "Program Files\WinFsp\bin" on ARM64). The host binary load-times that
 # DLL via the normal Windows DLL search order, so $env:PATH MUST include the
-# WinFsp bin dir before the host is spawned. env.ps1 already does this for
+# WinFsp bin dir before the host is spawned. The Reprobuild dev env already
 # interactive shells, but this script may also be called directly from CI
-# steps that don't dot-source env.ps1, so be defensive.
+# does this (see repro.nim), but CI steps may run outside it, so be defensive.
 $winfspBinCandidates = @(
   (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "WinFsp\bin"),
   (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles))    "WinFsp\bin")
@@ -50,7 +50,7 @@ foreach ($candidate in $winfspBinCandidates) {
   if (Test-Path $candidate) { $winfspBinDir = $candidate; break }
 }
 if (-not $winfspBinDir) {
-  throw "WinFsp install not found under Program Files. The DIY bootstrap step (windows-diy-sync.ps1) must install WinFsp before this script runs."
+  throw "WinFsp install not found under Program Files. WinFsp is a kernel-mode driver, so it is installed machine-wide rather than provisioned into the Reprobuild store; install it from https://github.com/winfsp/winfsp/releases before this script runs."
 }
 if ($env:PATH -notlike "*${winfspBinDir}*") {
   $env:PATH = "$winfspBinDir;$env:PATH"

@@ -328,9 +328,9 @@ echo "Started SSR server (PID: $SSR_PID)"
 # control sequences before extracting the URL; otherwise a healthy alternate
 # port is silently missed.
 SSR_BASE_URL=""
-for _ in {1..60}; do
+for _ in $(seq 1 "${AH_SSR_WAIT_SECONDS:-120}"); do
   SSR_BASE_URL="$(
-    sed $'s/\033\\[[0-?]*[ -\/]*[@-~]//g' "$TEST_RUN_DIR/ssr-server.log" |
+    LC_ALL=C sed $'s/\033\\[[0-?]*[ -\/]*[@-~]//g' "$TEST_RUN_DIR/ssr-server.log" |
       sed -nE 's@.*(http://localhost:[0-9]+/).*@\1@p' |
       tail -1 || true
   )"

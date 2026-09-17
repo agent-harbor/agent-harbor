@@ -7,14 +7,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENABLE_POWERSHELL_DIRENV=0
 PIXI_VERSION="0.63.2"
-DEVENV="diy"
+DEVENV="reprobuild"
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/bootstrap-windows-devenv.sh [options]
 
 Options:
-  --devenv <diy|pixi|winget|spack>  Select toolchain approach (default: diy)
+  --devenv <reprobuild|pixi|winget|spack>
+                                    Select toolchain approach (default: reprobuild)
   --enable-powershell-direnv        Add direnv PowerShell hook snippets
   --disable-powershell-direnv       Do not add direnv PowerShell hook snippets
   -h, --help                        Show this help
@@ -134,9 +135,28 @@ run_powershell_script() {
 
 run_selected_devenv_setup() {
   case "$DEVENV" in
+  reprobuild)
+    # The declared environment. `repro.nim` names the packages and the dev
+    # env provisions them; there is nothing to bootstrap here beyond having
+    # `repro` itself, which is what this branch checks for.
+    echo "Selected devenv: reprobuild"
+    if ! command -v repro >/dev/null 2>&1; then
+      echo "reprobuild is not installed. Install the 'repro' CLI, then run:" >&2
+      echo "  repro exec -- just test-rust" >&2
+      echo "See docs/contributors/getting-started-on-windows.md." >&2
+      exit 1
+    fi
+    echo "repro found: $(command -v repro)"
+    echo "Materialising the one-time setup steps..."
+    repro run setup-python-tools
+    repro run setup-agent-tools
+    echo "Dev environment ready. Run commands with: repro exec -- <cmd>"
+    ;;
   diy)
-    echo "Selected devenv: diy"
-    run_powershell_script "$SCRIPT_DIR/bootstrap-windows-diy.ps1"
+    echo "The 'diy' toolchain was retired: its provisioning scripts and" >&2
+    echo "env.ps1 are gone, replaced by the environment repro.nim declares." >&2
+    echo "Use --devenv reprobuild (the default)." >&2
+    exit 2
     ;;
   pixi)
     echo "Selected devenv: pixi"
@@ -335,7 +355,7 @@ _ah_autoenv_find_root() {
     [[ -n "$root" ]] || continue
     case "$cwd/" in
       "$root/"* )
-        if [[ -f "$root/scripts/windows-devenv/env.sh" ]]; then
+        if [[ -f "$root/repro.nim" ]]; then
           if [[ ${#root} -gt ${#best} ]]; then
             best="$root"
           fi

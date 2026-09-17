@@ -838,7 +838,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let server_config = ah_rest_server::ServerConfig {
+        let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
@@ -852,6 +852,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone());
+        // Executor enrollment (including Fleet Connect M1's self-enroll mint)
+        // is configured through the same `AH_EXECUTOR_*` environment the
+        // standalone `ah-rest-server` binary reads, so a host configured once
+        // behaves the same under `ah server start`.
+        server_config.platform.apply_executor_env_overrides();
 
         let deps =
             ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())

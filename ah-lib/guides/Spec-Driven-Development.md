@@ -1,0 +1,134 @@
+# Spec-Driven Development: Specifications and Milestones
+
+Authoritative guide for structuring specifications, milestone execution plans, and living documentation for AI agent workflows.
+
+## The Core Separation: Specs vs. Milestones
+
+Each document type answers exactly one fundamental question. Blurring this boundary causes specifications to rot and milestones to become unmaintainable:
+
+| Document Type                          | Core Question                              | Owns                                                                                        | Does NOT Own                                                            |
+| -------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Specification** (`.md`)              | _What should the software be?_             | Architecture, wire formats, contracts, data models, invariant boundaries, UI states.        | Implementation sequencing, historical narratives, temporary task lists. |
+| **Milestone Plan** (`.milestones.org`) | _How do we get from one state to another?_ | Dependency ordering, granular deliverables, empirical test criteria, verification evidence. | Product definitions, format specifications, UI schemas.                 |
+
+### Two Golden Rules
+
+1. **Milestones do not define the product**: A milestone names what work occurs and how it is verified; it links to the spec that defines the behavior. If you find yourself describing wire fields, database columns, or UI interactions in a milestone, move that text to a spec and link to it.
+2. **Specs describe target reality, not history**: A spec always describes the current/intended contract. Never include historical baggage ("in v1 this used to be...", "we refactored this because..."). Historical narratives belong in commit messages and changelogs.
+
+## Specifications as Wikis: The Agent-Friendly Knowledge Graph
+
+Agents operate with finite per-file read buffers (typically 40–50 KB) and strict context window budgets. Giant monolithic specifications cause truncation, attentional dispersion, and hallucinated gaps.
+
+Structure specifications as a **modular, chunk-friendly wiki** (the Karpathy wiki pattern):
+
+- **Atomic, Single-Topic Documents**: Keep specification files focused (~100–300 lines). Each file governs one component, wire protocol, or interface.
+- **DRY (Don't Repeat Yourself)**: Maintain a single source of truth for every schema, enum, or invariant. Never duplicate definitions across multiple files; cross-reference the canonical spec.
+- **Dense Cross-Linking**: Connect related documents using explicit relative markdown links (e.g. `[Session Protocol](../protocols/session.md)`). Dense links create an explorable knowledge graph that agents can traverse systematically.
+- **Root Indexes as Routing Tables**: Root index files should be lightweight directories of pointers, not consolidated copy-pastes of detail pages.
+
+## Spec Evolution: Early Design vs. Mature Specs
+
+Specifications are living contracts that mature as code is built and shipped.
+
+### 1. Early Specs (Design & Exploration)
+
+In the planning phase, specifications capture requirements, architectural invariants, and trade-offs:
+
+- **Problem Definition & Scope**: What problem is being solved and what is out of scope.
+- **Contract Drafts**: Proposed data structures, protocol frames, and API endpoints.
+- **Open Questions & Assumptions**: Explicit sections for unresolved design choices (`> **Decision Needed:** ...`) and external assumptions.
+
+### 2. Mature Specs (Living Ground Truth)
+
+When a component is implemented and ships, the specification graduates into an authoritative system contract by adding three standard sections:
+
+#### Implementation Status Markers
+
+A clear visual marker at the top of the document or per component:
+
+| Marker | Meaning                                                               |
+| ------ | --------------------------------------------------------------------- |
+| ✓      | **Implemented**: Working today and covered by automated tests         |
+| 🚧     | **In Progress**: Actively being implemented                           |
+| ☐      | **Planned**: Specified in roadmap; development not started            |
+| ⚠     | **Partial**: Functional with known limitations or experimental status |
+| ❌     | **Deprecated**: Phased out or superseded                              |
+
+#### `## Implementation` (Codebase Entry Points)
+
+Explicit pointers to primary source code entry points using relative links. This eliminates blind repository searching for agents:
+
+```markdown
+## Implementation
+
+The authentication service is implemented in [crates/ah-auth](crates/ah-auth):
+
+- Token verification and JWT validation: [validator.rs](crates/ah-auth/src/validator.rs)
+- Principal session storage: [session.rs](crates/ah-auth/src/session.rs)
+```
+
+#### `## Key Integration Tests`
+
+Pointers to the primary integration test suites that prove the specification's invariants hold:
+
+```markdown
+## Key Integration Tests
+
+- [test_token_refresh.rs](crates/ah-auth/tests/token_refresh.rs): Verifies token rotation, concurrent refresh deduplication, and clock-skew tolerance.
+- [test_session_eviction.rs](crates/ah-auth/tests/session_eviction.rs): Verifies LRU session cache eviction under memory pressure.
+```
+
+### Graduation of Planned Features
+
+New features often start in cross-cutting design documents (`Planned-Features/`). Once a feature is implemented and verified, its permanent behavior graduates into the owning component or protocol spec. The design document retains only what remains unbuilt.
+
+## Milestone Hygiene & Verification Discipline
+
+Milestone execution files (`.milestones.org`) track progress and coordinate execution:
+
+- **Namespace Milestone IDs**: Use unique, greppable IDs (e.g. `AUTH-M1`, `FS-M2`, `CLI-M0`, `SC13`, `BI2`) to prevent collisions across campaigns.
+- **Status Claims Ground Truth**: A milestone is marked complete only when deliverables exist in the tree and verification tests actively pass in CI.
+- **High-Assurance Verification**: Pair critical tests with mutation proofs (`falsifying_mutation`), anti-vacuity guards (`vacuity_guard`), and negative controls (`negative_control`).
+- **Nudge Towards Real Boundaries**: Prefer execution against real compilers and filesystems; declare `allowed_mocks` with clear rationale when strategic mocks are necessary.
+
+## Universal Structural Patterns for Agentic Specs
+
+Three structural patterns consistently deliver exceptional clarity and token efficiency across agentic workflows:
+
+### 1. Authoritative Glossary (`Glossary.md`)
+
+Every non-trivial specification suite must maintain an authoritative, alphabetical glossary.
+
+- **Why Agents Need It (Greppable Grounding)**: LLM agents frequently grep the repository when encountering unfamiliar domain concepts, acronyms, or protocol terms. A centralized glossary provides an unambiguous grounding anchor. Without it, agents guess meanings from partial context, leading to subtle semantic drift and hallucinated invariants.
+- **Content Rules**:
+  - **Single Term Per Heading**: `### Term Name` formatted for easy grep matching.
+  - **Precise Invariant Definition**: Explain what the term is, what it is *not*, and link to the canonical specification governing it.
+  - **Synonyms & Anti-Patterns**: Explicitly call out deprecated synonyms or prohibited terms (e.g. "*Do not confuse with Task Session*").
+- **Workflow Integration**: Subsystem review bundles (`ah bundle <subsystem>`) routinely include `Glossary.md` as part of the review primer so independent reviewers grade against consistent terminology.
+
+### 2. Repository Layout & Component Architecture Docs (`Repository-Layout.md` / `Architecture.md`)
+
+Maintain a single, comprehensive inventory of the codebase architecture and repository layout.
+
+- **Why Agents Need It (Instant Orientation)**: Autonomous agents burn large amounts of context and tool calls running directory traversals trying to understand where code lives. A repository layout document maps directory trees, crate/package taxonomies, prefix conventions (`ah-*`, `sandbox-*`), and process boundaries in one place.
+- **Content Rules**:
+  - **Directory Inventory**: Describe the single responsibility of each top-level directory and package.
+  - **Prefix Conventions**: State architectural layering rules governed by naming prefixes.
+  - **Entry Points**: Explicitly identify binary entry points versus reusable libraries.
+  - **Boundary Rules**: Document IPC, RPC, or process isolation boundaries between components.
+
+### 3. Greppable Milestone Identifiers
+
+Milestones must be assigned globally unique, greppable identifiers rather than generic numbers.
+
+- **Why Agents Need It (Traceable Discovery)**: Generic labels like `Milestone 1` match thousands of false positives across documentation and code comments. A distinct, greppable token (e.g. `AUTH-M1`, `IP-M3`, `SC13`, `BI2`) makes the entire lifecycle of a milestone traceable with a single ripgrep:
+  - Commit subjects: `feat(auth): implement session validation [AUTH-M1]`
+  - Code comments: `// Required by AUTH-M1 for token refresh`
+  - Verification tests: `test_auth_m1_token_rotation()`
+  - Git history: `git log --grep="AUTH-M1"`
+- **Rules**:
+  - Prefix with the subsystem, initiative, or campaign acronym.
+  - Keep IDs short, hyphenated, and alphanumeric.
+  - Never reuse milestone IDs across different milestone files.
+

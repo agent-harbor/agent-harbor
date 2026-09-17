@@ -7,10 +7,10 @@
 //! accessibility tree, act on an element, synthesize input — but the machinery
 //! behind them is per-platform:
 //!
-//! | Platform | Tree source | Input source |
-//! |----------|-------------|--------------|
-//! | Linux    | AT-SPI via the Appium WebDriver session | Appium actions |
-//! | macOS    | `AXUIElement` against the local login session | `CGEvent` |
+//! | Platform | Tree source | Element actions | Raw input |
+//! |----------|-------------|-----------------|-----------|
+//! | Linux    | AT-SPI via the Appium WebDriver session | Appium | Appium actions / virtual pointer |
+//! | macOS    | Appium **Mac2** WebDriver session | Mac2 | `CGEvent` |
 //!
 //! Routing through one module keeps the per-verb command code platform-free,
 //! so a change to the vocabulary or the session-resolution rules lands in a
@@ -18,15 +18,30 @@
 //!
 //! Mock sessions short-circuit ahead of both, so tests exercise the command
 //! surface without a desktop of any kind.
+//!
+//! # Why macOS reads go through Mac2 rather than `AXUIElement`
+//!
+//! Computer-Use M3.a pins Appium Mac2 (deliverable 1) and then asks for the
+//! read/write tools to be built on it. Both halves matter:
+//!
+//! * The tree comes back over the same WebDriver contract Linux uses, so
+//!   the `macos_appium` reader can emit the identical [`AccessibilityNode`] JSON
+//!   with no macOS-specific shape (deliverable 3).
+//! * The automation's liveness becomes an observable, recoverable property of
+//!   a server process instead of an in-process API that answers an empty tree
+//!   when something is wrong. That is what makes
+//!   `ah desktop session restart-appium` meaningful at all.
+//!
+//! [`super::macos_substrate`] keeps the jobs that have no WebDriver
+//! equivalent — `CGEvent` keyboard and pointer synthesis (the production input
+//! path, shared with Linux's own raw-input adapters), window enumeration for
+//! the GUI launchers, and the Accessibility-permission probe used by
+//! `ah desktop doctor`.
 
 use ah_domain_types::desktop_protocol::AccessibilityNode;
 use anyhow::Result;
 
 /// Resolve the accessibility tree for `app` (or the whole desktop).
-///
-/// `session`, `force_new` and `endpoint` are the Linux session-plumbing
-/// parameters; macOS drives the local login session and ignores them beyond
-/// honouring an explicit mock session.
 pub async fn fetch_tree(
     session: Option<&str>,
     force_new: bool,
@@ -42,13 +57,10 @@ pub async fn fetch_tree(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = (force_new, endpoint);
-        let app = app.map(str::to_string);
-        // The AX API is synchronous and blocking; keep it off the async runtime.
-        return tokio::task::spawn_blocking(move || {
-            super::macos_substrate::desktop_tree(app.as_deref(), max_depth)
-        })
-        .await?;
+        let mac2 = macos::open(session, force_new, endpoint, app).await?;
+        let tree = mac2.client().read_tree(mac2.id(), max_depth).await;
+        mac2.close().await;
+        return tree;
     }
 
     #[cfg(target_os = "linux")]
@@ -68,6 +80,11 @@ pub async fn fetch_tree(
 }
 
 /// Type text at the current keyboard focus.
+///
+/// Stays on `CGEvent` rather than WebDriver `sendKeys`: this is the production
+/// keyboard path, the one that delivers a real HID-level event to whatever owns
+/// focus, so an application's key-equivalent handling (menu shortcuts, field
+/// editors) sees exactly what a human would produce.
 pub async fn type_text(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -100,41 +117,43 @@ pub async fn press_key(combo: &str) -> Result<()> {
 }
 
 /// Perform an accessibility action on the element at `path`.
-pub async fn perform_action(path: &str, action: &str) -> Result<()> {
+pub async fn perform_action(
+    session: Option<&str>,
+    force_new: bool,
+    endpoint: &str,
+    app: Option<&str>,
+    path: &str,
+    action: &str,
+    value: Option<&str>,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let (path, action) = (path.to_string(), action.to_string());
-        return tokio::task::spawn_blocking(move || {
-            let element = super::macos_substrate::element_at_path(&path)?;
-            element.perform_action(&action)
-        })
-        .await?;
+        let mac2 = macos::open(session, force_new, endpoint, app).await?;
+        let outcome = async {
+            let element = mac2.client().element_at_path(mac2.id(), path).await?;
+            mac2.client().perform_action(mac2.id(), &element, action, value).await
+        }
+        .await;
+        mac2.close().await;
+        return outcome;
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (path, action);
+        let _ = (session, force_new, endpoint, app, path, action, value);
         anyhow::bail!("element actions are routed through the Appium session on this platform")
     }
 }
 
 /// Give keyboard focus to the element at `path`.
-pub async fn focus_element(path: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let path = path.to_string();
-        return tokio::task::spawn_blocking(move || {
-            let element = super::macos_substrate::element_at_path(&path)?;
-            element.set_focused()
-        })
-        .await?;
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = path;
-        anyhow::bail!("focus is routed through the Appium session on this platform")
-    }
+pub async fn focus_element(
+    session: Option<&str>,
+    force_new: bool,
+    endpoint: &str,
+    app: Option<&str>,
+    path: &str,
+) -> Result<()> {
+    perform_action(session, force_new, endpoint, app, path, "focus", None).await
 }
 
 /// Click at absolute screen coordinates.
@@ -193,4 +212,87 @@ pub async fn drag(from: (f64, f64), to: (f64, f64)) -> Result<()> {
 /// nested one.
 pub fn drives_local_session() -> bool {
     cfg!(target_os = "macos")
+}
+
+// ---------------------------------------------------------------------------
+// macOS: one Mac2 WebDriver session per command
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{Context, Result};
+
+    use super::super::macos_appium::Mac2Client;
+
+    /// A WebDriver session held open for the duration of one CLI command.
+    ///
+    /// Scoped per command rather than per desktop session, for the same reason
+    /// the Linux provider does it: Mac2 expires an idle session on its own
+    /// `newCommandTimeout`, so a cached id would be a liveness bug waiting to
+    /// happen. The expensive part — building and launching WebDriverAgentMac —
+    /// is paid once by the *server*, not once per WebDriver session, so a fresh
+    /// session costs a few hundred milliseconds.
+    pub(super) struct Mac2Session {
+        client: Mac2Client,
+        webdriver_session_id: String,
+    }
+
+    /// Resolve the desktop session, verify its Appium server is alive, and open
+    /// a Mac2 WebDriver session against `app`.
+    pub(super) async fn open(
+        session: Option<&str>,
+        force_new: bool,
+        endpoint: &str,
+        app: Option<&str>,
+    ) -> Result<Mac2Session> {
+        let target =
+            super::super::session::resolve_or_create_target_session(session, force_new, endpoint)
+                .await?;
+
+        let client = Mac2Client::new(target.endpoint());
+        // Deliberately does *not* start a server that is not running. A read
+        // has to fail when the Appium server has died, otherwise
+        // `ah desktop session restart-appium` would be unobservable — every
+        // command would quietly paper over the crash and the recovery contract
+        // would be untestable.
+        client.check_status().await.with_context(|| {
+            format!(
+                "no Appium server is answering at {} for desktop session {}. \
+                 Start or recover it with `ah desktop session restart-appium --session {}`.",
+                target.endpoint(),
+                target.entity.id,
+                target.entity.id,
+            )
+        })?;
+
+        let bundle_id = match app {
+            Some(app) => Some(super::super::macos_substrate::bundle_id_for_app(app)?),
+            None => None,
+        };
+        let webdriver_session_id = client.create_session(bundle_id.as_deref()).await?;
+
+        Ok(Mac2Session {
+            client,
+            webdriver_session_id,
+        })
+    }
+
+    impl Mac2Session {
+        pub(super) fn client(&self) -> &Mac2Client {
+            &self.client
+        }
+
+        pub(super) fn id(&self) -> &str {
+            &self.webdriver_session_id
+        }
+
+        /// Tear the WebDriver session down.
+        ///
+        /// Callers run their work first and close unconditionally, so a failed
+        /// command does not leak a session that Mac2 would then have to expire
+        /// on its own `newCommandTimeout`.
+        pub(super) async fn close(self) {
+            self.client.delete_session(&self.webdriver_session_id).await;
+        }
+    }
 }

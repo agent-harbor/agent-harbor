@@ -1712,6 +1712,7 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
     let org_id = "tenant-handshake";
     let minted = token_issuer
         .mint(BootstrapTokenScope {
+            owner_user_id: None,
             vm_id: vm_id.to_string(),
             org_id: org_id.to_string(),
             team_id: None,

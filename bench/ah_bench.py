@@ -295,6 +295,24 @@ def find_binary(name: str, override: str | None = None) -> Path | None:
         p = Path(override)
         if p.exists():
             return p
+        if not p.is_absolute():
+            repo_candidate = REPO_ROOT / p
+            if repo_candidate.exists():
+                return repo_candidate
+            if IS_WINDOWS and not repo_candidate.suffix:
+                repo_exe = repo_candidate.with_suffix(".exe")
+                if repo_exe.exists():
+                    return repo_exe
+            if os.environ.get("CARGO_TARGET_DIR"):
+                parts = p.parts
+                if parts and parts[0] == "target":
+                    target_candidate = TARGET_DIR.joinpath(*parts[1:])
+                    if target_candidate.exists():
+                        return target_candidate
+                    if IS_WINDOWS and not target_candidate.suffix:
+                        target_exe = target_candidate.with_suffix(".exe")
+                        if target_exe.exists():
+                            return target_exe
         raise FileNotFoundError(f"Specified binary not found: {override}")
 
     exe_suffix = ".exe" if IS_WINDOWS else ""

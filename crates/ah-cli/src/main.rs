@@ -615,7 +615,7 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Server(args)) => args.run().await,
         Some(Commands::Executor(args)) => args.run().await,
-        Some(Commands::Enroll(args)) => args.run().await,
+        Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,
         Some(Commands::EditorMux(args)) => args.run().await,
         Some(Commands::Gc(args)) => args.run().await,

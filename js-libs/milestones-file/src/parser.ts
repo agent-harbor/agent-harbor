@@ -998,6 +998,10 @@ function createVerificationEntry(
   description: string,
   status: VerificationStatus,
   file: string | undefined,
+  vacuityGuard?: string,
+  negativeControl?: string,
+  falsifyingMutation?: string,
+  allowedMocks?: string,
 ): VerificationEntry {
   const entry: VerificationEntry = {
     testName,
@@ -1006,6 +1010,18 @@ function createVerificationEntry(
   };
   if (file !== undefined) {
     entry.file = file;
+  }
+  if (vacuityGuard !== undefined) {
+    entry.vacuityGuard = vacuityGuard;
+  }
+  if (negativeControl !== undefined) {
+    entry.negativeControl = negativeControl;
+  }
+  if (falsifyingMutation !== undefined) {
+    entry.falsifyingMutation = falsifyingMutation;
+  }
+  if (allowedMocks !== undefined) {
+    entry.allowedMocks = allowedMocks;
   }
   return entry;
 }
@@ -1043,6 +1059,10 @@ function parseVerificationEntry(text: string): VerificationEntry | null {
   let description: string | undefined;
   let status: VerificationStatus | undefined;
   let file: string | undefined;
+  let vacuityGuard: string | undefined;
+  let negativeControl: string | undefined;
+  let falsifyingMutation: string | undefined;
+  let allowedMocks: string | undefined;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -1069,13 +1089,38 @@ function parseVerificationEntry(text: string): VerificationEntry | null {
         case 'file':
           file = value?.trim();
           break;
+        case 'vacuity_guard':
+        case 'anti_vacuity':
+          vacuityGuard = value?.trim();
+          break;
+        case 'negative_control':
+        case 'control_arm':
+          negativeControl = value?.trim();
+          break;
+        case 'falsifying_mutation':
+        case 'mutation':
+        case 'falsifier':
+          falsifyingMutation = value?.trim();
+          break;
+        case 'allowed_mocks':
+          allowedMocks = value?.trim();
+          break;
       }
     }
   }
 
   if (!testName) return null;
 
-  return createVerificationEntry(testName, description ?? '', status ?? 'pending', file);
+  return createVerificationEntry(
+    testName,
+    description ?? '',
+    status ?? 'pending',
+    file,
+    vacuityGuard,
+    negativeControl,
+    falsifyingMutation,
+    allowedMocks,
+  );
 }
 
 /**

@@ -17,7 +17,17 @@ cp -L result-rpm-agent-harbor-fs-nix/* dist/ 2>/dev/null || true
 cp -L result-deb-nix/* dist/ 2>/dev/null || true
 cp -L result-rpm-nix/* dist/ 2>/dev/null || true
 # AppImage (Nix bundler only — no lightweight variant)
-cp -L result-appimage/* dist/ 2>/dev/null || true
+for appimage_src in result-appimage-nix result-appimage; do
+  if [[ -d "${appimage_src}" ]]; then
+    cp -L "${appimage_src}"/* dist/ 2>/dev/null || true
+  elif [[ -e "${appimage_src}" ]]; then
+    base=$(basename "$(readlink -f "${appimage_src}" 2>/dev/null || echo "${appimage_src}")")
+    case "${base}" in
+    *.AppImage | *.appimage) cp -L "${appimage_src}" "dist/${base}" 2>/dev/null || true ;;
+    *) cp -L "${appimage_src}" dist/agent-harbor.AppImage 2>/dev/null || true ;;
+    esac
+  fi
+done
 
 echo "dist/ contents:"
 ls -la dist/

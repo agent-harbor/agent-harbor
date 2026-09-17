@@ -28,6 +28,9 @@ chrono = { version = "0.4", features = ["serde"] }
 # DashMap gives lock-free increment/decrement and concurrent reads.
 dashmap = { workspace = true }
 fs2 = { workspace = true }
+# Fleet Connect M1: renders the policy-decision actor pseudonym and the
+# per-row event hash as hex.
+hex = { workspace = true }
 # M8.f: RequiredFeature.version_req needs semver for the matcher's
 # version-range checks. Re-uses the same dep ah-domain-types pulls in.
 semver = { version = "1", features = ["serde"] }

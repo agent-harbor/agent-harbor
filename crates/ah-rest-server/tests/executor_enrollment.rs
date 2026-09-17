@@ -114,6 +114,7 @@ async fn wait_for_health(base: &str) {
 
 fn scope(vm: &str, tenant: &str) -> BootstrapTokenScope {
     BootstrapTokenScope {
+        owner_user_id: None,
         vm_id: vm.to_string(),
         org_id: tenant.to_string(),
         team_id: None,

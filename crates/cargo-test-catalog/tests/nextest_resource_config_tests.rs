@@ -8,11 +8,12 @@
 //! scheduling pressure: otherwise-correct PTY, editor, and rendered-TUI tests
 //! ran concurrently until host capacity was exhausted or watchdogs expired.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 
 // Only the Unix cleanup-script probes below sleep, so the import is gated the
 // same way its uses are — otherwise it is dead on Windows and trips
@@ -2085,37 +2086,28 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
             actual, expected,
             "profile.{profile} shared authority selector must be the exact reviewed binary/test allowlist; {context}"
         );
+        // ONE resolution covers every mutation target for this profile; see
+        // `pgcrypto_resolution_metadata` for why this is a single call rather
+        // than one per target.
+        let resolution = pgcrypto_authority_resolution(&root, profile, filter);
+        let resolution_context = test_log_context(&resolution.log);
+        assert!(
+            resolution.success,
+            "cargo nextest show-config must resolve profile.{profile}; {resolution_context}"
+        );
+        assert!(
+            resolution.stdout.contains(&format!(
+                "group: {SHARED_PGCRYPTO_AUTHORITY_GROUP} (max threads = 1)"
+            )),
+            "profile.{profile} did not resolve to the singleton authority group; {resolution_context}"
+        );
+        assert!(
+            resolution.stdout.contains(&format!("override for {profile} profile")),
+            "profile.{profile} did not resolve from that profile's authority override; {resolution_context}"
+        );
         for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
-            let output_result =
-                run_pgcrypto_nextest_group_resolution(&root, profile, target, filter);
-            let resolution_log =
-                write_pgcrypto_nextest_resolution_log(&root, profile, target, &output_result);
-            let resolution_context = test_log_context(&resolution_log);
-            let output = output_result.unwrap_or_else(|error| {
-                panic_with_log(
-                    &format!(
-                        "failed to execute cargo nextest show-config for profile {profile} and target {target:?}: {error}"
-                    ),
-                    &resolution_log,
-                )
-            });
             assert!(
-                output.status.success(),
-                "cargo nextest show-config must resolve profile.{profile} target {target:?}; {resolution_context}"
-            );
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                stdout.contains(&format!(
-                    "group: {SHARED_PGCRYPTO_AUTHORITY_GROUP} (max threads = 1)"
-                )),
-                "profile.{profile} target {target:?} did not resolve to the singleton authority group; {resolution_context}"
-            );
-            assert!(
-                stdout.contains(&format!("override for {profile} profile")),
-                "profile.{profile} target {target:?} did not resolve from that profile's authority override; {resolution_context}"
-            );
-            assert!(
-                stdout.contains(&format!("      {}:", target.nextest_target)),
+                resolution.stdout.contains(&format!("      {}:", target.nextest_target)),
                 "profile.{profile} authority output did not enumerate target {target:?}; {resolution_context}"
             );
         }
@@ -8115,13 +8107,14 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
             // this test's 2026-09-14 timeout. Measured on Windows: 42.4s fully
             // warm and undisturbed, versus 407s-457s when another build had
             // recently touched the shared target directory, versus >600s (the
-            // wall) inside a full `just test-rust`. The dominant cost is the 14
-            // nested `cargo nextest show-config` calls, each of which spawns a
+            // wall) inside a full `just test-rust`. The dominant cost was the 14
+            // nested `cargo nextest show-config` calls, each of which spawned a
             // real `cargo test --no-run` for a heavy integration target (the
-            // process tree confirms it), so the walk sits far inside that
-            // variance. See `run_pgcrypto_nextest_group_resolution` below: the
-            // real fix is to generate `--cargo-metadata` / `--binaries-metadata`
-            // once and pass them to all 14 calls, which `show-config` supports.
+            // process tree confirmed it), so the walk sat far inside that
+            // variance. That cost is now gone: `pgcrypto_resolution_metadata`
+            // generates `--cargo-metadata` / `--binaries-metadata` once and the
+            // per-profile resolutions replay them, so exactly one cargo build
+            // invocation remains.
             if !mutation_markers.iter().any(|marker| source.contains(marker)) {
                 return None;
             }
@@ -8182,42 +8175,253 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
     discovered
 }
 
-fn run_pgcrypto_nextest_group_resolution(
+/// The cargo/binaries metadata the shared-authority resolutions are replayed
+/// against, produced once per test process.
+struct PgcryptoResolutionMetadata {
+    cargo_metadata: PathBuf,
+    binaries_metadata: PathBuf,
+}
+
+/// One `cargo nextest show-config test-groups` resolution, memoized per profile.
+struct PgcryptoAuthorityResolution {
+    stdout: String,
+    success: bool,
+    log: PathBuf,
+}
+
+/// The cargo target selection that covers EVERY root mutation target at once.
+///
+/// Derived from [`ROOT_PGCRYPTO_MUTATION_TARGETS`] rather than written out, so a
+/// target added to that catalog is automatically part of the single build below
+/// instead of silently missing from the resolution.
+fn union_pgcrypto_cargo_args() -> Vec<&'static str> {
+    let mut args: Vec<&'static str> = Vec::new();
+    let mut packages: BTreeSet<&'static str> = BTreeSet::new();
+    for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+        if packages.insert(target.package) {
+            args.push("-p");
+            args.push(target.package);
+        }
+    }
+    // `--lib` / `--test NAME` are workspace-global in cargo, so they are emitted
+    // once each across all selected packages. Deduplicating keeps a repeated
+    // `--lib` (two unit-test targets in different packages) from being passed
+    // twice, which cargo rejects.
+    let mut emitted: Vec<&'static [&'static str]> = Vec::new();
+    for target in ROOT_PGCRYPTO_MUTATION_TARGETS {
+        if emitted.contains(&target.cargo_target_args) {
+            continue;
+        }
+        emitted.push(target.cargo_target_args);
+        args.extend_from_slice(target.cargo_target_args);
+    }
+    args
+}
+
+/// Write a memoized metadata document next to this test's evidence logs.
+fn write_resolution_metadata(root: &Path, name: &str, body: &[u8]) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", dir.display()));
+    let path = dir.join(format!("{name}-{}.json", std::process::id()));
+    fs::write(&path, body)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", path.display()));
+    path
+}
+
+/// Produce — ONCE per test process — the cargo metadata and the test-binary
+/// metadata that every shared-authority resolution below is replayed against.
+///
+/// This is the fix for the 2026-09-14 timeout on
+/// `e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group`.
+/// The test used to issue one `cargo nextest show-config` per mutation target per
+/// profile — 14 calls, each of which re-ran `cargo test --no-run` for a heavy
+/// integration target, re-parsed the 1,250-line nextest config, and queued for
+/// cargo's package-cache lock behind whatever else the suite was building. That
+/// put the test at 733s against a 600s `nested-cargo` budget: it passed alone and
+/// was killed under load.
+///
+/// `show-config` resolves a group from `.config/nextest.toml` plus the LIST of
+/// test binaries; it does not need to rebuild them per call. nextest's documented
+/// reuse-build inputs (`--cargo-metadata` / `--binaries-metadata`, see
+/// <https://nexte.st/docs/ci-features/archiving/>) let that list be produced once
+/// and replayed, so the cargo work collapses from 14 build invocations to one and
+/// the per-profile resolutions become pure config evaluation. Raising the budget
+/// was the alternative; it would have left the cost — and the lock contention the
+/// rest of the suite feels — exactly where it was.
+fn pgcrypto_resolution_metadata(root: &Path) -> &'static PgcryptoResolutionMetadata {
+    static METADATA: OnceLock<PgcryptoResolutionMetadata> = OnceLock::new();
+    METADATA.get_or_init(|| {
+        let manifest = root.join("Cargo.toml");
+
+        // `cargo metadata` performs no build; `--offline` keeps it from probing
+        // the network for a registry it does not need.
+        let metadata_output = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to execute cargo metadata: {error}"));
+        if !metadata_output.status.success() {
+            let log = write_resource_config_log(
+                root,
+                "shared-pgcrypto-authority-cargo-metadata",
+                metadata_output.stderr.clone(),
+            );
+            panic_with_log(
+                &format!(
+                    "cargo metadata must succeed for the shared authority resolution; status={}",
+                    metadata_output.status
+                ),
+                &log,
+            );
+        }
+        let cargo_metadata = write_resolution_metadata(
+            root,
+            "shared-pgcrypto-authority-cargo-metadata",
+            &metadata_output.stdout,
+        );
+
+        // The ONE build in this test: every mutation target's binary, listed in a
+        // single cargo invocation, so the package-cache lock is taken once.
+        // Deliberately NO `CARGO_INCREMENTAL` override: changing it changes the
+        // rustc fingerprint, so a value that differs from the ambient build would
+        // force a full recompile of these targets instead of reusing the
+        // artifacts the surrounding suite has already produced — the opposite of
+        // what this memoization is for.
+        let list_output = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "nextest",
+                "list",
+                "--list-type",
+                "binaries-only",
+                "--message-format",
+                "json",
+                "--cargo-quiet",
+                "--offline",
+                "--cargo-metadata",
+            ])
+            // No `--manifest-path`: nextest rejects it alongside
+            // `--cargo-metadata`, and the command already runs in the workspace
+            // root, so the manifest resolves from the working directory.
+            .arg(&cargo_metadata)
+            .args(union_pgcrypto_cargo_args())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("failed to execute cargo nextest list for the shared authority: {error}")
+            });
+        if !list_output.status.success() {
+            let mut evidence = format!(
+                "args={:?}\nstatus={}\n--- stderr ---\n",
+                union_pgcrypto_cargo_args(),
+                list_output.status
+            )
+            .into_bytes();
+            evidence.extend_from_slice(&list_output.stderr);
+            let log = write_resource_config_log(
+                root,
+                "shared-pgcrypto-authority-binaries-metadata",
+                evidence,
+            );
+            panic_with_log(
+                "cargo nextest list must enumerate every shared-authority mutation target",
+                &log,
+            );
+        }
+        let binaries_metadata = write_resolution_metadata(
+            root,
+            "shared-pgcrypto-authority-binaries-metadata",
+            &list_output.stdout,
+        );
+
+        PgcryptoResolutionMetadata {
+            cargo_metadata,
+            binaries_metadata,
+        }
+    })
+}
+
+/// Resolve the shared-authority group for one profile, memoized.
+///
+/// One call now covers every mutation target: the binaries metadata already names
+/// all of them, so `show-config` enumerates the whole allowlist in a single
+/// output and each target is asserted against it. The resolution is cached by
+/// profile because the answer depends only on `(profile, selector)` — the config
+/// is identical across the targets that used to each ask for it separately.
+fn pgcrypto_authority_resolution(
     root: &Path,
     profile: &str,
-    target: &PgcryptoMutationTarget,
     selector: &str,
-) -> io::Result<Output> {
-    let mut command = Command::new("cargo");
-    command
+) -> &'static PgcryptoAuthorityResolution {
+    static RESOLUTIONS: OnceLock<Mutex<BTreeMap<String, &'static PgcryptoAuthorityResolution>>> =
+        OnceLock::new();
+    let cache = RESOLUTIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = format!("{profile}\u{1f}{selector}");
+    if let Some(cached) = cache.lock().expect("authority resolution cache").get(&key).copied() {
+        return cached;
+    }
+
+    let metadata = pgcrypto_resolution_metadata(root);
+    // No cargo options at all — not even `--cargo-quiet` or `--offline`, which
+    // nextest REJECTS alongside `--binaries-metadata`, because with both metadata
+    // documents supplied it runs no cargo command to configure. That rejection is
+    // the contract confirming the build has been elided.
+    let output = Command::new("cargo")
         .current_dir(root)
         .args([
             "nextest",
             "show-config",
             "test-groups",
-            "--cargo-quiet",
             "--no-pager",
-            "--offline",
             "--groups",
             SHARED_PGCRYPTO_AUTHORITY_GROUP,
-            "--manifest-path",
+            "--cargo-metadata",
         ])
-        .arg(root.join("Cargo.toml"))
-        .args(["-P", profile, "-p", target.package])
-        .args(target.cargo_target_args)
-        .args(["-E", selector]);
-    command.output()
+        .arg(&metadata.cargo_metadata)
+        .arg("--binaries-metadata")
+        .arg(&metadata.binaries_metadata)
+        .args(["-P", profile, "-E", selector])
+        .output();
+
+    let log = write_pgcrypto_nextest_resolution_log(root, profile, &output);
+    let resolution = match output {
+        Ok(output) => PgcryptoAuthorityResolution {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            success: output.status.success(),
+            log,
+        },
+        Err(error) => panic_with_log(
+            &format!("failed to execute cargo nextest show-config for profile {profile}: {error}"),
+            &log,
+        ),
+    };
+    // Leaked deliberately: the resolution lives for the rest of the process and
+    // handing out `&'static` keeps the call sites free of clones. A test process
+    // resolves at most one entry per profile.
+    let resolution: &'static PgcryptoAuthorityResolution = Box::leak(Box::new(resolution));
+    cache.lock().expect("authority resolution cache").insert(key, resolution);
+    resolution
 }
 
 fn write_pgcrypto_nextest_resolution_log(
     root: &Path,
     profile: &str,
-    target: &PgcryptoMutationTarget,
     output: &io::Result<Output>,
 ) -> PathBuf {
     let mut evidence = format!(
-        "profile={profile}\npackage={}\ntarget_args={:?}\nnextest_target={}\n",
-        target.package, target.cargo_target_args, target.nextest_target
+        "profile={profile}\nmutation_targets={:?}\ncargo_args={:?}\n",
+        ROOT_PGCRYPTO_MUTATION_TARGETS
+            .iter()
+            .map(|target| target.nextest_target)
+            .collect::<Vec<_>>(),
+        union_pgcrypto_cargo_args(),
     )
     .into_bytes();
     match output {
@@ -8235,10 +8439,7 @@ fn write_pgcrypto_nextest_resolution_log(
     }
     write_resource_config_log(
         root,
-        &format!(
-            "shared-pgcrypto-authority-{profile}-{}",
-            target.nextest_target.replace("::", "-")
-        ),
+        &format!("shared-pgcrypto-authority-{profile}"),
         evidence,
     )
 }

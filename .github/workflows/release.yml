@@ -1319,36 +1319,38 @@ jobs:
           Write-Host "Free disk space after cleanup:"
           Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
 
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install required Visual Studio components
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-devenv\install-vs-components.ps1
-
-      - name: Bootstrap Windows DIY environment
-        run: |
-          $diyRoot = Join-Path $env:LOCALAPPDATA "agent-harbor\windows-diy"
-          $env:WINDOWS_DIY_INSTALL_ROOT = $diyRoot
-          "WINDOWS_DIY_INSTALL_ROOT=$diyRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1 -InstallRoot $diyRoot
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              $target = $_.FullName
+              $junctionPath = Join-Path $parentWs $siblingName
+              if (-not (Test-Path -LiteralPath $junctionPath)) {
+                Write-Host "Creating junction: $junctionPath -> $target"
+                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+          }
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
+        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
 
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
@@ -1380,8 +1382,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "bash scripts/sign-windows-local.sh"
+        run: dev-exec bash -euo pipefail -c 'bash scripts/sign-windows-local.sh'
 
       - name: Collect Windows artifacts
         run: |
@@ -1436,9 +1437,9 @@ jobs:
           # against the exact `ah` that ships in the cli/portable artifacts.
           # If verify-{deb,rpm}-install.sh is ever pointed at an ah-bearing
           # package, it now strictly fails on a missing embed.
-          DEB_FILE=$(find dist/ -name 'agent-harbor-fs-*.deb' -type f | sort | head -1)
-          RPM_FILE=$(find dist/ -name 'agent-harbor-fs-*.rpm' -type f | sort | head -1)
-          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | sort | head -1)
+          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -type f | sort | head -1)
+          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -type f | sort | head -1)
+          APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
@@ -1449,16 +1450,26 @@ jobs:
           echo "  RPM: ${RPM_FILE:-not found}"
           echo "  AppImage: ${APPIMAGE_FILE:-not found}"
 
+          if [[ -z "${DEB_FILE}" ]]; then
+            echo "Error: agent-harbor-fs .deb package not found in dist/" >&2
+            exit 1
+          fi
+          if [[ -z "${RPM_FILE}" ]]; then
+            echo "Error: agent-harbor-fs .rpm package not found in dist/" >&2
+            exit 1
+          fi
+          if [[ -z "${APPIMAGE_FILE}" ]]; then
+            echo "Error: AppImage not found in dist/" >&2
+            exit 1
+          fi
+
       - name: Verify .deb package (Ubuntu 24.04)
-        if: steps.find-packages.outputs.deb_file != ''
         run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
 
       - name: Verify .rpm package (Fedora 40)
-        if: steps.find-packages.outputs.rpm_file != ''
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
 
       - name: Verify AppImage (Ubuntu 24.04)
-        if: steps.find-packages.outputs.appimage_file != ''
         run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------

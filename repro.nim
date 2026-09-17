@@ -41,11 +41,12 @@
 ##   | just     | 1.51.0     | ``JUST_VERSION=1.46.0`` (catalog ahead) |
 ##   | node     | 20.18.0    | ``DIY_NODE_VERSION`` (catalog behind) |
 ##
-## The remaining floor — ``clippy``, ``cargo-nextest``, the MSVC link half,
-## ``yarn``, ``uv`` at the pinned version, the lint tier, PostgreSQL, WinFsp,
-## and the ten coding-agent CLIs — is M1 through M7 of the campaign. Until
-## those land this file does NOT claim to build the repo; ``env.ps1`` and the
-## flake remain the supported paths and are untouched.
+## That floor has since grown to the whole toolchain: the Rust tier, the
+## Node stack, the contributor gate, the native toolchain, the servers the
+## suites run against, and all ten coding agents. ``env.ps1`` and its
+## provisioning scripts are DELETED; this file and the package catalogs are
+## what provision a Windows checkout now. The nix flake remains the
+## supported path on Linux and macOS and is untouched.
 ##
 ## **No ``build:`` block yet, deliberately.** Agent Harbor's build is a
 ## Cargo workspace plus a yarn PnP tree plus an Electron packaging step, all
@@ -100,6 +101,9 @@ import repro_dsl_stdlib/packages/piper
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
 import repro_dsl_stdlib/packages/wix
+import repro_dsl_stdlib/packages/tmux
+import repro_dsl_stdlib/packages/msys2_libevent
+import repro_dsl_stdlib/packages/msys2_ncurses
 
 # The coding-agent interfaces and their realizations live in a separate
 # federated catalog, `reprobuild-llm-agent-packages`, checked out as a
@@ -122,7 +126,11 @@ import "../reprobuild-llm-agent-packages/packages/interfaces/opencode/repro" as 
 import "../reprobuild-llm-agent-packages/packages/vendor/claude-code/repro" as claudeCodeVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/codex/repro" as codexVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/goose/repro" as gooseVendor
+import "../reprobuild-llm-agent-packages/packages/interfaces/copilot/repro" as copilotInterface
+import "../reprobuild-llm-agent-packages/packages/interfaces/codex-acp/repro" as codexAcpInterface
 import "../reprobuild-llm-agent-packages/packages/vendor/opencode/repro" as opencodeVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/copilot/repro" as copilotVendor
+import "../reprobuild-llm-agent-packages/packages/vendor/codex-acp/repro" as codexAcpVendor
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -184,7 +192,7 @@ package agentHarbor:
     ## The native toolchain beside MSVC. ``clang`` brings the whole LLVM
     ## bin dir, which several build scripts reach into for ``llvm-ar`` and
     ## friends; ``mingw-gcc`` is the GNU ABI some sources need and goes
-    ## FIRST on PATH, as it does under env.ps1.
+    ## FIRST on PATH, as it did under the retired env.ps1.
     "clang >=21"
     "mingw-gcc"
     "ninja >=1.13"
@@ -205,7 +213,8 @@ package agentHarbor:
     "piper"
 
     ## The remaining two contributor-gate hooks. ``nixpkgs-fmt-rnix`` is
-    ## deliberately NOT here: env.ps1 cargo-installs it, but nothing in the
+    ## deliberately NOT here: the retired env.ps1 cargo-installed it, but
+    ## nothing in the
     ## repository runs it — the Windows hook config has no nix formatting
     ## hook at all and the root one uses ``nixfmt``, which short-circuits on
     ## Windows. It is a residual of the old system rather than a capability
@@ -217,6 +226,14 @@ package agentHarbor:
     ## byte-identical artifact it would otherwise download at build time.
     "wix"
 
+    ## tmux, and the two MSYS2 runtime packages it links. Windows has no
+    ## native tmux, so all three come from MSYS2 and all three have to be on
+    ## PATH for the ah-mux tmux backend's suite to exercise a real
+    ## multiplexer instead of skipping.
+    "tmux >=3.6"
+    "msys2-libevent"
+    "msys2-ncurses"
+
     ## The coding agents this project drives. env.ps1 hard-fails when any of
     ## its shims is missing, because the acp-client-runs-scenario and
     ## launcher-commands suites exec them by name.
@@ -224,6 +241,15 @@ package agentHarbor:
     "codex >=0.154"
     "goose >=1.50"
     "opencode >=1.18"
+    "copilot >=1.0"
+
+    ## The ACP adapter the acp-client-runs-scenario suite drives. Its
+    ## sibling ``claude-code-acp`` is not here: it is published only to npm,
+    ## and an npm package needs its dependency closure — a provisioning
+    ## channel the catalog does not have yet. Same for ``gemini-cli``,
+    ## ``qwen-code`` and ``amp``, which publish no Windows release binary at
+    ## the versions this repo pins.
+    "codex-acp >=0.14"
 
   devEnv:
     ## ---------------------------------------------------------------
@@ -332,6 +358,116 @@ package agentHarbor:
         "Materialize the hash-locked Python tool environment (one-time)")
 
     ## ---------------------------------------------------------------
+    ## The npm-distributed coding agents.
+    ## ---------------------------------------------------------------
+    ##
+    ## Four agents have no packaged realization: gemini-cli, qwen-code,
+    ## claude-code-acp and amp publish no standalone binary for Windows at
+    ## the versions this repository pins, so npm is their only channel — and
+    ## an npm package is not one artifact, it is a package plus a dependency
+    ## closure. The catalog has no provisioning channel for that shape.
+    ##
+    ## What IS reproducible about an npm install is its lockfile, so that is
+    ## what this uses: `scripts/agent-tools/` carries a pinned package.json
+    ## and a committed package-lock.json, and `npm ci` installs exactly the
+    ## closure the lock names. That is the same guarantee the DIY
+    ## environment got from its generated package.json, with the lock
+    ## committed and reviewable instead of synthesised at install time.
+    ##
+    ## `--ignore-scripts` on purpose: a postinstall is arbitrary code from
+    ## the network, and the one agent that depends on one (amp, whose
+    ## published bin is an error stub until its postinstall drops a native
+    ## binary) is handled by naming the platform package's executable
+    ## directly rather than by letting scripts run.
+    let agentToolsBin =
+      projectRoot / ".repro" / "agent-tools" / "node_modules" / ".bin"
+    if dirExists(agentToolsBin):
+      prependPath "PATH", agentToolsBin
+      # amp's published bin is a loader stub; its real executable ships in a
+      # per-platform package that a postinstall would normally place.
+      let ampNative = projectRoot / ".repro" / "agent-tools" / "node_modules" /
+        "@ampcode" / "cli-win32-x64"
+      if dirExists(ampNative):
+        prependPath "PATH", ampNative
+    else:
+      diagnostic(
+        "the npm-distributed agents (gemini, qwen, claude-code-acp, amp) " &
+        "are not installed, so suites that exec them will fail rather than " &
+        "skip. Run `repro run setup-agent-tools` once. They are not " &
+        "packages because none of them publishes a standalone Windows " &
+        "binary at the pinned version.",
+        dedsInfo)
+
+    ## `npm ci` insists the lockfile sit beside the tree it installs into,
+    ## so the pinned pair is copied next to the install root rather than
+    ## installed from `scripts/agent-tools/` directly — which also keeps the
+    ## generated `node_modules` out of the source tree.
+    task("setup-agent-tools",
+      "mkdir -p .repro/agent-tools && " &
+      "cp scripts/agent-tools/package.json " &
+      "scripts/agent-tools/package-lock.json .repro/agent-tools/ && " &
+      "cd .repro/agent-tools && " &
+      "npm ci --ignore-scripts --no-audit --no-fund",
+      description =
+        "Install the npm-distributed coding agents from their lockfile")
+
+    ## ---------------------------------------------------------------
+    ## Dendrite — the Matrix-channel test fixture.
+    ## ---------------------------------------------------------------
+    ##
+    ## element-hq publishes no Windows release binaries, so there is no
+    ## artifact to pin and dendrite has to be BUILT. Three programs, all of
+    ## which ``crates/ah-rest-server/tests/matrix_fixtures/mod.rs`` calls:
+    ## the server, ``generate-keys`` and ``generate-config``. If any is
+    ## absent the matrix_m* tests panic rather than skip.
+    ##
+    ## Built by a task for the same reason the Python tools are: it is a
+    ## one-time, network-touching step whose result is reused, and a dev env
+    ## must not do that at every shell. The environment this replaces builds
+    ## it the same way, from ``windows-diy-sync.ps1``.
+    ##
+    ## CGO is required — dendrite vendors a sqlite driver that pulls in
+    ## ``runtime/cgo`` — and the compiler has to be the MinGW gcc this
+    ## environment provisions rather than MSVC. Go's cgo driver passes
+    ## gcc-style flags, and ``cl.exe`` rejects ``-Werror`` with
+    ## ``Command line error D8021``, aborting before the link. CC is set to
+    ## the MSVC driver further down for the Rust side, so the task pins its
+    ## own CC rather than inheriting it.
+    let dendriteBin = projectRoot / ".repro" / "dendrite" / "bin"
+    if dirExists(dendriteBin):
+      prependPath "PATH", dendriteBin
+    else:
+      diagnostic(
+        "dendrite is not built, so the Matrix-channel fixtures will fail " &
+        "rather than skip. Run `repro run setup-dendrite` once. Upstream " &
+        "publishes no Windows binaries, which is why this is a build and " &
+        "not a pinned package.",
+        dedsInfo)
+
+    ## One spelling for every platform. Dev-env tasks run under bash, which
+    ## is what makes a single POSIX form correct here rather than a
+    ## per-shell pair.
+    ##
+    ## CC is pinned to gcc for this command alone. The Rust side needs CC to
+    ## be the MSVC driver, and go's cgo passes gcc-style flags that cl.exe
+    ## rejects (``Command line error D8021: invalid numeric argument``),
+    ## aborting before the link - so the two cannot share one value and the
+    ## task overrides it rather than inheriting.
+    const DendriteVersion = "0.15.2"
+    const DendriteCmds = [
+      "github.com/element-hq/dendrite/cmd/dendrite",
+      "github.com/element-hq/dendrite/cmd/generate-keys",
+      "github.com/element-hq/dendrite/cmd/generate-config"]
+    var dendriteModules = ""
+    for cmdPath in DendriteCmds:
+      dendriteModules.add(" " & cmdPath & "@v" & DendriteVersion)
+    task("setup-dendrite",
+      "CC=gcc GOBIN=$PWD/.repro/dendrite/bin " &
+      "go install -buildvcs=false" & dendriteModules,
+      description =
+        "Build the dendrite Matrix-channel test fixture (one-time)")
+
+    ## ---------------------------------------------------------------
     ## WinFsp — located, for the same reason MSVC is.
     ## ---------------------------------------------------------------
     ##
@@ -420,7 +556,7 @@ package agentHarbor:
       proc pinnedVersion(pins, key: string): string =
         ## The value of ``key`` in a ``KEY=VALUE`` pin file, or "" when the
         ## key is absent. Comment and blank lines are skipped, matching the
-        ## reader in ``scripts/windows-devenv/msvc-env.ps1``.
+        ## reader the retired ``msvc-env.ps1`` used.
         for rawLine in pins.splitLines():
           let line = rawLine.strip()
           if line.len == 0 or line.startsWith("#"):
@@ -449,7 +585,8 @@ package agentHarbor:
 
         # Visual Studio's install root is not discoverable from a registry
         # value that survives side-by-side installs, which is why Microsoft
-        # ships `vswhere.exe` — and why `msvc-env.ps1` shells out to it. A
+        # ships `vswhere.exe` — and why the retired `msvc-env.ps1` shelled
+        # out to it. A
         # dev-env provider deliberately does NOT spawn a process to find out
         # about its own environment: that is ambient execution, it is
         # unmonitored, and it would make every activation pay for it. The

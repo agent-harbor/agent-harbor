@@ -33,6 +33,9 @@ concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  AH_TEST_MIN_FREE_DISK_GB: "5"
+
 jobs:
   bench:
     name: Agent Harbor E2E Benchmarks
@@ -94,6 +97,8 @@ jobs:
       - name: Store benchmark results
         # Only track on main where gh-pages branch exists for benchmark storage
         if: github.ref == 'refs/heads/dev'
+        env:
+          PREK_ALLOW_NO_CONFIG: '1'
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Agent Harbor Performance'

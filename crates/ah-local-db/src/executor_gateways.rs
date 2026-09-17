@@ -664,6 +664,7 @@ mod tests {
                 serial_hex: "01".to_string(),
                 tenant: "tenant-a".to_string(),
                 team_id: None,
+                owner_user_id: None,
                 project: None,
                 vm_id: "exec-a".to_string(),
                 spiffe_id: "spiffe://example/ah/executor/exec-a".to_string(),

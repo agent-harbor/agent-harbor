@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 is landed: `ah-device-id` derives the stable device identity and `EnrollmentEntry.source` carries provenance. Next is M1 — the `executor.self_enroll` verb and the `POST /api/v1/executors/self-enroll` endpoint that mints a daemon-owned bootstrap token keyed by that `device_id`.
-  :last_updated: 2026-09-16
-  :current_milestone: M1
+  :next_steps: M1 is landed: `executor.self_enroll` is a real permission in the platform matrix, `POST /api/v1/executors/self-enroll` mints an owner-scoped capability keyed by `(tenant, device_id)`, and every decision lands in the tamper-evident `policy_decision_log`. Next is M2 — the daemon-side fleet reconciliation that calls this mint on start, ties `auto` rows to platform sessions, and tears them down on `ah logout`.
+  :last_updated: 2026-09-17
+  :current_milestone: M2
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
   :END:
 
@@ -231,7 +231,7 @@
 
 ** M1: `executor.self_enroll` and the self-enroll endpoint
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
@@ -242,55 +242,224 @@
     operator flow's.
 
 *** Deliverables
-    - [ ] `executor.self_enroll` added to the named verb matrix
+    - [X] `executor.self_enroll` added to the named verb matrix
       (Executor-Enrollment.md §3.4.1), granted to ordinary members by default
       and revocable org-wide
-    - [ ] `POST /api/v1/executors/self-enroll` in
+    - [X] `POST /api/v1/executors/self-enroll` in
       `crates/ah-rest-server/src/handlers/executor_enrollment.rs`, minting the
       same single-use ≤15-minute capability the operator route mints
-    - [ ] Deterministic `executor_id` derived from `(tenant, device_id)` so a
+    - [X] Deterministic `executor_id` derived from `(tenant, device_id)` so a
       returning machine binds to its existing row rather than creating a second
-    - [ ] Owner-scoped executor records: placement considers a self-enrolled
+    - [X] Owner-scoped executor records: placement considers a self-enrolled
       executor only for sessions whose requesting principal is its enrolling
       user, until widened
-    - [ ] `ah enroll share --team <id>` widens an owner-scoped enrollment after
+    - [X] `ah enroll share --team <id>` widens an owner-scoped enrollment after
       verifying the caller's live membership in that team
-    - [ ] `409 enrollment_already_active` (carrying the existing `executor_id`)
+    - [X] `409 enrollment_already_active` (carrying the existing `executor_id`)
       when a valid SVID is already outstanding for the same
       `(user, device_id)`
-    - [ ] `403 self_enroll_forbidden` naming the withholding policy, plus the
+    - [X] `403 self_enroll_forbidden` naming the withholding policy, plus the
       standard per-user mint rate limit
-    - [ ] Every decision — allow and deny — appends a `policy_decision_log` row
+    - [X] Every decision — allow and deny — appends a `policy_decision_log` row
       with the tenant-hashed actor, verb, `policy_version`, and `access_epoch`
 
 *** Verification
     - test_name: test_self_enroll_requires_only_self_enroll_permission
       description: A principal holding executor.self_enroll but not executor.admin succeeds; revoking executor.self_enroll turns the same call into 403 naming the policy
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
 
     - test_name: test_self_enroll_executor_id_is_deterministic_per_device
       description: Two mints for the same (tenant, device_id) after a revocation resolve to the same executor_id; a different device_id in the same tenant resolves to a different one
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
 
     - test_name: test_self_enroll_is_idempotent_while_svid_valid
       description: A second mint while a valid SVID is outstanding returns 409 enrollment_already_active with the existing executor_id rather than a second capability
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
 
     - test_name: test_self_enrolled_executor_is_owner_scoped_for_placement
       description: A session requested by a different user in the same tenant is not placed on another user's self-enrolled executor until `enroll share --team` widens it
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
 
     - test_name: test_self_enroll_cannot_claim_another_tenants_device
       description: A device_id already bound in tenant A cannot be claimed from tenant B; the executor rows stay disjoint and neither tenant can observe the other's
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
 
     - test_name: e2e_self_enroll_token_redeems_over_real_quic
       description: A token minted by the self-enroll route is redeemed by a real enrollment daemon against a real server, yielding a working mTLS QUIC connection that heartbeats
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/self_enroll_quic_e2e.rs
 
     - test_name: test_self_enroll_decisions_are_logged_allow_and_deny
       description: Both an allowed and a denied self-enroll append tamper-chained policy_decision_log rows with hashed actors and no raw principal ids
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+*** Out of scope
+    - Daemon behavior: the reconciliation pass that calls this mint (M2)
+    - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
+    - Anything in the onboarding UI
+
+*** Implementation Details
+
+    **Where the verb lives.** `executor.self_enroll` is a real
+    `Permission::SelfEnrollExecutor` variant in the platform submodule's
+    central matrix (`platform/crates/ah-platform-api/src/middleware.rs`),
+    granted by every canonical member role including `viewer`. The tempting
+    shortcut was to compare role strings inside `ah-rest-server` and avoid a
+    cross-repo change, but `role_grants` is documented as "the single
+    permission matrix — endpoints call this rather than comparing role
+    strings", and a second authorization authority is exactly the defect that
+    documentation exists to prevent. `principal_can_self_enroll` therefore asks
+    the same function `principal_can_manage_executors` asks.
+
+    **Role grant versus tenant offer.** Two different questions needed two
+    different homes. "Does this role grant the verb?" is the matrix. "Does this
+    organization offer the verb at all?" is §2.4.5's org-wide revocation, and
+    putting it in the matrix would have meant a per-tenant matrix. It is a
+    per-org policy row (`org_executor_policies`), absent by default, and the
+    403 body names `policy_name` so the daemon's diagnostic points at something
+    an administrator can look up rather than at a role.
+
+    **`access_epoch` and `policy_version`.** Neither existed anywhere in the
+    workspace. Both are columns on that same per-org policy row, because the
+    administrative act that changes the policy is the act that bumps the epoch,
+    and because the decision path then needs one row read rather than two.
+    `bump_access_epoch` is the hook the membership-mutation path calls when a
+    member's roles change; M1 reads the epoch onto every decision, and the
+    writers that call it live in the hosted control plane.
+
+    **Decision log.** `policy_decision_log` is new
+    (`crates/ah-local-db/src/policy_decision_log.rs`). Two properties are
+    enforced by the type system rather than by caller discipline:
+    `PolicyDecision` has no field that could hold a raw principal, so the only
+    way to populate `actor_id_hash` is `hash_actor`, which is tenant-scoped and
+    length-prefixed; and `seq`, `prev_hash` and `event_hash` are computed
+    inside `append`'s transaction, so a caller cannot fork or rewrite a chain
+    through the public API. The table is append-only through `BEFORE UPDATE OR
+    DELETE` triggers on both backends. Two deliberate deviations from §3.4.1's
+    DDL: `decided_at` is a Unix-epoch integer because the shared `sqlx::Any`
+    pool has no portable TIMESTAMPTZ mapping (the `issued_svids.issued_at`
+    precedent), and the isolation column is `org_id` rather than `tenant_id`
+    because this schema completed the repo-wide tenant-to-org rename and
+    `tests/tenant_to_org_migration.rs` fails any table that reintroduces the
+    old name.
+
+    **The rate limit is the log.** The per-user mint budget counts this actor's
+    recent ALLOW rows for the verb instead of keeping a process-local bucket.
+    That makes the limit hold across replicas, survive a restart, and be
+    impossible to drift from the record, because the record is the counter.
+    Denials deliberately do not count, so a daemon retrying a failing mint
+    cannot lock itself out; request volume is bounded by the per-tenant rate
+    limit middleware that already fronts every route.
+
+    **Deterministic id.** `device_scoped_executor_id` routes through the
+    existing `tenant_scoped_executor_id` so the operator and self-enroll flows
+    share one tenant-namespacing rule, and supplies a `device_fingerprint` as
+    the display half. The fingerprint is a second, org-salted hash of the
+    device id rather than the device id itself: an executor id is visible to
+    every member of the org, and blinding it keeps the fleet view from handing
+    out the value the daemon presents at the mint. `device_name` is
+    deliberately not an input, because §2.4.3 says the name is never an
+    identity and folding it in would turn `ah login --device-name` into a way
+    to fork your own fleet entry.
+
+    **Owner binding is server-minted.** `BootstrapTokenScope.owner_user_id`
+    rides on the signed token and is written onto `issued_svids.owner_user_id`
+    at redemption, so a redeeming daemon can neither nominate an owner nor drop
+    the one it was issued. `rotate_svid_by_serial` preserves it; losing it
+    there would have silently promoted a personal laptop into the org-wide pool
+    the first time its SVID rotated.
+
+    **Owner scoping in placement.** `PlacementScope` gained
+    `requesting_user_id` and one shared SQL predicate applied by both scoped
+    branches, so the two cannot drift. An executor with a NULL owner is
+    unaffected; an owner-scoped one is a candidate only for its owner or for a
+    live member of a team it has been widened to, with the membership read
+    through `team_members.status = 'active'` so removing someone from the team
+    withdraws the grant immediately. A scope with no requesting user excludes
+    every owner-scoped executor, which is the fail-closed direction. Note that
+    `PlacementScope` has no production callers yet — OT5 left the
+    session-launch wiring for later, and M1 adds the owner dimension at the
+    same layer rather than inventing a second one.
+
+    **Takeover versus idempotency.** A second mint by the owner while a valid
+    SVID is outstanding is `409 enrollment_already_active` carrying the
+    existing id. A mint by a DIFFERENT principal for the same device is
+    `403 self_enroll_forbidden`, not a 409: the 409 body carries the executor
+    id, and returning it to someone who does not own the device would confirm
+    the device's presence in the fleet to whoever guessed its id.
+
+    **Single-user deployments.** The tenant middleware resolves no `user_id` in
+    single-user mode. Rather than carve out a mode where executors have no
+    owner, the owner binds to a stable per-deployment principal there; a
+    multi-tenant caller with no principal is still refused, because you cannot
+    own something without being someone.
+
+    **Configuration reach.** `AH_EXECUTOR_*` / `AH_BYO_EXECUTOR_ENABLED` were
+    read only by the standalone `ah-rest-server` binary, which made the whole
+    executor-enrollment surface unreachable under `ah server start` however the
+    host was configured. The overrides moved onto `PlatformConfig` and both
+    entry points now apply them.
+
+    **Test layering.** The six lower-layer entries drive the handler functions
+    directly so they can inject an arbitrary authenticated tenant and
+    membership role, which is what the tenant middleware resolves from a live
+    session. `e2e_self_enroll_token_redeems_over_real_quic` is the higher-layer
+    companion the testing posture asks for and mocks nothing: a real
+    `ah server start` process hosting the real REST listener and the real fleet
+    QUIC service over one shared CA, a real mint over HTTP, a real
+    `ah server enrollment-agent` process redeeming it and dialing the fleet
+    endpoint. Its assertions read the server's own database from outside both
+    processes, and the load-bearing one is that
+    `executor_gateways.svid_serial` equals the redeemed SVID's serial: that
+    column is written from the serial the QUIC layer reads off the verified
+    peer certificate, so the row cannot exist unless a real mTLS handshake
+    completed with exactly the identity the self-enroll token bought.
+
+    One harness detail is load-bearing and was not obvious: the fleet QUIC
+    service only receives a database when one is named on the command line
+    (`AccessPointArgs::open_fleet_database`), while the REST side reads
+    `AH_DAEMON_DB_PATH`. The test therefore passes `--db-path` pointing at the
+    same file the REST side uses. Without it the access point runs with
+    `database = None`, `claim_authorized` is never called, and
+    `executor_gateways` stays empty however real the handshake was — so the
+    load-bearing assertion would fail for a reason that has nothing to do with
+    self-enrollment.
+
+    **Two gaps this milestone knowingly leaves open.** First, the decision
+    record covers every exit that has an actor to pseudonymize, but the
+    `403 self_enroll_forbidden` for a request carrying *no* authenticated
+    principal returns before a `DecisionContext` exists and so writes no row —
+    there is no actor to hash, and inventing one would put a fictional
+    pseudonym in the evidence. Second, `ah enroll share --team` is covered on
+    the side that enforces anything: `share_executor` is exercised through the
+    real handler for owner-only widening, live team membership, and immediate
+    withdrawal when a member leaves the team. The CLI plumbing around it
+    (resolving the enrollment, reading the staged `vm_id`, picking the platform
+    session) has no test of its own; it does no authorization, but a regression
+    in it would surface as a broken command rather than a failing suite.
+
+*** Key Source Files
+    - platform/crates/ah-platform-api/src/middleware.rs - Permission::SelfEnrollExecutor and the role_grants rows that grant it to every member role.
+    - crates/ah-local-db/migrations/20260917000001_add_policy_decision_log.up.sql - policy_decision_log, its append-only triggers, org_executor_policies, and issued_svids.owner_user_id.
+    - crates/ah-local-db/migrations/postgres/20260917000001_add_policy_decision_log.up.sql - PostgreSQL twin of the same schema.
+    - crates/ah-local-db/src/policy_decision_log.rs - Tenant-scoped actor hashing, the per-tenant tamper chain, chain verification, and the rate-limit counter.
+    - crates/ah-local-db/src/executor_policy.rs - Per-org self-enroll policy, policy_version, and the tenant access_epoch.
+    - crates/ah-local-db/src/enrollment.rs - IssuedSvidRow.owner_user_id and the tenant-qualified outstanding-SVID lookup the mint and share paths use.
+    - crates/ah-local-db/src/placement.rs - PlacementScope.requesting_user_id and the shared owner-scope predicate both scoped branches apply.
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs - The self-enroll and share handlers, the deterministic device-scoped executor id, and the decision-recording helpers.
+    - crates/ah-rest-server/src/enrollment/tokens.rs - The owner binding carried on the signed bootstrap token.
+    - crates/ah-rest-server/src/config.rs - The self-enrollment mint budget and the shared executor environment overrides.
+    - crates/ah-rest-server/src/server.rs - Routes for POST /executors/self-enroll and POST /executors/:id/share.
+    - crates/ah-cli/src/enroll/mod.rs - The ah enroll share subcommand.
+    - crates/ah-cli/src/daemon/runtime.rs - ah server start now applies the executor environment overrides.
+    - crates/ah-rest-server/tests/executor_self_enroll.rs - The six lower-layer verification tests plus the rate-limit and rotation regressions.
+    - crates/ah-cli/tests/self_enroll_quic_e2e.rs - The real-server, real-daemon, real-QUIC verification test.
 
 ** M2: Daemon-owned automatic fleet enrollment
    :PROPERTIES:
