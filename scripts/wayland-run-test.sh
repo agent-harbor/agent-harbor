@@ -246,25 +246,34 @@ sway)
   # Without WLR_BACKENDS, sway runs as a nested window on the current display
   # WLR_RENDERER=pixman uses software rendering (required for headless)
   # Sway auto-generates socket names (wayland-0, wayland-1, etc.)
+  SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
   if [[ "$USE_HEADLESS" == "1" ]]; then
-    WLR_BACKENDS=headless WLR_RENDERER=pixman sway -c "$SWAY_CONFIG" &>/dev/null &
+    WLR_BACKENDS=headless WLR_RENDERER=pixman sway --unsupported-gpu -c "$SWAY_CONFIG" >"$SWAY_LOG" 2>&1 &
   else
     # For windowed mode, sway runs as a nested Wayland client on the current display
-    sway -c "$SWAY_CONFIG" &
+    sway --unsupported-gpu -c "$SWAY_CONFIG" >"$SWAY_LOG" 2>&1 &
   fi
   COMPOSITOR_PID=$!
 
-  # Wait briefly for Sway to create its socket
-  sleep 1
-
-  # Find the new socket Sway created
+  # Wait for Sway to create its socket (up to 15 seconds)
   NEW_SOCKET=""
-  for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
-    [[ "$sock" == *.lock ]] && continue
-    if ! echo "$EXISTING_SOCKETS" | grep -q "^${sock}$"; then
-      NEW_SOCKET=$(basename "$sock")
-      break
+  for _ in {1..150}; do
+    if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+      echo "ERROR: Sway process (PID $COMPOSITOR_PID) exited prematurely" >&2
+      if [[ -f "$SWAY_LOG" ]]; then
+        echo "--- sway log ---" >&2
+        cat "$SWAY_LOG" >&2
+      fi
+      exit 1
     fi
+    for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+      [[ "$sock" == *.lock ]] && continue
+      if ! echo "$EXISTING_SOCKETS" | grep -q "^${sock}$"; then
+        NEW_SOCKET=$(basename "$sock")
+        break 2
+      fi
+    done
+    sleep 0.1
   done
 
   if [[ -z "$NEW_SOCKET" ]]; then
@@ -407,9 +416,13 @@ cleanup() {
 
 trap cleanup EXIT
 
-# Wait for compositor to be ready (up to 5 seconds)
-echo "Waiting for $COMPOSITOR to be ready..."
-for i in {1..50}; do
+# Wait for compositor to be ready (up to 30 seconds for software rendering under load)
+echo "Waiting for $COMPOSITOR to be ready on $WAYLAND_DISPLAY..."
+for i in {1..300}; do
+  if [[ -n "${COMPOSITOR_PID:-}" ]] && ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+    echo "ERROR: $COMPOSITOR process (PID $COMPOSITOR_PID) exited prematurely" >&2
+    break
+  fi
   if wayland-info &>/dev/null 2>&1; then
     echo "$COMPOSITOR is ready on socket $SOCKET"
     break
@@ -421,6 +434,10 @@ done
 # rather than letting tests fail cryptically with "can't connect to Wayland display" errors
 if ! wayland-info &>/dev/null 2>&1; then
   echo "ERROR: $COMPOSITOR did not become ready on $WAYLAND_DISPLAY" >&2
+  if [[ -f "${SWAY_LOG:-}" ]]; then
+    echo "--- sway log ---" >&2
+    cat "$SWAY_LOG" >&2
+  fi
   exit 1
 fi
 
