@@ -25,6 +25,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  AH_TEST_MIN_FREE_DISK_GB: "5"
+
 jobs:
   gui-tests-x11:
     name: X11 GUI Tests (Xvfb)
@@ -55,6 +58,9 @@ jobs:
           devshell: default
         env:
           NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Reclaim disk space before tests
+        run: just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Run X11 GUI tests (Xvfb)
         run: just test-mux-gui-all --record
@@ -97,6 +103,9 @@ jobs:
         env:
           NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
 
+      - name: Reclaim disk space before tests
+        run: just sweep-cargo-target --max-age-hours=0 --orphans || true
+
       - name: Run Wayland GUI tests (Sway headless)
         run: just test-mux-wayland-all --record
 
@@ -137,6 +146,9 @@ jobs:
           devshell: default
         env:
           NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Reclaim disk space before tests
+        run: just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Run PTY tests (tmux, screen, zellij)
         run: just test-mux-pty-all
