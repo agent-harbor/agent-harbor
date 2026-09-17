@@ -579,7 +579,10 @@
     - [ ] Once clean off-console create/teardown is achieved, wrap it in a version-gated
       helper binary and add CI jobs for every supported macOS version, driven by the
       =macos_skylight_session_roundtrip_vmonly.c= helper against the M0.d managed image.
-      Document the ABI risk.
+      Document the ABI risk. *The image now exists* (=nix/vm-recipes/macos-executor/=)
+      and stages this helper's source plus the selected call at
+      =/opt/agent-harbor/session-creation/= in every guest it builds, without executing
+      it; what remains is compiling and running it there under a CI job.
     - [ ] If clean off-console creation and teardown cannot be achieved, evaluate whether
       ARD virtual-display login is viable as the primary automated path. If ARD also proves
       unviable (e.g., requires MDM that cannot be scripted), evaluate Screen Sharing
@@ -594,7 +597,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity. *M0.c has now selected the method: approach (a), the private SkyLight API — off-console creation via =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)= (=visibility=0=) plus asynchronous =SLSReleaseSession= teardown. This unblocks the image definition. Still open here: proving that off-console session can be driven up into a full interactive =agent-harbor= Aqua login (=gui/<uid>=, LaunchAgent heartbeat, Appium/AX, capture, RustDesk) — the Stage B viability matrix — which is what this image is built to test.*
+    - [X] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity. *Defined in =nix/vm-recipes/macos-executor/=, then built and measured on a disposable macOS 26.5/25F71 arm64 tart guest — never on a workstation.* The definition pins the base image by digest, creates the dedicated =agent-harbor= account, records M0.c's off-console create/release method (without executing it — creating a session is Stage B), signs =/opt/agent-harbor/AgentHarbor.app= (=dev.agentharbor.ah=) with an image-local code-signing identity, and writes TCC rows keyed to that identity's *code requirement*. =ah desktop doctor --json= run inside the built image reports =accessibility-permission= = =supported= / =granted= for that identity, with all four AX-gated features supported. *What is pre-granted is Accessibility;* the Screen Recording, PostEvent and ListenEvent rows are installed and verifiable in the database but cannot be exercised in this image: =screencapture(1)= exits *1* with =could not create image from display= regardless of the grant, measured as the system daemon (root and =agent-harbor=), as =admin=, and inside the console user's Aqua session via =launchctl asuser 501=. =gui/501= exists and it fails there too, so the blocker is that a =--no-graphics= guest has no display at all, not merely that =agent-harbor= lacks an Aqua session. The failure is display acquisition, not permission -- identical with and without the grant. An Aqua session (M0.c Stage B) is necessary but may not be sufficient; a virtual display looks to be required as well. See Implementation Details.
     - [X] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
 
 *** Status
@@ -607,25 +610,221 @@
     default reports the missing grant rather than blocking on a modal, so the
     probe stays usable in CI.
 
-    The `isolated_executor_session` half — the managed image with a dedicated
-    `agent-harbor` account and pre-granted permissions — remains open, but is no
-    longer blocked on the M0.c *method selection*: M0.c has selected approach (a)
-    (off-console SkyLight create via =SLSCreateLoginSessionWithDataAndVisibility=
-    with =visibility=0=, released by =SLSReleaseSession=). The remaining work here
-    is to build the image and run the Stage B viability matrix on it, which is
-    what turns the bare off-console session into a usable interactive session.
+    The `isolated_executor_session` substrate now *exists*: the image is defined
+    in =nix/vm-recipes/macos-executor/=, and a guest built from that definition
+    reports Accessibility as granted to the signed Agent Harbor bundle identity
+    with no human ever approving a dialog. Pre-granting works because the tart
+    base ships with SIP disabled, which is the only non-MDM way to write the TCC
+    database; the provisioner refuses to run where SIP is enabled rather than
+    pretending otherwise.
+
+    What the image does *not* yet establish is the Stage B viability matrix —
+    an =agent-harbor= Aqua login with a =gui/<uid>= domain, a heartbeat
+    LaunchAgent, Appium/NSAccessibility reachability, capture and RustDesk
+    attach. Without a session for =agent-harbor=, three of the four pre-granted
+    TCC services have nothing that can exercise them. Building the image was the
+    prerequisite for that work, not a substitute for it.
 
 *** Verification
-    - test_name: e2e_macos_managed_substrate_reports_pregranted_permissions
-      description: Integration test. Start the managed macOS executor image, run `doctor --json`, and assert that the signed Agent Harbor bundle identity is reported as available for the permissions required by the supported unattended features in that image. Construct by launching the real image artifact, calling the real CLI over SSH or the executor transport, and failing if the image drifts and loses the required grants.
-      status: pending
+    - test_name: just computer-use-macos-managed-executor-image
+      description: Integration test (=tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh=). Two halves. The *definition* half runs everywhere, including Linux CI: it asserts that =nix/vm-recipes/macos-executor/image.json= pins the base image by digest, names the dedicated =agent-harbor= account, records M0.c's off-console =SLSCreateLoginSessionWithDataAndVisibility(…,visibility=0,…)= create and =SLSReleaseSession= teardown, that the provisioner mentions none of the console-taking entry points, that it writes the definition's grant list into the system TCC database and revokes the base image's blanket sshd grant, that doctor is invoked through a launchd job owned by =agent-harbor=, that the builder refuses other fleets' VM-name prefixes, and that every feature the definition expects is one the macOS doctor actually emits (cross-checked against =doctor.rs=). The *live* half runs when a provisioned image is reachable (=AH_MACOS_EXECUTOR_VM=): it launches the real CLI inside the real image over SSH, and asserts the account exists, the bundle carries the pinned designated requirement, every declared TCC service is granted to the bundle identity *with a non-NULL code requirement*, no blanket sshd grant survives, Automation Mode needs no interactive authentication, and =ah desktop doctor --json= — run through the launchd job, so TCC attributes it to the bundle rather than to sshd — reports =accessibility-permission= supported/granted and every expected feature supported. It carries its own anti-vacuity control: the same signed binary run as an ordinary SSH child must be *denied*, so a pass is only reachable when the grant is bound to the signed identity rather than inherited from the ambient sshd grant the base image ships. Skips the live half with a stated reason off macOS or without a provisioned image.
+      status: passing
+      file: Justfile
 
 *** Implementation Details
 
+    *Where the image lives.* =nix/vm-recipes/macos-executor/= holds three
+    files and one document: =image.json= is the definition (base digest,
+    account, session-creation method, bundle identity, the TCC service list and
+    the expected doctor result); =provision-macos-executor-image.sh= is the
+    idempotent in-guest provisioner; =build-macos-executor-image.sh= is the
+    host-side builder that clones the pinned base, boots it headless, provisions
+    it and stops it; =README.md= records what is and is not achievable, in
+    detail. Everything else derives from =image.json=, which is what makes the
+    deliverable a definition rather than a sequence somebody typed once.
+
+    *Measured on* macOS 26.5, build 25F71, arm64, from
+    =ghcr.io/metacraft-labs/macos-tart-runner:tahoe-nix-v1=
+    (=sha256:b066281b…13bf4f=). The =ah= binary was built on the host
+    (=cargo build -p ah-cli --bin ah=) and copied in with the two Nix store
+    paths it links (=libiconv=, =onnxruntime=); building the workspace inside a
+    50 GB guest is not feasible.
+
+    *How pre-granting is actually possible.* macOS offers three ways to hold a
+    TCC permission without a human clicking: an MDM configuration profile
+    (PPPC), a notarised identity plus a first-run consent (still a click), or a
+    direct write to the TCC database, which requires SIP to be off. The tart
+    base ships with *SIP disabled* (=csrutil status= → =disabled=), so the third
+    path is open and the image uses it. The provisioner aborts if SIP is
+    enabled: on such a host this is not merely discouraged, it is impossible.
+
+    *What "the signed bundle identity" means, and that it is load-bearing.*
+    TCC does not key on a path or on a bundle-ID string; it stores a
+    code-signing requirement and validates the caller against it. The
+    provisioner generates a self-signed code-signing certificate in the guest,
+    signs =/opt/agent-harbor/AgentHarbor.app= with identifier
+    =dev.agentharbor.ah=, reads back the designated requirement
+    (=identifier "dev.agentharbor.ah" and certificate leaf = H"<sha1>"=),
+    converts it with =csreq -r= and writes it into the =csreq= column. The
+    binding was verified in both directions: re-signing the *same* bundle, with
+    the *same* bundle identifier, under a *different* self-signed certificate
+    flipped doctor from =supported=/=granted= to
+    =unavailable=/=accessibility_permission_denied=; re-signing with the pinned
+    identity restored it. A self-signed identity is deliberate — the image build
+    must be reproducible without secrets, and TCC checks the requirement it was
+    given rather than insisting on an Apple anchor. A production fleet
+    substitutes a real Developer ID and nothing else changes.
+
+    *The trap this milestone would otherwise have fallen into.* The tart base
+    image ships allow rows with a *NULL* code requirement for
+    =/usr/libexec/sshd-keygen-wrapper= — Accessibility, ScreenCapture, PostEvent
+    and AppleEvents — in both the system and per-user TCC databases. TCC
+    attributes a decision to the *responsible process*, and a process launched
+    over SSH is attributed to sshd. So on the *unprovisioned* base image,
+    =ah desktop doctor --json= already prints
+    ={"feature":"accessibility-permission","state":"supported","details":"granted"}=
+    with no Agent Harbor grant anywhere in the database. Any test that had
+    simply asserted "granted" would have passed on an image with nothing
+    provisioned at all. The image therefore *deletes* those rows — which is also
+    the right posture, since they hand desktop automation to anything that can
+    open an SSH session — and the verification test asserts both that they are
+    gone and that the same signed binary run as an SSH child is denied.
+
+    *Why doctor runs through launchd.* Once the blanket grant is gone, an SSH
+    child has no identity TCC will honour, and a grant issued to the bundle is
+    never consulted for it. A launchd job is its own responsible process, so TCC
+    evaluates the job's own code identity. The image installs
+    =dev.agentharbor.desktop-doctor= (a LaunchDaemon running as =agent-harbor=)
+    and =/usr/local/bin/ah-executor-doctor=, which kickstarts it and prints the
+    JSON. That is also the shape the executor runs in, so the test measures the
+    production attribution path.
+
+    *The real output, from inside the built image:*
+
+    #+begin_src json
+    {
+      "host": "macos",
+      "executionMode": "local",
+      "capabilities": [
+        { "feature": "accessibility-permission", "state": "supported", "requires": [], "details": "granted" },
+        { "feature": "tree.read",      "state": "supported", "requires": ["accessibility-permission"], "details": "AXUIElement accessibility tree" },
+        { "feature": "tree.write",     "state": "supported", "requires": ["accessibility-permission"], "details": "AXUIElement actions (press, confirm, focus)" },
+        { "feature": "input.keyboard", "state": "supported", "requires": ["accessibility-permission"], "details": "CGEvent keyboard synthesis" },
+        { "feature": "input.pointer",  "state": "supported", "requires": ["accessibility-permission"], "details": "CGEvent pointer synthesis" },
+        { "feature": "apps.enumerate", "state": "supported", "requires": ["lsappinfo"], "details": "lsappinfo list" },
+        { "feature": "screenshot",     "state": "available", "requires": ["screen-recording-permission"], "details": "screencapture(1); Screen Recording is a distinct grant from Accessibility" }
+      ]
+    }
+    #+end_src
+
+    *Grant status, service by service.* =kTCCServiceAccessibility= — row
+    installed and *exercised end to end* (the output above).
+    =kTCCServiceScreenCapture=, =kTCCServicePostEvent=, =kTCCServiceListenEvent=
+    — rows installed, =auth_value=2=, non-NULL =csreq=, asserted by the test,
+    but *not exercised*: =screencapture(1)= exits *1* with =could not create
+    image from display= regardless of the grant. Measured four ways — as the
+    system daemon (root, and as =agent-harbor=), as =admin=, and inside the
+    console user's Aqua session via =launchctl asuser 501=. =gui/501= *exists*
+    and capture still fails there, so the blocker is that a =--no-graphics=
+    guest has no display at all, not merely that =agent-harbor= lacks an Aqua
+    session. The failure is display acquisition, not permission: it is identical
+    with and without the grant. Stage B's Aqua session is therefore *necessary
+    but may not be sufficient* — a virtual display looks to be required as well,
+    which is a question Stage B has to answer rather than assume. The test keeps
+    "row installed" and "proven to work" apart on purpose.
+
+    *Durability, and the two =tccd= behaviours that make this tricky.* The
+    grants survive a guest reboot — all four rows and the doctor result are
+    unchanged after =shutdown -r now= — which is what makes this an image
+    property rather than a session one. Two =tccd= behaviours are worth
+    recording because they cost time and will mislead anyone debugging this
+    later. First, =tccd= keeps the database in memory and *writes its copy back*
+    when it restarts: deleting a row, or even =tccutil reset=-ing it, can be
+    silently undone at the next =tccd= restart. Provisioning works because it
+    writes and then restarts =tccd=, which on a fresh guest has nothing cached
+    to overwrite with. Second, =tccd= writes *deny* rows of its own — once an
+    SSH child has been refused, a =kTCCServiceAccessibility= row for
+    =sshd-keygen-wrapper= reappears with =auth_value=0=. That is the posture the
+    image wants, so the test asserts the absence of *allow* rows for that client
+    rather than the absence of rows.
+
+    *The test is non-vacuous, demonstrated three ways.* (1) Deleting the
+    Accessibility row makes the grant assertion fail. (2) Re-signing the same
+    bundle, same identifier, with a different certificate makes the doctor
+    assertions fail (=unavailable= for =accessibility-permission= and all four
+    AX-gated features) while the TCC rows are untouched — the substitution the
+    grant is supposed to reject. (3) The identity assertion compares the live
+    designated requirement against the one recorded in
+    =/opt/agent-harbor/image-manifest.json= at provisioning time, so the same
+    substitution is additionally reported as drift rather than accepted.
+
+    *Two delivery defects worth recording, because each surfaced only as an
+    opaque code.* A launchd job whose =StandardOutPath= was created by launchd
+    (as root) but which runs as another user fails with =last exit code = 78:
+    EX_CONFIG= and no message anywhere; the provisioner =chown=s both log files
+    to the account. And a dev-shell =ah= links =libiconv= by absolute
+    =/nix/store= path and finds =onnxruntime= through an =LC_RPATH= into the
+    store, so a guest without those paths kills the job with =OS_REASON_DYLD=
+    and nothing else; the builder ships the closure (=otool -L=/=otool -l= plus
+    =nix-store -qR=) alongside the binary.
+
+    *Automation Mode.* =automationmodetool
+    enable-automationmode-without-authentication= (an M3.a host precondition)
+    performs its own =AuthorizationCopyRights= for =system.privilege.admin=,
+    whose rule carries =authenticate-user = true=. Run under =sudo= it prompts
+    =Enter the password for user 'root':=, and root's password is unset on this
+    image, so the prompt is unanswerable and provisioning hangs — this cost real
+    time and is worth recording. Running the tool as the unprivileged admin
+    account and feeding that account's password on stdin works headlessly. The
+    setting persists in =/var/db/com.apple.dt.automationmode= and the tool's
+    no-argument output reports it; the test asserts "DOES NOT REQUIRE user
+    authentication". The base image happened to arrive in that state already,
+    which was confirmed by toggling it off with
+    =disable-automationmode-without-authentication= and back on.
+
+    *The Secure Input pitfall.* M3.a records that a stale =coreautha=
+    LocalAuthentication dialog holds Secure Input and blocks Automation Mode from
+    ever being granted, with a 60 s timeout and no other diagnostic. Provisioning
+    is built not to create one: Automation Mode is authenticated on stdin and TCC
+    is pre-granted rather than prompted, and those were the only two steps that
+    could have raised a dialog. The absence cannot be *asserted* from a
+    system-domain job — reading =kCGSSessionSecureInputPID= needs a session
+    dictionary and therefore a GUI session — so that assertion belongs to Stage B.
+
+    *Session creation is recorded, not executed.* =image.json= carries M0.c's
+    selected call (=SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)=,
+    released asynchronously by =SLSReleaseSession=), the meaning of the
+    =visibility= bitmask, and the list of console-taking entry points that must
+    never appear. The provisioner stages that record plus the guarded
+    =macos_skylight_session_roundtrip_vmonly.c= helper at
+    =/opt/agent-harbor/session-creation/= and calls none of them; the test
+    asserts the forbidden symbols are absent from the provisioner.
+
+    *Host-safety properties of the tooling.* The builder refuses VM names with
+    reserved prefixes (=repro-vm-…=), writes SSH host keys to a throwaway file
+    rather than =~/.ssh/known_hosts=, and runs nothing on the host that mutates
+    host state; the provisioner additionally refuses to run without
+    =AH_MACOS_EXECUTOR_PROVISION_I_UNDERSTAND=1=, because it rewrites the system
+    TCC database. Apple's Virtualization.framework caps a host at two
+    concurrently running macOS guests, and a third one fails with nothing but
+    "no IP address found"; the builder reports that explicitly.
+
 *** Key Source Files
+    - =nix/vm-recipes/macos-executor/image.json= — the image definition: pinned base digest, the =agent-harbor= account, M0.c's session-creation method and its forbidden entry points, the signed bundle identity, the TCC services granted and the blanket grants revoked, and the doctor result the image is expected to produce
+    - =nix/vm-recipes/macos-executor/provision-macos-executor-image.sh= — idempotent in-guest provisioner: account, self-signed code-signing identity, signed =AgentHarbor.app=, TCC rows keyed to its code requirement, blanket-sshd-grant revocation, Automation Mode, the doctor LaunchDaemon, and the staged session-creation record
+    - =nix/vm-recipes/macos-executor/build-macos-executor-image.sh= — host-side builder: clone the pinned base, boot headless, provision, verify, stop; refuses reserved VM names and never touches =~/.ssh/known_hosts=
+    - =nix/vm-recipes/macos-executor/README.md= — the honest account of what can and cannot be pre-granted in a tart guest, why the blanket sshd grant is removed, and why doctor runs through launchd
+    - =tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh= — the verification test, definition half plus live half with its anti-vacuity control
+    - =crates/ah-cli/src/use_cmd/desktop/doctor.rs= — =build_macos_report=; the feature vocabulary the image definition is cross-checked against
+    - =Justfile= — =computer-use-macos-managed-executor-image= target
 
 *** Outstanding Tasks
-    - [ ] Keep the macOS managed image artifact versioned so a coding agent can select it by image ID and never depend on an unscripted workstation.
+    - [ ] Keep the macOS managed image artifact versioned so a coding agent can select it by image ID and never depend on an unscripted workstation. The recipe pins its *base* by digest, but the built image is still local-only: publish it (OCI tag + digest) and record the tag in =image.json= so a run can select it rather than rebuild it.
+    - [ ] Wire the live half into CI. It is gated on =AH_MACOS_EXECUTOR_VM= and skips with a stated reason without one, so today only the definition half runs unattended; a macOS runner that builds the image and exports that variable closes the gap.
+    - [ ] Exercise =kTCCServiceScreenCapture=, =kTCCServicePostEvent= and =kTCCServiceListenEvent=. The rows are installed and asserted, but nothing in this image can use them until =agent-harbor= has an Aqua session (M0.c Stage B).
+    - [ ] Replace the image-local self-signed code-signing identity with a real Developer ID for any fleet that is not disposable. The TCC mechanism is unchanged; only the anchor differs.
+    - [ ] Re-run the build on every other supported macOS version. The TCC schema, the responsible-process attribution rules and the =automationmodetool= authorization right are all version-sensitive, and only 26.5/25F71 has been measured.
+    - [ ] Decide whether =doctor= should report the =isolated_executor_session= execution mode inside this image. It currently hardcodes =executionMode: "local"= on macOS, which is the =current_user= vocabulary; M0.f's cross-substrate schema test is where that discrepancy has to be resolved.
 
 ** M0.e: Windows session-creation viability, managed image, and doctor
    :PROPERTIES:
