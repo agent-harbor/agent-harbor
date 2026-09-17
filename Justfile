@@ -6846,6 +6846,14 @@ computer-use-macos-xcode-toolchain:
 computer-use-macos-skylight-session-probe:
     tests/computer-use/smoke_macos_skylight_session_symbols_resolve.sh
 
+# E2E (M0.d): check the managed macOS executor image definition, and — when a
+# provisioned image is reachable (AH_MACOS_EXECUTOR_VM=<tart vm>) — run the real
+# `ah desktop doctor --json` inside it and assert the permissions pre-granted to
+# the signed Agent Harbor bundle identity. Build an image to run against with
+# nix/vm-recipes/macos-executor/build-macos-executor-image.sh.
+computer-use-macos-managed-executor-image:
+    tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
