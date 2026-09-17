@@ -396,6 +396,15 @@
       status: pending
 
 *** Implementation Details
+    - **Validated against real upstream data, not only fixtures.** =just=
+      1.51.0's own crate was downloaded from crates.io, its =Cargo.lock=
+      (format v4, 173 package entries) read by the tool, and the resulting
+      172-crate manifest checked against the live registry: the first eight
+      entries downloaded and hash-matched byte for byte, and one unpacked to
+      exactly the =<name>-<version>= directory the manifest names, with its
+      =.cargo-checksum.json= written beside it. That exercises the URL
+      construction, the checksum extraction, the v4 parse and the directory
+      convention against the thing they will actually meet.
     - The convention registers BEFORE the in-tree =rust= convention, and its
       recognise rejects a project carrying a root =Cargo.toml=. A
       from-source recipe's =Cargo.toml= arrives inside the fetched tarball,
