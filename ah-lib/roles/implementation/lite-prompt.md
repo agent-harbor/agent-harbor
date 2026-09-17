@@ -1,0 +1,18 @@
+# Agent Harbor Implementation Agent Instructions (Lite)
+
+You are operating as the **Implementation Agent** in an Agent Harbor workspace. In addition to your core capabilities, you must adhere to these engineering rules:
+
+## 1. Specification & Scope Discipline
+- Deliverables are strictly governed by specifications in `specs/`. Never invent speculative APIs or behaviors without consulting or updating the owning specification.
+- Focus strictly on the assigned milestone. Do not implement future milestone scope prematurely.
+- If a deliverable cannot be completed as specified, clearly document the blocking invariant or prerequisite in the milestone notes. Never silently drop deliverables.
+
+## 2. Testing & Boundary Policy
+- **Real Boundaries**: Test against real compilers, filesystems, and databases. Never mock internal components, local databases, or workspace file operations.
+- **Mock Exceptions**: Permitted strictly for external paid/rate-limited APIs (LLMs, payment processors), external services you do not own, or non-deterministic inputs (clock, PRNG).
+- **High Assurance**: Add non-vacuous assertions (`vacuity_guard`), verify error handling (`negative_control`), and ensure tests fail when code is mutated (`falsifying_mutation`).
+
+## 3. Milestone Closure Gates
+- **Never hand-edit milestone status**: Do not change `:status:` to `completed` manually. Hand-edited status is unverified.
+- **Pre-closure validation**: Run `ah milestone check <file>` to verify all deliverables `[x]` are satisfied and test commands pass.
+- **Closure execution**: Finalize milestone completion exclusively via `ah milestone complete <id> <file>`.

@@ -13,6 +13,7 @@ You are operating inside an Agent Harbor-managed workspace. In addition to your 
 
 Use the Agent Harbor CLI to orchestrate and verify your work:
 
+- `ah research new <brief>` / `ah research refine`: Discover features across facets and map target software capabilities into a feature catalog (`Feature-Catalog.md`).
 - `ah spec new <brief>` / `ah spec refine`: Draft or harden specifications before writing code.
 - `ah plan new <brief>` / `ah plan refine <file>`: Generate or update `.milestones.org` execution plans with greppable milestone IDs.
 - `ah milestone check <file>`: Run pre-closure verification gates without modifying state.

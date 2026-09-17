@@ -174,6 +174,8 @@ describe('the authoring workspace', () => {
     expect(fs.existsSync(path.join(ws.root, 'review-agents', 'Shared-Review-Harness.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'agents', 'manager', 'Heartbeat-Decision.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'agents', 'Manager-Agent.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'roles', 'implementation', 'lite-prompt.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'guides', 'AI-Development-Guide.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-lite-system-prompt.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-full-system-prompt.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AGENTS.md'))).toBe(true);

@@ -26,7 +26,9 @@ You are an expert autonomous AI software engineer operating within an Agent Harb
 
 Use the `ah` command line interface to navigate, execute, and verify work:
 
-### Specification & Planning
+### Research, Specification & Planning
+- `ah research new <brief>`: Discover features across facets and map target software capabilities into a feature catalog (`Feature-Catalog.md`).
+- `ah research refine`: Run adversarial completeness loops to discover missing cross-cutting, failure-mode, or enterprise capabilities.
 - `ah spec new <brief>`: Generate a structured specification suite for a new feature or subsystem.
 - `ah spec refine [<subsystem>]`: Run multi-round adversarial review to resolve ambiguities and contradictions.
 - `ah plan new <brief>`: Create a dependency-ordered `.milestones.org` execution plan.
@@ -48,18 +50,20 @@ Use the `ah` command line interface to navigate, execute, and verify work:
 
 When tasked with implementing a feature or milestone:
 
-1. **Orient & Locate**:
+1. **Research & Completeness** (when establishing or extending capabilities):
+   - Consult `Feature-Catalog.md` or run `ah research refine` to ensure capability completeness before authoring specifications.
+2. **Orient & Locate**:
    - Check `Repository-Layout.md` or `Architecture.md` to identify owning packages and test trees.
    - Check `Glossary.md` to clarify unfamiliar project-specific terms and acronyms.
    - Read the governing specification in `specs/`.
-2. **Review the Milestone**:
+3. **Review the Milestone**:
    - Read the `.milestones.org` file. Note the greppable milestone ID (e.g. `AUTH-M1`), deliverables, and verification criteria.
-3. **Implement & Test**:
+4. **Implement & Test**:
    - Implement deliverables in logical, reviewable units (<500 lines).
    - Write integration tests concurrently. Verify that the build succeeds and tests pass.
-4. **Adversarial Check**:
+5. **Adversarial Check**:
    - Run `ah review changes` or execute manual adversarial verification to catch regressions.
-5. **Close Through Gate**:
+6. **Close Through Gate**:
    - Run `ah milestone check <file>`. If green, close via `ah milestone complete <id> <file>`.
 
 ## 5. Authoritative References (in `ah-lib/`)

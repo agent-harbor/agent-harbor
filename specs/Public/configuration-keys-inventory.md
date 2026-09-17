@@ -221,6 +221,27 @@ Configuration keys:
 
 **Subsystem Config Type**: `LoggingConfig`
 
+### 6. Prompts and System Prompt Delivery Configuration (ah-agents / ah-cli crates)
+
+**Primary Crate**: `ah-agents` / `ah-cli`
+
+Configuration keys:
+
+- `prompts.system-prompt-mode` (string: "auto"|"lite"|"full"|"assembly") - Global default system prompt delivery mode
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.lite-prompt` (string/URI) - Global default lite system prompt path/URI (default: `ah-lib://AH-lite-system-prompt.md`)
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.full-prompt` (string/URI) - Global default full system prompt path/URI (default: `ah-lib://AH-full-system-prompt.md`)
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.roles.<role>.system-prompt-mode` (string: "auto"|"lite"|"full"|"assembly") - Per-role mode override (supervisor, implementation, reviewer, coordinator, research, planning)
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.roles.<role>.lite-prompt` (string/URI) - Per-role lite system prompt path/URI
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.roles.<role>.full-prompt` (string/URI) - Per-role full system prompt path/URI
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+
+**Subsystem Config Type**: `PromptsConfig`
+
 ## Fleet and Server Configuration
 
 Additional configuration structures for multi-environment setups:

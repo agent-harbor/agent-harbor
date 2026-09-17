@@ -57,6 +57,29 @@ The FIRST milestone of any project should establish:
 
 This infrastructure enables all subsequent milestones to be verified.
 
+## Feature Research: Mapping the Target Software
+
+Before authoring formal specifications or milestone execution plans, complex software projects require a dedicated **Feature Research** phase. Jumping directly from a developer brief to specifications creates blind spots: agents optimize for narrow happy-path requirements while missing cross-cutting, security, platform, and failure-mode capabilities.
+
+### Constructing the Feature Map
+
+The research phase systematically explores the problem domain to build an exhaustive **Target Software Feature Map** (maintained under `specs/<project>/features/` and indexed in `Feature-Catalog.md`):
+
+1. **Multi-Facet Discovery**: Fan out research across orthogonal facets:
+   - *Functional Capabilities*: Core user workflows, CRUD mechanics, data transforms.
+   - *Non-Functional & Operational*: Performance envelopes, concurrency, resource limits, logging/telemetry, rate limiting.
+   - *Security & Isolation*: Identity, credential storage, privilege boundaries, attack surfaces, sandbox boundaries.
+   - *Platform & Environment*: Operating system differences (Darwin/Linux/Windows), file systems, network reachability.
+   - *Failure Modes & Recovery*: Network partitions, crash recovery, graceful degradation, data corruption defenses.
+2. **Provenance Tracking**: Distinguish human intent from agent derivation:
+   - `:origin: developer`: Authoritative requirements provided by the user. Non-negotiable.
+   - `:origin: agent`: Discovered requirements, industry-standard capabilities, or edge-case protections proposed by the AI during exploration.
+3. **Completeness as the Convergence Criterion**:
+   - While specification converges on **soundness** (consistency and lack of contradiction) and planning converges on **dependency coherence**, research converges on **completeness**.
+   - Adversarial research cycles (`ah research refine`) actively probe for unaddressed facets and missing capabilities until the catalog achieves closure.
+4. **Transition to Specification**:
+   - Accepted features from `Feature-Catalog.md` serve as the direct input to `ah spec new`, guaranteeing that specifications cover the entire product surface area rather than an arbitrary slice.
+
 ## Milestone Planning
 
 ### Dependencies Matter
@@ -91,9 +114,10 @@ Modern agentic development in Agent Harbor relies on specialized CLI sub-command
 
 | Phase | `ah` Command | Role & Agent Usage |
 |---|---|---|
-| **Specification** | `ah spec new <brief>`<br>`ah spec refine [<glob>]`<br>`ah spec status` | Generate and iteratively harden specification suites. `ah spec new` drafts the suite from templates; `ah spec refine` runs multi-round adversarial review to convergence. |
-| **Milestone Planning** | `ah plan new <brief>`<br>`ah plan refine <file>`<br>`ah plan status` | Create dependency-ordered `.milestones.org` files. Never begin implementation without a plan file carrying greppable milestone IDs (`AUTH-M1`). |
-| **Autonomous Execution** | `ah implement <file> <milestone>` | Execute deliverables under an outer loop (`--loop=smart`, `--loop=agentic`, `--loop=program`, `--loop=rigid`). The loop coordinates implementer, reviewer, and supervisor turns. |
+| **Feature Research** | `ah research new <brief>`<br>`ah research refine [<facets>]`<br>`ah research consolidate`<br>`ah research status` | Explore feature landscapes and generate the target software **feature map** (`specs/<project>/features/`, `Feature-Catalog.md`). Multi-round fan-out discovers features across market, technical, and user facets to **completeness** convergence. Distinguishes developer requirements (`:origin: developer`) from agent proposals (`:origin: agent`). |
+| **Specification** | `ah spec new <brief>`<br>`ah spec refine [<glob>]`<br>`ah spec status` | Generate and iteratively harden specification suites. `ah spec new` drafts the suite from templates; `ah spec refine` runs multi-round adversarial review to **soundness** convergence. |
+| **Milestone Planning** | `ah plan new <brief>`<br>`ah plan refine <file>`<br>`ah plan status` | Create dependency-ordered `.milestones.org` files from specs. Never begin implementation without a plan file carrying greppable milestone IDs (`AUTH-M1`) converged to **milestone-graph coherence**. |
+| **Autonomous Execution** | `ah implement <file> <milestone>` | Execute deliverables under an outer loop (`--loop=smart`, `--loop=agentic`, `--loop=program`, `--loop=rigid`). The loop coordinates implementer, reviewer, and supervisor turns to **milestone completion**. |
 | **Pre-Closure Integrity** | `ah milestone check <file>` | Run integrity gates without flipping milestone status. Verifies that all deliverables are checked `[x]` and verification tests pass. |
 | **Milestone Closure** | `ah milestone complete <id> <file>` | **The authoritative closure gate.** Runs `ah lint` and verification commands before updating `:status:` to `completed`. Agents must never hand-edit status tags directly. |
 | **Adversarial Review** | `ah review changes`<br>`ah review milestone <id>` | Dispatch independent reviewer agents (security, correctness, architecture, test coverage) across uncommitted diffs or completed milestones. |
@@ -104,27 +128,29 @@ Modern agentic development in Agent Harbor relies on specialized CLI sub-command
 
 ### The Agentic Development Lifecycle
 
-Every feature or refactoring task follows a structured cycle:
+Every feature or refactoring task follows a structured cycle across four convergence domains:
 
 ```
-┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
-│     SPEC        │ ───> │      PLAN       │ ───> │    IMPLEMENT    │
-│  ah spec new    │      │   ah plan new   │      │  ah implement   │
-│  ah spec refine │      │  ah plan refine │      │   (--loop=smart)│
-└─────────────────┘      └─────────────────┘      └────────┬────────┘
-                                                           │
-┌─────────────────┐      ┌─────────────────┐               │
-│      CLOSE      │ <─── │     REVIEW      │ <─────────────┘
-│   ah milestone  │      │ah review changes│
-│     complete    │      │  (multi-lens)   │
-└─────────────────┘      └─────────────────┘
+┌──────────────────┐      ┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
+│     RESEARCH     │ ───> │      SPEC       │ ───> │      PLAN       │ ───> │    IMPLEMENT    │
+│  ah research new │      │  ah spec new    │      │   ah plan new   │      │  ah implement   │
+│ah research refine│      │  ah spec refine │      │  ah plan refine │      │   (--loop=smart)│
+│  (Completeness)  │      │   (Soundness)   │      │   (Coherence)   │      │  (Verification) │
+└──────────────────┘      └─────────────────┘      └─────────────────┘      └────────┬────────┘
+                                                                                     │
+┌──────────────────┐                               ┌─────────────────┐               │
+│      CLOSE       │ <──────────────────────────── │     REVIEW      │ <─────────────┘
+│   ah milestone   │                               │ah review changes│
+│     complete     │                               │  (multi-lens)   │
+└──────────────────┘                               └─────────────────┘
 ```
 
-1. **Spec First (`ah spec`)**: Draft or update specifications before touching code. For complex subsystems, run `ah spec refine` to eliminate contradictions and ambiguities.
-2. **Plan Milestones (`ah plan`)**: Decompose work into incremental milestones with greppable IDs and verifiable test commands.
-3. **Implement with Verification (`ah implement`)**: Run the implementation loop. Write tests first or concurrently; verify against real compilers and filesystems.
-4. **Adversarial Review (`ah review`)**: Before closing, run independent reviews over the uncommitted working tree to catch subtle regressions.
-5. **Gate-Enforced Closure (`ah milestone complete`)**: Conclude work through the boundary gate.
+1. **Feature Research & Discovery (`ah research`)**: Discover and map the target software feature landscape before writing formal specifications. Produces a structured feature catalog (`features/`, `Feature-Catalog.md`) tracking provenance (`:origin: developer` vs `:origin: agent`). Runs multi-round discovery across market, user, and technical facets to **completeness** convergence.
+2. **Spec First (`ah spec`)**: Translate the feature map into formal specifications (`specs/`) before touching code. For complex subsystems, run `ah spec refine` to eliminate contradictions and ambiguities to **soundness** convergence.
+3. **Plan Milestones (`ah plan`)**: Decompose specifications into incremental milestones with greppable IDs and verifiable test commands, converging to **milestone-graph coherence**.
+4. **Implement with Verification (`ah implement`)**: Run the implementation loop. Write tests first or concurrently; verify against real compilers and filesystems to reach **milestone completion**.
+5. **Adversarial Review (`ah review`)**: Before closing, run independent reviews over the uncommitted working tree to catch subtle regressions.
+6. **Gate-Enforced Closure (`ah milestone complete`)**: Conclude work through the boundary gate.
 
 ## Code Quality Expectations
 

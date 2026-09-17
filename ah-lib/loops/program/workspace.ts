@@ -207,8 +207,10 @@ const ASSET_DIRECTORIES = [
   'workflows',
   'review-agents',
   'agents',
+  'roles',
   'skills',
   'specs',
+  'guides',
   'templates',
   'extras',
 ] as const;
