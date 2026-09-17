@@ -6842,6 +6842,10 @@ computer-use-macos-appium-mac2:
 computer-use-macos-xcode-toolchain:
     tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh
 
+# Smoke test (M0.c Stage A): verify the private SkyLight session symbols still resolve, read-only
+computer-use-macos-skylight-session-probe:
+    tests/computer-use/smoke_macos_skylight_session_symbols_resolve.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
