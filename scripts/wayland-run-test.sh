@@ -208,12 +208,16 @@ if [[ "$STREAM" == "1" ]]; then
   fi
 fi
 
-# XDG_RUNTIME_DIR is required by Weston for socket creation.
+# XDG_RUNTIME_DIR is required by Wayland compositors (Weston, Sway, Cage) for socket creation.
 # On modern distros with systemd, this is typically /run/user/$UID.
-# In containerized/nix shells it might not exist, so create a temp dir.
-if [[ -z "${XDG_RUNTIME_DIR:-}" ]] || [[ ! -d "${XDG_RUNTIME_DIR:-}" ]]; then
-  export XDG_RUNTIME_DIR="$(mktemp -d)"
-  echo "Warning: XDG_RUNTIME_DIR not set, using temp dir: $XDG_RUNTIME_DIR"
+# In containerized/nix shells or CI runners, it might not exist or TMPDIR might be set to
+# a deeply nested path. Linux AF_UNIX sockets (sockaddr_un.sun_path) have a strict 108-byte
+# limit; Sway IPC sockets ($XDG_RUNTIME_DIR/sway-ipc.<uid>.<pid>.sock) fail to bind if
+# XDG_RUNTIME_DIR is too long (> 60 chars). Ensure a short directory in /tmp with 0700 permissions.
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]] || [[ ! -d "${XDG_RUNTIME_DIR:-}" ]] || [[ ${#XDG_RUNTIME_DIR} -gt 60 ]]; then
+  export XDG_RUNTIME_DIR="$(mktemp -d /tmp/ah-wl-XXXXXX)"
+  chmod 0700 "$XDG_RUNTIME_DIR"
+  echo "Using short XDG_RUNTIME_DIR for UNIX socket length safety: $XDG_RUNTIME_DIR"
   CLEANUP_XDG=1
 fi
 
@@ -267,6 +271,7 @@ sway)
       exit 1
     fi
     for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+      [[ -e "$sock" ]] || continue
       [[ "$sock" == *.lock ]] && continue
       if ! echo "$EXISTING_SOCKETS" | grep -q "^${sock}$"; then
         NEW_SOCKET=$(basename "$sock")
@@ -316,6 +321,7 @@ cage)
   # Find the new socket Cage created
   NEW_SOCKET=""
   for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+    [[ -e "$sock" ]] || continue
     [[ "$sock" == *.lock ]] && continue
     if ! echo "$EXISTING_SOCKETS" | grep -q "^${sock}$"; then
       NEW_SOCKET=$(basename "$sock")
