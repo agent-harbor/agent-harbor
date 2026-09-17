@@ -220,7 +220,7 @@ impl CodexCredentialHolder {
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty())
             .context("Native login has no refresh token")?;
-        let response = self
+        let sent = self
             .client
             .post(&self.refresh_endpoint)
             .json(&serde_json::json!({
@@ -229,7 +229,28 @@ impl CodexCredentialHolder {
                 "refresh_token": refresh_token
             }))
             .send()
-            .await?;
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                // The token service spends a refresh token only when it
+                // receives it. A request that never connected (no network, a
+                // failed DNS lookup, a refused connection or TLS handshake)
+                // left the token unused, so the marker is cleared: otherwise an
+                // internet drop at the moment of a refresh would demand a new
+                // sign-in. Any later failure may have delivered the token, so
+                // the marker stays.
+                if error.is_connect() {
+                    let journal = self.journal_path();
+                    tokio::task::spawn_blocking(move || match std::fs::remove_file(journal) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                        _ => Ok(()),
+                    })
+                    .await??;
+                }
+                return Err(error.into());
+            }
+        };
         ensure!(
             response.status().is_success(),
             "Native login refresh failed; sign in again"

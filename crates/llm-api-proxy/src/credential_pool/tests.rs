@@ -115,9 +115,11 @@ impl Fixture {
             quota_probe_seconds: 60,
             request_timeout_seconds: 10,
             usage_weights: UsageWeights::default(),
-            // Most tests pin down admission itself, so a busy slot is refused
-            // at once here; the tests of waiting opt in.
+            // Most tests pin down admission itself, so a busy slot or an
+            // unreachable holder is refused at once here; the tests of waiting
+            // opt in.
             admission_wait_seconds: 0,
+            unreachable_wait_seconds: 0,
         };
         Self {
             directory,
@@ -1090,6 +1092,89 @@ async fn pool_holder_ambiguous_refresh_cannot_reuse_token_after_restart() {
     assert!(config.auth_file.with_extension("refresh-pending.json").exists());
 }
 
+#[tokio::test]
+async fn pool_holder_refresh_that_never_connected_is_retried_once_the_network_is_back() {
+    // An internet drop at the moment of a refresh must not demand a new
+    // sign-in: a refresh request that never connected spent no token.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new("refresh-without-network");
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(|headers: HeaderMap| async move {
+            if headers.get("authorization").is_some_and(|v| v == "Bearer refreshed-token") {
+                (StatusCode::OK, SUCCESS)
+            } else {
+                (StatusCode::UNAUTHORIZED, "expired")
+            }
+        }),
+    ))
+    .await;
+    let (refresh_url, refresh_address) = vacant_holder_address().await;
+    let config = managed_holder_config(&f);
+    let marker = config.auth_file.with_extension("refresh-pending.json");
+    let holder = holder::CodexCredentialHolder::open_with_endpoints(
+        config.clone(),
+        upstream.url.clone(),
+        refresh_url,
+    )
+    .expect("managed holder");
+
+    let offline = holder_request(&f, &holder).await.0;
+    assert_ne!(offline, StatusCode::OK);
+    assert!(!marker.exists(), "a refresh that never left spent no token");
+
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let count = refresh_count.clone();
+    let listener = tokio::net::TcpListener::bind(refresh_address).await.expect("rebind");
+    let _refresh = serve_on(
+        listener,
+        Router::new().route(
+            "/v1/responses",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["refresh_token"], "refresh-1");
+                    axum::Json(serde_json::json!({
+                        "access_token": "refreshed-token", "refresh_token": "refresh-2"
+                    }))
+                }
+            }),
+        ),
+    );
+
+    assert_eq!(holder_request(&f, &holder).await.0, StatusCode::OK);
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+    assert!(!marker.exists());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config.auth_file).expect("native file"))
+            .expect("native json");
+    assert_eq!(saved["tokens"]["refresh_token"], "refresh-2");
+}
+
+#[tokio::test]
+async fn pool_holder_refresh_cut_off_after_connecting_keeps_its_marker() {
+    // The refresh request may have reached the token service before the
+    // connection broke, so the token may be spent: never send it again.
+    let f = Fixture::new("refresh-cut-off");
+    let (upstream, _) = fake_holder(f.log.clone(), StatusCode::UNAUTHORIZED, "expired").await;
+    let (refresh_url, refresh) = slow_failing_holder_address(Duration::from_millis(200)).await;
+    let config = managed_holder_config(&f);
+    let holder = holder::CodexCredentialHolder::open_with_endpoints(
+        config.clone(),
+        upstream.url.clone(),
+        refresh_url,
+    )
+    .expect("managed holder");
+
+    assert_ne!(holder_request(&f, &holder).await.0, StatusCode::OK);
+    assert!(
+        config.auth_file.with_extension("refresh-pending.json").exists(),
+        "a refresh that may have been delivered stays unresolved"
+    );
+    refresh.abort();
+}
+
 /// The exact rate-limit header set observed from the ChatGPT Codex backend,
 /// including the identity-bearing fields a borrower must never receive.
 fn upstream_capacity_headers() -> HeaderMap {
@@ -1851,7 +1936,9 @@ async fn pool_http_unreachable_donor_is_waited_for_until_it_answers() {
 #[tokio::test]
 async fn pool_http_donor_that_stays_unreachable_is_refused_after_the_wait_and_says_so() {
     let mut f = Fixture::new("unreachable-donor-stays-down");
-    f.config.admission_wait_seconds = 3;
+    // Only the unreachable-holder wait: a busy slot would still be refused at
+    // once, and the holder is waited for regardless.
+    f.config.unreachable_wait_seconds = 3;
     let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
     let (donor_url, _) = vacant_holder_address().await;
     f.config.accounts[0].responses_url = personal.url.clone();
@@ -1866,7 +1953,7 @@ async fn pool_http_donor_that_stays_unreachable_is_refused_after_the_wait_and_sa
 
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(elapsed >= Duration::from_secs(3), "held for the whole wait");
-    assert!(elapsed < Duration::from_secs(15), "and no longer");
+    assert!(elapsed < Duration::from_secs(6), "and no longer");
     let error: serde_json::Value = serde_json::from_slice(&body).expect("structured error");
     assert_eq!(error["error"]["code"], "no_eligible_account");
     let message = error["error"]["message"].as_str().expect("message");
@@ -1878,6 +1965,10 @@ async fn pool_http_donor_that_stays_unreachable_is_refused_after_the_wait_and_sa
         message.contains("for the shared account to come back"),
         "{message}"
     );
+    assert!(
+        message.ends_with("Try again once it is back online."),
+        "{message}"
+    );
     let runtime = pool.runtime.lock().expect("ledger");
     let bob = &runtime.ledger.accounts["bob-account"];
     assert!(bob.consecutive_failures >= 2, "the holder was probed again");
@@ -1885,6 +1976,169 @@ async fn pool_http_donor_that_stays_unreachable_is_refused_after_the_wait_and_sa
         bob.observed.as_ref().expect("observed").outcome,
         "unreachable"
     );
+}
+
+/// A holder address that accepts each connection and closes it after `delay`
+/// without answering, the way an attempt over a broken network path fails
+/// only when a timeout runs out.
+async fn slow_failing_holder_address(delay: Duration) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                drop(socket);
+            });
+        }
+    });
+    (format!("http://{address}/v1/responses"), task)
+}
+
+#[tokio::test]
+async fn pool_http_unreachable_wait_counts_the_time_spent_failing_to_connect() {
+    // Regression: on 2026-09-17 the three-minute wait counted only the pauses
+    // between probes, not the ten-second connect timeout each probe ran into,
+    // and held a turn for five minutes and twenty seconds.
+    let mut f = Fixture::new("unreachable-wait-on-the-clock");
+    f.config.unreachable_wait_seconds = 2;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor_url, donor) = slow_failing_holder_address(Duration::from_millis(1_500)).await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor_url;
+    let pool = f.open();
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+
+    let started = std::time::Instant::now();
+    let (status, body) = request(&f, &pool, &alice, CONTEXT).await;
+    let elapsed = started.elapsed();
+    f.log.record(("refused after", elapsed, &body));
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // The first attempt fails at 1.5 s and the wait begins; the probe one
+    // second later fails at 4 s, by when the two-second budget is spent.
+    // Counting only the pauses would probe once more and refuse at 6.5 s.
+    assert!(
+        elapsed >= Duration::from_millis(3_500),
+        "waited and probed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(5_300),
+        "failed attempts count against the wait: {elapsed:?}"
+    );
+    donor.abort();
+}
+
+#[tokio::test]
+async fn pool_http_unreachable_donor_is_waited_for_longer_than_a_busy_slot() {
+    // An internet drop lasts minutes, so an unreachable holder has its own,
+    // longer wait, and the turn carries on by itself once it answers.
+    let mut f = Fixture::new("unreachable-longer-wait");
+    f.config.admission_wait_seconds = 1;
+    f.config.unreachable_wait_seconds = 20;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor_url, donor_address) = vacant_holder_address().await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor_url;
+    let pool = f.open();
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+    let (router, donor_seen) = fake_holder_router(f.log.clone(), StatusCode::OK, SUCCESS);
+    let returning = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let listener = tokio::net::TcpListener::bind(donor_address).await.expect("rebind");
+        serve_on(listener, router)
+    });
+
+    let started = std::time::Instant::now();
+    let (status, body) = request(&f, &pool, &alice, CONTEXT).await;
+    let elapsed = started.elapsed();
+    f.log.record(("served after", elapsed));
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), SUCCESS.as_bytes());
+    assert!(
+        elapsed >= Duration::from_millis(2_500),
+        "outlasted the one-second slot wait: {elapsed:?}"
+    );
+    assert_eq!(donor_seen.lock().expect("donor").len(), 1);
+    drop(returning.await.expect("holder task"));
+}
+
+#[tokio::test]
+async fn pool_http_requests_held_through_an_outage_share_the_returning_holder() {
+    // After an outage several held sessions reach the returning holder at
+    // once. The one that finds its only lending slot taken must keep waiting,
+    // although the one-second slot wait ran out long ago, and must take the
+    // slot as soon as it frees rather than at its next probe.
+    let mut f = Fixture::new("unreachable-returns-busy");
+    f.config.admission_wait_seconds = 1;
+    f.config.unreachable_wait_seconds = 20;
+    let (personal, _) = fake_holder(f.log.clone(), StatusCode::TOO_MANY_REQUESTS, QUOTA).await;
+    let (donor_url, donor_address) = vacant_holder_address().await;
+    f.config.accounts[0].responses_url = personal.url.clone();
+    f.config.accounts[1].responses_url = donor_url;
+    f.config.accounts[1].max_shared_requests = None;
+    f.config.members[0].max_borrowed_requests = None;
+    let pool = f.open();
+    let alice = read_secret(&f.config.members[0].token_file).expect("member key");
+    let call = || {
+        let pool = pool.clone();
+        let alice = alice.clone();
+        tokio::spawn(async move { open_stream(&pool, &alice).await })
+    };
+    // Staggered, so each has failed to reach the holder itself: the first
+    // probes at 1 s and 3 s, the second at 1.3 s and 3.3 s.
+    let first = call();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = call();
+
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(
+        !first.is_finished() && !second.is_finished(),
+        "both are held for the holder"
+    );
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind(donor_address).await.expect("rebind");
+    let _donor = serve_on(listener, gated_holder_router(gate.clone()));
+
+    // Both probe about three seconds in; one takes the slot.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !first.is_finished() && !second.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("one call reached the returning holder");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let (served, waiting) = if first.is_finished() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(
+        !waiting.is_finished(),
+        "the other keeps waiting rather than being refused"
+    );
+    let served = served.await.expect("task");
+    assert_eq!(served.status(), StatusCode::OK);
+
+    gate.notify_one();
+    let body = axum::body::to_bytes(served.into_body(), MAX_REQUEST_BYTES)
+        .await
+        .expect("first body");
+    assert!(body.ends_with(SUCCESS.as_bytes()));
+    // Well inside the five-second probe delay due next: the freed slot wakes it.
+    let second = tokio::time::timeout(Duration::from_millis(2_500), waiting)
+        .await
+        .expect("admitted as soon as the slot freed")
+        .expect("task");
+    f.log.record(("waited request", second.status()));
+    assert_eq!(second.status(), StatusCode::OK);
+    gate.notify_one();
+    let body = axum::body::to_bytes(second.into_body(), MAX_REQUEST_BYTES)
+        .await
+        .expect("second body");
+    assert!(body.ends_with(SUCCESS.as_bytes()));
 }
 
 #[tokio::test]
@@ -3204,7 +3458,12 @@ async fn pool_token_budget_is_charged_from_what_each_reply_consumed() {
 
 /// A holder whose replies stream their first part and then wait for `gate`.
 async fn gated_holder(gate: Arc<tokio::sync::Notify>) -> Server {
-    let router = Router::new().route(
+    serve(gated_holder_router(gate)).await
+}
+
+/// A holder whose replies start at once and finish only when `gate` is notified.
+fn gated_holder_router(gate: Arc<tokio::sync::Notify>) -> Router {
+    Router::new().route(
         "/v1/responses",
         post(move |_headers: HeaderMap, _body: Bytes| {
             let gate = gate.clone();
@@ -3230,8 +3489,7 @@ async fn gated_holder(gate: Arc<tokio::sync::Notify>) -> Server {
                 Response::new(Body::from_stream(stream))
             }
         }),
-    );
-    serve(router).await
+    )
 }
 
 #[tokio::test]
@@ -3947,7 +4205,28 @@ fn refusal_messages_name_the_limit_without_naming_any_account() {
     assert!(!mixed.contains("Try again"), "{mixed}");
     assert!(refusal_message(&[], window, Duration::ZERO).contains("no account is shared with you"));
 
-    for message in [&message, &own_full, &tokens, &mixed] {
+    let offline = refusal_message(
+        &[
+            own(Blocked::Exhausted),
+            donor("work-account", Blocked::Unreachable),
+        ],
+        window,
+        Duration::from_secs(1_830),
+    );
+    assert!(
+        offline.contains("the account shared with you is offline, its holder not reachable"),
+        "{offline}"
+    );
+    assert!(
+        offline.contains("waited 30 minutes for the shared account to come back"),
+        "{offline}"
+    );
+    assert!(
+        offline.ends_with("Try again once it is back online."),
+        "{offline}"
+    );
+
+    for message in [&message, &own_full, &tokens, &mixed, &offline] {
         for identity in ["georgi", "work-account", "a-account", "b-account"] {
             assert!(!message.contains(identity), "{message} names {identity}");
         }
@@ -3980,7 +4259,13 @@ fn pool_policy_waits_for_busy_slots_by_default_within_an_hour() {
     });
     let mut config: PoolConfig = serde_json::from_value(policy).expect("policy without the field");
     assert_eq!(config.admission_wait_seconds, 180);
+    assert_eq!(config.unreachable_wait_seconds, 1800);
     config.validate().expect("default policy is valid");
+    config.unreachable_wait_seconds = 86400;
+    config.validate().expect("a day is allowed");
+    config.unreachable_wait_seconds = 86401;
+    assert!(config.validate().is_err());
+    config.unreachable_wait_seconds = 1800;
     config.admission_wait_seconds = 3601;
     assert!(config.validate().is_err());
 }

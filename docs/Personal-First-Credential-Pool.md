@@ -271,17 +271,34 @@ way and never triggers borrowing: a broken own login is surfaced as-is.
 
 An **unreachable** donor is different from a rejected login: a holder on a
 manager's own machine is reached over the tailnet, and a path change there drops
-connections for seconds. On 2026-09-17 such a blip, with every other account
-used up, refused two sessions' calls at once. So when no other account can take
-the request, a donor whose holder could not be reached, by this request or by an
-earlier one during its cooldown, is waited for like a busy slot, within the same
-`admission_wait_seconds`. The request probes that holder again after 1, 2, 5, 10
-and then every 20 seconds, ignoring the cooldown for the probe, and a success
-clears the cooldown for everyone. Another usable account is still taken at once,
-and limits that persist, such as a spent budget, are still refused at once. A
-request that waits out the whole budget is refused with the account described as
-"offline, its holder not reachable". A donor cooling down after a 401 or 403 is
-not waited for.
+connections for seconds, while an internet drop at either end lasts minutes. On
+2026-09-17 a blip, with every other account used up, refused two sessions' calls
+at once, and later that day the only donor's machine was off the internet for
+about ten minutes. So when no other account can take the request, a donor whose
+holder could not be reached, by this request or by an earlier one during its
+cooldown, is waited for, for up to `unreachable_wait_seconds` (default 1800, at
+most 86400), or `admission_wait_seconds` if that is longer. The request probes
+that holder again after 1, 2, 5, 10 and then every 20 seconds, ignoring the
+cooldown for the probe, and a success clears the cooldown for everyone. The
+member's turn then carries on by itself once the holder answers; Codex waits for
+a response to start without a time limit of its own. Once anyone reaches the
+holder, the requests still waiting take its slots as they free, and they keep the
+longer budget even if they now wait for a busy slot. Another usable account is
+still taken at once, and limits that persist, such as a spent budget, are still
+refused at once. A request that waits out the whole budget is refused with the
+account described as "offline, its holder not reachable". A donor cooling down
+after a 401 or 403 is not waited for.
+
+Every wait is measured on the clock from when the request first had to wait,
+including the attempts made meanwhile: a probe of an unreachable holder can take
+as long as the ten-second connect timeout, and counting only the pauses between
+probes stretched a three-minute wait to five minutes and twenty seconds. A
+request can still overrun its budget by one attempt.
+
+A holder whose token refresh never reached the token service, because the
+network was down, clears its refresh marker and refreshes again on the next
+request. Only a refresh that may have been delivered keeps the marker and needs
+a new sign-in, since the token service spends a refresh token once.
 
 A transient provider overload is waited out on the same account rather than
 failed back to the client or moved to a colleague. Detection is Agent Harbor's
@@ -457,6 +474,7 @@ Example `pool.json` for two operators:
   "quota_probe_seconds": 300,
   "request_timeout_seconds": 300,
   "admission_wait_seconds": 180,
+  "unreachable_wait_seconds": 1800,
   "members": [
     {
       "id": "operator-a",
