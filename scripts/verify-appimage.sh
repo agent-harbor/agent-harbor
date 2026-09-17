@@ -45,11 +45,14 @@ echo "=== Verifying AppImage in Ubuntu 24.04 container ==="
 echo "AppImage: ${APPIMAGE_ABS}"
 echo ""
 
+chmod +x "${APPIMAGE_ABS}"
+
 # --privileged is needed because AppImage may use FUSE to mount itself,
 # and the nix-appimage variant uses User Namespaces which require
 # unprivileged user namespaces to be enabled in the kernel.
 docker run --rm --network host \
   --privileged \
+  --tmpfs /tmp:exec,mode=1777 \
   -v "${APPIMAGE_ABS}:/pkg/agent-harbor.AppImage:ro" \
   ubuntu:24.04 \
   bash -c '
@@ -57,10 +60,10 @@ docker run --rm --network host \
 
     echo "[1/3] Setting up AppImage environment..."
     apt-get update -qq && apt-get install -y -qq fuse libfuse2 curl > /dev/null 2>&1
-    cp /pkg/agent-harbor.AppImage /tmp/agent-harbor.AppImage
-    chmod +x /tmp/agent-harbor.AppImage
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+    ln -sf /pkg/agent-harbor.AppImage /tmp/agent-harbor.AppImage
     # Create a symlink for easier invocation
-    ln -sf /tmp/agent-harbor.AppImage /usr/local/bin/ah
+    ln -sf /pkg/agent-harbor.AppImage /usr/local/bin/ah
     echo "      AppImage prepared."
     echo ""
 
