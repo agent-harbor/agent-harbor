@@ -233,6 +233,7 @@ async fn seed_live_byo_gateway(
             serial_hex: serial.to_string(),
             tenant: org_id.to_string(),
             team_id: Some(team_id.to_string()),
+            owner_user_id: None,
             project: None,
             vm_id: executor_id.to_string(),
             spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{executor_id}"),
@@ -2299,6 +2300,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
             byo_executor_enabled: true,
             managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -4156,6 +4158,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
             byo_executor_enabled: true,
             managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,

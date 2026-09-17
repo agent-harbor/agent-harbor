@@ -81,6 +81,8 @@ pub enum EnrollCommands {
     SetDefault(SetDefaultArgs),
     /// Remove an enrollment + wipe its identity material.
     Uninstall(UninstallArgs),
+    /// Widen an owner-scoped (self-enrolled) enrollment to a team.
+    Share(ShareArgs),
     /// Force the daemon to re-read enrollments.toml right now.
     Reload,
     /// OS-service lifecycle subgroup (`enable`, `disable`, `status`, `restart`).
@@ -149,6 +151,30 @@ pub struct InstallArgs {
     pub default: bool,
 }
 
+/// `ah enroll share --team <id>` — widen an owner-scoped enrollment.
+///
+/// A self-enrolled executor is owner-scoped: placement only considers it for
+/// its enrolling user's own sessions (Executor-Enrollment.md §2.4.5). This
+/// command is the documented way to widen that, and the widening is authorized
+/// **server-side** against the caller's live team membership — passing a team
+/// you do not belong to is refused rather than recorded.
+#[derive(Debug, Clone, Args)]
+pub struct ShareArgs {
+    /// The team to widen this enrollment to.
+    #[arg(long = "team")]
+    pub team: String,
+
+    /// Which enrollment to widen. Defaults to the registry's default row.
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Override the executor id instead of reading it from the enrollment's
+    /// staged bootstrap identity. Useful for an operator widening a row this
+    /// host does not hold.
+    #[arg(long)]
+    pub executor: Option<String>,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct StatusArgs {
     pub name: Option<String>,
@@ -205,7 +231,7 @@ pub struct DaemonSetArgs {
 }
 
 impl EnrollArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult) -> Result<()> {
         let paths = paths::EnrollmentPaths::resolve(
             self.state_dir.as_deref(),
             self.control_socket.as_deref(),
@@ -220,6 +246,7 @@ impl EnrollArgs {
             EnrollCommands::Resume(args) => run_resume(&paths, args).await,
             EnrollCommands::SetDefault(args) => run_set_default(&paths, args).await,
             EnrollCommands::Uninstall(args) => run_uninstall(&paths, args).await,
+            EnrollCommands::Share(args) => run_share(&paths, config, args).await,
             EnrollCommands::Reload => run_reload(&paths).await,
             EnrollCommands::Daemon(args) => run_daemon(&paths, args).await,
         }
@@ -462,6 +489,99 @@ async fn run_uninstall(paths: &paths::EnrollmentPaths, args: UninstallArgs) -> R
 
     println_line(&format!("enrollment '{}' uninstalled", args.name));
     Ok(())
+}
+
+/// `ah enroll share --team <id>`.
+///
+/// Resolves which enrollment to widen, which executor row it holds, and which
+/// platform session authenticates the call, then asks the server to widen it.
+/// The client does **no** authorization of its own: whether the caller may
+/// widen this enrollment, and whether they are a live member of the target
+/// team, are decided server-side against current database membership
+/// (Executor-Enrollment.md §3.4.1), because a client-side check is advice and a
+/// server-side one is a control.
+async fn run_share(
+    paths: &paths::EnrollmentPaths,
+    config: &crate::config::ConfigResult,
+    args: ShareArgs,
+) -> Result<()> {
+    let team = args.team.trim();
+    if team.is_empty() {
+        bail!("ah enroll share: --team requires a team id");
+    }
+
+    let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())
+        .context("load enrollment registry")?;
+    let name = match args.name.as_deref() {
+        Some(name) => name.to_string(),
+        None => registry
+            .default
+            .clone()
+            .context("no default enrollment; pass --name <enrollment>")?,
+    };
+    let entry = registry.get(&name).with_context(|| format!("enrollment '{name}' not found"))?;
+
+    let executor_id = match args.executor.as_deref() {
+        Some(executor) => executor.to_string(),
+        None => read_staged_executor_id(entry)?,
+    };
+
+    // The bearer token comes from the platform session for this enrollment's
+    // server, which is the same credential §2.4.2's self-enroll mint uses.
+    let credentials_dir = crate::login::credentials_dir(config)?;
+    let session_path = crate::login::session::SessionStore::path_in(&credentials_dir);
+    let sessions = crate::login::session::SessionStore::load(&session_path)
+        .with_context(|| format!("load platform sessions from {}", session_path.display()))?;
+    let server = entry.remote_server.trim_end_matches('/').to_string();
+    let session = sessions.get(&server).with_context(|| {
+        format!("no platform session for {server}; run `ah login --server {server}` first")
+    })?;
+
+    let url = format!("{server}/api/v1/executors/{executor_id}/share");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("build HTTP client")?;
+    let response = client
+        .post(&url)
+        .bearer_auth(&session.access_token)
+        .json(&serde_json::json!({ "team_id": team }))
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        // Surface the server's error body verbatim: for a withheld verb it is
+        // the diagnostic that names the policy, and paraphrasing it would
+        // discard the only actionable part.
+        bail!("POST {url} -> HTTP {status}: {body}");
+    }
+
+    println_line(&format!(
+        "enrollment '{name}' ({executor_id}) shared with team {team}"
+    ));
+    Ok(())
+}
+
+/// The server-authoritative executor id for an enrollment, read back from the
+/// bootstrap payload the redemption path persisted.
+fn read_staged_executor_id(entry: &EnrollmentEntry) -> Result<String> {
+    let bootstrap = entry.bootstrap_source.as_ref().with_context(|| {
+        format!(
+            "enrollment '{}' has no staged bootstrap identity; pass --executor <id>",
+            entry.name
+        )
+    })?;
+    let raw =
+        fs::read_to_string(bootstrap).with_context(|| format!("read {}", bootstrap.display()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", bootstrap.display()))?;
+    parsed
+        .pointer("/vm_id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .with_context(|| format!("{} has no vm_id", bootstrap.display()))
 }
 
 async fn run_reload(paths: &paths::EnrollmentPaths) -> Result<()> {

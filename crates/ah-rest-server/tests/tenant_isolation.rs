@@ -5380,6 +5380,7 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
                 serial_hex: serial.to_string(),
                 tenant: org_id.to_string(),
                 team_id: None,
+                owner_user_id: None,
                 project: None,
                 vm_id: executor_id.to_string(),
                 spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),

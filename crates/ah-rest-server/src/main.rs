@@ -167,31 +167,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(root) = std::env::var("AH_MARKETING_ROOT").ok().filter(|s| !s.is_empty()) {
         config.platform.marketing_root = Some(root);
     }
-    if let Some(path) = std::env::var_os("AH_EXECUTOR_SVID_CA_CERT_FILE").filter(|s| !s.is_empty())
-    {
-        config.platform.executor_svid_ca_cert_path = Some(path.into());
-    }
-    if let Some(path) = std::env::var_os("AH_EXECUTOR_SVID_CA_KEY_FILE").filter(|s| !s.is_empty()) {
-        config.platform.executor_svid_ca_key_path = Some(path.into());
-    }
-    if let Some(domain) = std::env::var("AH_EXECUTOR_TRUST_DOMAIN").ok().filter(|s| !s.is_empty()) {
-        config.platform.executor_trust_domain = Some(domain);
-    }
-    if let Some(url) = std::env::var("AH_EXECUTOR_GATEWAY_URL").ok().filter(|s| !s.is_empty()) {
-        config.platform.executor_gateway_url = Some(url);
-    }
-    if let Ok(value) = std::env::var("AH_BYO_EXECUTOR_ENABLED") {
-        config.platform.byo_executor_enabled = matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        );
-    }
-    if let Ok(value) = std::env::var("AH_MANAGED_EXECUTOR_ENABLED") {
-        config.platform.managed_executor_enabled = matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        );
-    }
+    // The executor-enrollment environment overrides live on the config type
+    // so `ah server start` reads them identically.
+    config.platform.apply_executor_env_overrides();
 
     tracing::info!(
         bind_addr = %config.bind_addr,

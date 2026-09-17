@@ -146,6 +146,41 @@ fn principal_can_manage_executors(principal: &AuthenticatedTenantPrincipal) -> b
     })
 }
 
+/// Does this principal's live role grant the `executor.self_enroll` verb
+/// (Executor-Enrollment.md §3.4.1)?
+///
+/// This asks the **same** central matrix `principal_can_manage_executors` asks,
+/// rather than comparing role strings here — there must be exactly one
+/// authority on "does role R grant verb V". `SelfEnrollExecutor` is granted to
+/// every canonical member role, including `viewer`: per §2.4.5, adding the
+/// laptop you are sitting at is not an administrative act on a shared fleet.
+///
+/// The role grant is necessary but not sufficient; the caller's tenant must
+/// also still *offer* the verb (see `OrgExecutorPolicyStore`).
+fn principal_can_self_enroll(principal: &AuthenticatedTenantPrincipal) -> bool {
+    principal.role.as_deref().is_some_and(|role| {
+        ah_platform_api::middleware::role_grants(
+            role,
+            ah_platform_api::middleware::Permission::SelfEnrollExecutor,
+        ) || matches!(role, "admin" | "platform_admin")
+    })
+}
+
+/// Default bootstrap-capability lifetime, shared by the operator mint and the
+/// self-enroll mint so the two cannot drift.
+const MINT_TTL_DEFAULT_SECS: u64 = 600;
+/// Floor on an operator-requested lifetime.
+const MINT_TTL_MIN_SECS: u64 = 60;
+/// Ceiling on any bootstrap capability: §2.4.2's "≤ 15-minute" budget.
+const MINT_TTL_MAX_SECS: u64 = 900;
+
+/// The `policy_decision_log` verb for a self-enroll mint decision.
+const VERB_SELF_ENROLL: &str = "executor.self_enroll";
+/// The `policy_decision_log` verb for widening an owner-scoped enrollment.
+/// §3.4.1 lets the executor plane add executor-specific verbs to the shared
+/// decision-record contract; this is one.
+const VERB_SHARE: &str = "executor.share";
+
 fn tenant_scoped_executor_id(org_id: &str, display_id: &str) -> String {
     use sha2::{Digest, Sha256};
 
@@ -154,6 +189,43 @@ fn tenant_scoped_executor_id(org_id: &str, display_id: &str) -> String {
     hasher.update(org_id.as_bytes());
     let digest = hex::encode(hasher.finalize());
     format!("byo-{}-{display_id}", &digest[..16])
+}
+
+/// Blind a device id for use inside a tenant-visible executor id.
+///
+/// The `device_id` itself is already non-identifying by construction (§2.4.3),
+/// but it is also the value the daemon presents on every mint, and an executor
+/// id is visible to every member of the org in the fleet view. Hashing it again
+/// — domain-separated and salted with the org — keeps the two surfaces
+/// independent: reading a fleet listing tells you nothing you could replay at
+/// the mint endpoint, and the same laptop in two orgs produces two unlinkable
+/// fingerprints.
+fn device_fingerprint(org_id: &str, device_id: &ah_device_id::DeviceId) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"agent-harbor/byo-executor-device-namespace/v1\0");
+    // Length-prefix the org so no pair of (org, device) inputs can be shifted
+    // into the same byte string.
+    hasher.update((org_id.len() as u64).to_be_bytes());
+    hasher.update(org_id.as_bytes());
+    hasher.update(device_id.as_str().as_bytes());
+    hex::encode(hasher.finalize())[..32].to_string()
+}
+
+/// The deterministic executor id for one `(tenant, device_id)` pair.
+///
+/// This is the whole mechanism behind "a machine that was reaped and comes back
+/// is bound to the **same** executor row rather than creating a second fleet
+/// entry" (API.md §Executor Fleet). It is a pure function of the tenant and the
+/// device id: the human-facing `device_name` is deliberately **not** an input,
+/// because §2.4.3 says the name is never an identity — folding it in would turn
+/// `ah login --device-name` into a way to fork your own fleet entry.
+///
+/// It routes through [`tenant_scoped_executor_id`] so the operator flow and the
+/// self-enroll flow share one tenant-namespacing rule.
+fn device_scoped_executor_id(org_id: &str, device_id: &ah_device_id::DeviceId) -> String {
+    tenant_scoped_executor_id(org_id, &device_fingerprint(org_id, device_id))
 }
 
 /// Mint a short-lived, single-use enrollment capability for a BYO executor.
@@ -206,12 +278,14 @@ pub async fn mint_bootstrap_token(
         );
     }
     let executor_id = tenant_scoped_executor_id(tenant_ctx.org_id().as_ref(), executor_id);
-    let ttl = req.expires_in_seconds.unwrap_or(600);
-    if !(60..=900).contains(&ttl) {
+    let ttl = req.expires_in_seconds.unwrap_or(MINT_TTL_DEFAULT_SECS);
+    if !(MINT_TTL_MIN_SECS..=MINT_TTL_MAX_SECS).contains(&ttl) {
         return err(
             StatusCode::BAD_REQUEST,
             "invalid_expiry",
-            "expires_in_seconds must be between 60 and 900",
+            format!(
+                "expires_in_seconds must be between {MINT_TTL_MIN_SECS} and {MINT_TTL_MAX_SECS}"
+            ),
         );
     }
     // Org/Team separation OT5: a team scope is honored only after the
@@ -261,6 +335,10 @@ pub async fn mint_bootstrap_token(
         vm_id: executor_id.clone(),
         org_id: tenant_ctx.org_id().as_ref().to_string(),
         team_id: team_scope,
+        // The operator flow adds a machine to a SHARED fleet, so the executor
+        // it produces is owned by nobody in particular and stays visible to
+        // every session the org/team scope admits.
+        owner_user_id: None,
         project_id: req.project_id,
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
@@ -284,6 +362,735 @@ pub async fn mint_bootstrap_token(
             bootstrap_token: minted.token,
             expires_at_unix: minted.exp_unix,
             fleet_url,
+        }),
+    )
+        .into_response()
+}
+
+// =============================================================================
+// /self-enroll: the caller's own machine (Fleet Connect M1)
+// =============================================================================
+
+/// Request body for `POST /api/v1/executors/self-enroll` (API.md §Executor
+/// Fleet).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfEnrollRequest {
+    /// The stable §2.4.3 device id: 32 lowercase hex characters. This is the
+    /// only identity input; everything else in this body is display metadata.
+    pub device_id: String,
+    /// Human-facing device name (defaults to the hostname client-side). Display
+    /// metadata, never an identity — it deliberately does not feed the derived
+    /// `executor_id`.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Advertised OS/arch/version. Informational; the executor's real
+    /// capabilities arrive over the enrollment channel's `Hello`.
+    #[serde(default)]
+    pub platform: Option<SelfEnrollPlatform>,
+}
+
+/// Advertised platform triple carried alongside a self-enroll request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfEnrollPlatform {
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Body of `409 enrollment_already_active`. Carries the existing `executor_id`
+/// so a restarting daemon can bind to the row it already owns instead of
+/// concluding it needs a new one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollmentAlreadyActiveBody {
+    pub error: String,
+    pub detail: String,
+    pub executor_id: String,
+}
+
+/// Upper bound on the display metadata this endpoint will accept. The values
+/// are echoed into logs, so they are length-capped rather than trusted.
+const MAX_DEVICE_NAME_LEN: usize = 128;
+const MAX_PLATFORM_FIELD_LEN: usize = 64;
+
+/// Window the per-user mint rate limit counts over.
+const SELF_ENROLL_RATE_WINDOW_SECS: i64 = 60;
+
+/// The owner principal for a single-user deployment, where the server has
+/// exactly one user and the tenant middleware therefore resolves no user id.
+/// Owner scoping is uniform rather than mode-dependent: the single user owns
+/// their machine in exactly the way a hosted member owns theirs.
+const SINGLE_USER_PRINCIPAL_ID: &str = "single-user";
+
+/// The decision context assembled once per self-enroll request and threaded
+/// through both the allow and the deny paths, so every exit records the same
+/// actor pseudonym, policy version and epoch.
+struct DecisionContext {
+    org_id: String,
+    actor_id_hash: String,
+    request_id: String,
+    trace_id: String,
+    policy_version: String,
+    access_epoch: i64,
+}
+
+impl DecisionContext {
+    fn decision(
+        &self,
+        verb: &str,
+        executor_id: Option<&str>,
+        outcome: ah_local_db::PolicyDecisionOutcome,
+        reason_code: &str,
+    ) -> ah_local_db::PolicyDecision {
+        ah_local_db::PolicyDecision {
+            org_id: self.org_id.clone(),
+            decision_id: uuid::Uuid::new_v4().to_string(),
+            request_id: self.request_id.clone(),
+            actor_id_hash: self.actor_id_hash.clone(),
+            executor_id: executor_id.map(str::to_string),
+            verb: verb.to_string(),
+            decision: outcome,
+            reason_code: reason_code.to_string(),
+            policy_version: self.policy_version.clone(),
+            access_epoch: self.access_epoch,
+            trace_id: self.trace_id.clone(),
+            decided_at: chrono::Utc::now().timestamp(),
+        }
+    }
+}
+
+/// The `request_id` the decision record pins. Prefers the `x-request-id` the
+/// server's `SetRequestIdLayer` stamps so a decision can be correlated with the
+/// access log; falls back to a fresh id rather than recording an empty string.
+fn request_id_from(headers: &HeaderMap) -> String {
+    headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(128).collect::<String>())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// The W3C Trace Context `traceparent` for the decision record, or a locally
+/// generated one when the caller did not propagate a trace.
+fn trace_id_from(headers: &HeaderMap) -> String {
+    headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(128).collect::<String>())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "00-{}-{}-01",
+                uuid::Uuid::new_v4().simple(),
+                &uuid::Uuid::new_v4().simple().to_string()[..16]
+            )
+        })
+}
+
+/// Append one decision to `policy_decision_log`.
+///
+/// A logging failure is recorded loudly but never converted into a success: the
+/// caller decides what to do. Both call sites below treat a failed *allow* log
+/// as fatal (a capability must not be minted without a decision record) and a
+/// failed *deny* log as non-fatal (the request is already being refused, and
+/// turning a 403 into a 500 would only obscure it).
+async fn record_decision(
+    state: &AppState,
+    decision: &ah_local_db::PolicyDecision,
+) -> Result<(), ah_local_db::Error> {
+    let store = ah_local_db::PolicyDecisionLogStore::new(state.db.pool());
+    if let Err(error) = store.append(decision).await {
+        warn!(
+            error = %error,
+            verb = %decision.verb,
+            decision = decision.decision.as_str(),
+            reason_code = %decision.reason_code,
+            "failed to append policy_decision_log row"
+        );
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Record a denial and return the wire response for it.
+async fn deny(
+    state: &AppState,
+    ctx: &DecisionContext,
+    verb: &str,
+    executor_id: Option<&str>,
+    status: StatusCode,
+    code: &str,
+    detail: impl Into<String>,
+) -> axum::response::Response {
+    // A deny row is best-effort: the request is being refused either way, and
+    // masking the refusal behind a 500 would be strictly worse for the caller.
+    let _ = record_decision(
+        state,
+        &ctx.decision(
+            verb,
+            executor_id,
+            ah_local_db::PolicyDecisionOutcome::Deny,
+            code,
+        ),
+    )
+    .await;
+    err(status, code, detail)
+}
+
+/// `POST /api/v1/executors/self-enroll`
+///
+/// Mint a single-use, ≤15-minute bootstrap capability for **the calling user's
+/// own machine** (API.md §Executor Fleet, Executor-Enrollment.md §2.4).
+///
+/// The four deliberate differences from the operator mint
+/// ([`mint_bootstrap_token`]):
+///
+/// * **Permission** — `executor.self_enroll`, which every member role holds,
+///   not `executor.admin`/`ManageExecutors` (§2.4.5).
+/// * **Scope** — the resulting executor is owner-scoped: the owner rides on the
+///   minted token and is written onto `issued_svids` at redemption, and
+///   placement only considers the executor for that user's own sessions until
+///   `ah enroll share --team <id>` widens it.
+/// * **Identity** — the `executor_id` is derived from `(tenant, device_id)`, so
+///   a reaped machine coming back binds to its existing row.
+/// * **Idempotency** — a second mint while a valid SVID is outstanding is
+///   `409 enrollment_already_active` carrying that `executor_id`, so a daemon
+///   restart cannot fragment the fleet.
+///
+/// Every decision this handler reaches — allow and deny — appends a
+/// `policy_decision_log` row with a tenant-hashed actor (§3.4.1).
+pub async fn self_enroll(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SelfEnrollRequest>,
+) -> axum::response::Response {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+
+    // ---- Service availability. Nothing has been decided yet, so nothing is
+    // logged: "this server does not offer enrollment" is not a statement about
+    // this principal's authority.
+    if !state.config.platform.byo_executor_enabled {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "executor enrollment is not enabled on this server",
+        );
+    }
+    let Some(service) = state.enrollment_service.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "enrollment service is not configured on this server",
+        );
+    };
+    let Some(fleet_url) = state.config.platform.executor_gateway_url.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "executor gateway URL is not configured",
+        );
+    };
+
+    // ---- Input validation, before any decision is recorded. A malformed body
+    // is a client defect, not an authorization outcome.
+    let device_id = match ah_device_id::DeviceId::parse(req.device_id.trim()) {
+        Ok(device_id) => device_id,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_device_id",
+                "device_id must be 32 lowercase hexadecimal characters",
+            );
+        }
+    };
+    if req.device_name.as_deref().is_some_and(|name| name.len() > MAX_DEVICE_NAME_LEN) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_device_name",
+            format!("device_name must be at most {MAX_DEVICE_NAME_LEN} bytes"),
+        );
+    }
+    if let Some(platform) = req.platform.as_ref() {
+        let too_long = [&platform.os, &platform.arch, &platform.version]
+            .into_iter()
+            .flatten()
+            .any(|field| field.len() > MAX_PLATFORM_FIELD_LEN);
+        if too_long {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_platform",
+                format!("platform fields must be at most {MAX_PLATFORM_FIELD_LEN} bytes"),
+            );
+        }
+    }
+
+    // ---- Assemble the decision context. The actor is pseudonymized here and
+    // the raw principal id never leaves this scope.
+    let policy = match ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
+        .get_or_default(&org_id)
+        .await
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            warn!(error = %error, "failed to read the org executor policy");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "policy_lookup_failed",
+                "failed to read the organization's executor policy",
+            );
+        }
+    };
+    // Resolve the principal that will OWN the resulting executor. This is
+    // settled before the role gate because "who are you?" precedes "what may
+    // you do?", and because the decision record needs an actor to pseudonymize.
+    //
+    // A multi-tenant caller with no principal is refused: you cannot own
+    // something without being someone, and an unowned "owner-scoped" executor
+    // would be a contradiction that placement would have to guess about. A
+    // single-user deployment is the one case where the absence of a user id is
+    // not ambiguity — there is exactly one principal and the tenant names it —
+    // so the owner binding is anchored to a stable per-deployment id rather
+    // than carving out a mode in which executors have no owner at all.
+    let owner_user_id: String = match principal.user_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => id.to_string(),
+        None if matches!(
+            state.config.deployment_mode,
+            crate::DeploymentMode::SingleUser
+        ) =>
+        {
+            SINGLE_USER_PRINCIPAL_ID.to_string()
+        }
+        None => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "self_enroll_forbidden",
+                "self-enrollment requires an authenticated user; there is no principal to own \
+                 the resulting executor",
+            );
+        }
+    };
+    let user_id = owner_user_id.as_str();
+    let ctx = DecisionContext {
+        org_id: org_id.clone(),
+        actor_id_hash: ah_local_db::hash_actor(&org_id, user_id),
+        request_id: request_id_from(&headers),
+        trace_id: trace_id_from(&headers),
+        policy_version: policy.policy_version.clone(),
+        access_epoch: policy.access_epoch,
+    };
+    let executor_id = device_scoped_executor_id(&org_id, &device_id);
+
+    // ---- Authorization. Two independent gates: does the role grant the verb,
+    // and does the tenant still offer it?
+    if !principal_can_self_enroll(&principal) {
+        return deny(
+            &state,
+            &ctx,
+            VERB_SELF_ENROLL,
+            Some(&executor_id),
+            StatusCode::FORBIDDEN,
+            "self_enroll_forbidden",
+            format!(
+                "policy `{}` does not grant executor.self_enroll to this membership role",
+                policy.policy_name
+            ),
+        )
+        .await;
+    }
+    if !policy.self_enroll_allowed {
+        // §2.4.5: the daemon must be able to say WHICH policy stopped it rather
+        // than silently falling back to an unauthenticated local-only mode.
+        return deny(
+            &state,
+            &ctx,
+            VERB_SELF_ENROLL,
+            Some(&executor_id),
+            StatusCode::FORBIDDEN,
+            "self_enroll_forbidden",
+            format!(
+                "organization policy `{}` (version {}) withholds executor.self_enroll for this \
+                 organization",
+                policy.policy_name, policy.policy_version
+            ),
+        )
+        .await;
+    }
+
+    // ---- Per-user mint rate limit. The budget counts this actor's recent
+    // ALLOW decisions rather than a process-local bucket, so it holds across
+    // replicas and survives a restart. Denials do not count: a user being
+    // refused must not be able to extend their own cool-off.
+    let budget = state.config.platform.self_enroll_mint_budget();
+    let window_start = chrono::Utc::now().timestamp() - SELF_ENROLL_RATE_WINDOW_SECS;
+    let recent = match ah_local_db::PolicyDecisionLogStore::new(state.db.pool())
+        .count_allows_since(&org_id, &ctx.actor_id_hash, VERB_SELF_ENROLL, window_start)
+        .await
+    {
+        Ok(recent) => recent,
+        Err(error) => {
+            warn!(error = %error, "failed to evaluate the self-enroll mint rate limit");
+            // Fail closed: an unreadable budget must not become an unlimited one.
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rate_limit_unavailable",
+                "failed to evaluate the self-enrollment mint rate limit",
+            );
+        }
+    };
+    if recent >= i64::from(budget) {
+        return deny(
+            &state,
+            &ctx,
+            VERB_SELF_ENROLL,
+            Some(&executor_id),
+            StatusCode::TOO_MANY_REQUESTS,
+            "self_enroll_rate_limited",
+            format!(
+                "at most {budget} self-enrollment mints per minute are allowed per user; retry \
+                 shortly"
+            ),
+        )
+        .await;
+    }
+
+    // ---- Idempotency. A valid SVID already outstanding for this
+    // `(tenant, device_id)` means the machine is already enrolled.
+    let svid_store = IssuedSvidStore::new(service.db.pool());
+    let now_unix = chrono::Utc::now().timestamp();
+    let outstanding =
+        match svid_store.latest_valid_for_tenant_and_vm(&org_id, &executor_id, now_unix).await {
+            Ok(outstanding) => outstanding,
+            Err(error) => {
+                warn!(error = %error, "failed to look up the outstanding executor identity");
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    "failed to look up the existing executor identity",
+                );
+            }
+        };
+    if let Some(existing) = outstanding {
+        // The row is already owned by somebody. Two cases, and they must not be
+        // conflated: the owner asking again is an idempotent no-op, while a
+        // DIFFERENT principal asking is an attempted takeover of a machine that
+        // is not theirs, and fails closed without confirming what it found.
+        if existing.owner_user_id.as_deref() == Some(user_id) {
+            let _ = record_decision(
+                &state,
+                &ctx.decision(
+                    VERB_SELF_ENROLL,
+                    Some(&executor_id),
+                    ah_local_db::PolicyDecisionOutcome::Deny,
+                    "enrollment_already_active",
+                ),
+            )
+            .await;
+            return (
+                StatusCode::CONFLICT,
+                Json(EnrollmentAlreadyActiveBody {
+                    error: "enrollment_already_active".to_string(),
+                    detail: "a valid enrollment identity is already outstanding for this device"
+                        .to_string(),
+                    executor_id,
+                }),
+            )
+                .into_response();
+        }
+        return deny(
+            &state,
+            &ctx,
+            VERB_SELF_ENROLL,
+            Some(&executor_id),
+            StatusCode::FORBIDDEN,
+            "self_enroll_forbidden",
+            "this device is already bound to a different principal's enrollment in this \
+             organization",
+        )
+        .await;
+    }
+
+    // ---- Mint. The capability is the same shape the operator route mints;
+    // only the owner binding and the derived id differ.
+    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(MINT_TTL_DEFAULT_SECS as i64);
+    let minted = match service.token_issuer.mint(BootstrapTokenScope {
+        vm_id: executor_id.clone(),
+        org_id: org_id.clone(),
+        // Owner scoping, not team scoping: a self-enrolled executor joins no
+        // team pool until it is explicitly shared into one.
+        team_id: None,
+        owner_user_id: Some(user_id.to_string()),
+        project_id: None,
+        feature_set_hint: Vec::new(),
+        expires_at: Some(expires_at),
+    }) {
+        Ok(minted) => minted,
+        Err(error) => {
+            warn!(error = %error, "failed to mint a self-enrollment bootstrap token");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mint_failed",
+                "failed to mint the executor bootstrap token",
+            );
+        }
+    };
+
+    // The allow record is written BEFORE the capability is handed out. A
+    // capability that exists without a decision record would be exactly the
+    // hole §3.4.1's "each decision — allow and deny" exists to close, so a
+    // logging failure here fails the request rather than the audit trail.
+    if record_decision(
+        &state,
+        &ctx.decision(
+            VERB_SELF_ENROLL,
+            Some(&executor_id),
+            ah_local_db::PolicyDecisionOutcome::Allow,
+            "self_enroll_granted",
+        ),
+    )
+    .await
+    .is_err()
+    {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "decision_log_unavailable",
+            "failed to record the authorization decision; no capability was issued",
+        );
+    }
+
+    info!(
+        target: "ah_audit",
+        event = "executor_self_enrolled",
+        org_id = %org_id,
+        executor_id = %executor_id,
+        actor_id_hash = %ctx.actor_id_hash,
+        device_name = req.device_name.as_deref().unwrap_or("<unset>"),
+        "minted a self-enrollment bootstrap capability"
+    );
+
+    (
+        StatusCode::OK,
+        Json(MintBootstrapTokenResponse {
+            executor_id,
+            bootstrap_token: minted.token,
+            expires_at_unix: minted.exp_unix,
+            fleet_url,
+        }),
+    )
+        .into_response()
+}
+
+// =============================================================================
+// /{id}/share: widen an owner-scoped enrollment (Fleet Connect M1)
+// =============================================================================
+
+/// Request body for `POST /api/v1/executors/{id}/share`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareExecutorRequest {
+    /// The team to widen this enrollment to. The caller's **live** membership
+    /// in it is verified server-side; a forged, stale or cross-org team is
+    /// rejected.
+    pub team_id: String,
+}
+
+/// Response for a successful widening.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareExecutorResponse {
+    pub executor_id: String,
+    pub team_id: String,
+}
+
+/// `POST /api/v1/executors/{id}/share`
+///
+/// Widen an owner-scoped enrollment so placement will also consider it for
+/// sessions requested by live members of `team_id` (§2.4.5's
+/// `ah enroll share --team <id>`).
+///
+/// Two independent checks, both against live state rather than a cached claim
+/// (§3.4.1 "evaluated on the receiving server against current DB membership +
+/// roles"):
+///
+/// 1. The caller either **owns** the executor or holds `ManageExecutors` — a
+///    member cannot lend out somebody else's laptop.
+/// 2. The caller is a **live member** of the target team — you cannot share
+///    into a room you are not in.
+pub async fn share_executor(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(executor_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ShareExecutorRequest>,
+) -> axum::response::Response {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    if !state.config.platform.byo_executor_enabled {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "executor enrollment is not enabled on this server",
+        );
+    }
+    let team_id = req.team_id.trim();
+    if team_id.is_empty() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_team_id",
+            "team_id must be a non-empty team identifier",
+        );
+    }
+    let Some(user_id) = principal.user_id.as_deref().filter(|id| !id.is_empty()) else {
+        return err(
+            StatusCode::FORBIDDEN,
+            "share_forbidden",
+            "sharing an enrollment requires an authenticated user",
+        );
+    };
+
+    let policy = match ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
+        .get_or_default(&org_id)
+        .await
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            warn!(error = %error, "failed to read the org executor policy");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "policy_lookup_failed",
+                "failed to read the organization's executor policy",
+            );
+        }
+    };
+    let ctx = DecisionContext {
+        org_id: org_id.clone(),
+        actor_id_hash: ah_local_db::hash_actor(&org_id, user_id),
+        request_id: request_id_from(&headers),
+        trace_id: trace_id_from(&headers),
+        policy_version: policy.policy_version,
+        access_epoch: policy.access_epoch,
+    };
+
+    // The lookup is tenant-qualified, so a guessed executor id from another
+    // organization is indistinguishable from one that does not exist.
+    let svid_store = IssuedSvidStore::new(state.db.pool());
+    let now_unix = chrono::Utc::now().timestamp();
+    let existing =
+        match svid_store.latest_valid_for_tenant_and_vm(&org_id, &executor_id, now_unix).await {
+            Ok(existing) => existing,
+            Err(error) => {
+                warn!(error = %error, "failed to look up the executor identity to share");
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    "failed to look up the executor identity",
+                );
+            }
+        };
+    let Some(existing) = existing else {
+        return deny(
+            &state,
+            &ctx,
+            VERB_SHARE,
+            Some(&executor_id),
+            StatusCode::NOT_FOUND,
+            "active_executor_not_found",
+            "no active executor identity exists in this organization",
+        )
+        .await;
+    };
+
+    let owns_it = existing.owner_user_id.as_deref() == Some(user_id);
+    if !owns_it && !principal_can_manage_executors(&principal) {
+        return deny(
+            &state,
+            &ctx,
+            VERB_SHARE,
+            Some(&executor_id),
+            StatusCode::FORBIDDEN,
+            "share_forbidden",
+            "only the enrolling user or an executor administrator may widen this enrollment",
+        )
+        .await;
+    }
+
+    match ah_local_db::active_team::verify_team_membership(
+        state.db.pool(),
+        &org_id,
+        team_id,
+        user_id,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return deny(
+                &state,
+                &ctx,
+                VERB_SHARE,
+                Some(&executor_id),
+                StatusCode::FORBIDDEN,
+                "team_membership_required",
+                "the authenticated user is not a live member of the requested team",
+            )
+            .await;
+        }
+        Err(error) => {
+            warn!(error = %error, "failed to verify team membership for an executor share");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "team_verification_failed",
+                "failed to verify team membership",
+            );
+        }
+    }
+
+    // The decision is recorded BEFORE the widening takes effect, matching the
+    // mint path: a grant that exists without a decision record is exactly the
+    // hole §3.4.1's "each decision — allow and deny" closes. `authorize` is
+    // idempotent, so a crash between the two leaves a recorded decision and no
+    // grant — the direction that is safe to retry.
+    if record_decision(
+        &state,
+        &ctx.decision(
+            VERB_SHARE,
+            Some(&executor_id),
+            ah_local_db::PolicyDecisionOutcome::Allow,
+            "share_granted",
+        ),
+    )
+    .await
+    .is_err()
+    {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "decision_log_unavailable",
+            "failed to record the authorization decision; the enrollment was not widened",
+        );
+    }
+
+    if let Err(error) =
+        ah_local_db::executor_team_authorizations::ExecutorTeamAuthorizationStore::new(
+            state.db.pool(),
+        )
+        .authorize(&executor_id, &org_id, team_id)
+        .await
+    {
+        warn!(error = %error, "failed to persist the executor team authorization");
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "share_failed",
+            "failed to record the executor team authorization",
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(ShareExecutorResponse {
+            executor_id,
+            team_id: team_id.to_string(),
         }),
     )
         .into_response()
@@ -507,6 +1314,7 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         &claims.vm_id,
         &claims.org_id,
         claims.team_id.as_deref(),
+        claims.owner_user_id.as_deref(),
         claims.project_id.as_deref(),
     )
     .await
@@ -568,6 +1376,7 @@ async fn handle_gcp_iid(
         &doc.instance_id,
         &doc.org_id,
         None,
+        None,
         doc.project_id.as_deref(),
     )
     .await
@@ -628,6 +1437,7 @@ async fn handle_azure_iid(
         service,
         &doc.vm_id,
         &doc.org_id,
+        None,
         None,
         doc.project_id.as_deref(),
     )
@@ -695,6 +1505,7 @@ async fn handle_workload_identity(
         service,
         &doc.instance_id,
         &doc.org_id,
+        None,
         None,
         doc.project_id.as_deref(),
     )
@@ -764,6 +1575,7 @@ async fn handle_aws_iid(
         service,
         &doc.instance_id,
         &doc.org_id,
+        None,
         None,
         doc.project_id.as_deref(),
     )
@@ -871,6 +1683,7 @@ async fn issue_svid_for(
     vm_id: &str,
     org_id: &str,
     team_id: Option<&str>,
+    owner_user_id: Option<&str>,
     project_id: Option<&str>,
 ) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
@@ -892,6 +1705,10 @@ async fn issue_svid_for(
         serial_hex: issued.serial_hex.clone(),
         tenant: org_id.to_string(),
         team_id: team_id.map(str::to_string),
+        // Fleet Connect M1 (§2.4.5): the owner comes off the server-minted
+        // token, never off the request, so a redeeming daemon cannot claim an
+        // owner it was not issued for — nor drop the one it was.
+        owner_user_id: owner_user_id.map(str::to_string),
         project: project_id.map(str::to_string),
         vm_id: vm_id.to_string(),
         spiffe_id: spiffe_id.clone(),
@@ -1124,6 +1941,10 @@ pub async fn rotate_svid_by_serial(
         tenant: record.tenant,
         // OT5: rotation preserves the executor's team scope.
         team_id: record.team_id,
+        // Fleet Connect M1: rotation preserves the owner binding too. Losing it
+        // here would silently promote a personal laptop into the org-wide pool
+        // the first time its SVID rotated.
+        owner_user_id: record.owner_user_id,
         project: record.project,
         vm_id: record.vm_id,
         spiffe_id: record.spiffe_id,
@@ -1319,6 +2140,7 @@ mod byo_tests {
                     serial_hex: serial.to_string(),
                     tenant: row_tenant.to_string(),
                     team_id: None,
+                    owner_user_id: None,
                     project: None,
                     vm_id: vm_id.to_string(),
                     spiffe_id: format!("spiffe://agent-harbor.test/ah/executor/{vm_id}"),

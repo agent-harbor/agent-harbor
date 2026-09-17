@@ -670,6 +670,7 @@ async fn rest_endpoint_launches_vm_session() {
     //     through `state.enrollment_service.token_issuer`, so a freshly
     //     minted token against the same Arc must validate.
     let probe_scope = ah_rest_server::enrollment::tokens::BootstrapTokenScope {
+        owner_user_id: None,
         vm_id: vm_name.to_string(),
         org_id: "lr3-test-tenant".to_string(),
         team_id: None,

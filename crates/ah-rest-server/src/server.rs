@@ -1402,6 +1402,22 @@ impl Server {
                 "/executors/bootstrap-token",
                 post(handlers::executor_enrollment::mint_bootstrap_token),
             )
+            // Fleet Connect M1 — the caller's OWN machine.  Same capability
+            // shape as the operator mint above, but gated on
+            // `executor.self_enroll` rather than `ManageExecutors`, keyed by
+            // `(tenant, device_id)`, and owner-scoped.  See
+            // `specs/Public/Executor-Enrollment.md §2.4` and API.md
+            // §Executor Fleet.
+            .route(
+                "/executors/self-enroll",
+                post(handlers::executor_enrollment::self_enroll),
+            )
+            // Fleet Connect M1 — widen an owner-scoped enrollment to a team
+            // the caller is a live member of (`ah enroll share --team <id>`).
+            .route(
+                "/executors/:id/share",
+                post(handlers::executor_enrollment::share_executor),
+            )
             .route(
                 "/executors/:id/revoke",
                 post(handlers::executor_enrollment::revoke_executor),

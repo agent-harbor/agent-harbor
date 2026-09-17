@@ -672,6 +672,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         serial_hex: serial.clone(),
         tenant: tenant.clone(),
         team_id: None,
+        owner_user_id: None,
         project: Some("project-pg".to_string()),
         vm_id: vm_id.clone(),
         spiffe_id: format!("spiffe://exec.example.test/ah/executor/{vm_id}"),

@@ -454,6 +454,9 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
     // this exact VM so a stolen token on a different VM cannot redeem.
     let project_id = cfg.project_id.map(|s| s.to_string());
     let scope = BootstrapTokenScope {
+        // A provisioned VM is fleet infrastructure, not a person's own machine,
+        // so it carries no owner binding (Fleet Connect M1 §2.4.5).
+        owner_user_id: None,
         vm_id: vm_id.to_string(),
         org_id: cfg.org_id.to_string(),
         // OT5: access-point VM provisioning is org-scoped (team NULL ⇒ org-enrolled).
