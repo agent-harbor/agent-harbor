@@ -368,7 +368,7 @@ EOF
     local attic_pushed=0
     for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do
       if "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \
-          "$attic_cache" "${out_path_array[@]}"; then
+        "$attic_cache" "${out_path_array[@]}"; then
         attic_pushed=1
         break
       else

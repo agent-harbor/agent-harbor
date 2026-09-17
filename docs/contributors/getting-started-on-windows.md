@@ -1,11 +1,14 @@
 # Getting Started on Windows
 
 This guide documents the Windows development environment for Agent Harbor.
-The project uses a **DIY project-local toolchain** that installs pinned
-versions of Rust, Node, Python, LLVM/Clang, and supporting tools from
-GitHub releases. Versions are pinned in
-`repro.nim`. (`scripts/windows-devenv/toolchain-versions.env` survives only
-for the MSVC/SDK pins and the agent version ledger - see its header.)
+Every toolchain the project needs — Rust, Node, Python, LLVM/Clang,
+PostgreSQL, the coding-agent CLIs and the rest — is a Reprobuild package
+declared in `repro.nim` and realized into a content-addressed store shared
+across every checkout on the machine. There is no install root to manage,
+no script to source, and no second bill of materials:
+`scripts/windows-devenv/toolchain-versions.env` survives only for the
+MSVC/SDK pins the recipe reads and the agent version ledger — see its
+header.
 
 ## Prerequisites
 
@@ -44,23 +47,16 @@ Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Too
 
 Both should return `True`.
 
-## 2) Bootstrap the DIY toolchain
+## 2) Install Reprobuild
 
-The DIY toolchain keeps Rust, Node, Python, LLVM/Clang, and supporting
-tools pinned and isolated under a shared install root. Two entrypoints
-are provided — PowerShell for interactive use and Git Bash for shell
-scripting.
+`repro` is the only thing you install by hand. Everything the project
+builds and tests with comes from it.
 
-### Quick start
-
-```powershell
-# PowerShell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scriptsootstrap-windows-devenv.sh
-```
+Follow the install line in the Reprobuild README, then check it is on
+`PATH`:
 
 ```bash
-# Git Bash
-./scripts/bootstrap-windows-devenv.sh --devenv reprobuild
+repro --version
 ```
 
 ### Using the environment
@@ -116,105 +112,56 @@ the same reason — they cannot live in a per-user content-addressed store:
 
 ### Notes
 
-- `cargo-nextest` and `just` are intentionally not installed by default in
-  this path.
-- DIY installs pinned `prek` from GitHub releases and puts it on `PATH` for
-  hook workflows.
-- DIY installs pinned Neovim (`nvim`) and Windows Terminal (`wt`) from
-  official GitHub releases.
-- Native pinned-release downloads are currently wired for tools with Windows
-  assets available: Rust, Node, Python (uv-managed runtime), LLVM/Clang,
-  prek, Neovim, Windows Terminal.
-- Tools without suitable native Windows release assets remain external
-  blockers for full mux parity (`tmux`, `zellij`, `kitty`).
-- Windows hook config lives at
-  `scripts/windows-devenv/pre-commit-config.yaml`. It mirrors the Nix hook
-  intent with local/system hooks and is used by Windows `just` targets.
-- DIY installs a pinned LLVM/Clang toolchain from upstream releases and
-  prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
-- DIY installs the WinFsp driver (required for AgentHarborFS filesystem
-  hosting). The MSI installation triggers a UAC elevation prompt.
-- DIY installs the test-fixture services that the Nix dev-shell provides,
-  so the same integration tests run on Windows:
-  - `mailpit` (Email-Channel fixtures) and `ergo` (IRC-Channel fixtures)
-  - `dendrite` / `generate-keys` / `generate-config` (Matrix-Channel
-    fixtures, built from source with the pinned Go toolchain)
-  - PostgreSQL server + client tools — `initdb`, `pg_ctl`, `psql`,
-    `createdb` and friends are put on `PATH` from
-    `$WINDOWS_DIY_INSTALL_ROOT\postgresql\<version>\pgsql\bin`. This is the
-    official PostgreSQL community Windows x64 binary zip from EnterpriseDB
-    (the headless counterpart of the interactive installer), pinned by
-    `DIY_POSTGRESQL_VERSION` and verified by SHA256. It backs the
-    multi-tenant development mode and the PostgreSQL cases in
-    `crates/ah-local-db/tests/tenant_to_org_migration.rs`, which stand up
-    their own ephemeral cluster. The major version is kept in lockstep with
-    `pkgs.postgresql_16` in `nix/devshell.nix`; the pre-commit hook
-    `verify-windows-toolchain-locks` fails if the two ever drift.
-- DIY bundles the AI coding-agent CLIs that the Nix dev-shell provides via
-  `aiCodingAgents` so the same e2e tests run on Windows:
-  - `opencode` / `opencode-local` (sst/opencode)
-  - `codex` (openai/codex) plus `codex-acp` (zed-industries/codex-acp)
-  - `claude` / `claude-code` (anthropics/claude-code) plus
-    `claude-code-acp` / `claude-agent-acp`
-    (@zed-industries/claude-code-acp via npm)
-  - `goose` / `goose-local` (block/goose; x86_64 build, runs under x64
-    emulation on Windows-on-ARM)
-    Each tool is pinned in
-    `scripts/windows-devenv/toolchain-versions.env` and verified by SHA256
-    on every download. Native-binary agents (`opencode`, `codex`,
-    `codex-acp`, `claude`, `goose`) and their `-local`/`-code` aliases are
-    installed as real `.exe` files under `$WINDOWS_DIY_INSTALL_ROOT\bin` so
-    the test harness's `which::which(...)` lookups in
-    `tests/e2e-tests/acp-client-runs-scenario` and
-    `tests/e2e-tests/launcher-commands` resolve to a process the test can
-    spawn as a direct child — never through `cmd.exe`. Only the
-    `claude-code-acp` / `claude-agent-acp` wrappers stay as `.cmd` shims
-    because they have to invoke `node.exe` with the package's
-    `dist/index.js` path. Routing the native agents through `cmd.exe`
-    used to leave orphan grandchildren holding the test's stdio pipe
-    write ends when `child.kill()` ran during cleanup, which hung the
-    tokio runtime shutdown on a blocking stderr read and showed up as
-    "test has been running for over 60 seconds" budget timeouts in the
-    matrix / real-agent / session-format / agent-resume suites.
-- Default install root is shared across worktrees:
-  `%LOCALAPPDATA%
-epro\store` (the shared, content-addressed tool store).
-- To use a non-default install root in PowerShell, set
-  `WINDOWS_DIY_INSTALL_ROOT` before sourcing:
-  `$env:WINDOWS_DIY_INSTALL_ROOT = 'D:\toolchains\agent-harbor-diy'`.
-- First source auto-installs Rust/Node/Python if missing.
-- After version bumps in `scripts/windows-devenv/toolchain-versions.env`,
-  next source auto-installs new versions.
-- Store reclamation is the engine's concern, not the project's: prefixes
-  are content-addressed and shared across checkouts, so nothing here needs
-  a per-project garbage collector.
-- Use uv for project packages/venv:
-  `uv venv .venv --python 3.12.10`
-  `uv pip install -r requirements.txt`
-- On Windows ARM64, uv may fall back to `windows-x86_64-none` Python if
-  native ARM64 runtime is unavailable for the pinned version.
+- The store is shared across worktrees. Prefixes are content-addressed, so
+  two checkouts of this repository — and any other project on the machine
+  that declares the same package — use the same realized bytes. Reclaiming
+  them is the engine's concern, not the project's; there is no per-project
+  garbage collector here.
+- Realizations are substituted from the team's binary cache before anything
+  is downloaded from upstream, so a package someone else has already built
+  arrives as one transfer rather than a build. The cache holds all 35 of
+  this project's packages.
+- The test-fixture services the Nix dev shell provides are packages here
+  too, so the same integration tests run on Windows: `mailpit`
+  (Email-Channel fixtures), `ergo` (IRC-Channel fixtures), `dendrite` with
+  `generate-keys` / `generate-config` (Matrix-Channel fixtures, built from
+  source with the pinned Go toolchain), and PostgreSQL — `postgres`,
+  `initdb`, `pg_ctl`, `psql`, `createdb` and friends, from the community
+  Windows x64 build, backing the multi-tenant development mode and the
+  PostgreSQL cases in `crates/ah-local-db/tests/tenant_to_org_migration.rs`,
+  which stand up their own ephemeral cluster.
+- The AI coding-agent CLIs are packages as well: `claude`, `codex`,
+  `codex-acp`, `copilot`, `goose` and `opencode` are realized as real
+  `.exe` files, which is what lets the harness's `which::which(...)` lookups
+  in `tests/e2e-tests/acp-client-runs-scenario` and
+  `tests/e2e-tests/launcher-commands` resolve to a process the test can
+  spawn as a direct child — never through `cmd.exe`. Routing them through
+  `cmd.exe` used to leave orphan grandchildren holding the test's stdio
+  pipe write ends when `child.kill()` ran during cleanup, which hung the
+  tokio runtime shutdown on a blocking stderr read and surfaced as "test
+  has been running for over 60 seconds" budget timeouts across the matrix,
+  real-agent, session-format and agent-resume suites. The npm-distributed
+  agents (`gemini`, `qwen`, `amp`, `claude-code-acp`) come from
+  `repro run setup-agent-tools` instead, for the reason given above.
+- `clang` is realized with `CC` / `CXX` pointing at the MSVC `cl.exe` on
+  x64 and at `clang-cl` on arm64, where aws-lc-sys needs clang to build its
+  ARM assembly.
+- Hook configuration is `.pre-commit-config.yaml`, the same file every
+  platform uses. `prek` itself is a package, so `just prek` runs the same
+  gate here that it runs on Linux and macOS.
+- WinFsp's MSI triggers a UAC elevation prompt; it is a machine-wide signed
+  driver install and cannot be otherwise.
+- Use uv for project packages and virtual environments:
+  `uv venv .venv --python 3.12.10` then
+  `uv pip install -r requirements.txt`.
+- On Windows ARM64, uv may fall back to a `windows-x86_64-none` Python if no
+  native ARM64 runtime is published for the pinned version.
 
-## 3) Auto-load project env in Git Bash (`ah-env`)
+## 3) Auto-load the environment on `cd`
 
-The bootstrap script installs an opt-in autoenv hook in `~/.bashrc`. It does
-nothing until you approve directories.
-
-Approve this repo:
-
-```bash
-ah-env allow /c/Users/<you>/blocksense/agent-harbor
-```
-
-After approval, entering that directory auto-sources
-`repro.nim`.
-
-Commands:
-
-- `ah-env allow [path]` approve a directory root (defaults to current
-  directory)
-- `ah-env deny [path]` remove approval (defaults to current directory)
-- `ah-env reload` force re-evaluate and re-source for current directory
-- `ah-env list` show approved directory roots
+The `ah-env` autoenv hook is gone with the bootstrap script that installed
+it. Use direnv, which does the same job and is what the POSIX side already
+uses — see the next section.
 
 ## 4) Direnv on Windows (Git Bash)
 
@@ -244,8 +191,9 @@ From Git Bash in the repo root:
 direnv allow
 ```
 
-On Windows, `.envrc` activates the Reprobuild dev environment, which loads
-the DIY toolchain.
+On Windows, `.envrc` activates the Reprobuild dev environment — the same
+environment `repro exec` and `repro shell` give you, applied to the shell
+you are already in.
 
 ## 5) AgentHarborFS WinFSP control path
 
@@ -278,13 +226,13 @@ Run `just user-setup` to generate a self-signed Authenticode certificate
 for local development builds. This creates a PFX file and writes the
 `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` environment variables to
 `~/.config/agent-harbor-dev/env`, which is loaded automatically by
-`.envrc` / `ah-env`.
+`.envrc`.
 
 ```bash
 just user-setup
 ```
 
-After setup, `direnv reload` or `ah-env reload` picks up the new values.
+After setup, `direnv reload` picks up the new values.
 electron-builder reads `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` natively
 and signs all `.exe` and `.msi` output during the build.
 

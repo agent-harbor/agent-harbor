@@ -168,12 +168,20 @@ MAX_STAT_LINES = 200
 #:   parses `-axo` in UNIX mode, where `x` is not a valid option letter, so it
 #:   can exit non-zero with `error: unsupported option`. It is kept as a
 #:   fallback for a `ps` that rejects `-e` instead (busybox-style builds).
+#: * The third is for Windows. The `ps` a developer has there is msys2's, via
+#:   Git for Windows, and it implements neither `-o` nor `-x`: both of the
+#:   forms above exit 1 with `ps: unknown option`. `-ef` is what it does
+#:   support, and its header carries PID and PPID, which is what the drift
+#:   record needs. Before this the watcher reported `<process listing
+#:   unavailable>` on every Windows run — the field it exists to capture,
+#:   blank, on the platform the dev environment had just been migrated to.
 #:
 #: https://man7.org/linux/man-pages/man1/ps.1.html
 #: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/ps.html
 PS_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("ps", "-eo", "pid,ppid,etime,args"),
     ("ps", "-axo", "pid,ppid,etime,command"),
+    ("ps", "-ef"),
 )
 
 
@@ -237,7 +245,19 @@ def process_listing(commands: tuple[tuple[str, ...], ...] = PS_COMMANDS) -> str:
         spelling = " ".join(command)
         try:
             completed = subprocess.run(
-                list(command), capture_output=True, text=True, check=False
+                list(command),
+                capture_output=True,
+                text=True,
+                # `text=True` alone decodes with the locale encoding, which on
+                # Windows is cp1252. msys2's `ps -ef` prints command lines
+                # containing bytes that codec has no mapping for, and the
+                # UnicodeDecodeError is raised INSIDE `run` — past the
+                # `except OSError` guard, so it propagated out of a function
+                # whose entire contract is that losing the listing costs a
+                # note and not the record.
+                encoding="utf-8",
+                errors="replace",
+                check=False,
             )
         except OSError as error:
             failures.append(f"{spelling}: {error}")
