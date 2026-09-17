@@ -1,17 +1,89 @@
-# Agent Harbor Standard Library (`ah-lib`)
+# Agent Harbor Standard Library (`ah-lib`) — Maintenance Guide
 
-Root index for coding agents in Agent Harbor environments. Consult this directory to locate relevant guidance without bloating the active context. Read the specific guide when tackling a corresponding task.
+This document is the authoritative guide for AI coding agents tasked with maintaining, extending, or refactoring assets within `ah-lib/`.
 
-## Topic Index
+## Architectural Overview
 
-| Task / Problem Domain          | Consult Document                                                             | Purpose & Scope                                                                                                                                                              |
-| ------------------------------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Specifications & Design**    | [guides/Spec-Driven-Development.md](guides/Spec-Driven-Development.md)       | Spec vs. milestone separation, modular wiki layout (Karpathy pattern), DRY cross-linking, early vs. mature spec lifecycle (`## Implementation`, `## Key Integration Tests`). |
-| **Milestone Planning & Gates** | [specs/Milestones-Files.md](specs/Milestones-Files.md)                       | Authoritative `.milestones.org` schema, test pointers, mutation testing (`falsifying_mutation`), anti-vacuity, and allowed mock declarations.                                |
-| **Authoring for Agents**       | [guides/Authoring-Prose-For-Agents.md](guides/Authoring-Prose-For-Agents.md) | Token-efficient authoring: associative density, trigger terms, nudges over brittle bans, unambiguous orthogonal vocabulary.                                                  |
-| **Testing Architecture**       | [guides/Testing-Architecture.md](guides/Testing-Architecture.md)             | Thick integration testing layer, ViewModel/View separation, real OS boundaries, scenario-driven test patterns.                                                               |
-| **Development & Quality**      | [guides/AI-Development-Guide.md](guides/AI-Development-Guide.md)             | Core AI development principles, dependency ordering, small reviewable milestones, test infrastructure prerequisites.                                                         |
-| **Iterative Planning**         | [guides/Iterative-Planning-Pattern.md](guides/Iterative-Planning-Pattern.md) | Discovery → draft → review → repair loops for generating high-assurance milestone plans.                                                                                     |
-| **Visual & UI Design**         | [guides/Visual-Design-Iteration.md](guides/Visual-Design-Iteration.md)       | Visual design iteration, brand identity, stories, snapshots, and headless UI verification.                                                                                   |
-| **Code Review Harness**        | [review-agents/README.md](review-agents/README.md)                           | 12 specialized reviewer personas, review isolation, grading criteria, and project instruction overlays.                                                                      |
-| **Workflow Prompts**           | [workflows/README.md](workflows/README.md)                                   | Template catalog and variable substitution for `ah spec`, `ah plan`, `ah implement`, and `ah review`.                                                                        |
+`ah-lib` contains two distinct categories of assets that ship with Agent Harbor:
+
+```
+ah-lib/
+├── AH-lite-system-prompt.md     # Appended extra system prompt for target agents
+├── AH-full-system-prompt.md     # Full replacement system prompt for bare agents
+├── workflows/                   # [Category 1] Orchestration prompt templates
+│   ├── spec-refinement/        # Step templates for `ah spec refine`
+│   ├── milestone-execution/    # Step templates for `ah implement`
+│   ├── design/                 # Step templates for `ah design`
+│   └── fragments/              # Reusable template components
+├── review-agents/               # [Category 1] 12 Reviewer prompts + Shared-Review-Harness
+├── agents/                      # [Category 1] Agent role specs & Manager decision prompts
+│   └── manager/                # Situational decision templates
+├── loops/                       # [Category 1] TypeScript loop drivers (compiled to dist/)
+├── skills/                      # [Category 2] Operational & tool-use skills (Desktop-Automation, etc.)
+├── guides/                      # [Category 2] Methodological guides (Spec-Driven Dev, AI Dev, Testing)
+├── specs/                       # [Category 2] Format specifications (Milestones-Files, Feature-Catalog)
+├── templates/                   # Reusable document templates (Rollout-Roadmap, etc.)
+└── tests/                       # TypeScript integration and unit tests
+```
+
+### Category 1: Harbor Behavior & Orchestration Prompt Templates
+
+These assets govern how Agent Harbor's workflow commands (`ah spec`, `ah plan`, `ah implement`, `ah design`, `ah review`) interact with LLMs and drive autonomous execution.
+
+- **Prompt Templates (`workflows/`, `review-agents/`, `agents/manager/`)**:
+  - **Whole-file templates**: The entire file is the prompt, populated with uppercase `{{PLACEHOLDER}}` substitutions.
+  - **Driver playbooks**: Markdown documents with a fenced code block under `## Prompt`, using `${variable}` substitutions.
+  - **Placeholder Invariant**: Dropping an expected placeholder is a hard runtime failure in `@agent-harbor/workflow-sdk` (`unresolvedPlaceholders()`). Never remove an established placeholder when editing a template.
+- **Loop Drivers (`loops/`)**:
+  - Implements the 4 outer-loop modes: `rigid`, `smart`, `agentic`, and `program`.
+  - Built on `@agent-harbor/workflow-sdk` and `@agent-harbor/sdk`.
+  - Emits `@run-script` and `@launch-supervisor` directives back to `ah exec`.
+
+### Category 2: Task Skills & Implementation Guidance
+
+These assets are consumed directly by AI agents working on software implementation tasks.
+
+- **Skills (`skills/`)**:
+  - Operational instructions and tool-use guidelines for specific capabilities (e.g. `Desktop-Automation.md`, `Figma-Wireframing.md`).
+  - Injected into agent configurations via `ah start --use-<skill>`.
+- **Guides (`guides/`)**:
+  - Architectural, testing, and engineering methodology:
+    - `Spec-Driven-Development.md`: Spec vs milestone separation, Karpathy wiki layout, glossary files, repository layout docs, and greppable milestone IDs.
+    - `AI-Development-Guide.md`: Core testing principles, over-investing in test harnesses, and the `ah` CLI command interface.
+    - `Authoring-Prose-For-Agents.md`: Token efficiency, associative density, and unambiguous vocabulary.
+    - `Testing-Architecture.md`: Integration test architecture and mock policies.
+- **Specifications (`specs/`)**:
+  - Formal machine-parseable format specifications (e.g. `Milestones-Files.md`, `Feature-Catalog.md`).
+
+---
+
+## Maintenance Guidelines & Rules
+
+1. **Universal & Project-Agnostic**:
+   - All assets committed to `ah-lib/` must remain completely generic and project-agnostic.
+   - Project-specific conventions, proprietary tooling, or company policies must **never** be hardcoded into `ah-lib`. They belong in project-local overlays (`.ah/ah-lib-overlay/`).
+
+2. **System Prompts vs. Standard Library**:
+   - `AH-lite-system-prompt.md` is designed to be **appended** as extra instructions to an existing agent (Claude Code, Codex, etc.).
+   - `AH-full-system-prompt.md` is designed to **fully replace** the system prompt for bare LLM sessions.
+   - Both live at the root of `ah-lib/` outside the `skills/` and `guides/` folders.
+
+3. **Compilation & Packaging**:
+   - `crates/ah-lib-loader` uses `rust-embed` to compile `ah-lib/` into the `ah` binary.
+   - TypeScript workflows in `workflows/*.ts` and `loops/*.ts` compile to `ah-lib/dist/`.
+   - When modifying TypeScript files in `ah-lib`, always run the compilation task:
+     ```bash
+     just build-loop-driver
+     ```
+
+4. **Testing Changes**:
+   - Run the TypeScript test suite:
+     ```bash
+     yarn --cwd ah-lib test
+     # or
+     npx vitest run ah-lib/tests
+     ```
+   - Run the Rust linter against updated format specs:
+     ```bash
+     cargo test -p ah-cli -- test_lint_
+     ```

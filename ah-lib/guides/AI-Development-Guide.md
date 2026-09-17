@@ -85,6 +85,47 @@ When applicable, the first step is always:
 2. Ensure `git clone && build` works on a fresh machine
 3. This prevents "works on my machine" issues that waste agent time
 
+## The Agent Harbor Toolchain (`ah` Interface)
+
+Modern agentic development in Agent Harbor relies on specialized CLI sub-commands that govern the lifecycle from requirements to verified implementation. Rather than performing unstructured edits, agents and supervisors use these tools to enforce mechanical boundaries and quality gates:
+
+| Phase | `ah` Command | Role & Agent Usage |
+|---|---|---|
+| **Specification** | `ah spec new <brief>`<br>`ah spec refine [<glob>]`<br>`ah spec status` | Generate and iteratively harden specification suites. `ah spec new` drafts the suite from templates; `ah spec refine` runs multi-round adversarial review to convergence. |
+| **Milestone Planning** | `ah plan new <brief>`<br>`ah plan refine <file>`<br>`ah plan status` | Create dependency-ordered `.milestones.org` files. Never begin implementation without a plan file carrying greppable milestone IDs (`AUTH-M1`). |
+| **Autonomous Execution** | `ah implement <file> <milestone>` | Execute deliverables under an outer loop (`--loop=smart`, `--loop=agentic`, `--loop=program`, `--loop=rigid`). The loop coordinates implementer, reviewer, and supervisor turns. |
+| **Pre-Closure Integrity** | `ah milestone check <file>` | Run integrity gates without flipping milestone status. Verifies that all deliverables are checked `[x]` and verification tests pass. |
+| **Milestone Closure** | `ah milestone complete <id> <file>` | **The authoritative closure gate.** Runs `ah lint` and verification commands before updating `:status:` to `completed`. Agents must never hand-edit status tags directly. |
+| **Adversarial Review** | `ah review changes`<br>`ah review milestone <id>` | Dispatch independent reviewer agents (security, correctness, architecture, test coverage) across uncommitted diffs or completed milestones. |
+| **Format Validation** | `ah lint [<paths>]` | Run static linter over `.milestones.org` files to verify properties (`:complexity:`, `:requires:`), verification blocks, and vacuity guards. |
+| **Frontier Reasoning** | `ah ask --include <models>` | Query frontier LLMs in an isolated, incognito session with `--deep-think`. Used for second opinions, schema validation, and trade-off analysis without polluting working memory. |
+| **Subsystem Bundling** | `ah bundle <subsystem>` | Pack a subsystem's primer (Glossary + Architecture map) and specs into a single token-bounded context for review. |
+| **Session Control** | `ah session list\|prompt\|stop`<br>`ah feedback list\|respond` | Observe and steer background agent sessions, inspect logs, or answer sessions parked on blocking questions. |
+
+### The Agentic Development Lifecycle
+
+Every feature or refactoring task follows a structured cycle:
+
+```
+┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
+│     SPEC        │ ───> │      PLAN       │ ───> │    IMPLEMENT    │
+│  ah spec new    │      │   ah plan new   │      │  ah implement   │
+│  ah spec refine │      │  ah plan refine │      │   (--loop=smart)│
+└─────────────────┘      └─────────────────┘      └────────┬────────┘
+                                                           │
+┌─────────────────┐      ┌─────────────────┐               │
+│      CLOSE      │ <─── │     REVIEW      │ <─────────────┘
+│   ah milestone  │      │ah review changes│
+│     complete    │      │  (multi-lens)   │
+└─────────────────┘      └─────────────────┘
+```
+
+1. **Spec First (`ah spec`)**: Draft or update specifications before touching code. For complex subsystems, run `ah spec refine` to eliminate contradictions and ambiguities.
+2. **Plan Milestones (`ah plan`)**: Decompose work into incremental milestones with greppable IDs and verifiable test commands.
+3. **Implement with Verification (`ah implement`)**: Run the implementation loop. Write tests first or concurrently; verify against real compilers and filesystems.
+4. **Adversarial Review (`ah review`)**: Before closing, run independent reviews over the uncommitted working tree to catch subtle regressions.
+5. **Gate-Enforced Closure (`ah milestone complete`)**: Conclude work through the boundary gate.
+
 ## Code Quality Expectations
 
 ### Every Change Must Be Verifiable
@@ -112,3 +153,4 @@ When applicable, the first step is always:
 - [Milestones-Files.md](../specs/Milestones-Files.md) - Format specification for `.milestones.org` files
 - [Long-Horizon Task Execution](../../specs/Public/Long-Horizon-Task-Execution.md) - Full specification for autonomous multi-milestone execution
 - [Sub-Agent Milestone Execution](../workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern
+

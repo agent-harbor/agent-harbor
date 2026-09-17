@@ -87,7 +87,48 @@ New features often start in cross-cutting design documents (`Planned-Features/`)
 
 Milestone execution files (`.milestones.org`) track progress and coordinate execution:
 
-- **Namespace Milestone IDs**: Use unique, greppable IDs (e.g. `AUTH-M1`, `FS-M2`, `CLI-M0`) to prevent collisions across campaigns.
+- **Namespace Milestone IDs**: Use unique, greppable IDs (e.g. `AUTH-M1`, `FS-M2`, `CLI-M0`, `SC13`, `BI2`) to prevent collisions across campaigns.
 - **Status Claims Ground Truth**: A milestone is marked complete only when deliverables exist in the tree and verification tests actively pass in CI.
 - **High-Assurance Verification**: Pair critical tests with mutation proofs (`falsifying_mutation`), anti-vacuity guards (`vacuity_guard`), and negative controls (`negative_control`).
 - **Nudge Towards Real Boundaries**: Prefer execution against real compilers and filesystems; declare `allowed_mocks` with clear rationale when strategic mocks are necessary.
+
+## Universal Structural Patterns for Agentic Specs
+
+Three structural patterns consistently deliver exceptional clarity and token efficiency across agentic workflows:
+
+### 1. Authoritative Glossary (`Glossary.md`)
+
+Every non-trivial specification suite must maintain an authoritative, alphabetical glossary.
+
+- **Why Agents Need It (Greppable Grounding)**: LLM agents frequently grep the repository when encountering unfamiliar domain concepts, acronyms, or protocol terms. A centralized glossary provides an unambiguous grounding anchor. Without it, agents guess meanings from partial context, leading to subtle semantic drift and hallucinated invariants.
+- **Content Rules**:
+  - **Single Term Per Heading**: `### Term Name` formatted for easy grep matching.
+  - **Precise Invariant Definition**: Explain what the term is, what it is *not*, and link to the canonical specification governing it.
+  - **Synonyms & Anti-Patterns**: Explicitly call out deprecated synonyms or prohibited terms (e.g. "*Do not confuse with Task Session*").
+- **Workflow Integration**: Subsystem review bundles (`ah bundle <subsystem>`) routinely include `Glossary.md` as part of the review primer so independent reviewers grade against consistent terminology.
+
+### 2. Repository Layout & Component Architecture Docs (`Repository-Layout.md` / `Architecture.md`)
+
+Maintain a single, comprehensive inventory of the codebase architecture and repository layout.
+
+- **Why Agents Need It (Instant Orientation)**: Autonomous agents burn large amounts of context and tool calls running directory traversals trying to understand where code lives. A repository layout document maps directory trees, crate/package taxonomies, prefix conventions (`ah-*`, `sandbox-*`), and process boundaries in one place.
+- **Content Rules**:
+  - **Directory Inventory**: Describe the single responsibility of each top-level directory and package.
+  - **Prefix Conventions**: State architectural layering rules governed by naming prefixes.
+  - **Entry Points**: Explicitly identify binary entry points versus reusable libraries.
+  - **Boundary Rules**: Document IPC, RPC, or process isolation boundaries between components.
+
+### 3. Greppable Milestone Identifiers
+
+Milestones must be assigned globally unique, greppable identifiers rather than generic numbers.
+
+- **Why Agents Need It (Traceable Discovery)**: Generic labels like `Milestone 1` match thousands of false positives across documentation and code comments. A distinct, greppable token (e.g. `AUTH-M1`, `IP-M3`, `SC13`, `BI2`) makes the entire lifecycle of a milestone traceable with a single ripgrep:
+  - Commit subjects: `feat(auth): implement session validation [AUTH-M1]`
+  - Code comments: `// Required by AUTH-M1 for token refresh`
+  - Verification tests: `test_auth_m1_token_rotation()`
+  - Git history: `git log --grep="AUTH-M1"`
+- **Rules**:
+  - Prefix with the subsystem, initiative, or campaign acronym.
+  - Keep IDs short, hyphenated, and alphanumeric.
+  - Never reuse milestone IDs across different milestone files.
+
