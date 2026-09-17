@@ -379,6 +379,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`, `superseded` (the alias `done` ≡ `completed` is also accepted). See [Terminal statuses](#terminal-statuses-completed-blocked-superseded) |
 | `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies)                                                                                                                            |
+| `:prior_milestones:` | No       | Space- or comma-separated references to prior milestone campaigns or IDs that established relevant groundwork (orients cold-start agents)                                                                                 |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
 | `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
@@ -528,14 +529,18 @@ carry a trailing annotation after the ID (e.g. `M7 (completed)`).
 
 ### Verification Entry Properties
 
-Each verification entry MUST have:
+Each verification entry MUST have core identification and status properties, and MAY specify high-assurance verification fields:
 
-| Property      | Required    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `test_name`   | Yes         | Verification pointer. Its shape selects one of the pointer forms below, and — except for the command pointer — it MUST resolve inside `file` when `status` is not `pending`.                                                                                                                                                                                                                                                                                                                               |
-| `file`        | Conditional | Path to the single file containing the test. **Required** when `status` is non-`pending` _and_ test-existence checking is enabled (`ah lint --check-tests`), **except** for a command pointer, which names an executable invocation rather than a location. The fast pre-commit hook runs `ah lint` without `--check-tests` and validates structure/vocabulary only. Optional when `status` is `pending` (test may not exist yet). Exactly one path: a comma-separated list of paths is NOT a valid value. |
-| `description` | Yes         | Human-readable description of what is verified                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `status`      | Yes         | Leading token must be one of `pending`, `passing`, `failing`. The past-tense aliases `passed` ≡ `passing` and `failed` ≡ `failing`, and `completed`/`done` ≡ `passing`, are also accepted. A trailing annotation after the verb (e.g. `passed 2026-05-23; 13397 passed, 0 failed`) is allowed and ignored by the linter.                                                                                                                                                                                   |
+| Property              | Required    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_name`           | Yes         | Verification pointer. Its shape selects one of the pointer forms below, and — except for the command pointer — it MUST resolve inside `file` when `status` is not `pending`.                                                                                                                                                                                                                                                                                                                               |
+| `file`                | Conditional | Path to the single file containing the test. **Required** when `status` is non-`pending` _and_ test-existence checking is enabled (`ah lint --check-tests`), **except** for a command pointer, which names an executable invocation rather than a location. The fast pre-commit hook runs `ah lint` without `--check-tests` and validates structure/vocabulary only. Optional when `status` is `pending` (test may not exist yet). Exactly one path: a comma-separated list of paths is NOT a valid value. |
+| `description`         | Yes         | Human-readable description of what is verified.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `status`              | Yes         | Leading token must be one of `pending`, `passing`, `failing`. The past-tense aliases `passed` ≡ `passing` and `failed` ≡ `failing`, and `completed`/`done` ≡ `passing`, are also accepted. A trailing annotation after the verb (e.g. `passed 2026-05-23; 13397 passed, 0 failed`) is allowed and ignored by the linter.                                                                                                                                                                                   |
+| `vacuity_guard`       | No          | Assertion or proof that the test does not pass vacuously (e.g., asserts on non-empty results, verified state mutation, or invoked callbacks). Accepted alias: `anti_vacuity`.                                                                                                                                                                                                                                                                                                                              |
+| `negative_control`    | No          | Baseline or counter-case verifying the test does not produce false positives on unrelated, empty, or unmodified inputs. Accepted alias: `control_arm`.                                                                                                                                                                                                                                                                                                                                                     |
+| `falsifying_mutation` | No          | Intentional code mutation or behavioral inversion applied during test development to confirm the test fails (goes red), proving acceptance criteria genuinely discriminate. Accepted aliases: `mutation`, `falsifier`.                                                                                                                                                                                                                                                                                     |
+| `allowed_mocks`       | No          | Explicit rationale for mocked boundaries. If absent, full execution against real compilers, real filesystems, and real OS processes is assumed.                                                                                                                                                                                                                                                                                                                                                            |
 
 ### Verification Pointer Forms
 
@@ -671,7 +676,42 @@ Test names must be:
     - test_name: cargo test -p ah-fs-snapshots-zfs
       description: Runs the ZFS snapshot crate's test suite
       status: passing
+
+    ;; High-assurance verification with mutation testing and negative control
+    - test_name: test_zfs_snapshot_creation
+      file: crates/ah-fs-snapshots-zfs/src/lib.rs
+      description: Verifies ZFS snapshots are created with correct naming
+      status: passing
+      vacuity_guard: Asserts snapshot list length > 0 and pool dataset exists
+      negative_control: Non-existent pool target returns DatasetNotFound error
+      falsifying_mutation: Removing dataset format tag creates snapshot with raw ID, failing assertion
+
+    ;; Strategic mock justification
+    - test_name: test_network_partition_recovery
+      file: crates/ah-sync/tests/partition_recovery.rs
+      description: Verifies reconnection backoff and state reconciliation after partition
+      status: passing
+      vacuity_guard: Reconciliation epoch advances and backlog drops to zero
+      falsifying_mutation: Suppressing heartbeat ACK during reconnect causes timeout error
+      allowed_mocks: Simulated socket transport to inject deterministic network partitions without host sleep delays
 ```
+
+## High-Assurance Verification & Mutation Testing
+
+Milestones serve as authoritative acceptance boundaries. A passing test suite provides high assurance only when tests are proven to actively discriminate bugs rather than passing vacuously or on superficial happy paths.
+
+- **Mutation Testing (`falsifying_mutation`)**: Every critical acceptance gate SHOULD be validated by intentional mutation testing during development. Introduce a concrete mutation (invert a branch condition, omit an essential state write, skip a flush, drop an error check) and confirm the test turns RED. If mutating the core logic leaves the test green, the verification is illusory.
+- **Anti-Vacuity (`vacuity_guard`)**: Guard against vacuous green passes. Explicitly verify that collections under test are non-empty, async callbacks actually fire, and expected state mutations have occurred.
+- **Negative Controls (`negative_control`)**: Validate that unaffected inputs, unprivileged callers, or unchanged configurations do not trigger false-positive transitions or unexpected side-effects.
+- **Mocking Guidance: Strategic Nudge (`allowed_mocks`)**:
+  Prefer strong integration tests against real compilers, real filesystems, and real OS processes. Agents frequently overuse mocks, decoupling test suites from real failure modes. However, strategic mocking is justified whenever real execution cannot provide safe, deterministic, or reasonably bounded evidence. The list of legitimate exceptions is open-ended; illustrative examples include:
+  - _Duration reduction_: Slashing test runtimes by avoiding physical sleeps, rate-limit backoffs, or long timeouts.
+  - _External determinism_: Controlling unstable third-party APIs, remote network jitter, or uncontrollable external services.
+  - _Destructive / catastrophic fault injection_: Inducing failures impossible or unsafe on physical hosts (e.g. `ENOSPC`, disk I/O errors, torn writes, corrupted packets, panic recovery).
+  - _Blast radius containment_: Preventing destructive host mutation, uncontrolled process spawning, or external system impact.
+  - _Quota and cost limits_: Avoiding metered commercial API calls or paid external services.
+
+  When mocks are used, declare `allowed_mocks` with the rationale.
 
 ## Section Lifecycle
 
@@ -803,15 +843,27 @@ The linter enforces that **only these sections** are present:
 
 - `*** Deliverables` (required)
 - `*** Verification` (required)
+- `*** Modules to Study & Entry Points` (strongly recommended for non-trivial milestones)
 - `*** Implementation Details` (optional, required when milestone started)
 - `*** Key Source Files` (optional, required when milestone has implementation)
 - `*** Outstanding Tasks` (optional)
+
+#### Cold-Start Agent Execution Principle (`*** Modules to Study & Entry Points`)
+
+Autonomous agents dispatched on milestone execution start cold with near-zero prior context. Without specific guidance, agents waste substantial time and token budgets blindly searching large codebases, risk confusing legacy code paths with modern ones, and fail to see non-obvious entry points.
+
+The `*** Modules to Study & Entry Points` subsection directly remedies this by providing:
+
+1. **Symbol-anchored entry points**: Exact file paths paired with concrete function, struct, trait, or method names (e.g. `run_via_engine()`, `AhLib::new()`, `prepareAuthoringWorkspace()`). Pointers MUST anchor on named symbols rather than brittle line numbers alone, which drift quickly as files evolve. Line ranges may be noted as approximate context, but the symbol name is the durable identifier.
+2. **Architectural lineage**: Cross-references to predecessor milestones or companion specs that established the subsystem or patterns in use.
+3. **Dispatch clarity**: Explicit callouts of legacy paths to avoid or retire versus modern dispatch engines to use.
 
 The following additional subsections are also permitted (matched by title
 prefix, so parenthetical qualifiers like `Verification (E.3)` or
 `Out of scope (later milestones)` are accepted): `Goal`, `Current Reality`,
 `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`,
-`Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`.
+`Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`,
+`Modules to Study`.
 
 **Prohibited sections** (will cause linter failure):
 
@@ -993,11 +1045,16 @@ specs/Public/R9.milestones.org:
       file: crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs
       description: Verifies shim loads and performs handshake on both platforms
       status: passing
+      vacuity_guard: Asserts handshake frame count > 0 and socket state == Connected
+      negative_control: Non-injected child process exits cleanly with no IPC handshake frames
+      falsifying_mutation: Inverting handshake ACK check in shim causes test timeout and failure
 
     - test_name: test_shim_disabled_dormant
       file: crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs
       description: Verifies shim stays dormant when AH_CMDTRACE_SOCKET is unset
       status: passing
+      negative_control: Socket connection attempts remain exactly zero
+      falsifying_mutation: Removing unset check causes dormant process to attempt connection
 
 *** Implementation Details
     The shim uses a layered architecture with platform-agnostic core logic

@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "id": "macos-executor",
+  "milestone": "M0.d",
+  "description": "Managed macOS executor image: a dedicated agent-harbor account, the M0.c-selected off-console session-creation method, and TCC grants pre-issued to the signed Agent Harbor bundle identity.",
+  "base": {
+    "hypervisor": "tart",
+    "arch": "arm64",
+    "image": "ghcr.io/metacraft-labs/macos-tart-runner:tahoe-nix-v1",
+    "digest": "sha256:b066281b47271f17b21e8306db115bb67ee22936412ee22a6682cc588813bf4f",
+    "adminUser": "admin",
+    "verifiedOn": {
+      "productVersion": "26.5",
+      "buildVersion": "25F71",
+      "sipEnabled": false
+    }
+  },
+  "account": {
+    "name": "agent-harbor",
+    "fullName": "Agent Harbor",
+    "home": "/Users/agent-harbor"
+  },
+  "sessionCreation": {
+    "method": "skylight-private-api",
+    "selectedBy": "M0.c approach (a)",
+    "create": "SLSCreateLoginSessionWithDataAndVisibility(NULL, 0, 0, &sid, 0)",
+    "visibility": 0,
+    "visibilityBits": {
+      "0": "foreground (takes the console) - MUST stay clear",
+      "1": "no transition"
+    },
+    "release": "SLSReleaseSession(sid)",
+    "releaseIsAsynchronous": true,
+    "releasePollSeconds": 30,
+    "forbiddenEntryPoints": [
+      "SLSCreateLoginSession",
+      "CGSCreateLoginSession",
+      "SLSSwitchConsoleToSession",
+      "SLSSessionSwitchToSessionID",
+      "SLSSessionSwitchToAuditSessionID"
+    ],
+    "helperSource": "tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c",
+    "installedAt": "/opt/agent-harbor/session-creation",
+    "runDuringProvisioning": false
+  },
+  "bundle": {
+    "path": "/opt/agent-harbor/AgentHarbor.app",
+    "identifier": "dev.agentharbor.ah",
+    "executable": "Contents/MacOS/ah",
+    "signingIdentity": "Agent Harbor Managed Executor Signing",
+    "keychain": "/Library/Keychains/ah-executor-signing.keychain-db",
+    "keychainPassword": "ahkc",
+    "designatedRequirementPrefix": "identifier \"dev.agentharbor.ah\" and certificate leaf = H\""
+  },
+  "tcc": {
+    "systemDatabase": "/Library/Application Support/com.apple.TCC/TCC.db",
+    "clientType": 0,
+    "authValue": 2,
+    "authReason": 4,
+    "authVersion": 1,
+    "grantedServices": [
+      {
+        "service": "kTCCServiceAccessibility",
+        "exercised": true,
+        "doctorFeature": "accessibility-permission",
+        "note": "Verified end to end: doctor reports state=supported details=granted for the bundle identity."
+      },
+      {
+        "service": "kTCCServiceScreenCapture",
+        "exercised": false,
+        "doctorFeature": "screenshot",
+        "note": "Row is installed and readable, but nothing in this image can exercise it. screencapture(1) exits 1 with 'could not create image from display' regardless of the grant -- measured as the system daemon (root and agent-harbor), as admin, and inside the console user's Aqua session via launchctl asuser 501. gui/501 exists and it fails there too, so the blocker is that a --no-graphics guest has no display at all, not only that agent-harbor lacks an Aqua session. An Aqua session (Stage B) is necessary but may not be sufficient; a virtual display looks to be required as well. The error is display acquisition, not permission: it is byte-identical with and without the grant."
+      },
+      {
+        "service": "kTCCServicePostEvent",
+        "exercised": false,
+        "doctorFeature": null,
+        "note": "Needed by CGEvent synthesis into another session; doctor does not probe it."
+      },
+      {
+        "service": "kTCCServiceListenEvent",
+        "exercised": false,
+        "doctorFeature": null,
+        "note": "Needed by event taps; doctor does not probe it."
+      }
+    ],
+    "revokedBlanketGrants": [
+      {
+        "client": "/usr/libexec/sshd-keygen-wrapper",
+        "clientType": 1,
+        "reason": "The base image ships an allow row with a NULL csreq for this path in both the system and per-user TCC databases. It makes every process launched over SSH inherit Accessibility, ScreenCapture, PostEvent and AppleEvents by responsible-process attribution, which both masks a missing Agent Harbor grant and hands automation rights to anything that can SSH in. The image removes it so the only path to Accessibility is the signed bundle identity."
+      }
+    ]
+  },
+  "automationMode": {
+    "tool": "/usr/bin/automationmodetool",
+    "command": "enable-automationmode-without-authentication",
+    "stateFile": "/var/db/com.apple.dt.automationmode",
+    "expectedStatus": "This device DOES NOT REQUIRE user authentication to enable Automation Mode.",
+    "authorizationRight": "system.privilege.admin",
+    "note": "The tool performs its own AuthorizationCopyRights for system.privilege.admin. Under sudo it prompts for root's password, which is unset on this image and therefore unanswerable; run it as the unprivileged admin account and feed that account's password on stdin instead."
+  },
+  "doctorJob": {
+    "label": "dev.agentharbor.desktop-doctor",
+    "plist": "/Library/LaunchDaemons/dev.agentharbor.desktop-doctor.plist",
+    "runsAs": "agent-harbor",
+    "stdout": "/var/log/agent-harbor/doctor.json",
+    "stderr": "/var/log/agent-harbor/doctor.err",
+    "why": "TCC attributes a decision to the responsible process, not the caller. A process spawned from an SSH session is attributed to sshd, so a grant issued to the Agent Harbor bundle identity is never consulted there. A launchd-spawned job is its own responsible process, which is what makes the bundle identity the identity TCC checks - and is also the shape the executor runs in."
+  },
+  "expectedDoctor": {
+    "host": "macos",
+    "executionMode": "local",
+    "supportedFeatures": [
+      "accessibility-permission",
+      "tree.read",
+      "tree.write",
+      "input.keyboard",
+      "input.pointer"
+    ],
+    "accessibilityDetails": "granted"
+  },
+  "manifestPath": "/opt/agent-harbor/image-manifest.json"
+}

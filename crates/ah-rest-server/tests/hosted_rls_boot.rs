@@ -364,6 +364,7 @@ fn hosted_config(
             executor_gateway_url: None,
             byo_executor_enabled: false,
             managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()

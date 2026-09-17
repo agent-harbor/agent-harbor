@@ -693,7 +693,7 @@ fn parse_element<'a>(
     let tag_name = tag_content.split_whitespace().next().unwrap_or("node");
 
     // Extract attributes.
-    let attrs = parse_attributes(tag_content);
+    let attrs = parse_xml_attributes(tag_content);
     let role = role_from_tag_and_attrs(tag_name, &attrs);
 
     let name = attrs
@@ -781,8 +781,13 @@ fn role_from_tag_and_attrs(tag_name: &str, attrs: &[(String, String)]) -> String
 /// Parse XML attributes from a tag body string.
 ///
 /// Handles both `attr="value"` and `attr='value'` forms.
-#[cfg(target_os = "linux")]
-fn parse_attributes(tag_body: &str) -> Vec<(String, String)> {
+///
+/// Shared with the macOS Mac2 reader (`macos_appium`, compiled only on macOS,
+/// which is why this is not an intra-doc link): both drivers
+/// return a machine-generated attribute-only document, so the lexical layer is
+/// identical even though the per-platform semantics above it are not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn parse_xml_attributes(tag_body: &str) -> Vec<(String, String)> {
     let chars = tag_body.char_indices();
 
     // Skip tag name, then parse attributes from the remainder.
@@ -795,7 +800,7 @@ fn parse_attributes(tag_body: &str) -> Vec<(String, String)> {
     Vec::new()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn parse_attrs_from(s: &str) -> Vec<(String, String)> {
     let mut attrs = Vec::new();
     let mut rest = s;
@@ -831,7 +836,7 @@ fn parse_attrs_from(s: &str) -> Vec<(String, String)> {
 }
 
 /// Basic XML entity unescaping.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn xml_unescape(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&lt;", "<")

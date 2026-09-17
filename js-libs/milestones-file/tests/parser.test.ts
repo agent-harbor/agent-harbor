@@ -911,4 +911,67 @@ describe('milestone utilities', () => {
       ).toThrow(/Missing \* Milestones section/);
     });
   });
+
+  describe('high-assurance verification fields', () => {
+    const HIGH_ASSURANCE_PLAN = `#+TITLE: High Assurance Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Next
+  :last_updated: 2026-06-01
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: Specs
+  :END:
+
+* Milestones
+
+** M0: Core Engine
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Implement core engine
+
+*** Verification
+    - test_name: test_with_canonical_fields
+      file: packages/core/src/engine.test.ts
+      description: Verifies core engine with mutation testing
+      status: passing
+      vacuity_guard: Asserts engine emits events > 0
+      negative_control: Empty input produces InvalidConfigError
+      falsifying_mutation: Inverting state check causes assertion failure
+      allowed_mocks: Simulated timer to avoid physical clock wait
+
+    - test_name: test_with_aliases
+      file: packages/core/src/engine.test.ts
+      description: Verifies aliases for high-assurance fields
+      status: passing
+      anti_vacuity: Asserts list count > 0
+      control_arm: Unaffected input remains unchanged
+      mutation: Inverting condition triggers failure
+`;
+
+    it('parses canonical high-assurance verification fields and aliases', () => {
+      const parsed = parseStatusFile(HIGH_ASSURANCE_PLAN);
+      const v0 = parsed.milestones[0]?.verification[0];
+      expect(v0).toBeDefined();
+      expect(v0?.vacuityGuard).toBe('Asserts engine emits events > 0');
+      expect(v0?.negativeControl).toBe('Empty input produces InvalidConfigError');
+      expect(v0?.falsifyingMutation).toBe('Inverting state check causes assertion failure');
+      expect(v0?.allowedMocks).toBe('Simulated timer to avoid physical clock wait');
+
+      const v1 = parsed.milestones[0]?.verification[1];
+      expect(v1).toBeDefined();
+      expect(v1?.vacuityGuard).toBe('Asserts list count > 0');
+      expect(v1?.negativeControl).toBe('Unaffected input remains unchanged');
+      expect(v1?.falsifyingMutation).toBe('Inverting condition triggers failure');
+      expect(v1?.allowedMocks).toBeUndefined();
+    });
+  });
 });

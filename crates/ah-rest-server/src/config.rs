@@ -217,6 +217,83 @@ pub struct PlatformConfig {
     /// Disabled by default and enabled only after the separate gateway and
     /// shared-identity deployment gates have closed.
     pub byo_executor_enabled: bool,
+
+    /// Fleet Connect M1: how many `POST /api/v1/executors/self-enroll` mints one
+    /// user may obtain per minute. `None` ⇒
+    /// [`DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE`].
+    ///
+    /// Modeled as an `Option` rather than a bare `u32` because
+    /// [`PlatformConfig`] derives `Default`, and a derived `0` would silently
+    /// mean "nobody may ever enroll" — a config default that fails closed in a
+    /// way no operator asked for is a worse bug than one that fails open.
+    pub self_enroll_mints_per_minute: Option<u32>,
+}
+
+/// Whether an environment flag spells "on".
+fn env_flag_is_set(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Default per-user self-enrollment mint budget.
+///
+/// A daemon needs one mint on first enrollment and one after a revocation
+/// (§2.4.2), never one per start, so a healthy host uses this budget perhaps
+/// twice a day. The headroom is for a user legitimately re-enrolling several
+/// machines in a row, not for a retry loop.
+pub const DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE: u32 = 6;
+
+impl PlatformConfig {
+    /// Apply the `AH_EXECUTOR_*` / `AH_*_EXECUTOR_ENABLED` environment
+    /// overrides to this platform section.
+    ///
+    /// Shared by the standalone `ah-rest-server` binary and by `ah server
+    /// start`'s unified runtime so the two agree on what a deployment's
+    /// environment means. Before this existed only the standalone binary read
+    /// them, which made the executor-enrollment surface silently unavailable
+    /// under `ah server start` no matter how the host was configured.
+    pub fn apply_executor_env_overrides(&mut self) {
+        if let Some(path) =
+            std::env::var_os("AH_EXECUTOR_SVID_CA_CERT_FILE").filter(|value| !value.is_empty())
+        {
+            self.executor_svid_ca_cert_path = Some(path.into());
+        }
+        if let Some(path) =
+            std::env::var_os("AH_EXECUTOR_SVID_CA_KEY_FILE").filter(|value| !value.is_empty())
+        {
+            self.executor_svid_ca_key_path = Some(path.into());
+        }
+        if let Some(domain) =
+            std::env::var("AH_EXECUTOR_TRUST_DOMAIN").ok().filter(|value| !value.is_empty())
+        {
+            self.executor_trust_domain = Some(domain);
+        }
+        if let Some(url) =
+            std::env::var("AH_EXECUTOR_GATEWAY_URL").ok().filter(|value| !value.is_empty())
+        {
+            self.executor_gateway_url = Some(url);
+        }
+        if let Ok(value) = std::env::var("AH_BYO_EXECUTOR_ENABLED") {
+            self.byo_executor_enabled = env_flag_is_set(&value);
+        }
+        if let Ok(value) = std::env::var("AH_MANAGED_EXECUTOR_ENABLED") {
+            self.managed_executor_enabled = env_flag_is_set(&value);
+        }
+        if let Some(budget) = std::env::var("AH_SELF_ENROLL_MINTS_PER_MINUTE")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            self.self_enroll_mints_per_minute = Some(budget);
+        }
+    }
+
+    /// The effective per-user self-enrollment mint budget.
+    pub fn self_enroll_mint_budget(&self) -> u32 {
+        self.self_enroll_mints_per_minute
+            .unwrap_or(DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE)
+    }
 }
 
 /// Environment keys that can carry a legacy migration/owner credential and are
@@ -1383,6 +1460,9 @@ pub struct TomlPlatformConfig {
 
     /// Enable durable hosted placement on operator-supplied executors.
     pub byo_executor_enabled: Option<bool>,
+
+    /// Per-user self-enrollment mint budget (Fleet Connect M1).
+    pub self_enroll_mints_per_minute: Option<u32>,
 }
 
 /// Rendezvous section of TOML config
@@ -1597,6 +1677,10 @@ impl ServerConfig {
 
         if let Some(enabled) = toml.platform.byo_executor_enabled {
             config.platform.byo_executor_enabled = enabled;
+        }
+
+        if let Some(budget) = toml.platform.self_enroll_mints_per_minute {
+            config.platform.self_enroll_mints_per_minute = Some(budget);
         }
 
         if let Some(enabled) = toml.platform.managed_executor_enabled {

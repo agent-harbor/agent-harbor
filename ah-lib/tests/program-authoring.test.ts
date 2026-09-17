@@ -41,6 +41,7 @@ import {
   resolvesFrom,
   type AuthoringWorkspace,
 } from '../loops/program/workspace.js';
+import { ahLibCandidates } from '../loops/utils.js';
 
 let tmp: string;
 
@@ -162,7 +163,30 @@ describe('the authoring workspace', () => {
     const real = prepareAuthoringWorkspace(tmp);
     expect(planned.packages.map(p => p.name)).toEqual(real.packages.map(p => p.name));
     expect(planned.loopFiles).toBe(real.loopFiles);
+    expect(planned.workflowFiles).toBe(real.workflowFiles);
     expect(planned.guides).toEqual(real.guides);
+  });
+
+  it('checks out a full copy of ah-lib including workflows, review-agents, and root assets', () => {
+    const ws = prepareAuthoringWorkspace(tmp);
+    expect(ws.workflowFiles).toBeGreaterThan(0);
+    expect(
+      fs.existsSync(path.join(ws.root, 'workflows', 'milestone-execution', 'implementation.md')),
+    ).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'review-agents', 'Shared-Review-Harness.md'))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(ws.root, 'agents', 'manager', 'Heartbeat-Decision.md'))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(ws.root, 'agents', 'Manager-Agent.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'roles', 'implementation', 'lite-prompt.md'))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(ws.root, 'guides', 'AI-Development-Guide.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'AH-lite-system-prompt.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'AH-full-system-prompt.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'AGENTS.md'))).toBe(true);
   });
 
   it('reports what it could not provide instead of leaving a silent gap', () => {
@@ -237,6 +261,12 @@ describe('the authoring prompt', () => {
     expect(readLoopDesignGuidance()).toContain(
       'This set is not exhaustive and a novel shape is permitted',
     );
+  });
+
+  it('informs the Manager that workflows can be adapted as the high-level interface', () => {
+    const rendered = prompt(prepareAuthoringWorkspace(tmp));
+    expect(rendered).toContain('high-level interface to Agent Harbor');
+    expect(rendered).toContain('workflows/');
   });
 });
 
@@ -466,5 +496,48 @@ describe('the authored program is a run artifact, not a repository file', () => 
     fs.writeFileSync(path.join(dir, 'task-loop.mjs'), 'console.log(1)\n');
 
     expect(git(['status', '--porcelain']).stdout.trim()).toBe('');
+  });
+});
+
+describe('overlay resolution for program mode', () => {
+  it('resolves modified workflows from the authoring workspace overlay', () => {
+    const ws = prepareAuthoringWorkspace(tmp);
+    const customTemplate = 'Customized implement template for campaign';
+    const target = path.join(ws.root, 'workflows', 'milestone-execution', 'custom-test.md');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, customTemplate);
+
+    const prevOverlay = process.env.AH_LIB_OVERLAY_DIR;
+    try {
+      process.env.AH_LIB_OVERLAY_DIR = ws.root;
+      const candidates = ahLibCandidates('workflows', 'milestone-execution', 'custom-test.md');
+      expect(candidates[0]).toBe(target);
+      expect(fs.readFileSync(candidates[0], 'utf8')).toBe(customTemplate);
+    } finally {
+      if (prevOverlay !== undefined) {
+        process.env.AH_LIB_OVERLAY_DIR = prevOverlay;
+      } else {
+        delete process.env.AH_LIB_OVERLAY_DIR;
+      }
+    }
+  });
+
+  it('automatically resolves overlays from .ah/program-authoring in cwd', () => {
+    const authoringWorkflows = path.join(tmp, '.ah', 'program-authoring', 'workflows');
+    fs.mkdirSync(authoringWorkflows, { recursive: true });
+    const file = path.join(authoringWorkflows, 'overlay-test.md');
+    fs.writeFileSync(file, 'overlay content');
+
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tmp);
+      const candidates = ahLibCandidates('workflows', 'overlay-test.md');
+      const resolved = candidates.find(c => fs.existsSync(c));
+      expect(resolved).toBeDefined();
+      expect(fs.realpathSync(resolved!)).toBe(fs.realpathSync(file));
+      expect(fs.readFileSync(resolved!, 'utf8')).toBe('overlay content');
+    } finally {
+      process.chdir(originalCwd);
+    }
   });
 });

@@ -33,6 +33,9 @@ concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  AH_TEST_MIN_FREE_DISK_GB: '5'
+
 jobs:
   bench:
     name: Agent Harbor E2E Benchmarks

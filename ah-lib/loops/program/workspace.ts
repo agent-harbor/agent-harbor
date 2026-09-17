@@ -58,6 +58,8 @@ export interface AuthoringWorkspace {
   packages: Array<{ name: string; from: string; linked: boolean }>;
   /** The number of shipped loop files checked out under `root/loops`. */
   loopFiles: number;
+  /** The number of shipped workflow files checked out under `root/workflows`. */
+  workflowFiles?: number;
   /** The shipped guides checked out under `root/guides`. */
   guides: string[];
   /** Anything that could not be provided, stated rather than silently absent. */
@@ -187,17 +189,81 @@ const GUIDES = [
   ['workflows', 'fragments', 'loop-design.md'],
 ];
 
+function copyDirectoryIfExists(sourceDir: string, destDir: string): number {
+  if (!fs.existsSync(sourceDir)) return 0;
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.cpSync(sourceDir, destDir, { recursive: true });
+  return countFiles(destDir);
+}
+
+/**
+ * Shipped ah-lib asset directories checked out into the authoring workspace.
+ *
+ * The Manager in program mode is handed a full copy of ah-lib because it may
+ * modify workflows (as the high-level interface to Agent Harbor) or adapt
+ * agent roles, reviewers, skills, or loop templates for this campaign.
+ */
+const ASSET_DIRECTORIES = [
+  'workflows',
+  'review-agents',
+  'agents',
+  'roles',
+  'skills',
+  'specs',
+  'guides',
+  'templates',
+  'extras',
+] as const;
+
+const ROOT_ASSETS = [
+  'AH-lite-system-prompt.md',
+  'AH-full-system-prompt.md',
+  'AGENTS.md',
+  'README.md',
+];
+
+/** Check out the shipped workflows directory, returning how many files landed. */
+function checkOutWorkflows(root: string): number {
+  const source = ahLibPath('workflows');
+  const destination = path.join(root, 'workflows');
+  return copyDirectoryIfExists(source, destination);
+}
+
+/** Check out additional standard library asset categories and root documentation. */
+function checkOutAhLibAssets(root: string): void {
+  for (const dir of ASSET_DIRECTORIES) {
+    const source = ahLibPath(dir);
+    if (fs.existsSync(source)) {
+      copyDirectoryIfExists(source, path.join(root, dir));
+    }
+  }
+  for (const file of ROOT_ASSETS) {
+    const source = ahLibPath(file);
+    if (fs.existsSync(source)) {
+      fs.copyFileSync(source, path.join(root, file));
+    }
+  }
+}
+
 /** Copy the shipped guides in, returning the names that landed. */
 function checkOutGuides(root: string): string[] {
+  const guideSource = ahLibPath('guides');
   const destination = path.join(root, 'guides');
-  fs.mkdirSync(destination, { recursive: true });
+  if (fs.existsSync(guideSource)) {
+    copyDirectoryIfExists(guideSource, destination);
+  } else {
+    fs.mkdirSync(destination, { recursive: true });
+  }
+  const loopDesignSource = ahLibPath('workflows', 'fragments', 'loop-design.md');
+  if (fs.existsSync(loopDesignSource)) {
+    fs.copyFileSync(loopDesignSource, path.join(destination, 'loop-design.md'));
+  }
   const landed: string[] = [];
   for (const segments of GUIDES) {
-    const source = ahLibPath(...segments);
-    if (!fs.existsSync(source)) continue;
     const name = segments[segments.length - 1];
-    fs.copyFileSync(source, path.join(destination, name));
-    landed.push(name);
+    if (fs.existsSync(path.join(destination, name))) {
+      landed.push(name);
+    }
   }
   return landed;
 }
@@ -255,11 +321,16 @@ export function planAuthoringWorkspace(workspace: string): AuthoringWorkspace {
   if (loopFiles === 0) {
     gaps.push('the shipped loop directory is not present in this ah-lib layout');
   }
+  const workflowSource = ahLibPath('workflows');
+  const workflowFiles = fs.existsSync(workflowSource) ? countFiles(workflowSource) : 0;
+  if (workflowFiles === 0) {
+    gaps.push('the shipped workflow directory is not present in this ah-lib layout');
+  }
   const guides = GUIDES.filter(segments => fs.existsSync(ahLibPath(...segments))).map(
     segments => segments[segments.length - 1],
   );
 
-  return { root, packages, loopFiles, guides, gaps };
+  return { root, packages, loopFiles, workflowFiles, guides, gaps };
 }
 
 /**
@@ -310,9 +381,16 @@ export function prepareAuthoringWorkspace(workspace: string): AuthoringWorkspace
     )}\n`,
   );
 
+  // Check out the full ah-lib asset tree so the Manager can read and modify workflows,
+  // review agents, agent definitions, skills, and guides as the high-level interface.
+  checkOutAhLibAssets(root);
   const loopFiles = checkOutLoops(root);
   if (loopFiles === 0) {
     gaps.push('the shipped loop directory is not present in this ah-lib layout');
+  }
+  const workflowFiles = checkOutWorkflows(root);
+  if (workflowFiles === 0) {
+    gaps.push('the shipped workflow directory is not present in this ah-lib layout');
   }
   const guides = checkOutGuides(root);
 
@@ -322,7 +400,7 @@ export function prepareAuthoringWorkspace(workspace: string): AuthoringWorkspace
     }
   }
 
-  return { root, packages, loopFiles, guides, gaps };
+  return { root, packages, loopFiles, workflowFiles, guides, gaps };
 }
 
 /** The reference implementation handed to the authoring Manager. */
@@ -455,9 +533,18 @@ export function describeWorkspace(ws: AuthoringWorkspace): string {
         ' sources the loop-mode matrix tests, not samples.',
     );
   }
+  if (ws.workflowFiles !== undefined && ws.workflowFiles > 0) {
+    lines.push(
+      `- \`workflows/\` — the ${ws.workflowFiles} shipped workflow prompt templates and step definitions, checked out.` +
+        ' Workflows are the high-level interface to Agent Harbor; adapt or specialize them here for your campaign.',
+    );
+  }
   if (ws.guides.length > 0) {
     lines.push(`- \`guides/\` — ${ws.guides.map(name => `\`${name}\``).join(', ')}.`);
   }
+  lines.push(
+    '- `review-agents/`, `agents/`, `skills/`, `specs/`, `templates/` — full `ah-lib` standard library checked out.',
+  );
   lines.push(
     '- The program you write lands in this directory, so `import` of the packages above' +
       ' resolves from it at run time exactly as it does now.',

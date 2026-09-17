@@ -553,6 +553,18 @@ function formatVerificationEntry(entry: VerificationEntry): string[] {
   }
   lines.push(`      description: ${entry.description}`);
   lines.push(`      status: ${entry.status}`);
+  if (entry.vacuityGuard) {
+    lines.push(`      vacuity_guard: ${entry.vacuityGuard}`);
+  }
+  if (entry.negativeControl) {
+    lines.push(`      negative_control: ${entry.negativeControl}`);
+  }
+  if (entry.falsifyingMutation) {
+    lines.push(`      falsifying_mutation: ${entry.falsifyingMutation}`);
+  }
+  if (entry.allowedMocks) {
+    lines.push(`      allowed_mocks: ${entry.allowedMocks}`);
+  }
   lines.push('');
   return lines;
 }

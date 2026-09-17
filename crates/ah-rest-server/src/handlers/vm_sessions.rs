@@ -414,6 +414,9 @@ pub async fn launch(
 
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
+        // A per-session cloud VM belongs to the fleet, not to a person: there
+        // is no owner binding to carry (Fleet Connect M1 §2.4.5).
+        owner_user_id: None,
         vm_id: req.vm_name.clone(),
         org_id: org_id.clone(),
         // OT5: cloud-VM launch is org-scoped enrollment (team NULL ⇒ org-enrolled).

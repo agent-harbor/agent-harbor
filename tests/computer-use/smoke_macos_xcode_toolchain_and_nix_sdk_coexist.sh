@@ -82,6 +82,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     "xcodebuild on PATH is the dev-bin shim" \
     "xcodebuild -version works with no caller-supplied environment" \
     "the shim gives its child the Xcode DEVELOPER_DIR and no SDKROOT" \
+    "the shim strips the Nix toolchain variables xcodebuild reads as build settings" \
+    "the ambient toolchain variables still select the Nix cc-wrapper" \
     "the ambient DEVELOPER_DIR is still the Nix SDK" \
     "the ambient SDKROOT is still the Nix SDK" \
     "xcrun --sdk macosx still resolves inside the Nix store" \
@@ -150,12 +152,22 @@ fi
 # only way to see that SDKROOT is removed rather than merely overridden later.
 stub="$work_dir/stub-xcode/Contents/Developer"
 mkdir -p "$stub/usr/bin"
-cat >"$stub/usr/bin/xcodebuild" <<'STUB'
-#!/usr/bin/env bash
-echo "DEVELOPER_DIR=${DEVELOPER_DIR-<unset>}"
-echo "SDKROOT=${SDKROOT-<unset>}"
-echo "ARGV=$*"
-STUB
+# The toolchain variables below are reported with the same <unset> convention,
+# because `xcodebuild` treats an environment variable whose name matches a build
+# setting as a command-line-level setting override -- so what matters is whether
+# the variable reaches the child at all, not what it would have been set to.
+toolchain_vars=(CC CXX LD AR AS RANLIB NM STRIP SIZE STRINGS OBJCOPY OBJDUMP
+  NIX_CFLAGS_COMPILE NIX_CFLAGS_COMPILE_FOR_TARGET NIX_LDFLAGS NIX_LDFLAGS_FOR_TARGET)
+
+{
+  echo "#!/usr/bin/env bash"
+  echo 'echo "DEVELOPER_DIR=${DEVELOPER_DIR-<unset>}"'
+  echo 'echo "SDKROOT=${SDKROOT-<unset>}"'
+  for var in "${toolchain_vars[@]}"; do
+    echo "echo \"$var=\${$var-<unset>}\""
+  done
+  echo 'echo "ARGV=$*"'
+} >"$stub/usr/bin/xcodebuild"
 chmod +x "$stub/usr/bin/xcodebuild"
 
 if AH_XCODE_DEVELOPER_DIR="$stub" xcodebuild -probe-arg >"$work_dir/stub.log" 2>&1 &&
@@ -165,6 +177,52 @@ if AH_XCODE_DEVELOPER_DIR="$stub" xcodebuild -probe-arg >"$work_dir/stub.log" 2>
   ok "the shim gives its child the Xcode DEVELOPER_DIR and no SDKROOT"
 else
   ko "the shim gives its child the Xcode DEVELOPER_DIR and no SDKROOT" "log=$work_dir/stub.log"
+fi
+
+# --- 3b. The shim strips the Nix stdenv's toolchain variables ---------------
+#
+# This is load-bearing for Appium Mac2, not cosmetic. `xcodebuild` promotes any
+# environment variable whose name is a build setting into a command-line-level
+# override, and the Nix stdenv exports CC/CXX/LD/AR/... -- all of which are also
+# Xcode build settings. Their values are bare command names (`CC=clang`), so
+# Xcode resolves them through the dev shell's PATH and compiles with the Nix
+# cc-wrapper instead of its own clang; the wrapper then injects
+# NIX_CFLAGS_COMPILE (`-isystem <libcxx+apple-sdk-26>`) on top of the Xcode SDK
+# and the two header sets collide.
+#
+# Measured against appium-mac2-driver's WebDriverAgentMac project: with these
+# variables inherited the build fails with exit code 65 and
+#
+#   Conflicting types for 'unctrl'
+#   Could not build module 'Darwin'
+#   Could not build module 'CoreFoundation'
+#   note: Candidate '<Xcode>/usr/lib/libclang.dylib' skipped because it did not
+#         match the configured compiler
+#
+# With them removed the same command reports `** TEST BUILD SUCCEEDED **`, which
+# is what makes a Mac2 session possible at all.
+leaked=""
+for var in "${toolchain_vars[@]}"; do
+  if ! grep -qx "$var=<unset>" "$work_dir/stub.log"; then
+    leaked+=" $var"
+  fi
+done
+if [[ -z "$leaked" ]]; then
+  ok "the shim strips the Nix toolchain variables xcodebuild reads as build settings" \
+    "${#toolchain_vars[@]} variables"
+else
+  ko "the shim strips the Nix toolchain variables xcodebuild reads as build settings" \
+    "leaked:$leaked; log=$work_dir/stub.log"
+fi
+
+# The stripping must be scoped to the shim's child. If the dev shell itself lost
+# these, every cargo build would stop using the Nix cc-wrapper -- the exact
+# breakage the shim exists to avoid causing.
+if [[ "${CC:-}" == "clang" && "${CXX:-}" == "clang++" && -n "${NIX_CFLAGS_COMPILE+x}" ]]; then
+  ok "the ambient toolchain variables still select the Nix cc-wrapper" "CC=$CC"
+else
+  ko "the ambient toolchain variables still select the Nix cc-wrapper" \
+    "CC='${CC:-<unset>}' CXX='${CXX:-<unset>}' NIX_CFLAGS_COMPILE=${NIX_CFLAGS_COMPILE+<set>}"
 fi
 
 # --- 4. The Nix SDK pin is untouched ---------------------------------------

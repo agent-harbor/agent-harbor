@@ -34,15 +34,20 @@
 //! size. A test that cannot tell a clone from a copy is exactly the test
 //! the task brief warns about.
 
+#[cfg(target_os = "windows")]
 use super::*;
-use crate::config::{
-    BackstorePlacementReason, backstore_placement_for_workspace, default_backstore_root,
-};
+use crate::config::{BackstorePlacementReason, backstore_placement_for_workspace};
+// Only the Windows-gated tests below reach these; importing them unconditionally
+// makes every non-Windows build fail the workspace's `-D warnings`.
+#[cfg(target_os = "windows")]
+use crate::config::default_backstore_root;
+#[cfg(target_os = "windows")]
 use crate::error::FsError;
 
 /// Size used for the clone/copy witnesses. Big enough that a byte-copy
 /// moves the volume's free-space needle well clear of background noise on
 /// a busy developer volume, small enough to stay fast.
+#[cfg(target_os = "windows")]
 const PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `max_copy_bytes` for the ladder tests: deliberately BELOW
@@ -50,6 +55,7 @@ const PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// That is the rung order the spec fixes and the old code got wrong:
 /// clone is O(metadata) and must therefore be tried *before*, and
 /// independently of, any byte budget.
+#[cfg(target_os = "windows")]
 const MAX_COPY_BYTES: u64 = 1024 * 1024;
 
 /// Free bytes on the volume containing `path`, via `GetDiskFreeSpaceExW`.
@@ -144,6 +150,7 @@ fn clone_capable_scratch_root() -> Option<std::path::PathBuf> {
 
 /// Build an interpose-enabled core whose lower layer is `lower` and whose
 /// backstore is `backstore`, with `max_copy_bytes = MAX_COPY_BYTES`.
+#[cfg(target_os = "windows")]
 fn ladder_core(
     lower: &std::path::Path,
     backstore: &std::path::Path,
@@ -178,6 +185,7 @@ fn ladder_core(
 /// Non-constant bytes matter: a filesystem is free to represent a
 /// constant-fill file cheaply, which would blur the copy-versus-clone
 /// free-space signal this test depends on.
+#[cfg(target_os = "windows")]
 fn write_payload(path: &std::path::Path) {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

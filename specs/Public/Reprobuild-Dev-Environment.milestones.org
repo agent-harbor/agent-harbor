@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Cache publication is closed — all 35 packages are in the shared cache, the six that were over the request-body limit included. What remains is the from-source half of the target model: M2, M3 and M4 still realize their tools from upstream release archives rather than building them, so `reprobuild-packages` has no `packages/source/` entry for this campaign's tools and there is no alternative realization to select against. Start with M2's `from-source-cargo` recipe shape, which M3 and M4 both depend on.
+  :next_steps: M2's from-source-cargo ACQUISITION half is landed and tested — lockfile reader, pinned vendor manifest, vendor action, convention, and the authoring tool. Next is the compile half: a `cargo_package` constructor beside `autotools_package` / `cmake_package` / `meson_package`, then the first recipe through the whole shape, which is what turns `e2e_cargo_built_tool_tier_from_source` green. M3 and M4 still realize their tools from upstream release archives.
   :last_updated: 2026-09-17
   :current_milestone: M8
   :executive_summary: All four test legs green on Windows with env.ps1 absent — ah-core 702 passed, the platform submodule 611 passed with 0 skipped, the WebUI type-check clean, and the full 27-hook lint gate passing against the same config every platform uses. All 35 packages are in the shared cache.
@@ -318,7 +318,7 @@
 
 ** M2: The cargo-built and go-built tool tier, from source
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1
    :complexity: large
    :END:
@@ -331,9 +331,40 @@
    =shfmt=, =addlicense=.
 
 *** Deliverables
-    - [ ] A =from-source-cargo= recipe shape in =reprobuild-packages= that
-          builds a pinned crate from its upstream source archive and locked
-          dependency closure, with no network access after the fetch step.
+    - [-] A =from-source-cargo= recipe shape that builds a pinned crate from
+          its upstream source archive and locked dependency closure, with no
+          network access after the fetch step. The ACQUISITION half is
+          landed and tested; the compile half is the recipe's own =build:=
+          block, which needs a =cargo_package= constructor beside
+          =autotools_package= / =cmake_package= / =meson_package=.
+
+          The obstacle was never the build. A =.crate= tarball contains the
+          package and nothing else, so =cargo build --offline= needs the
+          whole transitive closure already on disk, and the only pinned,
+          hash-carrying description of it is the =Cargo.lock= inside the
+          fetched source. Four pieces close that:
+
+          1. =repro_core/cargo_lock= reads a lockfile into a download plan —
+             for each registry dependency the =static.crates.io= URL and the
+             SHA-256 to verify it against, both from the lockfile rather
+             than from a resolver. It refuses what it cannot read exactly,
+             because a plan short by one crate fails inside cargo on
+             somebody else's machine rather than here.
+          2. That plan is pinned beside the recipe as a tab-separated
+             =cargo-vendor.manifest=. It has to be readable at
+             GRAPH-EMISSION time, and the lockfile is not: it arrives with
+             the source the fetch action has not run yet. Committing it
+             also makes the largest input to the build reviewable and
+             diffable.
+          3. =conventions/cargo_vendor_action= emits ONE action that
+             materialises the closure — a loop over the manifest, not one
+             graph node per crate.
+          4. =conventions/from_source_cargo= recognises such a recipe and
+             wires fetch → vendor → sentinel.
+
+          =reprobuild-packages/tools/cargo_vendor_manifest.nim= is what an
+          author runs to produce the manifest, through the same reader the
+          convention uses.
     - [ ] A =from-source-go= recipe shape covering =shfmt= and =addlicense=.
     - [ ] Canonical interfaces plus from-source realizations for the eight
           tools named above.
@@ -344,6 +375,18 @@
           supersedes.
 
 *** Verification
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_cargo_lock_vendor_plan.nim"
+      description: A lockfile becomes a sorted, hash-carrying plan, and every construct that would silently shorten it — an unsupported version, a missing or malformed checksum, a git source, a disagreeing duplicate — is refused instead.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_cargo_vendor_action.nim"
+      description: One action materialises the whole closure, verifies every crate on every run, rebuilds the vendor tree rather than updating it, keeps the download cache across that rebuild, and takes the manifest as an input.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_from_source_cargo_recognition.nim"
+      description: The convention claims a fetched cargo recipe and declines an in-tree workspace, a Makefile-driven one, and a recipe with no fetch spec or no members.
+      status: passing
+
     - test_name: e2e_cargo_built_tool_tier_from_source
       description: Each tool in the tier builds from its pinned source in a network-controlled worker and reports the pinned version.
       status: pending
@@ -353,10 +396,42 @@
       status: pending
 
 *** Implementation Details
+    - **Validated against real upstream data, not only fixtures.** =just=
+      1.51.0's own crate was downloaded from crates.io, its =Cargo.lock=
+      (format v4, 173 package entries) read by the tool, and the resulting
+      172-crate manifest checked against the live registry: the first eight
+      entries downloaded and hash-matched byte for byte, and one unpacked to
+      exactly the =<name>-<version>= directory the manifest names, with its
+      =.cargo-checksum.json= written beside it. That exercises the URL
+      construction, the checksum extraction, the v4 parse and the directory
+      convention against the thing they will actually meet.
+    - The convention registers BEFORE the in-tree =rust= convention, and its
+      recognise rejects a project carrying a root =Cargo.toml=. A
+      from-source recipe's =Cargo.toml= arrives inside the fetched tarball,
+      under =src/=, so it is never at the root when recognition runs; the
+      order and the gate are defensive in either direction.
+    - A recipe that names =make= alongside =cargo= is left to
+      =from-source-make=. A Makefile wrapping cargo is a Makefile recipe —
+      the Makefile is what runs, and this convention's vendor step would pin
+      a closure nothing consumes.
+    - The sentinel depends on the vendor step rather than on the fetch. For
+      a cargo recipe the source alone is not a usable tree, and a sentinel
+      that settled before the closure was on disk would report a synthesis
+      that cannot build.
 
 *** Key Source Files
+    - ../reprobuild/libs/repro_core/src/repro_core/cargo_lock.nim
+    - ../reprobuild/libs/repro_standard_provider/src/repro_standard_provider/conventions/cargo_vendor_action.nim
+    - ../reprobuild/libs/repro_standard_provider/src/repro_standard_provider/conventions/from_source_cargo.nim
+    - ../reprobuild-packages/tools/cargo_vendor_manifest.nim
 
 *** Outstanding Tasks
+    - [ ] A =cargo_package= constructor beside =autotools_package= /
+          =cmake_package= / =meson_package=, so a recipe's =build:= block
+          can express =cargo build --release --locked --offline= plus the
+          stage-copy without hand-written =shell()=.
+    - [ ] The first recipe through the shape end to end, which is what turns
+          the pending =e2e_cargo_built_tool_tier_from_source= green.
 
 ** M3: Node, yarn PnP, WebUI, and Electron
    :PROPERTIES:

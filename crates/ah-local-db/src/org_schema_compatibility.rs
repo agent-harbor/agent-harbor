@@ -31,6 +31,17 @@ const HOSTED_CURRENT_ADDITIVE_SQL: &[&str] = &[
 ];
 const SESSION_DELIVERY_ADDITIVE_SQL: &str =
     include_str!("../migrations/postgres/20260909000001_add_session_delivery_operations.up.sql");
+/// Fleet Connect M1's executor-plane catalog: the tamper-evident
+/// `policy_decision_log`, the per-org executor policy, and the
+/// `issued_svids.owner_user_id` owner binding. Like the session-delivery
+/// journal above it post-dates the authenticated OT8 catalog, and the current
+/// serving binary's shared `IssuedSvidStore` names `owner_user_id` on every
+/// insert — so a rollout that stops at schema-only expansion must still have
+/// the column, or the new binary cannot record an enrollment against the old
+/// catalog. Every statement in the file is idempotent, so re-applying it during
+/// a later full migration is a no-op.
+const FLEET_CONNECT_ADDITIVE_SQL: &str =
+    include_str!("../migrations/postgres/20260917000001_add_policy_decision_log.up.sql");
 
 // These fingerprints authenticate the parts of the released PostgreSQL
 // catalog that this module reads or changes. They intentionally use catalog
@@ -1485,6 +1496,13 @@ async fn prepare_hosted_current_additive_catalog(
             "cannot prepare durable session-delivery catalog: {error}"
         ))
     })?;
+    Executor::execute(&mut *connection, sqlx::raw_sql(FLEET_CONNECT_ADDITIVE_SQL))
+        .await
+        .map_err(|error| {
+            migration_error(format!(
+                "cannot prepare executor self-enrollment catalog: {error}"
+            ))
+        })?;
     Ok(())
 }
 

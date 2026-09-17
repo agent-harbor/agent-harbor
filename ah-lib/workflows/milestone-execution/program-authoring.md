@@ -40,6 +40,14 @@ write:
 themselves import. Read it. It is the first place to look and usually the last place you
 need to look.
 
+`workflows/` contains the full shipped workflow prompt templates and step definitions.
+Workflows are a very high-level interface to Agent Harbor. You are invited to adapt,
+specialize, or modify them for this campaign — modified workflow files in your workspace
+take precedence during execution.
+
+`review-agents/`, `agents/`, `skills/`, `specs/`, and `guides/` are also checked out in full,
+giving you the complete standard library to reference, customize, or reuse.
+
 ## The SDK you have — typed packages, not a URL
 
 Import the SDK. Do not hand-roll HTTP against a base URL; there are typed packages here for

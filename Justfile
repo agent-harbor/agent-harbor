@@ -6854,6 +6854,18 @@ computer-use-macos-appium-mac2:
 computer-use-macos-xcode-toolchain:
     tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh
 
+# Smoke test (M0.c Stage A): verify the private SkyLight session symbols still resolve, read-only
+computer-use-macos-skylight-session-probe:
+    tests/computer-use/smoke_macos_skylight_session_symbols_resolve.sh
+
+# E2E (M0.d): check the managed macOS executor image definition, and — when a
+# provisioned image is reachable (AH_MACOS_EXECUTOR_VM=<tart vm>) — run the real
+# `ah desktop doctor --json` inside it and assert the permissions pre-granted to
+# the signed Agent Harbor bundle identity. Build an image to run against with
+# nix/vm-recipes/macos-executor/build-macos-executor-image.sh.
+computer-use-macos-managed-executor-image:
+    tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
@@ -7005,9 +7017,16 @@ bench-ah-self-host-all *args:
 # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 # Caveat for Windows interpose cells specifically: with the default
 # per-process device map installed, everything the shim does not hook transits
-# the WinFsp host, so the instrument is not clean -- set
-# AGENTHARBORFS_INTERPOSE_SAFETY_NET=0 when the number is meant to isolate
-# FsCore.
+# the WinFsp host, so sandbox-agentharborfs-interpose prices FsCore PLUS the
+# transport and the instrument is not clean.  The cell that isolates FsCore is
+# sandbox-agentharborfs-interpose-no-safety-net, which the Windows bench-nim
+# axis includes: it drops the device map (and the mount it targets) so FD
+# forwarding is alone in the path.  Its number is a MEASUREMENT only -- with
+# no safety net a syscall that escapes the shim's hooks reaches the HOST
+# workspace -- and the report carries that warning next to the cell.  Do not
+# export AGENTHARBORFS_INTERPOSE_SAFETY_NET=0 by hand for this: a run-level
+# export applies to every cell and the report cannot tell which posture
+# produced which number.
 
 # Print the per-provider availability matrix for the current host so you
 # can see which cells `just bench-nim` can run, which are normal platform

@@ -403,8 +403,15 @@ Learned the hard way; ignore these and you will measure noise.
 7. **Instrument the enable/disable state.** "Never engaged" and "engaged and
    didn't help" are indistinguishable without a log line; add one before
    measuring.
-8. …through **13**: see the "New measurement hazards" sections in the
-   2026-09-16 and 2026-09-17 log entries below. They cover the
+8. …through **19**: see the "New measurement hazards" sections in the
+   2026-09-16 and the two 2026-09-17 log entries below. Hazards 14–19 (the
+   later 2026-09-17 entry) cover an op-counters probe swamping its own stage
+   deltas, the counters' own cost, `AGENTHARBORFS_DISABLE_REFLINK` silently
+   relocating the backstore, a foreign `ah agent sandbox` session being worse
+   contention than foreign `cargo`, using `AGENTHARBORFS_FUSE_MOUNT_POINT` to
+   get a dedicated host instead of disturbing someone else's, and
+   `Win32_Thread` queries hanging on a process hung in the hooked path.
+   Hazards 8–13 cover the
    `test-rust-package-focused`-versus-`cargo build` fingerprint thrash (now
    fixed in the `Justfile`), workspace-wide `--all-targets` clippy filling the
    disk, `fsutil` being unable to prove a block clone on ReFS, this repo's own
@@ -1783,3 +1790,503 @@ The 2026-09-16 entry recorded the same situation for two lints in the
   a test that enumerates `FsError` by hand. That test must be updated when a
   variant is added; it will fail loudly rather than silently, which is the best
   available guarantee without making `FsError` enumerable.
+
+---
+
+### 2026-09-17 (later) — The overhead is measured on real compilation, and it is almost all one mechanism
+
+**Machine state, stated before any number.** Windows 11 Pro 26200. Workspace
+and bench repos on `D:` — ReFS, `fsutil devdrv query D:` reports a Dev Drive;
+68–89 GB free through the session. `%TEMP%`/`%LOCALAPPDATA%` on `C:` (NTFS).
+The MinGW toolchain this workload compiles with lives on **`D:`**
+(`D:\blocksense-dev-deps\mingw-gcc\…\gcc.exe`) — i.e. on the **same drive
+letter as the workspace**, which turns out to be load-bearing (see
+"the drive-letter discriminator" below). MSYS2 `/usr/bin/true` lives on `C:`.
+
+Foreign load was present and **not** matched to any prior session. Sampled per
+cell (`Get-CimInstance Win32_Process` before and after each one, plus a 30 s
+sampler for the follow-up experiments): **10–20 foreign `cargo`/`rustc`
+processes throughout** from `D:\ah-codex-targets`, `M:\m\dev\agent-harbor` and
+`C:\ah-build\active-proxy-20260916`, with `Win32_Processor` load 43–97 %. A
+foreign `agentharborfs-winfsp-host` owned the shared per-user mount for the
+whole session, and from ~21:30 a foreign project began running its **own
+`ah agent sandbox --fs-snapshots agentharborfs-fuse` sessions with their own
+daemon and host** — contention on the exact mechanism under measurement.
+
+Two consequences, applied consistently:
+
+1. **Every cell in the matrix was run inside one invocation**, so the ratio of
+   any cell to the `in-place` baseline is a same-run ratio. Absolute
+   wall-clocks are reported only to show the samples; they are ~1.2× (CPU-bound
+   cells) to ~2.3× (FS-bound cells) larger than the pre-fix matrix quoted in
+   the task brief, and that gap is machine state, not the code.
+2. **Cross-run comparison against the older matrix is not used for any
+   conclusion**, per hazard 1.
+
+**A dedicated WinFsp mount point was used** —
+`AGENTHARBORFS_FUSE_MOUNT_POINT=C:\ah-bench-mnt\agentharborfs-overhead`. Every
+WinFsp-touching cell therefore spawned its own host with the correct
+`--workspace-root`, instead of joining the foreign host pinned to another
+project's tree (the condition the earlier 2026-09-17 entry showed makes
+in-branch reads miss and cost a test its whole budget). The foreign host was
+**not** disturbed. Verified per cell from the live process list: a fresh
+`agentharborfs-winfsp-host` pid appeared for each WinFsp / net-ON cell and
+**none at all** for the net-OFF cells.
+
+---
+
+#### Task 1 — the harness now has the net-OFF arm as a first-class cell
+
+`bench/ah_bench.py` had **no knowledge of
+`AGENTHARBORFS_INTERPOSE_SAFETY_NET`**, so the one configuration that isolates
+`FsCore` on a real compile could only be reached by an operator-side env
+export — which applies to every cell at once and leaves the report unable to
+say which posture produced which number.
+
+Added `agentharborfs-interpose-no-safety-net` as a **provider variant**,
+following the existing suffix convention (`-in-memory` / `-hostfs`) rather
+than a parallel mechanism:
+
+- the four functions that had each re-implemented suffix stripping
+  (`_provider_platform_support`, `_provider_availability`,
+  `_provider_required_fs_key`, `_build_script_matrix`) now share one
+  `_decompose_provider()` → `ProviderVariant { base, backstore,
+safety_net_off }`. A suffix understood by only some of them produces the
+  worst failure available — a cell reported under the variant's name having
+  silently run the base configuration — and that has happened before with
+  `-in-memory`;
+- `BenchConfig.windows_interpose_safety_net: bool | None`, `None` meaning
+  "inherit the shipping default". **The net-ON default is untouched**; the
+  bench never changes the production posture;
+- `apply_agentharborfs_cell_env()` aggregates the per-cell overrides and is
+  called from **both** sandbox entry points, so a future override cannot land
+  on only one arm. `just bench-nim` runs entirely through `run_custom_script`,
+  and that is the arm the backstore override was once missing from;
+- the cell is **Windows-only** by construction: the safety net _is_ the § 5.8
+  DOS device map and there is no POSIX counterpart, so offering the cell
+  elsewhere would advertise a distinction the platform does not have. It is
+  absent from the POSIX `bench-nim` axis rather than skipped there;
+- **the caveat travels with the number.** `BenchConfig.report_caveat` reaches
+  the detailed JSON (`cell["caveat"]`), the summary JSON (appended to the
+  wall-clock entry's `extra`) and a visible orange line under the cell name in
+  the HTML report — not a tooltip, because a reader who sees the ratio must
+  see the warning without hovering. The text says in full words that net-OFF
+  is a **measurement configuration, not a shippable posture**, and that a
+  syscall escaping the shim's hooks reaches the **host** workspace.
+
+Coverage: `just test-bench-harness` goes **58 → 68 tests**, all passing. Two
+ablations, each rebuilt and re-run:
+
+| ablation                                                            | result                                                             |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| drop `apply_windows_interpose_safety_net_env` from the scripted arm | **fail** — `AGENTHARBORFS_INTERPOSE_SAFETY_NET` is `None`, not `0` |
+| remove the `NOT A SHIPPABLE POSTURE` sentence from the caveat       | **fail** — `test_matrix_cell_carries_env_override_and_caveat`      |
+
+The `Justfile`'s bench-matrix comment no longer tells readers to export the
+variable by hand; it names the cell and says why the hand-export is worse.
+
+---
+
+#### Task 2 — the post-fix matrix, two rounds, every cell a same-run ratio
+
+`PROVED`. `bench/ah_bench.py --projects nim-bootstrap --run-script
+bench/scripts/builtin/bench-nim-bootstrap.sh --sandbox both --fs
+disable,agentharborfs-winfsp,agentharborfs-interpose,agentharborfs-interpose-no-safety-net
+--snapshot-modes none --warmup-level none --no-rebuild`, run twice
+back-to-back. Release binaries built fresh this session (`ah.exe`,
+`agentharborfs_interpose_shim.dll`, `agentharborfs-daemon.exe`,
+`agentharborfs-winfsp-host.exe`, all timestamped within the session) — so
+hazard 3 (stale shim) does not apply. All ten cells exited 0.
+
+| cell                                         | round 1          | round 2          | mean ratio |
+| -------------------------------------------- | ---------------- | ---------------- | ---------- |
+| `in-place` (baseline)                        | 355.3 s = 1.00×  | 334.0 s = 1.00×  | **1.00×**  |
+| `sandbox-only` (no FS provider, **no shim**) | 389.2 s = 1.10×  | 364.0 s = 1.09×  | **1.09×**  |
+| `interpose`, § 5.8 net **OFF**               | 661.7 s = 1.86×  | 657.0 s = 1.97×  | **1.91×**  |
+| `interpose`, § 5.8 net **ON** (default)      | 2121.2 s = 5.97× | 2346.7 s = 7.03× | **6.50×**  |
+| `winfsp` (**the shipping transport**)        | 2186.8 s = 6.16× | 2208.1 s = 6.61× | **6.38×**  |
+
+The two rounds agree to well inside the ±25 % spread hazard 1 warns about, and
+the ordering is identical. `winfsp` and `interpose net-ON` are **not
+distinguishable from each other** (6.38× vs 6.50×, and their round-to-round
+spread straddles the gap) — do not read a difference there.
+
+Per phase, mean of the two rounds' ratios to the same round's `in-place`:
+
+| phase          | net OFF | net ON | winfsp |
+| -------------- | ------- | ------ | ------ |
+| csources-clone | 2.4×    | 3.2×   | 3.4×   |
+| csources-build | 1.4×    | 4.1×   | 4.2×   |
+| koch-compile   | 3.2×    | 24×    | 23×    |
+| koch-boot      | 2.1×    | 7.4×   | 7.0×   |
+| koch-tools     | 2.1×    | 8.1×   | 8.0×   |
+
+**One incidental but load-bearing isolation result.** The net-OFF cells left
+the workspace **byte-clean** (`workspace_dirty` is `None` for both rounds'
+net-OFF, net-ON and winfsp cells), i.e. the shim's hook coverage held across
+an entire real Nim bootstrap — csources fetch, ~1000 gcc/as/ld spawns, two
+compiler self-hosting rounds and the tools build — **with no § 5.8 safety net
+behind it**. That is much stronger standing evidence for
+`Local-Sandboxing-on-Windows.md:303` than the leak-test workload
+`e2e_windows_sandbox_interpose_no_safety_net_still_isolates` uses. (Only
+`sandbox-only` dirtied the tree, which is what `--fs-snapshots disable` means.)
+
+---
+
+#### Task 3 — the attribution, and it is not where the brief expected
+
+##### The ladder, measured in one contention-matched session
+
+`PROVED`. All five postures back-to-back in one session, two passes (counters
+off / on), 50 iterations per measurement. Contention sampled before and after
+every arm: 16–20 foreign busy processes, CPU 59–90 %.
+
+| arm                          | `gcc --version` spawn | `/usr/bin/true` spawn | `test -f` **in**-workspace | `test -f` **out-of**-workspace |
+| ---------------------------- | --------------------- | --------------------- | -------------------------- | ------------------------------ |
+| native (no sandbox)          | 53.7 / 30.6 ms        | 35.5 / 27.8 ms        | 1.36 / 0.97 ms             | 1.35 / 0.94 ms                 |
+| `sandbox-only` (**no shim**) | 68.8 / 50.3 ms        | 89.6 / 41.3 ms        | 1.74 / 0.95 ms             | 1.90 / 1.38 ms                 |
+| interpose, net **OFF**       | 64.7 / 63.8 ms        | 89.9 / 70.2 ms        | 3.62 / 3.10 ms             | 3.06 / 2.59 ms                 |
+| interpose, net **ON**        | 454.2 / 406.1 ms      | 75.7 / 76.2 ms        | 6.27 / 6.05 ms             | 49.9 / 47.3 ms                 |
+| `winfsp` (shipping)          | 516.7 / 614.9 ms      | 113.3 / 95.6 ms       | 5.61 / 3.76 ms             | 45.2 / 34.5 ms                 |
+
+Two samples per cell, the second taken with the op counters enabled (which add
+a clock read and an atomic per callback, so the two passes are **not**
+comparable to each other — only within a pass).
+
+**This completes the 2×2 the 2026-09-16 entry said had never been measured.**
+The missing square — in-workspace metadata with the map off, i.e. `FsCore` +
+FD forwarding with no transport anywhere — is **3.1–3.6 ms**, against
+1.0–1.4 ms native. `FsCore`'s own per-metadata-operation cost on a real
+workload is therefore **≈ 2–2.5× native, not 46×.**
+
+|                                  | map OFF (clean instrument) | map ON / WinFsp    |
+| -------------------------------- | -------------------------- | ------------------ |
+| **out-of-workspace** metadata op | **3.06 / 2.59 ms**         | **49.9 / 47.3 ms** |
+| **in-workspace** metadata op     | **3.62 / 3.10 ms**         | **6.27 / 6.05 ms** |
+
+##### The drive-letter discriminator — the mechanism, isolated on purpose
+
+`PROVED`, and it is the sharpest result of the session. In the **same** net-ON
+arm:
+
+- `gcc.exe`, which lives on **`D:`** — the workspace's drive letter, the one
+  § 5.8 redirects — costs **454 ms** to spawn, against 65 ms with the map off.
+- `/usr/bin/true`, which lives on **`C:`**, costs **76 ms**, against 90 ms
+  with the map off — i.e. **unaffected, if anything faster.**
+
+The two children are equally shimmed, equally sandboxed, equally spawned from
+the same MSYS2 `bash` in the same session seconds apart. The only difference
+is which drive letter their image and DLLs resolve through. So the device map
+does not tax "process spawn"; **it taxes the image load and page-in of
+children whose binaries happen to sit on the redirected letter**, which is
+exactly the traffic O3 identified as invisible to every path hook.
+
+`INFERRED`, and important for any product claim: **a large part of this host's
+measured penalty is a layout artifact.** The toolchain being on the same drive
+letter as the workspace is a property of this machine, not of AgentHarborFS.
+On a host with the workspace on `D:` and the toolchain on `C:`, the same
+build's per-spawn cost would look like the `/usr/bin/true` row.
+
+##### The op counters on a real process tree: the target really is count, not speed
+
+`PROVED`, `AGENTHARBORFS_WINFSP_OP_COUNTERS`, whole-arm totals:
+
+| posture           | adapter operations | adapter time | **mean per callback** | pass-through share of split-capable callbacks (time / count) |
+| ----------------- | ------------------ | ------------ | --------------------- | ------------------------------------------------------------ |
+| interpose net ON  | **433 756**        | 15 183 ms    | **35.0 µs**           | 62.6 % / 56.8 %                                              |
+| winfsp (shipping) | **433 805**        | 17 889 ms    | **41.2 µs**           | 64.6 % / 56.8 %                                              |
+
+Three findings fall out, and the first should change how the two arms are
+talked about:
+
+1. **In the default posture the two transports issue the SAME adapter
+   operations — 433 756 vs 433 805, a 0.011 % difference**, with identical
+   pass-through composition and per-callback counts matching to ~0.1 % across
+   every callback (`get_security_by_name` 72 478 / 72 480, `open` 63 567 /
+   63 568, `get_file_info` 120 188 / 120 131, `read_directory` 46 691 /
+   46 692). With the § 5.8 map installed, "interpose" and "WinFsp" are not two
+   transports doing different amounts of work; they are the same adapter load.
+   That is why their wall-clock ratios (6.50× / 6.38×) are indistinguishable.
+2. **41 µs is confirmed, on a process tree, and `FsCore`'s global `nodes`
+   mutex does not blow up under it.** The 2026-09-16 entry's per-callback mean
+   came from a single-process T4 session and was flagged as unable to show lock
+   contention. Re-measured across 50 process spawns plus 200 metadata
+   operations it is 35.0 µs (interpose) / 41.2 µs (winfsp) — the **same**
+   order, not worse. H2's queueing-delay branch is **not supported** by this
+   measurement; the call-volume branch is.
+3. **`read_overlay = 0` in both postures.** Every byte the adapter read was
+   pass-through — out-of-workspace objects (gcc's own image and spec files on
+   `D:`). No workspace file data was served by the adapter in either posture,
+   which is T4's property holding outside T4's test.
+
+##### The ~440-operations-per-`test -f` estimate: now measured, and it was right
+
+`PROVED` by difference-of-deltas. The probe marks the counters snapshot around
+each stage; each mark sequence itself costs adapter operations (it polls the
+snapshot file for quiescence), so a raw stage delta is swamped by the
+instrument — **this is the campaign's own hazard reappearing inside my own
+probe, and it is why the numbers below are differences between two intervals
+that each contain one identical mark sequence** (the two stat control
+intervals differ by 3.5 %, which bounds the residual).
+
+| operation                       | interpose net ON | winfsp    |
+| ------------------------------- | ---------------- | --------- |
+| `test -f`, **out-of-workspace** | **~488 ops**     | ~487 ops  |
+| `test -f`, **in-workspace**     | ~65 ops          | ~55 ops   |
+| `gcc --version` spawn           | **~2517 ops**    | ~2516 ops |
+| `/usr/bin/true` spawn           | ~143 ops         | ~143 ops  |
+
+The 2026-09-16 entry inferred "**on the order of ~440 adapter operations per
+`test -f`**" by dividing one workload's timing by another's per-call latency,
+and flagged the number as unsafe. **Measured directly it is ~488.** The
+conclusion it was used to support — _the target is operation count, not adapter
+speed_ — is confirmed, and now rests on a direct count.
+
+The count model also closes on itself. At the measured end-to-end cost of
+≈ 97 µs per adapter operation (35–41 µs inside the adapter plus the driver
+round trip and context switches):
+
+- in-workspace `test -f`: 65 × 97 µs = 6.3 ms — **measured 6.05 ms**;
+- out-of-workspace `test -f`: 488 × 97 µs = 47.3 ms — **measured 47.27 ms**.
+
+Two cells, one constant, no free parameters. And `/usr/bin/true` needing
+**17× fewer** adapter operations than `gcc` is the same drive-letter
+discriminator seen in the counter domain rather than the time domain.
+
+##### Per-process cost: the brief's hypothesis, tested and largely refuted
+
+The task brief proposed that per-process cost is the dominant term for
+compilation and that it is not `FsCore` — citing 20 ms native → 67 ms net-OFF
+→ 305 ms net-ON, and ~47 ms × ~1000 spawns as "most of a build". Measured:
+
+- **The 47 ms is mostly the sandbox, not the shim.** `sandbox-only` — which
+  injects **no shim at all** (`ah-cli`'s `agentharborfs_windows_mode` gates
+  injection on the provider being an AgentHarborFS transport) — already costs
+  50.3 / 68.8 ms per `gcc` spawn against 30.6 / 53.7 ms native. The shim's
+  injection, DLL init and daemon handshake add the remainder: in the
+  counters-off pass net-OFF (64.7 ms) is **below** `sandbox-only` (68.8 ms),
+  i.e. indistinguishable; in the counters-on pass it adds ~13 ms. So the
+  per-process term splits roughly **native 48 % / sandbox 31 % / shim 21 %**,
+  and the shim's share is the smallest of the three.
+- **Against the whole-build arithmetic it is not the dominant term either.**
+  Net-OFF's total penalty on the real build is 0.91× of baseline
+  (1.91× − 1.00×) ≈ **300 s** on a ~345 s baseline. The shim's per-spawn
+  contribution, at ~13 ms × ~3000 processes (≈1000 `gcc` invocations, each of
+  which also spawns `cc1` and `as`), is ≈ 40 s — about **13 %** of net-OFF's
+  penalty. The rest is per-metadata-operation cost.
+- **In the shipping posture per-process cost IS the dominant term, but its
+  cause is the device map, not the shim or `FsCore`.** +342 ms per `gcc` spawn
+  (454 − 65 with the map on vs off) × ~3000 processes ≈ **1000 s**, against a
+  total net-ON penalty of ~1900 s. And its mechanism is now named and
+  measured: ~2517 adapter operations per spawn, of which the drive-letter
+  discriminator shows the overwhelming majority is image/DLL resolution
+  through the redirected letter.
+
+So the redirection the brief anticipated does happen — **away from
+`FsCore`** — but not toward the shim. It lands on the § 5.8 whole-drive
+redirect, which is also where the metadata cost lands. One mechanism, both
+symptoms.
+
+##### The attribution, in one table
+
+`PROVED` (matrix means of two same-run ratios):
+
+| term                                                               | share of baseline | share of the shipping posture's penalty |
+| ------------------------------------------------------------------ | ----------------- | --------------------------------------- |
+| sandbox itself (AppContainer/job/env, **no shim**)                 | +0.09×            | **1.7 %**                               |
+| shim + daemon + `FsCore` + FD forwarding (no transport)            | +0.82×            | **15.2 %**                              |
+| **§ 5.8 whole-drive device map → adapter for everything unhooked** | **+4.59×**        | **85 %** (net-ON) / 83 % (winfsp)       |
+
+The sandbox is close to free. `FsCore` is cheap. **Roughly five sixths of
+AgentHarborFS's cost on real compilation, in the posture that ships, is the
+whole-drive redirect putting traffic the sandbox had already decided not to
+mediate through a user-mode filesystem** — 57 % of the adapter's operations
+and 65 % of its time are `BranchPassthrough`, and `read_overlay` is zero.
+
+##### Can real compilation get on par with native? By operation class
+
+Direct answer: **not in the default posture without changing the redirect, and
+plausibly yes for everything else.**
+
+| operation class            | status                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **bulk data I/O**          | **already at parity, structurally.** T4 proves the adapter sees zero read/write callbacks for a forwarded file, and this session's counters show `read_overlay = 0` in both shipping-posture arms — every adapter read was out-of-workspace pass-through. The kernel serves workspace file data on a real NTFS/ReFS handle. Nothing to recover here. |
+| **per-open**               | **reachable.** In-workspace opens cost ~65 adapter operations end-to-end with the transport and ~2–2.5× native with FD forwarding alone. Reducing the count is ordinary engineering (`FileInfoTimeout`, fewer resolution round trips), not architecture.                                                                                             |
+| **per-metadata-operation** | **reachable for in-workspace traffic** (3.1 ms vs 1.0 ms native with forwarding; 6.1 ms with the transport). **Structurally hard for out-of-workspace traffic on the redirected letter** — 47 ms, ~488 operations, and R3 already refuted the user-space respelling answer because O3's traffic never enters the shim.                               |
+| **per-process**            | **reachable to ~1.5–2× native, not to parity.** The floor is the sandbox (+31 % of the per-spawn cost with no shim at all); the shim adds ~21 %. The +342 ms the device map adds per `D:`-resident child is not a per-process cost at all — it is per-image-load metadata cost, and it disappears for `C:`-resident children in the same session.    |
+
+**What specifically would have to change**, in value order:
+
+1. **Scope the redirect to a subtree.** This is 85 % of the bill and every
+   other lever is second-order against it. A DOS device map redirects a whole
+   drive _letter_, never a subtree, so this needs a kernel-level primitive —
+   the two ideas recorded in the earlier 2026-09-17 entry (an object
+   _directory_ at `\??\D:` with per-top-level-name symlinks; or reparse points
+   emitted by the adapter). Both change the **shipping** transport and the
+   second removes adapter mediation, and therefore blacklist enforcement, for
+   whole out-of-workspace subtrees. Neither is attempted here. **The redirect
+   must not simply be reverted — it closed a real sandbox escape.**
+2. **`FileInfoTimeout`.** The target is operation _count_ and this setting's
+   only job is to stop the kernel re-asking. O5 proved the stated
+   justification for pinning it to `0` is mechanically impossible, and the
+   earlier no-shim experiment found the documented failure does not reproduce
+   (0/20 against a claimed 70 % rate). The knobs to run the last arm exist
+   (`AGENTHARBORFS_WINFSP_FILE_INFO_TIMEOUT_MS`,
+   `AGENTHARBORFS_WINFSP_FLUSH_AND_PURGE_ON_CLEANUP`). Still the best value
+   per hour on the list.
+3. **Nothing on `FsCore`.** It is +0.82× of baseline and ~2–2.5× on metadata.
+   Optimising it cannot move a 6.4× number.
+4. **Nothing on adapter speed.** 41 µs is an ordinary WinFsp round trip,
+   re-confirmed on a process tree.
+
+---
+
+#### The ReFS block-cloning fix: what I can and cannot say
+
+**I do not have a trustworthy wall-clock figure for it, and I am not going to
+quote one.** Recording exactly why, because the attempt produced two real
+findings.
+
+The only sound way to price it is an **ablation inside one session** —
+cross-run comparison against the pre-fix matrix is precisely what hazard 1
+forbids, and this host's foreign load was not matched to that run. The
+ablation was set up as `AGENTHARBORFS_DISABLE_REFLINK=1` vs default on the
+net-OFF cell, and it needed one non-obvious correction:
+
+- `PROVED` **confound, found before running**: `AGENTHARBORFS_DISABLE_REFLINK`
+  is consulted by `reflink::volume_supports_block_clone`, which is also what
+  `config::backstore_placement_for_workspace` uses to decide **where** the
+  backstore goes. Disabling the clone rung therefore _also_ relocates the
+  backstore from the workspace volume (`D:`, ReFS) to the user-profile volume
+  (`C:`, NTFS) — varying filesystem, volume and clone rung at once. Pinning
+  `AH_AGENTHARBORFS_BACKSTORE_BASE` in both arms (placement rule 1: the env
+  override always wins, while `clone_capable` still reports the truth) removes
+  it. Anyone repeating this must do the same.
+
+The run then hit two things that make its numbers unusable:
+
+1. `PROVED` **a hang, not previously seen.** With
+   `AH_AGENTHARBORFS_BACKSTORE_BASE` pointed at `D:\ah-bench-backstore`, the
+   net-OFF cell stopped making progress at 21:01:12 in the `koch-tools`
+   nimble-vendor pre-seed step. The deepest `bash` (the script's subshell) sat
+   for **33 minutes with no child process**, and the last backstore write was
+   `dist\nimble\vendor\stew\.git\…` timestamped at exactly the second that
+   subshell was created. A blocked `bash` with no children is blocked in a
+   syscall — the shape of a stall in the hooked path or the daemon pipe. The
+   **same cell completed normally twice** in the matrix rounds with the default
+   backstore base, so this is either specific to the override or to the
+   concurrent foreign AgentHarborFS session. **Not diagnosed; recorded as its
+   own item.** (A `Get-CimInstance Win32_Thread` query against the hung process
+   itself hung, which is worth knowing before reaching for it.)
+2. `PROVED` **foreign contention on the mechanism under test.** From ~21:30 a
+   foreign project was running its own `ah agent sandbox` + daemon + WinFsp
+   host. Even had the arms completed, a pair straddling that is not a matched
+   pair.
+
+What can be said, labelled honestly:
+
+- `PROVED` that the fix is **in this tree and is the code under test**:
+  commits `73bc31edc` ("make Windows block cloning actually clone, and place
+  the backstore where it can") and `10d961280`, with `FSCTL_SET_SPARSE` around
+  the destination sizing in `agentharborfs-core/src/reflink.rs`. Its own
+  regression tests assert the volume free-space property directly, which is
+  the witness that catches the original defect.
+- `INFERRED`, and this is the part a future measurement should attack first:
+  **a from-scratch compile is close to the worst case for showing the fix
+  off.** Block cloning accelerates _copy-up of files that already exist in the
+  lower layer_; the Nim bootstrap overwhelmingly **creates** new files
+  (csources output, `nimcache`, `bin/*`, vendored `dist/*` checkouts). The
+  net-OFF session's backstore held **2194 MB across 14 033 files**, and the
+  newest entries were freshly fetched vendor trees, not copied-up workspace
+  files. Against that, hazard 12 says `std::fs::copy` is `CopyFileExW`, which
+  on a ReFS Dev Drive block-clones _by itself_ — so on this host even the
+  bounded byte-copy rung is already O(metadata). Both effects push the same
+  way: the fix's value on `bench-nim`, on a Dev Drive, is expected to be
+  small, and its real value is on workloads that modify large existing files
+  and on hosts whose backstore volume cannot clone.
+- The honest headline is therefore **not** "the ReFS fix moved real
+  compilation". It is: **the ReFS fix removed a 100× copy-up regression from
+  the copy-up path and is correct, but copy-up is not what this workload does,
+  and it is not where the 6.4× lives.** The 6.4× is the § 5.8 redirect, and
+  that is now measured rather than argued.
+
+**The narrowest experiment that finishes this**, for whoever picks it up:
+`AGENTHARBORFS_DISABLE_REFLINK=1` vs default, `AH_AGENTHARBORFS_BACKSTORE_BASE`
+pinned in both arms, interleaved A-B-A-B, on a host with **no** other
+AgentHarborFS session running — and report the **backstore's byte
+consumption** as the primary signal (contention-immune) with wall clock as
+secondary. A workload that edits existing large files would show it far better
+than `bench-nim`.
+
+---
+
+#### Not done, and why
+
+- **`bench-llvm-subset` was not run.** It has never been run and would be a
+  valuable second, independent real-compilation workload (C++, different
+  spawn-to-I/O ratio). The two matrix rounds plus the follow-ups consumed the
+  session; one workload is thin evidence for a product claim and this remains
+  the top open item on the measurement side. `bench-chromium` was not run and
+  was not considered.
+- **T4 was not re-run.** This entry's diff is **`bench/` plus one `Justfile`
+  comment — zero Rust** (verified: `git diff --stat` touches only
+  `bench/ah_bench.py`, `bench/test_ah_bench.py`, `bench/report/index.html`,
+  `Justfile`), so nothing in T4's build graph or behaviour changed. Running it
+  would have required a debug build of the `ah-cli` test binaries, which
+  hazard-list experience puts at 60–90 GB — not available alongside a bench
+  matrix on a volume that started the session at 89 GB. Stated as a trade-off,
+  not as a claim that T4 was verified.
+- **The O4/O5 shim-injected experiment** remains the highest-value open item
+  and was not attempted, again.
+- **No default was changed.** Net-ON remains the shipping posture.
+
+#### New measurement hazards (fold into the list)
+
+14. **A probe that reads the op-counters snapshot from inside the sandbox
+    swamps its own stage deltas.** Each quiescence poll is a process spawn plus
+    file reads _through the adapter_ — here ~37 000 adapter operations per mark
+    sequence, against ~3 300 for the 50 operations being measured. Attribute by
+    **difference of two intervals that each contain one identical mark
+    sequence**, and report the two controls so the residual is visible.
+15. **The op counters are not free.** They add a clock read and an atomic per
+    callback. Run timing arms and counting arms separately and never compare a
+    counters-on wall-clock to a counters-off one.
+16. **`AGENTHARBORFS_DISABLE_REFLINK` silently moves the backstore.** It is
+    consulted by the same predicate `backstore_placement_for_workspace` uses,
+    so using it as a clone-rung ablation also changes volume and filesystem.
+    Pin `AH_AGENTHARBORFS_BACKSTORE_BASE` in both arms.
+17. **A foreign `ah agent sandbox` session is worse than foreign `cargo`.**
+    Another project on this host runs its own AgentHarborFS sandboxes with
+    their own daemon and WinFsp host. That is contention on the mechanism under
+    measurement, not just on the CPU. Sample for it explicitly (match on the
+    command line's target-directory prefix, not the image name) before and
+    during any arm.
+18. **Use `AGENTHARBORFS_FUSE_MOUNT_POINT` to get a dedicated host** instead
+    of tearing down a foreign one. `ensure_process_winfsp_host` joins whatever
+    owns the per-user mount; overriding the mount point gives a private host
+    with the correct `--workspace-root` and leaves the other project alone.
+    Verify it worked by watching for a fresh host pid per cell.
+19. **`Get-CimInstance Win32_Thread` against a process hung in the hooked path
+    hangs too.** Do not reach for it as a first diagnostic.
+
+#### Where I may be wrong
+
+- The absolute wall-clocks are inflated by unmatched foreign load, and the
+  inflation is **not uniform**: the FS-bound cells ran at 22–30 % CPU while
+  the CPU-bound baseline ran at 62–85 %, so contention plausibly stretches the
+  baseline _more_ in relative terms and the true ratios may be **larger** than
+  6.4×, not smaller. The direction of the bias is argued, not measured.
+- The ≈ 97 µs end-to-end per-operation constant is fitted to two points from
+  one arm. It closes on both to within 5 %, which is why it is stated, but two
+  points do not establish linearity.
+- The per-process split (native 48 % / sandbox 31 % / shim 21 %) comes from
+  differences between arms whose individual spreads overlap; the _ordering_
+  (sandbox ≥ shim) is robust across both passes, the percentages are not.
+- The drive-letter discriminator is one pair of binaries on one host. The
+  mechanism is well-supported by the counter data (143 vs 2517 operations per
+  spawn), but "move the toolchain to another letter and the cost goes away" is
+  a prediction I did not test.
+- The claim that the two transports issue identical adapter load holds for
+  _this_ workload in the default posture. A workload dominated by in-workspace
+  writes should diverge, because interpose writes through a forwarded handle
+  and WinFsp writes through the adapter.

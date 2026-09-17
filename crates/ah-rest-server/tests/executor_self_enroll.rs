@@ -1,0 +1,1004 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Per the Logging Guidelines, test code may use print macros.
+#![allow(clippy::disallowed_methods)]
+
+//! Fleet Connect M1 verification tests for `POST /api/v1/executors/self-enroll`
+//! and the owner scoping it produces.
+//!
+//! Covers six of the seven `Fleet-Connect.milestones.org §M1.Verification`
+//! entries:
+//!
+//! 1. `test_self_enroll_requires_only_self_enroll_permission`
+//! 2. `test_self_enroll_executor_id_is_deterministic_per_device`
+//! 3. `test_self_enroll_is_idempotent_while_svid_valid`
+//! 4. `test_self_enrolled_executor_is_owner_scoped_for_placement`
+//! 5. `test_self_enroll_cannot_claim_another_tenants_device`
+//! 6. `test_self_enroll_decisions_are_logged_allow_and_deny`
+//!
+//! The seventh (`e2e_self_enroll_token_redeems_over_real_quic`) is the
+//! higher-layer companion and lives in
+//! `crates/ah-cli/tests/self_enroll_quic_e2e.rs`, because it needs a real `ah
+//! server` process and a real enrollment daemon rather than an in-process
+//! handler call.
+//!
+//! These tests drive the handler functions directly so they can inject an
+//! arbitrary authenticated tenant + membership role — the exact inputs the
+//! tenant middleware would resolve from a live hosted session. The e2e test
+//! covers the route wiring those inputs arrive through.
+
+use ah_local_db::placement::{ExecutorPlacementMatcher, PlacementScope};
+use ah_local_db::{
+    Database, IssuedSvidStore, OrgExecutorPolicyStore, PolicyDecisionLogStore,
+    PolicyDecisionOutcome, TenantContext, hash_actor,
+};
+use ah_rest_server::config::ServerConfig;
+use ah_rest_server::handlers::executor_enrollment::{
+    EnrollRequest, EnrollResponse, EnrollmentAlreadyActiveBody, MintBootstrapTokenRequest,
+    MintBootstrapTokenResponse, SelfEnrollPlatform, SelfEnrollRequest, ShareExecutorRequest,
+    enroll, mint_bootstrap_token, self_enroll, share_executor,
+};
+use ah_rest_server::middleware::tenant::AuthenticatedTenantPrincipal;
+use ah_rest_server::mock_dependencies::MockServerDependencies;
+use ah_rest_server::state::AppState;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json};
+use serde::de::DeserializeOwned;
+use sqlx::AnyPool;
+
+const GATEWAY_URL: &str = "https://exec.agent-harbor.test:443";
+
+/// Two well-formed §2.4.3 device ids (32 lowercase hex characters).
+const DEVICE_A: &str = "9f2c4b7e1a3d5c8f0b6e2a4d7c9f1b3e";
+const DEVICE_B: &str = "1122334455667788990011223344aabb";
+
+/// A server state with BYO executor enrollment enabled and a gateway URL, which
+/// is the configuration both the operator mint and the self-enroll mint need.
+async fn enrollment_state() -> AppState {
+    let mut config = ServerConfig::default();
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some(GATEWAY_URL.to_string());
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    deps.into_state()
+}
+
+/// A distinct tenant context. Org ids are validated UUIDs, so each tenant gets
+/// a fresh one.
+fn tenant(org_uuid: &str) -> TenantContext {
+    TenantContext::new(ah_local_db::TenantId::new(org_uuid).expect("valid org uuid"))
+}
+
+fn member(user_id: &str, role: &str) -> AuthenticatedTenantPrincipal {
+    AuthenticatedTenantPrincipal {
+        user_id: Some(user_id.to_string()),
+        role: Some(role.to_string()),
+    }
+}
+
+fn request(device_id: &str) -> SelfEnrollRequest {
+    SelfEnrollRequest {
+        device_id: device_id.to_string(),
+        device_name: Some("alice-mbp".to_string()),
+        platform: Some(SelfEnrollPlatform {
+            os: Some("macos".to_string()),
+            arch: Some("aarch64".to_string()),
+            version: Some("15.4".to_string()),
+        }),
+    }
+}
+
+async fn body_of<T: DeserializeOwned>(response: axum::response::Response) -> T {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("decode body {}: {e}", String::from_utf8_lossy(&bytes)))
+}
+
+async fn error_detail(response: axum::response::Response) -> (String, String) {
+    let body: serde_json::Value = body_of(response).await;
+    (
+        body["error"].as_str().unwrap_or_default().to_string(),
+        body["detail"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// Call `POST /executors/self-enroll` with the given principal.
+async fn mint_self_enroll(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
+    device_id: &str,
+) -> axum::response::Response {
+    self_enroll(
+        Extension(tenant_ctx.clone()),
+        Extension(principal.clone()),
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(request(device_id)),
+    )
+    .await
+}
+
+/// Mint and redeem in one step, returning the `(executor_id, spiffe_id)` of the
+/// resulting enrollment. Redemption goes through the real `POST
+/// /executors/enroll` handler so the owner binding is written by production
+/// code rather than by the test.
+async fn mint_and_redeem(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
+    device_id: &str,
+) -> (String, EnrollResponse) {
+    let response = mint_self_enroll(state, tenant_ctx, principal, device_id).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "self-enroll mint should succeed"
+    );
+    let minted: MintBootstrapTokenResponse = body_of(response).await;
+
+    let redeemed = enroll(
+        State(state.clone()),
+        Json(EnrollRequest {
+            method: "jwt_token".to_string(),
+            proof: serde_json::json!({ "token": minted.bootstrap_token }),
+            vm_id_hint: Some(minted.executor_id.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        redeemed.status(),
+        StatusCode::OK,
+        "redemption should issue an SVID"
+    );
+    (minted.executor_id, body_of(redeemed).await)
+}
+
+// =============================================================================
+// 1. Permission
+// =============================================================================
+
+/// A principal holding `executor.self_enroll` but **not**
+/// `executor.admin`/`ManageExecutors` succeeds; revoking `executor.self_enroll`
+/// turns the same call into `403` naming the policy.
+#[tokio::test]
+async fn test_self_enroll_requires_only_self_enroll_permission() {
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant("11111111-1111-4111-8111-111111111111");
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+
+    // `viewer` is the least-privileged canonical member role. It holds
+    // `executor.self_enroll` and demonstrably does NOT hold `ManageExecutors`:
+    // the operator mint refuses the very same principal.
+    let viewer = member("user-alice", "viewer");
+    let operator_route = mint_bootstrap_token(
+        Extension(tenant_ctx.clone()),
+        Extension(viewer.clone()),
+        State(state.clone()),
+        Json(MintBootstrapTokenRequest {
+            executor_id: "alice-laptop".to_string(),
+            project_id: None,
+            expires_in_seconds: None,
+            team_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        operator_route.status(),
+        StatusCode::FORBIDDEN,
+        "the same principal must lack executor.admin, or this test proves nothing"
+    );
+
+    let granted = mint_self_enroll(&state, &tenant_ctx, &viewer, DEVICE_A).await;
+    assert_eq!(
+        granted.status(),
+        StatusCode::OK,
+        "executor.self_enroll alone must be sufficient"
+    );
+    let minted: MintBootstrapTokenResponse = body_of(granted).await;
+    assert!(!minted.bootstrap_token.is_empty());
+    assert_eq!(minted.fleet_url, GATEWAY_URL);
+
+    // The capability is single-use and lives at most 15 minutes (§2.4.2).
+    let ttl = minted.expires_at_unix - chrono::Utc::now().timestamp();
+    assert!(
+        (0..=900).contains(&ttl),
+        "bootstrap capability TTL {ttl}s must be within the 15-minute budget"
+    );
+
+    // Now revoke the verb org-wide. The same call must become 403 and the body
+    // must name the withholding policy so the daemon can say WHY.
+    OrgExecutorPolicyStore::new(state.db.pool())
+        .set_self_enroll_allowed(&org_id, false, "acme-no-personal-laptops", "v2", 0)
+        .await
+        .expect("revoke org-wide");
+
+    let denied = mint_self_enroll(&state, &tenant_ctx, &viewer, DEVICE_B).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let (code, detail) = error_detail(denied).await;
+    assert_eq!(code, "self_enroll_forbidden");
+    assert!(
+        detail.contains("acme-no-personal-laptops"),
+        "the 403 body must name the withholding policy; got {detail:?}"
+    );
+
+    // A principal with no member role at all never held the verb to begin with.
+    OrgExecutorPolicyStore::new(state.db.pool())
+        .set_self_enroll_allowed(&org_id, true, "acme-personal-laptops-ok", "v3", 0)
+        .await
+        .expect("re-grant");
+    let stranger = mint_self_enroll(
+        &state,
+        &tenant_ctx,
+        &member("user-mallory", "guest"),
+        DEVICE_B,
+    )
+    .await;
+    assert_eq!(
+        stranger.status(),
+        StatusCode::FORBIDDEN,
+        "a non-member role must not acquire executor.self_enroll"
+    );
+}
+
+// =============================================================================
+// 2. Deterministic executor id
+// =============================================================================
+
+/// Two mints for the same `(tenant, device_id)` **after a revocation** resolve
+/// to the same `executor_id`; a different `device_id` in the same tenant
+/// resolves to a different one.
+#[tokio::test]
+async fn test_self_enroll_executor_id_is_deterministic_per_device() {
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant("22222222-2222-4222-8222-222222222222");
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let alice = member("user-alice", "viewer");
+
+    let (first_id, _) = mint_and_redeem(&state, &tenant_ctx, &alice, DEVICE_A).await;
+
+    // The laptop sleeps, is reaped, and its SVID is revoked (§2.4.1's "long
+    // absence"). Only then may a second mint happen at all.
+    let revoked = IssuedSvidStore::new(state.db.pool())
+        .revoke_by_tenant_and_vm(&org_id, &first_id, chrono::Utc::now().timestamp())
+        .await
+        .expect("revoke");
+    assert_eq!(
+        revoked, 1,
+        "the first enrollment should have exactly one live SVID"
+    );
+
+    let second = mint_self_enroll(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second: MintBootstrapTokenResponse = body_of(second).await;
+    assert_eq!(
+        second.executor_id, first_id,
+        "a reaped machine coming back must bind to the SAME executor row"
+    );
+
+    // A different device in the same tenant is a different machine.
+    let other_device = mint_self_enroll(&state, &tenant_ctx, &alice, DEVICE_B).await;
+    assert_eq!(other_device.status(), StatusCode::OK);
+    let other_device: MintBootstrapTokenResponse = body_of(other_device).await;
+    assert_ne!(
+        other_device.executor_id, first_id,
+        "two devices in one tenant must not collapse into one fleet entry"
+    );
+
+    // The human-facing device name is display metadata, never an identity
+    // (§2.4.3): renaming the machine must not fork its fleet entry.
+    let renamed = self_enroll(
+        Extension(tenant_ctx.clone()),
+        Extension(alice.clone()),
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(SelfEnrollRequest {
+            device_id: DEVICE_A.to_string(),
+            device_name: Some("alice-mbp-renamed".to_string()),
+            platform: None,
+        }),
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed: MintBootstrapTokenResponse = body_of(renamed).await;
+    assert_eq!(
+        renamed.executor_id, first_id,
+        "`ah login --device-name` must not be a way to fork your own fleet entry"
+    );
+}
+
+// =============================================================================
+// 3. Idempotency
+// =============================================================================
+
+/// A second mint while a valid SVID is outstanding returns
+/// `409 enrollment_already_active` with the existing `executor_id` rather than
+/// a second capability.
+#[tokio::test]
+async fn test_self_enroll_is_idempotent_while_svid_valid() {
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant("33333333-3333-4333-8333-333333333333");
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let alice = member("user-alice", "operator");
+
+    let (executor_id, _) = mint_and_redeem(&state, &tenant_ctx, &alice, DEVICE_A).await;
+
+    let conflict = mint_self_enroll(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let body: EnrollmentAlreadyActiveBody = body_of(conflict).await;
+    assert_eq!(body.error, "enrollment_already_active");
+    assert_eq!(
+        body.executor_id, executor_id,
+        "the 409 must carry the existing executor_id so a restarting daemon can rebind"
+    );
+
+    // No second capability was issued: the tenant still has exactly one live
+    // SVID for this device.
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issued_svids WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&org_id)
+    .bind(&executor_id)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count live svids");
+    assert_eq!(
+        live, 1,
+        "the conflicting mint must not have produced a second identity"
+    );
+
+    // Once the SVID is revoked, the same call succeeds again — the 409 is about
+    // an outstanding identity, not a permanent lock.
+    IssuedSvidStore::new(state.db.pool())
+        .revoke_by_tenant_and_vm(&org_id, &executor_id, chrono::Utc::now().timestamp())
+        .await
+        .expect("revoke");
+    let after_revocation = mint_self_enroll(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    assert_eq!(after_revocation.status(), StatusCode::OK);
+}
+
+// =============================================================================
+// 4. Owner-scoped placement
+// =============================================================================
+
+async fn insert_org(pool: &AnyPool, id: &str) {
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)")
+        .bind(id)
+        .bind("test org")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("insert org");
+}
+
+async fn insert_user(pool: &AnyPool, id: &str) {
+    sqlx::query("INSERT INTO users (id, email) VALUES (?, ?)")
+        .bind(id)
+        .bind(format!("{id}@example.test"))
+        .execute(pool)
+        .await
+        .expect("insert user");
+}
+
+async fn insert_team(pool: &AnyPool, id: &str, org_id: &str) {
+    sqlx::query("INSERT INTO teams (id, org_id, name, slug) VALUES (?, ?, ?, ?)")
+        .bind(id)
+        .bind(org_id)
+        .bind(id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("insert team");
+}
+
+async fn insert_team_member(pool: &AnyPool, team_id: &str, org_id: &str, user_id: &str) {
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status)
+         VALUES (?, ?, ?, ?, 'member', 'active')",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(team_id)
+    .bind(org_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert team member");
+}
+
+/// Make `executor_id` visible to the placement matcher's enumeration source.
+async fn advertise(pool: &AnyPool, executor_id: &str) {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    ah_local_db::executor_features::ExecutorFeaturesStore::new(pool)
+        .replace_features(
+            executor_id,
+            &[FeatureDescriptor {
+                name: FeatureName::new("browser.automation").expect("feature name"),
+                version: "1.0.0".to_string(),
+                attributes: Default::default(),
+                scope: FeatureScope::SystemWide,
+                health: FeatureHealth::Available,
+            }],
+        )
+        .await
+        .expect("advertise");
+}
+
+async fn candidates_for(
+    pool: &AnyPool,
+    org_id: &str,
+    team_id: Option<&str>,
+    user_id: &str,
+) -> Vec<String> {
+    let scope = match team_id {
+        None => PlacementScope::org(org_id),
+        Some(team) => PlacementScope::team(org_id, team),
+    }
+    .for_user(user_id);
+    let mut ids: Vec<String> = ExecutorPlacementMatcher::new(pool)
+        .with_scope(scope)
+        .find_candidates(&[])
+        .await
+        .expect("placement")
+        .into_iter()
+        .map(|candidate| candidate.executor_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A session requested by a **different** user in the same tenant is not placed
+/// on another user's self-enrolled executor until `enroll share --team` widens
+/// it.
+#[tokio::test]
+async fn test_self_enrolled_executor_is_owner_scoped_for_placement() {
+    const ORG: &str = "44444444-4444-4444-8444-444444444444";
+    const TEAM: &str = "team-platform";
+
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant(ORG);
+    let pool = state.db.pool();
+    insert_org(pool, ORG).await;
+    insert_user(pool, "user-alice").await;
+    insert_user(pool, "user-bob").await;
+    insert_user(pool, "user-carol").await;
+    insert_team(pool, TEAM, ORG).await;
+    insert_team_member(pool, TEAM, ORG, "user-alice").await;
+    insert_team_member(pool, TEAM, ORG, "user-bob").await;
+    // Carol is in the org but NOT in the team the laptop gets shared with.
+
+    let alice = member("user-alice", "viewer");
+    let (alice_laptop, _) = mint_and_redeem(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    advertise(pool, &alice_laptop).await;
+
+    // A shared, operator-enrolled executor in the same org, as the control: it
+    // must stay visible to everyone throughout, so a failure below is about
+    // owner scoping rather than about the scope filter being broken.
+    let shared_pool_executor = {
+        let operator = member("user-operator", "operator");
+        let response = mint_bootstrap_token(
+            Extension(tenant_ctx.clone()),
+            Extension(operator),
+            State(state.clone()),
+            Json(MintBootstrapTokenRequest {
+                executor_id: "shared-build-box".to_string(),
+                project_id: None,
+                expires_in_seconds: None,
+                team_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let minted: MintBootstrapTokenResponse = body_of(response).await;
+        let redeemed = enroll(
+            State(state.clone()),
+            Json(EnrollRequest {
+                method: "jwt_token".to_string(),
+                proof: serde_json::json!({ "token": minted.bootstrap_token }),
+                vm_id_hint: None,
+            }),
+        )
+        .await;
+        assert_eq!(redeemed.status(), StatusCode::OK);
+        minted.executor_id
+    };
+    advertise(pool, &shared_pool_executor).await;
+
+    // Before widening: Alice sees her own laptop, Bob and Carol do not.
+    assert_eq!(
+        candidates_for(pool, ORG, Some(TEAM), "user-alice").await,
+        sorted(vec![alice_laptop.clone(), shared_pool_executor.clone()]),
+        "the owner must be able to place onto her own machine"
+    );
+    assert_eq!(
+        candidates_for(pool, ORG, Some(TEAM), "user-bob").await,
+        vec![shared_pool_executor.clone()],
+        "a teammate must NOT be placed onto Alice's personal laptop before it is widened"
+    );
+    assert_eq!(
+        candidates_for(pool, ORG, None, "user-bob").await,
+        vec![shared_pool_executor.clone()],
+        "org-level placement must not bypass owner scoping either"
+    );
+
+    // Widen it through the real handler, authorized against live membership.
+    let shared = share_executor(
+        Extension(tenant_ctx.clone()),
+        Extension(alice.clone()),
+        State(state.clone()),
+        Path(alice_laptop.clone()),
+        HeaderMap::new(),
+        Json(ShareExecutorRequest {
+            team_id: TEAM.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        shared.status(),
+        StatusCode::OK,
+        "the owner may widen her own enrollment"
+    );
+
+    // After widening: Bob (a live member of the team) can be placed on it;
+    // Carol, who is not in the team, still cannot.
+    assert_eq!(
+        candidates_for(pool, ORG, Some(TEAM), "user-bob").await,
+        sorted(vec![alice_laptop.clone(), shared_pool_executor.clone()]),
+        "widening to a team must admit that team's live members"
+    );
+    assert_eq!(
+        candidates_for(pool, ORG, Some(TEAM), "user-carol").await,
+        vec![shared_pool_executor.clone()],
+        "widening to a team must NOT admit an org member outside that team"
+    );
+
+    // Removing Bob from the team withdraws the grant immediately, without
+    // anyone revisiting the authorization row.
+    sqlx::query("UPDATE team_members SET status = 'removed' WHERE user_id = ? AND team_id = ?")
+        .bind("user-bob")
+        .bind(TEAM)
+        .execute(pool)
+        .await
+        .expect("remove bob from team");
+    assert_eq!(
+        candidates_for(pool, ORG, Some(TEAM), "user-bob").await,
+        vec![shared_pool_executor.clone()],
+        "a removed team member must lose access to the widened executor immediately"
+    );
+
+    // Bob cannot widen Alice's laptop to a team of his own choosing.
+    insert_team(pool, "team-bobs", ORG).await;
+    insert_team_member(pool, "team-bobs", ORG, "user-bob").await;
+    let bob_attempt = share_executor(
+        Extension(tenant_ctx.clone()),
+        Extension(member("user-bob", "viewer")),
+        State(state.clone()),
+        Path(alice_laptop.clone()),
+        HeaderMap::new(),
+        Json(ShareExecutorRequest {
+            team_id: "team-bobs".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        bob_attempt.status(),
+        StatusCode::FORBIDDEN,
+        "a non-owner must not be able to lend out somebody else's laptop"
+    );
+
+    // Nor can Alice share into a team she does not belong to.
+    insert_team(pool, "team-strangers", ORG).await;
+    let cross_team = share_executor(
+        Extension(tenant_ctx.clone()),
+        Extension(alice.clone()),
+        State(state.clone()),
+        Path(alice_laptop.clone()),
+        HeaderMap::new(),
+        Json(ShareExecutorRequest {
+            team_id: "team-strangers".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        cross_team.status(),
+        StatusCode::FORBIDDEN,
+        "widening requires the caller's LIVE membership in the target team"
+    );
+    let (code, _) = error_detail(cross_team).await;
+    assert_eq!(code, "team_membership_required");
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+// =============================================================================
+// 5. Cross-tenant device claims
+// =============================================================================
+
+/// A `device_id` already bound in tenant A cannot be claimed from tenant B; the
+/// executor rows stay disjoint and neither tenant can observe the other's.
+#[tokio::test]
+async fn test_self_enroll_cannot_claim_another_tenants_device() {
+    const ORG_A: &str = "55555555-5555-4555-8555-555555555555";
+    const ORG_B: &str = "66666666-6666-4666-8666-666666666666";
+
+    let state = enrollment_state().await;
+    let tenant_a = tenant(ORG_A);
+    let tenant_b = tenant(ORG_B);
+    let alice = member("user-alice", "viewer");
+    let mallory = member("user-mallory", "owner");
+
+    let (executor_a, svid_a) = mint_and_redeem(&state, &tenant_a, &alice, DEVICE_A).await;
+    assert_eq!(svid_a.org_id, ORG_A);
+
+    // Tenant B presents the SAME device id. It must not resolve to tenant A's
+    // executor row — not even for an `owner`, the most privileged role there is.
+    let response = mint_self_enroll(&state, &tenant_b, &mallory, DEVICE_A).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "tenant B may enroll a device of its own; it simply is not tenant A's"
+    );
+    let minted_b: MintBootstrapTokenResponse = body_of(response).await;
+    assert_ne!(
+        minted_b.executor_id, executor_a,
+        "the same device id in two tenants must derive two disjoint executor ids"
+    );
+
+    // The minted capability is bound to tenant B and cannot be redeemed into
+    // tenant A's namespace.
+    let redeemed = enroll(
+        State(state.clone()),
+        Json(EnrollRequest {
+            method: "jwt_token".to_string(),
+            proof: serde_json::json!({ "token": minted_b.bootstrap_token }),
+            // The hint is attacker-controlled; the claim is authoritative.
+            vm_id_hint: Some(executor_a.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(redeemed.status(), StatusCode::OK);
+    let svid_b: EnrollResponse = body_of(redeemed).await;
+    assert_eq!(
+        svid_b.org_id, ORG_B,
+        "redemption must land in the minting tenant"
+    );
+    assert_eq!(
+        svid_b.vm_id, minted_b.executor_id,
+        "the vm_id hint must not be able to redirect the issued identity"
+    );
+
+    // Tenant A's row is untouched: still exactly one live SVID, still owned by
+    // Alice, still bound to tenant A.
+    let store = IssuedSvidStore::new(state.db.pool());
+    let row_a = store
+        .latest_valid_for_tenant_and_vm(ORG_A, &executor_a, chrono::Utc::now().timestamp())
+        .await
+        .expect("read tenant A row")
+        .expect("tenant A must still hold its enrollment");
+    assert_eq!(row_a.tenant, ORG_A);
+    assert_eq!(row_a.owner_user_id.as_deref(), Some("user-alice"));
+
+    // And neither tenant can observe the other's row through the tenant-qualified
+    // lookup the mint and share paths use.
+    assert!(
+        store
+            .latest_valid_for_tenant_and_vm(ORG_B, &executor_a, chrono::Utc::now().timestamp())
+            .await
+            .expect("cross-tenant lookup")
+            .is_none(),
+        "tenant B must not be able to observe tenant A's executor row"
+    );
+    assert!(
+        store
+            .latest_valid_for_tenant_and_vm(
+                ORG_A,
+                &minted_b.executor_id,
+                chrono::Utc::now().timestamp()
+            )
+            .await
+            .expect("cross-tenant lookup")
+            .is_none(),
+        "tenant A must not be able to observe tenant B's executor row"
+    );
+
+    // Placement is disjoint too: tenant B's scope never enumerates tenant A's
+    // machine, even for the same user id string.
+    advertise(state.db.pool(), &executor_a).await;
+    advertise(state.db.pool(), &minted_b.executor_id).await;
+    assert_eq!(
+        candidates_for(state.db.pool(), ORG_B, None, "user-alice").await,
+        Vec::<String>::new(),
+        "tenant B must not be able to place onto tenant A's self-enrolled machine"
+    );
+    assert_eq!(
+        candidates_for(state.db.pool(), ORG_A, None, "user-alice").await,
+        vec![executor_a.clone()]
+    );
+
+    // A principal in tenant A who is not the owner cannot take the device over
+    // by re-presenting its device id: the mint fails closed rather than
+    // rebinding somebody else's row.
+    let takeover = mint_self_enroll(
+        &state,
+        &tenant_a,
+        &member("user-mallory", "owner"),
+        DEVICE_A,
+    )
+    .await;
+    assert_eq!(
+        takeover.status(),
+        StatusCode::FORBIDDEN,
+        "a same-tenant takeover of another principal's device must fail closed"
+    );
+    let still_alices = store
+        .latest_valid_for_tenant_and_vm(ORG_A, &executor_a, chrono::Utc::now().timestamp())
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(still_alices.owner_user_id.as_deref(), Some("user-alice"));
+}
+
+// =============================================================================
+// 6. Decision logging
+// =============================================================================
+
+/// Both an allowed and a denied self-enroll append tamper-chained
+/// `policy_decision_log` rows with hashed actors and no raw principal ids.
+#[tokio::test]
+async fn test_self_enroll_decisions_are_logged_allow_and_deny() {
+    const ORG: &str = "77777777-7777-4777-8777-777777777777";
+    const ALICE: &str = "user-alice";
+    const MALLORY: &str = "user-mallory";
+
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant(ORG);
+    let log = PolicyDecisionLogStore::new(state.db.pool());
+
+    // Pin a non-default policy version and epoch so the assertions below prove
+    // the handler reads them rather than hardcoding "v1"/0.
+    OrgExecutorPolicyStore::new(state.db.pool())
+        .set_self_enroll_allowed(ORG, true, "acme-fleet-policy", "v7", 0)
+        .await
+        .expect("set policy");
+    let policy = OrgExecutorPolicyStore::new(state.db.pool())
+        .get_or_default(ORG)
+        .await
+        .expect("read policy");
+    assert_eq!(policy.access_epoch, 1);
+
+    // (a) An ALLOW.
+    let allowed = mint_self_enroll(&state, &tenant_ctx, &member(ALICE, "viewer"), DEVICE_A).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+
+    // (b) A DENY: a non-member role.
+    let denied = mint_self_enroll(&state, &tenant_ctx, &member(MALLORY, "guest"), DEVICE_B).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let rows = log.list_for_tenant(ORG).await.expect("read decision log");
+    assert_eq!(rows.len(), 2, "exactly one row per decision; got {rows:?}");
+
+    let allow_row = rows
+        .iter()
+        .find(|row| row.decision == PolicyDecisionOutcome::Allow)
+        .expect("the allowed mint must be recorded");
+    let deny_row = rows
+        .iter()
+        .find(|row| row.decision == PolicyDecisionOutcome::Deny)
+        .expect("the denied mint must be recorded");
+
+    for row in [allow_row, deny_row] {
+        assert_eq!(row.verb, "executor.self_enroll");
+        assert_eq!(
+            row.policy_version, "v7",
+            "the row must pin the tenant's policy version"
+        );
+        assert_eq!(
+            row.access_epoch, 1,
+            "the row must pin the tenant's access epoch"
+        );
+        assert!(!row.trace_id.is_empty(), "every row carries a trace id");
+        assert!(!row.request_id.is_empty(), "every row carries a request id");
+        assert!(
+            row.executor_id.is_some(),
+            "the row names the executor the verb targeted"
+        );
+    }
+    assert_eq!(allow_row.reason_code, "self_enroll_granted");
+    assert_eq!(deny_row.reason_code, "self_enroll_forbidden");
+
+    // The actor is a tenant-scoped pseudonym, and the raw principal id appears
+    // nowhere in the row — not in the actor column, not anywhere else.
+    assert_eq!(allow_row.actor_id_hash, hash_actor(ORG, ALICE));
+    assert_eq!(deny_row.actor_id_hash, hash_actor(ORG, MALLORY));
+    assert_ne!(allow_row.actor_id_hash, deny_row.actor_id_hash);
+    for row in [allow_row, deny_row] {
+        let serialized = format!("{row:?}");
+        for raw in [ALICE, MALLORY] {
+            assert!(
+                !serialized.contains(raw),
+                "a raw principal id leaked into a decision row: {serialized}"
+            );
+        }
+    }
+    // The same principal in a different tenant pseudonymizes differently, so a
+    // leaked log cannot be joined across organizations.
+    assert_ne!(
+        allow_row.actor_id_hash,
+        hash_actor("some-other-org", ALICE),
+        "the actor pseudonym must be tenant-scoped"
+    );
+
+    // The chain verifies, and it is genuinely load-bearing: tampering with a
+    // recorded row breaks it. The table refuses UPDATE outright, so the tamper
+    // is staged by dropping the trigger first — an attacker with direct
+    // database access is exactly the threat the hash chain exists to catch.
+    assert_eq!(log.verify_chain(ORG).await.expect("verify"), Ok(()));
+    assert_eq!(allow_row.seq, 1);
+    assert_eq!(deny_row.seq, 2);
+    assert_eq!(
+        deny_row.prev_hash, allow_row.event_hash,
+        "row 2 must link to row 1"
+    );
+
+    sqlx::query("DROP TRIGGER IF EXISTS policy_decision_log_no_update")
+        .execute(state.db.pool())
+        .await
+        .expect("drop append-only trigger for the tamper simulation");
+    sqlx::query("UPDATE policy_decision_log SET decision = 'allow' WHERE org_id = ? AND seq = 2")
+        .bind(ORG)
+        .execute(state.db.pool())
+        .await
+        .expect("tamper");
+    assert_eq!(
+        log.verify_chain(ORG).await.expect("verify"),
+        Err(ah_local_db::ChainBreak::ContentTampered { seq: 2 }),
+        "rewriting a denial into an approval must be detectable"
+    );
+}
+
+// =============================================================================
+// Rate limiting (the `403 self_enroll_forbidden` deliverable's companion)
+// =============================================================================
+
+/// The standard per-user mint rate limit refuses a burst with `429` and records
+/// the refusal, while a different user in the same tenant is unaffected.
+#[tokio::test]
+async fn self_enroll_applies_the_per_user_mint_rate_limit() {
+    const ORG: &str = "88888888-8888-4888-8888-888888888888";
+
+    let mut config = ServerConfig::default();
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some(GATEWAY_URL.to_string());
+    config.platform.self_enroll_mints_per_minute = Some(2);
+    let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
+    let tenant_ctx = tenant(ORG);
+    let alice = member("user-alice", "viewer");
+
+    // Two distinct devices so neither mint trips the idempotency conflict.
+    assert_eq!(
+        mint_self_enroll(&state, &tenant_ctx, &alice, DEVICE_A).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        mint_self_enroll(&state, &tenant_ctx, &alice, DEVICE_B).await.status(),
+        StatusCode::OK
+    );
+
+    let limited = mint_self_enroll(
+        &state,
+        &tenant_ctx,
+        &alice,
+        "aaaaaaaabbbbbbbbccccccccdddddddd",
+    )
+    .await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let (code, _) = error_detail(limited).await;
+    assert_eq!(code, "self_enroll_rate_limited");
+
+    // The limit is per user, not per tenant: a colleague is unaffected.
+    assert_eq!(
+        mint_self_enroll(
+            &state,
+            &tenant_ctx,
+            &member("user-bob", "viewer"),
+            "eeeeeeeeffffffff0000000011111111"
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // The refusal is on the record.
+    let rows = PolicyDecisionLogStore::new(state.db.pool())
+        .list_for_tenant(ORG)
+        .await
+        .expect("decision log");
+    assert!(
+        rows.iter().any(|row| row.reason_code == "self_enroll_rate_limited"),
+        "a rate-limited mint must still produce a decision record"
+    );
+}
+
+/// The endpoint refuses a device id that is not the §2.4.3 rendering, so a
+/// caller cannot smuggle an arbitrary string into the derived executor id.
+#[tokio::test]
+async fn self_enroll_rejects_a_malformed_device_id() {
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant("99999999-9999-4999-8999-999999999999");
+    let alice = member("user-alice", "viewer");
+
+    for malformed in [
+        "",
+        "not-hex",
+        "9F2C4B7E1A3D5C8F0B6E2A4D7C9F1B3E", // uppercase
+        "9f2c4b7e1a3d5c8f0b6e2a4d7c9f1b",   // too short
+        "9f2c4b7e1a3d5c8f0b6e2a4d7c9f1b3e00",
+        "../../etc/passwd",
+    ] {
+        let response = self_enroll(
+            Extension(tenant_ctx.clone()),
+            Extension(alice.clone()),
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(SelfEnrollRequest {
+                device_id: malformed.to_string(),
+                device_name: None,
+                platform: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "device_id {malformed:?} must be rejected"
+        );
+    }
+}
+
+/// The owner binding survives SVID rotation: a rotated identity must not
+/// silently promote a personal laptop into the org-wide pool.
+#[tokio::test]
+async fn self_enrolled_owner_binding_survives_svid_rotation() {
+    const ORG: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant(ORG);
+    let alice = member("user-alice", "viewer");
+
+    let (executor_id, svid) = mint_and_redeem(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    let service = state.enrollment_service.clone().expect("enrollment service");
+    let rotated = ah_rest_server::handlers::executor_enrollment::rotate_svid_by_serial(
+        &service,
+        &svid.serial_hex,
+    )
+    .await
+    .expect("rotate");
+
+    let row = IssuedSvidStore::new(state.db.pool())
+        .get_by_serial(&rotated.serial_hex)
+        .await
+        .expect("read rotated row")
+        .expect("rotated row exists");
+    assert_eq!(row.vm_id, executor_id);
+    assert_eq!(
+        row.owner_user_id.as_deref(),
+        Some("user-alice"),
+        "rotation must preserve the owner binding"
+    );
+}
+
+/// A fresh database has the append-only decision log, which is what every
+/// deployment gets: the migration, not a test fixture, creates it.
+#[tokio::test]
+async fn a_fresh_database_has_the_policy_decision_log() {
+    let db = Database::open_in_memory().await.expect("open db");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM policy_decision_log")
+        .fetch_one(db.pool())
+        .await
+        .expect("the migration must have created policy_decision_log");
+    assert_eq!(count, 0);
+}

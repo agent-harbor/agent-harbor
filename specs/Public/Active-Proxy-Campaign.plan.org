@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Stop at completed EX18e as requested; do not start another milestone. At review completion, merge1c952/platform42e3 and this feature remain local, while diagnostic bd089 is published. Focused review, mutations, standalone platform, lint and normal hooks pass; root regression failed/incomplete and full-spec qualification failed. Publication/latest-dev, macOS lock-open ENOENT, persisted grants, atomic installation, runtime integration and Unix/CI acceptance remain open.
-  :last_updated: 2026-09-17
+  :next_steps: Land completed EX18e properly in dev as newly requested, without starting another milestone. Complete the reviewed integration of published e1bdd with pinned dev022df/platform5df0808 through normal signed-commit hooks and actual committed-HEAD checks, then qualify any newer dev pin separately before protected landing. Required CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
+  :last_updated: 2026-09-18
   :current_milestone: EX18e
-  :executive_summary: EX18e packaging/inspection completed with parent acceptance; focused/mutation, platform, lint and normal hooks pass at 1c952. Root failed/incomplete; full-spec, Unix/CI, publication and runtime acceptance remain open.
+  :executive_summary: EX18e is implemented and published as e1bdd, not landed. Reviewed dev022df integration passes 116 Extras, eight CLI/REST, 654 platform and 232 ah-lib tests; normal commit/current-HEAD and protected CI/landing qualification remain separate.
   :END:
 
 * Introduction
@@ -105,7 +105,126 @@
       status: passing
 
 *** Implementation Details
-    Current independent review uses signed local merge
+    Landing integration epoch (2026-09-18): the user now requires landing EX18e
+    in protected =dev=, not merely publishing PR546. Signed published feature
+    =e1bddf837dba7f7111b8e55a1c56430bad141851= is merged without committing with
+    pinned =022df99aca34edc9824b7fe2858eafd7dc05c33a= (34 upstream commits after
+    =a2f9865=). The clean platform checkout is the exact merged gitlink
+    =5df0808867e42ed82fe4cbac755d298439810c7a=. No branch protection, CI behavior,
+    test selection, retry policy or runtime implementation is changed locally.
+
+    Two conflicts were resolved by combining histories. The Nix contract keeps
+    all reviewed =PLATFORM_*= references and assertions, updating only the three
+    independent constants to the upstream revision/NAR/time. Org-Team retains
+    upstream pin changes while preserving historical log attribution, pending
+    current-pin qualification and the absence of a fresh local Nix attestation.
+    The root lock retains the existing capability-filesystem dependencies and
+    the two upstream dependency edges (=ah-local-db -> hex= and
+    =ah-rest-server -> ah-device-id=); no independent dependency update occurs.
+    All 24 reviewed feature blobs match =e1bdd= after the mechanical merge;
+    only this subsequent campaign-ledger update intentionally changes one of
+    those 24 paths. Immutable per-path hashes are retained in
+    =D:/ah/repro-support/ex18e-integration-feature-inventory-20260918.json=.
+
+    Narrow native author evidence uses direct Just/Repro without shell overrides,
+    WSL or retired =env.ps1=. Full logs are under =D:/ah/repro-support/=:
+    - =ex18e-integration-extras-20260918.log=: 116/116, zero skips, 30863 bytes;
+      matching retained JUnit is 25326 bytes. Resource guards, ephemeral
+      PostgreSQL and =--locked --retries 0= remain intact.
+    - =ex18e-integration-lock-metadata-20260918.log=: both complete workspace
+      graphs and all eight configured target triples pass =--locked=, 2187 bytes.
+    - =ex18e-integration-source-contracts-20260918.log=: existing source oracles
+      reject 109 source, 36 lint-source, 22 platform-shim and 42 URL mutations;
+      staged gitlink, clean checkout, lock and independent constants agree,
+      336 bytes. This is source-only evidence, not a Nix/runtime pass.
+
+    The normal =test-devops-modules-ci-contract= fails its committed-HEAD guard:
+    =HEAD:platform= still names the pre-merge pin until a reviewed commit exists
+    (255-byte outer log, 82-byte =devops-modules-ci-contract.AQS1Z9.log=).
+    The native private-URL runtime fails the path-adjacency guard, before Nix
+    work (178-byte outer log, 221-byte
+    =nix-flake-private-url-oracle-contract.H8cFJ1.log=). No shim workaround or
+    weaker assertion is introduced. An earlier misbound helper invocation only
+    printed Repro usage and did not execute tests. Full Nix, new-head CLI/REST,
+    platform regression and normal all-changed-path hooks remain for independent
+    post-integration review. No generic full-root rebuild is started here.
+    At author handoff, whole-merge =git diff --check= reports three upstream-only whitespace
+    findings: two ah-lib guide EOF blank lines and the intentional whitespace
+    fixture in =ah-cli/src/lint/rules.rs=. Conflict-resolution edits themselves
+    are clean; those files were preserved exactly from upstream at that point.
+    Independent landing review reproduced a conflict-resolution defect: the
+    Org-Team prose had dropped the exact =reviewed platform lock NAR= marker
+    required by the unchanged release-source validator. The 1039-byte
+    =ex18e-landing-review-marker-before-20260918.log= records that failure.
+    Restoring only the metadata phrase preserves the explicit absence of a
+    current-pin Nix attestation. The 487-byte after log accepts the actual staged
+    identity, kills a missing-marker mutation for the precise metadata reason,
+    accepts the restored positive and rejects all 12 existing identity mutants.
+    This uses the staged gitlink explicitly, not a committed-HEAD/Nix claim.
+    Independent source review also reruns 209 source mutants and seven mocked
+    Git-binding cases (303-byte
+    =ex18e-landing-review-contract-mutations-20260918.log=).
+
+    The real merged CLI/REST gates pass eight/eight, zero skips with PostgreSQL
+    and unchanged =--locked --retries 0= (12959-byte
+    =ex18e-landing-review-cli-rest-20260918.log=, retained JUnit 2910 bytes).
+    The initial normal full-spec gate fails exactly four MD049 emphasis markers
+    in an upstream ah-lib guide (43597-byte
+    =ex18e-landing-review-specs-20260918.log=). Review corrects only those two
+    prose lines from asterisks to underscores; no linter policy is weakened.
+    The complete standalone platform at =5df0808= passes 654/654, zero skips,
+    against real ephemeral PostgreSQL in 127.472s (228262-byte
+    =ex18e-landing-review-platform-20260918.log=, retained JUnit 133385 bytes).
+    The corrected full-spec run passes Markdown and 429-file CSpell but fails
+    overall: =lychee= is missing, Vale is absent and seven Mermaid blocks fail
+    with suppressed underlying diagnostics (28074-byte
+    =ex18e-landing-review-specs-corrected-20260918.log=). No SSL/parser/browser
+    cause or complete spec pass is inferred.
+
+    Initial normal hooks select all 115 integration paths. Strict root
+    workspace/all-target/all-feature Clippy, lock guards, ESLint, Markdown,
+    Rustfmt, shfmt, SPDX, freshly built CLI milestone lint and Taplo pass;
+    CSpell and Prettier fail (4858-byte
+    =ex18e-landing-review-hooks-20260918.log=). Three role-prompt terms are
+    replaced with plain-language equivalents, not dictionary exceptions.
+    Twenty formatter-touched paths retain reviewed blank-line/table/emphasis,
+    YAML quote-style and TypeScript assertion-wrapping changes. Parent review
+    caught a formatter-corrupted code glob; moving the original
+    =workflows/**/*.md= outside a bold span restores its exact meaning.
+    Configured Prettier =--check=, Markdownlint and CSpell pass all four corrected
+    paths with the literal glob asserted afterward (312-byte
+    =ex18e-landing-review-formatter-stability-20260918.log=). Both Markdown EOF
+    findings are normalized; the intentional Rust negative-control whitespace
+    remains untouched. No CI thresholds, test assertions or hook policies change.
+
+    Direct =just build-loop-driver test-ah-lib= compiles every configured
+    TypeScript dependency and passes all 232 tests across 20 files, including
+    the formatter-touched authoring assertions (138974-byte
+    =ex18e-landing-review-ah-lib-20260918.log=). Direct both-workspace
+    =just lint-rust= passes root (4m22s) and platform (16.34s), retaining only
+    the existing SQLx future-version advisory. The first actual signed-merge
+    attempt reveals that normal merge hooks select a smaller merge-specific
+    set: Clippy and Rustfmt have no matching files there, unlike the explicit
+    115-path run. That attempt does not create a commit: its fresh CLI build
+    aborts on =ah-rest-server= with a 12845072-byte allocation failure and
+    =0xc0000409= (25649-byte
+    =ex18e-landing-review-merge-commit-20260918.log=). This invocation used eight
+    compile workers after parent resource verification; earlier gates used two.
+    The allocation failure is retained without claiming a proven peak-memory
+    cause or product-source defect. Returning to two compile workers, the final
+    explicit 115-path normal hooks pass with no rewrites (2378-byte
+    =ex18e-landing-review-hooks-final-20260918.log=), including actual strict
+    all-target/all-feature Clippy and the freshly built CLI milestone gate.
+    Only this ledger's gate provenance and CI-behavior wording change afterward.
+    Genuine signed-commit
+    hooks validate their normal merge-specific selection separately; subsequent
+    committed-HEAD contracts and the final commit identity are recorded in the
+    external landing-review checkpoint, not inferred from the staged-source run.
+    Test selectors, parallelism, retries and resource guards are unchanged.
+    Protected dev landing
+    is open. Earlier full-root failures are not replaced by these focused passes.
+
+    Prior independent review uses signed local merge
     =1c952d2df2ed1e5fde75b02d4beb8dcd81c2fd56=, integrating upstream
     =a2f986562ac2f286772c3a70d34677646761863e= with clean platform
     =42e3da588de1aba9735c5e8974f438a5951d9044=. The author evidence below is

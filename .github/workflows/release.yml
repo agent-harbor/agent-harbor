@@ -1325,6 +1325,24 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              $target = $_.FullName
+              $junctionPath = Join-Path $parentWs $siblingName
+              if (-not (Test-Path -LiteralPath $junctionPath)) {
+                Write-Host "Creating junction: $junctionPath -> $target"
+                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+          }
+
       - name: Install JS dependencies (DIY env)
         run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 

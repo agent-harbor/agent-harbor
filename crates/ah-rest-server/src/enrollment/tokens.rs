@@ -30,6 +30,15 @@ pub struct BootstrapTokenScope {
     /// one team. Enrollment verifies team membership before honoring a team
     /// scope. NULL is the default so pre-OT5 callers stay org-enrolled.
     pub team_id: Option<String>,
+    /// Fleet Connect M1 (§2.4.5): the enrolling user for a **self-enrolled**
+    /// executor, propagated onto the `issued_svids` row at redemption so
+    /// placement can keep the executor owner-scoped. `None` for the operator
+    /// and cloud-VM flows, which produce executors nobody personally owns.
+    ///
+    /// Carrying the owner on the *server-minted, server-validated* token — as
+    /// opposed to letting the redeeming daemon assert it — is what makes the
+    /// binding trustworthy: the daemon never gets to nominate its own owner.
+    pub owner_user_id: Option<String>,
     pub project_id: Option<String>,
     /// Hint about which capabilities the VM is expected to
     /// advertise once it comes up. The server treats it as
@@ -63,6 +72,11 @@ pub struct BootstrapTokenClaims {
     /// pre-OT5 tokens, which decode as `None` (org-enrolled).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub team_id: Option<String>,
+    /// Fleet Connect M1: the self-enrolling user this executor belongs to.
+    /// Absent on every pre-M1 token and on the operator/cloud flows, which
+    /// decode as `None` (not owner-scoped).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub owner_user_id: Option<String>,
     /// Optional project identifier.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -144,6 +158,7 @@ impl BootstrapTokenIssuer {
             vm_id: scope.vm_id,
             org_id: scope.org_id,
             team_id: scope.team_id,
+            owner_user_id: scope.owner_user_id,
             project_id: scope.project_id,
             feature_set_hint: scope.feature_set_hint,
         };
@@ -178,6 +193,7 @@ impl BootstrapTokenIssuer {
             vm_id: scope.vm_id,
             org_id: scope.org_id,
             team_id: scope.team_id,
+            owner_user_id: scope.owner_user_id,
             project_id: scope.project_id,
             feature_set_hint: scope.feature_set_hint,
         };
@@ -232,6 +248,7 @@ mod tests {
 
     fn scope() -> BootstrapTokenScope {
         BootstrapTokenScope {
+            owner_user_id: None,
             vm_id: "vm-foo".to_string(),
             org_id: "tenant-bar".to_string(),
             team_id: None,

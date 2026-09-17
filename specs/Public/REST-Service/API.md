@@ -2583,7 +2583,7 @@ Endpoints for querying registered executor hosts and fleet availability.
 
   ```json
   {
-    "executor_id": "byo-9f2c4b7e1a3d5c8f-alice-mbp",
+    "executor_id": "byo-9f2c4b7e1a3d5c8f-7ec88a84be028e05f97a70990b8e8863",
     "bootstrap_token": "<single-use, ≤15 min>",
     "expires_at_unix": 1799999999,
     "fleet_url": "https://exec.agent-harbor.com:443"
@@ -2600,7 +2600,11 @@ Endpoints for querying registered executor hosts and fleet availability.
   - **Identity**: `executor_id` is derived deterministically from
     `(tenant, device_id)`, so a machine that was reaped and comes back is bound
     to the **same** executor row rather than creating a second fleet entry.
-    `device_name` is display metadata and is never an identity.
+    `device_name` is display metadata and is never an identity — note the
+    example id above, whose display half is an org-salted blinding of the
+    `device_id` rather than the device's name: an executor id is visible to
+    every member of the org, so it must not hand out the value the daemon
+    presents at the mint.
   - **Idempotency**: repeated calls for the same `(user, device_id)` while a
     valid SVID is outstanding return `409 enrollment_already_active` with the
     existing `executor_id`, so a daemon restart cannot fragment the fleet.
@@ -2608,6 +2612,19 @@ Endpoints for querying registered executor hosts and fleet availability.
   Errors: `403 self_enroll_forbidden` (tenant policy withholds the permission —
   the body names the policy so the daemon can say so), `429` under the standard
   per-user mint rate limit, `503 enrollment_disabled`.
+
+  `403 self_enroll_forbidden` also covers two adjacent refusals, because both
+  are "you may not enroll this device" rather than a distinct condition a
+  caller could act on differently: a request that carries no authenticated
+  principal (there would be nobody to own the resulting executor), and a
+  `device_id` that is already bound to a **different** principal's live
+  enrollment in the same tenant. The second deliberately does **not** reuse
+  `409 enrollment_already_active`: that response carries the existing
+  `executor_id`, and handing it to a principal who does not own the device
+  would confirm the device's presence in the fleet to whoever guessed it.
+  A `device_id` that is not the §2.4.3 rendering (32 lowercase hex characters)
+  is `400 invalid_device_id`; oversized display metadata is
+  `400 invalid_device_name` / `400 invalid_platform`.
 
 - `GET /api/v1/executors` → List registered executors.
 

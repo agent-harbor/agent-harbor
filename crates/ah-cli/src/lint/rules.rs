@@ -340,6 +340,7 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             "Implementation Details",
             "Implementation Notes",
             "Key Source Files",
+            "Modules to Study",
             "Outstanding Tasks",
             "Goal",
             "Current Reality",
@@ -643,6 +644,52 @@ fn check_verification_entry(
             ),
             Some(entry.start_line),
         );
+    }
+
+    // Validate optional high-assurance properties if present
+    if let Some(guard) = &entry.vacuity_guard {
+        if guard.trim().is_empty() {
+            result.error(
+                format!(
+                    "Verification entry '{}' has empty vacuity_guard property",
+                    test_name
+                ),
+                Some(entry.start_line),
+            );
+        }
+    }
+    if let Some(control) = &entry.negative_control {
+        if control.trim().is_empty() {
+            result.error(
+                format!(
+                    "Verification entry '{}' has empty negative_control property",
+                    test_name
+                ),
+                Some(entry.start_line),
+            );
+        }
+    }
+    if let Some(mutation) = &entry.falsifying_mutation {
+        if mutation.trim().is_empty() {
+            result.error(
+                format!(
+                    "Verification entry '{}' has empty falsifying_mutation property",
+                    test_name
+                ),
+                Some(entry.start_line),
+            );
+        }
+    }
+    if let Some(mocks) = &entry.allowed_mocks {
+        if mocks.trim().is_empty() {
+            result.error(
+                format!(
+                    "Verification entry '{}' has empty allowed_mocks property",
+                    test_name
+                ),
+                Some(entry.start_line),
+            );
+        }
     }
 
     // For test pointers (spec forms 2-4) a `file` is required so the test can
@@ -2087,5 +2134,112 @@ describe('the reviewer roster', () => {
 "#;
         let result = lint_content(content);
         assert!(result.errors.iter().any(|e| e.message.contains("Prohibited section")));
+    }
+
+    /// Verifies that high-assurance verification fields are accepted without errors.
+    #[test]
+    fn test_extended_verification_properties_valid() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: cargo test -p ah-fs-snapshots-zfs
+      description: Runs ZFS tests
+      status: passing
+      vacuity_guard: Asserts snapshot count > 0
+      negative_control: Missing dataset fails cleanly
+      falsifying_mutation: Inverting dataset check panics
+      allowed_mocks: Memory-backed simulated zfs pool
+"#;
+        let result = lint_content(content);
+        assert!(
+            result.errors.is_empty(),
+            "valid extended properties must not produce errors: {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// Verifies that empty high-assurance verification fields produce descriptive errors.
+    #[test]
+    fn test_extended_verification_properties_empty_rejected() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: cargo test -p ah-fs-snapshots-zfs
+      description: Runs ZFS tests
+      status: passing
+      vacuity_guard:
+      negative_control:   
+      falsifying_mutation:
+      allowed_mocks:
+"#;
+        let result = lint_content(content);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("empty vacuity_guard property")),
+            "missing empty vacuity_guard error: {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("empty negative_control property")),
+            "missing empty negative_control error: {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("empty falsifying_mutation property")),
+            "missing empty falsifying_mutation error: {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("empty allowed_mocks property")),
+            "missing empty allowed_mocks error: {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
     }
 }

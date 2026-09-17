@@ -130,6 +130,23 @@ agentharborfs-shared-mount = { max-threads = 1 }
 # `serial_test` only coordinates within a single test binary, so nextest is the
 # only place cross-binary serialization can be expressed.
 agentharborfs-interpose-singleton = { max-threads = 1 }
+# Every test that drives a real Appium Mac2 session against the macOS login
+# session this user is sitting in.
+#
+# Three separate resources make these mutually exclusive, and none can be
+# multiplied:
+#   * WebDriverAgentMac listens on a FIXED port (Mac2's `systemPort`, 10100 by
+#     default), so a second concurrent Mac2 session binds the first one's
+#     runner;
+#   * macOS Automation Mode and the XCTest runner are per-login-session, not
+#     per-process;
+#   * the AppKit fixture is a single named `.app` addressed by bundle id, and
+#     the tests assert on its window state, so a sibling binary typing into it
+#     is visible to them.
+#
+# `serial_test` only coordinates within one test binary, so nextest is the only
+# place this can be expressed.
+macos-current-user-desktop = { max-threads = 1 }
 # Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
 # contend on Cargo cache and build-directory locks under workspace-wide load.
 nested-cargo = { max-threads = 1 }
@@ -1705,3 +1722,17 @@ package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# macOS current-user desktop automation (Computer-Use M3.a).
+#
+# Serialized for the reasons in the `macos-current-user-desktop` test group.
+# The timeout budget is dominated by one-time work the FIRST of these tests
+# pays: Appium Mac2 builds and launches the WebDriverAgentMac XCTest bundle
+# through `xcodebuild`, measured at ~90s from cold DerivedData and ~7s warm.
+# Add the fixture's clang build, session creation, and a handful of tree reads
+# per test and four 60s periods is a comfortable bound without being so loose
+# that a genuinely wedged runner hangs the suite.
+filter = 'package(ah-cli) & binary(desktop_macos_current_user)'
+test-group = 'macos-current-user-desktop'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

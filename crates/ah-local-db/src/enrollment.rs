@@ -53,6 +53,14 @@ pub struct IssuedSvidRow {
     /// via `executor_team_authorizations`. Never an isolation key; org (`tenant`)
     /// stays the boundary.
     pub team_id: Option<String>,
+    /// Fleet Connect M1 (§2.4.5): the enrolling user for a **self-enrolled**
+    /// executor. `None` ⇒ the executor is not owner-scoped — every operator and
+    /// cloud-VM enrollment, and every row that predates this column.
+    /// `Some(user)` ⇒ placement considers the executor only for sessions whose
+    /// requesting principal is `user`, until `ah enroll share --team <id>`
+    /// widens it. The value is carried on the server-minted bootstrap token and
+    /// written at redemption, so an executor cannot nominate its own owner.
+    pub owner_user_id: Option<String>,
     pub project: Option<String>,
     pub vm_id: String,
     pub spiffe_id: String,
@@ -80,9 +88,9 @@ impl<'a> IssuedSvidStore<'a> {
             self.pool,
             r#"
             INSERT INTO issued_svids (
-                serial_hex, tenant, team_id, project, vm_id, spiffe_id,
-                issued_at, expires_at, revoked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                serial_hex, tenant, team_id, owner_user_id, project, vm_id,
+                spiffe_id, issued_at, expires_at, revoked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .await?;
@@ -90,6 +98,7 @@ impl<'a> IssuedSvidStore<'a> {
             .bind(&row.serial_hex)
             .bind(&row.tenant)
             .bind(row.team_id.as_deref())
+            .bind(row.owner_user_id.as_deref())
             .bind(row.project.as_deref())
             .bind(&row.vm_id)
             .bind(&row.spiffe_id)
@@ -108,8 +117,8 @@ impl<'a> IssuedSvidStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT serial_hex, tenant, team_id, project, vm_id, spiffe_id,
-                   issued_at, expires_at, revoked_at
+            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
+                   spiffe_id, issued_at, expires_at, revoked_at
             FROM issued_svids
             WHERE serial_hex = ?
             "#,
@@ -123,6 +132,7 @@ impl<'a> IssuedSvidStore<'a> {
                 serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
                 tenant: r.try_get("tenant").map_err(Error::Database)?,
                 team_id: r.try_get("team_id").map_err(Error::Database)?,
+                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
                 project: r.try_get("project").map_err(Error::Database)?,
                 vm_id: r.try_get("vm_id").map_err(Error::Database)?,
                 spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
@@ -197,6 +207,58 @@ impl<'a> IssuedSvidStore<'a> {
         Ok(res.rows_affected())
     }
 
+    /// Find the most-recently-issued row for `(tenant, vm_id)` that is neither
+    /// revoked nor expired at `now_unix`.
+    ///
+    /// This is the "is a valid SVID already outstanding?" question the
+    /// self-enroll mint asks before minting a second capability (§2.4 /
+    /// `409 enrollment_already_active`). It is tenant-qualified in the same
+    /// predicate as the id — like [`Self::revoke_by_tenant_and_vm`] — so a
+    /// guessed executor id can neither reveal nor rebind another tenant's
+    /// identity, and it filters on expiry because an SVID whose validity has
+    /// run out is not an outstanding one.
+    pub async fn latest_valid_for_tenant_and_vm(
+        &self,
+        tenant: &str,
+        vm_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<IssuedSvidRow>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
+                   spiffe_id, issued_at, expires_at, revoked_at
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL AND expires_at > ?
+            ORDER BY issued_at DESC
+            LIMIT 1
+            "#,
+        )
+        .await?;
+        let row_opt = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(vm_id)
+            .bind(now_unix)
+            .fetch_optional(self.pool)
+            .await?;
+
+        match row_opt {
+            None => Ok(None),
+            Some(r) => Ok(Some(IssuedSvidRow {
+                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
+                tenant: r.try_get("tenant").map_err(Error::Database)?,
+                team_id: r.try_get("team_id").map_err(Error::Database)?,
+                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
+                project: r.try_get("project").map_err(Error::Database)?,
+                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
+                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
+                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
+                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
+                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+            })),
+        }
+    }
+
     /// Find the most-recently-issued non-revoked row for `vm_id`. The
     /// reconnect-with-same-SVID path uses this when the presence layer
     /// wants to confirm a returning executor.
@@ -204,8 +266,8 @@ impl<'a> IssuedSvidStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT serial_hex, tenant, team_id, project, vm_id, spiffe_id,
-                   issued_at, expires_at, revoked_at
+            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
+                   spiffe_id, issued_at, expires_at, revoked_at
             FROM issued_svids
             WHERE vm_id = ? AND revoked_at IS NULL
             ORDER BY issued_at DESC
@@ -221,6 +283,7 @@ impl<'a> IssuedSvidStore<'a> {
                 serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
                 tenant: r.try_get("tenant").map_err(Error::Database)?,
                 team_id: r.try_get("team_id").map_err(Error::Database)?,
+                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
                 project: r.try_get("project").map_err(Error::Database)?,
                 vm_id: r.try_get("vm_id").map_err(Error::Database)?,
                 spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,

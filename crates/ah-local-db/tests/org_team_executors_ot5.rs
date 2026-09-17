@@ -78,6 +78,7 @@ async fn enroll(pool: &AnyPool, executor_id: &str, org: &str, team: Option<&str>
             serial_hex: serial.to_string(),
             tenant: org.to_string(),
             team_id: team.map(str::to_string),
+            owner_user_id: None,
             project: None,
             vm_id: executor_id.to_string(),
             spiffe_id: format!("spiffe://ah.local/ah/executor/{executor_id}"),

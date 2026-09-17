@@ -115,12 +115,12 @@ docker run --rm --network host \
     pkill -f agent-harbor 2>/dev/null || true
 
     if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
-      echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
+      echo "ERROR: ah webui served the \"WebUI not available\" page - CSR bundle NOT embedded in this package" >&2
       exit 1
     elif [[ "${up}" -ne 1 ]]; then
       echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
       exit 1
-    elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
+    elif echo "${ROOT_BODY}" | grep -q "id=\"app\"" && echo "${ROOT_BODY}" | grep -q "type=\"module\""; then
       echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
     else
       echo "      PASSED: ah webui serves content (HTTP 200)."
