@@ -356,6 +356,60 @@ package agentHarbor:
         "Materialize the hash-locked Python tool environment (one-time)")
 
     ## ---------------------------------------------------------------
+    ## The npm-distributed coding agents.
+    ## ---------------------------------------------------------------
+    ##
+    ## Four agents have no packaged realization: gemini-cli, qwen-code,
+    ## claude-code-acp and amp publish no standalone binary for Windows at
+    ## the versions this repository pins, so npm is their only channel — and
+    ## an npm package is not one artifact, it is a package plus a dependency
+    ## closure. The catalog has no provisioning channel for that shape.
+    ##
+    ## What IS reproducible about an npm install is its lockfile, so that is
+    ## what this uses: `scripts/agent-tools/` carries a pinned package.json
+    ## and a committed package-lock.json, and `npm ci` installs exactly the
+    ## closure the lock names. That is the same guarantee the DIY
+    ## environment got from its generated package.json, with the lock
+    ## committed and reviewable instead of synthesised at install time.
+    ##
+    ## `--ignore-scripts` on purpose: a postinstall is arbitrary code from
+    ## the network, and the one agent that depends on one (amp, whose
+    ## published bin is an error stub until its postinstall drops a native
+    ## binary) is handled by naming the platform package's executable
+    ## directly rather than by letting scripts run.
+    let agentToolsBin =
+      projectRoot / ".repro" / "agent-tools" / "node_modules" / ".bin"
+    if dirExists(agentToolsBin):
+      prependPath "PATH", agentToolsBin
+      # amp's published bin is a loader stub; its real executable ships in a
+      # per-platform package that a postinstall would normally place.
+      let ampNative = projectRoot / ".repro" / "agent-tools" / "node_modules" /
+        "@ampcode" / "cli-win32-x64"
+      if dirExists(ampNative):
+        prependPath "PATH", ampNative
+    else:
+      diagnostic(
+        "the npm-distributed agents (gemini, qwen, claude-code-acp, amp) " &
+        "are not installed, so suites that exec them will fail rather than " &
+        "skip. Run `repro run setup-agent-tools` once. They are not " &
+        "packages because none of them publishes a standalone Windows " &
+        "binary at the pinned version.",
+        dedsInfo)
+
+    ## `npm ci` insists the lockfile sit beside the tree it installs into,
+    ## so the pinned pair is copied next to the install root rather than
+    ## installed from `scripts/agent-tools/` directly — which also keeps the
+    ## generated `node_modules` out of the source tree.
+    task("setup-agent-tools",
+      "mkdir -p .repro/agent-tools && " &
+      "cp scripts/agent-tools/package.json " &
+      "scripts/agent-tools/package-lock.json .repro/agent-tools/ && " &
+      "cd .repro/agent-tools && " &
+      "npm ci --ignore-scripts --no-audit --no-fund",
+      description =
+        "Install the npm-distributed coding agents from their lockfile")
+
+    ## ---------------------------------------------------------------
     ## Dendrite — the Matrix-channel test fixture.
     ## ---------------------------------------------------------------
     ##
