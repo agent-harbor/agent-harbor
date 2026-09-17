@@ -23,7 +23,7 @@ set -euo pipefail
 AH_MOCK_BIN="${AH_MOCK_BIN:?AH_MOCK_BIN must point to the ah binary}"
 MOCK_HOST="${MOCK_HOST:-127.0.0.1}"
 SC15_SCENARIO_NAME="${SC15_SCENARIO_NAME:-?}"
-LAUNCH_TIMEOUT="${MOCK_LAUNCH_TIMEOUT:-45}"
+LAUNCH_TIMEOUT="${MOCK_LAUNCH_TIMEOUT:-15}"
 
 scenario_log() {
   printf '[mock:%s] %s\n' "$SC15_SCENARIO_NAME" "$*" >&2

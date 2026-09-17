@@ -75,12 +75,8 @@ PIDS=()
 WORKDIR=""
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  if [ -n "${AH_HOME:-}" ]; then
-    for pidfile in "$AH_HOME/daemon.pid" "$AH_HOME/server.pid"; do
-      if [ -f "$pidfile" ]; then
-        kill "$(cat "$pidfile")" 2>/dev/null || true
-      fi
-    done
+  if [ -n "${AH_MOCK_BIN:-}" ] && [ -x "${AH_MOCK_BIN:-}" ]; then
+    "$AH_MOCK_BIN" daemon stop 2>/dev/null || true
   fi
   [ -n "$WORKDIR" ] && rm -rf "$WORKDIR" 2>/dev/null || true
 }
@@ -119,7 +115,7 @@ start_mocks() {
       cp "$HERE/mappings/$c"/*.json "$WORKDIR/$c/mappings/" 2>/dev/null || true
     fi
     log "starting wiremock for $c on :$port"
-    "$tools/bin/wiremock-java" -jar "$tools/share/wiremock-standalone.jar" \
+    "$tools/bin/wiremock-java" -Xmx64m -jar "$tools/share/wiremock-standalone.jar" \
       --port "$port" --root-dir "$WORKDIR/$c" >"$WORKDIR/$c.log" 2>&1 &
     PIDS+=("$!")
   done
@@ -201,6 +197,8 @@ main() {
   # Export mock cloud endpoints and credentials so any background daemon
   # spawned during the test run inherits all mock cloud configurations.
   export TERM=xterm
+  export AH_VM_ENROLLMENT_TIMEOUT_MS=3000
+  export JAVA_TOOL_OPTIONS="-Xmx64m"
   export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1
   export AWS_EC2_ENDPOINT="http://$MOCK_HOST:$PORT_aws"
   export GOOGLE_CLOUD_PROJECT=ah-test-project GCP_ZONE=us-central1-a
