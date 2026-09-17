@@ -33,6 +33,9 @@ concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  AH_TEST_MIN_FREE_DISK_GB: "5"
+
 jobs:
   bench:
     name: Agent Harbor E2E Benchmarks
@@ -69,6 +72,9 @@ jobs:
 
       - name: Build release binaries
         run: just ci-benchmark-build
+
+      - name: Reclaim disk space before tests
+        run: just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Run Rust throughput contracts
         run: just test-benchmark-throughput-contracts
