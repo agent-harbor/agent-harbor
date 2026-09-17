@@ -258,28 +258,39 @@ test_cli_package() {
       echo "[4/7] Testing ah webui smoke test..."
       apt-get install -y -qq curl >/dev/null 2>&1
 
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-      sleep 3
-
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
+      if ah server start --help >/dev/null 2>&1; then
+        ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
+        WEBUI_PID=$!
+      else
+        ah webui --port 18080 --host 127.0.0.1 &
+        WEBUI_PID=$!
       fi
 
-      # Use timeout to prevent curl from hanging
-      # The WebUI MUST be served from the compile-time embedded CSR bundle. A
-      # binary built without it serves the 'WebUI not available' fallback (HTTP
-      # 404); that is a packaging failure, not an acceptable "responds anyway"
-      # state. Fetch the SPA root and assert the real client shell.
+      # Wait for the HTTP listener to come up (up to 30s)
+      up=0
+      for _ in $(seq 1 30); do
+        ROOT_CODE=$(curl --max-time 5 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+        if [[ "${ROOT_CODE}" == "200" ]]; then
+          up=1
+          break
+        fi
+        if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
+          if ! curl --max-time 2 -s -o /dev/null http://127.0.0.1:18080/ 2>/dev/null; then
+            echo "ERROR: server process exited and nothing is listening on port 18080" >&2
+            exit 1
+          fi
+        fi
+        sleep 1
+      done
+
       ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
-      ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
 
       # Force kill with SIGKILL after SIGTERM to ensure cleanup
       kill ${WEBUI_PID} 2>/dev/null || true
       sleep 1
       kill -9 ${WEBUI_PID} 2>/dev/null || true
       wait ${WEBUI_PID} 2>/dev/null || true
+      pkill -f ah 2>/dev/null || true
 
       if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
         echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
@@ -573,28 +584,39 @@ test_combined_package() {
       echo "[6/9] Testing ah webui smoke test..."
       apt-get install -y -qq curl >/dev/null 2>&1
 
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-      sleep 3
-
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
+      if ah server start --help >/dev/null 2>&1; then
+        ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
+        WEBUI_PID=$!
+      else
+        ah webui --port 18080 --host 127.0.0.1 &
+        WEBUI_PID=$!
       fi
 
-      # Use timeout to prevent curl from hanging
-      # The WebUI MUST be served from the compile-time embedded CSR bundle. A
-      # binary built without it serves the 'WebUI not available' fallback (HTTP
-      # 404); that is a packaging failure, not an acceptable "responds anyway"
-      # state. Fetch the SPA root and assert the real client shell.
+      # Wait for the HTTP listener to come up (up to 30s)
+      up=0
+      for _ in $(seq 1 30); do
+        ROOT_CODE=$(curl --max-time 5 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+        if [[ "${ROOT_CODE}" == "200" ]]; then
+          up=1
+          break
+        fi
+        if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
+          if ! curl --max-time 2 -s -o /dev/null http://127.0.0.1:18080/ 2>/dev/null; then
+            echo "ERROR: server process exited and nothing is listening on port 18080" >&2
+            exit 1
+          fi
+        fi
+        sleep 1
+      done
+
       ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
-      ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
 
       # Force kill with SIGKILL after SIGTERM to ensure cleanup
       kill ${WEBUI_PID} 2>/dev/null || true
       sleep 1
       kill -9 ${WEBUI_PID} 2>/dev/null || true
       wait ${WEBUI_PID} 2>/dev/null || true
+      pkill -f ah 2>/dev/null || true
 
       if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
         echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
@@ -812,33 +834,39 @@ test_single_package() {
       # Install curl for testing (not a dependency of the package itself)
       apt-get install -y -qq curl >/dev/null 2>&1
 
-      # Start webui server in background
-      # Use a non-standard port to avoid conflicts and specify bind address
-      ah webui --port 18080 --host 127.0.0.1 &
-      WEBUI_PID=$!
-
-      # Give the server time to start
-      sleep 3
-
-      # Check if the server is still running
-      if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-        echo "ERROR: ah webui process died unexpectedly" >&2
-        exit 1
+      if ah server start --help >/dev/null 2>&1; then
+        ah server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
+        WEBUI_PID=$!
+      else
+        ah webui --port 18080 --host 127.0.0.1 &
+        WEBUI_PID=$!
       fi
 
-      # Try to fetch the health endpoint with timeout
-      # The WebUI MUST be served from the compile-time embedded CSR bundle. A
-      # binary built without it serves the 'WebUI not available' fallback (HTTP
-      # 404); that is a packaging failure, not an acceptable "responds anyway"
-      # state. Fetch the SPA root and assert the real client shell.
+      # Wait for the HTTP listener to come up (up to 30s)
+      up=0
+      for _ in $(seq 1 30); do
+        ROOT_CODE=$(curl --max-time 5 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+        if [[ "${ROOT_CODE}" == "200" ]]; then
+          up=1
+          break
+        fi
+        if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
+          if ! curl --max-time 2 -s -o /dev/null http://127.0.0.1:18080/ 2>/dev/null; then
+            echo "ERROR: server process exited and nothing is listening on port 18080" >&2
+            exit 1
+          fi
+        fi
+        sleep 1
+      done
+
       ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
-      ROOT_CODE=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
 
       # Force kill with SIGKILL after SIGTERM to ensure cleanup
       kill ${WEBUI_PID} 2>/dev/null || true
       sleep 1
       kill -9 ${WEBUI_PID} 2>/dev/null || true
       wait ${WEBUI_PID} 2>/dev/null || true
+      pkill -f ah 2>/dev/null || true
 
       if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
         echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2

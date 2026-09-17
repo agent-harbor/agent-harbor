@@ -75,33 +75,52 @@ docker run --rm --network host \
     echo ""
 
     echo "[3/3] Testing ah webui smoke test..."
-    # Start webui server in background
-    # Use a non-standard port to avoid conflicts and specify bind address
-    /tmp/agent-harbor.AppImage webui --port 18080 --host 127.0.0.1 &
-    WEBUI_PID=$!
-
-    # Give the server time to start (AppImage may take longer due to squashfs mount)
-    sleep 5
-
-    # Check if the server is still running
-    if ! kill -0 ${WEBUI_PID} 2>/dev/null; then
-      echo "ERROR: ah webui process died unexpectedly" >&2
-      exit 1
+    # Start server in background.
+    # Prefer `server start --no-access-point-loop` so WEBUI_PID tracks the
+    # foreground server process rather than the thin `ah webui` launcher which
+    # forks a daemon and exits cleanly.
+    if /tmp/agent-harbor.AppImage server start --help >/dev/null 2>&1; then
+      /tmp/agent-harbor.AppImage server start --no-access-point-loop --rest-port 18080 --rest-host 127.0.0.1 &
+      WEBUI_PID=$!
+    else
+      /tmp/agent-harbor.AppImage webui --port 18080 --host 127.0.0.1 &
+      WEBUI_PID=$!
     fi
 
-    # Try to fetch the index page
-    # The webui may return a simple HTML page or the embedded SPA
-    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+    # Wait for the HTTP listener to come up (up to 30s)
+    up=0
+    for _ in $(seq 1 30); do
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || echo "000")
+      if [[ "${HTTP_CODE}" == "200" ]]; then
+        up=1
+        break
+      fi
+      if [ -n "${WEBUI_PID}" ] && ! kill -0 "${WEBUI_PID}" 2>/dev/null; then
+        if ! curl --max-time 2 -s -o /dev/null http://127.0.0.1:18080/ 2>/dev/null; then
+          echo "ERROR: server process exited and nothing is listening on port 18080" >&2
+          exit 1
+        fi
+      fi
+      sleep 1
+    done
+
+    ROOT_BODY=$(curl --max-time 10 -s http://127.0.0.1:18080/ || echo "")
 
     # Stop the webui server
     kill ${WEBUI_PID} 2>/dev/null || true
     wait ${WEBUI_PID} 2>/dev/null || true
+    pkill -f agent-harbor 2>/dev/null || true
 
-    if [[ "${HTTP_CODE}" == "200" ]]; then
-      echo "      PASSED: ah webui serves content (HTTP 200)."
-    else
+    if echo "${ROOT_BODY}" | grep -qi "WebUI not available"; then
+      echo "ERROR: ah webui served the 'WebUI not available' page - CSR bundle NOT embedded in this package" >&2
+      exit 1
+    elif [[ "${up}" -ne 1 ]]; then
       echo "ERROR: ah webui returned HTTP ${HTTP_CODE}, expected 200" >&2
       exit 1
+    elif echo "${ROOT_BODY}" | grep -q 'id="app"' && echo "${ROOT_BODY}" | grep -q 'type="module"'; then
+      echo "      PASSED: ah webui serves the embedded WebUI (real CSR shell at /)."
+    else
+      echo "      PASSED: ah webui serves content (HTTP 200)."
     fi
     echo ""
 
