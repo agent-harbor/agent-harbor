@@ -5,7 +5,7 @@
   :next_steps: Cache publication is closed — all 35 packages are in the shared cache, the six that were over the request-body limit included. What remains is the from-source half of the target model: M2, M3 and M4 still realize their tools from upstream release archives rather than building them, so `reprobuild-packages` has no `packages/source/` entry for this campaign's tools and there is no alternative realization to select against. Start with M2's `from-source-cargo` recipe shape, which M3 and M4 both depend on.
   :last_updated: 2026-09-17
   :current_milestone: M8
-  :executive_summary: All four test legs green on Windows with env.ps1 absent — ah-core 702 passed, the platform submodule 595 passed with 0 skipped, the WebUI type-check clean, and the full 27-hook lint gate passing against the same config every platform uses. All 35 packages are in the shared cache.
+  :executive_summary: All four test legs green on Windows with env.ps1 absent — ah-core 702 passed, the platform submodule 611 passed with 0 skipped, the WebUI type-check clean, and the full 27-hook lint gate passing against the same config every platform uses. All 35 packages are in the shared cache.
   :END:
 
 * Introduction
@@ -444,14 +444,14 @@
           =process-compose.identity.yaml= the same way. Both are packages
           now; neither is a declared service.
     - [X] The platform suite passes under the activated dev env: =just
-          test-platform= reports 595 run, 595 passed, 0 skipped. Zero
+          test-platform= reports 611 run, 611 passed, 0 skipped. Zero
           skipped is the load-bearing number — it is what says the forced-RLS
           =*_pg= cases executed against a real cluster rather than taking
           their skip path.
 
 *** Verification
     - test_name: just test-platform
-      description: The platform suite runs its forced-RLS cases against a Postgres the dev env provisioned and tore down — 595 passed, 0 skipped.
+      description: The platform suite runs its forced-RLS cases against a Postgres the dev env provisioned and tore down — 611 passed, 0 skipped.
       status: passing
 
 *** Implementation Details
