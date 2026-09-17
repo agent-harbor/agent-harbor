@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1782253757894,
+  "lastUpdate": 1789647901313,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -3072,6 +3072,194 @@ window.BENCHMARK_DATA = {
             "value": 36439164,
             "unit": "bytes",
             "extra": "34.8 MB"
+          }
+        ]
+      }
+    ],
+    "Agent Harbor Performance": [
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@gmail.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@gmail.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "350d7b77a0b29173bb6f102751effe09850995b2",
+          "message": "ci(benchmarks): allow missing pre-commit config during gh-pages benchmark storage",
+          "timestamp": "2026-09-17T14:41:01+03:00",
+          "tree_id": "878cf7504ee3d9af0f8dd7d88fa661c039d0fb22",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/350d7b77a0b29173bb6f102751effe09850995b2"
+        },
+        "date": 1789647899147,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 4898.67,
+            "unit": "ms",
+            "extra": "4899 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 4898.67,
+            "unit": "ms",
+            "extra": "4899 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 4540.85,
+            "unit": "ms",
+            "extra": "4541 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 13.28,
+            "unit": "ms",
+            "extra": "13 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 4510.52,
+            "unit": "ms",
+            "extra": "4511 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 21.38,
+            "unit": "ms",
+            "extra": "21 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 272.8,
+            "unit": "ms",
+            "extra": "273 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 272.8,
+            "unit": "ms",
+            "extra": "273 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 891.68,
+            "unit": "ms",
+            "extra": "892 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 166.61,
+            "unit": "ms",
+            "extra": "167 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 206.31,
+            "unit": "ms",
+            "extra": "206 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 562.65,
+            "unit": "ms",
+            "extra": "563 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 264.41,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 264.41,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 960.49,
+            "unit": "ms",
+            "extra": "960 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 141.01,
+            "unit": "ms",
+            "extra": "141 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 327.17,
+            "unit": "ms",
+            "extra": "327 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 533.76,
+            "unit": "ms",
+            "extra": "534 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
           }
         ]
       }
