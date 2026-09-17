@@ -760,13 +760,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
 
       - name: Install required Visual Studio components
         run: |
@@ -806,21 +799,20 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
-      - name: Bootstrap Windows DIY environment
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
+        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
 
       - name: Collect Windows artifacts
         run: |
@@ -866,13 +858,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
 
       - name: Install required Visual Studio components
         run: |
@@ -890,25 +875,23 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-      - name: Bootstrap Windows DIY environment
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Install Playwright browsers (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "node ./node_modules/playwright/cli.js install chromium firefox"
+        run: dev-exec bash -euo pipefail -c 'node ./node_modules/playwright/cli.js install chromium firefox'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Ensure cargo-nextest is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi'
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -928,8 +911,7 @@ jobs:
             cargo-windows-v3-${{ runner.arch }}-
 
       - name: Build test binaries
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-rust-test-binaries"
+        run: dev-exec bash -euo pipefail -c 'just build-rust-test-binaries'
 
       # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
       # so the windows_sandbox_agentharborfs_interpose_* integration tests in
@@ -944,8 +926,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/3)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just test-rust-shard ${{ matrix.shard }} 3"
+        run: dev-exec bash -euo pipefail -c 'just test-rust-shard ${{ matrix.shard }} 3'
 
       - name: Unmount AgentHarborFS WinFsp host
         if: always()

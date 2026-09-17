@@ -1319,36 +1319,20 @@ jobs:
           Write-Host "Free disk space after cleanup:"
           Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
 
-      - name: Cache Windows DIY toolchain
-        uses: actions/cache@v4
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
-          path: ~\AppData\Local\agent-harbor\windows-diy
-          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
-          restore-keys: |
-            windows-diy-${{ runner.arch }}-
-
-      - name: Install required Visual Studio components
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-devenv\install-vs-components.ps1
-
-      - name: Bootstrap Windows DIY environment
-        run: |
-          $diyRoot = Join-Path $env:LOCALAPPDATA "agent-harbor\windows-diy"
-          $env:WINDOWS_DIY_INSTALL_ROOT = $diyRoot
-          "WINDOWS_DIY_INSTALL_ROOT=$diyRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1 -InstallRoot $diyRoot
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
 
       - name: Ensure just is available (DIY env)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "just build-electron-windows-x64"
+        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
 
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
@@ -1380,8 +1364,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "bash scripts/sign-windows-local.sh"
+        run: dev-exec bash -euo pipefail -c 'bash scripts/sign-windows-local.sh'
 
       - name: Collect Windows artifacts
         run: |

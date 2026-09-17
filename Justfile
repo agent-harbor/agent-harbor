@@ -17,7 +17,14 @@ root-dir := justfile_directory()
 nix := "nix --extra-experimental-features 'nix-command flakes'"
 
 set shell := ["./scripts/nix-env.sh", "-c"]
-set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./env.ps1"]
+# Windows recipes run inside the Reprobuild dev environment, which provisions
+# the toolchain from `repro.nim` rather than from a hand-maintained install
+# root. `repro exec` activates it and hands the recipe to bash, matching what
+# `scripts/nix-env.sh` does for the POSIX shells above, so a recipe body is
+# the same shell language on every platform.
+#
+# This replaced `./env.ps1`. See specs/Public/Reprobuild-Dev-Environment.milestones.org.
+set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
