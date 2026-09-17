@@ -239,12 +239,17 @@
       Record which names resolve on which macOS version, and enumerate the existing
       sessions read-only via =SLSCopySessionList= to establish the baseline session shape.
       *Done on macOS 26.5.1 (build 25F80, Darwin 25.5.0), arm64.* See Implementation Details.
-    - [ ] Stage A, part 2 (create/release roundtrip): call the resolved constructor, check
+    - [X] Stage A, part 2 (create/release roundtrip): call the resolved constructor, check
       its return code and session ID, verify =SLSCopySessionList= grows, then verify
-      =SLSReleaseSession= shrinks it again. *Deliberately not executed yet.* Every
-      constructor mutates WindowServer state for the whole machine and can preempt the
-      console session, so this half is gated on the managed, disposable macOS test image
-      of M0.d rather than on the developer workstation where part 1 ran.
+      =SLSReleaseSession= shrinks it again. *Executed on a disposable macOS VM (26.5,
+      build 25F71, arm64) — never on the workstation.* Result is split:
+      =SLSCreateLoginSession(&sid)= *works* (returns 0, yields a new session ID, and the
+      session list grows 1→2), but *neither* =SLSReleaseSession= *nor*
+      =SLSSessionReleaseSessionID= restores the baseline — both return 0 yet the count
+      stays at 2, and the created session persists after the creating process exits. The
+      create also preempted the console (the pre-existing user session's
+      =kCGSSessionOnConsoleKey= flipped to false), confirming exactly why this half is
+      barred from a live host. See Implementation Details.
     - [ ] Stage B (full session viability): for each approach that passes stage A or creates
       a session through remoting, verify that (1) launchctl print gui/<uid> succeeds for
       agent-harbor, (2) a per-user LaunchAgent auto-starts and publishes a heartbeat, (3) a
@@ -254,7 +259,9 @@
     - [ ] Approaches to evaluate in order of preference:
       (a) Private SkyLight API (=SLSCreateLoginSession= and older spellings) — highest
       potential for zero-touch on local machines. Probe on every supported macOS version.
-      *Symbol surface confirmed present on macOS 26.5.1/arm64; behaviour unverified.*
+      *Symbol surface confirmed present on macOS 26.5.1/arm64; on 26.5/25F71 the create
+      call works but has no working teardown and preempts the console — see Stage A part 2
+      above and Implementation Details. Full viability (Stage B) still unproven.*
       (b) Apple Remote Management virtual-display login — does it create a real gui/<uid>
       domain? Does the session persist after ARD disconnect?
       (c) macOS Screen Sharing localhost virtual-display — same questions, potentially
@@ -271,7 +278,7 @@
 
     - test_name: e2e_macos_private_api_session_creation_roundtrip
       description: Integration test (Stage A, part 2). On a managed, disposable macOS test image only — never on a workstation with an interactive user — resolve =SLSCreateLoginSession= (and =CGSCreateLoginSession= / =CGSCreateLoginSessionWithDataAndVisibility= as fallbacks), call =SLSCopySessionList= before and after the create call, and assert that a new session ID is returned and the session count increases. Then call =SLSReleaseSession= and assert the session count returns to its baseline. Record which symbol names produce a successful session object on which macOS versions, and whether the resulting session is reported with =kCGSSessionOnConsoleKey= false and its own =kCGSSessionAuditIDKey=.
-      status: pending
+      status: pending — automated CI job still to come (needs the M0.d managed image and the guarded =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= helper wired to it). A manual run of that helper on a disposable macOS 26.5/25F71 arm64 VM already produced a *split* result: =SLSCreateLoginSession(&sid)= returned 0 (kCGErrorSuccess) and grew =SLSCopySessionList= from 1 to 2 with a new session ID carrying its own =kCGSSessionAuditIDKey= (the "count increases" assertion holds), but the "count returns to baseline" assertion fails — the created session came up uid=0 (loginwindow) and *took the console* (=kCGSSessionOnConsoleKey= true; the pre-existing user session flipped to false) rather than off-console, and neither =SLSReleaseSession(sid)= nor the =SLSSessionReleaseSessionID(sid, 0)= fallback shrank the list (both return 0 unconditionally); the created session persisted after the creating process exited. See Implementation Details.
 
     - test_name: e2e_macos_session_creation_approach_evaluation
       description: Integration test (Stage B). On a managed macOS test image, evaluate each candidate session-creation approach that passes Stage A or creates a session through remoting. For each approach: create the agent-harbor account, verify gui/<uid> is absent before any GUI login, attempt to create an interactive Aqua session, assert whether gui/<uid> appears and a per-user LaunchAgent starts and publishes a heartbeat, launch a fixture app, verify it is reachable through Appium/NSAccessibility, verify screen capture and RustDesk attachment work, then disconnect the creating connection and verify session persistence. Approaches to evaluate in order: (a) private SkyLight API, (b) Apple Remote Management virtual-display login, (c) macOS Screen Sharing localhost virtual-display, (d) manual Fast User Switching as baseline reference. Record pass/fail and session-persistence behavior for each.
@@ -380,39 +387,113 @@
     observed: all four called queries returned well-formed CoreFoundation
     objects.
 
-    *Verdict for the hard gate.* Approach (a) is *not yet pass or fail*. Stage A
-    part 1 is a pass — the symbol surface is intact on macOS 26.5.1/arm64, with
-    a complete create/enumerate/release/correlate set — but symbol presence is
-    necessary, not sufficient. Nothing here establishes that a session created
-    through these entry points is usable, and the downstream milestones gated on
-    M0.c stay gated until Stage A part 2 and Stage B run on a managed image.
+    *Stage A part 2: the constructor signatures, established by disassembly.*
+    Before calling anything, the prologues of the constructor and teardown
+    entry points were disassembled (=otool -tvV= on the SkyLight text extracted
+    from the dyld shared cache — SkyLight has no on-disk dylib on this OS) and
+    read for argument-register usage. The recovered prototypes:
+    - =CGError SLSCreateLoginSession(uint32_t *outSessionID)= — a *single*
+      out-pointer argument. The body checks =x0 != NULL=, then tail-calls the
+      shared create path with a fixed static data blob, =x1=0=, =x2=0=, and
+      visibility =w3=1=, stores the 32-bit result through the pointer, and
+      returns =0= on success or =1000= (=kCGErrorFailure=) when the inner call
+      yields 0. So the "modern" login constructor is just the
+      no-data/visible-by-default wrapper over the general path.
+    - =CGError SLSCreateLoginSessionWithDataAndVisibility(const void *data,
+      size_t len, int visibility, uint32_t *outSessionID, uint64_t reserved)= —
+      five arguments: =(data,len)= are converted to an object by an internal
+      helper, =visibility= is arg 3, arg 4 is the required out-pointer, and
+      arg 5 must be 0 (the body branches to an error path if =x4 != 0=). This
+      form was *not* called; the single-argument wrapper answered the question.
+    - =CGError SLSReleaseSession(uint32_t)= forwards its one argument to an
+      internal releaser and *returns 0 unconditionally* — its return value
+      carries no success information. =SLSSessionReleaseSessionID(uint32_t,
+      uint64_t)= does a registry lookup by id. =SLSCopySessionList= is a bare
+      tail-call to the real enumerator and takes no arguments, as already
+      established.
+    What remains guesswork: the exact semantics of the "data" payload and the
+    =reserved= slot of the =…WithDataAndVisibility= form, and — most important —
+    which handle or id the release entry points actually consume, because on the
+    evidence below neither of them released a session created by id.
+
+    *Stage A part 2: the roundtrip, run on a disposable VM.* The mutating call
+    lives in a deliberately separate, guarded helper
+    (=macos_skylight_session_roundtrip_vmonly.c=) that refuses to run without an
+    explicit env var and flag, so it cannot execute on a workstation. It was run
+    on a throwaway macOS *26.5 (build 25F71), arm64* VM whose idle baseline was
+    exactly one console session (id 257, uid 501, on-console). The measured
+    result:
+    - =SLSCreateLoginSession(&sid)= returned =rc=0= and produced a new session
+      id (258); =SLSCopySessionList= grew from *1 to 2*. So approach (a) *can*
+      create a WindowServer session on this OS.
+    - The created session came up *uid=0 (loginwindow)* and *took the console*:
+      its =kCGSSessionOnConsoleKey= was true and the pre-existing user session's
+      flipped from true to false. This is the console-preemption / Fast-User-
+      Switching effect the safety contract predicted — on a live workstation it
+      would have thrown the interactive user to a loginwindow.
+    - It *persisted* after the creating process exited: a subsequent read-only
+      probe still showed two sessions, and the loginwindow session id had even
+      advanced further (259), i.e. the created session was left churning at the
+      loginwindow with the console still held away from the original user.
+    - Teardown *failed*. =SLSReleaseSession(258)= returned 0 but the count
+      stayed 2; the =SLSSessionReleaseSessionID(258, 0)= fallback also returned
+      0 with no effect. No id-based call restored the baseline. Whether a
+      handle-based release, a prior =SLSSwitchConsoleToSession= back to the
+      original session, or calling from the creating connection would clean up
+      is unresolved.
+
+    *Verdict for the hard gate.* Approach (a) is *partially viable, and not yet
+    a clean pass*. Symbol presence (part 1) and the create call (part 2) both
+    succeed on 26.5, so the private API is a live candidate — but the create
+    preempts the console and there is no working teardown, so it is not usable
+    as-is for an unattended, isolated executor session that must not disturb the
+    host. The two open questions that decide it are (1) whether the created
+    session can be made to come up *off-console* (the =…WithDataAndVisibility=
+    visibility argument is the obvious lever) and (2) whether it can be released
+    cleanly. Both are Stage-B / managed-image work; downstream milestones gated
+    on M0.c stay gated until they are answered. If clean off-console creation and
+    teardown cannot be achieved, the fallback order in the Outstanding Tasks
+    (ARD virtual-display, then Screen Sharing, then manual Fast User Switching)
+    applies.
 
 *** Key Source Files
-    - =tests/computer-use/support/macos_skylight_session_probe.c= — the dlopen/dlsym probe; carries the read-only safety contract and the symbol table with per-symbol disposition and expectation
+    - =tests/computer-use/support/macos_skylight_session_probe.c= — the read-only dlopen/dlsym probe; carries the read-only safety contract and the symbol table with per-symbol disposition and expectation
+    - =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= — the Stage A part 2 mutating helper. Calls =SLSCreateLoginSession= and the release entry points, enumerating before/after. Disposable-VM-only: refuses to run without =AH_SKYLIGHT_VM_ONLY_I_UNDERSTAND=1= and =--i-am-on-a-disposable-vm=, and is not wired to any host =just= target. Documents the recovered ABI in its header. It is a separate file from the read-only probe so it cannot weaken the probe's source-level =CALL_NEVER= safety assertion.
     - =tests/computer-use/smoke_macos_skylight_session_symbols_resolve.sh= — smoke test asserting the symbol surface, the alias relationship, the enumeration shape, the public/private key gap, and the source-level safety property
     - =Justfile= — =computer-use-macos-skylight-session-probe= target
 
 *** Outstanding Tasks
-    - [ ] Provision the managed, disposable macOS test image (M0.d) and run Stage A part 2
-      there: create a session, assert the session list grows and a new session ID is
-      returned, release it, assert the list returns to baseline. This is the gating
-      experiment and it must not be run on a workstation with an interactive user.
+    - [X] Run Stage A part 2 on a disposable macOS VM: create a session, assert the list
+      grows and a new session ID is returned, then attempt release. *Done on 26.5/25F71
+      arm64.* Create grows the list 1→2; release does not restore the baseline (see
+      Implementation Details). The gating experiment was kept off any workstation.
+    - [X] Determine the signatures of =SLSCreateLoginSession= and
+      =SLSCreateLoginSessionWithDataAndVisibility= before Stage A part 2 — argument count,
+      the shape of the "data" payload, and the visibility flag's encoding. *Done by
+      disassembly* (see Implementation Details): =SLSCreateLoginSession(uint32_t *out)= is a
+      single-out-pointer wrapper (data=NULL, visibility=1); the =…WithDataAndVisibility=
+      form takes =(data, len, visibility, uint32_t *out, uint64_t reserved=0)=. The exact
+      "data" encoding and the release entry points' expected handle/id remain guesswork.
+    - [ ] Resolve clean teardown and off-console creation on the managed image (M0.d): find
+      whether a handle-based release, a =SLSSwitchConsoleToSession= back to the original
+      session, or calling from the creating connection removes a created session, and
+      whether =SLSCreateLoginSessionWithDataAndVisibility= with a non-default visibility
+      brings the session up *off-console* so it does not preempt the host. Until both are
+      answered, approach (a) is not usable for an unattended isolated executor session.
     - [ ] Re-run the Stage A symbol probe on every other supported macOS version and record
       the per-version matrix. The probe is already wired to fail on any drift from the
       recorded expectations, so this is a matter of CI coverage, not new code.
     - [ ] Replace the "modern =SLS…= with older =CGS…= fallbacks" framing in the spec with
       version gating: on macOS 26.5.1 the two spellings are the same function via
       CoreGraphics re-exports, so a spelling fallback buys nothing.
-    - [ ] Determine the signatures of =SLSCreateLoginSession= and
-      =SLSCreateLoginSessionWithDataAndVisibility= before Stage A part 2 — argument count,
-      the shape of the "data" payload, and the visibility flag's encoding — since a wrong
-      prototype on a create call is not recoverable the way a wrong prototype on a query is.
-    - [ ] If the Stage A part 2 create call succeeds, wrap it in a version-gated helper
-      binary and add CI jobs for every supported macOS version. Document the ABI risk and
-      keep the public-API fallbacks.
-    - [ ] If the create call fails, evaluate whether ARD virtual-display login is viable as
-      the primary automated path. If ARD also proves unviable (e.g., requires MDM that
-      cannot be scripted), evaluate Screen Sharing localhost as the next candidate.
+    - [ ] Once clean off-console create/teardown is achieved, wrap it in a version-gated
+      helper binary and add CI jobs for every supported macOS version, driven by the
+      =macos_skylight_session_roundtrip_vmonly.c= helper against the M0.d managed image.
+      Document the ABI risk.
+    - [ ] If clean off-console creation and teardown cannot be achieved, evaluate whether
+      ARD virtual-display login is viable as the primary automated path. If ARD also proves
+      unviable (e.g., requires MDM that cannot be scripted), evaluate Screen Sharing
+      localhost as the next candidate.
     - [ ] If all automated approaches prove unviable, update the spec to require one-time
       manual Fast User Switching login and adjust all downstream milestones.
 
