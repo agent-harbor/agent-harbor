@@ -242,33 +242,53 @@
     - [X] Stage A, part 2 (create/release roundtrip): call the resolved constructor, check
       its return code and session ID, verify =SLSCopySessionList= grows, then verify
       =SLSReleaseSession= shrinks it again. *Executed on a disposable macOS VM (26.5,
-      build 25F71, arm64) — never on the workstation.* Result is split:
-      =SLSCreateLoginSession(&sid)= *works* (returns 0, yields a new session ID, and the
-      session list grows 1→2), but *neither* =SLSReleaseSession= *nor*
-      =SLSSessionReleaseSessionID= restores the baseline — both return 0 yet the count
-      stays at 2, and the created session persists after the creating process exits. The
-      create also preempted the console (the pre-existing user session's
-      =kCGSSessionOnConsoleKey= flipped to false), confirming exactly why this half is
-      barred from a live host. See Implementation Details.
+      build 25F71, arm64) — never on the workstation.* =SLSCreateLoginSession(&sid)= *works*
+      (returns 0, yields a new session ID, and the session list grows 1→2), but it took the
+      console (uid=0 loginwindow, =kCGSSessionOnConsoleKey= true; the pre-existing user
+      session flipped to false) and a synchronous =SLSReleaseSession= read did not shrink the
+      list. Stage A part 3 (below) resolved both halves of that split by controlling the
+      *visibility* argument and reading the release result asynchronously. See Implementation
+      Details.
+    - [X] Stage A, part 3 (off-console creation + clean teardown — M0.c's two open questions):
+      *Executed on the same disposable macOS 26.5/25F71 arm64 VM — never on the workstation.*
+      Q1 (off-console): =SLSCreateLoginSessionWithDataAndVisibility(NULL, 0, 0, &sid, 0)=
+      creates the session *off-console* — the new session comes up =kCGSSessionOnConsoleKey=
+      false and the pre-existing user session *keeps* the console — because =visibility= is a
+      bitmask whose bit 0 (=foreground=) is what pulls the session to the console, and
+      =SLSCreateLoginSession= hardcodes that bit. Q2 (clean teardown): =SLSReleaseSession(sid)=
+      *does* release an off-console session; the release is asynchronous (the session is gone
+      ~5–10 s later, while the creating process is still alive), which is why the earlier
+      synchronous read reported failure. On-console sessions cannot be released and churn as a
+      loginwindow — so off-console creation is a precondition for teardown, not just for host
+      safety. Both questions answered *yes*; approach (a) is selected. See Implementation
+      Details.
     - [ ] Stage B (full session viability): for each approach that passes stage A or creates
       a session through remoting, verify that (1) launchctl print gui/<uid> succeeds for
       agent-harbor, (2) a per-user LaunchAgent auto-starts and publishes a heartbeat, (3) a
       fixture app launched in that session is reachable through Appium/NSAccessibility, (4)
       screen capture works, (5) RustDesk can attach, (6) the session persists after the
       creating connection disconnects.
-    - [ ] Approaches to evaluate in order of preference:
-      (a) Private SkyLight API (=SLSCreateLoginSession= and older spellings) — highest
-      potential for zero-touch on local machines. Probe on every supported macOS version.
-      *Symbol surface confirmed present on macOS 26.5.1/arm64; on 26.5/25F71 the create
-      call works but has no working teardown and preempts the console — see Stage A part 2
-      above and Implementation Details. Full viability (Stage B) still unproven.*
-      (b) Apple Remote Management virtual-display login — does it create a real gui/<uid>
-      domain? Does the session persist after ARD disconnect?
-      (c) macOS Screen Sharing localhost virtual-display — same questions, potentially
-      simpler automation.
-      (d) One-time manual Fast User Switching as baseline reference and fallback.
-    - [ ] Record pass/fail and session-persistence behavior for each. Update spec with
-      selected primary and fallback paths.
+    - [X] Approaches to evaluate in order of preference — *primary selected: (a)*:
+      (a) *SELECTED.* Private SkyLight API — specifically
+      =SLSCreateLoginSessionWithDataAndVisibility(data, len, visibility, &sid, reserved=0)=
+      with =visibility=0= for off-console creation, and =SLSReleaseSession(sid)= for
+      (asynchronous) teardown. On macOS 26.5/25F71 arm64 this creates a session without
+      disturbing the host console and releases it cleanly; the symbol surface is confirmed
+      present on 26.5.1/arm64. This is the zero-touch, no-remoting path. Full end-to-end
+      session viability (Stage B: Aqua login, gui/<uid>, LaunchAgent, Appium/AX, capture,
+      RustDesk) is still unproven and belongs to the M0.d managed image.
+      (b) *Fallback 1.* Apple Remote Management virtual-display login — does it create a real
+      gui/<uid> domain? Does the session persist after ARD disconnect? Only evaluated if (a)
+      fails Stage B on some supported macOS version.
+      (c) *Fallback 2.* macOS Screen Sharing localhost virtual-display — same questions,
+      potentially simpler automation.
+      (d) *Fallback 3.* One-time manual Fast User Switching as baseline reference.
+    - [X] Record pass/fail and session-persistence behavior for each. Update spec with
+      selected primary and fallback paths. *Done for approach (a): create pass (off-console,
+      visibility=0), teardown pass (=SLSReleaseSession=, async), on-console create/teardown
+      fail (records why the earlier split occurred). Selected primary = (a); fallback order
+      = (b) ARD → (c) Screen Sharing → (d) manual FUS. Fallbacks (b)–(d) are not yet measured
+      because (a) cleared the gate.*
 
 *** Verification
     - test_name: just computer-use-macos-skylight-session-probe
@@ -278,7 +298,7 @@
 
     - test_name: e2e_macos_private_api_session_creation_roundtrip
       description: Integration test (Stage A, part 2). On a managed, disposable macOS test image only — never on a workstation with an interactive user — resolve =SLSCreateLoginSession= (and =CGSCreateLoginSession= / =CGSCreateLoginSessionWithDataAndVisibility= as fallbacks), call =SLSCopySessionList= before and after the create call, and assert that a new session ID is returned and the session count increases. Then call =SLSReleaseSession= and assert the session count returns to its baseline. Record which symbol names produce a successful session object on which macOS versions, and whether the resulting session is reported with =kCGSSessionOnConsoleKey= false and its own =kCGSSessionAuditIDKey=.
-      status: pending — automated CI job still to come (needs the M0.d managed image and the guarded =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= helper wired to it). A manual run of that helper on a disposable macOS 26.5/25F71 arm64 VM already produced a *split* result: =SLSCreateLoginSession(&sid)= returned 0 (kCGErrorSuccess) and grew =SLSCopySessionList= from 1 to 2 with a new session ID carrying its own =kCGSSessionAuditIDKey= (the "count increases" assertion holds), but the "count returns to baseline" assertion fails — the created session came up uid=0 (loginwindow) and *took the console* (=kCGSSessionOnConsoleKey= true; the pre-existing user session flipped to false) rather than off-console, and neither =SLSReleaseSession(sid)= nor the =SLSSessionReleaseSessionID(sid, 0)= fallback shrank the list (both return 0 unconditionally); the created session persisted after the creating process exited. See Implementation Details.
+      status: pending — automated CI job still to come (needs the M0.d managed image and the guarded =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= helper wired to it). Manual runs of that helper on a disposable macOS 26.5/25F71 arm64 VM have now answered both of M0.c's open questions. With =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)= (=visibility=0=) the create returns 0, grows =SLSCopySessionList= 1→2 with a new session ID carrying its own =kCGSSessionAuditIDKey= (=100073=), and the new session is reported =kCGSSessionOnConsoleKey= *false* with the pre-existing user session keeping the console — the off-console outcome the test asks for. =SLSReleaseSession(sid)= then returns the list to baseline, but *asynchronously* (~5–10 s later, verified with the creating process still alive; an unreleased off-console session instead persisted >40 s and survived process exit, isolating the release as the cause). The earlier "split" result came from =visibility=1= (the =SLSCreateLoginSession= default, bit 0 = =foreground=), which takes the console and cannot be released. The eventual CI assertion should therefore create with =visibility=0= and poll for the post-release shrink rather than reading it synchronously. See Implementation Details.
 
     - test_name: e2e_macos_session_creation_approach_evaluation
       description: Integration test (Stage B). On a managed macOS test image, evaluate each candidate session-creation approach that passes Stage A or creates a session through remoting. For each approach: create the agent-harbor account, verify gui/<uid> is absent before any GUI login, attempt to create an interactive Aqua session, assert whether gui/<uid> appears and a per-user LaunchAgent starts and publishes a heartbeat, launch a fixture app, verify it is reachable through Appium/NSAccessibility, verify screen capture and RustDesk attachment work, then disconnect the creating connection and verify session persistence. Approaches to evaluate in order: (a) private SkyLight API, (b) Apple Remote Management virtual-display login, (c) macOS Screen Sharing localhost virtual-display, (d) manual Fast User Switching as baseline reference. Record pass/fail and session-persistence behavior for each.
@@ -435,30 +455,95 @@
       probe still showed two sessions, and the loginwindow session id had even
       advanced further (259), i.e. the created session was left churning at the
       loginwindow with the console still held away from the original user.
-    - Teardown *failed*. =SLSReleaseSession(258)= returned 0 but the count
-      stayed 2; the =SLSSessionReleaseSessionID(258, 0)= fallback also returned
-      0 with no effect. No id-based call restored the baseline. Whether a
-      handle-based release, a prior =SLSSwitchConsoleToSession= back to the
-      original session, or calling from the creating connection would clean up
-      is unresolved.
+    - Teardown appeared to *fail*. =SLSReleaseSession(258)= returned 0 but the
+      count *read synchronously right after* stayed 2; the
+      =SLSSessionReleaseSessionID(258, 0)= fallback also returned 0 with no
+      effect. Part 3 explains both: the session was *on-console* (so the release
+      is refused), and the release, when it does apply, is *asynchronous* (so the
+      immediate read is too early). The =(id, 0)= fallback is a no-op for an
+      unrelated reason — see the ABI note on =SLSSessionReleaseSessionID= below.
 
-    *Verdict for the hard gate.* Approach (a) is *partially viable, and not yet
-    a clean pass*. Symbol presence (part 1) and the create call (part 2) both
-    succeed on 26.5, so the private API is a live candidate — but the create
-    preempts the console and there is no working teardown, so it is not usable
-    as-is for an unattended, isolated executor session that must not disturb the
-    host. The two open questions that decide it are (1) whether the created
-    session can be made to come up *off-console* (the =…WithDataAndVisibility=
-    visibility argument is the obvious lever) and (2) whether it can be released
-    cleanly. Both are Stage-B / managed-image work; downstream milestones gated
-    on M0.c stay gated until they are answered. If clean off-console creation and
-    teardown cannot be achieved, the fallback order in the Outstanding Tasks
-    (ARD virtual-display, then Screen Sharing, then manual Fast User Switching)
-    applies.
+    *The visibility argument, decoded by disassembly.* Before the part 3 calls,
+    the shared create path that both constructors tail into was disassembled
+    (SkyLight has no on-disk dylib on this OS, so the resolved function bytes
+    were read out of the live dyld shared cache read-only — dlopen/dlsym then
+    copy the mapped text — and disassembled with =otool= via an =.incbin=
+    wrapper; nothing was called on the host). =SLSCreateLoginSession= tail-calls
+    the shared path with =visibility= (=w3=) hardcoded to =1=;
+    =SLSCreateLoginSessionWithDataAndVisibility= passes its =visibility= argument
+    straight through as that same =w3=. Inside the shared path =visibility= is a
+    *bitmask*, tested one bit at a time (=tbz w20,#0= / =tbz w20,#1=) to decide
+    which keys go into the WindowServer create message:
+    - bit 0 (value 1) → sets ="foreground" = true=, which brings the new session
+      to the foreground, i.e. *takes the console*. This is the bit the
+      =SLSCreateLoginSession= wrapper hardcodes, and the whole reason part 2
+      preempted the console.
+    - bit 1 (value 2) → sets ="no transition" = true= (suppresses the Fast-User-
+      Switching animation).
+    So =visibility=0= sets neither key and is the candidate for off-console
+    creation. The teardown entry points were disassembled the same way:
+    =SLSReleaseSession(uint32_t)= sends a proper release message keyed
+    ="cgsid" = sessionID= but *returns 0 unconditionally* — success is not in the
+    return value and must be read from =SLSCopySessionList=.
+    =SLSSessionReleaseSessionID='s second argument is an *object pointer* (moved
+    into =x0= and dereferenced), not a flags word, and its message carries
+    ="transition"/"cube"= — it is a switch-with-animation, so calling it as
+    =(id, 0)= operates on NULL and no-ops. =SLSessionOwnerCreateNewSessionWith-
+    AuditSessionID= returns an *owner object* whose lifetime holds a session; the
+    login constructors hand back only an id and no owner, which is why an
+    off-console session outlives the creating connection until an explicit
+    =SLSReleaseSession=.
+
+    *Stage A part 3: off-console creation and clean teardown, on a disposable
+    VM.* Run on the same throwaway macOS *26.5 (build 25F71), arm64* VM, whose
+    idle baseline was one console session (id 257, uid 501, on-console), with
+    =admin= holding =/dev/console= (an interactive login, i.e. the host-like
+    case). The measured results, each read from =SLSCopySessionList=:
+    - *Q1 — off-console creation: YES.*
+      =SLSCreateLoginSessionWithDataAndVisibility(NULL, 0, 0, &sid, 0)= returned
+      =rc=0=, produced id =258=, and grew the list 1→2. The new session came up
+      =uid=0= (loginwindow), =kCGSSessionOnConsoleKey= *false*, with its own
+      =kCGSSessionAuditIDKey= (=100073=), and the pre-existing user session (257)
+      *kept the console*. Re-running with =visibility=1= through the same
+      constructor reproduced the part-2 behaviour exactly — the new session pulls
+      =kCGSSessionOnConsoleKey= to itself and flips 257 off-console — confirming
+      the decoded bit-0/=foreground= meaning empirically.
+    - *Q2 — clean teardown: YES, for an off-console session.*
+      =SLSReleaseSession(258)= returned 0 and the list returned to baseline
+      *asynchronously*: the created id was gone ~5–10 s later (measured at t≈11 s
+      with the creating process still alive at t=31 s, so it is the release, not
+      connection close, that reaps it). The control — create =visibility=0= and
+      *not* release — kept the session for the full 40 s poll *and* left it
+      present after the creating process exited, isolating =SLSReleaseSession= as
+      the cause of the reap.
+    - *Why on-console teardown fails.* With =visibility=1= the created session
+      takes the console, and then =SLSReleaseSession= does not reap it;
+      =SLSSwitchConsoleToSession(257)= (switch console back to the original)
+      returned 0 but did *not* move the console back, and the loginwindow session
+      churned to a new id — the "persisted / advanced further" behaviour part 2
+      saw. On-console creation is therefore unrecoverable through these entry
+      points; off-console creation is a precondition for teardown, not merely for
+      host safety.
+
+    *Verdict for the hard gate.* Approach (a) is *selected*. Off-console
+    creation (=SLSCreateLoginSessionWithDataAndVisibility= with =visibility=0=)
+    and clean asynchronous teardown (=SLSReleaseSession=) both work on macOS
+    26.5/25F71 arm64 without disturbing the host console, which is exactly the
+    zero-touch, no-remoting property the ordering prefers. The two questions M0.c
+    was gated on are answered *yes*, so the gate for method *selection* is
+    cleared. What remains is *not* about method choice: full end-to-end session
+    viability (Stage B — turning the created off-console session into an
+    =agent-harbor= Aqua login with a =gui/<uid>= domain, a heartbeat LaunchAgent,
+    Appium/NSAccessibility reachability, screen capture, and RustDesk attach) is
+    still unproven and needs the M0.d managed image, and the mutating experiments
+    have only been run on one macOS build. The fallbacks stay ranked (ARD
+    virtual-display → Screen Sharing localhost → manual Fast User Switching) in
+    case (a) fails Stage B on some supported version, but none of them needs to
+    be exercised to select the primary.
 
 *** Key Source Files
     - =tests/computer-use/support/macos_skylight_session_probe.c= — the read-only dlopen/dlsym probe; carries the read-only safety contract and the symbol table with per-symbol disposition and expectation
-    - =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= — the Stage A part 2 mutating helper. Calls =SLSCreateLoginSession= and the release entry points, enumerating before/after. Disposable-VM-only: refuses to run without =AH_SKYLIGHT_VM_ONLY_I_UNDERSTAND=1= and =--i-am-on-a-disposable-vm=, and is not wired to any host =just= target. Documents the recovered ABI in its header. It is a separate file from the read-only probe so it cannot weaken the probe's source-level =CALL_NEVER= safety assertion.
+    - =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= — the Stage A part 2/3 mutating helper. Creates a session via =SLSCreateLoginSession= or, with =--visibility N=, via =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,N,&sid,0)= (=N=0= = off-console); enumerates before/after reporting each session's =onConsole=/=uid=/=auditid= and which session holds the console; attempts =SLSReleaseSession= and, with =--switch-back=, an =SLSSwitchConsoleToSession= back to the original session before retrying release. Disposable-VM-only: refuses to run without =AH_SKYLIGHT_VM_ONLY_I_UNDERSTAND=1= and =--i-am-on-a-disposable-vm=, and is not wired to any host =just= target. Documents the disassembly-recovered ABI (including the =visibility= bitmask and the =SLSReleaseSession= "cgsid" message) in its header. It is a separate file from the read-only probe so it cannot weaken the probe's source-level =CALL_NEVER= safety assertion.
     - =tests/computer-use/smoke_macos_skylight_session_symbols_resolve.sh= — smoke test asserting the symbol surface, the alias relationship, the enumeration shape, the public/private key gap, and the source-level safety property
     - =Justfile= — =computer-use-macos-skylight-session-probe= target
 
@@ -472,14 +557,19 @@
       the shape of the "data" payload, and the visibility flag's encoding. *Done by
       disassembly* (see Implementation Details): =SLSCreateLoginSession(uint32_t *out)= is a
       single-out-pointer wrapper (data=NULL, visibility=1); the =…WithDataAndVisibility=
-      form takes =(data, len, visibility, uint32_t *out, uint64_t reserved=0)=. The exact
-      "data" encoding and the release entry points' expected handle/id remain guesswork.
-    - [ ] Resolve clean teardown and off-console creation on the managed image (M0.d): find
-      whether a handle-based release, a =SLSSwitchConsoleToSession= back to the original
-      session, or calling from the creating connection removes a created session, and
-      whether =SLSCreateLoginSessionWithDataAndVisibility= with a non-default visibility
-      brings the session up *off-console* so it does not preempt the host. Until both are
-      answered, approach (a) is not usable for an unattended isolated executor session.
+      form takes =(data, len, visibility, uint32_t *out, uint64_t reserved=0)=; and
+      =visibility= is a bitmask (bit 0 = =foreground= = takes the console; bit 1 = =no
+      transition=). The exact "data" encoding is still unused (NULL data works).
+    - [X] Resolve clean teardown and off-console creation (Stage A part 3, on a disposable
+      VM). *Both answered yes on 26.5/25F71 arm64* (see Implementation Details):
+      =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)= brings the session up
+      *off-console* (original session keeps the console), and =SLSReleaseSession(sid)=
+      releases it *asynchronously* (~5–10 s), verified against a no-release control that
+      persisted >40 s and survived process exit. On-console sessions (=visibility=1=) cannot
+      be released and =SLSSwitchConsoleToSession= back to the original did not recover them.
+      Approach (a) is therefore selected as the primary session-creation method. Turning the
+      off-console session into a full interactive =agent-harbor= Aqua session is Stage B /
+      M0.d work.
     - [ ] Re-run the Stage A symbol probe on every other supported macOS version and record
       the per-version matrix. The probe is already wired to fail on any drift from the
       recorded expectations, so this is a matter of CI coverage, not new code.
@@ -504,7 +594,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity.
+    - [ ] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity. *M0.c has now selected the method: approach (a), the private SkyLight API — off-console creation via =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)= (=visibility=0=) plus asynchronous =SLSReleaseSession= teardown. This unblocks the image definition. Still open here: proving that off-console session can be driven up into a full interactive =agent-harbor= Aqua login (=gui/<uid>=, LaunchAgent heartbeat, Appium/AX, capture, RustDesk) — the Stage B viability matrix — which is what this image is built to test.*
     - [X] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
 
 *** Status
@@ -518,8 +608,12 @@
     probe stays usable in CI.
 
     The `isolated_executor_session` half — the managed image with a dedicated
-    `agent-harbor` account and pre-granted permissions — remains open and still
-    depends on the M0.c session-creation verdict.
+    `agent-harbor` account and pre-granted permissions — remains open, but is no
+    longer blocked on the M0.c *method selection*: M0.c has selected approach (a)
+    (off-console SkyLight create via =SLSCreateLoginSessionWithDataAndVisibility=
+    with =visibility=0=, released by =SLSReleaseSession=). The remaining work here
+    is to build the image and run the Stage B viability matrix on it, which is
+    what turns the bare off-console session into a usable interactive session.
 
 *** Verification
     - test_name: e2e_macos_managed_substrate_reports_pregranted_permissions
