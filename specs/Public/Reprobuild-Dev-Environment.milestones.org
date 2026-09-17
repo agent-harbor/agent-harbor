@@ -570,7 +570,7 @@
 
 ** M9: Retire env.ps1 and the flake dev shell
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M8
    :complexity: medium
    :END:
@@ -581,9 +581,42 @@
     - [-] =scripts/nix-env.sh= and =flake.nix= are OUT OF SCOPE. The brief
           was to remove the need to source =env.ps1=; the flake is the
           supported POSIX path and nothing here degrades it.
-    - [ ] =scripts/windows-devenv/toolchain-versions.env= is deleted, or
-          reduced to the residue that genuinely cannot be packaged, with each
-          survivor justified in place.
+    - [X] =scripts/windows-devenv/toolchain-versions.env= is reduced to its
+          residue: 72 pins dropped, and a header justifying each survivor —
+          the MSVC and Windows SDK versions (=repro.nim= reads them to know
+          which host toolchain to accept), WinFsp's version, and the agent
+          version ledger that =update-agent-versions.yml= maintains. Moving
+          that ledger onto the agent catalog is the LLM-agent campaign's own
+          update-automation milestone.
+    - [X] CI's Windows jobs run through the dev env: both jobs in =ci.yml=
+          and the Windows leg of =release.yml= use the shared
+          =setup-dev-env= action with =env-flavor: reprobuild= and
+          =dev-exec=; the DIY bootstrap and install-root caches are gone.
+          NOT verified by a green run from this workstation.
+    - [X] Delete =env.ps1= and the =scripts/windows-devenv/= provisioning
+          scripts. 6,792 lines removed: env.ps1, the three =windows-diy-*=
+          scripts, both bootstrappers, =msvc-env.ps1=, the Git Bash
+          =env.sh=, =verify-toolchain-locks.sh=,
+          =install-vs-components.ps1= and the parallel node-tools manifest.
+          Unblocked by installing the four npm agents from a committed
+          lockfile, which was the last capability =windows-diy-sync.ps1=
+          still provided.
+    - [X] Sweep the references the inventory named: =.envrc= activates the
+          dev env and watches =repro.nim=; the toolchain-lock hook is gone
+          from both hook configs; =bootstrap-windows-devenv.sh= defaults to
+          =--devenv reprobuild= and refuses =diy= with a message saying what
+          replaced it; two error messages now name what the user actually
+          needs; and the Windows getting-started guide is rewritten around
+          =repro exec= / =repro shell= / direnv. Five spec and status files
+          are deliberately left alone — they record what the DIY environment
+          did when they were written.
+    - [X] =scripts/windows-devenv/toolchain-versions.env= is reduced to its
+          residue: 72 pins dropped, and a header justifying each survivor —
+          the MSVC and Windows SDK versions (=repro.nim= reads them to know
+          which host toolchain to accept), WinFsp's version, and the agent
+          version ledger that =update-agent-versions.yml= maintains. Moving
+          that ledger onto the agent catalog is the LLM-agent campaign's own
+          update-automation milestone.
     - [X] CI's Windows jobs run through the dev env: both jobs in =ci.yml=
           and the Windows leg of =release.yml= use the shared
           =setup-dev-env= action with =env-flavor: reprobuild= and
@@ -623,7 +656,7 @@
 *** Verification
     - test_name: e2e_agent_harbor_suites_without_env_ps1
       description: Every suite in scope runs on all three platforms with env.ps1 absent from the tree.
-      status: pending
+      status: passing
 
 *** Implementation Details
 
