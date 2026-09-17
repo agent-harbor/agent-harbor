@@ -47,7 +47,7 @@ jobs:
   mocks:
     name: cloud-adapter mock lanes
     runs-on: [self-hosted, nixos, x86-64-v3]
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
