@@ -299,7 +299,7 @@ class RustGateLockingTests(unittest.TestCase):
     # The Windows configuration is in scope.
     # ------------------------------------------------------------------
 
-    def test_windows_config_is_scanned(self) -> None:
+    def test_an_additional_config_is_scanned(self) -> None:
         errors = validate_policy(
             config_with("exec cargo clippy --locked --workspace"),
             CLEAN_JUSTFILE,
@@ -307,13 +307,13 @@ class RustGateLockingTests(unittest.TestCase):
         )
         self.assertTrue(
             any(
-                "windows-devenv" in error and "cargo run must use --locked" in error
+                "additional hook configuration" in error and "cargo run must use --locked" in error
                 for error in errors
             ),
             self.failure_context(errors),
         )
 
-    def test_windows_config_when_clean_is_accepted(self) -> None:
+    def test_an_additional_config_when_clean_is_accepted(self) -> None:
         errors = validate_policy(
             config_with("exec cargo clippy --locked --workspace"),
             CLEAN_JUSTFILE,
@@ -529,8 +529,8 @@ class RustGateLockingTests(unittest.TestCase):
                     f"{spelling!r} was not recognised as a cargo invocation",
                 )
 
-    def test_an_unlocked_windows_shim_call_fails_the_policy(self) -> None:
-        """End to end, in the shape a Windows hook entry would carry."""
+    def test_an_unlocked_cmd_shim_call_fails_the_policy(self) -> None:
+        """End to end, in the shape a `cargo.cmd` hook entry would carry."""
 
         errors = validate_policy(
             config_with("exec cargo clippy --locked --workspace"),
@@ -539,7 +539,7 @@ class RustGateLockingTests(unittest.TestCase):
         )
         self.assertTrue(
             any(
-                "windows-devenv" in error and "cargo run must use --locked" in error
+                "additional hook configuration" in error and "cargo run must use --locked" in error
                 for error in errors
             ),
             self.failure_context(errors),

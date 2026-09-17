@@ -104,7 +104,10 @@ impl PersistentVmGcArtifactRegistry {
         })
     }
 
-    #[cfg(test)]
+    // Only used from the linux+macos-gated tests module below; gate to
+    // match so Windows clippy does not flag it dead. Same reason as
+    // `prepare_starting_point_git_bundles` above.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn new(database: Database, tenant: TenantContext) -> Self {
         Self { database, tenant }
     }
@@ -2113,7 +2116,9 @@ pub fn run_vm_gc_with_format(
     )
 }
 
-#[cfg(test)]
+// Only used from the linux+macos-gated tests module below; gate to match
+// so Windows clippy does not flag it dead.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn run_vm_gc_with_format_and_stale_after(
     orchestrators: &[&dyn VmOrchestrator],
     args: &VmGcArgs,

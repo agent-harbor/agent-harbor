@@ -7,7 +7,7 @@
 # It uses `language: system` hooks that rely on tools being in PATH,
 # allowing it to work on:
 #   - Linux/macOS: Tools provided by the Nix devshell
-#   - Windows: Tools installed via winget/chocolatey/scoop
+#   - Windows: Tools provided by the Reprobuild dev environment
 #
 # Installation:
 #   prek install --install-hooks
@@ -49,14 +49,6 @@ repos:
       # ========================================================================
       # Sanity checks (portable, no Python deps)
       # ========================================================================
-      - id: verify-windows-toolchain-locks
-        name: verify Windows toolchain locks
-        entry: >-
-          bash -lc 'case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) scripts/windows-devenv/verify-toolchain-locks.sh ;;
-          *) exit 0 ;; esac'
-        language: system
-        pass_filenames: false
-
       - id: check-added-large-files
         name: check added large files (>1MB)
         # Python instead of inline bash because prek on Windows funnels the
@@ -66,7 +58,9 @@ repos:
         # hook runs. Python takes argv straight from CreateProcess.
         entry: python3 scripts/hooks/check-added-large-files.py
         language: system
-        # Exclude vendored third-party files and source-controlled lockfiles that exceed the size limit.
+        # Retain vendor and exact root lockfile exclusions. The pinned Yarn
+        # executable is checked by path, size and digest in the shared hook;
+        # excluding its directory would also admit unreviewed executable bytes.
         exclude: (^third_party/detours-rs/|^yarn\.lock$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
@@ -128,7 +122,7 @@ repos:
         # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-refresher
@@ -149,7 +143,7 @@ repos:
         # `scripts/hook_test_env.py` holds the shared `GIT_*` scrub these
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|scripts/windows-devenv/pre-commit-config\.yaml)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/refresh-cargo-locks\.py|scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh)$
         pass_filenames: false
 
       - id: verify-rust-gates-locked
@@ -165,7 +159,7 @@ repos:
           bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/windows-devenv/pre-commit-config\.yaml)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
         pass_filenames: false
 
       - id: verify-drift-watcher-is-passive
@@ -220,6 +214,14 @@ repos:
             # Skip --all-features on macOS without macFUSE to avoid building FUSE dependencies
             FEATURES=""
           fi
+          # A lint pass is one-shot: it reads the crate graph, reports, and
+          # exits. Incremental compilation caches the intermediate state of
+          # that read for a next time this hook never has, and on this
+          # workspace `target/debug/incremental` reached 76 GB doing it --
+          # which filled the disk and turned clippy and cspell into
+          # `os error 112: there is not enough space` rather than into
+          # anything about the code. Turning it off costs a lint run nothing.
+          export CARGO_INCREMENTAL=0
           # The committed lock is cross-platform. Never let a host-specific
           # Clippy run normalize target-only dependency edges in place.
           exec cargo clippy --locked --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
@@ -283,12 +285,21 @@ repos:
       # ========================================================================
       - id: lint-specs
         name: Lint Markdown specs
-        # This hook calls markdownlint-cli2 directly with pass_filenames=true,
-        # so it only processes modified .md files (incremental linting for fast pre-commits).
-        # The --no-globs flag disables the .markdownlint-cli2.yaml config's "specs/**/*.md" glob,
-        # ensuring only the specific files passed by prek are linted.
-        # The justfile's lint-specs target calls prek with --all-files for comprehensive checks.
-        entry: markdownlint-cli2 --no-globs
+        # This hook processes only the .md files prek passes (incremental
+        # linting for fast pre-commits). The --no-globs flag disables the
+        # .markdownlint-cli2.yaml config's "specs/**/*.md" glob, so only
+        # those files are linted; the justfile's lint-specs target calls prek
+        # with --all-files for comprehensive checks.
+        #
+        # Through run-node-tool.py for the same two reasons markdownlint-fix
+        # is: it bypasses the `.cmd` shim that dies on `(` in paths, and it
+        # drops symlinks. The second one is why this hook failed on Windows
+        # and its --fix sibling did not. This repository has 23 symlinked
+        # documents, and a checkout with core.symlinks=false materialises each
+        # one as a one-line text file holding its target path — on which
+        # markdownlint reports `1:38 MD047/single-trailing-newline`, a
+        # complaint about a file that does not exist as written anywhere.
+        entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --no-globs --
         language: system
         files: \.md$
         exclude: ^third_party/

@@ -46,6 +46,20 @@ $proc = Start-Process -FilePath $AhBin `
   -RedirectStandardError (Join-Path $testHome "err.log")
 
 function Stop-Webui {
+  try {
+    $pidPath = Join-Path $testHome "server.pid"
+    if (Test-Path $pidPath) {
+      $json = Get-Content $pidPath -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+      if ($json -and $json.pid) { Stop-Process -Id ([int]$json.pid) -Force -ErrorAction SilentlyContinue }
+    }
+  } catch {}
+  try {
+    $legacyPidPath = Join-Path $testHome "daemon.pid"
+    if (Test-Path $legacyPidPath) {
+      $json = Get-Content $legacyPidPath -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+      if ($json -and $json.pid) { Stop-Process -Id ([int]$json.pid) -Force -ErrorAction SilentlyContinue }
+    }
+  } catch {}
   try { if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
   try { Remove-Item -Recurse -Force $testHome -ErrorAction SilentlyContinue } catch {}
 }

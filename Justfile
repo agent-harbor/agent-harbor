@@ -17,7 +17,14 @@ root-dir := justfile_directory()
 nix := "nix --extra-experimental-features 'nix-command flakes'"
 
 set shell := ["./scripts/nix-env.sh", "-c"]
-set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./env.ps1"]
+# Windows recipes run inside the Reprobuild dev environment, which provisions
+# the toolchain from `repro.nim` rather than from a hand-maintained install
+# root. `repro exec` activates it and hands the recipe to bash, matching what
+# `scripts/nix-env.sh` does for the POSIX shells above, so a recipe body is
+# the same shell language on every platform.
+#
+# This replaced `./env.ps1`. See specs/Public/Reprobuild-Dev-Environment.milestones.org.
+set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
@@ -25,7 +32,11 @@ REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 # tree) via CARGO_TARGET_DIR; fall back to the in-tree `target` when unset.
 target_dir := env('CARGO_TARGET_DIR', 'target')
 PRECOMMIT_CMD := "prek"
-PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
+# One hook configuration, every platform. The Windows-specific reduced config
+# existed because the DIY toolchain could not run most of the gate there; the
+# Reprobuild dev environment provisions the same tools on all three, and the
+# full gate now passes on Windows.
+PRECOMMIT_CONFIG := ""
 
 # Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
 # The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
@@ -1527,7 +1538,7 @@ voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-sam
 # The nextest `-E` filterset uses `(` and `/` which a shell parses as syntax if
 # the argument is ever re-evaluated as a script. The previous form wrapped the
 # command in `bash -c '... -E "test(...)" ...'`; the inner double quotes were
-# stripped by the windows-shell -> env.ps1 -> `bash -lc` -> run-test-suite.sh
+# stripped by the windows-shell -> `repro exec -- bash` -> run-test-suite.sh
 # -> `bash -c` layering, leaving a bare `test(...)` that bash rejected with
 # "syntax error near unexpected token `('". The fix: drop the `bash -c` wrapper
 # entirely and pass the command to run-test-suite.sh as plain argv via `env`
@@ -6469,7 +6480,7 @@ build-cli-linux-arm64:
 # `ah.exe` is built with `--features voice` (ah-cli `voice` = local-whisper +
 # cloud-whisper + neural-vad-onnx) so the shipped CLI has offline + cloud STT
 # and VAD compiled in. whisper.cpp (via whisper-rs) is built from source by the
-# DIY env's LLVM 21 (libclang) + the VS-bundled CMake exposed by msvc-env.ps1.
+# the dev env's LLVM 21 (libclang) + the MSVC toolchain repro.nim locates.
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:

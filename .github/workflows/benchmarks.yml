@@ -94,6 +94,8 @@ jobs:
       - name: Store benchmark results
         # Only track on main where gh-pages branch exists for benchmark storage
         if: github.ref == 'refs/heads/dev'
+        env:
+          PREK_ALLOW_NO_CONFIG: '1'
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Agent Harbor Performance'

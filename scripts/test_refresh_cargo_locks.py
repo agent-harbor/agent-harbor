@@ -58,10 +58,11 @@ CARGO = os.environ.get("CARGO") or shutil.which("cargo")
 if CARGO is None:
     raise RuntimeError("cargo is required to verify the Cargo lockfile refresher")
 
-HOOK_CONFIGS = (
-    ROOT / ".pre-commit-config.yaml",
-    ROOT / "scripts" / "windows-devenv" / "pre-commit-config.yaml",
-)
+# One configuration, every platform. Windows used to run a reduced hook file
+# of its own; the Reprobuild dev environment provisions the same tools on all
+# three, so there is no second file to keep in step. The loops below still
+# iterate, so a second configuration can be added back here alone.
+HOOK_CONFIGS = (ROOT / ".pre-commit-config.yaml",)
 # `scripts/hooks/check-cargo-lock.py` is in this list because the refresher
 # imports DEFAULT_WORKSPACES from it: editing the workspace list there changes
 # what `refresh-cargo-locks.py` regenerates without touching the refresher at
@@ -73,8 +74,7 @@ REFRESHER_FILES_PATTERN = (
     r"^(?:\.pre-commit-config\.yaml|Justfile|scripts/hook_test_env\.py|"
     r"scripts/hooks/check-cargo-lock\.py|"
     r"scripts/refresh-cargo-locks\.py|"
-    r"scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh|"
-    r"scripts/windows-devenv/pre-commit-config\.yaml)$"
+    r"scripts/test_refresh_cargo_locks\.py|scripts/bump-version\.sh)$"
 )
 
 INITIAL_VERSION = "0.4.0"
@@ -817,7 +817,7 @@ class ThisRepositoryTests(LoggedRefresherTestCase):
             self.detail("the refresh-cargo-locks recipe no longer runs the refresher"),
         )
 
-    def test_both_hook_configs_verify_the_refresher(self) -> None:
+    def test_the_hook_config_verifies_the_refresher(self) -> None:
         expected = {
             "entry": "python3 -m unittest scripts.test_refresh_cargo_locks",
             "language": "system",
@@ -856,7 +856,6 @@ class ThisRepositoryTests(LoggedRefresherTestCase):
             # The shared `GIT_*` scrub this suite's fixture depends on.
             "scripts/hook_test_env.py",
             ".pre-commit-config.yaml",
-            "scripts/windows-devenv/pre-commit-config.yaml",
         ):
             self.assertIsNotNone(
                 pattern.search(candidate),

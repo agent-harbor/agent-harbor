@@ -23,7 +23,7 @@ set -euo pipefail
 AH_MOCK_BIN="${AH_MOCK_BIN:?AH_MOCK_BIN must point to the ah binary}"
 MOCK_HOST="${MOCK_HOST:-127.0.0.1}"
 SC15_SCENARIO_NAME="${SC15_SCENARIO_NAME:-?}"
-LAUNCH_TIMEOUT="${MOCK_LAUNCH_TIMEOUT:-45}"
+LAUNCH_TIMEOUT="${MOCK_LAUNCH_TIMEOUT:-15}"
 
 scenario_log() {
   printf '[mock:%s] %s\n' "$SC15_SCENARIO_NAME" "$*" >&2
@@ -43,6 +43,7 @@ PTYRUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ptyrun.py"
 # per-cloud env vars before invoking.
 scenario_launch() {
   local orch="$1"
+  local logfile="${MOCK_WORKDIR:-/tmp}/ah-$orch.log"
   if [ -n "${MOCK_DEBUG:-}" ]; then
     timeout "$LAUNCH_TIMEOUT" "$PTY_PYTHON" "$PTYRUN" \
       "$AH_MOCK_BIN" codex --sandbox-type vm --vm-orchestrator "$orch" \
@@ -50,7 +51,7 @@ scenario_launch() {
   else
     timeout "$LAUNCH_TIMEOUT" "$PTY_PYTHON" "$PTYRUN" \
       "$AH_MOCK_BIN" codex --sandbox-type vm --vm-orchestrator "$orch" \
-      "say hello and exit" --output-format json >/dev/null 2>&1 || true
+      "say hello and exit" --output-format json >"$logfile" 2>&1 || true
   fi
 }
 
@@ -65,6 +66,12 @@ scenario_assert_moto_instance_created() {
     --data 'Action=DescribeInstances&Version=2016-11-15')"
   if ! echo "$resp" | grep -qE '<instanceId>i-'; then
     scenario_log "FAIL — Moto has no instances; RunInstances wire-shape not received"
+    local logfile="${MOCK_WORKDIR:-/tmp}/ah-aws-ec2.log"
+    if [ -f "$logfile" ]; then
+      scenario_log "--- ah output ($logfile) ---"
+      tail -n 30 "$logfile" >&2 || true
+      scenario_log "----------------------------"
+    fi
     exit 1
   fi
   scenario_log "ok: Moto recorded a created instance (RunInstances wire-shape received)"
@@ -107,6 +114,15 @@ scenario_assert_wiremock_captured() {
     '.requests[] | select(.request.method == $m and (.request.url | contains($p)))' \
     >/dev/null 2>&1; then
     scenario_log "FAIL — wiremock :$port captured no $method request to *$path_substr*"
+    local logfile="${MOCK_WORKDIR:-/tmp}/ah-$SC15_SCENARIO_NAME.log"
+    if [ -f "$logfile" ]; then
+      scenario_log "--- ah output ($logfile) ---"
+      tail -n 30 "$logfile" >&2 || true
+      scenario_log "----------------------------"
+    fi
+    scenario_log "--- wiremock requests ($port) ---"
+    echo "$reqs" >&2
+    scenario_log "--------------------------------"
     exit 1
   fi
   scenario_log "ok: wiremock :$port captured $method *$path_substr* (create wire-shape received)"

@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "85c20fd7248045480fc9f40b9ac4efe7a321459a"
-PLATFORM_NAR = "sha256-iseLb6YEb6jzIH0pBaRfaDeC534hI9HSMWwG54qnaXE="
-PLATFORM_LAST_MODIFIED = 1789589130
+PLATFORM_REV = "42e3da588de1aba9735c5e8974f438a5951d9044"
+PLATFORM_NAR = "sha256-VHcCy/fu9V87M/C5rlPVMJalLc0/u24qgejcvJSSp5A="
+PLATFORM_LAST_MODIFIED = 1789650200
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
@@ -3628,7 +3628,7 @@ def assert_reviewer_platform_bypass_runtime() -> int:
             ("reviewed-head-stable", OVERRIDE_SHIM, 0,
              PLATFORM_REV),
             ("second-moving-head", mutant_paths["second-moving-override-after-NAR"],
-             94, "78b084a7a85c651dc0c85d5496bab895e844c7c1"),
+              94, "78b084a7a85c651dc0c85d5496bab895e844c7c1"),
         ):
             result, calls = invoke(
                 source_path,

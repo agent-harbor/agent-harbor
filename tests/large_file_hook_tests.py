@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Run both configured hook entries against isolated, real filesystem fixtures.
+"""Run the unified hook entry against isolated, real filesystem fixtures.
 
 Each case retains its complete subprocess output in its own unique log. No
 global Git configuration, repository artifact or user file is modified.
@@ -33,10 +33,7 @@ from scripts.hook_test_env import scrubbed_git_env  # noqa: E402
 HOOK = Path("scripts/hooks/check-added-large-files.py")
 YARN = Path(".yarn/releases/yarn-4.13.0.cjs")
 LIMIT = 1048576
-CONFIGURATIONS = (
-    ROOT / ".pre-commit-config.yaml",
-    ROOT / "scripts/windows-devenv/pre-commit-config.yaml",
-)
+CONFIGURATIONS = (ROOT / ".pre-commit-config.yaml",)
 
 
 def hook_commands() -> list[list[str]]:
@@ -64,6 +61,9 @@ def hook_commands() -> list[list[str]]:
         commands.append([sys.executable, command[1]])
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     justfile = (ROOT / "Justfile").read_text(encoding="utf-8")
+    assert not (ROOT / "scripts/windows-devenv/pre-commit-config.yaml").exists()
+    assert re.findall(r'(?m)^PRECOMMIT_CONFIG := (.+)$', justfile) == ['""']
+    assert 'set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]' in justfile
     assert "        run: just test-large-file-hook\n" in workflow
     assert (
         'test-large-file-hook:\n    @python3 "{{root-dir}}/tests/large_file_hook_tests.py"'
@@ -164,11 +164,18 @@ def test_large_file_hook_mixed_arguments_do_not_hide_failure(parent: Path) -> No
 def test_large_file_hook_root_lockfile_exclusion(parent: Path) -> None:
     """Exercise real hook selection, including exact-path exclusion boundaries."""
     root = fixture(parent)
-    paths = ("yarn.lock", "nested/yarn.lock", "yarn.lock.backup")
-    for relative in paths:
+    ordinary_paths = ("yarn.lock", "nested/yarn.lock", "yarn.lock.backup")
+    for relative in ordinary_paths:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x" * (LIMIT + 1))
+    # Real prek selection must reach the content-bound Yarn check, not just
+    # the helper invocation tested above. Preserve its approved size while
+    # changing one byte, so a filename-only exemption is also rejected.
+    yarn_bytes = bytearray((root / YARN).read_bytes())
+    yarn_bytes[-1] ^= 1
+    (root / YARN).write_bytes(yarn_bytes)
+    paths = (*ordinary_paths, YARN.as_posix())
 
     # Never poison subprocesses with pointers to the developer's actual Git
     # state. A separate disposable repository makes a missing scrub observable
@@ -230,7 +237,7 @@ def test_large_file_hook_root_lockfile_exclusion(parent: Path) -> None:
             exempt = relative == "yarn.lock"
             assert result.returncode == (0 if exempt else 1), result
             output = result.stdout + result.stderr
-            diagnostic = f"File too large: {relative} ({LIMIT + 1} bytes)"
+            diagnostic = f"File too large: {relative} ({(root / relative).stat().st_size} bytes)"
             if exempt:
                 assert "Skipped" in output, output
                 assert "File too large:" not in output, output
@@ -278,7 +285,7 @@ def main() -> int:
             )
     if failures:
         return 1
-    print(f"ok: {len(cases)} real large-file hook cases passed for both registered entries")
+    print(f"ok: {len(cases)} real large-file hook cases passed for the unified entry")
     return 0
 
 
