@@ -290,32 +290,35 @@
     *Symbol resolution: 26 of 30 resolved, and the four that did not are the
     negative controls.* The three spellings M0.c names all exist:
 
-    | Symbol                                             | Result   | Address     |
-    |----------------------------------------------------+----------+-------------|
-    | =SLSCreateLoginSession=                            | RESOLVED | 0x18a6ffcc0 |
-    | =CGSCreateLoginSession=                            | RESOLVED | 0x18a6ffcc0 |
-    | =SLSCreateLoginSessionWithDataAndVisibility=       | RESOLVED | 0x18a6ffd2c |
-    | =CGSCreateLoginSessionWithDataAndVisibility=       | RESOLVED | 0x18a6ffd2c |
-    | =SLSCreateSession=                                 | RESOLVED | 0x18a6ffa28 |
-    | =SLSCreateSessionWithDataAndOptions=               | RESOLVED | 0x18a6ffab0 |
-    | =SLSCreateSessionWithDataAndVisibility=            | RESOLVED | 0x18a6ffbc8 |
-    | =SLSSessionCreateLoginSessionID=                   | RESOLVED | 0x18a6fe2a4 |
-    | =SLSSessionCreateSessionIDWithOptions=             | RESOLVED | 0x18a6fe298 |
-    | =SLSessionOwnerCreateNewSessionWithAuditSessionID= | RESOLVED | 0x18a6fdd50 |
-    | =SLSReleaseSession= / =CGSReleaseSession=          | RESOLVED | 0x18a6ffdf8 |
-    | =SLSSessionReleaseSessionID=                       | RESOLVED | 0x18a6fe2bc |
-    | =SLSSessionSwitchToSessionID=                      | RESOLVED | 0x18a6fe2c0 |
-    | =SLSSessionSwitchToAuditSessionID=                 | RESOLVED | 0x18a6fe428 |
-    | =SLSSwitchConsoleToSession=                        | RESOLVED | 0x18a6ffe14 |
-    | =SLSFindSessionAuditSessionID=                     | RESOLVED | 0x18a6fe110 |
-    | =SLSGetSessionUID=                                 | RESOLVED | 0x18a70067c |
-    | =SLSCopySessionList= / =CGSCopySessionList=        | RESOLVED | 0x18a6ffe50 |
-    | =SLSCopyCurrentSessionDictionary=                  | RESOLVED | 0x18a6ffe4c |
-    | =SLSSessionCopyAllSessionProperties=               | RESOLVED | 0x18a6fe644 |
-    | =SLSSetSessionVisibility=                          | MISSING  | —           |
-    | =CGSSetSessionVisibility=                          | MISSING  | —           |
-    | =SLSSessionSwitchToSession=                        | MISSING  | —           |
-    | =SLSGetCurrentSession=                             | MISSING  | —           |
+    | Symbol                                               | Result   | Address     |
+    |------------------------------------------------------+----------+-------------|
+    | =SLSCreateLoginSession=                              | RESOLVED | 0x18a6ffcc0 |
+    | =CGSCreateLoginSession=                              | RESOLVED | 0x18a6ffcc0 |
+    | =SLSCreateLoginSessionWithDataAndVisibility=         | RESOLVED | 0x18a6ffd2c |
+    | =CGSCreateLoginSessionWithDataAndVisibility=         | RESOLVED | 0x18a6ffd2c |
+    | =SLSCreateSession=                                   | RESOLVED | 0x18a6ffa28 |
+    | =SLSCreateSessionWithDataAndOptions=                 | RESOLVED | 0x18a6ffab0 |
+    | =SLSCreateSessionWithDataAndVisibility=              | RESOLVED | 0x18a6ffbc8 |
+    | =SLSSessionCreateLoginSessionID=                     | RESOLVED | 0x18a6fe2a4 |
+    | =SLSSessionCreateSessionIDWithOptions=               | RESOLVED | 0x18a6fe298 |
+    | =SLSessionOwnerCreateNewSessionWithAuditSessionID=   | RESOLVED | 0x18a6fdd50 |
+    | =SLSReleaseSession= / =CGSReleaseSession=            | RESOLVED | 0x18a6ffdf8 |
+    | =SLSSessionReleaseSessionID=                         | RESOLVED | 0x18a6fe2bc |
+    | =SLSSessionSwitchToSessionID=                        | RESOLVED | 0x18a6fe2c0 |
+    | =SLSSessionSwitchToAuditSessionID=                   | RESOLVED | 0x18a6fe428 |
+    | =SLSSwitchConsoleToSession=                          | RESOLVED | 0x18a6ffe14 |
+    | =SLSFindSessionAuditSessionID=                       | RESOLVED | 0x18a6fe110 |
+    | =SLSGetSessionUID=                                   | RESOLVED | 0x18a70067c |
+    | =SLSCopySessionList= / =CGSCopySessionList=          | RESOLVED | 0x18a6ffe50 |
+    | =SLSCopyCurrentSessionDictionary= / =CGS…=           | RESOLVED | 0x18a6ffe4c |
+    | =SLSSessionCopyAllSessionProperties=                 | RESOLVED | 0x18a6fe644 |
+    | =SLSSessionCopyCurrentSessionProperties=             | RESOLVED | 0x18a6fe640 |
+    | =SLSMainConnectionID=                                | RESOLVED | 0x18a79919c |
+    | =SLSessionOwnerCreateBySettingLoginwindowConnection= | RESOLVED | 0x18a7997bc |
+    | =SLSSetSessionVisibility=                            | MISSING  | —           |
+    | =CGSSetSessionVisibility=                            | MISSING  | —           |
+    | =SLSSessionSwitchToSession=                          | MISSING  | —           |
+    | =SLSGetCurrentSession=                               | MISSING  | —           |
 
     The four MISSING rows are deliberate negative controls, not gaps in the API:
     plausible-looking names that do not exist. They are what distinguishes a real
