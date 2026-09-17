@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M1 — widen from one crate to the full `just test-rust` selector. Then M6: the agent catalog exists and holds one worked vendor realization, so the next step there is the from-source tier for the five source-available agents. M8 has gained a structural deliverable that gates the campaign's cache goal: tool realizations are fetched from upstream by URL+digest and never consult the shared binary cache.
+  :next_steps: Every PATH row and environment variable env.ps1 provides is now replicated or explicitly superseded — 41 tools resolve in an activated shell with none missing. What remains is M8's structural blocker (tool realizations are fetched by URL+digest and never consult the shared binary cache, so nothing this campaign provisions is cache-substitutable) and M9 (retiring env.ps1 itself, which is safe only once CI runs the suites through the dev env).
   :last_updated: 2026-09-16
   :current_milestone: M1
-  :executive_summary: M0 done; M1 proves out — 702 ah-core tests pass and ah-cli builds under the dev env with env.ps1 never sourced. Cache substitution for provisioned tools is an open engine gap.
+  :executive_summary: DIY parity reached — 41 tools from the store, none missing, 702 ah-core tests green with env.ps1 never sourced. Cache substitution for provisioned tools remains the open engine gap.
   :END:
 
 * Introduction
@@ -94,7 +94,7 @@
    |  5 | =repo node_modules/.bin= | hoisted yarn workspace binaries | [X] |
    |  6 | =cargoBin= | rust toolchain + just, nextest, cargo-sort, taplo, nixpkgs-fmt-rnix | [X] rust floor, just, nextest, cargo-sort, taplo |
    |  7 | =nodeDir= | node, yarn | [X] node + vendored yarn |
-   |  8 | =python-tools/.venv/Scripts= | project python venv | [ ] |
+   |  8 | =python-tools/.venv/Scripts= | project python venv | [X] hash-locked via uv, `repro run setup-python-tools` |
    |  9 | =pythonBin= | CPython | [X] python3 3.12.10 |
    | 10 | =uvBin= | uv | [X] uv 0.9.28 |
    | 11 | =llvmBin= | LLVM/clang | [X] clang/LLVM 21.1.7 |
@@ -102,13 +102,13 @@
    | 13 | =prekDir= | prek | [X] |
    | 14 | =neovimBin= | neovim | [X] |
    | 15 | =wtBin= | Windows Terminal | [X] |
-   | 16 | =tmuxBinDir= | tmux + libevent + ncurses | [ ] |
+   | 16 | =tmuxBinDir= | tmux + libevent + ncurses | [X] three MSYS2 packages; engine gained .tar.zst |
    | 17 | =wixBinDir= | WiX candle/light | [X] |
    | 18 | =piperBinDir= | piper TTS | [X] |
    | 19 | =mailpitBinDir= | mailpit | [X] |
    | 20 | =ergoBinDir= | ergo IRC | [X] |
    | 21 | =postgresqlBinDir= | PostgreSQL | [X] |
-   | 22 | =dendriteBinDir= | dendrite Matrix | [ ] |
+   | 22 | =dendriteBinDir= | dendrite Matrix | [X] built from Go source, `repro run setup-dendrite` |
    | 23 | =winfspBinDir= | WinFsp | [X] located (kernel driver; cannot be a store prefix) |
 
    Plus the MSVC/SDK bin dir, which =Ensure-MsvcSdkEnvironment= prepends
@@ -122,7 +122,7 @@
    | =CC= / =CXX= | [X] |
    | =RUSTUP_HOME= / =CARGO_HOME= | [-] superseded — see repro.nim; cargo's default is already shared and correct |
    | =PLAYWRIGHT_BROWSERS_PATH= | [X] |
-   | =AH_INSTALLED_{CODEX,CLAUDE_CODE,GOOSE,OPENCODE,GEMINI,QWEN,COPILOT}_VERSIONS= | [ ] |
+   | =AH_INSTALLED_{CODEX,CLAUDE_CODE,GOOSE,OPENCODE,GEMINI,QWEN,COPILOT}_VERSIONS= | [-] superseded — the Justfile's `agent-matrix-env` comment states the interactive dev shell intentionally does NOT export these; CI populates them on demand. Matching the flake is correct, not missing. |
    | =WINDOWS_DIY_INSTALL_ROOT= | [-] out of scope — names the DIY root this campaign removes |
 
 ** Agent shims

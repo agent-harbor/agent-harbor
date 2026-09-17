@@ -100,6 +100,9 @@ import repro_dsl_stdlib/packages/piper
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
 import repro_dsl_stdlib/packages/wix
+import repro_dsl_stdlib/packages/tmux
+import repro_dsl_stdlib/packages/msys2_libevent
+import repro_dsl_stdlib/packages/msys2_ncurses
 
 # The coding-agent interfaces and their realizations live in a separate
 # federated catalog, `reprobuild-llm-agent-packages`, checked out as a
@@ -217,6 +220,14 @@ package agentHarbor:
     ## byte-identical artifact it would otherwise download at build time.
     "wix"
 
+    ## tmux, and the two MSYS2 runtime packages it links. Windows has no
+    ## native tmux, so all three come from MSYS2 and all three have to be on
+    ## PATH for the ah-mux tmux backend's suite to exercise a real
+    ## multiplexer instead of skipping.
+    "tmux >=3.6"
+    "msys2-libevent"
+    "msys2-ncurses"
+
     ## The coding agents this project drives. env.ps1 hard-fails when any of
     ## its shims is missing, because the acp-client-runs-scenario and
     ## launcher-commands suites exec them by name.
@@ -330,6 +341,62 @@ package agentHarbor:
       "--require-hashes -r scripts/windows-devenv/python-tools/requirements.lock",
       description =
         "Materialize the hash-locked Python tool environment (one-time)")
+
+    ## ---------------------------------------------------------------
+    ## Dendrite — the Matrix-channel test fixture.
+    ## ---------------------------------------------------------------
+    ##
+    ## element-hq publishes no Windows release binaries, so there is no
+    ## artifact to pin and dendrite has to be BUILT. Three programs, all of
+    ## which ``crates/ah-rest-server/tests/matrix_fixtures/mod.rs`` calls:
+    ## the server, ``generate-keys`` and ``generate-config``. If any is
+    ## absent the matrix_m* tests panic rather than skip.
+    ##
+    ## Built by a task for the same reason the Python tools are: it is a
+    ## one-time, network-touching step whose result is reused, and a dev env
+    ## must not do that at every shell. The environment this replaces builds
+    ## it the same way, from ``windows-diy-sync.ps1``.
+    ##
+    ## CGO is required — dendrite vendors a sqlite driver that pulls in
+    ## ``runtime/cgo`` — and the compiler has to be the MinGW gcc this
+    ## environment provisions rather than MSVC. Go's cgo driver passes
+    ## gcc-style flags, and ``cl.exe`` rejects ``-Werror`` with
+    ## ``Command line error D8021``, aborting before the link. CC is set to
+    ## the MSVC driver further down for the Rust side, so the task pins its
+    ## own CC rather than inheriting it.
+    let dendriteBin = projectRoot / ".repro" / "dendrite" / "bin"
+    if dirExists(dendriteBin):
+      prependPath "PATH", dendriteBin
+    else:
+      diagnostic(
+        "dendrite is not built, so the Matrix-channel fixtures will fail " &
+        "rather than skip. Run `repro run setup-dendrite` once. Upstream " &
+        "publishes no Windows binaries, which is why this is a build and " &
+        "not a pinned package.",
+        dedsInfo)
+
+    ## One spelling for every platform. Dev-env tasks run under bash, which
+    ## is what makes a single POSIX form correct here rather than a
+    ## per-shell pair.
+    ##
+    ## CC is pinned to gcc for this command alone. The Rust side needs CC to
+    ## be the MSVC driver, and go's cgo passes gcc-style flags that cl.exe
+    ## rejects (``Command line error D8021: invalid numeric argument``),
+    ## aborting before the link - so the two cannot share one value and the
+    ## task overrides it rather than inheriting.
+    const DendriteVersion = "0.15.2"
+    const DendriteCmds = [
+      "github.com/element-hq/dendrite/cmd/dendrite",
+      "github.com/element-hq/dendrite/cmd/generate-keys",
+      "github.com/element-hq/dendrite/cmd/generate-config"]
+    var dendriteModules = ""
+    for cmdPath in DendriteCmds:
+      dendriteModules.add(" " & cmdPath & "@v" & DendriteVersion)
+    task("setup-dendrite",
+      "CC=gcc GOBIN=$PWD/.repro/dendrite/bin " &
+      "go install -buildvcs=false" & dendriteModules,
+      description =
+        "Build the dendrite Matrix-channel test fixture (one-time)")
 
     ## ---------------------------------------------------------------
     ## WinFsp — located, for the same reason MSVC is.
