@@ -128,7 +128,7 @@ pub struct ExtraInfoData {
     pub version: String,
     /// One-line description.
     pub description: String,
-    /// Whether the Extra is security-critical (grants secret/MCP/plugin access).
+    /// Warning that the Extra requests security-sensitive access, not a grant.
     pub privileged: bool,
     /// The blake3 content address over the manifest + payload.
     pub content_address: String,
@@ -142,6 +142,12 @@ pub struct ExtraInfoData {
     pub credentials: Vec<CredentialAudit>,
     /// Plugin names.
     pub plugins: Vec<String>,
+    /// UI plugin directories, distinct from agent-native and Active Proxy parts.
+    pub ui_plugins: Vec<String>,
+    /// Captured typed Active Proxy requests; never reopened by consumers.
+    pub active_proxy_plugins: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Derived session classification, not correction enablement.
+    pub affects_sessions: bool,
 }
 
 impl ExtraInfoData {
@@ -178,6 +184,9 @@ impl ExtraInfoData {
                 })
                 .collect(),
             plugins: manifest.plugins.iter().map(|p| p.name.clone()).collect(),
+            ui_plugins: manifest.ui_plugins.iter().map(|p| p.path.clone()).collect(),
+            active_proxy_plugins: extra.active_proxy_inspection().to_vec(),
+            affects_sessions: manifest.affects_sessions(),
         }
     }
 }
@@ -406,9 +415,25 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
             extra.manifest.name
         );
     }
+    validate_host_compatibility(&extra)?;
     let dst = extras_store_root().join(name);
     materialize_into_store(from, &dst)?;
     Ok(extra)
+}
+
+/// Installation is host-specific, unlike structural Marketplace inspection.
+/// This preflight occurs before store/config mutation; it does not implement
+/// atomic installation, approve requests, or assert runtime availability.
+fn validate_host_compatibility(extra: &Extra) -> Result<()> {
+    for part in extra.active_proxy_inspection() {
+        if !crate::active_proxy::host_compatible(&part.manifest) {
+            bail!(
+                "Active Proxy part '{}' is incompatible with this host/platform/protocol",
+                part.id
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Record the D3 publisher-provenance sidecar (`.provenance.toml`) for a
@@ -426,8 +451,8 @@ fn record_provenance(name: &str, provenance: &ExtraProvenance) -> Result<()> {
 fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<String> {
     if scope.is_untrusted() && privileged {
         Some(format!(
-            "Extra '{name}' is privileged (grants secret/MCP/plugin access) and is being added at \
-             the untrusted '{}' scope. The monotonic policy floor may CLAMP this grant at launch \
+            "Extra '{name}' is privileged (requests security-sensitive access; not authority) and is being added at \
+             the untrusted '{}' scope. The monotonic policy floor may CLAMP this request at launch \
              unless a trusted (user/system) scope already permits it. See `ah config \
              --explain-security`.",
             scope.as_str()
@@ -531,9 +556,13 @@ pub fn add_extra(
         (extra.is_privileged(), trust_warning)
     } else {
         let privileged = match store_dir_for(name) {
-            Some(dir) => load_extra(&dir)
-                .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?
-                .is_privileged(),
+            Some(dir) => {
+                let extra = load_extra(&dir).with_context(|| {
+                    format!("failed to load Extra '{name}' from {}", dir.display())
+                })?;
+                validate_host_compatibility(&extra)?;
+                extra.is_privileged()
+            }
             None => bail!(
                 "Extra '{name}' is not installed in the local store; pass `--from <path>` to add \
                  it from a local source, or `ah extras install {name}` (Marketplace — EX6)"

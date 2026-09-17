@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.4.0"
+    "version": "0.5.0"
   },
   "servers": [
     {
@@ -39,6 +39,190 @@
             "description": "Executable to launch (e.g., `opencode` or `/usr/bin/goose`)"
           }
         }
+      },
+      "ActiveProxyAvailability": {
+        "description": "No enabled/approved variant exists while the host/approval runtime is absent.",
+        "enum": [
+          "grant-blocked-runtime-unavailable"
+        ],
+        "type": "string"
+      },
+      "ActiveProxyInspection": {
+        "additionalProperties": false,
+        "description": "Captured audit projection, shared by CLI, HTTP and catalog. This is a request\ndisplay, not authenticated signing evidence or a grant/launch plan.",
+        "properties": {
+          "host_compatible": {
+            "description": "Informational host tuple check; catalog structure may be valid elsewhere.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Stable part identifier.",
+            "type": "string"
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/ActiveProxyManifest",
+            "description": "Typed metadata parsed from held captured bytes."
+          },
+          "manifest_path": {
+            "description": "Package-relative nested manifest path.",
+            "type": "string"
+          },
+          "requests": {
+            "description": "Explicit requests including derived item, role, read/write and code atoms.",
+            "items": {
+              "$ref": "#/components/schemas/CapabilityRequest"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ActiveProxyAvailability",
+            "description": "All parts remain inert until approval and the dedicated runtime exist."
+          }
+        },
+        "required": [
+          "id",
+          "manifest_path",
+          "manifest",
+          "requests",
+          "host_compatible",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ActiveProxyManifest": {
+        "additionalProperties": false,
+        "description": "Version 1 dedicated Active Proxy manifest. Fields are closed and security\nmaxima are explicit; v1 has no configurable security fields or interpolation.",
+        "properties": {
+          "capabilities": {
+            "description": "Explicit broker requests, validated by the shared capability registry.",
+            "items": {
+              "$ref": "#/components/schemas/CapabilityRequest"
+            },
+            "type": "array"
+          },
+          "concurrency": {
+            "$ref": "#/components/schemas/Concurrency",
+            "description": "Process concurrency contract."
+          },
+          "entrypoints": {
+            "description": "Immutable executable launch identities.",
+            "items": {
+              "$ref": "#/components/schemas/Entrypoint"
+            },
+            "type": "array"
+          },
+          "item_kinds": {
+            "description": "Complete logical kinds that may be delivered to this plugin.",
+            "items": {
+              "$ref": "#/components/schemas/ItemKind"
+            },
+            "type": "array"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ActiveProxyResourceLimits",
+            "description": "Requested resource ceilings."
+          },
+          "minimum_host_version": {
+            "description": "Minimum Agent Harbor host SemVer.",
+            "type": "string"
+          },
+          "platforms": {
+            "description": "Exact supported targets, matching entrypoints one-to-one.",
+            "items": {
+              "$ref": "#/components/schemas/Platform"
+            },
+            "type": "array"
+          },
+          "protocol_range": {
+            "description": "Dedicated Active Proxy protocol SemVer range, not the UI protocol.",
+            "type": "string"
+          },
+          "resources": {
+            "description": "Referenced data files, each covered by the whole-artifact hash.",
+            "items": {
+              "$ref": "#/components/schemas/Resource"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "Ordered declaration is not execution order; session policy orders mutators.",
+            "items": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "description": "Exactly 1; unknown schema versions fail closed.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "protocol_range",
+          "minimum_host_version",
+          "platforms",
+          "entrypoints",
+          "resources",
+          "item_kinds",
+          "rules",
+          "capabilities",
+          "concurrency",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "ActiveProxyResourceLimits": {
+        "additionalProperties": false,
+        "description": "Requested maxima; neither these values nor installation configure a runtime.",
+        "properties": {
+          "deadline_ms": {
+            "description": "Per-item deadline.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_message_bytes": {
+            "description": "Maximum protocol line size.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_bytes": {
+            "description": "Maximum resident memory.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queue_capacity": {
+            "description": "Maximum waiting requests.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "restart_budget": {
+            "description": "Maximum crash restarts for this process instance.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stderr_bytes": {
+            "description": "Bounded captured diagnostic output.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deadline_ms",
+          "memory_bytes",
+          "max_message_bytes",
+          "queue_capacity",
+          "stderr_bytes",
+          "restart_budget"
+        ],
+        "type": "object"
       },
       "AddExtraRequest": {
         "type": "object",
@@ -931,6 +1115,16 @@
           }
         }
       },
+      "AmbientFacility": {
+        "description": "Ambient facilities are explicit requests, never implicit process privileges.",
+        "enum": [
+          "clock",
+          "random",
+          "environment",
+          "child_processes"
+        ],
+        "type": "string"
+      },
       "AnalyticsCounter": {
         "type": "object",
         "description": "A summable analytics counter row at the requested scope (Session-Analytics M5).",
@@ -1061,6 +1255,39 @@
             "description": "Text to append to the file. The daemon writes the bytes verbatim;\ncallers are responsible for any leading/trailing newline they want."
           }
         }
+      },
+      "Applicability": {
+        "additionalProperties": false,
+        "description": "Exact static filter sets; an empty set means no constraint on that dimension.",
+        "properties": {
+          "clients": {
+            "description": "Exact client-profile identifiers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "providers": {
+            "description": "Exact provider-profile identifiers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tools": {
+            "description": "Exact tool identifiers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "providers",
+          "clients",
+          "tools"
+        ],
+        "type": "object"
       },
       "ApprovalPolicy": {
         "type": "string",
@@ -1566,6 +1793,375 @@
           "tokens",
           "usd"
         ]
+      },
+      "CapabilityName": {
+        "description": "Registry version 1 capability names. Read and write are unrelated authorities.",
+        "enum": [
+          "project.files.read",
+          "project.files.write",
+          "network.connect",
+          "secret.use",
+          "process.execute",
+          "ui.view.read",
+          "response.read.tool_arguments",
+          "response.write.tool_arguments",
+          "response.read.text",
+          "response.write.text",
+          "plugin.execute",
+          "response.item.read",
+          "response.rule.apply",
+          "catalog.read",
+          "secret.plaintext.read",
+          "process.ambient",
+          "plugin.resources"
+        ],
+        "type": "string"
+      },
+      "CapabilityRequest": {
+        "additionalProperties": false,
+        "description": "A version-1 manifest request. Display reasons do not affect authorization.",
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/CapabilityName",
+            "description": "Exact registered capability."
+          },
+          "reason": {
+            "description": "Human-facing explanation only, excluded from semantic equality.",
+            "type": "string"
+          },
+          "required": {
+            "description": "A part cannot run unless the entire required scope is effective.",
+            "type": "boolean"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/CapabilityScope",
+            "description": "Structured scope compatible with that capability."
+          }
+        },
+        "required": [
+          "name",
+          "scope",
+          "required",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "CapabilityScope": {
+        "description": "One structured scope atom, never a glob, shell command, or arbitrary JSON.\n\nProject paths use portable, case-sensitive `/` components. Absolute paths,\ndot components, backslashes, device names, and platform-ambiguous characters\nare rejected instead of being rewritten into a potentially broader grant.",
+        "oneOf": [
+          {
+            "description": "A project-root-relative subtree, including all descendants.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "project-subtree"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "description": "Non-empty portable path; the project root itself is not expressible.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An exact ASCII DNS host and TCP port (no wildcards/IP/URL syntax).",
+            "properties": {
+              "host": {
+                "description": "Case-insensitive DNS name, canonicalized to lowercase.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "network-endpoint"
+                ],
+                "type": "string"
+              },
+              "port": {
+                "description": "Explicit non-zero TCP port.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "host",
+              "port",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An exact registry identifier, for a secret or UI view.",
+            "properties": {
+              "id": {
+                "description": "Case-sensitive identifier.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "named"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An exact content digest, not a path resolved through PATH.",
+            "properties": {
+              "digest": {
+                "description": "32-byte hexadecimal digest, canonicalized to lowercase.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "executable-digest"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "digest",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An exact field. Parent pointers do not imply descendant field authority.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "tool-field"
+                ],
+                "type": "string"
+              },
+              "pointer": {
+                "description": "Non-root RFC 6901 pointer, with valid `~0`/`~1` escapes only.",
+                "type": "string"
+              },
+              "tool": {
+                "description": "Exact tool name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool",
+              "pointer",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Provider text as a whole; does not include credentials or tool arguments.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "response-text"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Own immutable entrypoint authority, bound by the envelope's typed subject.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "packaged-code"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Exact provider-neutral kind.",
+            "properties": {
+              "item": {
+                "$ref": "#/components/schemas/ItemKind",
+                "description": "Kind admitted for inspection."
+              },
+              "kind": {
+                "enum": [
+                  "item-kind"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "item",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Rule identity, role and exact applicability (empty filter sets mean all).",
+            "properties": {
+              "applicability": {
+                "$ref": "#/components/schemas/Applicability",
+                "description": "Static filters."
+              },
+              "composes_after": {
+                "description": "Explicit composition constraints are part of the request maximum.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "description": "Stable rule identifier, not its code revision.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "rule"
+                ],
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/components/schemas/RulePolicy",
+                "description": "Risk, failure, resource and evidence/executable requirements."
+              },
+              "read_set": {
+                "description": "Inspection targets bound to this rule's identity and filters.",
+                "items": {
+                  "$ref": "#/components/schemas/ResponseTarget"
+                },
+                "type": "array"
+              },
+              "role": {
+                "$ref": "#/components/schemas/RuleRole",
+                "description": "Rule authority."
+              },
+              "write_set": {
+                "description": "Mutation targets bound to this rule's identity and filters.",
+                "items": {
+                  "$ref": "#/components/schemas/ResponseTarget"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "role",
+              "applicability",
+              "read_set",
+              "write_set",
+              "composes_after",
+              "policy",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "External catalog identity and exact content digest.",
+            "properties": {
+              "digest": {
+                "description": "Blake3 content digest.",
+                "type": "string"
+              },
+              "id": {
+                "description": "Trusted catalog identifier.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "catalog-digest"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "digest",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Explicit ambient facility.",
+            "properties": {
+              "facility": {
+                "$ref": "#/components/schemas/AmbientFacility",
+                "description": "Facility the owner must separately approve and confine."
+              },
+              "kind": {
+                "enum": [
+                  "ambient"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "facility",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Requested resource/concurrency maximum, not an effective runtime limit.",
+            "properties": {
+              "concurrency": {
+                "$ref": "#/components/schemas/Concurrency",
+                "description": "Requested concurrency contract."
+              },
+              "kind": {
+                "enum": [
+                  "resource-budget"
+                ],
+                "type": "string"
+              },
+              "limits": {
+                "$ref": "#/components/schemas/ActiveProxyResourceLimits",
+                "description": "Requested ceiling."
+              }
+            },
+            "required": [
+              "limits",
+              "concurrency",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Concurrency": {
+        "additionalProperties": false,
+        "description": "Bounded process concurrency. Cross-session sharing is not expressible.",
+        "properties": {
+          "max_in_flight": {
+            "description": "Maximum simultaneously evaluating items.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "order_independent": {
+            "description": "Decisions may not depend on evaluation order; required for mutation.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "max_in_flight",
+          "order_independent"
+        ],
+        "type": "object"
       },
       "ConfigReloadCatalogEntry": {
         "type": "object",
@@ -3360,6 +3956,38 @@
           }
         }
       },
+      "Entrypoint": {
+        "additionalProperties": false,
+        "description": "One platform's package-relative executable with exact argv and content.",
+        "properties": {
+          "argv": {
+            "description": "Frozen arguments, excluding argv[0]; no shell expansion/interpolation.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "digest": {
+            "description": "Blake3 hex digest of captured executable bytes.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Relative to the Extra root, never PATH or an option template.",
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/Platform",
+            "description": "Explicit supported platform."
+          }
+        },
+        "required": [
+          "platform",
+          "path",
+          "digest",
+          "argv"
+        ],
+        "type": "object"
+      },
       "EventType": {
         "type": "string",
         "description": "Session event types for SSE streaming",
@@ -3381,6 +4009,30 @@
           "toolResult",
           "fileEdit"
         ]
+      },
+      "ExecutableRequirement": {
+        "additionalProperties": false,
+        "description": "Brokered executable identity/version requirement (not own packaged code).",
+        "properties": {
+          "catalog_id": {
+            "description": "Trusted catalog entry identifier, never PATH.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "Exact external executable digest.",
+            "type": "string"
+          },
+          "version_range": {
+            "description": "Supported executable SemVer range.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "catalog_id",
+          "digest",
+          "version_range"
+        ],
+        "type": "object"
       },
       "Executor": {
         "type": "object",
@@ -3667,7 +4319,7 @@
           },
           "privileged": {
             "type": "boolean",
-            "description": "Whether the Extra is security-critical (grants secret/MCP/plugin access →\nobeys the monotonic policy floor)."
+            "description": "Whether the Extra requests security-sensitive access (warning, not authority →\nobeys the monotonic policy floor)."
           },
           "skills": {
             "type": "array",
@@ -3679,6 +4331,24 @@
           "version": {
             "type": "string",
             "description": "The semantic version string."
+          },
+          "activeProxyPlugins": {
+            "description": "Dedicated Active Proxy captured request/identity audit, always inert.",
+            "items": {
+              "$ref": "#/components/schemas/ActiveProxyInspection"
+            },
+            "type": "array"
+          },
+          "affectsSessions": {
+            "description": "Session-affecting classification, not response-correction enablement.",
+            "type": "boolean"
+          },
+          "uiPlugins": {
+            "description": "Code-bearing UI parts (requests, not grants).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         }
       },
@@ -3850,6 +4520,14 @@
             "description": "An optional pinned version (`name@version`)."
           }
         }
+      },
+      "FallbackPolicy": {
+        "description": "Atomic failure behavior; repository options cannot weaken it.",
+        "enum": [
+          "passthrough",
+          "block"
+        ],
+        "type": "string"
       },
       "FeatureCatalogResponse": {
         "type": "object",
@@ -4751,6 +5429,14 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "ItemKind": {
+        "description": "Provider-neutral complete logical items; opaque media is not supported.",
+        "enum": [
+          "tool_call",
+          "text"
+        ],
+        "type": "string"
+      },
       "LeaderPreference": {
         "type": "object",
         "description": "Preference for leader selection within a fleet.\n\nAllows specifying a preferred OS or specific host to act as the leader.\nIf both are set, the specific host takes precedence.",
@@ -5613,7 +6299,7 @@
           },
           "privileged": {
             "type": "boolean",
-            "description": "Whether the Extra is security-critical (grants secret/MCP/plugin access →\nobeys the monotonic policy floor)."
+            "description": "Whether the Extra requests security-sensitive access (warning, not authority →\nobeys the monotonic policy floor)."
           },
           "publisherId": {
             "type": "string",
@@ -5632,6 +6318,24 @@
               "type": "string"
             },
             "description": "Every published version, sorted ascending (lexical)."
+          },
+          "activeProxyPlugins": {
+            "description": "Structurally validated captured requests; not publisher/owner approval.",
+            "items": {
+              "$ref": "#/components/schemas/ActiveProxyInspection"
+            },
+            "type": "array"
+          },
+          "affectsSessions": {
+            "description": "Session-affecting classification, not response-correction enablement.",
+            "type": "boolean"
+          },
+          "uiPlugins": {
+            "description": "Code-bearing UI parts (requests, not grants).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         }
       },
@@ -6321,6 +7025,18 @@
             "description": "Whether this stage was skipped (previous stage failed)"
           }
         }
+      },
+      "Platform": {
+        "description": "Supported, explicit package target (no ambient interpreter selection).",
+        "enum": [
+          "windows-x86_64",
+          "windows-aarch64",
+          "linux-x86_64",
+          "linux-aarch64",
+          "macos-x86_64",
+          "macos-aarch64"
+        ],
+        "type": "string"
       },
       "ProblemDetails": {
         "type": "object",
@@ -7288,6 +8004,25 @@
           }
         }
       },
+      "Resource": {
+        "additionalProperties": false,
+        "description": "A packaged grammar, launcher input, or other immutable required data file.",
+        "properties": {
+          "digest": {
+            "description": "Blake3 hex digest of captured bytes.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Extra-root-relative path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "digest"
+        ],
+        "type": "object"
+      },
       "ResourceLimits": {
         "type": "object",
         "description": "Resource limits for runtime execution",
@@ -7382,6 +8117,51 @@
           }
         }
       },
+      "ResponseTarget": {
+        "description": "Typed response field; tool pointers have exact RFC 6901 semantics.",
+        "oneOf": [
+          {
+            "description": "One exact tool argument field, not all descendants.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "tool-field"
+                ],
+                "type": "string"
+              },
+              "pointer": {
+                "description": "Non-root JSON pointer.",
+                "type": "string"
+              },
+              "tool": {
+                "description": "Exact tool name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "tool",
+              "pointer",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Provider text, excluding tool arguments and credentials.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "text"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ResumeTaskRequest": {
         "type": "object",
         "description": "Request body for resuming a task.\n\nPOST /api/v1/tasks/{id}/resume",
@@ -7394,6 +8174,15 @@
             "description": "Optional message to send to the agent when resuming"
           }
         }
+      },
+      "RiskClass": {
+        "description": "One versioned correction rule. Composition is later compiled by the engine.",
+        "enum": [
+          "observe_only",
+          "silent_safe",
+          "approval_required"
+        ],
+        "type": "string"
       },
       "RoleExtrasRequest": {
         "type": "object",
@@ -7435,6 +8224,176 @@
           }
         ],
         "description": "One entry in a reconstructed session [`SessionRoster`]."
+      },
+      "Rule": {
+        "additionalProperties": false,
+        "description": "One versioned correction rule. Composition is later compiled by the engine.",
+        "properties": {
+          "applicability": {
+            "$ref": "#/components/schemas/Applicability",
+            "description": "Exact static applicability constraints."
+          },
+          "compatibility_fixtures": {
+            "description": "Captured pairwise composition fixtures, required when composing.",
+            "items": {
+              "$ref": "#/components/schemas/Resource"
+            },
+            "type": "array"
+          },
+          "composes_after": {
+            "description": "Rule IDs this mutator explicitly composes after (not a total order).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "deterministic": {
+            "description": "Same input and immutable context produce the same decision.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Stable ID, unique within this plugin.",
+            "type": "string"
+          },
+          "idempotent": {
+            "description": "Reapplying its transformation produces no further change.",
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RulePolicy",
+            "description": "Typed security policy and evidence requirements."
+          },
+          "read_set": {
+            "description": "Declared provider-content inspection targets.",
+            "items": {
+              "$ref": "#/components/schemas/ResponseTarget"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Publisher's immutable rule revision.",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RuleRole",
+            "description": "Authority role."
+          },
+          "stages": {
+            "$ref": "#/components/schemas/RuleStages",
+            "description": "Implementation identities, frozen as part of this code revision."
+          },
+          "write_set": {
+            "description": "Declared mutation targets; empty for non-mutators.",
+            "items": {
+              "$ref": "#/components/schemas/ResponseTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "role",
+          "applicability",
+          "read_set",
+          "write_set",
+          "composes_after",
+          "deterministic",
+          "idempotent",
+          "policy",
+          "stages",
+          "compatibility_fixtures"
+        ],
+        "type": "object"
+      },
+      "RulePolicy": {
+        "additionalProperties": false,
+        "description": "Rule-scoped security maxima, compared semantically by the capability registry.",
+        "properties": {
+          "fallback_policy": {
+            "$ref": "#/components/schemas/FallbackPolicy",
+            "description": "Failure disposition."
+          },
+          "item_kinds": {
+            "description": "Complete logical kinds admitted to this rule.",
+            "items": {
+              "$ref": "#/components/schemas/ItemKind"
+            },
+            "type": "array"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ActiveProxyResourceLimits",
+            "description": "Per-rule ceilings, bounded by the plugin-wide ceiling."
+          },
+          "required_executables": {
+            "description": "Broker identities and supported version ranges.",
+            "items": {
+              "$ref": "#/components/schemas/ExecutableRequirement"
+            },
+            "type": "array"
+          },
+          "required_project_evidence": {
+            "description": "Project-relative read subtrees needed as immutable evidence.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "risk_class": {
+            "$ref": "#/components/schemas/RiskClass",
+            "description": "Publisher risk claim; not proof that silent correction is safe."
+          }
+        },
+        "required": [
+          "item_kinds",
+          "risk_class",
+          "fallback_policy",
+          "limits",
+          "required_project_evidence",
+          "required_executables"
+        ],
+        "type": "object"
+      },
+      "RuleRole": {
+        "description": "Roles define authority, not process scheduling order.",
+        "enum": [
+          "observe_original",
+          "mutate",
+          "validate_final",
+          "observe_final"
+        ],
+        "type": "string"
+      },
+      "RuleStages": {
+        "additionalProperties": false,
+        "description": "Named implementations within this plugin's signed executable; none is a\nshell command, path, dynamically imported module, or option template.",
+        "properties": {
+          "matcher": {
+            "description": "Static/semantic matcher implementation.",
+            "type": "string"
+          },
+          "output_validator": {
+            "description": "Output validator implementation.",
+            "type": "string"
+          },
+          "transformer": {
+            "description": "Optional transform implementation; required exactly for mutators.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "validator": {
+            "description": "Input validator implementation.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "matcher",
+          "validator",
+          "output_validator"
+        ],
+        "type": "object"
       },
       "RuntimeCapability": {
         "type": "object",

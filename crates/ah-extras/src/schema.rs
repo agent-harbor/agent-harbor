@@ -313,6 +313,17 @@ pub struct UiPlugin {
     pub path: String,
 }
 
+/// A dedicated Active Proxy part. Routing comes from this closed table type,
+/// never a filename, UI protocol field, or author-provided executable type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveProxyPlugin {
+    /// Stable ID unique among Active Proxy parts in this Extra.
+    pub id: String,
+    /// Extra-root-relative path to the dedicated TOML manifest.
+    pub manifest: String,
+}
+
 /// The declared type of an [`ExtraOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref` set from
 /// `specs/Public/Extras.md` §"Options & Schema-Driven Dialogs".
@@ -452,6 +463,10 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_plugins: Vec<UiPlugin>,
 
+    /// Dedicated provider-item inspection/correction plugins, always inert here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_proxy_plugins: Vec<ActiveProxyPlugin>,
+
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -495,15 +510,18 @@ impl ExtraManifest {
     /// monotonic policy floor" and `specs/Public/Extras.md` §"Layered, but
     /// security-monotonic").
     ///
-    /// An Extra is privileged when its payload grants privileged access —
+    /// An Extra is privileged when its payload requests sensitive access —
     /// concretely, when it carries **any** of:
     ///
-    /// - a `[[credentials]]` entry (grants secret access — a vault-backed
+    /// - a `[[credentials]]` entry (requests secret access — a vault-backed
     ///   secret injected into the sandbox), OR
     /// - an `[[mcp_servers]]` entry (an MCP server is unsandboxed: `http`/`sse`
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
-    /// - a `[[plugins]]` entry (an agent-native plugin/extension executes code).
+    /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]` or
+    ///   `[[active_proxy_plugins]]` entry (requests code execution).
+    ///
+    /// This warning never grants execution, broker access or response mutation.
     ///
     /// A **non-privileged / repo-appropriate** Extra is therefore one that
     /// carries only skill files (and/or a bare `[requires]` demand): pure
@@ -511,7 +529,11 @@ impl ExtraManifest {
     /// non-privileged Extra freely, but may only add a privileged one if the
     /// user/org floor already permits it.
     pub fn is_privileged(&self) -> bool {
-        !self.credentials.is_empty() || !self.mcp_servers.is_empty() || !self.plugins.is_empty()
+        !self.credentials.is_empty()
+            || !self.mcp_servers.is_empty()
+            || !self.plugins.is_empty()
+            || !self.ui_plugins.is_empty()
+            || !self.active_proxy_plugins.is_empty()
     }
 
     /// The platform entitlement SKU this Extra requires when it is a **paid**
@@ -531,16 +553,18 @@ impl ExtraManifest {
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
     /// `true` iff the Extra contributes any agent-affecting piece — a
     /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
-    /// `[[plugins]]` entry. A pure `[[ui_plugins]]`-only Extra is
+    /// `[[plugins]]` entry. An Active Proxy part always affects sessions and
+    /// rejects an explicit `false`. A pure `[[ui_plugins]]`-only Extra is
     /// workspace-surface-only and derives `false`. An explicit declaration
-    /// overrides the derivation.
+    /// overrides the derivation only for packages without Active Proxy parts.
     pub fn affects_sessions(&self) -> bool {
-        self.affects_sessions.unwrap_or({
-            !self.skills.is_empty()
-                || !self.mcp_servers.is_empty()
-                || !self.credentials.is_empty()
-                || !self.plugins.is_empty()
-        })
+        !self.active_proxy_plugins.is_empty()
+            || self.affects_sessions.unwrap_or({
+                !self.skills.is_empty()
+                    || !self.mcp_servers.is_empty()
+                    || !self.credentials.is_empty()
+                    || !self.plugins.is_empty()
+            })
     }
 
     /// Resolve the effective `${options.<key>}` value map for this Extra from a
@@ -785,6 +809,26 @@ impl ExtraManifest {
             }
         }
 
+        if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
+            return Err(ExtraError::Validation(
+                "Active Proxy parts require affects_sessions = true".into(),
+            ));
+        }
+        let mut active_ids = HashSet::new();
+        let mut active_paths = HashSet::new();
+        for part in &self.active_proxy_plugins {
+            crate::capability::validate_identifier(&part.id)
+                .map_err(|e| ExtraError::Validation(e.to_string()))?;
+            validate_relative_payload_path("active_proxy_plugins manifest", &part.manifest)?;
+            if !active_ids.insert(&part.id)
+                || !active_paths.insert(part.manifest.to_ascii_lowercase())
+            {
+                return Err(ExtraError::Validation(
+                    "duplicate Active Proxy ID or manifest path".into(),
+                ));
+            }
+        }
+
         // `[[options]]` — keys are unique and non-empty; an `enum` option must
         // enumerate its allowed values, and any default must be one of them.
         let mut option_keys = HashSet::new();
@@ -894,6 +938,7 @@ pub struct Extra {
     pub manifest: ExtraManifest,
     content_address: String,
     raw_manifest: String,
+    active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
 }
 
 impl Extra {
@@ -901,11 +946,13 @@ impl Extra {
         manifest: ExtraManifest,
         raw_manifest: String,
         content_address: String,
+        active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
     ) -> Self {
         Self {
             manifest,
             raw_manifest,
             content_address,
+            active_proxy_inspection,
         }
     }
 
@@ -923,6 +970,7 @@ impl Extra {
             manifest,
             content_address,
             raw_manifest: toml_str.to_string(),
+            active_proxy_inspection: Vec::new(),
         })
     }
 
@@ -945,6 +993,15 @@ impl Extra {
     /// The raw manifest text this Extra was parsed from.
     pub fn raw_manifest(&self) -> &str {
         &self.raw_manifest
+    }
+
+    /// Audit-only metadata parsed from captured nested bytes, never reopened
+    /// from disk. A manifest-only parse has no nested inspection evidence.
+    /// Mutating the public outer manifest does not change this captured view.
+    pub fn active_proxy_inspection(
+        &self,
+    ) -> &[ah_domain_types::active_proxy::ActiveProxyInspection] {
+        &self.active_proxy_inspection
     }
 
     /// Whether this Extra is security-critical / privileged for the monotonic

@@ -299,7 +299,11 @@ struct PortableMetadata {
 }
 
 impl PortableMetadata {
-    fn resolve(root: &Dir, capture: &Capture) -> Result<BTreeSet<String>> {
+    fn resolve(
+        root: &Dir,
+        capture: &Capture,
+        required: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
         let raw = match read_file(root, PAYLOAD_METADATA, MAX_MANIFEST_BYTES) {
             Ok(raw) => raw,
             Err(error)
@@ -309,7 +313,9 @@ impl PortableMetadata {
                         .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
                 }) =>
             {
-                return Ok(capture.executables.clone());
+                // Fresh source trees need not carry generated metadata. Typed
+                // entrypoints provide portable execution intent on every OS.
+                return Ok(capture.executables.union(required).cloned().collect());
             }
             Err(error) => return Err(error),
         };
@@ -331,6 +337,10 @@ impl PortableMetadata {
             );
             ensure!(declared.insert(path), "duplicate executable marker");
         }
+        ensure!(
+            required.is_subset(&declared),
+            "portable executable metadata omits a declared Active Proxy entrypoint"
+        );
         #[cfg(unix)]
         ensure!(
             declared == capture.executables,
@@ -384,6 +394,7 @@ impl PayloadSnapshot {
         let mut declarations: Vec<&str> = manifest.skills.iter().map(|s| s.path.as_str()).collect();
         declarations.extend(manifest.readme.as_deref());
         declarations.extend(manifest.ui_plugins.iter().map(|p| p.path.as_str()));
+        declarations.extend(manifest.active_proxy_plugins.iter().map(|p| p.manifest.as_str()));
         // Bound manifest-only work before reading any declared path. A large
         // list must not defer its limit until filesystem capture begins.
         ensure!(
@@ -439,13 +450,69 @@ impl PayloadSnapshot {
                 plugin.path
             );
         }
+        let mut active_proxy_inspection = Vec::new();
+        let mut active_executables = BTreeSet::new();
+        for part in &manifest.active_proxy_plugins {
+            capture.file(root, &part.manifest)?;
+            let bytes = &capture.files[&part.manifest];
+            ensure!(
+                bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+                "Active Proxy manifest byte limit exceeded"
+            );
+            let nested: crate::active_proxy::ActiveProxyManifest =
+                toml::from_str(std::str::from_utf8(bytes)?)
+                    .with_context(|| format!("parse Active Proxy part {}", part.id))?;
+            let requests = crate::active_proxy::audit_requests(&nested)?;
+            for (path, digest) in nested.entrypoints.iter().map(|e| (&e.path, &e.digest)).chain(
+                nested
+                    .resources
+                    .iter()
+                    .chain(nested.rules.iter().flat_map(|r| &r.compatibility_fixtures))
+                    .map(|r| (&r.path, &r.digest)),
+            ) {
+                ensure!(
+                    declared.len() < MAX_ENTRIES,
+                    "payload declaration entry limit exceeded"
+                );
+                let folded = path.to_ascii_lowercase();
+                ensure!(
+                    !overlapping_declaration(&declared, &folded),
+                    "overlapping payload declarations: {path}"
+                );
+                declared.insert(folded);
+                capture.file(root, path)?;
+                ensure!(
+                    blake3::hash(&capture.files[path])
+                        .to_hex()
+                        .as_str()
+                        .eq_ignore_ascii_case(digest),
+                    "Active Proxy referenced digest mismatch: {path}"
+                );
+            }
+            active_executables.extend(nested.entrypoints.iter().map(|e| e.path.clone()));
+            let host_compatible = crate::active_proxy::host_compatible(&nested);
+            active_proxy_inspection.push(crate::active_proxy::ActiveProxyInspection {
+                id: part.id.clone(),
+                manifest_path: part.manifest.clone(),
+                manifest: nested,
+                requests,
+                host_compatible,
+                state: crate::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable,
+            });
+        }
         let mut address = crate::schema::compute_content_address(
             &raw,
             capture.files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
         );
         let mut portable_metadata = None;
-        if !manifest.ui_plugins.is_empty() || manifest.readme.is_some() {
-            capture.executables = PortableMetadata::resolve(root, &capture)?;
+        if !manifest.ui_plugins.is_empty()
+            || !manifest.active_proxy_plugins.is_empty()
+            || manifest.readme.is_some()
+        {
+            capture.executables = PortableMetadata::resolve(root, &capture, &active_executables)?;
+            // Dedicated entrypoints declare portable execution intent even when
+            // captured on Windows. The signed manifest and v2 hash bind it;
+            // no inferred PATH interpreter or changing broker grant is added.
             let metadata_bytes = toml::to_string(&PortableMetadata {
                 schema_version: 1,
                 executables: capture.executables.iter().cloned().collect(),
@@ -480,7 +547,7 @@ impl PayloadSnapshot {
             capture.executables.clear();
         }
         Ok(Self {
-            extra: Extra::from_captured(manifest, raw, address),
+            extra: Extra::from_captured(manifest, raw, address, active_proxy_inspection),
             files: capture.files,
             directories: capture.directories,
             executables: capture.executables,

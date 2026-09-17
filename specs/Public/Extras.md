@@ -192,10 +192,11 @@ skills = true
   `inbox-item`, `activity-feed`, `slot`).
 - **`affects_sessions`** is the machine-readable answer to "does this
   Extra affect agent sessions?" It is **derived**: `true` iff the Extra
-  contributes any `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or
-  agent-native `[[plugins]]`; a pure `[[ui_plugins]]`-only Extra is
+  contributes any `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`,
+  agent-native `[[plugins]]` or `[[active_proxy_plugins]]`; a pure `[[ui_plugins]]`-only Extra is
   workspace-surface-only and derives `false`. An author may **declare** it
-  to override the derivation. The flag **gates** where the Extra is
+  to override the derivation, except Active Proxy parts always require `true`.
+  The flag **gates** where the Extra is
   selectable (per-task/per-role vs per-workspace — see Enablement
   Resolution).
 - **`[[options]]`** is the typed options schema (below); values
@@ -287,6 +288,158 @@ select the plugin/rule IDs. Ordinary Extra enablement alone never changes an LLM
 response. The resolved plugin versions and order are frozen for the session.
 Updates apply to new sessions, and an emergency revocation terminates or demotes
 the affected active lease without hot-swapping a process during an item.
+
+### Concrete Active Proxy package schema (EX18e)
+
+`[[active_proxy_plugins]]` is a strict table with exactly `id` and `manifest`.
+IDs must be unique ASCII identifiers; manifest paths must be unique portable,
+Extra-root-relative paths. An explicit `affects_sessions = false` is invalid.
+Both Active Proxy and UI code-bearing parts derive the compatibility
+`privileged` warning. Neither classification grants execution or mutation.
+
+The nested TOML schema below is version 1 of the **dedicated Active Proxy**
+package protocol. It does not extend the frozen UI Plugin Protocol. All tables
+deny unknown fields; all fields shown are required except `stages.transformer`,
+which is present exactly for mutators. The digest values illustrate the Blake3
+digest of empty fixture files; an actual publisher must substitute its exact
+packaged executable/data bytes and their digests.
+
+```toml
+schema_version = 1
+protocol_range = "^1.0"
+minimum_host_version = "0.1.0"
+platforms = ["windows-x86_64"]
+item_kinds = ["tool_call", "text"]
+resources = [{ path = "active/data.json", digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" }]
+capabilities = []
+
+[concurrency]
+max_in_flight = 1
+order_independent = true
+
+[limits]
+deadline_ms = 1000
+memory_bytes = 16777216
+max_message_bytes = 65536
+queue_capacity = 4
+stderr_bytes = 4096
+restart_budget = 1
+
+[[entrypoints]]
+platform = "windows-x86_64"
+path = "active/plugin.exe"
+digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+argv = []
+
+[[rules]]
+id = "command"
+revision = "1"
+role = "mutate"
+applicability = { providers = ["openai"], clients = ["codex"], tools = ["shell"] }
+read_set = [{ kind = "tool-field", tool = "shell", pointer = "/command" }]
+write_set = [{ kind = "tool-field", tool = "shell", pointer = "/command" }]
+composes_after = []
+deterministic = true
+idempotent = true
+compatibility_fixtures = []
+stages = { matcher = "shell-matcher", validator = "shell-validator", transformer = "shell-transform", output_validator = "shell-output" }
+
+[rules.policy]
+item_kinds = ["tool_call"]
+risk_class = "silent_safe"
+fallback_policy = "block"
+required_project_evidence = []
+required_executables = []
+limits = { deadline_ms = 500, memory_bytes = 8388608, max_message_bytes = 32768, queue_capacity = 2, stderr_bytes = 2048, restart_budget = 0 }
+```
+
+Concrete field rules:
+
+- `protocol_range` is a SemVer requirement for the dedicated protocol, currently
+  `1.0.0`; `minimum_host_version` is an exact SemVer minimum. Structural parsing
+  is not host compatibility. Installation separately checks the actual host
+  version, build platform and protocol before store/config mutation. A catalog
+  may inspect a structurally valid package for another platform.
+- `platforms` and `entrypoints.platform` match one-to-one. Supported spellings
+  are `windows-x86_64`, `windows-aarch64`, `linux-x86_64`, `linux-aarch64`,
+  `macos-x86_64` and `macos-aarch64`. Each entrypoint has an Extra-root-relative
+  `path`, 64-hex Blake3 `digest`, and frozen literal `argv` (at most 256 arguments,
+  each at most 4096 bytes). No NUL, option template, PATH launcher or implicit
+  shell is supported. An interpreted implementation must package its launcher
+  and referenced inputs or use separately approved, pinned broker facilities.
+- `resources` and each rule's `compatibility_fixtures` contain `{path, digest}`
+  entries. All referenced files are captured with the same no-follow held-handle
+  mechanism as skills/UI parts. Paths are portable and cannot overlap other
+  declarations, escape the package, use aliases, or name management sidecars.
+- `item_kinds` is a nonempty set of `tool_call` and/or `text`. Rules declare a
+  nonempty subset in `policy.item_kinds`. A `tool-field` target names an exact
+  tool and non-root RFC 6901 pointer; `{kind = "text"}` names provider text.
+  Targets must belong to the rule's declared item kinds. No opaque media target
+  is available.
+- `role` is `observe_original`, `mutate`, `validate_final` or `observe_final`.
+  Only mutators have write sets and a transformer. Mutators must claim
+  determinism, idempotence and order independence; packaging does not prove
+  those claims. Rule IDs are unique. Revisions and stage identifiers are ASCII
+  identifiers, never executable paths or imports. Empty applicability filter
+  sets mean unrestricted applicability in that dimension. Nonempty sets contain
+  exact provider, client or tool identifiers, not patterns.
+- `composes_after` lists other rule IDs; self-dependency is invalid. A nonempty
+  list requires captured compatibility fixtures. Actual pairwise compatibility,
+  target overlap, ordered session compilation and semantic fixture execution
+  remain engine work; packaging alone does not qualify composition.
+- `policy.risk_class` is `observe_only`, `silent_safe` or `approval_required`.
+  Observe-only rules cannot mutate or validate. `fallback_policy` is
+  `passthrough` or `block`. `required_project_evidence` lists portable project
+  read subtrees. `required_executables` lists `{catalog_id, digest, version_range}`
+  broker requirements with exact external executable digests and SemVer ranges.
+- Resource ceilings are explicit both per plugin and per rule. All sizes/counts
+  except `restart_budget` are positive. Structural maximums are 300000 ms,
+  16 GiB memory, 32 MiB message/stderr, 4096 queued items, 100 restarts and
+  1024 in-flight items. Per-rule limits cannot exceed the plugin maximum.
+  These are request-validation bounds, not implemented process confinement.
+- `capabilities` contains strict registry requests `{name, scope, required,
+reason}`. Supported broker names are `project.files.read`,
+  `project.files.write`, `network.connect`, `secret.use`, `process.execute`,
+  `catalog.read`, `secret.plaintext.read` and `process.ambient`. Existing typed
+  scope atoms apply; catalog scope is `{kind = "catalog-digest", id, digest}`,
+  plaintext uses `{kind = "named", id}`, and ambient uses
+  `{kind = "ambient", facility}` with `clock`, `random`, `environment` or
+  `child_processes`. Unsupported capabilities fail closed.
+
+The shared canonical envelope derives `plugin.execute` with a subject-bound
+`packaged-code` atom, `response.item.read`, `response.rule.apply`, exact response
+read/write atoms, evidence reads and `plugin.resources`. Rule atoms bind each
+rule ID, role, applicability, read/write targets, composition constraints and
+security policy together. Swapping targets between two rules is a capability
+change even if the package-wide target union is unchanged. Broker executable
+and catalog digest changes also require review. Own code digest, stage names
+and revision changes remain package identity changes, not additional brokered
+`process.execute` requests. Consequently a genuine same-publisher code-only
+update can pass the shared same-capabilities comparator. Reasons, set order and
+duplicate capability atoms do not change normalized requests.
+
+No option can modify any nested field in version 1. Executable identity,
+arguments, maxima and security metadata are frozen from captured bytes. The
+complete-payload hash includes every nested manifest, referenced executable,
+resource, fixture and execution-intent marker, with no legacy digest fallback.
+Genuine old skill-only hashes are preserved. Existing limits remain 32 MiB per
+file, 128 MiB total, 4096 entries and 32 path components; nested manifests are
+limited to 1 MiB.
+
+The immutable `VerifiedArtifact` derives account-bound requests only after a
+successful v2 account/key signature verification. Legacy v1 account labels,
+mutable `Extra.manifest`, parsed catalog metadata and CLI/HTTP display cannot
+become grant authority. All inspection paths share the captured typed projection
+and label it **grant-blocked / runtime unavailable**. They never reopen nested
+files to derive authority or execute install hooks. Installation and ordinary
+Extra enablement do not activate correction.
+
+This slice is packaging and inspection, not owner approval, an immutable session
+launch plan, or implemented PluginHost confinement. Actual installed-store and
+configuration updates still use the existing non-transactional path; successful
+immutable verification/staging must not be confused with an atomic installation.
+Persisted authenticated grants, atomic installation, runtime enforcement and
+original EX18 / Active Proxy M1 completion remain open.
 
 ### Capability-bearing parts and grants
 
@@ -874,9 +1027,10 @@ install Extras. Design borrows the deferred adapter-marketplace framing
 
 ### Immutable verified payload boundary
 
-An artifact consists only of `extra.toml`, every declared skill and readme, and
+An artifact consists only of `extra.toml`, every declared skill and readme,
 the complete trees of declared UI plugins (including code, assets, and empty
-directories). Unrelated root files are not published. The loader, publisher,
+directories), and Active Proxy nested manifests plus every referenced executable,
+resource and compatibility fixture. Unrelated root files are not published. The loader, publisher,
 verifier, and staging path share one bounded, immutable byte snapshot; none of
 these operations executes a plugin or install hook. Inspection of a UI manifest
 checks JSON and its nonempty string `id`; runtime compatibility remains a
@@ -895,7 +1049,7 @@ overlap detection checks bounded ancestor prefixes and an ordered descendant
 range rather than comparing every declaration with every previous declaration.
 
 Skill-only bundles retain the original v1 content-address framing. Bundles with
-a readme or UI tree use the complete-payload v2 domain and sign all captured
+a readme, UI tree or Active Proxy part use the complete-payload v2 domain and sign all captured
 bytes, UI directories, and portable executable-file markers. A strict, bounded,
 generated `payload-metadata.toml` sidecar carries the canonical executable set
 across Windows and Unix; unknown, duplicate, out-of-payload, and non-file markers

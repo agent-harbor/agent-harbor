@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod active_proxy;
 pub mod audit;
 pub mod capability;
 pub mod enablement;
@@ -75,8 +76,8 @@ pub use role::{
     parse_role_without, resolve_role_extras,
 };
 pub use schema::{
-    Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget,
-    McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
+    ActiveProxyPlugin, Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption,
+    InjectTarget, McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
     VersionIdentity, interpolate_options, load_extra,
 };
 pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Obtain parent acceptance and publish independently reviewed registration diagnostics, then implement EX18e typed Active Proxy Extra packaging while obtaining the actual macOS failing operation and qualifying a correction. SYNC4 is signed and published, not landed. Continue authenticated persisted grants, CLI/REST and runtime projections without waiving current root/platform/Unix/CI gates. EX18–EX20 remain open.
+  :next_steps: Stop at completed EX18e as requested; EX18 itself remains open. Independent review, mutations, focused tests, standalone platform, lint and normal hooks pass at merge1c952/platform42e3; root regression failed/incomplete and full-spec qualification failed. At review completion, diagnostic bd089 is published and current integration/feature are local. Publication/latest-dev, macOS lock-open ENOENT, persisted grants, atomic installation, runtime integration and Unix/CI acceptance remain open.
   :last_updated: 2026-09-17
   :current_milestone: EX18
-  :executive_summary: EX18d native review: 113 Extras, four mutant kills and normal hooks pass; macOS cause and EX18 install/runtime remain open.
+  :executive_summary: EX18e packaging/inspection completed with parent acceptance; focused/mutation, platform, lint and normal hooks pass at 1c952. Root failed/incomplete; full-spec, Unix/CI, publication and EX18 install/runtime acceptance remain open.
   :END:
 
 * Introduction
@@ -3164,6 +3164,62 @@
     Operation-level macOS evidence remains pending. Diagnostic publication is followed by
     EX18e typed Active Proxy Extra packaging while that macOS evidence is obtained;
     the cause, actual correction and original full acceptance gates remain open.
+
+    EX18e (2026-09-17) is the bounded typed packaging prerequisite, developed at
+    local signed merge =715bbd24817bb2f8b896502337ad0cc670ab77d6= after published
+    diagnostic =bd089f9204a822ae3d6d50f4460b8a955a8559a7= and upstream
+    =5d42dfaff0f014dd3ba6a17ec23e401afe1e62c4=. Platform stays at clean
+    =85c20fd7248045480fc9f40b9ac4efe7a321459a=. Earlier gates are historical,
+    not evidence for this new merge epoch. Test-first deliverables and results
+    live in the EX18e campaign section: strict typed manifests, bounded captured
+    executable/resource bytes, account-authenticated requested envelopes,
+    rule-scoped same-capability comparison and shared inert CLI/HTTP/Marketplace
+    inspection. Dedicated runtime, owner approval, atomic store/config changes
+    and full EX18/M1/campaign qualification remain unimplemented/open.
+
+    Frozen-source native author gates pass: Extras 115, domain 188, contract 245
+    (five unchanged ignored idempotency placeholders), CLI four and HTTP four;
+    all non-contract selections have zero skips. Relevant strict four-library
+    all-target Clippy and CLI library/binary/affected integration Clippy pass.
+    The broader five-crate all-target lint retains the unchanged Windows VM
+    helper failure; native shell overrides do not establish =env.ps1= activation.
+    Normal Windows hooks pass all 24 owned paths; stronger optional reference
+    checks retain this ledger's 38 existing errors. Exact logs, schema collision
+    regression, provisional failures and remaining independent review are
+    recorded in the EX18e campaign section. Stop at EX18e after that review.
+
+    Independent EX18e review now uses local signed integration =1c952d2df=
+    and clean platform =42e3da588=, not the preceding author epoch. Current
+    focused gates pass: Extras 116, domain 188, contract 245 (five unchanged
+    ignored placeholders), real CLI four and HTTP four. Five production
+    semantic mutants and one contained CLI fixture-isolation mutant are
+    killed; the originally surviving digest mutation drove a new direct
+    unsigned-capture regression, with restoration positives. No assertions
+    or test selection were weakened. The actual unqualified root regression
+    attempt records 44 failures and three completed timeouts, plus three
+    stuck terminating tests; it is failed/incomplete with no fresh root JUnit.
+    Exact-runner cleanup allowed the ordinary standalone platform leg to run:
+    644/644 pass, zero skips, including real PostgreSQL/RLS fixtures and all five
+    platform contract tests. Both-workspace =just lint-rust= and strict
+    five-crate all-target Clippy pass. Unchanged normal hooks pass all 24 feature
+    paths, including root all-feature Clippy and a freshly built CLI's milestone
+    lint, with no source rewrites (2378-byte review hook log). The parent accepted
+    only the five EX18e packaging/inspection deliverables; the normal milestone
+    completion metadata gate passed (347-byte completion log), without claiming
+    another test execution or full-regression success. EX18e is completed.
+    Read-only
+    changed-path formatting passes; the current full spec gate still fails,
+    with different diagnostics from the historical author run. Exact logs,
+    test counts, cleanup ownership and limitations are in the EX18e campaign
+    section. EX18 itself, persisted grants, atomic installation and runtime
+    integration stay open; the user stopping boundary remains EX18e only.
+
+    Fresh diagnostic macOS job =105021428698= narrows the unresolved failure to
+    =open publisher registration lock .publishers.lock: No such file or directory
+    (os error 2)=, before held-handle metadata and locking. It reports 114 run,
+    113 pass, one failure, zero skips. This evidence does not establish the
+    filesystem cause or justify relaxing link policy/retrying publication; no
+    speculative race fix is part of EX18e.
 
 *** Key Source Files
     - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.

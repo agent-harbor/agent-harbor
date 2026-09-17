@@ -97,6 +97,9 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
             })
             .collect(),
         plugins: info.plugins,
+        ui_plugins: info.ui_plugins,
+        active_proxy_plugins: info.active_proxy_plugins,
+        affects_sessions: info.affects_sessions,
     }
 }
 
@@ -141,6 +144,9 @@ fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary 
             })
             .collect(),
         plugins: info.plugins,
+        ui_plugins: info.ui_plugins,
+        active_proxy_plugins: info.active_proxy_plugins,
+        affects_sessions: info.affects_sessions,
     }
 }
 

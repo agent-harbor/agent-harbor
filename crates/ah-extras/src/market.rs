@@ -326,6 +326,38 @@ impl VerifiedArtifact {
         &self.publisher.ed25519_public
     }
 
+    /// Derive requests from immutable captured fields and authenticated v2
+    /// account/key evidence only. Legacy advisory accounts cannot seed grants.
+    /// This is a signed request, NOT owner approval or a runtime launch plan.
+    pub fn active_proxy_requests(&self) -> Result<Vec<crate::capability::CapabilityEnvelope>> {
+        let account = self.authenticated_publisher_id().ok_or_else(|| {
+            anyhow::anyhow!("account-authenticated v2 signature required for capability requests")
+        })?;
+        self.snapshot
+            .extra()
+            .active_proxy_inspection()
+            .iter()
+            .map(|part| {
+                let subject = crate::capability::CapabilitySubject::new(
+                    &self.identity.name,
+                    crate::capability::PartType::ActiveProxy,
+                    &part.id,
+                    account,
+                    self.publisher_key(),
+                )?;
+                Ok(crate::capability::CapabilityEnvelope::new(
+                    subject,
+                    part.requests.clone(),
+                )?)
+            })
+            .collect()
+    }
+
+    /// Shared captured audit view; this does not imply an approved grant.
+    pub fn info(&self) -> ExtraInfoData {
+        ExtraInfoData::from_extra(self.snapshot.extra())
+    }
+
     /// Materialize only captured bytes into a caller-owned empty staging
     /// directory. Source and registry changes cannot substitute new bytes.
     /// This does not install, run code, grant capabilities, or renew trust.

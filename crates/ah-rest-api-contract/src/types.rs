@@ -6226,7 +6226,7 @@ pub struct ExtraInfo {
     pub version: String,
     /// One-line human-readable description.
     pub description: String,
-    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// Whether the Extra requests security-sensitive access (warning, not authority →
     /// obeys the monotonic policy floor).
     pub privileged: bool,
     /// The Extra's content address (blake3 over the manifest + payload).
@@ -6243,6 +6243,15 @@ pub struct ExtraInfo {
     /// Plugin names the Extra installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    /// Code-bearing UI parts (requests, not grants).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_plugins: Vec<String>,
+    /// Dedicated Active Proxy captured request/identity audit, always inert.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_proxy_plugins: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Session-affecting classification, not response-correction enablement.
+    #[serde(default)]
+    pub affects_sessions: bool,
 }
 
 /// Response for `GET /api/v1/extras`: the effective default set + installed store.
@@ -6363,7 +6372,7 @@ pub struct MarketplaceExtraSummary {
     pub publisher_id: String,
     /// One-line human-readable description (from the latest manifest).
     pub description: String,
-    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// Whether the Extra requests security-sensitive access (warning, not authority →
     /// obeys the monotonic policy floor).
     pub privileged: bool,
     /// The latest version's content address (blake3 over the manifest + payload).
@@ -6381,6 +6390,15 @@ pub struct MarketplaceExtraSummary {
     /// Plugin names the Extra installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    /// Code-bearing UI parts (requests, not grants).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_plugins: Vec<String>,
+    /// Structurally validated captured requests; not publisher/owner approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_proxy_plugins: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Session-affecting classification, not response-correction enablement.
+    #[serde(default)]
+    pub affects_sessions: bool,
 }
 
 /// Response for `GET /api/v1/marketplace/extras`: the registry that was browsed

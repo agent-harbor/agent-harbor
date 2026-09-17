@@ -12,30 +12,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-/// The closed part registry. A type change is an identity change, not a rename.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PartType {
-    /// A named vault credential.
-    Credential,
-    /// An MCP server.
-    McpServer,
-    /// A third-party agent's native plugin.
-    AgentNative,
-    /// A UI/service plugin.
-    UiPlugin,
-    /// A response-processing proxy plugin.
-    ActiveProxy,
-    /// Skills and other non-plugin package payload.
-    Payload,
-}
-
-impl PartType {
-    /// Whether a per-plugin update-policy override applies to this part.
-    pub fn is_plugin(self) -> bool {
-        matches!(self, Self::AgentNative | Self::UiPlugin | Self::ActiveProxy)
-    }
-}
+pub use ah_domain_types::extra_capability::{
+    CapabilityName, CapabilityRequest, CapabilityScope, PartType,
+};
 
 /// Stable grant identity, including both publisher account and signing key.
 ///
@@ -117,98 +96,6 @@ impl CapabilitySubject {
     pub fn publisher_key(&self) -> &str {
         &self.publisher_key
     }
-}
-
-/// Registry version 1 capability names. Read and write are unrelated authorities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum CapabilityName {
-    /// Read project-relative subtrees.
-    #[serde(rename = "project.files.read")]
-    ProjectRead,
-    /// Write project-relative subtrees.
-    #[serde(rename = "project.files.write")]
-    ProjectWrite,
-    /// Connect to explicit DNS host/port pairs.
-    #[serde(rename = "network.connect")]
-    NetworkConnect,
-    /// Use named secrets through a broker.
-    #[serde(rename = "secret.use")]
-    SecretUse,
-    /// Execute a verified executable identified by digest.
-    #[serde(rename = "process.execute")]
-    ProcessExecute,
-    /// Read named UI data views.
-    #[serde(rename = "ui.view.read")]
-    UiViewRead,
-    /// Inspect an exact tool argument field.
-    #[serde(rename = "response.read.tool_arguments")]
-    ToolArgumentsRead,
-    /// Rewrite an exact tool argument field.
-    #[serde(rename = "response.write.tool_arguments")]
-    ToolArgumentsWrite,
-    /// Inspect provider text.
-    #[serde(rename = "response.read.text")]
-    ResponseTextRead,
-    /// Rewrite provider text.
-    #[serde(rename = "response.write.text")]
-    ResponseTextWrite,
-}
-
-/// One structured scope atom, never a glob, shell command, or arbitrary JSON.
-///
-/// Project paths use portable, case-sensitive `/` components. Absolute paths,
-/// dot components, backslashes, device names, and platform-ambiguous characters
-/// are rejected instead of being rewritten into a potentially broader grant.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum CapabilityScope {
-    /// A project-root-relative subtree, including all descendants.
-    ProjectSubtree {
-        /// Non-empty portable path; the project root itself is not expressible.
-        path: String,
-    },
-    /// An exact ASCII DNS host and TCP port (no wildcards/IP/URL syntax).
-    NetworkEndpoint {
-        /// Case-insensitive DNS name, canonicalized to lowercase.
-        host: String,
-        /// Explicit non-zero TCP port.
-        port: u16,
-    },
-    /// An exact registry identifier, for a secret or UI view.
-    Named {
-        /// Case-sensitive identifier.
-        id: String,
-    },
-    /// An exact content digest, not a path resolved through PATH.
-    ExecutableDigest {
-        /// 32-byte hexadecimal digest, canonicalized to lowercase.
-        digest: String,
-    },
-    /// An exact field. Parent pointers do not imply descendant field authority.
-    ToolField {
-        /// Exact tool name.
-        tool: String,
-        /// Non-root RFC 6901 pointer, with valid `~0`/`~1` escapes only.
-        pointer: String,
-    },
-    /// Provider text as a whole; does not include credentials or tool arguments.
-    // Keep this a struct variant: Serde's internally tagged unit variants ignore
-    // additional map keys, even with enum-level deny_unknown_fields.
-    ResponseText {},
-}
-
-/// A version-1 manifest request. Display reasons do not affect authorization.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapabilityRequest {
-    /// Exact registered capability.
-    pub name: CapabilityName,
-    /// Structured scope compatible with that capability.
-    pub scope: CapabilityScope,
-    /// A part cannot run unless the entire required scope is effective.
-    pub required: bool,
-    /// Human-facing explanation only, excluded from semantic equality.
-    pub reason: String,
 }
 
 /// Validated atomic authority. Fields are private to prevent unchecked grants.
@@ -460,7 +347,7 @@ fn intersection(
     )
 }
 
-fn validate_identifier(value: &str) -> Result<(), CapabilityError> {
+pub(crate) fn validate_identifier(value: &str) -> Result<(), CapabilityError> {
     if value.is_empty()
         || value.len() > 128
         || !value.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
@@ -536,7 +423,7 @@ fn normalize_scope(
                 port,
             })
         }
-        (N::SecretUse | N::UiViewRead, S::Named { id }) => {
+        (N::SecretUse | N::UiViewRead | N::PlaintextRead, S::Named { id }) => {
             validate_identifier(&id)?;
             Ok(S::Named { id })
         }
@@ -561,6 +448,135 @@ fn normalize_scope(
             Ok(S::ToolField { tool, pointer })
         }
         (N::ResponseTextRead | N::ResponseTextWrite, S::ResponseText {}) => Ok(S::ResponseText {}),
+        (N::PackagedCodeExecute, S::PackagedCode {}) => Ok(S::PackagedCode {}),
+        (N::ItemRead, S::ItemKind { item }) => Ok(S::ItemKind { item }),
+        (N::ProcessAmbient, S::Ambient { facility }) => Ok(S::Ambient { facility }),
+        (N::CatalogRead, S::CatalogDigest { id, digest }) => {
+            validate_identifier(&id)?;
+            Ok(S::CatalogDigest {
+                id,
+                digest: canonical_digest(&digest)?,
+            })
+        }
+        (
+            N::RuleApply,
+            S::Rule {
+                id,
+                role,
+                mut applicability,
+                mut read_set,
+                mut write_set,
+                mut composes_after,
+                mut policy,
+            },
+        ) => {
+            validate_identifier(&id)?;
+            for filter in [
+                &mut applicability.providers,
+                &mut applicability.clients,
+                &mut applicability.tools,
+            ] {
+                for id in filter.iter() {
+                    validate_identifier(id)?;
+                }
+                filter.sort();
+                filter.dedup();
+            }
+            for (targets, write) in [(&mut read_set, false), (&mut write_set, true)] {
+                for target in targets.iter() {
+                    use ah_domain_types::active_proxy::ResponseTarget;
+                    match target {
+                        ResponseTarget::ToolField { tool, pointer } => {
+                            normalize_scope(
+                                if write {
+                                    N::ToolArgumentsWrite
+                                } else {
+                                    N::ToolArgumentsRead
+                                },
+                                S::ToolField {
+                                    tool: tool.clone(),
+                                    pointer: pointer.clone(),
+                                },
+                            )?;
+                        }
+                        ResponseTarget::Text {} => {}
+                    }
+                }
+                targets.sort();
+                targets.dedup();
+            }
+            for predecessor in &composes_after {
+                validate_identifier(predecessor)?;
+            }
+            composes_after.sort();
+            composes_after.dedup();
+            policy.item_kinds.sort();
+            policy.item_kinds.dedup();
+            for path in &policy.required_project_evidence {
+                normalize_scope(N::ProjectRead, S::ProjectSubtree { path: path.clone() })?;
+            }
+            policy.required_project_evidence.sort();
+            policy.required_project_evidence.dedup();
+            for executable in &mut policy.required_executables {
+                validate_identifier(&executable.catalog_id)?;
+                executable.digest = canonical_digest(&executable.digest)?;
+                executable.version_range =
+                    executable.canonical_version_range().map_err(CapabilityError::InvalidScope)?;
+            }
+            policy.required_executables.sort();
+            policy.required_executables.dedup();
+            normalize_scope(
+                N::PluginResources,
+                S::ResourceBudget {
+                    limits: policy.limits.clone(),
+                    concurrency: ah_domain_types::active_proxy::Concurrency {
+                        max_in_flight: 1,
+                        order_independent: true,
+                    },
+                },
+            )?;
+            Ok(S::Rule {
+                id,
+                role,
+                applicability,
+                read_set,
+                write_set,
+                composes_after,
+                policy,
+            })
+        }
+        (
+            N::PluginResources,
+            S::ResourceBudget {
+                limits,
+                concurrency,
+            },
+        ) => {
+            // Structural maximums only: owner ceilings and runtime confinement
+            // remain independent hard checks, not implied by these requests.
+            if limits.deadline_ms == 0
+                || limits.deadline_ms > 300_000
+                || limits.memory_bytes == 0
+                || limits.memory_bytes > 16 * 1024 * 1024 * 1024
+                || limits.max_message_bytes == 0
+                || limits.max_message_bytes > 32 * 1024 * 1024
+                || limits.queue_capacity == 0
+                || limits.queue_capacity > 4096
+                || limits.stderr_bytes == 0
+                || limits.stderr_bytes > 32 * 1024 * 1024
+                || limits.restart_budget > 100
+                || concurrency.max_in_flight == 0
+                || concurrency.max_in_flight > 1024
+            {
+                return Err(CapabilityError::InvalidScope(
+                    "unsupported process resource ceiling".into(),
+                ));
+            }
+            Ok(S::ResourceBudget {
+                limits,
+                concurrency,
+            })
+        }
         _ => Err(CapabilityError::InvalidScope(
             "scope kind is not registered for this capability".into(),
         )),
