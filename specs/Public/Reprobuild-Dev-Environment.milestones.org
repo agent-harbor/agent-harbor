@@ -229,9 +229,9 @@
     - ../reprobuild/libs/repro_dev_env_engine/src/repro_dev_env_engine.nim — interface path and provisioning-mode resolution
 
 *** Outstanding Tasks
-    - [-] Decide whether `repro dev-env export` should apply tool ops, and
-          what that means for the deactivation tamper seal. **Measured, and
-          the answer is yes — with a trap that makes it more than a
+    - [X] Decide whether `repro dev-env export` should apply tool ops, and
+          what that means for the deactivation tamper seal. **Answered yes,
+          and implemented — including the trap that made it more than a
           one-line change.**
 
           **What it does today.** =repro exec=, =repro shell= and =repro
@@ -267,10 +267,21 @@
           are computed from the project interface at activation time — so
           adding them to the emitted script without teaching the
           re-derivation to recompute them would make EVERY deactivation
-          report tampering. So the change is: emit tool ops in the export
-          plan, and recompute the same ops in the deactivation
-          re-derivation, which requires realize to be idempotent at that
-          point (it is — the prefixes exist by then).
+          report tampering.
+
+          **Both arms therefore go through one function**,
+          =devEnvToolShellOpsAt=, addressed by PATH rather than by an edge
+          because the deactivate arm has only the artifact it was handed —
+          and the interface artifact is its sibling, which is what makes
+          the path form derivable.
+
+          Verified on this project in all three states: export carries the
+          toolchain (297 lines, 123 store-path references, was 51 and
+          zero); =dev-env deactivate= of that activation returns 0 and
+          emits a script restoring PATH; and corrupting
+          =activation_script_hash= in the manifest still returns 3 with
+          "tamper detected" — so the seal gained coverage rather than
+          losing it.
     - [ ] Write `repro.lock`. The bill of materials IS complete now
           (M2 closed the last of it), and the v2 committed-lock schema does
           carry what would need pinning: `packages = [{ name, version,
