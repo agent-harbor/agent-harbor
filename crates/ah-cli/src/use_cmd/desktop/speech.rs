@@ -765,7 +765,6 @@ impl SrStartArgs {
             .map(|existing| existing.lines().filter(|l| !l.trim().is_empty()).count() as u64)
             .unwrap_or(0);
 
-        let buffer = self.buffer_for_capture();
         let captured = tokio::task::spawn_blocking(move || {
             let mut events: Vec<SpeechEvent> = Vec::new();
             let count = announcements::observe_announcements(
@@ -800,10 +799,12 @@ impl SrStartArgs {
         .await??;
 
         let (_delivered, events) = captured;
+        // The log file is the only channel out of this capture. The notification
+        // backend is a bounded, self-contained run with no long-lived manager to
+        // hang an in-process buffer off, and `sr-get-speech` reads the log from a
+        // separate process anyway -- so a buffer here would be written and then
+        // dropped unread. Appending to the log is the whole durable step.
         append_events_to_log(&log_path, &events)?;
-        for event in &events {
-            buffer.push(event.clone());
-        }
 
         if self.json {
             let dr = DesktopResult {
@@ -830,16 +831,6 @@ impl SrStartArgs {
             );
         }
         Ok(())
-    }
-
-    /// A buffer for the in-process view of the capture.
-    ///
-    /// The notification backend is a bounded, self-contained run, so unlike the
-    /// socket path there is no long-lived manager to hang this off; the log
-    /// file is the durable channel and this exists so the events are queryable
-    /// before the process exits.
-    fn buffer_for_capture(&self) -> SpeechEventBuffer {
-        SpeechEventBuffer::new()
     }
 }
 
