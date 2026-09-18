@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-09-14
 ---
 
+<!-- cspell:words GARM GOSTI -->
+
 # Using Agent Harbor for CI Purposes
 
 ## Summary
@@ -77,7 +79,7 @@ Every CI job OWNS a resource set (a sandbox or VM or cloud instance + its
 `cleanup_token`, workspace snapshot, process tree, bound ports). The runtime MUST
 record the owning entry in the resource ledger **before** the resource is created
 (record-then-create). A recorded-but-not-yet-created entry is harmless (the reaper
-finds nothing to free); a created-but-unrecorded resource is an unreapable leak.
+finds nothing to free); a created-but-unrecorded resource is a leak that cannot be reaped.
 Cloud instances MUST be created with an owner tag (job id + a campaign tag) so they
 are reapable even if the ledger entry is lost.
 

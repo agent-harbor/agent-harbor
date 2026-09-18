@@ -1,0 +1,2266 @@
+#+TITLE: Active Proxy Campaign Continuation Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Publish the independently reviewed a3eee+70652df integration only after its normal signed merge and actual HEAD checks recorded in the external review checkpoint, preserving attested platform50a2; then require PR546 CI/protected landing. Serial focused native review and the real wrong-pin mutation pass; the upstream Unix-only enroll-share integration test remains locally unqualified, not a Windows zero-test pass. No new milestone. Product CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
+  :last_updated: 2026-09-18
+  :current_milestone: EX18e
+  :executive_summary: EX18e is implemented and published as e1bdd, not yet landed in product dev. Signed a3eee294 completes the accepted nine-path integration and real HEAD source checks. Independent review accepts the pinned upstream70652df integration, preserving all EX18e bytes and landed, attested platform50a2 while retaining the upstream anonymous-denial logging and enroll-share coverage. Serial focused native qualification and the wrong-pin mutation pass; normal merge/HEAD evidence is recorded separately before publication. PR546 required CI/protected landing remain open.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Deliver opt-in programmable Active Proxy with per-plugin processes, capability grants, update approvals, level-triggered Inbox health/update notifications, one daemon-owned tray, and production-MITM real-agent integration coverage.
+  :related_specs: [[file:Extras.md][Extras]], [[file:Extras.milestones.org][EX18–EX20]]
+  :END:
+
+  Development moved to the upstream-synced =active-proxy-campaign-20260916=
+  branch/worktree initially at =89dccd20dfcadddcdaafcc0d2d98e473fb33dc45=.
+  At the author/reviewer boundary it fast-forwarded to
+  =5e5361099837531b66e3821834f096a338de5c70= (upstream Claude OAuth validation,
+  no overlap with this slice). Author Rust gates below ran at the preceding
+  =89dccd20= base; the independent reviewer reran the complete package and strict
+  package Clippy against =5e5361099= as recorded below, without relabeling the
+  earlier results as post-sync validation. The old
+  =D:/ah/repro-support/agent-harbor= checkout and its unfinished local work are
+  preserved, not reset, bulk-copied, or used as the new baseline. Another agent
+  previously owned general test-suite stabilization; the user now reports being
+  the sole maintainer. Continue regular fetch and reviewed integration of upstream
+  fixes. Do not resume the old SQLx/M0 repair queue as an
+  implicit feature prerequisite. A further non-overlapping fast-forward integrated
+  upstream =6e5b08aeb2b4f3661ea67bc10ddcd4b3ef9228bd= and checked out its exact
+  clean platform gitlink =4066437029f3b920fd587a3b0d6f2b42f2ed30f2=. The complete
+  package and scoped Clippy were rerun at that new base, not inferred from the
+  previous verdict. The signed feature candidate was subsequently published as
+  =bb7ed4af6a3f5bc32d85831e727ffd9188eca91f= in
+  [[https://github.com/agent-harbor/agent-harbor/pull/546][PR546 against dev]].
+
+  The user now authorizes frequent upstream synchronization and landing accepted
+  campaign work to development mainline. On 2026-09-16 the user explicitly asked
+  to remove the external maintainer approval requirement because they are the
+  sole maintainer. The parent changed only =required_approving_review_count=
+  from 1 to 0 using =gh= and verified every other protection field was unchanged.
+  The protected =dev= branch still requires its existing CI checks and strict
+  up-to-date policy. Do not bypass those checks, force-push, or use the
+  stable/release branch. Independent sub-agent review and mutation testing remain
+  mandatory; this removes only the GitHub human-approval dependency. Parent acceptance
+  precedes the scoped signed commit and publication. Fetch on resume, milestone
+  boundaries and before publication; integrate unrelated upstream changes between
+  stable test epochs and revalidate affected gates. This permission does not turn
+  a package-only pass into full-suite evidence or close unimplemented milestones.
+
+  The original campaign remains in scope: EX18, Notification Routing A.8, EX19,
+  Plugin Framework X10 (=ah-plugin-host=), A.9, EX20, the single Tier-1 daemon
+  tray (M12j/GUI M9), and Active Proxy M0–M14. M0 benchmark, cost-model and ADR
+  acceptance remain required; only the obsolete SQLx/M0 repair queue was retired.
+  EX18–EX20 are ported here; the
+  other original normative plans remain preserved in the old checkout until
+  their scoped integration onto upstream. This pointer does not supersede or
+  weaken their deliverables, including all real-agent production-MITM scenario
+  cells, both direnv and formatter pilots, ordered plugin composition, opt-in
+  session freezing, process isolation, crash supervision, update suppression,
+  and aggregate Inbox/tray counts.
+
+* Milestones
+
+** EX18e: Typed Active Proxy Packaging and Captured Inspection
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Add strict, versioned Active Proxy parts and reusable typed security metadata.
+    - [x] Capture nested manifests, executables and resources with the existing bounded no-follow snapshot.
+    - [x] Derive signed requests only from account-authenticated immutable verification evidence.
+    - [x] Share typed, inert inspection across library, CLI, HTTP and Marketplace.
+    - [x] Preserve same-capability code updates while detecting every security-request change.
+
+*** Verification
+    - test_name: test_active_proxy_signed_capture_and_security_dimensions
+      file: crates/ah-extras/tests/active_proxy_packaging.rs
+      description: Real mixed signed packages retain captured requests and reject tampering; code-only and security changes traverse the shared update comparator.
+      status: passing
+    - test_name: test_active_proxy_capture_rejects_mismatched_declared_digests
+      file: crates/ah-extras/tests/active_proxy_packaging.rs
+      description: Direct unsigned capture rejects independently mismatched executable, resource and composition-fixture digests before any outer signature/hash check; restored manifests each capture successfully.
+      status: passing
+    - test_name: test_active_proxy_strict_schema_and_inert_install
+      file: crates/ah-cli/tests/extras_cli_subcommands.rs
+      description: Malformed parts fail before mutation and a runnable hermetic probe with independent positive control proves inspection/install never execute code.
+      status: passing
+    - test_name: test_active_proxy_strict_schema_and_legacy_authority
+      file: crates/ah-extras/tests/active_proxy_packaging.rs
+      description: Strict nested/routing metadata and supported constraints reject; genuine legacy v1 remains audit-only, never account grant authority.
+      status: passing
+    - test_name: test_active_proxy_openapi_preserves_runtime_resource_schema
+      file: crates/ah-rest-api-contract/tests/active_proxy_openapi.rs
+      description: The real generated contract keeps runtime CPU/memory limits distinct from Active Proxy resource ceilings and validates both wire shapes.
+      status: passing
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0
+      description: Current complete package after the new merge epoch.
+      status: passing
+    - test_name: just test-rust-package-focused ah-rest-server --test extras_rest_lifecycle --test extras_marketplace_browse --locked --retries 0
+      description: Actual shared HTTP inspection and Marketplace consumers.
+      status: passing
+
+*** Implementation Details
+    Single-commit upstream sync (2026-09-18): signed, reviewed
+    =a3eee29451e133430e7b45ee94f53c3e115a7ce8= passed actual committed-HEAD
+    source and release-identity contracts before fresh fetch found exactly
+    =70652dfbfc65728780d44d035c768d19b691a190= above =02e7=. The normal
+    no-commit merge preserves its six non-lock paths exactly. The only conflict
+    is the upstream platform lock tuple advancing to older =806=; retaining
+    the independently accepted =50a2= tuple leaves =flake.lock= byte-identical
+    to =a3eee=. Platform stays clean at =50a2=, all three source oracles and
+    legacy identity are unchanged, and no new Nix attestation is needed.
+    All 18 actual locked metadata graphs pass (2187-byte
+    =ex18e-upstream706-metadata-20260918.log=), as does the normal real
+    source-pin contract (72-byte =ex18e-upstream706-source-pin-20260918.log=).
+    The new CLI share test is inside the pre-existing file-wide =cfg(unix)=
+    guard. It is not run as an empty Windows selection. Upstream Fleet-Connect
+    marks it passing, but no new unique runtime log is supplied there, and no
+    explicit workflow lane for this integration binary is found; required
+    general Rust CI uses unit shards. This is inherited Unix coverage not
+    locally qualified, not permission to remove the guard or expand CI.
+    Native focused local-db library and REST enrollment gates retain normal
+    PostgreSQL/resource setup and =--locked --retries 0=; the handler fixtures
+    themselves use the existing in-process database rather than proving a new
+    PostgreSQL handler path. The final serial local-db gate passes 302/302,
+    zero skips (73597-byte =ex18e-upstream706-local-db-serial-20260918.log=,
+    retained JUnit 58308 bytes); REST passes 12/12, zero skips (12564-byte
+    =ex18e-upstream706-rest-20260918.log=, retained JUnit 3481 bytes).
+    The original 302-pass local-db log is retained as provisional recipe
+    evidence because the REST prelude overlapped; REST's actual database,
+    test and report phase began after local-db shutdown and JUnit capture.
+    The final local-db rerun began only after REST fully exited; subsequent
+    recipes are serial. All applicable normal seven-path hooks pass without
+    rewrites (26807-byte =ex18e-upstream706-seven-path-hooks-20260918.log=),
+    including strict workspace all-target Clippy, actual per-file rustfmt,
+    and milestone lint with a freshly built CLI. Unmatched hooks are not
+    claimed as executed. Only this result/status prose was updated afterward;
+    independent review owns final ledger checks. At that author boundary the
+    integration was uncommitted and unpublished, awaiting the review below.
+
+    Independent upstream706 review (2026-09-18) verifies all six upstream
+    non-lock blobs exactly, all 23 non-ledger feature files against signed
+    =e1bdd=, and the unchanged attested =50a2= source identity. Author JUnit
+    contains the stated 302 and 12 actual tests plus one setup entry per file.
+    Serial independent native reruns pass the new local-db case (1 executed,
+    301 deliberately filtered, no ignored tests) and the complete REST target
+    (12/12, zero skips). Logs are
+    =ex18e-upstream706-review-local-db-qualified-20260918.log= and
+    =ex18e-upstream706-review-rest-20260918.log=, with separate retained JUnit.
+    The initial reviewer filter invocation failed at Bash parsing before any
+    test executed; its log is retained, not counted as test evidence.
+    Temporarily restoring the actual upstream =806= tuple in =flake.lock=
+    causes the unchanged real-HEAD release guard to reject precisely the
+    unreviewed immutable input. Exact restoration of =50a2= passes the same
+    guard; no expected value, test assertion or platform checkout was changed.
+    The wrong-pin and restored-positive logs retain both control outcomes.
+    Genuine signed-merge hooks, actual postcommit HEAD contracts, signature,
+    expected-parent and clean-tree checks are recorded in
+    =D:/ah/repro-support/ex18e-upstream706-review-evidence-20260918.json=
+    before publication rather than assuming future verdicts here. Prior
+    full-root/full-spec failures and the Unix-only CLI limitation remain open;
+    this bounded integration does not claim a new broad-suite or protected-CI pass.
+
+    Final independent root review (2026-09-18) accepts the exact nine-path
+    =b06f7b8 + 02e7= integration against the landed =50a2ed5= GitHub source
+    attestation. All three independent revision/NAR/time oracles, product lock,
+    staged gitlink, clean checkout and current Org-Team marker agree; frozen
+    legacy identity and every source assertion remain unchanged. All 23
+    non-ledger EX18e feature files retain their signed =e1bdd= bytes. The
+    accepted real both-workspace Cargo regression and upstream research document
+    are preserved, with no extra implementation or test-policy changes.
+    Independent reruns reject 209 source mutants, 12 release-identity mutants
+    and the precise missing-marker control, then accept the restored staged
+    identity (823-byte =ex18e-final-root-review-source-20260918.log=). This is
+    explicitly source/staged evidence, not a committed-HEAD or Nix execution.
+    Genuine final hooks, expected-parent signed merge, real postcommit source
+    contracts and final signature/clean-tree checks are separately recorded in
+    =D:/ah/repro-support/ex18e-final-root-review-evidence-20260918.json= before
+    publication. No future verdict or protected CI success is assumed here.
+    Prior complete platform, lint and runtime mutation evidence retains its
+    original epoch; broad Rust/full-spec checks are not repeated for pin metadata.
+
+    Final root source-pin epoch (2026-09-18): parent verification and normal
+    fast-forward publication land signed platform hook repair
+    =035373870581f20c2b28686bf2eeb29c3094b843= followed by signed lock repair
+    =50a2ed524a1c3ef1b9b59d9e47e6554d034b7194= on platform =dev=. The exact
+    final revision has a fresh actual GitHub-type Nix fetchTree attestation:
+    NAR =sha256-u17zJ8RwlyxCUaBq4k8iHrlPHiFoW0PSOx6Ao+QlJb8==,
+    lastModified =1789688188=, with the NAR independently hashed and the
+    timestamp agreeing with the commit (458-byte
+    =ex18e-github-pin-landed-platform50a2-20260918.log=). This is new evidence,
+    not relabeled =806= attestation.
+
+    The open product merge still has =HEAD=b06f7b845= and =MERGE_HEAD=02e7a5f=.
+    The staged platform gitlink and clean checkout now name =50a2ed5=; only
+    the platform lock tuple, the three independent source-oracle literals and
+    current Org-Team identity/metadata are reconciled with it. Original
+    =platform.original.ref=dev= and the frozen legacy platform identity remain
+    unchanged. The upstream research document and reviewed root lock regression
+    are preserved. No feature implementation, source assertion, CI policy or
+    shared Git configuration changes; no broad Rust rebuild is repeated.
+    Historical source/runtime results below retain their original revisions.
+    Current source-only checks pass 109 source, 36 lint-source, 22 platform-shim
+    and 42 private-URL mutations, the actual staged identity, 12 release-source
+    identity mutations and the exact required-marker negative control (823-byte
+    =ex18e-final-pin-source-20260918.log=). These do not execute Nix or fake-Nix
+    runtime. Both complete workspace graphs and all eight targets each pass
+    actual locked metadata (2187-byte =ex18e-final-pin-metadata-20260918.log=).
+    The real =just test-devops-modules-ci-contract= rejects the still-old
+    committed gitlink, as required before a root commit (255-byte
+    =ex18e-final-pin-precommit-head-20260918.log=; exact 82-byte diagnostic in
+    =devops-modules-ci-contract.MA3kCc.log=). No HEAD substitution or weakened
+    identity assertion is used to manufacture a pre-commit pass.
+    Normal explicit nine-path hooks pass without rewrites (3815-byte
+    =ex18e-final-pin-nine-path-hooks-20260918.log=), including all 11 real lock
+    regressions in 40.857s, zero skips, and both current milestone files through
+    the freshly built CLI. No matching Rust lint/format work is counted as
+    executed. Only this gate-provenance paragraph is added after the run;
+    independent review owns final hooks. All author-owned processes exit.
+    Product PR546 still requires final root review/commit, actual committed-HEAD
+    source checks, current required CI and protected landing. Native staged
+    identity checks cannot stand in for the not-yet-created root commit.
+
+    Independent platform repair closure (2026-09-18): the real hook suite
+    passes 3/3 before mutation (7.180s) and after exact author-byte restoration
+    (7.012s), with no skips. Four serial semantic controls are rejected:
+    removing normalization reproduces valid-message =ENOENT=; deriving the
+    default message triggers its opposing actual =type-enum= policy; swallowing
+    commitlint failure falsely accepts invalid input; disabling =always_run=
+    returns a silent missing-file skip that the real-hook assertion catches.
+    No setup/compiler failure, empty selection or source-only assertion is
+    substituted for those behavioral failures. Complete unique fixture logs and
+    outer logs are retained in the external review evidence below.
+
+    Actual normal platform hooks pass both changed hook paths without rewrites
+    (1232-byte =ex18e-commitmsg-review-hooks-20260918.log=). Parent acceptance
+    authorized separate signed commits, both local and verified at that handoff:
+    =035373870581f20c2b28686bf2eeb29c3094b843= contains only hook config and its
+    regression; =50a2ed524a1c3ef1b9b59d9e47e6554d034b7194= contains only the
+    single =ah-local-db -> hex= lock insertion. Genuine normal pre-commit and
+    commit-msg hooks pass for both (2209-byte hook-commit log, 1659-byte lock-
+    commit log). The first partial commit preserves the lock through normal
+    Prek temporary-patch handling; its exact accepted hash is verified afterward.
+    Both signatures verify against the expected maintainer key, and platform
+    is clean. Review makes no root commit, push or remote change.
+
+    At that earlier handoff, the root merge was =b06f7b8 + 02e7= and its index
+    still deliberately named =806= while the clean platform checkout was the
+    new reviewed =50a2ed5=.
+    No final-revision NAR/time is invented. Parent publication/landing, actual
+    GitHub source attestation, product pin reconciliation and protected CI are
+    separate remaining gates. Earlier accepted 689-test platform and lint
+    evidence belongs to the unchanged Rust/lock inputs and is not rerun or
+    relabeled as new hook-only test execution. Final commit/signature/hash and
+    ledger-hook evidence is recorded in
+    =D:/ah/repro-support/ex18e-commitmsg-review-evidence-20260918.json=.
+
+    Bounded commit-message repair (2026-09-18): the platform hook now resolves
+    its received filename to a native absolute path before root Yarn changes
+    the working directory. It does not derive or substitute =COMMIT_EDITMSG=;
+    the same real commitlint configuration and failure propagation remain.
+    The permanent =contracts/test_commit_message_hook.py= installs genuine
+    Prek hooks in isolated Git fixtures with separate metadata and checks
+    relative/absolute spaced filenames, native Windows paths, an opposing
+    default message, real policy rejection and input-byte preservation.
+    The original entry rejects a valid selected message with the exact wrong-
+    directory =ENOENT= (877-byte =ex18e-commitmsg-author-red-20260918.log=;
+    unique complete test log 3255 bytes).
+
+    The first corrected run passes path/policy controls but exposes Prek's
+    missing-file filter returning success without executing commitlint. The
+    900-byte =ex18e-commitmsg-author-green-20260918.log= retains that genuine
+    two-of-three failure. Narrow =always_run: true= now sends a filtered-out
+    input to the explicit one-filename check, and the test rejects silent
+    skips. All three tests then pass in 9.166s (106-byte
+    =ex18e-commitmsg-author-green-final-20260918.log=), with unique full logs
+    under =platform/target/test-logs/commit-message-hook/=. The actual platform
+    checkout's generated Git hook accepts the valid supplied file and rejects
+    the invalid one for =type-enum= (763-byte
+    =ex18e-commitmsg-author-actual-hook-20260918.log=). The author creates no commit.
+    A scoped normal platform pre-commit lane runs this regression whenever its
+    config or test changes; fixture invocation is commit-msg-only, not recursive.
+    No CI workflow, Yarn policy, shared Git configuration or Rust source changes.
+    The accepted lock edge remains separate and unchanged; broad Rust gates
+    are not rerun. Final scoped normal hooks pass the root ledger and both
+    platform hook paths, then the actual generated platform Git hook again
+    accepts valid input and rejects invalid input for =type-enum= (4373-byte
+    =ex18e-commitmsg-author-final-hooks-20260918.log=, exit zero). No files are
+    rewritten. Only this result paragraph is added afterward; independent final
+    review remains pending. All author-owned processes exit. Hook qualification
+    is distinct from platform publication and source-pin reconciliation.
+
+    Bounded lock-repair epoch (2026-09-18): accepted signed local integration
+    =b06f7b845d1b56fea8cac2d5aa7d6a477b22d929= is the completed outcome of the
+    preceding =022df= review below, including normal commit hooks and actual
+    committed-HEAD contracts. The next normal no-commit merge is pinned to
+    product =02e7a5f7ba8bdfe4e4dc41d60371ed818b1feb2e= and platform dev
+    =806584cdb28bc6342363e5e0f1f3e4a2ddb1373f=, not platform default main.
+    It has no conflicts: the product delta contains only research documentation
+    and the platform gitlink. EX18e feature implementation remains unchanged.
+
+    Before any repair, actual native Repro Cargo metadata rejects the platform
+    lock with exit 101 (=ex18e-lock-repair-before-metadata-20260918.log=,
+    282 bytes). Both original lockfiles remain byte-identical. The permanent
+    =test_the_workspace_lock_satisfies_every_supported_target= now independently
+    requires both root and platform manifests, checks each returned Cargo
+    workspace identity and all eight production target labels plus the complete
+    graph, and preserves both lockfiles even on failure. It uses real Cargo,
+    not mocks, skips or a hard-coded dependency rule. Its first run against
+    untouched =806= fails precisely on the platform complete graph after all
+    nine root checks pass (=ex18e-lock-repair-regression-red-20260918.log=,
+    1213 bytes; unique full test log 72802769 bytes).
+
+    Configured =just refresh-cargo-locks= restores exactly the missing
+    =ah-local-db -> hex= edge in =platform/Cargo.lock=; the root lock and every
+    version and other edge are unchanged (422-byte
+    =ex18e-lock-repair-refresh-20260918.log=). Both-workspace locked metadata
+    subsequently passes all 18 graphs (2187-byte
+    =ex18e-lock-repair-metadata-green-20260918.log=). The entire real lock-guard
+    suite passes 11 tests, zero skips, in 25.721s (116-byte
+    =ex18e-lock-repair-regression-green-20260918.log=); the extended repository
+    test retains 93654555 bytes of full unique output under
+    =target/test-logs/cargo-lock-gate/=. Full platform qualification passes
+    689/689 tests, zero skips, in 116.393s through direct
+    =just test-platform --locked --retries 0= with two workers, unchanged resource
+    guards and real ephemeral PostgreSQL (228237-byte
+    =ex18e-lock-repair-platform-20260918.log=; retained JUnit 141100 bytes).
+    No broader root rebuild or environment/CI policy repair is part of this
+    bounded change. All external logs are under =D:/ah/repro-support/=.
+    Normal explicit changed-path hooks pass all 11 applicable checks, including
+    both-workspace metadata, the regression suite and the freshly built CLI
+    milestone linter (=ex18e-lock-repair-hooks-20260918.log=, 2378 bytes), with
+    no file rewrites. Only this provenance paragraph is added afterward; final
+    independent review hooks remain pending. All author-owned processes exit.
+
+    At the author handoff, the repaired platform commit does not exist yet. Product =flake.lock=,
+    source oracles and historical pin prose are intentionally not relabeled.
+    The parent's real GitHub-type Nix fetch and independent path hash establish
+    =806= only (=ex18e-github-pin-upstream806-20260918.log=, 458 bytes), not the
+    future lock-repair revision. Independent repair review, a real platform
+    commit/landing, fresh final-revision NAR/time, product source reconciliation
+    and required protected-branch CI/landing remain pending. The product merge
+    stays open at this author boundary; the author makes no commit or push.
+
+    Independent lock review preserves that exact one-edge production repair.
+    The complete real-Cargo regression suite passes 11/11, zero skips, before
+    mutation (27.086s) and after exact hash restoration (22.363s). Four serial
+    controls are killed for their intended reasons: removing the platform hex
+    edge causes actual Cargo exit 101 on its complete graph after nine root
+    passes; omitting platform from the production workspace tuple fails the
+    independent coverage invariant before Cargo; routing platform metadata to
+    the real root manifest fails the returned workspace identity; dropping only
+    platform's ARM64 Windows target fails the required graph tuple after 17
+    successful real metadata calls. No Cargo result is mocked, no test assertion
+    weakened, and the pre-Cargo coverage control is not called runtime evidence.
+    Unique full test logs and the four outer failure logs are retained; no
+    compiler/setup failure or empty selection is counted as a mutation kill.
+
+    Independent =just test-platform --locked --retries 0= passes all 689 tests,
+    zero skips, in 117.746s with two compile workers, unchanged resource guards,
+    real ephemeral PostgreSQL and normal shutdown (228072-byte
+    =ex18e-lock-review-platform-20260918.log=, retained JUnit 141100 bytes).
+    Review provenance is retained in
+    =D:/ah/repro-support/ex18e-lock-review-evidence-20260918.json=.
+    Configured both-workspace =just lint-rust= passes root (4m14s) and platform
+    (9.51s), with only the existing SQLx future-version advisory (16278-byte
+    =ex18e-lock-review-lint-rust-20260918.log=). Normal explicit four-staged-path
+    root hooks pass without rewrites (2378-byte
+    =ex18e-lock-review-root-hooks-20260918.log=), including the complete real
+    lock regression and freshly built CLI milestone gate. The direct metadata
+    hook has no matching file because this selection contains the platform
+    gitlink rather than nested =Cargo.lock=; that skip is not a metadata pass.
+
+    At the preceding lock-review boundary, the authorized platform-only commit
+    was blocked, not created. Its actual
+    platform pre-commit passes, but commit-msg tries to open the message under
+    =D:/ah/.repo/= instead of the actual =D:/ah/repro-support/.repo/=
+    (2316-byte =ex18e-lock-review-platform-commit-20260918.log=). Supplying the
+    absolute message to unchanged Prek and using canonical absolute Git-dir and
+    work-tree with real =git hook run commit-msg= reproduce the failure; the
+    latter log is 1159 bytes. Direct configured Yarn commitlint accepts the
+    actual absolute message, but this is diagnostic evidence, not a substitute
+    for normal hooks. Installed commitlint finds the Git root by walking from
+    its CWD, so Git-dir flags do not correct Yarn's top-level script directory.
+    No hook, source assertion, Git configuration or message rule is weakened.
+    At that boundary, the exact one-edge lock remained staged on dedicated
+    platform branch =fix/platform-local-db-lock-20260918= at =806= and the
+    product merge remained open. The separately authorized hook-path correction
+    and independent review above resolve this commit blocker.
+    Product commit/publication and fresh final-revision Nix attestation are not
+    supplied by these native tests. Earlier root/full-spec limitations remain.
+
+    Landing integration epoch (2026-09-18): the user now requires landing EX18e
+    in protected =dev=, not merely publishing PR546. Signed published feature
+    =e1bddf837dba7f7111b8e55a1c56430bad141851= is merged without committing with
+    pinned =022df99aca34edc9824b7fe2858eafd7dc05c33a= (34 upstream commits after
+    =a2f9865=). The clean platform checkout is the exact merged gitlink
+    =5df0808867e42ed82fe4cbac755d298439810c7a=. No branch protection, CI behavior,
+    test selection, retry policy or runtime implementation is changed locally.
+
+    Two conflicts were resolved by combining histories. The Nix contract keeps
+    all reviewed =PLATFORM_*= references and assertions, updating only the three
+    independent constants to the upstream revision/NAR/time. Org-Team retains
+    upstream pin changes while preserving historical log attribution, pending
+    current-pin qualification and the absence of a fresh local Nix attestation.
+    The root lock retains the existing capability-filesystem dependencies and
+    the two upstream dependency edges (=ah-local-db -> hex= and
+    =ah-rest-server -> ah-device-id=); no independent dependency update occurs.
+    All 24 reviewed feature blobs match =e1bdd= after the mechanical merge;
+    only this subsequent campaign-ledger update intentionally changes one of
+    those 24 paths. Immutable per-path hashes are retained in
+    =D:/ah/repro-support/ex18e-integration-feature-inventory-20260918.json=.
+
+    Narrow native author evidence uses direct Just/Repro without shell overrides,
+    WSL or retired =env.ps1=. Full logs are under =D:/ah/repro-support/=:
+    - =ex18e-integration-extras-20260918.log=: 116/116, zero skips, 30863 bytes;
+      matching retained JUnit is 25326 bytes. Resource guards, ephemeral
+      PostgreSQL and =--locked --retries 0= remain intact.
+    - =ex18e-integration-lock-metadata-20260918.log=: both complete workspace
+      graphs and all eight configured target triples pass =--locked=, 2187 bytes.
+    - =ex18e-integration-source-contracts-20260918.log=: existing source oracles
+      reject 109 source, 36 lint-source, 22 platform-shim and 42 URL mutations;
+      staged gitlink, clean checkout, lock and independent constants agree,
+      336 bytes. This is source-only evidence, not a Nix/runtime pass.
+
+    The normal =test-devops-modules-ci-contract= fails its committed-HEAD guard:
+    =HEAD:platform= still names the pre-merge pin until a reviewed commit exists
+    (255-byte outer log, 82-byte =devops-modules-ci-contract.AQS1Z9.log=).
+    The native private-URL runtime fails the path-adjacency guard, before Nix
+    work (178-byte outer log, 221-byte
+    =nix-flake-private-url-oracle-contract.H8cFJ1.log=). No shim workaround or
+    weaker assertion is introduced. An earlier misbound helper invocation only
+    printed Repro usage and did not execute tests. Full Nix, new-head CLI/REST,
+    platform regression and normal all-changed-path hooks remain for independent
+    post-integration review. No generic full-root rebuild is started here.
+    At author handoff, whole-merge =git diff --check= reports three upstream-only whitespace
+    findings: two ah-lib guide EOF blank lines and the intentional whitespace
+    fixture in =ah-cli/src/lint/rules.rs=. Conflict-resolution edits themselves
+    are clean; those files were preserved exactly from upstream at that point.
+    Independent landing review reproduced a conflict-resolution defect: the
+    Org-Team prose had dropped the exact =reviewed platform lock NAR= marker
+    required by the unchanged release-source validator. The 1039-byte
+    =ex18e-landing-review-marker-before-20260918.log= records that failure.
+    Restoring only the metadata phrase preserves the explicit absence of a
+    current-pin Nix attestation. The 487-byte after log accepts the actual staged
+    identity, kills a missing-marker mutation for the precise metadata reason,
+    accepts the restored positive and rejects all 12 existing identity mutants.
+    This uses the staged gitlink explicitly, not a committed-HEAD/Nix claim.
+    Independent source review also reruns 209 source mutants and seven mocked
+    Git-binding cases (303-byte
+    =ex18e-landing-review-contract-mutations-20260918.log=).
+
+    The real merged CLI/REST gates pass eight/eight, zero skips with PostgreSQL
+    and unchanged =--locked --retries 0= (12959-byte
+    =ex18e-landing-review-cli-rest-20260918.log=, retained JUnit 2910 bytes).
+    The initial normal full-spec gate fails exactly four MD049 emphasis markers
+    in an upstream ah-lib guide (43597-byte
+    =ex18e-landing-review-specs-20260918.log=). Review corrects only those two
+    prose lines from asterisks to underscores; no linter policy is weakened.
+    The complete standalone platform at =5df0808= passes 654/654, zero skips,
+    against real ephemeral PostgreSQL in 127.472s (228262-byte
+    =ex18e-landing-review-platform-20260918.log=, retained JUnit 133385 bytes).
+    The corrected full-spec run passes Markdown and 429-file CSpell but fails
+    overall: =lychee= is missing, Vale is absent and seven Mermaid blocks fail
+    with suppressed underlying diagnostics (28074-byte
+    =ex18e-landing-review-specs-corrected-20260918.log=). No SSL/parser/browser
+    cause or complete spec pass is inferred.
+
+    Initial normal hooks select all 115 integration paths. Strict root
+    workspace/all-target/all-feature Clippy, lock guards, ESLint, Markdown,
+    Rustfmt, shfmt, SPDX, freshly built CLI milestone lint and Taplo pass;
+    CSpell and Prettier fail (4858-byte
+    =ex18e-landing-review-hooks-20260918.log=). Three role-prompt terms are
+    replaced with plain-language equivalents, not dictionary exceptions.
+    Twenty formatter-touched paths retain reviewed blank-line/table/emphasis,
+    YAML quote-style and TypeScript assertion-wrapping changes. Parent review
+    caught a formatter-corrupted code glob; moving the original
+    =workflows/**/*.md= outside a bold span restores its exact meaning.
+    Configured Prettier =--check=, Markdownlint and CSpell pass all four corrected
+    paths with the literal glob asserted afterward (312-byte
+    =ex18e-landing-review-formatter-stability-20260918.log=). Both Markdown EOF
+    findings are normalized; the intentional Rust negative-control whitespace
+    remains untouched. No CI thresholds, test assertions or hook policies change.
+
+    Direct =just build-loop-driver test-ah-lib= compiles every configured
+    TypeScript dependency and passes all 232 tests across 20 files, including
+    the formatter-touched authoring assertions (138974-byte
+    =ex18e-landing-review-ah-lib-20260918.log=). Direct both-workspace
+    =just lint-rust= passes root (4m22s) and platform (16.34s), retaining only
+    the existing SQLx future-version advisory. The first actual signed-merge
+    attempt reveals that normal merge hooks select a smaller merge-specific
+    set: Clippy and Rustfmt have no matching files there, unlike the explicit
+    115-path run. That attempt does not create a commit: its fresh CLI build
+    aborts on =ah-rest-server= with a 12845072-byte allocation failure and
+    =0xc0000409= (25649-byte
+    =ex18e-landing-review-merge-commit-20260918.log=). This invocation used eight
+    compile workers after parent resource verification; earlier gates used two.
+    The allocation failure is retained without claiming a proven peak-memory
+    cause or product-source defect. Returning to two compile workers, the final
+    explicit 115-path normal hooks pass with no rewrites (2378-byte
+    =ex18e-landing-review-hooks-final-20260918.log=), including actual strict
+    all-target/all-feature Clippy and the freshly built CLI milestone gate.
+    Only this ledger's gate provenance and CI-behavior wording change afterward.
+    Genuine signed-commit
+    hooks validate their normal merge-specific selection separately; subsequent
+    committed-HEAD contracts and the final commit identity are recorded in the
+    external landing-review checkpoint, not inferred from the staged-source run.
+    Test selectors, parallelism, retries and resource guards are unchanged.
+    Protected dev landing
+    is open. Earlier full-root failures are not replaced by these focused passes.
+
+    Prior independent review uses signed local merge
+    =1c952d2df2ed1e5fde75b02d4beb8dcd81c2fd56=, integrating upstream
+    =a2f986562ac2f286772c3a70d34677646761863e= with clean platform
+    =42e3da588de1aba9735c5e8974f438a5951d9044=. The author evidence below is
+    historical at =715bbd=, not evidence for this newer epoch. Native commands
+    now use direct Just and its configured Repro shell, coherent Git 2.54.0 and
+    native Rust 1.92.0, without a Just shell override or WSL. The full root
+    recipe resolved Rust through =D:/blocksense-dev-deps/rustup=; this is not
+    an exclusively Repro-store toolchain claim. At review completion, integration
+    and feature remain unpublished; PR546 contains the earlier =bd089= diagnostic.
+
+    Current focused gates pass with unchanged guards, ephemeral PostgreSQL,
+    =--locked --retries 0=, frozen Rust sources and retained matching JUnit:
+    - =ex18e-review-extras-final-20260917.log=: 116/116, zero skips, 30922 bytes.
+    - =ex18e-review-domain-contract-final-20260917.log=: 188 domain and 245
+      contract tests pass; five unchanged ignored idempotency placeholders,
+      100109 bytes. Those placeholders are not EX18e evidence.
+    - =ex18e-review-cli-final-20260917.log=: four/four, zero skips, 4605 bytes.
+    - =ex18e-review-rest-final-20260917.log=: four/four, zero skips, 11813 bytes.
+    All logs and independent evidence are under =D:/ah/repro-support/=.
+
+    Five production mutants are killed by runtime assertions: bypassed
+    referenced digests, legacy-v1 capability authority, erased rule-bound
+    write sets with the global union preserved, opened manifest fields, and
+    removal of the actual OpenAPI resource-schema alias. The digest mutant
+    first survived the original two tests (two/two passing). The new direct
+    unsigned-capture regression then killed that exact mutant; outer artifact
+    authentication no longer masks the reference-digest check. Logs are
+    =ex18e-review-mutant-digest-existing-tests-20260917.log= (6362 bytes),
+    =ex18e-review-mutant-digest-direct-capture-20260917.log= (9986 bytes),
+    =ex18e-review-mutant-v2-account-authority-20260917.log= (5360 bytes),
+    =ex18e-review-mutant-rule-write-binding-20260917.log= (5349 bytes),
+    =ex18e-review-mutant-open-manifest-20260917.log= (11043 bytes), and
+    =ex18e-review-mutant-openapi-resource-alias-20260917.log= (5090 bytes).
+    A sixth, contained CLI-fixture mutant omitting the poisoned command's Git
+    environment scrub fails its pre-write guard (5553-byte
+    =ex18e-review-mutant-cli-missing-scrub-20260917.log=). Real read-only decoy
+    routing proves the hazard; original scope, warning and executable-marker
+    assertions remain. No process-global environment mutation or poisoned Git
+    write is used. All mutants were restored before the focused final gates.
+
+    The unqualified =just test-rust= attempt retained normal selectors,
+    retries and both workspace legs. Root compilation passed in 107m20s and
+    selected 20960 tests across 1505 binaries, with 82 configured skips. A
+    separate CI tracker reports 80 runtime skips in the retained 19234-byte
+    =ex18e-review-root-runtime-skips-20260917.txt=; these counts are not added
+    together or treated as complete runtime accounting. Its
+    actual terminal log entries record 44 failures and three timeouts, plus
+    three further tests stuck after their configured termination deadlines.
+    The latter are the CLI =sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent=,
+    Windows =windows_sandbox_agentharborfs_interpose_ntcreatefile_does_not_modify_host=,
+    and ACP =test_real_agents_via_acp_with_proxy= cases. There is no final root
+    summary or fresh root JUnit, so no pass total or complete execution is
+    inferred. After exact ownership revalidation, the parent authorized stopping
+    only the blocked root nextest runner at 22:03:53; normal Just cleanup then
+    advanced to the standalone platform/PostgreSQL leg. That leg passes
+    644/644 with zero skips in 132.936s, including the five contract tests and
+    actual forced-RLS =*_pg= fixtures against PostgreSQL 16.14 on port 51417.
+    The retained =ex18e-review-platform-final-20260917.junit.xml= is 131156
+    bytes; its 645 XML entries include one resource-guard setup, not an extra
+    product test. The full 1919259-byte log is
+    =ex18e-review-full-rust-final-20260917.log=; bounded cleanup
+    evidence is =ex18e-review-owned-timeout-cleanup-20260917.log= and
+    =ex18e-review-root-runner-stop-20260917.log=. No foreign WinFSP/daemon process
+    was stopped. Just reports exit 1. After platform summary and PostgreSQL
+    shutdown, the already-finished gate's exact PowerShell wrapper remained
+    blocked; parent-authorized single-process cleanup closed it. The 846-byte
+    =ex18e-review-completed-wrapper-stop-20260917.log= records that normal helper
+    return was interrupted; platform JUnit was retained separately beforehand.
+    Root remains a failed/incomplete regression attempt, not a pass.
+
+    Read-only triage retains concrete native command backslash loss,
+    cancellation/agent expectation mismatches, missing versioned-agent install
+    metadata, filesystem allocation/teardown failures, CLI/API session-attach
+    documentation drift, packaging inventory parsing, OAuth locking and WSL
+    path-error failures. The platform contract failure inside the root graph
+    starts with a key-order difference (=components= versus =openapi=), not
+    missing Active Proxy schemas; the same contract suite passes five/five in
+    the standalone platform graph. This is not a complete causal diagnosis.
+    Unchanged source alone is not a baseline control or proof of no regressions.
+
+    Read-only Rustfmt checks selected all 19 changed/new Rust paths explicitly
+    (edition 2021, child traversal disabled), followed by Taplo =--check= and
+    JSON Prettier =--check= without =--write=. The =set -euo pipefail= command
+    asserts the 19-path count and exits zero; the 243-byte
+    =ex18e-review-readonly-format-final-20260917.log= is not a no-files hook.
+    Current =just lint-specs= fails: Markdown and CSpell (428 files) pass, but
+    =lychee= is missing (exit 127), Vale is absent, and seven Mermaid blocks
+    fail through the Yarn fallback with suppressed renderer diagnostics.
+    The 28038-byte =ex18e-review-full-specs-final-20260917.log= does not establish
+    an SSL/parser/browser cause. The declared agent-tool setup also fails on
+    missing =scripts/agent-tools/package-lock.json= (84-byte
+    =ex18e-review-agent-tools-setup-20260917.log=); no unlocked replacement or
+    retired Windows setup is introduced. Current both-workspace =just lint-rust=
+    passes (19724-byte =ex18e-review-lint-rust-final-20260917.log=). The optional
+    strong Org test/path check passes this campaign and retains exactly the same
+    38 Extras reference diagnostics after normalizing line positions
+    (2744-byte =ex18e-review-org-final-20260917.log=). Strict affected all-target
+    Clippy passes all five crates with =-D warnings= in
+    =ex18e-review-clippy-affected-native-shell-final-20260917.log= (16799 bytes,
+    6m19s), including the CLI test targets previously blocked in the author
+    epoch. Normal unchanged hooks pass all 24 feature paths through the native
+    Repro shell (2378-byte =ex18e-review-hooks-final-20260917.log=, exit zero),
+    including strict root workspace/all-target/all-feature Clippy, formatting,
+    and a freshly built CLI's milestone lint. No hook rewrote source; worktree
+    equals index and platform remains clean. Nonmatching hooks are not counted
+    as coverage. The parent independently accepted only EX18e's five scoped
+    deliverables. The normal =ah milestone complete EX18e= gate then passed
+    structural lint, deliverable completeness and recorded verification status
+    (347-byte =ex18e-review-complete-20260917.log=). That gate is metadata
+    validation, not another test execution or a full-regression pass. The
+    current milestone is completed; the user-requested stopping boundary is
+    enforced without starting runtime, grants or another campaign slice. The
+    first direct =repro exec -- cargo= attempt did not launch the checkout's
+    Bash cargo wrapper on Windows (140-byte
+    =ex18e-review-clippy-affected-alltargets-final-20260917.log=); the corrected
+    invocation uses Repro's configured =bash -euo pipefail -c= form with the
+    same five packages, all targets and =-D warnings=, not a reduced lint scope.
+
+    Historical author scope started at signed merge =715bbd24817bb2f8b896502337ad0cc670ab77d6=,
+    combining published diagnostic =bd089f9204a822ae3d6d50f4460b8a955a8559a7=
+    and upstream =5d42dfaff0f014dd3ba6a17ec23e401afe1e62c4=.
+    The author epoch had clean platform =85c20fd7248045480fc9f40b9ac4efe7a321459a=.
+    The diagnostic is published in PR546; this merge is local, not published.
+    Earlier native gates are historical, not post-merge acceptance. The macOS
+    publisher-registration ENOENT remains unresolved and is not changed here.
+    Actual atomic installed-store/config publication, authenticated owner grants,
+    runtime execution, original EX18/M1 and root/platform/Unix acceptance stay open.
+
+    The dedicated v1 manifest uses pure shared wire values, not filesystem or
+    signature authority in the API contract. Rule scopes bind identity, role,
+    filters, read/write targets and typed policy together; a signed two-rule
+    target swap fails same-capabilities even when the union is unchanged.
+    Own packaged code is distinct from brokered external executable/catalog
+    digests. The signed-artifact update tests use a synthetic unchanged non-part
+    digest only as pure-comparator evidence, not production package partitioning
+    or update/activation acceptance. Composition fixtures are captured, not run;
+    rule safety, engine composition and runtime qualification remain open.
+
+    The preceding native Extras epoch passed 115/115 with zero skips in
+    =D:/ah/repro-support/ex18e-author-extras-frozen-20260917.log= (30773 bytes),
+    with a separately retained JUnit report. Active-Proxy-only fixtures exercise
+    complete-payload hashing, execution intent and both classifications without
+    a UI/skill part masking the branch. Present sidecars cannot omit declared
+    entrypoints. Captured nonempty composition fixtures survive replacement and
+    reject registry tampering. Relevant strict Clippy passes all targets for
+    Extras/domain-types/REST-contract/REST-server and CLI library/binaries plus
+    =extras_cli_subcommands=. Actual changed-path Rustfmt includes new files and
+    CLI. The attempted five-crate all-target Clippy remains failed on unchanged
+    Windows CLI VM test helpers at =crates/ah-cli/src/vm/recipe.rs= lines 108 and
+    2117; narrower passes
+    do not replace that acceptance. Exact full output is retained in
+    =ex18e-author-clippy-boxed-20260917.log= (21587 bytes). The earlier 4/4 HTTP pass was
+    provisional because source changed during its build. Initial gates used one
+    build job; subsequent frozen builds use two with unchanged test protections.
+
+    The final schema follow-up names the generated Active Proxy resource schema
+    separately from existing runtime =ResourceLimits=; real contract and HTTP
+    schema tests guard both references and shapes. The generated public API
+    snapshot adds 22 schemas and changes only the two existing Extra projections,
+    plus correcting its pre-existing =info.version= drift from 0.4.0 to the
+    current 0.5.0 generator. CLI observer-only inspection distinguishes reads
+    from mutation requests. The provisional CLI gate failed because its fixture
+    omitted the explicit =--repo= configuration-discovery argument; the success,
+    floor warning and runnable-probe assertions remain intact for the rerun.
+    The first contract gate passed 243 of 245 executed tests, with only the two
+    generated-snapshot equality checks failing before regeneration. Its five
+    existing ignored idempotency placeholders are not EX18e coverage.
+
+    Native author commands retain the campaign's explicit qualified Just/Git
+    Bash shell override and Rust 1.92.0 toolchain. They execute the real test
+    recipes, resource guard and ephemeral PostgreSQL, but do not prove entry
+    through =env.ps1=. Reviewer/upstream-entrypoint validation remains separate.
+
+    Final frozen-source native gates all complete at merge715bbd, with unique
+    full logs under =D:/ah/repro-support/= and separate matching JUnit copies:
+    - =ex18e-author-contract-accepted-source-20260917.log=: 245 pass, five
+      unchanged ignored idempotency placeholders, 56852 bytes.
+    - =ex18e-author-domain-accepted-source-20260917.log=: 188 pass, zero skips,
+      47019 bytes.
+    - =ex18e-author-extras-accepted-source-20260917.log=: 115 pass, zero skips,
+      30718 bytes.
+    - =ex18e-author-cli-accepted-source-20260917.log=: four pass, zero skips,
+      11540 bytes, including the real native positive-control executable.
+    - =ex18e-author-rest-accepted-source-20260917.log=: four pass, zero skips,
+      10285 bytes, including shared HTTP inspection and generated schema.
+    Final relevant strict Clippy passes in
+    =ex18e-author-clippy-libraries-schema-final-20260917.log= (7235 bytes) and
+    =ex18e-author-clippy-cli-schema-final-20260917.log= (5746 bytes), with the
+    same exact target scopes above. Actual changed/new-path Rustfmt passes in
+    =ex18e-author-format-schema-final-20260917.log= (zero bytes). Generated JSON
+    Prettier and fixture Taplo checks pass in
+    =ex18e-author-generated-format-20260917.log= (311 bytes). Full spec lint
+    still fails on three unchanged vendored WinFSP README errors in
+    =ex18e-author-full-specs-20260917.log= (42791 bytes); later phases are not
+    claimed. Source stayed frozen throughout these final test gates.
+
+    Normal Windows hooks pass on all 24 exact owned paths, including new files
+    and generated API output, in =ex18e-author-hooks-accepted-source-20260917.log=
+    (1539 bytes). This includes the recipe's default-target root/platform Clippy,
+    milestone lint and SPDX; it does not replace strict all-target acceptance or
+    the real changed-path Rustfmt evidence above. The stronger optional
+    test/path-reference check passes this campaign and retains exactly 38
+    pre-existing Extras milestone reference errors in
+    =ex18e-author-org-accepted-source-20260917.log= (2744 bytes). No hook rewrote
+    source. All authored paths are staged; no commit, push or upstream merge is
+    performed by the author. Parent owns post-sync review and runtime/full-suite
+    acceptance. The user stopping boundary is EX18e only, not the next campaign
+    slice or the separate macOS repair.
+
+*** Outstanding Tasks
+    - [x] Independently review the five deliverables, strengthen direct digest and CLI isolation coverage, and kill the finite mutants with restored positive controls.
+    - [x] Finish both-workspace lint, strict affected all-target lint and unchanged normal hooks on all 24 feature paths.
+    - [x] Obtain parent acceptance and use the normal milestone completion gate, then stop at EX18e.
+    - [x] Preserve original campaign prerequisites as open; inert inspection is not runtime authorization or full-suite/CI acceptance.
+
+** EX18d: Diagnose the macOS Publisher Registration Failure
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Preserve the original concurrent signed-publication assertions and
+      add operation-level context at previously unlabelled publication I/O boundaries.
+    - [x] Add a real-filesystem lock-open negative control with a genuinely
+      signed next-generation positive control and failed-generation isolation.
+    - [ ] Establish the actual macOS failing operation and filesystem cause,
+      implement the smallest correction and qualify it on macOS.
+
+*** Verification
+    - test_name: test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: A directory obstructs the actual lock-file open; diagnostics preserve the I/O cause, the failed reservation stays hidden and immutable, and a later signed generation verifies.
+      status: passing native Windows; macOS execution pending
+    - test_name: concurrent_cross_generation_registration_never_rekeys_or_loses_publishers
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Exactly one competing key for one account and every distinct account survive real concurrent signed publication; no unexpected I/O errors are accepted.
+      status: failing on fresh diagnostic macOS CI at publisher lock-file open; filesystem cause and correction remain open
+
+*** Implementation Details
+    This diagnostic-only slice starts at signed, published
+    =7d4bc4bdb8ad4edcdad6e07d83983a67ad349a6e= with clean platform
+    =85c20fd7248045480fc9f40b9ac4efe7a321459a=. The observed raw ENOENT in
+    job =105004822452= does not identify a root cause. In particular it does
+    not match the separate hard-link rejection diagnostic. No link policy,
+    no-follow policy, registration ordering, signed bytes or assertion-condition
+    changes are made; there are no retries or sleeps.
+
+    Further current-head macOS evidence at =7d4bc4bdb=, job =105008361264=,
+    runs 113 cases with 112 passes, one failure and zero skips. The distinct-account
+    branch fails earlier at the success-count assertion: six successes instead
+    of the required eight. Its per-case 1590-byte log was not uploaded; the
+    complete job log is
+    =D:/ah/repro-support/pr546-sync4-macos-job-api-105008361264-20260917.log=
+    (535695 bytes). The test now writes every full error before that assertion
+    and attaches at most eight 512-character error excerpts, with version labels,
+    to its panic message. Expected success counts and the separate different-key
+    rejection condition are unchanged. This diagnoses either failure path without
+    accepting arbitrary I/O errors or exposing publisher keys/payload contents.
+
+    Inspection of pinned =cap-primitives 4.0.3= confirms macOS uses manual
+    component-wise resolution and passes =O_CREAT= and =O_NOFOLLOW= directly
+    to =openat= for the lock, with no user-space existence pre-check. Pinned
+    =fs2 0.4.3= calls =flock= directly. Apple's
+    [[https://github.com/apple/darwin-xnu/blob/main/bsd/man/man2/open.2][open manual]]
+    and [[https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c][XNU open implementation]]
+    do not establish which application operation produced this failure.
+    This is source analysis, not an executed macOS syscall trace.
+
+    Added context distinguishes lock open, held-handle metadata and exclusive
+    acquisition; registry/name creation; staged trust-anchor creation/write/sync;
+    and payload creation/write/permission/sync boundaries. Existing payload-read
+    diagnostics already identify their paths and are unchanged. Context retains
+    the original I/O error chain so NotFound handling remains available; it
+    does not log file contents, key material or credentials. The new test uses
+    an actual directory at =.publishers.lock=, not a mocked successful registry.
+    Before the final count-assertion diagnostic, native package execution passes
+    113/113 tests with zero skips,
+    including the unchanged concurrency assertion and the new negative control.
+    The direct native Just recipe is =test-rust-package-focused ah-extras
+    --locked --retries 0= with the existing resource/timeout wrappers. Evidence:
+    =D:/ah/repro-support/ex18d-author-diagnostic-extras-final-20260917.log=
+    (29055 bytes); its ephemeral PostgreSQL shuts down normally. The preceding
+    diagnostic run also passes 113/113 in
+    =ex18d-author-diagnostic-extras-20260917.log= (30211 bytes), but precedes
+    the final raw-source-capture context. That context wraps only raw I/O
+    errors, preserving existing typed payload/policy messages.
+
+    The new case's unique full-output log is
+    =C:/ah-build/active-proxy-20260916/build/test-logs/extras-capabilities/ah-extras-publisher_lock_failure_stage-5xGn5a.log=
+    (371 bytes). Actual package Rustfmt passes in
+    =ex18d-author-format-final-20260917.log= (zero bytes). Full =just lint-specs=
+    is attempted again and fails only at the same three unchanged vendor README
+    MD009/MD047 diagnostics in =ex18d-author-specs-20260917.log= (42791 bytes);
+    later phases are not claimed. Strict =cargo clippy --locked -p ah-extras
+    --all-targets -- -D warnings= passes in =ex18d-author-clippy-20260917.log=
+    (3531 bytes); only the existing sqlx-postgres future-version advisory remains.
+    All eight applicable unchanged native hooks pass, including actual root and
+    separate-platform Clippy and the freshly built CLI structural Org check, in
+    =ex18d-author-hooks-20260917.log= (1539 bytes); eleven hooks have no matching
+    files. This precedes the final assertion-message-only test delta and this
+    ledger update. The hook's global formatter fallback is not formatting proof;
+    the real package Rustfmt gate above is separate. The reviewer will rerun final
+    normal hooks after mutations; no duplicate author broad build is claimed.
+    Independent review remained pending at author handoff. No race repair,
+    macOS success or original milestone completion is claimed.
+
+    After the final count-assertion diagnostic, the complete native Extras
+    package passes again: 113/113, zero skipped, normal ephemeral PostgreSQL
+    shutdown. Final-source evidence is
+    =D:/ah/repro-support/ex18d-author-count-diagnostic-extras-20260917.log=
+    (29054 bytes). Actual final package formatting passes in
+    =ex18d-author-count-diagnostic-format-20260917.log= (zero bytes). The latest
+    negative-control case log is =ah-extras-publisher_lock_failure_stage-xBjlTB.log=
+    (371 bytes) under the same persistent test-log directory above. Production
+    modules are unchanged since the passing strict Clippy/hooks; only the test's
+    error logging/assertion message and this ledger differ. No final-delta Clippy,
+    hooks or macOS execution is inferred from the earlier checks.
+
+    Independent review strengthens the negative control by comparing the returned
+    I/O kind and raw OS code against a separate real no-follow lock-file open
+    at the same directory obstruction. Native control observes
+    =PermissionDenied= and =Some(5)=; no platform-specific code is hard-coded in
+    the assertion. The complete package passes before mutation (113/113, zero
+    skips) in =ex18d-review-strengthened-extras-20260917.log= (29054 bytes).
+    Four independently compiled source mutants are killed by the intended
+    runtime assertions: removing the operation label; stringifying away the
+    I/O source; changing the source kind to =Other=; and preserving its kind but
+    dropping the raw OS code. Each selects and actually fails one test, with
+    25 unrelated cases filtered out, and exits 100 after normal PostgreSQL
+    shutdown. No setup, compilation, empty-selection or timeout failure counts
+    as a kill. Full suite logs under =D:/ah/repro-support/= are
+    =ex18d-review-mutant-missing-label-20260917.log= (5237 bytes),
+    =ex18d-review-mutant-string-source-20260917.log= (5153 bytes),
+    =ex18d-review-mutant-wrong-kind-20260917.log= (5175 bytes), and
+    =ex18d-review-mutant-lost-raw-code-20260917.log= (5164 bytes). Their matching
+    =-junit-= extraction logs and unique persistent case logs retain the exact
+    assertion failures. The tests are not weakened or ignored for any mutant.
+
+    Production source is restored exactly after every mutant. Final restored
+    native Extras passes 113/113 with zero skips in 8.218 seconds and normal
+    PostgreSQL shutdown: =ex18d-review-restored-extras-20260917.log= (29054 bytes).
+    The final negative-control case log is
+    =ah-extras-publisher_lock_failure_stage-b821UL.log= (435 bytes) in the
+    persistent test-log directory above. Actual package Rustfmt passes in
+    =ex18d-review-restored-format-20260917.log= (zero bytes). Strict final-delta
+    =cargo clippy --locked -p ah-extras --all-targets -- -D warnings= passes in
+    =ex18d-review-restored-clippy-20260917.log= (416 bytes); only the existing
+    sqlx-postgres future-version advisory remains. Final normal Windows hooks
+    pass all eight applicable checks (eleven have no matching files), including
+    both-workspace Clippy and fresh-CLI structural Org checks, in
+    =ex18d-review-final-hooks-20260917.log= (1539 bytes). Full spec lint still
+    fails on the same three unchanged vendor README errors in
+    =ex18d-review-specs-20260917.log= (42791 bytes); later phases are not claimed.
+    Fresh-CLI test/path checking passes this campaign plan but reports 38
+    unchanged reference errors in the broader Extras milestone file
+    (=ex18d-review-ledger-pointers-20260917.log=, 2744 bytes). No macOS fix or
+    current full root/platform/Unix/required-CI acceptance is inferred.
+
+*** Key Source Files
+    - crates/ah-extras/src/market.rs - Registry publication I/O diagnostics.
+    - crates/ah-extras/src/payload.rs - Held-handle and materialization diagnostics.
+    - crates/ah-extras/tests/verified_payload.rs - Real filesystem negative and signed positive controls.
+
+*** Outstanding Tasks
+    - [x] Finish scoped native author tests, actual formatting and the accurately
+      scoped earlier-delta strict Clippy/normal hook evidence recorded above.
+    - [x] Complete independent review, four semantic mutation kills, restored
+      package tests and final normal Windows hooks without weakening assertions.
+    - [ ] Obtain parent acceptance and publish the diagnostic candidate for macOS
+      CI, then proceed with EX18e typed Active Proxy Extra packaging.
+    - [ ] Use the operation-level macOS failure to establish and fix the cause;
+      retain the strict concurrency oracle and qualify the correction on macOS.
+    - [ ] Current full root/platform, Unix/CI, protected-dev landing and original
+      EX18 authenticated install/grant/runtime acceptance remain open.
+
+** SYNC4: Bounded non-Rust upstream follow-up
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Integrate development =7732c6a740f5f653a2ebab2544c94a2b2884e3e1=
+      without conflicts, retaining the exact =85c20fd= platform checkout.
+    - [x] Independently review the twelve upstream paths and retained campaign
+      changes and qualify the applicable bounded native gates.
+    - [x] Publish the accepted signed merge; required CI and landing remain open.
+
+*** Implementation Details
+    The upstream delta updates guarded test recipes, native development tools,
+    the pinned Mac Appium driver, Docker temporary-directory ownership and the
+    WebUI dependency source. It changes no Rust source, Cargo manifest/lock or
+    platform revision. SYNC3's exact Rust source evidence remains relevant;
+    it is not relabeled as a new full-suite execution. Do not repeat the broad
+    compilation merely for this non-Rust follow-up.
+
+    The initial upstream =b60c39069= deliberately set the WebUI dependency cache
+    hash and its source oracle to an all-zero placeholder to trigger a repin.
+    Its actual macOS package job =104995967352= failed with the expected mismatch
+    and reported =sha256-AxVvo+Hc0gEdnNvl96ipoDYM0dPvz3dY/KAN1os2f6Y==.
+    Upstream then committed exactly that measured pin and its oracle together
+    as =7732c6a74=. The parent preserved the complete reviewed ledger, restarted
+    only its own uncommitted merge onto this descendant, and restored the ledger.
+    The only additional upstream changes are those two hash literals; no
+    campaign source, user edits or earlier evidence were discarded. The full
+    remote evidence is =D:/ah/repro-support/upstream-b60-macos-package-104995967352-20260917.log=
+    (342195 bytes). A measured mismatch is not a successful full package build.
+    Actual current Nix builds, Mac Appium execution
+    and current required PR checks remain unqualified on this Windows host.
+    This integration does not change those gates or start a generic Nix repair
+    campaign. Checks recorded below initially ran against =b60c39069=; the final
+    repin receives its own affected source-oracle and hook review below, not a Rust rebuild.
+
+    Parent author gates pass through direct native Just: the identity contract
+    in =D:/ah/repro-support/sync4-author-identity-20260917.log= (72 bytes) and
+    all six real hook cases in =sync4-author-large-20260917.log= (69 bytes).
+    Independent review reruns pass in =sync4-review-identity-20260917.log=
+    (72 bytes) and =sync4-review-large-20260917.log= (69 bytes). The identity
+    gate executes 50 setup callers, 51 hostile mutations, seven Git-binding
+    cases and three argv cases; the large-file gate executes all six cases.
+
+    The independent merge probe verifies exact upstream blobs and file modes
+    for all eleven non-Just paths, and no Rust/Cargo/platform delta. Actual
+    Just parses all fourteen newly guarded recipes and the new Mac Appium
+    recipe. Removing only each added resource-wrapper prefix yields the exact
+    original commands and arguments; every other existing recipe is unchanged.
+    This is source/parser evidence, not GUI or PTY execution. Evidence:
+    =sync4-review-just-source-utf8-20260917.log= (1639 bytes). An initial probe
+    used the Windows default text encoding and failed decoding the Justfile;
+    that setup error is not coverage. Both changed shell files separately pass
+    actual Bash syntax checks in =sync4-review-shell-syntax-both-20260917.log=
+    (152 bytes); Mac Appium execution remains unqualified.
+
+    The changed WebUI source oracle passes and rejects its 25 built-in hostile
+    mutations. An additional real-file mutation removes the vendored Yarn copy
+    and fails with the intended missing-command assertion; exact restoration
+    passes again. Logs are =sync4-review-webui-source-20260917.log= (76 bytes),
+    =sync4-review-webui-yarn-mutant-20260917.log= (817 bytes) and
+    =sync4-review-webui-source-restored-20260917.log= (76 bytes). This runs only
+    the source component through qualified native Just command execution, not
+    the complete Nix contract, cache realization or offline runtime build.
+
+    Explicit native hooks on all thirteen staged paths pass in
+    =sync4-review-native-hooks-20260917.log= (1539 bytes), including real shell
+    formatting, the lock-refresher regression and the current CLI Org check.
+    Rust hooks have no applicable files; they are not new Rust test evidence.
+    The required full =just lint-specs= attempt still stops at the same three
+    vendor README MD009/MD047 errors in =sync4-review-full-specs-20260917.log=
+    (42791 bytes). No downstream spec-lint phase is claimed. Parent acceptance,
+    normal installed commit hooks and signed publication remain pending.
+
+    Final =7732c6a74= review independently matches both new literals to the
+    raw macOS mismatch log and confirms that they are the only upstream delta
+    from =b60c39069=. The exact upstream blob/mode and Just parser probe passes
+    again in =sync4-review-measured-just-source-20260917.log= (1639 bytes).
+    Measured-pin WebUI baseline and restored executions each reject 25 built-in
+    mutants and pass in =sync4-review-measured-webui-source-20260917.log= and
+    =sync4-review-measured-webui-restored-20260917.log= (76 bytes each).
+    Two additional real-file mutations independently fail the intended source
+    assertions: omitted vendored Yarn copy and reverted zero cache hash. Their
+    retained logs are =sync4-review-measured-yarn-mutant-20260917.log= (817 bytes)
+    and =sync4-review-measured-zero-mutant-20260917.log= (848 bytes). The earlier
+    missing-copy experiment at =b60c39069= is not another distinct mutation.
+    Exact restoration leaves no source delta beyond the intended merge and
+    ledger. Final explicit thirteen-path native hooks pass in
+    =sync4-review-measured-native-hooks-20260917.log= (1539 bytes), including
+    the current CLI Org check; no Rust hook is applicable. Parent acceptance
+    and normal signed commit hooks remain pending. Neither this source evidence
+    nor the remote mismatch qualifies the final Nix build.
+
+    PR546 CI at =0b96a7c2a= now provides the previously missing macOS diagnostic.
+    Job =105004822452= runs all 113 Extras tests: 112 pass, one fails, zero skip.
+    The unchanged concurrency assertion reports =same_account=true=,
+    =version=1.0.5= and =No such file or directory (os error 2)= at
+    =verified_payload.rs:758=. Complete evidence is
+    =D:/ah/repro-support/pr546-sync3-macos-105004822452-20260917.log= (547355 bytes).
+    This proves a current campaign regression, not its filesystem cause; no
+    speculative link-count relaxation or weakened assertion is authorized.
+    Diagnose and fix it in the next separate implementation/review pass before
+    proceeding to typed Active Proxy packaging. No full Rust-suite acceptance
+    is inferred from the other 112 passes.
+
+*** Verification
+    - test_name: just test-devops-modules-ci-contract
+      file: Justfile
+      description: Recheck the unchanged platform identity and effective CI wiring.
+      status: passing author and independent reviewer; no Nix realization claim
+    - test_name: just test-large-file-hook
+      file: Justfile
+      description: Preserve the reviewed native and POSIX hook policy after synchronization.
+      status: passing author and independent reviewer, six actual cases
+
+*** Outstanding Tasks
+    - [ ] Required CI and protected-dev landing remain open. Parent acceptance,
+      normal signed commit hooks and publication completed as
+      =7d4bc4bdb8ad4edcdad6e07d83983a67ad349a6e= in PR546. The preceding pending
+      publication notes describe the earlier review boundary, not current status.
+
+** SYNC3: Upstream integration after EX18c
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Publish independently reviewed, signed EX18c commit
+      =2bef8f39e524242a9f4283c5dade6e3a8c6d690b= to PR546.
+    - [x] Integrate fetched development mainline
+      =3fe65780ae78bf29760558827ae93c204737693b= and its exact clean platform
+      gitlink =85c20fd7248045480fc9f40b9ac4efe7a321459a=.
+    - [x] Independently review merge resolutions and scoped current-pin regression gates.
+    - [x] Publish the accepted signed merge; required CI and mainline landing remain open.
+
+*** Implementation Details
+    This integration includes upstream device identity/enrollment, platform
+    TPWI M2, native development tools and vendored Yarn. The two merge conflicts
+    preserve the reviewed shared platform identity constants in the Nix oracle
+    and the distinction between historical and current-pin evidence in the
+    Org-Team plan. The constants advance together with the gitlink/lock; legacy
+    source identity and all rejecting assertions remain unchanged. Historical
+    logs are not proof of this new pin. No campaign production source was
+    modified by the merge resolution. Current-pin review was initially pending
+    and subsequently passed at the scoped postcommit boundary recorded below; neither
+    the known macOS registration failure nor historical broad root failures
+    are relabeled as fixed. No original campaign milestone is closed here.
+
+    Independent native review exposed an integration blocker: the existing
+    Windows large-file hook rejects upstream's 3004059-byte vendored Yarn
+    release. The parent-authored correction routes Windows through the existing
+    shared Python helper and permits only the exact reviewed repository-relative
+    filename, size and SHA256, not all Yarn files or a raised global size limit.
+    The new =just test-large-file-hook= gate executes both registered entries
+    against isolated real filesystem fixtures and is wired into required lint
+    CI. Five cases cover original bytes, changed bytes, wrong versions/paths,
+    an external-root copy, ordinary size boundaries and mixed argument lists;
+    every case retains its own full subprocess log. Initial author execution
+    passed in =D:/ah/repro-support/sync3-hook-author-gate-20260917.log=.
+    Earlier probes with WindowsApps Bash were invalid coverage, not
+    evidence that the original native hook accepted the oversized artifact.
+
+    Independent review killed four real helper mutants through the unchanged
+    fixture tests: omitting digest equality accepted changed bytes; ignoring
+    the reviewed filename accepted another Yarn version; raising the ordinary
+    limit accepted an unrelated oversized file; returning success immediately
+    for the approved artifact hid later oversized arguments. Every failure
+    reached a subprocess result assertion, not a setup error or timeout.
+    Unique logs are =D:/ah/repro-support/sync3-review-hook-mut-= with suffixes
+    =digest-20260917.log=, =path-20260917.log=, =size-20260917.log= and
+    =early-20260917.log=; they point to each retained full fixture log.
+    The exact helper SHA256 was restored to
+    =7D7BD7ED60A6A7E5B6037D12FF15CBA3065C96133BD0D7CA4205B83C785C9F57=.
+    Baseline and restored direct Just executions each pass all five cases,
+    exercising 22 subprocess calls across both registered commands. Evidence:
+    =sync3-review-hook-baseline-20260917.log= and
+    =sync3-review-hook-restored-20260917.log=, 69 bytes each.
+    The actual configured native size hook now passes on the real vendored
+    file (=sync3-review-yarn-size-restored-20260917.log=, 136 bytes); the old
+    native hook really failed with the 3004059-byte diagnostic
+    (=sync3-review-yarn-size-native-20260917.log=, 220 bytes). Full normal hooks
+    and signed publication still require their own acceptance.
+
+    The complete native hook run also rejected upstream's root =yarn.lock=;
+    the existing POSIX configuration already exempts that exact lockfile. The
+    Windows configuration now matches that root-only exemption without widening
+    the ordinary limit or exempting nested namesakes. A sixth regression case
+    invokes actual =prek= with both complete registered configurations in an
+    isolated Git fixture: oversized root =yarn.lock= is excluded, while
+    =nested/yarn.lock= and =yarn.lock.backup= must fail with the real size
+    diagnostic. Author execution passes in =sync3-hook-lock-author-20260917.log=.
+    Review found that this real Git fixture also needed the existing shared
+    =scrubbed_git_env= safety boundary. Every subprocess now uses it. A poisoned
+    environment points only at a second disposable repository; successful
+    =git rev-parse= must still select the intended fixture, its own index must
+    exist, and the decoy index/config must remain untouched. No host Git
+    configuration or index is used as a mutation target.
+
+    Independent six-case baseline and restored runs pass in
+    =sync3-review-hook-six-baseline-20260917.log= and
+    =sync3-review-hook-six-restored-20260917.log= (69 bytes each). Three real
+    exclusion mutations fail semantically: removing the exemption rejects the
+    root lock, omitting the start anchor skips the nested lock, and omitting
+    the end anchor skips the backup name. Bypassing the fixture's scrub also
+    fails semantically: Git succeeds but returns the wrong disposable
+    repository, which the identity assertion rejects. These four additional
+    mutants plus the four helper mutants above are eight distinct kills.
+    Logs share =sync3-review-hook-mut-= and =-20260917.log=, with stems
+    =root-exclusion=, =nested-exclusion-exact=, =backup-exclusion= and
+    =git-scrub=. An earlier mistargeted =nested-exclusion= run simply repeated
+    the removal failure and is not counted as another mutation. No mutation
+    remains in source, and the helper's restored SHA256 is unchanged.
+
+    The first complete native hook chain finished with only the earlier root
+    lockfile rejection described above. All other applicable hooks passed,
+    including actual root/platform Clippy, the newly compiled CLI's Org lint,
+    SPDX and Cargo ordering. Its retained failed evidence is
+    =sync3-review-native-hooks-20260917.log= (1638 bytes); hooks with no matching
+    files are not test coverage. The corrected tree still requires the normal
+    installed hooks during its signed provisional merge, followed by the
+    actual committed-HEAD identity gate before publication.
+
+    Current merged-tree native package gates pass with normal resource and
+    ephemeral PostgreSQL guards, unchanged timeouts and =--locked --retries 0=:
+    Extras 112/112, crypto 14/14, device identity 9/9 and enrollment config 6/6,
+    all with zero nextest skips. Logs under =D:/ah/repro-support/= are
+    =sync3-review-extras-20260917.log= (28719 bytes),
+    =sync3-review-crypto-20260917.log= (6602 bytes),
+    =sync3-review-device-20260917.log= (5436 bytes) and
+    =sync3-review-enroll-20260917.log= (4878 bytes).
+    The CLI =--lib enroll::tests::= selection passes 27 actual cases,
+    filtering 1973 others; those filtered cases are not executed coverage.
+    Its 14136-byte =sync3-review-cli-enroll-20260917.log= and preserved
+    =sync3-review-cli-enroll-junit-20260917.xml= cover the three top-level
+    enrollment cases and 24 agent enrollment cases. Changed Unix-only CLI
+    integration targets are explicitly unqualified on this native host.
+
+    Actual six-package Rustfmt, platform API package Rustfmt and the exact
+    corrected platform contract file pass; whole-platform =cargo fmt --all=
+    fails with Windows error206 before
+    giving a format verdict. The full =just lint-specs= still fails at the same
+    three unchanged vendor README MD009/MD047 errors; its 42791-byte evidence
+    is =sync3-review-full-specs-20260917.log=. No later lint phase is qualified.
+    The real HEAD-bound identity gate correctly refused the uncommitted merge
+    because =HEAD:platform= remained =7b31264= while the staged pin was =85c20fd=;
+    this is a setup mismatch, not a mutation kill or a passing identity gate.
+    It subsequently passed on the signed provisional merge before publication,
+    including the additional semantic stale-pin rejection recorded below.
+    The native private-URL fake-Nix composite refuses its path fixture as
+    non-adjacent (=sync3-review-private-url-precommit-20260917.log=), leaving
+    that runtime composite and actual Nix realization unqualified here.
+
+    The changed catalog's effective PostgreSQL selector regression ran under
+    its unchanged 600-second budget and timed out while a nested nextest
+    group-resolution command rebuilt the red-team consumer's dependency
+    variant. This is zero passes, one timeout and 38 filtered cases, not a
+    source assertion failure, successful runtime qualification or mutation
+    kill. Evidence: =sync3-review-catalog-20260917.log= (7848 bytes) and
+    =sync3-review-catalog-junit-20260917.xml=. Nextest terminated the owned
+    nested process tree; its ephemeral PostgreSQL shut down normally. No
+    retry, timeout increase, ignored test or alternate selector was applied.
+
+    The merged platform's actual =tpwi_m2_security_scoped_tables= target passes
+    all five cases with zero skips through =just test-platform -p ah-platform-api
+    --test tpwi_m2_security_scoped_tables --locked --retries 0=. The normal
+    ephemeral PostgreSQL really starts, supplies =DATABASE_URL= and executes
+    forced-RLS rejection/control queries, then shuts down cleanly. Compilation
+    took 2m11s and the tests 4.526s. Evidence is
+    =sync3-review-platform-tpwi-20260917.log= (8699 bytes) and
+    =sync3-review-platform-tpwi-junit-20260917.xml= (2107 bytes, six cases
+    including setup), SHA256
+    =93840EFF0FE20497800B425CAA9B2478C12A7E0EB5D1DDE9005C7E3050A3FF06=.
+    This is focused M2 integration coverage, not an unfiltered platform or root
+    workspace pass. The catalog timeout remains separately open.
+
+    Signed merge =0b96a7c2a4b30cb319407299ec7d7588cb508062= was independently
+    reviewed, parent-verified and published to PR546. Parents are =2bef8f39=
+    and =3fe65780=; tree =57aff9c98f86849f0eb97a5352ef26b4f4b5baed=.
+    Normal installed commit hooks passed with their merge-specific selection,
+    which is narrower than the earlier explicit 48-path run. The latter passed
+    real root/platform Clippy and freshly built CLI Org checks, retaining its
+    initial root-lockfile failure. The final actual configured size hook also
+    passed on the current lockfile and vendored release together in
+    =sync3-review-native-yarn-pair-20260917.log= (136 bytes).
+
+    After the commit, the real identity gate passed before and after an
+    additional stale-pin mutation: 50 setup callers, 51 built-in hostile
+    mutations, seven Git-binding cases and three argv cases. The extra mutation
+    changed the executable oracle's =PLATFORM_REV= and failed precisely with
+    an identity-drift assertion, not a setup error. Inner logs are
+    =.result/test-logs/devops-modules-ci-contract.nWomhL.log= (181 bytes),
+    =devops-modules-ci-contract.D8Z8PN.log= (93 bytes) and
+    =devops-modules-ci-contract.M3QmsG.log= (181 bytes). Exact restoration left
+    root and platform clean. The parent checked the signature, parents, tree,
+    file inventory and actual failure/pass logs before the non-force push.
+    A first push connection timeout was followed by a successful ordinary
+    retry; this is publication, not mainline landing or full-suite acceptance.
+
+*** Verification
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0
+      file: Justfile
+      description: Complete Extras package on the merged root and platform epoch.
+      status: passing native 112/112, zero skipped
+    - test_name: just test-devops-modules-ci-contract
+      file: Justfile
+      description: Bind the merged gitlink, lock, checkout and executable platform oracles.
+      status: passing on committed merge before and after genuine stale-pin rejection; actual Nix realization remains open
+    - test_name: just test-large-file-hook
+      file: Justfile
+      description: Both registered hooks accept only reviewed oversized Yarn bytes and reject altered or misplaced copies and unrelated oversized files.
+      status: passing independent restored six cases, including actual prek exclusion selection and safe Git fixtures; eight distinct semantic mutation kills
+    - test_name: e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      description: Execute actual nextest group resolution for the merged root/platform PostgreSQL selector set.
+      status: failing native 600-second timeout during nested consumer compilation; runtime qualification remains open
+    - test_name: just test-platform -p ah-platform-api --test tpwi_m2_security_scoped_tables --locked --retries 0
+      file: Justfile
+      description: Run all five new security-scoped table integration cases against actual ephemeral PostgreSQL.
+      status: passing 5/5, zero skipped; not a full platform-workspace verdict
+    - test_name: just test-rust
+      file: Justfile
+      description: Fresh root and real-PostgreSQL platform qualification remains required.
+      status: pending
+
+*** Outstanding Tasks
+    - [x] Finish independent merge review, evidence update and signed publication.
+    - [ ] Complete current required CI and full-suite acceptance before landing.
+
+** EX18a: Canonical Capability and Atomic Update Decision Library
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Implement a strict version-1 capability registry and publisher/part-bound
+      canonical request and authority types in the existing ah-extras library.
+    - [x] Implement pure four-way grant intersection and whole-Extra update policy
+      decisions with explicit missing checks blocked and no blanket privileged grant.
+    - [x] Pass full ah-extras package tests, strict package Clippy and Rustfmt;
+      scoped Markdown and static Org checks pass. Full lint-specs was executed
+      but fails on three unchanged vendor README diagnostics, as recorded below.
+    - [x] Independent reviewer mutation-tests real assertions and verifies the
+      restored full-package result and status without claiming full-suite acceptance.
+    - [x] Qualify final native hooks and current-CLI Org lint, explicitly excluding
+      the legacy rustfmt fallback and retaining real upstream-only gate failures.
+    - [x] Add complete ah-extras package execution to the required Unix CI matrix
+      and a lint-invoked wiring regression; independent review verifies eight mutation kills.
+    - [ ] Obtain required PR regression checks after independent agent review before accepting and
+      landing the scoped signed candidate; full EX18 integration remains open.
+
+*** Verification
+    - test_name: capability_envelopes_are_canonical_and_fail_closed
+      file: crates/ah-extras/tests/capability_grants.rs
+      description: Tests the real public canonical parser and comparison core, not an installer.
+      status: passing
+    - test_name: update_policy_matrix_is_atomic_across_plugin_types
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Tests all three policies and changed/add/remove/narrow/widen part decisions.
+      status: passing
+    - test_name: update_metadata_only_release_requires_package_consent
+      file: crates/ah-extras/tests/update_policy.rs
+      description: A normal upgrade changing only release bookkeeping still obeys each package policy, with or without unchanged plugin parts.
+      status: passing
+    - test_name: update_identical_part_names_keep_independent_typed_policies
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Each pair of plugin types can share a textual part ID while retaining independent overrides and atomic approval.
+      status: passing
+    - test_name: update_snapshot_rejects_publisher_account_and_key_mismatch_independently
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Complete-snapshot construction rejects part identity drift in either publisher account or signing key independently.
+      status: passing
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0 --build-jobs 1
+      file: Justfile
+      description: Complete ah-extras package rerun on upstream 6e5b08aeb after the exact-source mutation restoration, not a root/platform suite claim.
+      status: passing
+    - test_name: just lint-specs
+      file: Justfile
+      description: Unchanged complete spec gate executed natively; initial Markdown hook fails on three unchanged vendored README diagnostics.
+      status: failing
+    - test_name: just fmt-rust-check
+      file: Justfile
+      description: Complete unchanged native batch check fails on two formatting deltas in the new upstream platform pin; the ah-extras scoped check passes and no platform source was changed.
+      status: failing
+    - test_name: just test-rust
+      file: Justfile
+      description: Current root and separate platform workspace regression qualification, incorporating upstream stabilization fixes without assuming another owner remains active.
+      status: pending
+    - test_name: just test-devops-modules-ci-contract
+      file: Justfile
+      description: Bind the platform Git checkout, immutable lock and all three executable review oracles; reject stale identities and bypassed native Just entrypoints.
+      status: passing (native Windows; 50 setup callers, 51 source mutations, seven Git-binding and three argv cases)
+    - test_name: just test-ah-migrate-reproducibility-contract
+      file: Justfile
+      description: Run the unchanged complete source and real shallow-Nix contract, including rejection of the previous lock after a gitlink-only advance; the separate build/rebuild gate remains mandatory.
+      status: pending (real undeclared-shallow rejection passed; reviewer bounded the slower declared-shallow attempt, not accepted as a full pass)
+
+*** Implementation Details
+    Native Windows uses the real Just recipe and already initialized native
+    toolchain with explicit Git Bash shell/root address, without provisioning the
+    new worktree or invoking WSL. The private target is
+    =D:/ah/repro-support/active-proxy-campaign-target-20260916=. The initial
+    invocation found inherited old-worktree Cargo shims; no tests ran. Its owned
+    process group was stopped, PostgreSQL cleaned up, and only the child PATH
+    was corrected to remove inherited dev-bin entries before retrying.
+
+    Author verification (2026-09-16): full =ah-extras= package passed 78/78,
+    zero skipped, including all 15 new tests. An initial 77/78 run exposed a real
+    strict-parser bug; the unchanged rejecting assertion now passes with a
+    strict empty-struct response-text scope. Final package log:
+    =D:/ah/repro-support/ex18-package-final-author-20260916-030aaadf55af4b8faa6c8c378675b53d.log=.
+    Rustfmt check and diff whitespace check passed. Markdown lint passed 444
+    configured specs with zero errors after 17 unchanged Git symlink blobs were
+    materialized as native links (no source content changed). Org lint passed
+    with the existing 2026-09-15 CLI helper, not a new CLI build. At author handoff,
+    full =lint-specs= was unrun because nested Just commands would provision the
+    new checkout; no silent skip or installer workaround was used. Reviewer
+    execution and its actual failure are recorded below. Final author scoped Clippy passed
+    with =--locked -p ah-extras --all-targets -- -D warnings=; log:
+    =D:/ah/repro-support/ex18-clippy-final-author-20260916-4bcf58766ddc4cd981f68a5b9d163074.log=.
+    The final package rerun followed the Clippy-driven test failure-report writer
+    correction; no tests were disabled and no lint suppression was introduced.
+
+    User-authorized, package-scoped =cargo clean= removed 4394 reproducible
+    retired =ah-rest-server= build artifacts (49.0 GiB) from the old private
+    target after verbose dry-run confinement and no-live-reference checks. The
+    old CLI helper, source, retained logs/runtime fixtures, current target, and
+    foreign targets were preserved. Removed build outputs can be regenerated.
+
+*** Key Source Files
+    - crates/ah-extras/src/capability.rs - Validated capability identity, canonical envelopes and four-way resolution.
+    - crates/ah-extras/src/update_policy.rs - Whole-Extra pure policy decisions and hard blockers.
+    - crates/ah-extras/src/lib.rs - Public library module exports.
+    - crates/ah-extras/tests/capability_grants.rs - Public capability validation and resolution tests.
+    - crates/ah-extras/tests/update_policy.rs - Public update-policy matrix and reviewer probes.
+    - crates/ah-extras/tests/support/mod.rs - Unique retained diagnostics for each new test.
+
+*** Supplementary verification: Independent review, 2026-09-16
+    Review was against root =5e5361099837531b66e3821834f096a338de5c70=.
+    The initial complete package run passed 78/78, zero skipped; after three
+    added public-API probes and three exact-scope negative table rows, both the
+    pre-mutation and restored-source package runs passed 81/81, zero skipped.
+    The package contains 63 prior tests and 18 new library tests. Review found no
+    production defect in this slice; these additions strengthen regression
+    coverage, not a substitute installer/runtime path. Final package evidence:
+    =D:/ah/repro-support/ex18-review-restored-c89b7bb3e40b45b69e5b32fe3a4b99f6.log=.
+
+    Eleven selected production mutations were each applied and inversely restored
+    with =apply_patch=. Each compiled and failed an ordinary runtime assertion;
+    compiler/setup failures, timeouts, ignored tests, and no-test selections were
+    not counted as kills. This is a bounded trust-boundary experiment, not an
+    exhaustive mutation score or proof of whole-workspace regression freedom.
+    M01–M05 changed =crates/ah-extras/src/capability.rs=; M06–M11 changed
+    =crates/ah-extras/src/update_policy.rs=. Each row names one observed killing
+    test (some mutants had additional assertion failures). Full logs are under
+    =D:/ah/repro-support/=; each failing test also reported its unique retained
+    log path and byte size under the private target's =test-logs/extras-capabilities=.
+
+    | ID | Exact one-at-a-time source replacement | Observed killing test | Exit | Full run log |
+    |----+---------------------------------------+-----------------------+------+--------------|
+    | M01 | =for authority in [approved, admin_ceiling, runtime_supported] {= → =for authority in [admin_ceiling, runtime_supported] {= | =capability_resolution_intersects_every_term_and_omits_denied_optional_access= | 100 | =ex18-review-M01-20260916.log= |
+    | M02 | =let mut effective = requested.requested.clone();= → =let mut effective = approved.access.clone();= | =capability_resolution_intersects_every_term_and_omits_denied_optional_access= | 100 | =ex18-review-M02-20260916.log= |
+    | M03 | =if authority.subject != requested.subject {= → =if authority.subject.extra != requested.subject.extra {= | =capability_authority_is_bound_to_package_publisher_key_and_typed_part= | 100 | =ex18-review-M03-20260916.log= |
+    | M04 | =\vert{}\vert{} child.strip_prefix(parent).is_some_and(\vert{}tail\vert{} tail.starts_with('/'))= → =\vert{}\vert{} child.starts_with(parent)= | =capability_subtree_intersection_narrows_without_prefix_or_case_expansion= | 100 | =ex18-review-M04-20260916.log= |
+    | M05 | =.filter(\vert{}required\vert{} !effective.iter().any(\vert{}access\vert{} access.covers(required)))= → =.filter(\vert{}required\vert{} false && !effective.iter().any(\vert{}access\vert{} access.covers(required)))= | =capability_resolution_intersects_every_term_and_omits_denied_optional_access= | 100 | =ex18-review-M05-20260916.log= |
+    | M06 | =for check in HardCheck::ALL {= → =for check in HardCheck::ALL.into_iter().filter(\vert{}check\vert{} *check != HardCheck::RuntimeConfinement) {= | =update_hard_blockers_and_unchecked_inputs_block_every_policy= | 100 | =ex18-review-M06-20260916.log= |
+    | M07 | =matches!((before, after), (Some(a), Some(b)) if a.requests == b.requests);= → =matches!((before, after), (Some(a), Some(b)) if a.requests.requested().is_superset(b.requests.requested()));= | =update_policy_matrix_is_atomic_across_plugin_types= | 100 | =ex18-review-M07-20260916.log= |
+    | M08 | =&& self.subjects.iter().all(\vert{}subject\vert{} subject.blockers.is_empty())= → =&& self.subjects.iter().any(\vert{}subject\vert{} subject.blockers.is_empty())= | =update_identical_part_names_keep_independent_typed_policies= | 100 | =ex18-review-M08-20260916.log= |
+    | M09 | =if decision.subjects.is_empty() && !decision.already_installed {= → =if false && decision.subjects.is_empty() && !decision.already_installed {= | =update_metadata_only_release_requires_package_consent= | 100 | =ex18-review-M09-20260916.log= |
+    | M10 | =\vert{}\vert{} subject.publisher_key() != identity.publisher_key()= → =\vert{}\vert{} false= | =update_snapshot_rejects_publisher_account_and_key_mismatch_independently= | 100 | =ex18-review-M10-20260916.log= |
+    | M11 | =\vert{}\vert{} subject.publisher() != identity.publisher()= → =\vert{}\vert{} false= | =update_snapshot_rejects_publisher_account_and_key_mismatch_independently= | 100 | =ex18-review-M11-20260916.log= |
+
+    Reproduction uses the existing =test-rust-package-focused ah-extras= recipe,
+    adding =--test capability_grants= for M01–M05 or =--test update_policy= for
+    M06–M11, with =--locked --retries 0 --build-jobs 1=. It keeps the normal
+    resource guard, native ephemeral PostgreSQL, and binary environment wrapper.
+    The direct native Just command pins this worktree's =Justfile=,
+    =--working-directory= and =root-dir=, uses Git Bash with =--clear-shell-args
+    --shell-arg -c=, removes inherited old =dev-bin= entries from only the child
+    PATH, and uses the private target named above. No recipe/filter/assertion or
+    test timeout was weakened. After the final inverse patch, SHA-256 assertions
+    confirmed exact production restoration:
+    - =capability.rs=: =A688C660B3DBB438CDC0338E6026099999C2C7F0C1777AECD270E78BECD59324=
+    - =update_policy.rs=: =A1E28AAA3F6A37106F471465EEB55A2285CED67AB8C71E14AC9F708E51C4F150=
+
+    The full unchanged =lint-specs= script was genuinely run with a process-local
+    exported Bash =just()= forwarding function carrying the same native
+    shell/root address into its nested Just calls; no provisioning, persistent
+    shim, or gate configuration change was made. Two further unchanged mode-120000
+    checkout stubs (=CLAUDE.md= and =.github/copilot-instructions.md=) were
+    materialized only after blob equality and in-worktree existing-target checks.
+    The final full gate still fails solely in =third_party/winfsp-sys/README.md=:
+    MD009 at 6:64 and 9:108 (one trailing space), and MD047 at 18:3 (missing final
+    newline). Its raw Git blob equals HEAD =2df653ce9abb393a8f3b99563597bc66335d6f41=.
+    Link, spell, Vale, and Mermaid phases were not reached, not passed.
+    Full gate log:
+    =D:/ah/repro-support/ex18-review-lint-specs-final-2a196f715d1e4590b19045daa0e7ffd6.log=.
+    Strict package Clippy passed with =--locked -p ah-extras --all-targets --
+    -D warnings=; Cargo separately printed its existing =sqlx-postgres 0.8.0=
+    future-incompatibility advisory. Log:
+    =D:/ah/repro-support/ex18-review-clippy-23ef8b12766c4df4892947aa6e6e69c8.log=.
+    Rustfmt check and =git diff --check= passed. Scoped Markdown passed the one
+    changed =Extras.md= file (zero errors), through Git Bash for the installed
+    command shim; the initial direct native executable lookup found no program
+    and was not a linter verdict. Markdown log:
+    =D:/ah/repro-support/ex18-review-markdown-final-e207455f04d04642b12695e11535da2e.log=.
+    Static Org structure checks passed both tracking files with the older CLI
+    helper. An additional =--check-tests= diagnostic on the new plan exposed that
+    helper's treatment of a command pointer with arguments as a literal Just
+    target: it looked for =test-rust-package-focused ah-extras --locked --retries
+    0 --build-jobs 1= instead of the existing =test-rust-package-focused= target.
+    The real command and requirement are retained; this diagnostic is not a pass
+    or a claim of a newly built current CLI validation. Log:
+    =D:/ah/repro-support/ex18-review-org-test-pointers-8e85dc02a7ff43ef985866bbe6d8e95e.log=.
+    Broader root/platform results still require actual current evidence. EX18's
+    installation, authenticated approval, and runtime acceptance criteria remain
+    open. At this review boundary, no production source fix, commit, or push had
+    been made by this reviewer.
+
+*** Supplementary verification: Upstream sync and landing preparation
+    At root =6e5b08aeb2b4f3661ea67bc10ddcd4b3ef9228bd= and platform
+    =4066437029f3b920fd587a3b0d6f2b42f2ed30f2=, the complete =ah-extras= package
+    passed 81/81, zero skipped; strict package Clippy also passed. The original
+    production hashes above still match, so the 11 mutation experiments were
+    not repeated against identical source. Fresh logs:
+    - =D:/ah/repro-support/ex18-review-postsync-package-ee5e7ffdcda7424aa8da0b9e3dbeb5c1.log=
+    - =D:/ah/repro-support/ex18-review-postsync-clippy-eb40fec2f7a54f208c1e80fc326be45a.log=
+
+    The complete =lint-specs= gate was also rerun at this base and still reports
+    only the same three unchanged vendored README diagnostics; its later phases
+    were not reached. Log:
+    =D:/ah/repro-support/ex18-review-postsync-lint-specs-8dde2cdf114a4023bbf9f946ad7f27d2.log=.
+    The actual Windows Prettier hook initially failed because this fresh
+    worktree had no Yarn install state. A supported root-workspace focus of
+    =@agent-harbor/monorepo=, with immutable-install enforcement, installed its
+    real pinned tooling without the sibling Electron/WebUI workspace trees.
+    Before/after SHA-256 checks found no change in any of 262 tracked manifests
+    and lockfiles; no unrelated tracked file drift occurred. Setup log:
+    =D:/ah/repro-support/ex18-review-yarn-focus-fb1a8e272e324965bd49386397947280.log=.
+
+    The first actual staged Windows hook run completed both-workspace Clippy,
+    scoped Markdown lint and spell checks. Prettier formatted only the reviewed
+    =Extras.md= policy table, an expected first-run failure requiring restaging.
+    The fresh CLI milestone-lint phase was deliberately interrupted at the
+    parent's direction before the large final build, so that the approved final
+    source comments and new upstream pin could be applied before compiling the
+    final candidate. Its milestone lint and later hooks did not pass. Only the
+    verified owned native hook process tree was stopped; both Cargo build locks
+    were confirmed released and foreign runtime/WinFsp processes were untouched.
+    First-run log:
+    =D:/ah/repro-support/ex18-review-native-hooks-7493da4c4d26412294e884894b36bee0.log=.
+
+    The native hook's =cargo fmt --all= hits Windows argument limit error 206
+    and has an existing success fallback. That summary is not format evidence.
+    The supported, unchanged =just fmt-rust-check= instead passed both root and
+    platform workspaces using its package batches; before/after source status
+    and Cargo/Yarn lock hashes were unchanged. Actual check log:
+    =D:/ah/repro-support/ex18-review-batched-format-f754516def73459888bcb1150e317b6c.log=.
+    The argv-limit diagnostic is retained separately:
+    =D:/ah/repro-support/ex18-review-workspace-format-check-22c9cc3ec87c4a5fbce9c190ee61f94e.log=.
+    The configured commitlint command also validated the exact candidate message
+    with zero problems and warnings; no installed commit-msg script was assumed:
+    =D:/ah/repro-support/ex18-review-commitlint-final-47c1090d5f984afdbf182a73884d2827.log=.
+
+    After that stable boundary, a fresh fetch and fast-forward consumed root
+    =2daa2e4b17443b0aa2aa90a898c31e8165cd385f= and its exact clean platform pin
+    =7b31264a1053dfd744429965d8ff4e2e61737e49=. The sole root change was that
+    gitlink; its platform changes are TPWI invariant review fixes and milestone
+    evidence. Root source, hook configuration and locks did not change. The two
+    new module documentation URLs were then corrected from nonexistent =main=
+    to =dev=; their behavior remains identical to the mutation-tested source.
+    Historical restoration hashes above describe the pre-comment-edit epoch,
+    not the final file bytes. No mutation experiment was needlessly repeated.
+    Comment-corrected SHA-256 values are:
+    - =capability.rs=: =E4BFD95BBFD99B5568E9B6059ED908FD592A018E46DA83B55010F9D941A975F7=
+    - =update_policy.rs=: =2A11DEF730277B848120CDE6F9B5989AE2CE22FE635643E68F9602D2AAF0FED2=
+
+    Re-running the real =just fmt-rust-check= at this new pin fails, unlike the
+    earlier epoch: upstream platform =7b31264= introduced two formatting defects
+    in =crates/ah-platform-api/src/third_party/contract/invariants.rs=. Rustfmt
+    removes the empty line at 432 and expands the one-line
+    =ComparisonNotConstantTime { artifact: ArtifactId::Correlator }= at 746.
+    Its working-tree and HEAD Git blobs both equal
+    =95883caaf91b82fe94df3cff2f0756ff14d9a2f6=; platform stays clean and all root,
+    platform and Yarn locks remain byte-identical. These diagnostics appear twice
+    because both batch traversals visit that package. This is a failing current
+    gate, not a relabeled earlier pass or a local repair. Log:
+    =D:/ah/repro-support/ex18-review-postpin-format-20260916.log=.
+    The parent reported these exact downstream failures to the platform owner:
+    [[https://github.com/agent-harbor/platform/pull/32#issuecomment-5696213590][upstream PR32 coordination]].
+    The final comment-corrected =ah-extras= scoped format check passes:
+    =D:/ah/repro-support/ex18-review-final-scope-format-20260916.log=.
+
+    The complete unchanged staged Windows hooks then finished with exit 0 in
+    verbose mode. Actual Markdownlint checked 444 configured specs and the one
+    staged Markdown file with zero errors; Prettier and CSpell passed without
+    changes. Root and separate platform Clippy passed (2m51s and 8.45s), with only
+    the existing SQLx future-incompatibility advisory. The freshly built current
+    CLI checked both Org files with no issues; its hook took 786.18s including
+    the first full CLI build. Real SPDX/addlicense passed without changes. Log:
+    =D:/ah/repro-support/ex18-review-final-native-hooks-20260916.log=.
+    The same verbose log exposes the rustfmt error-206 fallback; that summary
+    is not counted as a formatting pass. Unmatched-file hook skips are not
+    claimed as executed tests. No hook was disabled or weakened.
+
+    Parent authorization permits a signed, unmerged candidate commit following
+    these genuine native checks while explicitly retaining both the proven
+    upstream format failure and full lint-specs failure. This is not acceptance
+    or permission to land with failed required gates. Normal commit hooks still
+    execute, and protected-dev PR checks must pass before landing; independent
+    agent review remains mandatory after removal of the external approval gate;
+    immutable candidate CI, not the local package run, supplies the remaining
+    full root/platform regression evidence. Full EX18 remains in progress.
+
+    The bounded PR546 source-pin correction aligns the current =flake.lock=,
+    all three fixed reviewed-source oracles, and OT8 identity with the already landed
+    clean platform gitlink =7b31264a1053dfd744429965d8ff4e2e61737e49=.
+    Real Nix 2.28.5 =builtins.fetchTree= authenticated its local Git source as
+    =sha256-udbd+fbbR9WpQR9db+1rCt3Vii109V0bhn7quPHSLYU==,
+    lastModified =1789552728=; independent =nix hash path= agreed. The
+    =ahpr-legacy-platform= lock and bridge remain unchanged. Evidence:
+    =D:/ah/repro-support/platform-pin-nix-auth-06b83c981921431aa174b51115080247.log=.
+    Independent review found the previously omitted current-identity fixtures in
+    =tests/nix_flake_output_contract.py=. Its literal review tuple now agrees;
+    the shared CI gate checks both other executable oracles and rejects six
+    independent revision/NAR/time drift mutations. Native Just's leading quoted
+    executable failed before dispatch. Both focused recipes now use explicit
+    Bash with the exact existing wrappers, and two additional hostile recipe
+    probes reject reverting or bypassing that dispatch. Native Just passes
+    50 callers, 51 source mutations, seven Git-binding and three argv cases.
+    The new =just test-ah-migrate-reproducibility-contract= runs the exact full
+    existing source/shallow-Nix wrapper without building the migrator. The full
+    package gate still runs that wrapper before its unchanged build/rebuild.
+    A new regression requires the exact previous =2c915bc= lock to be rejected
+    with the reviewed-identity diagnostic when Git has advanced to =7b31264=.
+    The Nix-only scratch checkout =/tmp/ah-platform-pin-contract.U8CGBr= has
+    byte-identical copies of all five repair source files. Its full Just gate
+    passed source validation and that regression, then failed before the
+    expected shallow-policy rejection because Nix/libgit2 cannot resolve the
+    inherited Windows-format object alternates. The later 43 migrator mutations
+    did not execute. Logs: scratch =contract.crTUWi.log= and
+    =D:/ah/repro-support/platform-pin-shallow-blocker-e38e9867c7cd485b9b61c5b30b974e51.log=.
+    The reviewer therefore used a fresh depth-one network clone with its own Git
+    objects, not alternates, at
+    =D:/ah/repro-support/platform-pin-review-scratch-2dd28d54c1514b82807dc73ba8af3800=.
+    Its five executable/lock repair files were hash-checked against the candidate. Independent
+    supplemental probes passed 43 migrator source mutations, 42 URL probes,
+    22 sealed-shim mutations, 20 actual Bash/fake-Nix cases and eight guarded
+    versus mutated Bash cases; removing the exact identity guard triggers the
+    new regression's missing-rejection assertion. Evidence:
+    =D:/ah/repro-support/platform-pin-review-runtime-20260916.log=.
+    Actual stale-NAR lock and executable-oracle mutations also failed native
+    Just with the intended identity diagnostics, not setup failures; both files
+    were restored to their pre-mutation SHA256 values. Native =ah-extras= was
+    independently rerun, 81/81 with zero skipped, in
+    =D:/ah/repro-support/platform-pin-review-extras-20260916.log=.
+    Fresh =just lint-specs= still rejects only the unchanged vendored
+    =third_party/winfsp-sys/README.md= Markdown errors; no later phase passed.
+    In the fresh scratch clone the actual Nix undeclared-shallow policy rejection
+    passed. The reviewer stopped only its owned subsequent declared-shallow Nix
+    process after bounding the slow drvfs/9p metadata scan. This is incomplete
+    local Nix qualification, not an accepted full gate or a credential failure;
+    =contract.TZNnYd.log= retains the attempt. Required Linux CI must finish it.
+    No original Git metadata, platform Rust, credentials, or protection was
+    changed. Full shallow-Nix, Nix package builds, complete root/platform suite and required
+    CI remain open; no full-suite pass is claimed.
+
+    The repair was signed as =12fca38a04ff05b11a22c48ad50d21010b356f2d=;
+    =144125a3e79424bf13ba917c051725e3b1d639ad= then merged =c232d4275=.
+    Both normal applicable hooks and signatures passed; post-merge native source
+    and complete =ah-extras= package checks passed without skipped tests.
+    A final pre-publication fetch found =22d9da5d3= independently landing the same
+    immutable platform tuple. Review of its merge into =144125a3e= retained all
+    five executable/lock repair files byte-for-byte, including executable mode;
+    no production source changed and prior mutation evidence remains applicable.
+    Three upstream OT8 rows incorrectly relabeled older =2c915bc= logs as current
+    =7b31264= evidence; the merge preserves their historical identity and keeps
+    current full-Nix acceptance pending. On this resolved merge tree, native
+    =just test-devops-modules-ci-contract= again passed 50 callers, 51 mutations,
+    seven Git and three argv cases (=devops-modules-ci-contract.Ltli42.log=), and
+    =ah-extras= passed 81/81 with zero skipped in
+    =D:/ah/repro-support/platform-pin-review-22d9-merge-extras-20260916.log=.
+    Full required CI/root/platform qualification is not inferred from those runs.
+
+    Parent published the final signed synchronization as
+    =34bec3b8dd81ac0be1967dda61f91b51c51cb9be= and confirmed PR546's automatic
+    REBASE merge request at =2026-09-16T13:47:02Z=. The PR remains open with
+    required CI pending; a queued merge is not a mainline landing.
+
+    A bounded coverage repair adds unconditional
+    =just test-rust-package-focused ah-extras --locked --retries 0= before the
+    broader library shards in the existing required Linux/macOS test job. The
+    matrix and Windows workspace job are unchanged. The new lint-invoked
+    =just test-extras-ci-coverage-contract= parses Actions YAML and Just's recipe
+    AST, requires complete unfiltered package dispatch, executes the real matrix
+    generator, and verifies seven real aggregate success/failure/cancel/skip
+    outcomes. Its author native run passed in
+    =.result/test-logs/extras-ci-coverage-contract.ETvXO2.log= (588 bytes).
+    Native complete package validation passed 81/81, zero skipped, using the
+    same focused Just target with =--build-jobs 1= in addition to the CI arguments;
+    evidence is
+    =D:/ah/repro-support/extras-ci-author-package-b5c32f9c9113449a84f01f6552d80a1f.log=
+    (21203 bytes). No existing Rust test or assertion was changed. The concise
+    AGENTS.md Windows note restores the user-requested direct-Just guidance;
+    ordinary native commands do not use WSL or a manual env.ps1 wrapper.
+    Author =just lint-specs= again failed only the same three unchanged vendored
+    =third_party/winfsp-sys/README.md= diagnostics; no later lint phase is claimed.
+    Log:
+    =D:/ah/repro-support/extras-ci-author-lint-specs-0ec174edeed5420ebe01f68a8fb58502.log=
+    (42791 bytes). =git diff --check= passed.
+    Independent review killed eight real workflow/Just mutations with the
+    intended assertion failures, not parsing, compiler, timeout, or setup errors:
+    deleting the package step (=extras-ci-coverage-contract.Lk7qbD.log=), adding
+    =--lib= in Actions (=9ENv7j.log=), step =continue-on-error= (=BtuJgr.log=),
+    conditional skipping (=APrMya.log=), matrix =allowedToFail=true= (=qnFGCw.log=),
+    aggregate false success (=PbYYTJ.log=), and focused-recipe =--lib=
+    (=voeh6b.log=). These unique logs are under =.result/test-logs/= and share
+    the =extras-ci-coverage-contract.= prefix. The eighth mutation replaced the
+    checker's Just recipe with =@true=; invoking the Python checker independently
+    rejected this bypass in
+    =D:/ah/repro-support/extras-ci-review-mut-recipe-noop-06f17f89d30041cba07db76b75f822cc.log=.
+    Every mutated byte was restored: workflow SHA256
+    =E50A715A515428B56B3AB8FA8B18A384974F0F53435F35327A6D1BA94A211326= and Justfile
+    =F616B07F2C28F98E634E1817979B8BC8C92E92E4699A47CD6431D16CE263183D=.
+    The restored native contract passes in
+    =.result/test-logs/extras-ci-coverage-contract.QJ3ZvZ.log= (588 bytes), and
+    the independent complete package run passed 81/81, zero skipped, in
+    =D:/ah/repro-support/extras-ci-review-package-ccdbb2ee00fb41438e26901a4699b1d7.log=
+    (21203 bytes). Existing Rust tests, assertions, platform matrix and Windows
+    coverage are unchanged. Reviewer =just lint-specs= reproduced only the same
+    three vendored README errors in
+    =D:/ah/repro-support/extras-ci-review-lint-specs-1b8174e01b8e431c838a6f31ec7ae8c7.log=;
+    no later lint phase is claimed. Remote required checks remain outstanding on PR546;
+    this repair does not qualify the full root/platform suite or implement
+    EX18's remaining authenticated install/runtime boundary.
+
+*** Outstanding Tasks
+    - [x] Reviewer added/verified metadata-only update fallback, identical part
+      IDs under different plugin types, and snapshot publisher account/key mismatch
+      cases, plus genuine mutation kills and restored full-package regression checks.
+    - [ ] Complete protected-dev PR acceptance and current root/platform gates;
+      full lint-specs and the new platform formatting check have unchanged-upstream
+      failures. User-authorized landing never bypasses required CI checks or
+      independent agent review; an external maintainer approval is no longer required.
+      Native =prek-changed= is absent; the real Windows hooks were qualified above.
+    - [ ] EX18 integration remains open: typed manifest adapters, trusted layered
+      config approvals/provenance, CLI/REST, actual atomic installation, runtime
+      projections, broker checks, revocation, and end-to-end grant tests.
+    - [ ] Broader root/platform regression status must be sourced from current
+      upstream suite work or explicitly run; ah-extras passing alone is not a
+      full-suite pass. Do not weaken, ignore, or relabel failures as successes.
+    - [ ] Continue one author followed by a distinct reviewer, never parallel
+      worktree editors; mutation compiler/setup failures are not assertion kills.
+
+** EX18b: Immutable Verified Payload and Signing-Key Boundary
+  :PROPERTIES:
+   :status: partially_completed
+   :depends_on: EX18a
+   :END:
+
+*** Deliverables
+    - [x] Share one bounded, handle-relative declared-payload snapshot across
+      load, publish, verify and staging; include skills, readme, complete UI trees
+      and authenticated portable executable intent without executing a plugin.
+    - [x] Return private-field verification evidence retaining the immutable
+      manifest, identity, and exact designation account/key that verified.
+    - [x] Reject stale typed/raw publish inputs before effects, reserve versions
+      with atomic no-clobber creation, and hide incomplete signature markers.
+    - [x] Serialize publisher registration across generations and atomically
+      replace the trust anchor, preserving existing keys and unrelated accounts.
+    - [x] Pass all 99 native package tests, strict package Clippy, formatting,
+      both-workspace lock/alignment checks and the existing CI-coverage contract.
+    - [x] Complete independent review with 24 compiled semantic mutation kills,
+      four bounded correction areas and restored native 106/106 package tests.
+    - [ ] Qualify Unix permission/FIFO/symlink execution, full root/platform
+      regressions and required candidate CI before closing this slice.
+
+*** Verification
+    - test_name: signed_mixed_payload_roundtrips_every_declared_byte_without_execution
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Real Ed25519 publish/fetch round-trip includes every declared code/asset/readme byte and no undeclared root secret or plugin execution.
+      status: passing (native Windows)
+    - test_name: portable_executable_metadata_is_strict_and_authenticated
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Strict portable metadata rejects malformed marker sets; changing executable intent cannot retain the old signature.
+      status: passing (native Windows)
+    - test_name: unix_signed_executable_intent_survives_staging_and_rejects_mode_drift
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Unix modes survive signed staging as safe0644/0755, special bits do not survive, and live executable-bit drift fails closed.
+      status: pending (requires Unix execution)
+    - test_name: verify_generated_metadata_is_bounded_after_compact_input_expands
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Native compact metadata expands past the verifier limit and is refused before signing; a nearby valid artifact signs, verifies and stages successfully.
+      status: passing (native Windows)
+    - test_name: verify_revocation_reads_fail_closed_for_nonregular_oversized_and_malformed_lists
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: A real signed artifact cannot verify or stage under corrupt, linked, oversized or misspelled revocation policy; absent policy remains supported.
+      status: passing (native Windows)
+    - test_name: verify_duplicate_publisher_ids_fail_before_verification_or_publication_effects
+      file: crates/ah-extras/tests/verified_payload.rs
+      description: Duplicate account records never become first-match trust and cannot reserve a version or stage bytes.
+      status: passing (native Windows)
+
+*** Implementation Details
+    Author branch =active-proxy-ex18b-payload-20260916= starts at =bcaf6d991=;
+    the preceding PR546 is frozen at that commit with auto-rebase queued under
+    required CI, not merged. Fetched upstream =b3c87cdaa= includes Fleet docs
+    (=4f5e60d98=), the non-overlapping AppKit fixture correction (=3b184a0ed=)
+    and measurement docs (=b3c87cdaa=). It awaits the stable review boundary and
+    was not integrated during this test epoch.
+    A later refs-only fetch found =8fbaa4b0e=, changing only CLI VM
+    starting-point garbage-collection ownership hints and their regression
+    tests. It has no Extras/crypto overlap and is also unintegrated; the parent
+    will revalidate the affected VM tests at the stable integration boundary.
+    Existing v1 skill-only addresses remain stable; complete v2 payloads reject
+    incompletely signed legacy UI code. The generated portable metadata is
+    authenticated semantic data, not an authority-bearing provenance sidecar.
+    Verified evidence is point-in-time only: materialization does not renew trust,
+    approve capabilities, or implement an atomic installed-store/config update.
+
+    Native build output moved to =C:/ah-build/active-proxy-20260916=, with
+    =CARGO_BUILD_BUILD_DIR=C:/ah-build/active-proxy-20260916/build= and supported
+    =AH_TEST_TMPDIR_BASE=C:/ah-test-temp=. Other native Just settings remain
+    =CARGO_PROFILE_DEV_DEBUG=0=, =CARGO_INCREMENTAL=0= and =CARGO_BUILD_JOBS=1=.
+    D-drive target/temp preflights refused at 19GiB; these runs executed no tests
+    and are not test failures or mutation kills. The 20GiB guard is unchanged.
+    No WSL was used for native builds. Both-workspace lock refresh added only
+    the cap-std/cap-fs-ext dependency graph and required lock disambiguation;
+    platform/Cargo.lock is unchanged and unrelated resolver edge churn was removed.
+
+    Final author native package evidence: 99/99 passing, zero skipped (81 retained plus
+    18 new integration cases), using the complete =test-rust-package-focused
+    ah-extras --locked --retries 0 --build-jobs 1= recipe. Log:
+    =D:/ah/repro-support/ex18b-author-package-accepted-20260916.log= (25536 bytes).
+    Per-test full output persists under the C-target's
+    =test-logs/extras-capabilities/= directory. Strict all-target package Clippy
+    and real package Rustfmt pass; only the retained sqlx-postgres future-version
+    advisory appears. Both-workspace locked metadata, dependency alignment and
+    the complete-package CI wiring contract pass. Their logs share the prefix
+    =D:/ah/repro-support/ex18b-author-= and suffix =-20260916.log=, with stems
+    =clippy-final=, =format-final=, =lock-gate=, =alignment= and =ci-contract=.
+    Source/reference and concurrency fixes preserve the original legacy tests;
+    no assertions were removed, weakened or ignored.
+
+    Complete =just lint-specs= was attempted: only the same three unchanged
+    =third_party/winfsp-sys/README.md= diagnostics fail (MD009 at 6:64 and 9:108,
+    MD047 at 18:3). Its full log is
+    =D:/ah/repro-support/ex18b-author-lint-specs-20260916.log= (42791 bytes);
+    no later lint phase is claimed. Scoped Org structure lint passes with the
+    existing copied CLI helper, not a newly rebuilt CLI. At author handoff,
+    independent review, genuine production mutation kills, Unix-specific runtime
+    assertions and current full root/platform regression qualification remained pending.
+
+    Independent review added four bounded correction areas, preserving all
+    author assertions: duplicate publisher IDs fail before effects; declaration
+    counts are bounded before filesystem work and overlap uses ancestor/range
+    lookup; shared revocation reads are bounded/no-follow and reject unknown
+    fields; generated portable metadata is bounded after serialization. The last
+    two were identified in the parent's read-only audit. Regression-first runs
+    reproduced the defects before their fixes, not through compiler failures.
+    The native metadata fixture contains 1171 executable paths: compact input
+    is 1,048,076 bytes but canonical output is 1,049,250 bytes. Removing one
+    entry yields a real signed/verifiable/staged positive neighbor. Unix inferred
+    modes, revocation symlinks/FIFO and other Unix-only branches await Unix CI.
+
+    Restored native package: =106/106 passed, 0 skipped= in
+    =D:/ah/repro-support/ex18b-review-package-final-20260916.log= (27214 bytes).
+    Strict all-target package Clippy passes in =ex18b-review-clippy-final-20260916.log=
+    (415 bytes, same log directory). The retained sqlx-postgres future-version
+    advisory is not a test failure. Locked metadata for both workspaces,
+    dependency alignment and the required Extras CI contract also pass.
+
+    Review ran the actual whole-workspace =just fmt-rust-check=: it reports
+    only two unchanged formatting deltas in the clean platform checkout's
+    =crates/ah-platform-api/src/third_party/contract/invariants.rs=, at lines
+    432 and 746. This is not a passing full formatting gate. The review's real
+    =just lint-specs= also reports only the same three vendor README errors
+    listed above; subsequent spec-lint phases did not execute. Full logs are
+    =ex18b-review-fmt-final-20260916.log= and
+    =ex18b-review-lint-specs-final-20260916.log= in the evidence directory.
+
+    Native broad dispatch uses process-local exported =just()= and =exec()=
+    forwarders. Only literal =exec just= receives the identical qualified native
+    Just executable/arguments; every other call retains =builtin exec=. This
+    preserves process replacement through the platform recipe without invoking
+    WSL. Nextest's direct =just build-loop-driver= setup does not invoke a Bash
+    function: its unchanged native line recipe ran the Windows environment and
+    created ignored =.windows-diy= tool/browser/temp directories. No manual
+    provisioning or tracked configuration change was made. The exact environment and both
+    forwarders are retained in
+    =D:/ah/repro-support/ex18b-review-native-gates-20260916.ps1=; the nested
+    trace is =ex18b-review-nested-dispatch-trace-checked-20260916.log=.
+    The unqualified recipe runs platform even after root nextest failure;
+    only failure in a prerequisite prevents entry into that two-leg body.
+    Two earlier broad helper builds were interrupted for the parent audit
+    corrections and native dispatch correction, respectively. Neither is a
+    passing or failing test-suite verdict; their complete logs are retained.
+
+    Both updated Org files pass with the CLI freshly rebuilt by the current
+    broad helper build, rather than the old copied executable. Evidence:
+    =ex18b-review-org-rebuilt-cli-20260916.log=. Scoped native read-only hooks
+    pass conflict/size, toolchain-lock, locked-metadata, Markdown and spelling
+    checks after correcting one new documentation spelling issue without a
+    dictionary exception. Evidence:
+    =ex18b-review-native-readonly-hooks-restored-20260916.log=. These scoped
+    checks do not replace the complete hook or full-regression gate.
+
+    The unqualified native =just test-rust= epoch completed both real workspaces
+    at =bcaf6d991= plus this reviewed slice, without integrating the fetched
+    upstream commits. Root compiled in 109m32s and ran 20,853 tests across 1495
+    binaries in 4843.114s: 20,478 passed (56 slow, 3 leaky), 371 failed, 4 timed
+    out and 82 were skipped by nextest. All 106 ah-extras cases passed again,
+    including all 25 verified-payload regressions. Downstream monotonic-floor
+    (1), plugin-install endpoint (2), plugin-tenant authorization (3) and platform
+    Extra entitlement (2) cases passed, with no runtime-skip tracker entry.
+    The separate platform leg compiled in 4m15s and ran 579 tests across 59
+    binaries against its own ephemeral PostgreSQL: 579 passed, zero skipped,
+    in 127.394s. Both gates kept configured retries; neither recorded a rerun
+    or flaky result. The composite exit status is 100, not full-suite success.
+
+    Full output and both JUnit reports are preserved in
+    =D:/ah/repro-support/ex18b-review-broad-evidence-20260916/= as =full-rust.log=,
+    =root-junit.xml= and =platform-junit.xml=. JUnit's totals include setup cases
+    (20,855 root and 580 platform); the console test counts above exclude them.
+    The root and final runtime-skip tracker snapshots are byte-identical: the
+    platform leg added none. The collector reports 75 unique text lines, but
+    these represent 72 name/reason records for 70 names, including multiline
+    reasons and partial checks. Sixty-nine names exactly match successful
+    JUnit case names; one reporting alias does not. These are not 75 additional
+    fully skipped test bodies, and nextest pass labels alone do not prove that
+    every intended assertion executed.
+
+    Root failures include documented invocation prerequisites: legacy assert_cmd
+    helpers and shim searches assume one build/artifact directory, unlike this
+    deliberately split =CARGO_BUILD_BUILD_DIR= layout; PATH-only probes cannot
+    find helpers exposed only through explicit binary variables; C-drive test
+    workspaces leave no separate-drive shim-log candidate; installed-version
+    inventories and archived session fixtures are incomplete. The two REST
+    OpenAPI failures compare unchanged generated artifacts (0.4.0 versus 0.5.0),
+    including the Extras-named check in a crate without an ah-extras dependency.
+    Actual credential-lock, timeout and other failures remain unqualified unless
+    independently proven; this is not a blanket claim that all failures are
+    unrelated. No assertions, exclusions, retries, guards or timeouts were
+    weakened. There was no second full-suite run or generic repair campaign.
+
+    Frozen-base PR 546 CI does not qualify these uncommitted changes. The three
+    Windows Rust shards and the Electron job failed during dependency setup at
+    Yarn YN0028: their checkout omits
+    the platform submodule, so the immutable install would remove its workspace.
+    Parent evidence is =pr546-windows-js-install-<job>-20260916.log= beside the
+    other retained CI logs. Unix and required current-source CI acceptance remain
+    open; this native attempt does not substitute for them.
+
+    The unchanged native Windows hook configuration ran against exactly the
+    15 reviewed paths. Both-workspace Clippy, fresh CLI Org lint and all other
+    applicable checks passed except cargo-sort's expected fail-on-change: it
+    alphabetized the two new capability-filesystem dependencies and moved the
+    unchanged dev-dependency table before the Unix dependency table. Parsed
+    TOML equality against the staged inputs confirms no semantic change; Rust,
+    lockfiles and platform files were unchanged. Evidence:
+    =ex18b-review-native-full-hooks-20260916.log= and
+    =ex18b-review-manifest-sort-equivalence-20260916.log=. The complete normal-hook
+    rerun passed; its log is =ex18b-review-native-full-hooks-restored-20260916.log=.
+    Five hooks had no applicable files; no applicable hook was bypassed. The
+    final ledger text also passes the unchanged milestone-lint hook in
+    =ex18b-review-final-ledger-hook-20260916.log=.
+    A cargo-fmt hook success is not substituted for the actual full formatting
+    gate's recorded platform failure above.
+
+    All 24 selected production mutations compiled and failed ordinary assertions;
+    no compiler/setup/timeout result was counted. Exact source SHA restoration
+    was checked after each. The complete edits, filters, logs and restoration
+    epochs are retained in
+    =D:/ah/repro-support/ex18b-review-mutation-manifest-20260916.json=.
+    Individual full logs use =ex18b-review-mut-<id>-20260916.log= in that directory.
+    Mutants cover code/directory/executable hashing, stale typed input, signature
+    verification, hardlinks/case aliases, file/aggregate/count/depth bounds,
+    publication markers, key continuity/registration locking, empty staging,
+    duplicate IDs, early declaration limits, both overlap directions, generated
+    metadata size and revocation kind/size/unknown fields. The unlocked-register
+    mutant failed on a real Windows concurrent publication access-denied error,
+    not a setup failure or proof that re-keying itself occurred. Focused mutation
+    filters are not the full-suite gate; the restored package has zero skips.
+
+    Legacy =AH/extra/publish/v1= authenticates the tuple, not the account string.
+    Existing CLI/REST callers share one persisted seed across accounts, so that
+    supported behavior is retained and tested. The verified account is selected
+    through the registry designation. Account-bound grants require new explicit
+    account-authenticated evidence; this slice must not silently confer it.
+
+    The parent accepted the signed EX18b candidate
+    =b03ae2baef4cef22ddbfcd458de5d9835dff9027=. At the stable source boundary,
+    the next independent reviewer checked the conflict-free merge of upstream
+    =b66e0ebc7dbc1761f22311410491fc6f13f0545c= (23 upstream paths, no EX18b
+    source overlap). On this merged source, native ah-extras passes 106/106
+    cases with zero skips; ah-lib-loader passes 17/17 with zero skips, both
+    before and after a compiled runtime-root-discovery mutation. That mutation
+    failed the real expected-path assertion, while the other 16 cases passed;
+    exact source SHA256 restoration was verified. No GC mutation was attempted
+    after discovering that its enclosing test module is Linux/macOS-only.
+
+    The native =ah-cli --lib vm_gc_= selection compiled but ran zero tests
+    (nextest exit 4, 1999 filtered). This is not a passing test result. The
+    whole =daemon_installed_version_activation= target is also Unix-only and
+    was not executed here. GC behavior, Nix wrapper
+    and activation propagation, and actual AppKit build/runtime qualification
+    remain for their supported operating systems. These focused checks do not
+    relabel the preceding broad epoch as post-sync or full-suite green. The
+    preserved broad log and both JUnit report hashes are unchanged.
+
+    Sync evidence is retained under =D:/ah/repro-support/= in
+    =campaign-sync-loader-20260916.log=,
+    =campaign-sync-loader-restored-20260916.log=,
+    =campaign-sync-mut-loader-runtime-20260916.log=,
+    =campaign-sync-mutation-evidence-20260916.md=,
+    =campaign-sync-vm-20260916.log= and =campaign-sync-extras-20260916.log=.
+    The actual =just lint-specs= invocation again fails only at the unchanged
+    vendored =third_party/winfsp-sys/README.md= Markdown errors (MD009/MD047);
+    later lint phases do not execute. Evidence:
+    =campaign-sync-lint-specs-20260916.log=. The fetched Fleet tray presentation
+    wording must be reconciled with this campaign's single daemon-owned tray
+    during its original tray milestone, not treated as changed ownership.
+    Upstream AppKit smoke also prints its temporary build log on failure and
+    then removes the temporary directory; retained-failure-log qualification
+    remains open on its supported platform. No AppKit repair is mixed into
+    this synchronization.
+
+    All applicable unchanged native Windows hooks passed against the 23
+    nondeleted staged paths, including both-workspace Clippy and fresh CLI
+    Org lint. Seven hooks had no applicable files. There were no formatter
+    edits, platform changes or hook bypasses. Evidence:
+    =campaign-sync-native-hooks-20260916.log=. The recorded cargo-fmt hook
+    limitation above still prevents interpreting its label as global-format
+    qualification. Final ledger validation is retained separately in
+    =campaign-sync-final-ledger-hook-20260916.log=.
+
+    The reviewed upstream synchronization is signed commit
+    =e687577468ebd2eb42bc825d31be62ec793bd7a1=. The parent then authored the
+    separate PR546 lint repair in =Using-Agent-Harbor-for-CI-Purposes.md=:
+    a file-local spelling declaration for the GARM/GOSTI proper names,
+    equivalent prose for a resource that cannot be reaped, and repository
+    Prettier formatting. Cleanup requirements and CI gates are unchanged.
+    Actual scoped Prettier, CSpell (without its cache), and Markdown checks
+    pass in =campaign-ci-doc-author-20260916.log= (332 bytes). Full spec lint
+    still stops at the same vendored README diagnostics, recorded in
+    =campaign-ci-doc-author-full-specs-20260916.log=; later phases are not
+    qualified. The independent reviewer reran all three scoped checks before
+    and after two real negative controls: CSpell rejected an injected misspelling
+    with exit 1, and Prettier rejected a formatting defect with exit 1. Neither
+    was a setup failure. Both mutations were restored to the identical document
+    SHA256 =6B32A97BB341FDD901FEDDD6423D04531F6A09BCF4C3C38B1D812540D9141298=.
+    Review logs beside the author logs are
+    =campaign-ci-doc-review-baseline-20260916.log= (275 bytes),
+    =campaign-ci-doc-review-spelling-mutant-20260916.log= (138 bytes),
+    =campaign-ci-doc-review-format-mutant-20260916.log= (168 bytes), and
+    =campaign-ci-doc-review-restored-20260916.log= (388 bytes). No code, tests,
+    CI configuration or shared dictionary changed, and the reviewer confirmed
+    the preserved broad JUnit hashes and post-sync 106/17 package results.
+    All applicable normal Windows hooks passed against exactly these two paths,
+    including the fresh source CLI Org check; eleven hooks had no applicable
+    files. They made no edits. Evidence:
+    =campaign-ci-doc-review-native-hooks-20260916.log= (1539 bytes).
+    Independent =just lint-specs= still exits 1 at exactly the same three
+    vendor README errors (MD009/MD047), with later phases unexecuted:
+    =campaign-ci-doc-review-full-specs-20260916.log= (42791 bytes).
+    Final ledger validation is recorded separately in
+    =campaign-ci-doc-review-final-ledger-20260916.log=. No broad Rust rerun or
+    original milestone closure is claimed for this two-file documentation-only
+    repair.
+
+    A separate bounded parent control passed the real native
+    =guard_passes_clean_image= integration test (one selected, 24 filtered),
+    with both Cargo target/build directories set to
+    =C:/ah-build/active-proxy-20260916/build=, its =debug= directory on PATH,
+    and =AH_TEST_TMPDIR_BASE=D:/ah-ap-native-20260916=. The helper executable
+    and shim DLL exist in the expected layout; DLL loading and a new full-suite
+    epoch were not tested. Evidence: =campaign-native-layout-guard-20260916.log=
+    (4348 bytes). The next feature epoch should use this validated layout;
+    these documentation hooks retain their existing environment. No source,
+    assertions, guard, timeout or persistent environment configuration changed.
+
+*** Outstanding Tasks
+    - [ ] Complete current broad-gate qualification and required CI before landing or
+      closing this slice. The implementation author does not commit.
+    - [ ] Run Unix-specific permission, FIFO and symlink assertions on Unix.
+    - [ ] Finish authenticated grants/policies, typed part adapters, CLI/REST,
+      atomic installation and runtime/broker projection. EX18 remains open;
+      this prerequisite slice does not close any original campaign milestone.
+
+** EX18c: Account-Authenticated Extra Signatures and Strict Verification
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: EX18b
+   :END:
+
+*** Deliverables
+    - [x] Preserve valid legacy public signing bytes and APIs, adding explicitly
+      named account-bound methods with a distinct v2 domain and byte framing.
+    - [x] Publish v2; verify only the declared strict sidecar scheme, requiring
+      v2 advisory identity agreement with captured bytes and rejecting relabeling.
+    - [x] Distinguish legacy unsigned account labels from v2 authenticated
+      accounts in private immutable verification evidence without granting authority.
+    - [x] Use strict Ed25519 verification for both Extra schemes without changing
+      unrelated vault credential-provenance semantics or crypto dependencies.
+    - [x] Complete author package, consumer, lint and normal native-hook checks,
+      explicitly retaining the unchanged full-spec and optional path-check failures.
+    - [x] Complete separate semantic mutation review with nine compiled runtime
+      kills, exact production restoration and complete restored package tests.
+    - [ ] Complete current root/platform, supported Unix and required
+      protected-dev CI qualification before milestone acceptance.
+
+*** Verification
+    - test_name: test_extra_signature_independent_v1_v2_and_utf8_vectors
+      file: crates/ah-vault-crypto/tests/extra_signatures.rs
+      description: Fixed independently generated Node/OpenSSL vectors verify legacy bytes, v2 account binding and UTF-8 byte-length framing without needing Node at runtime.
+      status: passing (author native Windows)
+    - test_name: test_extra_weak_key_control_is_permissive_but_both_production_schemes_reject
+      file: crates/ah-vault-crypto/tests/extra_signatures.rs
+      description: A real identity-point forgery passes pinned dalek ordinary verification for both domains but fails both production Extra verification APIs; genuine signatures still pass.
+      status: passing (author native Windows)
+    - test_name: test_account_signature_rejects_same_key_relabel_and_accepts_both_real_publishers
+      file: crates/ah-extras/tests/account_signatures.rs
+      description: The real registry accepts two legitimate same-key publishers but refuses relabeled account evidence before staging.
+      status: passing (author native Windows)
+    - test_name: test_account_signature_selector_rejects_unknown_duplicate_missing_and_downgrade
+      file: crates/ah-extras/tests/account_signatures.rs
+      description: Strict sidecar selection refuses ambiguous or unsupported schemes and cross-domain/downgrade signatures without a try-both fallback.
+      status: passing (author native Windows)
+    - test_name: test_account_signature_registry_rejects_weak_key_forgery_in_legacy_and_v2
+      file: crates/ah-extras/tests/account_signatures.rs
+      description: Both real filesystem registry paths reject weak-key forgeries before staging and retain genuine positive controls.
+      status: passing (author native Windows)
+    - test_name: just test-rust-package-focused ah-extras --locked --retries 0
+      file: Justfile
+      description: Complete current ah-extras package, not the previous EX18b verdict.
+      status: passing (author native Windows; 112 passed, zero skipped)
+    - test_name: just test-rust-package-focused ah-vault-crypto --locked --retries 0
+      file: Justfile
+      description: Complete crypto package with ordinary credential tests and all four new retained-log Extra signature tests.
+      status: passing (author native Windows; 14 passed, zero skipped)
+    - test_name: just test-rust-package-focused ah-vault-sync-client --test shared_object_sync --locked --retries 0
+      file: Justfile
+      description: Real shared-object provenance push/pull and tamper-rejection consumer against a hermetic mock platform; one test selected and executed.
+      status: passing (author native Windows; one passed, zero skipped)
+    - test_name: just test-rust-package-focused ah-rest-server --test extras_rest_lifecycle --test extras_marketplace_browse --locked --retries 0
+      file: Justfile
+      description: Real HTTP Extras publish/verify/install lifecycle and browse consumers; this is not a full server-package claim.
+      status: passing (author native Windows; four passed, zero skipped)
+    - test_name: just test-rust
+      file: Justfile
+      description: Current-source root and separate platform qualification; previous-source evidence remains historical, not a current pass.
+      status: pending
+
+*** Implementation Details
+    The author starts at signed, reviewed and published PR546 head
+    =5714b127bc1cbb72560621b70c606bfef26119cd=. Required CI remains open; no
+    protected-mainline merge is claimed. This slice builds on EX18b's reviewed
+    code without closing its remaining full-suite/Unix gates.
+
+    New =sign_extra_for_account= / =verify_extra_for_account= and publisher
+    wrapper methods sign =AH/extra/publish/v2= plus four u64-big-endian-length
+    framed UTF-8 fields: account, name, version and captured content hash. The
+    legacy public v1 methods retain their three-field framing and valid wire
+    bytes. Strict verification rejects weak-key forgeries for both Extra
+    schemes; unrelated vault credential verification remains unchanged.
+    Missing selector means genuine v1 only, explicit unknown schemes and
+    duplicate/unknown sidecar fields reject, and there is no scheme fallback.
+    Only v2 evidence yields =authenticated_publisher_id()=; v1 labels remain
+    useful for display but cannot become account-bound grant authority.
+
+    Author evidence is retained under =D:/ah/repro-support/=. Complete crypto
+    package: =ex18c-author-crypto-initial-20260916.log=, 7898 bytes, 14/14 pass
+    with zero skips. Fixed v1/v2/UTF-8 vectors come from an independent native
+    Node/OpenSSL signer, not this implementation. The weak-key control really
+    executes pinned dalek ordinary verification and passes, then asserts strict
+    production rejection. Every new test retains a unique full diagnostic log
+    under the Cargo target. This is not independent mutation-review evidence.
+
+    Native verification uses the unified Cargo target/build directory
+    =C:/ah-build/active-proxy-20260916/build=, its =debug= helper directory on
+    PATH, and =AH_TEST_TMPDIR_BASE=D:/ah-ap-native-20260916=. The exact author
+    process-local reproduction helper is =ex18c-author-native-20260916.ps1=.
+    Test recipes, guards, retries and timeouts are unchanged. No source changes
+    are made to platform or unrelated workspaces. Earlier broad reports remain
+    preserved; a package-only pass is not a new full-suite-green verdict.
+
+    Complete current =ah-extras= passes 112/112, zero skipped, including all six
+    new registry tests: =ex18c-author-extras-initial-20260916.log=, 29246 bytes.
+    Its preserved JUnit is =ex18c-author-extras-initial-junit-20260916.xml=,
+    24381 bytes, SHA256
+    =061F4D1F2442D049A42BD49F468DD115943BF750198BA9EED815CCF17BB0D6F7=
+    (113 cases including one setup case). The real
+    =ah-vault-sync-client --test shared_object_sync= consumer passes its one
+    selected case, zero skipped: =ex18c-author-vault-consumer-20260916.log=,
+    5884 bytes. Strict =cargo clippy --locked -p ah-extras -p ah-vault-crypto
+    --all-targets -- -D warnings= passes in
+    =ex18c-author-clippy-initial-20260916.log=, 3843 bytes; the unchanged
+    sqlx-postgres 0.8 future-compatibility advisory remains informational.
+    Scoped Prettier, uncached CSpell and Markdown checks pass in
+    =ex18c-author-scoped-specs-20260916.log=, 247 bytes. Full =just lint-specs=
+    exits 1 at exactly the same three unchanged vendor README MD009/MD047
+    diagnostics: =ex18c-author-full-specs-20260916.log=, 42791 bytes. Later
+    phases of that failed full-spec gate do not execute.
+
+    The two selected REST targets, =extras_rest_lifecycle= and
+    =extras_marketplace_browse=, pass four actual cases across two binaries,
+    zero skipped: =ex18c-author-rest-consumers-20260916.log=, 12223 bytes. The
+    lifecycle traverses real HTTP publishing, signed registry verification and
+    installation, while the three browse cases cover populated, filtered and
+    empty registries. These are focused consumer results, not a full REST-server
+    package verdict. Actual package Rustfmt check passes with exit 0 and no
+    diagnostic output: =ex18c-author-format-check-20260916.log=, zero bytes.
+    Cargo manifests and both lockfiles are unchanged.
+
+    A freshly built source CLI with =ah lint --check-tests --check-paths=
+    passes the campaign plan but fails =Extras.milestones.org= with 38 existing
+    path diagnostics: 31 older quoted/wrapped source references and seven
+    future, still-unimplemented test paths. All 38 diagnostic source lines
+    were checked to exist verbatim in the =5714b127bc= HEAD version; no new
+    EX18c pointer failed. Full optional-check evidence is
+    =ex18c-author-org-detailed-20260916.log=, 2744 bytes. The separate detailed
+    campaign-only invocation passes in =ex18c-author-org-campaign-20260916.log=,
+    91 bytes. These optional path-check failures remain explicit rather than
+    weakening future requirements or calling the combined check successful.
+
+    All applicable unchanged native Windows hooks pass against exactly the
+    eight staged EX18c paths, including actual root and platform Clippy, fresh
+    CLI structural Org checking, and SPDX: =ex18c-author-native-hooks-20260916.log=,
+    1539 bytes. Eight hooks have no applicable files; no applicable check was
+    disabled. Hooks made no file edits. As in the preceding epoch, the native
+    cargo-fmt error-206 fallback is not global-format evidence; the actual
+    two-package Rustfmt check above is the package formatting proof. Pre-hook
+    source/index evidence is retained in
+    =ex18c-author-pre-hook-final-input-20260916.patch= and
+    =ex18c-author-pre-hook-final-input-hashes-20260916.log=.
+    Final ledger-only validation is recorded separately in
+    =ex18c-author-final-ledger-20260916.log=. The author does not commit or claim
+    independent mutation review, current broad-suite qualification, or milestone
+    closure. The exact base and platform pin remain =5714b127bc= and =7b31264=;
+    a later refs-only fetch is not integrated into these results.
+
+    While this author worked, required macOS CI on the preceding published
+    =5714b127bc= head actually ran 107 Extras tests: 106 passed, one failed,
+    zero skipped. The failure is
+    =concurrent_cross_generation_registration_never_rekeys_or_loses_publishers=
+    at its unchanged expected-different-key assertion. This is a real test
+    failure, not the earlier disk preflight failure. The full masked job log is
+    =D:/ah/repro-support/pr546-current-macos-extras-104956973004-20260916.log=;
+    its separate 1040-byte diagnostic remains runner-side. The cause remains
+    unknown. The parent's initial zero-link old-inode race hypothesis is
+    insufficient to explain this particular assertion: its earlier success
+    count fixes the failing branch to same-account publication with one success,
+    not a demonstrated replacement of an existing publisher file. A separate
+    bounded diagnostic must surface the actual unexpected error before any
+    production repair. This author does not weaken that assertion, alter payload
+    link checks, or mix its repair into account-signature work. The native EX18c
+    package pass does not clear that macOS qualification failure.
+
+    Independent review (2026-09-16/17) found no production defect in the
+    account-signature slice and killed nine distinct compiled production
+    mutants with real runtime failures. All runs use unchanged native Just
+    recipes, normal resource/PostgreSQL guards, =--locked --retries 0=, and
+    explicitly selected tests. Compiler/setup failures, timeouts, empty
+    selections and ignored tests are not counted. Detailed reproduction and
+    per-test failure boundaries are retained at
+    =D:/ah/repro-support/ex18c-review-mutation-evidence-20260916.md=.
+    Mutant logs share prefix =D:/ah/repro-support/ex18c-review-mut-= and
+    suffix =-20260916.log=:
+
+    | Mutant log stem | Runtime failure demonstrating the boundary |
+    |-----------------+--------------------------------------------------------------|
+    | account-registry | Real fetch incorrectly accepted and staged a relabeled account. |
+    | utf8 | Independent non-ASCII golden signature mismatch after ASCII controls. |
+    | legacy-strict | Real fetch accepted a weak-key forgery as LegacyV1. |
+    | v2-strict | Real fetch accepted a weak-key forgery as AccountV2. |
+    | fallback | A legacy signature in a v2 envelope returned AccountV2 evidence. |
+    | legacy-evidence | Genuine v1 returned Some(account) instead of None. |
+    | advisory | Fetch accepted/staged a mismatched advisory identity. |
+    | unknown-field | An unknown sidecar field was wrongly accepted. |
+    | legacy-default | Genuine missing-selector v1 failed its positive verification control. |
+
+    The account-omission mutation also failed the wrapper and independent
+    golden-vector runs (logs =account= and =account-golden=); these are three
+    runs of one distinct mutant, not three mutations. Review reordered the
+    existing wrapper assertions after the real registry attack, retaining all
+    assertions and positive restoration controls. Each narrow registry run
+    selects one case and filters five others; crypto vector runs filter three.
+    Those normal selection exclusions are not runtime skips or suite passes.
+
+    Both production files were restored exactly before final verification:
+    =crates/ah-extras/src/market.rs= SHA256
+    =29D50D9B51139A03002C1098264EB6C560E6E2A5B21F266F7180B94023F0A4B8=;
+    =crates/ah-vault-crypto/src/sign.rs= SHA256
+    =ECE26B07F6F22565C2FA2D250998685B20825E4DD57F03FA8156DCF68AA8F50F=.
+    No implementation changes survive the review mutations.
+
+    Review baseline Extras passed 112/112, then the fully restored package
+    passed 112/112 with zero nextest/runtime skips:
+    =ex18c-review-extras-restored-20260916.log=, 28821 bytes. Its preserved
+    =ex18c-review-extras-restored-junit-20260916.xml= contains 113 cases
+    including setup, 24381 bytes, SHA256
+    =AC4801B0F44F72BEFCE6CD8AF1D9985F4693FA5FC3DCCDBA43E0210C40C4970F=.
+    Restored crypto passed 14/14, zero skips, in
+    =ex18c-review-crypto-restored-20260916.log=, 6710 bytes. Its preserved
+    =ex18c-review-crypto-restored-junit-20260916.xml= contains 15 cases
+    including setup, 3980 bytes, SHA256
+    =6EFF28519A7D794ED78C26073A15840AD7852EC96DD40E4E12C08CC3D28E1F85=.
+    The review run directly executes ordinary dalek acceptance of both forged
+    message domains, then the production strict rejection and genuine controls.
+    Actual two-package Rustfmt check passes in
+    =ex18c-review-format-20260916.log= (zero bytes). The selected vault consumer
+    passes 1/1, zero nextest/runtime skips:
+    =ex18c-review-vault-consumer-20260916.log=, 4015 bytes.
+
+    The only other review test edit adds fixture context and a bounded
+    512-character unexpected-error excerpt to the macOS concurrency assertion;
+    its exact =same_account && error.contains("different key")= condition and
+    success counts are unchanged. The full unexpected error remains in the
+    unique log. This is diagnostic instrumentation, not a production repair or
+    evidence that the known macOS failure is resolved. Current full-suite,
+    supported Unix and required CI acceptance remain open.
+
+    The review HTTP consumers also execute and pass all four selected cases
+    with zero nextest/runtime skips after the restored native dependency build:
+    =ex18c-review-rest-consumers-20260916.log=, 9404 bytes. This traverses the
+    real HTTP publish/verify/install lifecycle and three browse cases; it is
+    not a full REST-server, authenticated-approver or grant-integration claim.
+    Vault and REST JUnit snapshots are retained as
+    =ex18c-review-vault-consumer-junit-20260916.xml= and
+    =ex18c-review-rest-consumers-junit-20260916.xml=. All review test recipes
+    finished normally and their ephemeral PostgreSQL processes shut down.
+
+    Final review gates pass: strict two-package all-target Clippy
+    (=ex18c-review-clippy-20260916.log=, 842 bytes), scoped Prettier / uncached
+    CSpell / Markdown (=ex18c-review-scoped-specs-20260916.log=, 247 bytes),
+    and a freshly built CLI's detailed campaign test/path validation
+    (=ex18c-review-org-campaign-20260916.log=, 91 bytes). The actual full
+    =just lint-specs= still fails at the three unchanged vendor README
+    MD009/MD047 diagnostics (=ex18c-review-specs-20260916.log=, 42791 bytes);
+    later phases of that failed gate are not qualified. The earlier optional
+    detailed Extras-plan path failures are not silently relabeled either.
+
+    All eleven applicable unchanged normal Windows hooks pass on exactly the
+    eight staged paths; eight hooks have no matching files, not ignored tests.
+    This includes the configured root and separate-platform Clippy invocations,
+    fresh CLI structural Org checks and SPDX. Evidence:
+    =ex18c-review-native-hooks-20260916.log=, 1539 bytes. The hook run made no
+    tracked source changes; index and working tree remained equal and platform
+    remained clean. Its cargo-fmt label is not global-format proof: the actual
+    two-package Rustfmt gate above provides the scoped formatting evidence.
+    Final ledger-only validation is retained in
+    =ex18c-review-final-ledger-20260916.log=. Parent authorization is limited
+    to one normally hooked signed candidate commit, not a protected-dev merge,
+    CI bypass, current full-suite pass or original milestone completion.
+
+*** Key Source Files
+    - crates/ah-vault-crypto/src/sign.rs - Legacy and account-bound signature framing and strict Extra verification.
+    - crates/ah-vault-crypto/tests/extra_signatures.rs - Independent vectors, field/domain rejection, and weak-key controls.
+    - crates/ah-extras/src/market.rs - Strict scheme selection and immutable account-authentication evidence.
+    - crates/ah-extras/tests/account_signatures.rs - Real registry authentication, legacy and staging regressions.
+    - crates/ah-extras/tests/verified_payload.rs - Historical incomplete-payload fixture retains genuine v1 envelope.
+
+*** Outstanding Tasks
+    - [x] Perform independent review and semantic mutation testing on the
+      author-validated source; nine distinct runtime kills and restored gates
+      are recorded above. The author does not commit.
+    - [ ] Qualify current full root/platform and supported Unix/CI gates without
+      reclassifying historical failures, skipped behavior or missing runners.
+    - [ ] Implement authenticated approvers, persisted grants/policies, adapters,
+      atomic installation and runtime/broker checks. Account authentication alone
+      does not implement these or close original EX18 or Active Proxy milestones.

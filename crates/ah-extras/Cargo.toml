@@ -63,8 +63,17 @@ tracing = { workspace = true }
 # reduces to the add-from-file primitive.
 tempfile = { workspace = true }
 
+# Capture untrusted payloads via held directory handles, never check-then-read.
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
+fs2 = { workspace = true }
+
 # Error helpers.
 thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Nonblocking open allows rejecting FIFOs without hanging before fstat.
+libc = { workspace = true }
