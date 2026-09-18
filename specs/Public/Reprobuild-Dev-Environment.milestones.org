@@ -278,8 +278,40 @@
           slice is declared; an arm64 slice that nothing exercises would
           report success on a host where nothing verified it.
     - [X] =uses:= entries in =agent-harbor/repro.nim= for the Rust floor.
-    - [ ] =devEnv:= contributions for =CARGO_TARGET_DIR= and the workspace
+    - [-] =devEnv:= contributions for =CARGO_TARGET_DIR= and the workspace
           =RUSTC_WORKSPACE_WRAPPER= that =scripts/nix-env.sh= sets today.
+          Read rather than assumed, and the sentence above is wrong in two
+          ways that change what the work is.
+
+          =scripts/nix-env.sh= does not set =CARGO_TARGET_DIR= at all, and
+          it deliberately does NOT set =RUSTC_WORKSPACE_WRAPPER= on
+          Windows — its =case= on =uname -s= skips MINGW/MSYS/CYGWIN, and
+          its comment says why: "Native Windows recipes enter through the
+          Reprobuild dev env (=repro exec=) instead of this script and use
+          Cargo's checkout-local =target/= by default." The wrapper is a
+          Unix-only safety device that isolates workspace-member artifacts
+          when several checkouts share one target directory; it is not
+          something the Windows env is missing.
+
+          The real parity item is =nix/devshell.nix=, which relocates
+          =CARGO_TARGET_DIR= to a per-worktree path keyed by a hash of the
+          canonical checkout path, and points =CARGO_HOME= at one shared
+          cache. Its rationale is worth keeping: a 186 GB in-tree =target/=
+          plus a 55k-file =.cargo-home= makes file-scanning agents choke on
+          startup and makes concurrent worktrees fight over one directory.
+          Both of those are true under the reprobuild env too, so parity
+          means setting the same two variables the same way, not the two
+          this line names.
+
+          **Not done here, and the reason is a cost rather than a
+          doubt.** Relocating =CARGO_TARGET_DIR= orphans the existing
+          35 GB =target/= and forces a full rebuild of the workspace. On
+          the host this campaign ran on — where no volume had more than
+          24 GB free and the suites that had just been brought green all
+          resolve out of that tree — adopting it would have destroyed
+          verified state to gain a layout improvement. It should land on a
+          machine that can afford the rebuild, together with a note in the
+          repo that the first activation after the change is a cold one.
     - [X] A cargo build succeeds in a shell whose =PATH= carries no Rust
           toolchain.
     - [-] The full =just test-rust= selector runs under the dev env. The
