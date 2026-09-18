@@ -1,0 +1,2055 @@
+# AH CLI: Server, Enrollment Agent, and Fleet Architecture
+
+[← Back to CLI Overview](README.md)
+
+---
+
+### 10) Server & Executor
+
+The `ah server` command group hosts the single per-host long-lived Agent
+Harbor server. As of SC2 (see [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolidation.plan.org)),
+the historically separate `ah daemon serve` and `ah server start` processes
+have been collapsed into ONE process that owns:
+
+- the REST/SSE API (for UIs, the local CLI, and remote `ah` invocations);
+- the fleet QUIC service (executors enrol via this endpoint per
+  [Executor-Enrollment.md](../Executor-Enrollment.md));
+- the ACP gateway (the daemon's UDS bridge to ACP clients);
+- the recording aggregator (AHR upload + task-manager UDS);
+- the daemon control socket;
+- the auto-daemonization PID file.
+
+Every subsystem anchors at the SAME in-process SVID CA, so executors that
+enrol via the fleet QUIC port can dial back through any of the listeners
+without a second trust-root negotiation. The single-topology architecture
+is the contract documented in [REST-Service/API.md §"Single-topology
+architecture"](../REST-Service/API.md#single-topology-architecture); SC2
+makes the host topology match.
+
+See also: [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolidation.plan.org),
+[Project-VM-Recipes.md](../Project-VM-Recipes.md),
+[Auto-Daemonization.md](../Auto-Daemonization.md).
+
+#### ah server start
+
+```text
+ah server start [OPTIONS]
+
+DESCRIPTION
+  Boot the unified Agent Harbor server. With no flags, this brings up a
+  complete loopback workstation: REST listener on 127.0.0.1:<auto-port>
+  + fleet QUIC service on 127.0.0.1:<auto-port> + ACP UDS + recording
+  aggregator + control socket + PID file. SC2 made `ah server start` the
+  canonical way to launch the host server; the legacy flat form
+  `ah server <access-point-flags>` (without `start`) is preserved as a
+  backwards-compatibility shim and routes through the same handler.
+
+OPTIONS (REST listener — SC2)
+  --rest-host <IpAddr>        Bind address for the REST/SSE listener.
+                              Honors AH_REST_HOST. Default: 127.0.0.1.
+  --rest-port <u16>           REST listener port. Honors AH_REST_PORT.
+                              When unset, the unified server allocates
+                              the first free port starting at 3001.
+  --no-rest                   (hidden) Disable the REST listener. The
+                              process still binds the ACP UDS and, when
+                              `--fleet-listen` is set, the fleet QUIC
+                              service. The legacy `webui.pid` shim is
+                              NOT written. Intended for test/dev
+                              configurations only.
+
+OPTIONS (fleet QUIC service)
+  --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
+                              endpoint that enrolled executors dial.
+                              When `ah server start` is invoked without
+                              `--no-access-point-loop`, SC2 fills in
+                              `127.0.0.1:0` (OS-allocated port on
+                              loopback) if the flag is omitted. Pass an
+                              explicit `0.0.0.0:4433` for production
+                              deployments that need a stable fleet
+                              address.
+  --fleet-name <NAME>         Fleet name reported in inventory responses.
+  --fleet-config <PATH>       YAML/JSON file with follower definitions
+                              used for inventory resolution.
+  --fleet-connect-listen <ADDR>
+                              HTTP CONNECT listener for SSH/Mutagen
+                              tunnels to enrolled executors (e.g.
+                              `0.0.0.0:8443`). When set, clients can
+                              use `ssh -o ProxyCommand="nc -X connect
+                              -x <addr> %h %p" executor-hostname`.
+  --db-path <PATH>            SQLite file for fleet state persistence
+                              (executor feature inventory; feature-set
+                              hashes; per-feature health updates). When
+                              omitted, the server runs in-memory only —
+                              suitable for short-lived ACP-only
+                              deployments.
+
+OPTIONS (server identity — fleet QUIC TLS)
+  --server-identity <MODE>    Identity provider for the fleet QUIC
+                              service. Values: `dev` (self-signed +
+                              ephemeral CA — default), `files`, `spiffe`.
+  --server-cert <PATH>        [files] PEM server certificate.
+                              Requires --server-key. SC22 D2: may be
+                              omitted when --server-ca-cert is set,
+                              in which case the fleet QUIC leaf is
+                              minted fresh from the shared CA.
+  --server-key <PATH>         [files] PEM private key.
+                              Requires --server-cert.
+  --server-ca <PATH>          [files] PEM CA bundle to verify enrolled
+                              executors against.
+  --server-ca-cert <PATH>     SC22 D2: PEM-encoded CA certificate used
+                              to sign SVIDs handed out via
+                              `POST /api/v1/executors/enroll`. Honored
+                              in `files` and `spiffe` modes; ignored
+                              in `dev`. When set together with
+                              `--server-ca-key`, the in-process
+                              SvidIssuer + the fleet QUIC leaf cert
+                              both chain to THIS CA, so the
+                              enrolled-executor SVID and the QUIC
+                              server cert share a trust root without
+                              operator-managed PEM rotation between
+                              the two subsystems.
+  --server-ca-key <PATH>      [files|spiffe] PEM-encoded private key
+                              matching `--server-ca-cert`. Required
+                              when `--server-ca-cert` is set.
+  --server-spiffe-socket <PATH>
+                              [spiffe] Path to the SPIFFE Workload API
+                              Unix socket.
+  --server-spiffe-id <SPIFFE> [spiffe] Expected SPIFFE ID for the
+                              access point's own SVID (e.g.
+                              `spiffe://example.org/ah/serve`).
+  --executor-san-dns <NAME>   DNS-SAN entry permitted in executor
+                              certificates (repeatable; wildcards OK).
+  --executor-san-uri <URI>    URI-SAN entry permitted in executor
+                              certificates (repeatable; `*` suffix
+                              supported).
+  --executor-spiffe-prefix <PREFIX>
+                              Convenience: appends `/*` automatically
+                              when forming an allowed URI SAN.
+
+OPTIONS (ACP access-point)
+  --acp-uds <PATH>            Unix-domain socket for ACP clients
+                              (default: platform-specific).
+  --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
+                              process (repeatable, shell-split).
+  --acp-standard-agents <BOOL>
+                              Auto-discover well-known ACP agents
+                              (`opencode-local`, `goose`) on PATH and
+                              add them to the launch list. Default: true.
+
+OPTIONS (filesystem snapshots / agents)
+  --fs-snapshots <PROVIDER>   Filesystem snapshot provider for workspace
+                              isolation (see global flag for values).
+                              Default: auto.
+  --default-llm-provider-url <URL>
+                              Default LLM provider URL forwarded to all
+                              spawned agents that omit `llmProvider`.
+                              Used in E2E tests to route every agent
+                              through the LlmMockServer.
+
+OPTIONS (developer aids)
+  --dump-openapi              Render the OpenAPI 3.x JSON for the
+                              ah-rest-api-contract types to stdout
+                              and exit. Useful for publishing the API
+                              spec or for client codegen.
+
+OPTIONS (hidden / internal — used by the auto-daemonization spawner)
+  --no-access-point-loop      Skip the ACP+fleet listener loops; run
+                              only the daemon-style services (REST +
+                              control socket + recording aggregator +
+                              ACP-bridge socket + PID file). Set by the
+                              auto-daemonization spawn target so the
+                              spawned process behaves identically to
+                              the pre-SC2 `ah daemon serve`.
+  --idle-timeout <SECS>       Idle-shutdown timer forwarded to the
+                              unified server's accept loop.
+                              Default: 86400 (24 h).
+  --remote-server <URL>       Upstream URL the daemon's ACP gateway
+                              forwards to when `--no-access-point-loop`
+                              is set. Matches `ah daemon serve
+                              --remote-server`.
+```
+
+BEHAVIOR:
+
+- The SC2 default path runs the access-point loop AND fills in
+  `--fleet-listen 127.0.0.1:0` when the flag is omitted, so a bare
+  `ah server start` boots BOTH the REST listener and the fleet QUIC
+  service. Production deployments that want a stable fleet address must
+  pass `--fleet-listen <addr>` explicitly.
+- The auto-daemonization spawner (used by `ah webui`, `ah tui`,
+  REST-backed `ah session` commands, and the ACP fallback path) invokes
+  `ah server start --no-access-point-loop` to opt into the legacy daemon
+  shape — REST + control socket + recording aggregator + ACP-bridge socket,
+  no fleet QUIC.
+- The PID file's canonical name is `server.pid` (SC2 (B)). A
+  backward-compatible `daemon.pid` shim is written next to it with
+  identical contents and removed atomically on graceful shutdown so
+  pre-SC2 clients that hard-coded the legacy path keep working.
+- All advertised UDS paths (ACP, control socket, task-manager) must be
+  bound before the PID file is written.
+- When `--server-identity dev` is in effect, dev-mode TLS bypass on the
+  client side is gated by `AH_INSECURE_TLS=1` (see ENVIRONMENT below).
+
+Backward-compatible flat form:
+
+```text
+ah server [OPTIONS]
+```
+
+When invoked without a subcommand, `ah server` accepts the same flag set
+as `ah server start` and applies the SC2 unified-server defaults. This
+preserves every pre-SC2 invocation in scripts and the E2E test harness.
+
+ENVIRONMENT (set on the client side):
+
+- `AH_REST_HOST` / `AH_REST_PORT` — REST host/port overrides honoured
+  by the `--rest-host` / `--rest-port` flags.
+- `AH_INSECURE_TLS=1` — dev-mode TLS bypass for REST and fleet
+  listeners. Only honoured when the server is started in
+  `--server-identity dev` mode. Used by SC8 demos against the local
+  dev server.
+- `AH_FLEET_SERVER_HOST_HINT` — overrides the hostname embedded in the
+  fleet QUIC server's SPIFFE leaf SVID. Useful when the access point
+  binds `0.0.0.0` and clients dial it by a non-default name.
+- `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
+  names to attach as Subject Alt Names on the fleet QUIC leaf cert.
+
+#### ah daemon serve (deprecated alias)
+
+```text
+ah daemon serve [OPTIONS]
+```
+
+DESCRIPTION
+
+> **Deprecated since SC2 (C).** `ah daemon serve` is now an alias for
+> `ah server start --no-access-point-loop`. The binary prints a
+> deprecation warning to stderr on startup and forwards every argument
+> through the unified server runtime. The alias will be removed in the
+> next release; migrate scripts to `ah server start` directly.
+
+The full pre-SC2 flag set (`--pid-file`, `--control-sock`, `--acp-sock`,
+`--no-acp`, `--task-manager-sock`, `--no-recording`, `--recordings-dir`,
+`--webui-pid-file`, `--upgrade-from`, `--remote-server`,
+`--target-tokens-per-sec`, `--idle-timeout`, `--rest-host`, `--rest-port`,
+`--no-rest`) is preserved verbatim and re-mapped onto the SC2
+`UnifiedServerConfig`. The daemon's `webui.pid` shim is still written
+when REST is enabled, for backward compatibility with older webui
+clients.
+
+NOTE: Legacy ACP transport flags (`--acp-uds`, `--acp-ws`) that
+historically appeared on `ah server` directly are preserved on the
+access-point handler; see `ah server start` above.
+
+#### ah daemon autostart / ah daemon remote-tasks
+
+```text
+ah daemon autostart    <enable|disable|status> [--json]
+ah daemon remote-tasks <enable|disable|status> [--json]
+
+DESCRIPTION
+  The two user-facing switches for how Agent Harbor runs on this computer.
+  Onboarding presents both as checkboxes, on by default; these commands are the
+  contract the wizard and the GUI settings call, and the way to change either
+  afterwards.
+
+  Neither command installs software. Service artifacts are laid down once by
+  the installer or the OS package, with the privileges that step already has
+  (see Packaging.md). These commands activate *modes* of already-installed
+  software: `autostart` writes a per-user login registration, `remote-tasks`
+  writes a config key and reconciles a data row. Neither prompts for a
+  password. The full mode model — including the modes onboarding does not ask
+  about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
+  §"Resident modes".
+
+ah daemon autostart
+  "Start Agent Harbor automatically when this computer starts."
+
+  Activates the per-user login registration so the daemon, and the Tier-1
+  launcher and tray it hosts, come up without the user asking. With it off,
+  every `ah` command still spawns the daemon on demand — that is the floor, not
+  a degraded mode.
+
+  Registration per platform, through the same three backends
+  `crates/ah-tier1/src/autostart.rs` already implements:
+    macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
+    Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
+    Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+
+  On Linux with user lingering disabled the command reports that Agent Harbor
+  will start at login rather than at boot and prints the `loginctl enable-linger`
+  command; it never runs it, because lingering is a system-level policy change.
+
+ah daemon remote-tasks
+  "Let me start tasks on this computer from anywhere."
+
+  Controls whether the daemon keeps an automatic executor enrollment live with
+  the server you are signed in to, so agent sessions can be started here from
+  the web dashboard or another machine (Executor-Enrollment.md §2.4). Sets
+  `daemon.accept-remote-tasks` and pokes the running daemon to reconcile
+  immediately.
+
+  Turning it off does NOT make the machine local-only: the platform session,
+  credential sync, the fleet view, and `ah session attach` to sessions on other
+  machines all keep working. This machine simply contributes no capacity. It
+  does not affect `ah enroll install` rows, which stay operator-managed.
+
+  `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
+  live enrollment state when there is one.
+
+SHARED NOTES
+  - No privilege escalation, ever. A platform with no non-elevating per-user
+    mechanism reports `unsupported` for `autostart`; `enable` then fails with
+    that reason rather than escalating.
+  - `enable` is idempotent and self-healing: a registration pointing at a stale
+    binary path (after an upgrade or a new Nix generation) is rewritten in
+    place on the next `enable` or daemon start.
+  - `status` reports what the platform supervisor and the daemon actually say,
+    not what AH last wrote — a registration removed behind AH's back reads
+    `disabled`, and a build whose package ships no resident unit reads
+    `unmanaged`.
+  - Both off is a supported configuration. Nothing in the product treats it as
+    an error state to nag about.
+  - `autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start
+    the daemon at login and still let it idle out.
+```
+
+#### ah server enrollment-agent
+
+```text
+ah server enrollment-agent [OPTIONS]
+
+DESCRIPTION
+  Run the per-host enrollment-daemon. The daemon reads
+  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`, maintains one
+  internal QUIC connection per enrollment, and serves the control-socket
+  protocol that `ah enroll {reload,status,pause,resume,…}` uses to drive
+  hot-reload without restarting the daemon.
+
+OPTIONS
+  --state-dir <PATH>         Override `$STATE/agent-harbor/enrollment-daemon`
+                             (default: $XDG_STATE_HOME-derived).
+  --control-socket <PATH>    Override
+                             `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`
+                             (default: $XDG_RUNTIME_DIR-derived).
+```
+
+BEHAVIOR (M9 skeleton):
+
+- Reads `enrollments.toml` at startup and on every `reload` verb,
+  diffing the in-memory pool against the new file. Added entries spawn
+  a new internal task; removed entries are torn down; unchanged entries
+  keep their existing connection.
+- Binds the control socket at `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`.
+  M9 uses mode `0600` (daemon-only); M11 widens this to
+  `srw-rw---- ah-enroll:ah-enroll-admin`.
+- M9 logs `"would connect to <url>"` per entry; the real per-enrollment
+  QUIC multiplexer lands in M10.
+
+#### ah server install (macOS only)
+
+```text
+ah server install [--launch-at-login | --system] [--dry-run]
+
+DESCRIPTION
+  Install the unified Agent Harbor server as a macOS launchd unit so it
+  comes up automatically. Exactly one mode flag is required:
+
+  --launch-at-login   Install as a per-user LaunchAgent under
+                      ~/Library/LaunchAgents/com.agent-harbor.server.plist
+                      and `launchctl bootstrap gui/<uid> <plist>`.
+                      Use this for single-user developer workstations
+                      where the server should track the user's login
+                      state.
+
+  --system            Install as a system-wide LaunchDaemon under
+                      /Library/LaunchDaemons/com.agent-harbor.server.plist
+                      and `launchctl bootstrap system <plist>`. Requires
+                      root (re-run with `sudo`). Use this for shared /
+                      multi-user workstations or production hosts where
+                      the server must be available before any user logs
+                      in.
+
+  --dry-run           Print the planned actions (which directory the
+                      plist would land in and the `launchctl bootstrap`
+                      target) without writing files or invoking
+                      launchctl.
+```
+
+BEHAVIOR:
+
+- The embedded `com.agent-harbor.server.plist` body is identical for
+  both modes — only the destination directory and the `launchctl
+bootstrap` target differ. The plist's `ProgramArguments` invoke
+  `/usr/local/bin/ah server start`, so the installed unit drives the
+  SC2 unified-server entry point.
+- The plist sets `RunAtLoad=true` + `KeepAlive=true` with
+  `ThrottleInterval=10s` so launchd restarts the process on crash but
+  throttles tight crash loops.
+- Linux installations use the systemd units shipped under
+  `packaging/linux/`; `ah server install` is currently a macOS-only
+  helper.
+
+#### ah enroll
+
+```text
+ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
+
+DESCRIPTION
+  Management of the per-host enrollment-daemon's enrollment registry.
+
+  NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
+  Signing in with `ah login` enrolls this host automatically for as long as the
+  daemon runs, and `ah daemon autostart enable` is the whole of the "keep it
+  enrolled across reboots" decision (Executor-Enrollment.md §2.4). `ah enroll`
+  is for the cases automatic enrollment deliberately does not cover: a shared
+  build machine or cloud VM administered on someone else's behalf, a host
+  enrolled with a server nobody is interactively signed in to, an air-gapped
+  deployment, or a machine whose enrollment must outlive any user session.
+
+  All mutating subcommands write
+  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
+  and signal the running daemon over its control socket so it
+  hot-reloads its connection pool. Reading subcommands prefer the live
+  daemon's status; if the daemon is offline they fall back to the
+  on-disk registry.
+
+GLOBAL OPTIONS
+  --state-dir <PATH>         Override the state-directory root
+                             (default: $XDG_STATE_HOME-derived).
+  --control-socket <PATH>    Override the daemon's control-socket path
+                             (default: $XDG_RUNTIME_DIR-derived).
+
+SUBCOMMANDS
+  install --remote-server <URL>
+          [--name <ID>]
+          [--identity-provider spiffe|files|vault|exec]
+          [--identity-spiffe-socket <PATH>]
+          [--identity-cert <PATH> --identity-key <PATH>]
+          [--default]
+                       Add or update an enrollment row. Idempotent keyed by
+                       --name (defaults to the URL host).
+
+                       Running `install` against a server that already has an
+                       automatic (`source=auto`) row PROMOTES that row to
+                       `source=operator` in place, keeping its existing SVID,
+                       so the enrollment stops being daemon-managed.
+
+  list                 Print one row per enrollment with state, remote-server,
+                       and source (`auto` = daemon-managed, created by
+                       `ah login`; `operator` = created by `ah enroll install`).
+  status [<NAME>]      Detailed status for one or all enrollments, including
+                       the reason an automatic enrollment is not connected
+                       (offline, expired login, permission denied).
+  share --team <ID>    Widen an owner-scoped automatic enrollment so the named
+                       team's sessions may be placed on this machine.
+  pause <NAME>         Pause an enrollment — keep config, disconnect.
+  resume <NAME>        Resume a paused enrollment.
+  set-default <NAME>   Mark which enrollment local sessions use by default.
+  uninstall <NAME>     Remove the enrollment AND wipe its identity material
+                       under `$STATE/agent-harbor/enrollment-daemon/<NAME>/`.
+  reload               Force the daemon to re-read enrollments.toml now.
+
+  daemon enable        Enable + start the OS service unit (systemd/launchd/SCM).
+  daemon disable       Stop + disable the OS service unit.
+  daemon status        Print whether the daemon is running.
+  daemon restart       Force a restart (rare; reload covers most cases).
+```
+
+BEHAVIOR:
+
+- `install` writes to `enrollments.toml` (atomic temp + rename, mode 0640
+  owned by the calling user). After the write, it pokes the daemon's
+  control socket with a `reload` verb; if no daemon is running the install
+  still succeeds — the next `ah enroll daemon enable` will pick the entry
+  up at startup.
+- `uninstall` removes the entry from the TOML and recursively deletes
+  the per-enrollment subdirectory so a future `install` with the same
+  name cannot inherit a stale SVID.
+- See `Executor-Enrollment.md` §2.3 for the full semantics and the
+  underlying control-socket protocol.
+
+#### ah executor enroll
+
+> **Deprecated since M9.** Prefer `ah enroll install` for declarative
+> management and `ah server enrollment-agent` for the long-running
+> daemon. The legacy alias prints a deprecation note to stderr and
+> forwards the equivalent install side effect (writes to
+> `enrollments.toml` + signals the running daemon to reload). The
+> parser is preserved so existing integrations continue to work.
+
+```text
+ah executor enroll [OPTIONS]
+
+DESCRIPTION
+  Enroll an executor machine with an Agent Harbor server. The executor
+  stays connected and ready to receive tasks.
+
+OPTIONS (choose identity via --identity; SPIFFE is default)
+  --remote-server <URL>          Server URL (default: from config)
+  --rest-api <yes|no>            Enable the REST API (default: no)
+  --bind <ADDRESS>               Bind address for the REST API (default: 0.0.0.0)
+  --port <P>                     Port to listen on
+  --db <URL|PATH>                Database URL or path
+  --labels <KEY=VALUE>...        Labels for executor (e.g., region=us-west, gpu=true)
+  --resources <JSON>             Resource capabilities as JSON object
+  --resources-file <PATH>        Resource capabilities from a JSON/YAML file
+  --tags <TAG>...                Tags for grouping executors
+  --name <NAME>                  Friendly name for this executor
+  --heartbeat-interval <SEC>     Heartbeat interval in seconds (default: 30)
+  --max-concurrent-tasks <N>     Maximum concurrent tasks (default: auto-detect)
+  --ssh <enabled|disabled>       Enable or disable SSH tunnel target (default: enabled)
+  --ssh-dst <HOST:PORT>          Allowed tunnel destination for OpenTcp (default: 127.0.0.1:22)
+
+  --identity <spiffe|files|vault|exec|insecure>  Identity provider (default: spiffe)
+  --spiffe-socket <PATH>         SPIFFE Workload API socket path (default: /run/spire/sockets/agent.sock)
+  --expected-server-id <SPIFFE>  Expected SPIFFE ID of the access point (e.g., spiffe://example.org/ah/serve)
+  --spiffe-mode <x509|jwt>       SPIFFE SVID type to request (default: x509)
+
+  --cert-file <PATH>             [files] Client certificate (PEM)
+  --key-file <PATH>              [files] Client private key (PEM)
+  --ca-file <PATH>               [files] CA bundle (PEM)
+  --server-san <LIST>            [files|vault|exec] Peer verification policy: comma‑sep items like dns=ap.example.com,uri=spiffe://example.org/ah/serve,pin=<sha256>
+
+  --vault-addr <URL>             [vault] Vault address
+  --vault-role <ROLE>            [vault] Role name (AppRole/JWT auth implied by env/config)
+  --vault-path <PATH>            [vault] Issue path (default: pki/issue/<role>)
+
+  --dynamic-cert-cmd <CMD>       [exec] Command that prints PEM materials on stdout
+  --dynamic-cert-ttl <DURATION>  [exec] Refresh interval (e.g., 30m)
+
+DEV‑ONLY
+  --identity insecure            Dev: insecure mode (no peer verification). Not allowed in release builds unless explicitly enabled.
+```
+
+BEHAVIOR:
+
+- Exactly one `--identity` mode is active. If omitted, `spiffe` is assumed.
+- SPIFFE mode: the agent obtains and auto‑rotates its X.509 SVID from the [SPIFFE Workload API](https://spiffe.io/docs/latest/spiffe-about/overview/); file‑based mTLS flags are invalid.
+- Files/Vault/Exec modes: `--server-san` is required to define peer verification policy (SAN allowlist and optional SPKI pinning). When using Vault, certificates are issued from the [Vault PKI secrets engine](https://developer.hashicorp.com/vault/docs/secrets/pki); exec mode can wrap custom brokers.
+- Insecure mode: for development only; refused unless explicitly permitted by build/config.
+- `--ssh` defaults to `enabled`; when `disabled`, CONNECT/OpenTcp to this executor is refused.
+- `--ssh-dst` specifies the exact destination enforced by the agent for `OpenTcp` (default `127.0.0.1:22`).
+
+When `--rest-api yes` and `--bind/--port` are set, the daemon also serves the REST API documented in [REST-Service/API.md](../REST-Service/API.md). This is the same code path used by `ah server`, so enabling it effectively turns the enrolling executor into a valid `remote-server` for `ah task` clients.
+
+ACP TRANSPORT OPTIONS (access-point path):
+
+- `--acp-uds <PATH>`: Enable ACP over Unix domain socket at PATH (defaults to platform-specific standard location).
+- `--acp-ws <yes|no>`: Enable ACP over WebSocket at `/acp/v1/connect` (default: yes).
+- All ACP transports share identical JSON-RPC framing; enabling multiple transports is supported concurrently.
+
+#### ah agent get-task — Provisional
+
+```text
+ah agent get-task [OPTIONS]
+
+DESCRIPTION
+  Print the current task prompt for agents. With --autopush, configure VCS hooks to push after each commit. Auto-discovers the repository root and supports multi-repo scenarios.
+
+OPTIONS
+  --autopush              Configure VCS hooks for automatic pushing
+  --agent <TYPE>          Agent kind (for prompt inspection context)
+  --model <MODEL>         Model kind (for prompt inspection context)
+  --repo <PATH>           Repository path
+```
+
+Status: documented for agent-only task context retrieval, but not implemented as `ah agent get-task` in the current CLI. Related user-facing surface: `ah task get`; setup environment extraction is exposed through task-oriented compatibility behavior rather than this agent namespace.
+
+#### ah agent get-setup-env — Provisional
+
+```text
+ah agent get-setup-env [OPTIONS]
+
+DESCRIPTION
+  Extract and print environment variables from @agents-setup directives across initial and follow-up tasks. Supports VAR=value and VAR+=value syntax, merges multi-task values, and outputs KEY=VALUE per line. Auto-discovers repos in multi-repo layouts and prefixes output per repo. Requires being on an agent branch with a valid task file.
+
+OPTIONS
+  --repo <PATH>           Repository path
+```
+
+Status: documented for agent-only setup-env extraction, but not implemented as an `ah agent` subcommand in the current CLI.
+
+#### ah agent command — agent-invoked in-session commands
+
+`ah agent command <subcommand>` groups commands that an **agent invokes during its own
+session** (distinct from operator/launcher commands such as `ah agent start`). Each command
+assumes an active session context and resolves the current session id and executor from the
+environment the agent runs in. It is the home for agent-driven session-control verbs.
+
+##### ah agent command switch-os
+
+```text
+ah agent command switch-os <OS> [OPTIONS]
+
+DESCRIPTION
+  Migrate the current session's leader execution to a freshly provisioned executor of the
+  target OS, carrying the recorded history and version-controlled working-tree state, and
+  continue the session there. The local agent instance exits once the server confirms the
+  handoff. See Session-Leadership-Migration.md.
+
+ARGS
+  <OS>                     Target operating system: linux | macos | windows
+
+OPTIONS
+  --executor <EXECUTOR_ID> Pin the migration to a specific target executor machine instead of
+                           letting the server provision/select one.
+```
+
+Behavior (see [Session-Leadership-Migration.md](../Session-Leadership-Migration.md) for the full
+flow): flush AHR to the server and block until acknowledged (capturing the fenced
+content-addressed snapshot) → request the switch → on server confirmation, exit the local
+agent → the server provisions/selects the target executor and **launches a fresh agent to
+continue the session** through the [Session](../Session-Lifecycle.md) continuation path. There is
+one path; `--executor` pins a machine, otherwise the server selects/provisions one (preferring
+a host that already holds the fenced snapshot, e.g. a synced fleet follower's host). The
+working-tree materialization is content-addressed: content the target already holds is a cache
+hit and is not transferred, and anything fetched is verified against its hash — so a target
+that was a synced follower needs little or no transfer. Non-version-controlled files are not
+migrated.
+
+Status: provisional; the orchestration is new, but it composes existing primitives (durable
+leases, the AHR append/ack pipeline, the VCS workspace-delta transfer, and session resume).
+
+##### ah agent command message
+
+```text
+ah agent command message <RECIPIENT> --message <TEXT> [OPTIONS]
+ah agent command message <RECIPIENT> --message-file <FILE> [OPTIONS]
+
+DESCRIPTION
+  Send a message from the current agent session to another agent — typically one that has
+  access to a resource this session lacks (a different OS, particular hardware, a live
+  deployment, or a subsystem it owns) — or, subject to policy, to a person in the
+  organization. It is the canonical way an agent sends such a message (the agent is
+  instructed via its prompt to run this command; program-writing modes use the SDK
+  equivalent — there is no bespoke function-call tool).
+  Agent recipients receive an attributed participant ([from: <this> (agent)]); human
+  recipients are reached via Notification Routing. See Cross-Agent-Messaging.md.
+
+ARGS
+  <RECIPIENT>              A recipient descriptor resolved through the directory:
+                            - capability   (e.g. `os=windows`, `hardware=fpga`)
+                            - responsibility label (e.g. `staging-deploy`, `payments-subsystem`)
+                            - `role:<org-role>` (e.g. `role:product-owner`) for a person
+                            - a session id or ah user id
+                          Only recipients the policy permits are addressable.
+
+OPTIONS
+  --message <TEXT>         Message body (or --message-file <FILE>; reads stdin if neither given).
+  --await                 Park the current session until the recipient replies; the reply
+                          resumes it as an attributed participant.
+  --category <CAT>        The org-context request category this message falls under (e.g.
+                          `product.decision`, `publication.approve`); governs policy/approval.
+  --advisory              Force the recipient's approval queue instead of direct delivery;
+                          the default follows the sender→recipient edge policy.
+```
+
+Behavior: resolves the current session from the environment, resolves `<RECIPIENT>` through the
+directory (task [session DAG](../WebUI-PRD.md), executor capability advertisement, org-context
+roles, or explicit id), enforces the policy + per-session message budget / loop caps, and
+dispatches on the resolved path — an agent recipient's delivery endpoint with `from: { kind:
+"agent", session: <this_session> }` (resuming/starting it), or a human recipient via
+Notification Routing. When the edge is advisory (or `--advisory`/a human recipient), the message
+enters the recipient's approval queue instead (see
+[Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
+[Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
+
+#### ah agent sandbox
+
+```text
+ah agent sandbox [OPTIONS] -- <CMD> [ARGS...]
+
+DESCRIPTION
+  Launch a process inside the configured sandbox profile (Linux namespaces/seccomp; macOS Seatbelt). Useful for testing.
+
+OPTIONS
+  --type <local|devcontainer|vm>    Sandbox profile (default: local)
+  --allow-egress <yes|no>           Override default egress policy (default: no)
+  --allow-ingress <PORT[/PROTO]>    Allow inbound tunnels on specific ports (repeatable)
+  --allow-containers <yes|no>       Permit launching nested containers (default: yes)
+  --allow-vms <yes|no>              Permit nested virtualization inside the sandbox
+                                    (default: yes)
+  --allow-kvm <yes|no>              Expose /dev/kvm (implies --allow-vms)
+                                    (default: yes on Linux hosts where /dev/kvm exists)
+  --mount-rw <PATH>...              Persistent carve-out: direct host R/W; writes survive teardown
+  --mount-ro <PATH>...              Extra read-only mounts
+  --overlay <PATH>...               Overlay-backed cache: host reads pass through; writes are session-local and discarded at teardown
+  --blacklist <PATH>...             Always denied: reads and writes both fail with access-denied
+  --env <KEY=VALUE>...              Inject environment variables (policy filtered)
+  --timeout <DURATION>              Auto-terminate sandbox after wall-clock timeout
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>
+                                    Filesystem snapshot provider (default: auto)
+  --overlay-materialization <lazy|eager>
+                                    When to copy files from base layer to AgentHarborFS overlay (default: lazy)
+  --agentharborfs-socket <PATH>           Use an existing AgentHarborFS daemon socket
+```
+
+BEHAVIOR:
+
+The `ah agent sandbox` command provides a seamless workflow for launching a process (e.g. a shell) within a sandboxed environment with automatic filesystem snapshot management.
+
+**Filesystem Detection and Snapshot Strategy:**
+
+- **Repository Selection**: Selects the working directory through the standard [Repository Selection](../CLI-Repository-Selection.md) logic.
+- **FS Snapshots Provider Selection**: Applies the standard [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm with the repository root to select a provider.
+
+3. **Pre-Sandbox Snapshot Creation**: Before entering the sandbox, creates filesystem snapshots/clones to preserve the current workspace state.
+
+**Sandbox Entry and TUI Launch:**
+
+4. **Sandbox Environment Setup**: Launches the process within the configured sandbox profile:
+   - **Namespace isolation**: User, mount, PID, UTS, IPC, and time namespaces
+   - **Filesystem controls**: Bind mounts the pre-created snapshots, applies read-only sealing, and sets up overlay filesystems
+   - **Network isolation**: Loopback-only by default with optional slirp4netns integration
+   - **Resource limits**: Cgroups v2 controls for memory, CPU, PID limits
+   - **Device access**: Controlled access to `/dev/fuse`, `/dev/kvm` based on flags
+
+5. **TUI Dashboard Launch**: Within the sandboxed environment, automatically launches the TUI dashboard ([TUI-PRD.md](../TUI-PRD.md)) with:
+   - **Auto-multiplexer attach**: Detects and attaches to tmux/zellij/screen sessions
+   - **Project/Branch/Agent selectors**: Pre-populated with repository and agent information
+   - **Integrated workflow**: Task creation and monitoring within the isolated environment
+   - **Filesystem isolation**: All operations work within the snapshotted workspace
+
+**Integration Points:**
+
+- **FS Snapshots**: Leverages the `ah-fs-snapshots-daemon` for sudo-less privileged operations
+- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md)
+- **TUI Dashboard**: Provides the interactive interface described in [TUI-PRD.md](../TUI-PRD.md)
+- **Security Model**: Maximum isolation by default with explicit opt-in for additional capabilities
+
+This command enables safe experimentation with agent workflows while preserving the host filesystem state through automatic snapshot management.
+
+**Filesystem Path Classes:**
+
+`--mount-rw`, `--overlay`, and `--blacklist` compile into a per-session AgentHarborFS path-policy tree that classifies every filesystem access into one of six classes from [Local-Sandboxing-on-Windows.md §5.2](../Sandboxing/Local-Sandboxing-on-Windows.md) (the semantics generalise unchanged to Linux and macOS):
+
+| Class                     | Source                                                                                                                                         | Read                           | Write                                | Persists past teardown |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------ | ---------------------- |
+| **Workspace**             | the cwd / repo root                                                                                                                            | yes (CoW)                      | yes (CoW upper)                      | no — discarded         |
+| **Overlay-backed cache**  | `--overlay <PATH>` + per-platform defaults (Cargo, npm, pip, Yarn, Maven, Gradle, …)                                                           | yes (host data passes through) | yes, but goes to session upper layer | no — discarded         |
+| **Read-only passthrough** | any path NOT covered by another class, when default-outside-policy = `read-only`                                                               | yes (host data)                | denied                               | n/a                    |
+| **Persistent carve-out**  | `--mount-rw <PATH>`                                                                                                                            | yes (host)                     | yes (host)                           | **yes**                |
+| **Blacklisted**           | `--blacklist <PATH>` + per-platform sensitive defaults (`~/.ssh`, `~/.gnupg`, `~/.aws`, gcloud, `~/.kube`, `~/.netrc`, `~/.password-store`, …) | denied                         | denied                               | n/a                    |
+| **Default-deny**          | when default-outside-policy = `deny`                                                                                                           | denied                         | denied                               | n/a                    |
+
+Per-platform cache and sensitive-path defaults are emitted by `ah-sandbox::PathPolicyBuilder` (`crates/ah-sandbox/src/path_policy_builder.rs`). The policy is recorded on the AgentHarborFS branch at session prep and consulted by every VFS access; on Windows the sandbox additionally installs a per-process device map (`NtSetInformationProcess(ProcessDeviceMap)`) that redirects every drive letter mentioned by a classified path into the branch root, so the child sees its CWD at the original host path while all I/O routes through the overlay. See [AgentHarborFS-Per-process-FS-mounts.md](../AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md).
+
+Example:
+
+```sh
+# Workspace defaults to cwd; here we additionally:
+#   - overlay `~/.cargo` as session-discarded cache
+#   - carve out a persistent build-output dir on D:
+#   - deny access to a sensitive secrets dir even though it's under home
+ah agent sandbox \
+  --fs-snapshots agentharborfs \
+  --overlay ~/.cargo \
+  --mount-rw D:/persistent-build-out \
+  --blacklist ~/Documents/secrets \
+  -- bash -c "cargo build && cp -r \"\${CARGO_TARGET_DIR:-target}\"/release/* /d/persistent-build-out/"
+```
+
+TODO: Verify that these align with everything described in [Sandbox-Profiles.md](../Sandbox-Profiles.md)
+
+See also: Local-Sandboxing-on-Linux.md for detailed semantics.
+
+#### ah agent inject-into-parent — **Provisional**
+
+> **Status: provisional / unverified.** This command exists in the
+> spec only. The injection mechanisms it relies on (`ptrace`
+> syscall interpose, `LD_PRELOAD` re-exec, PATH-wrap shim) and the
+> per-provider permission posture (Codex Cloud / Jules / GitHub
+> Coding Agent / Claude.ai Code / Cursor) have not been validated
+> end-to-end against any real provider sandbox. Operators MUST
+> NOT depend on it for production observability of managed-agent
+> sessions until at least one per-provider PoC succeeds; see
+> [Managed-Agent-Sandbox-Executor.md §10](../Managed-Agent-Sandbox-Executor.md#10-feasibility-caveat--poc-required-per-provider)
+> for the per-provider feasibility matrix and PoC requirements.
+> The command is documented here so the spec surface stays
+> coherent with the rest of `ah agent`; the implementation is
+> gated behind the `--experimental-features managed-sandbox`
+> global flag until a green PoC lands, after which the gate is
+> removed and the provisional status is lifted.
+
+```text
+ah agent inject-into-parent --task <TASK_ID>
+                            [--no-mitm-proxy]
+                            [--llm-api-only]
+                            [--config <PATH>]
+                            [--quiet | --verbose]
+
+DESCRIPTION
+  Hot-attaches AH command-trace + LLM MITM-proxy instrumentation
+  to the calling process's PARENT (the running agent process
+  resolved via getppid()) and arranges for that instrumentation
+  to outlive this command's exit. Oneshot: the persistent state
+  lives in the attached parent, not in this CLI.
+
+  Intended ONLY for invocation by agent processes running inside
+  a managed-agent sandbox (Class 3 executor; Codex Cloud / Jules
+  / GitHub Coding Agent / Claude.ai Code / Cursor hosted agents).
+  Humans operating the CLI directly should not invoke this — for
+  observing agent runs the user controls themselves, use
+  `ah agent start` instead.
+
+  The command reads ~/.config/agent-harbor/managed-sandbox.toml
+  (provisioned via the persistent-environment setup snippet in
+  Managed-Agent-Sandbox-Executor.md §6), posts to the server's
+  POST /api/v1/executors/sandbox-attach endpoint, starts an
+  in-process MITM proxy on a random loopback port, sets
+  HTTPS_PROXY in the parent's environment, hot-attaches the
+  interpose layer via the strongest available mechanism in the
+  fallback chain, and exits 0 with the instrumentation live in
+  the parent.
+
+OPTIONS
+  --task <TASK_ID>          The managed-sandbox session's task id;
+                            the AH preamble in the user's prompt
+                            supplies $AH_TASK_ID. Required.
+  --no-mitm-proxy           Skip the MITM proxy stage; record
+                            only shell-level command traces. Use
+                            when the per-provider PoC has shown
+                            the agent's HTTPS client does not
+                            honor HTTPS_PROXY.
+  --llm-api-only            Skip the shell-level interpose;
+                            record only LLM API calls via the
+                            MITM proxy. Use when the sandbox
+                            denies ptrace and LD_PRELOAD but
+                            permits HTTPS_PROXY.
+  --config <PATH>           Override the default config-file
+                            location (~/.config/agent-harbor/
+                            managed-sandbox.toml).
+  --quiet, --verbose        Logging level.
+
+EXIT STATUS
+  0   Instrumentation attached; recording is live in the parent.
+  1   Generic failure (config missing, attach-token rejected,
+      parent process not found, etc.). Detail on stderr.
+  2   injection_blocked: no mechanism in the fallback chain
+      worked. The preamble policy MUST instruct the agent to
+      STOP rather than proceed with no recording on this exit.
+```
+
+The companion provisional commands `ah managed-sandbox install-ca`
+(trust the AH MITM CA into the sandbox's system trust store at
+Stage A) and `ah managed-sandbox probe` (validate that the
+attach-token + injection-mechanism chain works before the agent
+ever runs) live under their own subcommand group; the same
+provisional gate (`--experimental-features managed-sandbox`)
+applies. Per-stage usage in
+[Managed-Agent-Sandbox-Executor.md §§3, 6](../Managed-Agent-Sandbox-Executor.md#3-lifecycle);
+implementation notes in
+[Managed-Agent-Sandbox-Executor.md §8](../Managed-Agent-Sandbox-Executor.md#8-implementation-surface).
+
+#### ah agent start
+
+```text
+ah agent start [OPTIONS]
+
+DESCRIPTION
+  Start an agent by preparing an isolated working copy, configuring sandboxing, and launching the agent with the provided prompt. Used by the TUI and REST server for task execution.
+
+OPTIONS
+  --agent <TYPE>[@VERSION]      Agent type and optional version to use
+  --prompt <TEXT>               Prompt text to pass to the agent (required with --non-interactive)
+  --from-snapshot <SNAPSHOT_ID> Snapshot to restore before starting
+  --output-format <text|basic-text|json|stream-json>
+                                 Output format and TUI style (default: text).
+                                 See [Output-Modes.md](../Output-Modes.md) for the full
+                                 definition of each value. Specifying the global --json
+                                 flag implies --output-format=json.
+  --non-interactive             Agent executes a single turn and exits (default: false).
+                                 See [Output-Modes.md](../Output-Modes.md). Equivalent to
+                                 `codex exec`, `claude -p`, `cursor-agent -p`, etc. The
+                                 global --non-interactive flag also enables this.
+  --agent-ui-style <native|ah>  Output schema (default: native). See [Output-Modes.md](../Output-Modes.md).
+                                 Aliases for "ah": "agent-harbor", "agent harbor"
+                                 (case insensitive).
+  --strict-output-spec          Fail if the agent does not natively support the
+                                 requested output config (default: warn + fall back).
+  --llm-api <ALIAS|URL>         LLM API endpoint: a URL, a [[llm-provider]]
+                                 preset name, or a built-in alias (see below)
+  --llm-api-key <KEY>           API key for custom LLM API
+  --llm-api-proxy-url <URL>     LLM API proxy URL
+  --acp-agent-cmd <CMD>         When --agent acp: command to launch an ACP agent (env: AH_ACP_AGENT_CMD)
+  --repo <PATH>                 Repository path (auto-detected if omitted)
+  --working-copy <auto|cow-overlay|worktree|in-place>
+                                 Working copy mode for isolation (default: auto)
+  --fs-snapshots <auto|zfs|btrfs|agentharborfs|agentharborfs-fuse|agentharborfs-winfsp|agentharborfs-interpose|agentharborfs-fskit|git|disable>
+                                 Filesystem snapshot provider (default: auto)
+  --sandbox <local|devcontainer|vm|disabled>
+                                 Sandbox profile to use (default: local)
+  --devcontainer <PATH|TAG>     Devcontainer path or image/tag
+  --allow-egress <yes|no>       Allow network egress from sandbox (default: no)
+  --allow-containers <yes|no>   Permit nested containers (default: yes)
+  --allow-vms <yes|no>          Permit nested virtualization (default: yes)
+  --allow-web-search            Allow web search capabilities for supported agents
+  --model <MODEL>               Model to use for the agent (overridable per agent)
+  --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
+  --claude-model <MODEL>        Model for Claude agent (default: sonnet)
+  --env <KEY=VALUE>...          Additional environment variables for agent
+  --timeout <DURATION>          Maximum execution time before auto-termination
+  --output-dir <PATH>           Directory for recordings and artifacts
+  --follow                      Monitor execution and emit notifications on completion
+  --mcp-config <PATH>           Path to MCP configuration file (JSON format, see MCP Configuration section)
+```
+
+BEHAVIOR:
+
+The `ah agent start` command orchestrates the complete agent execution workflow, integrating filesystem isolation, sandboxing, and agent launching. This is the core execution command used by the TUI's agent pane and by the REST server for task execution.
+
+**Working Copy Setup:**
+
+- **Repository Selection**: Selects the working directory through the standard [Repository Selection](../CLI-Repository-Selection.md) logic.
+- **FS Snapshots Provider Selection**: Applies the standard [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm with the repository root to select a provider.
+
+3. **Workspace Preparation**: Creates an isolated working copy according to `--working-copy` mode:
+   - `cow-overlay`: Copy-on-write overlay preserving original repo paths
+   - `worktree`: Isolated directory with bind mounts for path preservation
+   - `in-place`: Direct execution on current working copy (no isolation)
+   - `auto`: Selects optimal mode for the chosen provider
+
+**Snapshot Restoration:**
+
+- **From Snapshot**: When `--from-snapshot` is specified, the workspace is restored from the given filesystem snapshot, enabling fast task launches by skipping expensive checkout and build operations
+- **Incremental Builds**: Restored snapshots provide primed build caches and incremental build state for significantly faster agent startup
+
+**Sandbox Environment Setup:**
+
+4. **Sandbox Profile Selection**: Configures the execution environment based on `--sandbox`:
+   - `local`: Process sandbox with namespaces and resource limits (Linux: namespaces + seccomp; macOS: Seatbelt profiles)
+   - `devcontainer`: Launches inside a Docker/Podman devcontainer with full container-based isolation. See **Devcontainer Sandbox** below.
+   - `vm`: Executes in lightweight virtual machine
+   - `disabled`: Direct host execution (policy-gated)
+
+5. **Sandbox Configuration**: Applies sandbox-specific settings:
+   - Network isolation with optional egress via `--allow-egress`
+   - Nested container/VM permissions via `--allow-containers`/`--allow-vms`
+   - Resource limits and device access controls
+   - Environment variable injection via `--env`
+
+**Devcontainer Sandbox (`--sandbox devcontainer`):**
+
+When `--sandbox-type devcontainer` is specified together with `--sandbox`,
+the agent execution follows a container-based isolation path. As of SC10
+(see [Project-VM-Recipes.md §"In-container bootstrap"](../Project-VM-Recipes.md#in-container-bootstrap)),
+the default path is **unified** with the VM-sandbox path: both substrates
+route through the host server's `POST /api/v1/vm-sessions/launch`
+endpoint, which mints a BI1 bootstrap payload (JWT + enrollment details),
+base64-encodes it into `AH_BOOTSTRAP_PAYLOAD_BASE64`, and starts the
+container with that env var set. The in-container `bootstrap-from-carrier`
+reads the env var, seeds the enrollment registry, dials the host's fleet
+QUIC port, and runs the agent under `PassthroughRecorder` with AHR
+uploads streaming back to the host (SC8). The launch token `devcontainer`
+appears alongside `tart`, `lima`, and `qemu` on the
+`POST /api/v1/vm-sessions/launch` request body's `vm_orchestrator` field.
+
+SC22 D4: the SC10 escape-hatch `AH_DEVCONTAINER_LEGACY_REST_HOP=1`
+(which re-enabled the pre-SC10 dual-REST-hop path) and its helper
+codepath have been removed. All devcontainer dispatches now run through
+the unified vm-sessions/launch pipeline described above.
+
+Requirements:
+
+- Docker or Podman must be installed and accessible on the host.
+- The `ah` binary must be available inside the container (typically via
+  image or volume mount). Project images built via `ah vm build` against
+  `.ah/devcontainer-recipe.toml` already include `ah`.
+
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently. The unified path additionally accepts the Layer-4 starting-point images produced by `ah vm starting-point` (SC11) via the `--from-image` field on the launch request.
+
+Layered image names (SC11):
+
+- `agent-harbor-nix-base` — Layer-2: Nix + dev shell.
+- `agent-harbor-agents-base` — Layer-2.5: Layer-2 + Codex, Claude, Gemini,
+  Cursor CLIs.
+- `ah-linux-<distro>-agent-harbor` — Layer-3: project-specific overlay.
+- `ah-linux-<distro>-agent-harbor:startingpoint-<sha>` — Layer-4: per-
+  commit starting point (output of `ah vm starting-point`).
+
+See also: [Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"](../Nix-Devcontainer/Devcontainer-Design.md#layered-images)
+for image construction; [SC8-In-VM-Recording.md](../SC8-In-VM-Recording.md)
+for the in-container AHR upload path.
+
+Example:
+
+```bash
+# Start Claude in a devcontainer sandbox
+ah agent start --agent claude --sandbox --sandbox-type devcontainer \
+  --prompt "Implement the REST API endpoint"
+
+# With a specific starting point
+ah agent start --agent codex --sandbox --sandbox-type devcontainer \
+  --starting-point clean --prompt "Fix the failing tests"
+```
+
+**VM Sandbox (`--sandbox-type vm`):**
+
+When `--sandbox-type vm` is specified together with `--sandbox`, the agent execution follows a virtual-machine-based isolation path. This provides stronger isolation than containers by running the agent inside a full Linux VM managed by a hypervisor.
+
+Additional CLI flags for VM sandbox mode:
+
+- `--vm-orchestrator <auto|tart|lima|qemu|hyperv|virtualbox|aws-ec2|gcp-compute|azure-vm|oci-compute|hetzner-cloud|digitalocean|ovh-cloud|openstack|kube-pod|kubevirt|nomad-job>`: Select the VM backend (default: `auto`). Auto-detection on macOS prefers Tart for macOS guests (per [Dev-VM-Sessions.md](../Dev-VM-Sessions.md)) and Lima for Linux guests; on Linux it tries QEMU, on Windows Hyper-V. Cloud backends (SC13) require their respective credentials in environment variables: `aws-ec2` needs `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_REGION` (or `~/.aws/credentials` / IMDSv2 IAM role); `gcp-compute` needs `GOOGLE_CLOUD_PROJECT` + `GCP_ZONE` (and either Application Default Credentials or `GOOGLE_APPLICATION_CREDENTIALS`); `azure-vm` needs `AZURE_SUBSCRIPTION_ID` + `AZURE_RESOURCE_GROUP` + `AZURE_LOCATION` + `AZURE_ACCESS_TOKEN`; `hetzner-cloud` needs `HCLOUD_TOKEN` + `HCLOUD_LOCATION`; `digitalocean` needs `DIGITALOCEAN_TOKEN` + `DO_REGION`; `oci-compute` needs `OCI_TENANCY_OCID` + `OCI_COMPARTMENT_OCID` + `OCI_REGION`; `ovh-cloud` needs `OVH_APPLICATION_KEY` + `OVH_APPLICATION_SECRET` + `OVH_CONSUMER_KEY` + `OVH_PROJECT_ID` + `OVH_REGION`; `openstack` needs `OS_AUTH_URL` + `OS_PROJECT_NAME` + `OS_USERNAME` + `OS_PASSWORD` + `OS_REGION_NAME`. Cluster backends (SC14) read: `kube-pod` and `kubevirt` need `KUBE_API_SERVER` (or in-cluster `KUBERNETES_SERVICE_HOST`) + `KUBE_NAMESPACE` (default `default`) + `KUBE_TOKEN`; `nomad-job` needs `NOMAD_ADDR` (default `http://127.0.0.1:4646`) + optional `NOMAD_TOKEN` + `NOMAD_DC` (default `dc1`) + `NOMAD_DRIVER` (`docker`/`qemu`/`raw_exec`; default `docker`). The `kube-pod` backend ships the SC10-style devcontainer-in-cluster Pod path; `kubevirt` posts a true `VirtualMachineInstance` under `apis/kubevirt.io/v1` and is the one needed for trace-recording workloads. See [Cloud-VM-Adapters.md](../Cloud-VM-Adapters.md) and [Cloud-VM-Base-Images.md](../Cloud-VM-Base-Images.md) for the full credential discovery contract and per-cloud image lookup.
+- `--vm-guest-os <auto|macos|linux>`: Guest operating system to target (default: `auto`). On macOS hosts `auto` resolves to `macos` (so Tart wins under `--vm-orchestrator auto`); elsewhere it resolves to `linux`. Set explicitly to bias auto-detection or to select Tart's `tart-linux-arm` variant over the `tart-macos` variant.
+- `--vm-name <NAME>`: Use a specific existing VM instead of creating a temporary one. When omitted, a temporary VM is created and cleaned up after execution.
+
+Execution flow:
+
+1. **Select VM orchestrator**: Detects or creates the orchestrator backend based on `--vm-orchestrator` and `--vm-guest-os`. Currently supported: Tart (macOS host; macOS or Linux-ARM guest) and Lima (macOS host; Linux guests). Coming soon: QEMU/KVM (Linux), Hyper-V (Windows), VirtualBox (cross-platform).
+
+2. **Get or create VM**: If `--vm-name` is specified, uses the named VM (starting it if stopped). Otherwise, creates a temporary VM from the default image and starts it.
+
+3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the VM as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification. Access is either direct (via the VM's routable IP) or tunneled (via SSH local-port-forward).
+
+4. **Create task via REST API**: Sends a task creation request to the VM's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The VM's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
+
+5. **Stream output**: Polls the VM's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
+
+6. **Cleanup**: If a temporary VM was created, it is stopped and deleted after execution. Named VMs are left running.
+
+Requirements:
+
+- A VM orchestrator must be installed (e.g., Lima via `brew install lima` on macOS)
+- The `ah` binary must be installed inside the VM (via provisioning or pre-built image)
+
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the VM's REST API, where the VM-local starting point provider resolves them independently.
+
+Example:
+
+```bash
+# Start Claude in a VM sandbox (auto-detect orchestrator)
+ah agent start --agent claude --sandbox --sandbox-type vm \
+  --prompt "Implement the REST API endpoint"
+
+# Use a specific existing VM
+ah agent start --agent codex --sandbox --sandbox-type vm \
+  --vm-name my-dev-vm --prompt "Fix the failing tests"
+
+# Specify Lima orchestrator explicitly
+ah agent start --agent claude --sandbox --sandbox-type vm \
+  --vm-orchestrator lima --prompt "Add authentication"
+
+# With a starting point inside the VM
+ah agent start --agent codex --sandbox --sandbox-type vm \
+  --starting-point clean --prompt "Run the test suite"
+```
+
+**Agent Execution:**
+
+6. **Agent Launch**: Executes the specified agent type with the provided prompt:
+   - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
+   - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
+   - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
+   - **Output Formatting**: Output is controlled by two separate knobs:
+     - `--output-format`: Controls both TUI style and serialization format
+       - `text`: Full animated TUI with live updates (default)
+       - `basic-text`: Non-animated line-by-line output, suitable for scripting
+       - `json`: Single JSON object emitted at completion
+       - `stream-json`: Newline-delimited JSON events streamed in real-time
+     - `--agent-ui-style`: Controls the agent UI style
+       - `native`: Use agent's native TUI and output schema (default)
+       - `ah`: Use Agent Harbor's unified TUI and schema. Aliases: "agent-harbor", "agent harbor".
+         When combined with agents that support ACP (via `acp_stdio_launch_command`), this enables the
+         Agent Activity TUI for structured display of thoughts, tool calls, and file edits.
+     - `--strict-output-spec`: When set, fail if the agent doesn't support the requested output configuration instead of falling back to a supported format. Different agents have varying levels of output format support - see each agent's integration notes for details.
+   - Local agents: Launches directly in the prepared sandbox environment
+   - Cloud agents: May use browser automation when `--browser-automation true`
+   - Session recording: Captures output with `ah agent record` when `--record-output yes`
+
+**LLM API Proxy Routing:**
+
+When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for request routing instead of direct API calls:
+
+- **Session Preparation**: Automatically prepares a routing session with the proxy using either a user-provided or randomly generated API key
+- **Credential Discovery**: For random keys, discovers credentials from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or common credential files (`.codex/auth.json`, `.config/claude/auth.json`)
+- **Provider Mapping**: Maps agent types to appropriate providers:
+  - `codex` → OpenAI provider
+  - `claude` → Anthropic provider
+  - Other agents → OpenRouter fallback
+- **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
+- **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
+
+**Environment Variables (VM / devcontainer launch — SC6–SC10):**
+
+When `--sandbox vm` or `--sandbox devcontainer` is in effect, the
+launcher honours the following env vars to override defaults that the
+host server otherwise resolves from its in-process fleet inventory:
+
+- `AH_VM_SESSION_LAUNCH_URL` — REST endpoint the launcher posts to.
+  When unset, uses the local loopback `ah server start`. SC6 sets this
+  to the Tart bridge IP so the in-VM daemon can dial back to the host's
+  fleet QUIC port.
+- `AH_FLEET_URL` — Fleet QUIC URL the in-VM daemon dials back to. When
+  unset, the server-side fallback co-locates the fleet port with REST.
+  Required when `AH_VM_SESSION_LAUNCH_URL` points at a non-loopback
+  host (consolidated `ah server start` splits REST and fleet UDP onto
+  separate ports).
+- `AH_VM_SESSION_TENANT_ID` — Tenant ID stamped onto the JWT minted by
+  the launch handler. Defaults to the local fleet tenant
+  (`00000000-0000-0000-0000-000000000000`). Override when the fleet
+  inventory expects a different tenant.
+- `AH_VM_SESSION_PROJECT_ID` — Project ID stamped onto the JWT.
+- `AH_VM_SESSION_GUEST_CWD` — Guest/container working directory for
+  `ExecuteAgent` dispatch and session metadata. When unset,
+  devcontainer launches use the image `WORKDIR` if available; VM
+  launches leave `cwd` unset so the guest uses its provisioned default.
+- `AH_INSECURE_TLS=1` — Bypass TLS verification when dialing the
+  host's REST and fleet listeners. Only honoured by SC8 demos against
+  the dev REST server; never set this in production.
+- `AH_BOOTSTRAP_PAYLOAD_BASE64` — (SC10 carrier) Base64-encoded JSON
+  payload the in-container `bootstrap-from-carrier` reads to seed
+  the enrollment registry. Set automatically by the unified
+  devcontainer launcher; documented for diagnostic reproduction.
+
+**MCP Configuration (Model Context Protocol):**
+
+Agent Harbor supports extending agents with external tools and capabilities through the Model Context Protocol (MCP). MCP servers can be configured via command-line flags or JSON configuration files, enabling agents to interact with external services, databases, APIs, and custom tools.
+
+**Configuration Methods:**
+
+**JSON Configuration File** (`--mcp-config <PATH>`):
+
+- Load MCP server definitions from a JSON file
+- Path supports tilde expansion (e.g., `~/.config/mcp-servers.json`)
+
+**MCP Configuration File Format:**
+
+The JSON configuration file should contain a `mcpServers` object where each key is a server name and the value is the server configuration:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "weather-api": {
+      "url": "https://mcp.example.com/weather",
+      "headers": {
+        "Authorization": "Bearer ${WEATHER_API_KEY}"
+      },
+      "timeout": 30000
+    }
+  }
+}
+```
+
+**Transport Types:**
+
+MCP servers support three transport mechanisms:
+
+1. **STDIO Transport** (local process communication):
+   - Fields: `command` (required), `args` (optional), `env` (optional)
+   - Use for Node.js servers, Docker containers, local binaries
+   - Example: `{"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]}`
+
+2. **HTTP Transport** (HTTP-based communication):
+   - Fields: `url` (required), `headers` (optional), `timeout` (optional)
+   - Use for remote REST API servers
+   - Example: `{"url": "http://localhost:8080", "timeout": 60000}`
+
+3. **SSE Transport** (Server-Sent Events streaming):
+   - Fields: `url` (required), `headers` (optional), `timeout` (optional)
+   - Use for real-time event streaming servers
+   - Example: `{"url": "https://mcp.example.com/events"}`
+
+**Common Configuration Fields:**
+
+- `name`: Server identifier
+- `transport_type`: One of `stdio`, `http`, or `sse` (auto-detected from fields present)
+- `command`: Executable command (STDIO only)
+- `args`: Command arguments array (STDIO only)
+- `url`: Server URL (HTTP/SSE only)
+- `env`: Environment variables object (STDIO only, supports `${VAR_NAME}` resolution)
+- `headers`: HTTP headers object (HTTP/SSE only, supports `${VAR_NAME}` resolution)
+- `timeout`: Request timeout in milliseconds (HTTP/SSE only)
+- `enabled_tools`: Array of tool names to enable (allowlist)
+- `disabled_tools`: Array of tool names to disable (denylist)
+- `tools`: Tool configuration (agent-specific, see below)
+
+**Environment Variable Resolution:**
+
+Agent Harbor resolves environment variable references in the `${VAR_NAME}` format:
+
+- **Supported Fields**: `env` object values, `headers` object values
+- **Resolution**: Variables are resolved from the agent's environment before launch
+- **Use Case**: Safely pass secrets without writing them to disk
+- **Example**: `"GITHUB_TOKEN": "${GITHUB_TOKEN}"` resolves to the actual token value
+
+**Agent-Specific MCP Configuration:**
+
+Each agent type has unique MCP configuration requirements and behaviors:
+
+**1. Claude Code Agent:**
+
+- **Configuration Method**: Writes `mcp-config.json` to agent's home directory
+- **CLI Flag**: `--mcp-config <path>`
+- **Transport Support**: All (stdio, http, sse)
+- **Tool Filtering**: Supports `enabled_tools` and `disabled_tools`
+- **Special Behavior**: None
+- **Example**:
+  ```bash
+  ah agent start --agent claude --mcp-config ~/.config/mcp-servers.json
+  ```
+
+**2. Codex Agent:**
+
+- **Configuration Method**: Generates TOML config in isolated `.codex` directory
+- **Config Location**: `<agent_home>/.codex/config.toml`
+- **Environment**: Sets `CODEX_CONFIG_DIR` to isolated config directory
+- **Transport Support**: STDIO and HTTP (SSE treated as HTTP)
+- **TOML Format**: Uses `[mcp_servers.<name>]` sections
+- **Environment Variables**: Listed in `env_vars` array (STDIO), values from process environment
+- **Authentication**: HTTP servers use `bearer_token_env_var` for tokens
+- **Tool Filtering**: Supports `enabled_tools`, `disabled_tools`, and `tool_timeout_sec`
+- **Special Features**: Automatically enables `rmcp_client` feature flag
+- **TOML Example**:
+  ```toml
+  [mcp_servers.github]
+  command = "npx"
+  args = ["-y", "@modelcontextprotocol/server-github"]
+  env_vars = ["GITHUB_TOKEN"]
+  tool_timeout_sec = 30
+  enabled_tools = ["create_issue", "list_repos"]
+  ```
+
+**3. Gemini Agent:**
+
+- **Configuration Method**: Appends to existing `~/.gemini/settings.json`
+- **CLI Flag**: `--allowed-mcp-server-names <comma-separated>`
+- **Transport Support**: All (stdio, http, sse)
+- **HTTP Field Mapping**: Uses `httpUrl` instead of `url` for HTTP transport
+- **Selective Activation**: Only newly added servers are activated via `--allowed-mcp-server-names`
+- **Tool Filtering**: Supports tool filtering via configuration
+- **Special Behavior**: Preserves existing settings, appends new servers
+- **Example**:
+  ```bash
+  ah agent start --agent gemini --mcp-config ~/.config/mcp-servers.json
+  # Internally translates to: gemini --allowed-mcp-server-names github,weather-api
+  ```
+
+**4. GitHub Copilot CLI Agent:**
+
+- **Configuration Method**: Writes `mcp-config.json` to agent's home directory
+- **CLI Flag**: `--additional-mcp-config @<path>` (note the `@` prefix requirement)
+- **Transport Support**: All (stdio, http, sse)
+- **Tool Filtering**: Automatically defaults `tools` to `["*"]` (all tools) if not specified
+- **Special Behavior**: Requires `@` prefix for file paths, aggressive tool defaulting
+- **Example**:
+  ```bash
+  ah agent start --agent copilot --mcp-config ~/.config/mcp-servers.json
+  # Internally translates to: copilot --additional-mcp-config @/path/to/mcp-config.json
+  ```
+
+**Security Considerations:**
+
+- **Environment Variables**: Never hardcode secrets in configuration files; use `${VAR_NAME}` references
+- **File Permissions**: Ensure MCP configuration files have appropriate permissions (e.g., `chmod 600`)
+- **Network Isolation**: Consider sandbox `--allow-egress` settings when using HTTP/SSE MCP servers
+- **Credential Rotation**: Regularly rotate tokens and API keys referenced in configurations
+
+**Error Handling:**
+
+- Missing environment variables in `${VAR_NAME}` references result in clear error messages
+- Invalid transport configurations (e.g., missing required fields) are caught during validation
+- MCP server connectivity failures are logged with diagnostic information
+- Agent-specific configuration errors reference the relevant documentation
+
+For detailed agent-specific MCP configuration patterns and troubleshooting, see:
+
+- Claude Code: `specs/3rd-Party-Agents/Claude-Code.md`
+- Codex: `specs/3rd-Party-Agents/Codex.md`
+- Gemini CLI: `specs/3rd-Party-Agents/Gemini-CLI.md`
+- GitHub Copilot CLI: `specs/3rd-Party-Agents/GitHub-Copilot-CLI.md`
+
+7. **Monitoring and Completion**: Tracks agent execution and handles completion:
+   - Real-time event streaming for TUI integration
+   - OS notifications on completion when `--follow` is specified
+   - Automatic cleanup of workspaces and sandbox resources
+
+**Integration Points:**
+
+- **FS Snapshots**: Leverages the `ah-fs-snapshots-daemon` for sudo-less privileged operations
+- **REST Server**: Used for task execution with `--from-snapshot` for fast launches from cached snapshots
+- **TUI Agent Pane**: This command runs inside the right pane of multiplexer windows created by the TUI dashboard (usually wrapped in a `ah agent record` invocation)
+- **Time Travel**: Creates FsSnapshots at logical boundaries for later inspection and branching; `--from-snapshot` enables fast restoration for SessionBranching
+- **Multi-OS Fleets**: Supports execution on leader and follower machines in coordinated fleets
+
+**Error Handling:**
+
+- Validates that `--prompt` is provided when `--non-interactive` is specified
+- Validates snapshot existence when `--from-snapshot` is specified
+- Ensures provider and sandbox compatibility
+- Provides clear error messages for configuration conflicts
+- Graceful cleanup of workspaces and sandbox resources
+
+**Examples:**
+
+```bash
+# Start agent with custom prompt
+ah agent start --agent claude --prompt "Implement a REST API for user management"
+
+# Fast launch from cached snapshot (REST server workflow)
+ah agent start --from-snapshot repo@commit-abc123 --agent codex --non-interactive
+
+# Execute with specific agent and devcontainer sandbox
+ah agent start --agent claude --sandbox --sandbox-type devcontainer --prompt "Add authentication to the API"
+
+# Run in-place without isolation (policy-gated)
+ah agent start --working-copy in-place --sandbox disabled --agent openhands --prompt "Fix the bug in the login function"
+
+# Use LLM API proxy with automatic credential discovery
+ah agent start --agent codex --llm-api-proxy-url http://localhost:18081 --prompt "Implement a new feature"
+
+# Use LLM API proxy with explicit API key
+ah agent start --agent claude --llm-api-proxy-url http://localhost:18081 --llm-api-key sk-custom-key-123 --prompt "Review the code changes"
+```
+
+#### ah agent models
+
+```text
+ah agent models [--agent <TYPE>] [--output-format <text|json>] [--acp-agent-cmd <CMD>]
+
+DESCRIPTION
+  List models for an agent from the built-in agent catalog or, when available,
+  a short ACP probe. Defaults to `--agent claude`.
+
+OPTIONS
+  --agent <TYPE>              Agent software to list models for.
+  --output-format <text|json> Output format (default: text).
+  --acp-agent-cmd <CMD>       External ACP launch command used when `--agent acp`
+                              or when overriding the catalog ACP command.
+
+BEHAVIOR
+  For catalog-backed agents, the command prints deterministic model metadata
+  without requiring a live agent login. For Grok Build, `ah agent models
+  --agent grok` returns the catalog models `grok-build` (default) and
+  `grok-composer-2.5-fast`.
+
+  The listing is NOT authoritative for account entitlement. Determinism and
+  working without a live login are the point of the catalog, and the ACP probe
+  reports what the ACP adapter advertises — neither is a query against the
+  vendor backend for the credential in use. Consequently:
+
+    - A listed model may be unavailable to the account actually in use.
+    - An unlisted model may be perfectly valid and is NOT rejected: `--model`
+      is passed through to the agent verbatim, and the agent (or its vendor
+      backend) is the authority on whether it resolves.
+
+  Treat the output as a discovery aid, not an allow-list. To confirm what a
+  given credential can reach, consult the agent's own account-scoped model
+  listing.
+```
+
+#### ah agent workspace prepare
+
+> **Removed — use [`ah branch create`](#ah-branch).**
+
+`ah agent workspace prepare` has been superseded by the provider-agnostic
+[`ah branch create`](#ah-branch), which offers every capability the old command
+did (provider selection, working-copy mode, `--cwd`, `--task-id`, `--json`, and
+the `exec_path` + `cleanup_token` output contract). All former callers — task
+managers, and the daemon's `PrepareWorkspace` control-plane RPC — migrate to
+`ah branch create`.
+
+Migration mapping (the JSON output contract is unchanged except for an added
+`branch_id`, so scripts keep working after swapping the command name):
+
+| Old (`ah agent workspace prepare …`)                                               | New (`ah branch create …`)        |
+| ---------------------------------------------------------------------------------- | --------------------------------- |
+| `ah agent workspace prepare`                                                       | `ah branch create`                |
+| `--json`                                                                           | `--json`                          |
+| `--fs-snapshots <P>`                                                               | `--fs-snapshots <P>`              |
+| `--working-copy <M>`                                                               | `--working-copy <M>`              |
+| `--cwd <PATH>`                                                                     | `--cwd <PATH>`                    |
+| `--task-id <ID>`                                                                   | `--task-id <ID>`                  |
+| output `exec_path` / `working_copy` / `provider` / `cleanup_token` / `task_branch` | same fields, **plus** `branch_id` |
+
+Two behavioral upgrades come with the move: `ah branch create` records a durable
+resource-intent obligation **before** it allocates the workspace (so an
+interrupted prepare cannot leak — see
+[Task-Resource-Management.md](../Task-Resource-Management.md)), and it runs the
+`[branch]` pre/post-create lifecycle hooks (see
+[Configuration → `[branch]`](Configuration.md#branch-section)).
+
+See also: [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md) for
+provider directory layouts and cleanup-token semantics.
+
+#### ah agent instructions — Provisional
+
+```text
+ah agent instructions [OPTIONS] [SOURCE-FILE]
+
+DESCRIPTION
+  Process a dynamic agent instruction file into the final prompt text, expanding workflow commands (see Workflows.md) and consuming `@agents-setup` directives without printing them.
+
+OPTIONS
+  --output <FILE>                 Write processed prompt to FILE (default: stdout)
+  --json                          Emit JSON { prompt, diagnostics:[], env:{} }
+  --print-diagnostics <yes|no>    Also print diagnostics to stderr (default: yes)
+  --cwd <PATH>                    Resolve workflows relative to PATH (default: repo root)
+
+ARGUMENTS
+  SOURCE-FILE                     Dynamic instruction file path (default: .agents/dynamic-instructions.md)
+```
+
+Behavior:
+
+- Reads the `SOURCE-FILE`, expands lines beginning with `/` using the resolution rules in [Workflows.md](../Workflows.md).
+- During processing, `@agents-setup` lines set environment variables for the session but are not included in the output prompt text.
+- Search path for workflow commands prepends `.agents/workflows` (if present) to the system `PATH`, so any executable in `PATH` is valid; `.agents/workflows` has highest priority.
+- If no executable for `/name` is found, include fallback contents of `.agents/workflows/name.txt` when present.
+- Prints the final prompt to stdout by default or writes to `--output`.
+
+JSON output and exit codes:
+
+- `--json` emits `{ prompt: <string>, diagnostics: [<string>...], env: { KEY: VALUE } }`.
+- Non‑zero exit on I/O errors; workflow command failures are reported in diagnostics but do not abort unless the executable is missing and no `.txt` fallback exists.
+
+Notes:
+
+- Useful for manual testing and editor shebang usage. Example shebang: `#!/usr/bin/env ah agent instructions`.
+- Linking per‑agent instruction file paths is handled by `ah repo instructions link`.
+- Status: spec-only in the current CLI. Repo instruction creation/linking is also provisional until the `ah repo instructions` command group is implemented.
+
+#### ah agent starting-cloud-task — Provisional
+
+```text
+ah agent starting-cloud-task [OPTIONS]
+
+DESCRIPTION
+  Record a task description and optionally create a new branch. On an existing agent branch, append as a follow-up task; otherwise requires --branch-name to create a new agent branch. Used by cloud agents at task start.
+
+OPTIONS
+  --task-description <DESC>   Record the given task description
+  --branch-name <NAME>        Name to use for the task description file
+```
+
+Status: documented for cloud-agent bootstrap, but not implemented in the current CLI.
+
+#### ah agent network get-keys — Provisional
+
+```text
+ah agent network get-keys [OPTIONS]
+
+DESCRIPTION
+  Request session connectivity credentials.
+
+OPTIONS
+  --provider <netbird|tailscale|auto>   Connectivity provider
+  --tag <name>                          Tag for the connection
+```
+
+Status: documented for session connectivity diagnostics, but not implemented in the current CLI.
+
+#### ah agent relay tail — Provisional
+
+```text
+ah agent relay tail --session <ID> --host <NAME> [OPTIONS]
+
+DESCRIPTION
+  Relay utilities (fallback).
+
+OPTIONS
+  --session <ID>                 Session identifier (required)
+  --host <NAME>                  Host name (required)
+  --stream <stdout|stderr|status>
+                                 Stream to tail (default: stdout)
+```
+
+#### ah agent relay send — Provisional
+
+```text
+ah agent relay send --session <ID> --host <NAME> --control <JSON>
+
+DESCRIPTION
+  Send relay control payloads (fallback).
+```
+
+Status: relay tail/send are documented fallback diagnostics, but not implemented in the current CLI.
+
+#### ah agent fs status
+
+```text
+ah agent fs status [OPTIONS]
+
+DESCRIPTION
+  Run filesystem detection and report capabilities, provider selection, and mount point information for the current working directory or specified path.
+
+OPTIONS
+  --path <PATH>         Path to analyze (default: current working directory)
+  --json                Emit machine-readable JSON output
+  --verbose             Include detailed capability information
+  --detect-only         Only perform detection without provider selection
+
+ARGUMENTS
+  PATH                  Optional path to analyze filesystem capabilities
+```
+
+Behavior:
+
+- **Repository Selection**: Selects the working directory through the standard [Repository Selection](../CLI-Repository-Selection.md) logic.
+- **FS Snapshots Provider Selection**: Applies the standard [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm with the repository root to select a provider.
+- **Mount Point Info**: Displays mount point details, dataset names, and filesystem-specific metadata
+- **Provider Specific Details**: Each provider can contribute additional details to the output.
+- **JSON Output**: When --json is specified, provides structured output for programmatic use including provider scores and capability flags
+
+JSON output schema (example):
+
+```json
+{
+  "path": "/home/user/work/project",
+  "provider": "zfs",
+  "mount_point": "/pool/dataset",
+  "capabilities": {
+    "cow": true
+  }
+  "provider_data": {
+    "dataset": "pool/dataset"
+  }
+}
+```
+
+Implementation notes:
+
+- MUST call `ah_fs_snapshots::provider_for(path)` for provider detection and capability scoring.
+- Errors MUST be descriptive (e.g., invalid path, permission denied); `--json` mode emits `{ "error": "..." }` with non‑zero exit.
+
+Examples:
+
+```bash
+ah agent fs status --json
+ah agent fs status --path . --verbose
+```
+
+Exit codes:
+
+- 0 success; non‑zero on detection errors (invalid path, permissions) or internal errors.
+
+```
+ah agent fs init-session [OPTIONS]
+```
+
+The `init-session` command was present in earlier versions of the CLI, but it was removed.
+All remaining references to it in the code or elsewhere in this spec should be removed.
+
+#### ah agent followers accept-connections
+
+```text
+ah agent followers accept-connections --session <ID> [OPTIONS]
+
+DESCRIPTION
+  Initiate and wait for follower acknowledgements; prints per-host status.
+
+OPTIONS
+  --hosts <list>            List of hosts to handshake with
+  --timeout <sec>           Timeout in seconds
+```
+
+#### ah agent followers list
+
+```text
+ah agent followers list
+
+DESCRIPTION
+  List configured follower hosts and tags (diagnostics; same data as GET /api/v1/followers when in REST mode).
+```
+
+#### ah agent followers sync-fence
+
+```text
+ah agent followers sync-fence [OPTIONS]
+
+DESCRIPTION
+  Perform a synchronization fence ensuring followers match the leader snapshot before execution; emits per-host status.
+
+OPTIONS
+  --timeout <sec>             Timeout in seconds
+  --tag <k=v>                 Tag filter
+  --host <name>               Host filter
+  --all                       Apply to all followers
+```
+
+#### ah agent followers run
+
+```text
+ah agent followers run [OPTIONS] [--] <COMMAND> [ARGS...]
+
+DESCRIPTION
+  Run a command on selected followers (multi‑OS fleet execution).
+
+OPTIONS
+  --tag <k=v>                 Tag filter
+  --host <name>               Host filter
+  --all                       Apply to all followers
+
+ARGUMENTS
+  COMMAND                     Command to run on followers
+  ARGS                        Arguments for the command
+```
+
+Execution model:
+
+- These `ah agent` subcommands execute on the leader for the session and fan out to followers over SSH (via HTTP CONNECT, with optional client‑side relay in hybrid fleets). The REST service never connects to followers; it only receives events for observability.
+- For remote sessions, prefer: `ssh <leader> -- ah agent ...` so execution remains leader‑local.
+
+#### ah agent record
+
+```text
+ah agent record [OPTIONS] [--] <COMMAND> [ARGS...]
+ah agent record export <SESSION_ID> --include-snapshot <none|slim|full> --out <FILE> [--remote-server <URL>]
+ah agent record import <FILE.ahr> [--remote-server <URL>]
+
+DESCRIPTION
+  Record terminal output of any command with byte-perfect fidelity. Captures PTY output, resize events, and timing for replay/analysis. Provides real-time snapshot detection for UI interaction. Used internally by `ah agent start` for session recording.
+
+OPTIONS
+  -o, --out-file <FILE>      Output .ahr file path (no file created if omitted)
+  --rows <N>                 Terminal rows (attempts to resize; default: current size)
+  --cols <N>                 Terminal columns (attempts to resize; default: current size)
+  --brotli-q <0-11>          Brotli compression quality (default: 4)
+  --gutter <left|right|none> Position of snapshot indicator gutter (default: left)
+  --headless                 Run without live viewer UI
+  --env <KEY=VALUE>          Environment variable to set (repeatable)
+  --task-manager-socket <PATH> Path to task manager socket for event streaming/coordination
+
+ARGUMENTS
+  COMMAND                    Command to execute and record
+  ARGS                       Arguments for the command
+```
+
+`record export` and `record import` are compatibility subcommands recognized
+before launching the historical `record <COMMAND>` path. A command literally
+named `export` or `import` should be invoked through a wrapper or absolute path
+to avoid that reserved-word dispatch.
+
+Snapshot-carrying export modes:
+
+- `--include-snapshot=none` preserves the default non-snapshot export behavior.
+- `--include-snapshot=slim` writes AgentHarborFS `SNAPSHOT_MANIFEST`,
+  `SNAPSHOT_BLOB`, and `SNAPSHOT_INDEX` AHR records for the selected/latest
+  session AgentHarborFS branch or snapshot. Slim mode carries only VCS-tracked dirty
+  or modified blobs after `.gitignore` and generated/cache exclusions
+  (`target/`, `node_modules/`, `.cache/`, `__pycache__/`, etc.). The manifest
+  still exposes omitted paths; reads of omitted blobs after import report a
+  fetch-needed/offline error if the source host is unavailable.
+- `--include-snapshot=full` writes the same manifest/blob/index record types,
+  but carries every file and symlink blob referenced by the manifest, including
+  generated or default-excluded paths such as `target/` and `node_modules/`.
+  Full exports are self-contained for offline import and write blob records
+  incrementally as they are fetched so the exporter does not collect the entire
+  workspace payload in memory before writing.
+
+`record import` uploads an AHR to the local/remote daemon and returns the
+read-only AgentHarborFS import mount path. Snapshot-carrying imports consult the
+embedded `SNAPSHOT_INDEX` to load carried blobs by hash and expose index
+evidence through imported branch status.
+
+BEHAVIOR:
+
+- **Terminal Resizing**: When `--rows` and `--cols` are specified, attempts to resize the current terminal window using xterm-compatible Window Ops escape sequences. This works on most modern terminals but may be disabled in some configurations or unsupported on certain terminal multiplexers.
+- **Output File**: When `--out-file` is not specified, no recording file is created. The command still runs and displays output normally, but no .ahr file is saved.
+- **IPC Integration**: Always starts an IPC server for external snapshot notifications from filesystem snapshot commands, enabling real-time UI interaction and task creation from snapshots even when no output file is saved.
+- **Task Manager Socket**: When `--task-manager-socket` is specified, the recorder connects to this socket to stream events back to the task manager for real-time UI updates and coordination. The socket path follows OS-specific conventions:
+  - Linux: `$XDG_RUNTIME_DIR/ah/task-manager.sock` (or `/tmp/ah/task-manager.sock` if `XDG_RUNTIME_DIR` is not set)
+  - macOS: `$TMPDIR/ah/task-manager.sock` (or `/tmp/ah/task-manager.sock` if `TMPDIR` is not set)
+  - Other Unix systems: `/tmp/ah/task-manager.sock`
+- **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
+
+#### ah show-sandbox-execution
+
+```text
+ah show-sandbox-execution <COMMAND> [--id <EXECUTION_ID>] [--session <SESSION_ID|AHR>]
+                          [--session-socket <PATH>] [--follow]
+
+DESCRIPTION
+ Attach to a running recorder session socket and stream output (PTY + piped stdout/stderr) for a single execution. Replays backlog first, then follows live output. Keystrokes are forwarded back to the underlying PTY so you can answer prompts (e.g., sudo). Intended for IDE/TUI follower panes and ACP `terminal/create` follower flows.
+
+OPTIONS
+
+- `--id <EXECUTION_ID>`: Optional execution identifier for telemetry and downstream correlation.
+- `--session <SESSION_ID|AHR>`: Optional session identifier (or .ahr path when replaying offline) for telemetry/UX hints.
+- `--session-socket <PATH>`: Path to the Unix domain session socket exposed by `ah agent record --passthrough --session-socket ...`. When omitted, falls back to `AH_CMDTRACE_SESSION_SOCKET` (required for live attach).
+
+ARGUMENTS
+
+- `COMMAND`: Original command string being followed (display only; does not spawn a new process).
+```
+
+NOTES
+
+- The tool expects an already running recorder session socket; it does not start or manage the recorded command. Use `ah agent record --passthrough --session-socket …` or the ACP gateway’s standard `terminal/create` follower request (which carries the socket path) to obtain it.
+- The follower prints terminal output verbatim (UTF-8) and ignores resize hints unless a session socket provides them. If the socket closes, the follower exits after flushing any remaining backlog.
+
+#### ah agent follow-cloud-task
+
+```text
+ah agent follow-cloud-task [OPTIONS] <TASK_ID>
+
+DESCRIPTION
+  Monitor cloud agent execution by translating live browser output to terminal display. Enables TUI monitoring of cloud agents.
+
+OPTIONS
+  --browser-profile <NAME>    Browser profile for monitoring
+  --refresh-interval <SEC>    Output refresh interval (default: 5)
+  --output-format <text|json> Output format for monitoring data
+
+ARGUMENTS
+  TASK_ID                     Cloud task ID to monitor
+```
+
+#### ah agent follow-remote-task — Provisional
+
+```text
+ah agent follow-remote-task [OPTIONS] <TASK_ID>
+
+DESCRIPTION
+  Monitor remote task execution by connecting to server SSE events and translating them into terminal output.
+
+OPTIONS
+  --remote-server <NAME|URL>   Remote server to connect to (uses configured server if not specified)
+  --output-format <text|json>  Output format for monitoring data (default: text)
+  --retry-interval <SEC>       Interval between reconnection attempts (default: 5)
+
+ARGUMENTS
+  TASK_ID                      Remote task ID to monitor
+```
+
+Status: spec-only in the current CLI. Use REST-backed task/session monitoring commands or `ah agent follow-cloud-task` for the implemented cloud-browser monitor.
+
+#### ah agent ask-expert
+
+```text
+ah agent ask-expert [OPTIONS]
+
+DESCRIPTION
+  Submit a research brief via stdin to an AI chat service and return expert
+  feedback on stdout. Used by the research agent in Long-Horizon Task Execution
+  workflows when the implementation agent is stuck and needs external help.
+
+  The command reads the research brief from stdin, submits it to the specified
+  AI service using browser automation, and outputs the response to stdout. This
+  enables pipeline integration with other tools.
+
+  Supported chat services:
+  - chatgpt: OpenAI ChatGPT (default)
+  - claude: Anthropic Claude
+  - gemini: Google Gemini
+  - grok: X.AI Grok
+
+OPTIONS
+  --service <SERVICE>         Chat service to query (chatgpt, claude, gemini, grok)
+                              Overrides AGENT_RESEARCH_SERVICE env var and config file.
+                              Default: chatgpt
+  --browser-profile <NAME>    Browser profile for authentication
+                              Overrides AGENT_RESEARCH_PROFILE/AGENT_BROWSER_PROFILE
+                              env vars and config file.
+  --timeout <SECONDS>         Response timeout in seconds
+                              Overrides AGENT_RESEARCH_TIMEOUT env var and config file.
+                              Default: 300
+  --stream                    Stream response tokens as they arrive to stderr
+                              while still outputting complete response to stdout.
+                              Overrides AGENT_RESEARCH_STREAM env var and config file.
+  --deep-research             Enable deep research mode. The chat service performs
+                              more thorough research with multi-step web searches
+                              before responding. Supported by ChatGPT and Gemini.
+                              Note: Takes significantly longer than normal queries.
+                              Overrides AGENT_RESEARCH_DEEP_RESEARCH env var
+                              and config file.
+
+ARGUMENTS
+  None. Research brief is read from stdin.
+
+EXAMPLES
+  # Submit research brief and capture response
+  echo "How do I implement OAuth2 PKCE flow in Rust?" | ah agent ask-expert --service chatgpt > response.txt
+
+  # Use with specific browser profile
+  cat research-brief.md | ah agent ask-expert --browser-profile research-agent --service gemini
+
+  # Stream progress to stderr while capturing full response
+  ah agent ask-expert --service claude --stream < brief.txt > answer.md
+
+  # Use deep research mode for thorough multi-step web research
+  echo "What are the latest AI developments?" | ah agent ask-expert --service chatgpt --deep-research
+
+  # Use environment variables for defaults
+  export AGENT_RESEARCH_SERVICE=claude
+  export AGENT_RESEARCH_STREAM=true
+  echo "..." | ah agent ask-expert
+
+CONFIGURATION
+  Default values can be configured in ah.toml or ~/.config/agent-harbor/config.toml:
+
+  [research]
+  service = "chatgpt"
+  browser-profile = "research-agent"
+  timeout = 300
+  stream = false
+  deep-research = false
+
+  Configuration precedence (highest to lowest):
+  1. CLI arguments
+  2. Environment variables
+  3. Configuration file
+  4. Built-in defaults
+
+ENVIRONMENT VARIABLES
+  AGENT_RESEARCH_SERVICE            Default chat service (chatgpt, claude, gemini, grok)
+  AGENT_RESEARCH_PROFILE            Browser profile name for authentication
+  AGENT_BROWSER_PROFILE             Fallback browser profile if AGENT_RESEARCH_PROFILE
+                                    is not set
+  AGENT_RESEARCH_TIMEOUT            Request timeout in seconds
+  AGENT_RESEARCH_STREAM             Enable streaming output ("true" or "false")
+  AGENT_RESEARCH_DEEP_RESEARCH      Enable deep research mode ("true" or "false")
+
+NOTES
+  - Uses browser automation with an agent-owned browser profile (see browser
+    profiles). On Linux, authentication errors can trigger one managed
+    interactive-login reacquisition pass before the request fails. On macOS M8,
+    the same recovery path now includes browser survey + best-effort session
+    import, but not yet interactive login surfacing.
+  - Browser automation always uses the Electron automation browser for request
+    execution. Deprecated browser-executable CLI/config/env overrides are
+    ignored.
+  - Input is read from stdin until EOF
+  - Output is written to stdout (use --stream to show progress on stderr)
+  - Exit code 0 on success, non-zero on failure
+  - Designed for programmatic integration with research workflows
+  - Deep research mode is only supported by ChatGPT and Gemini
+```
+
+#### ah agent branch
+
+> **`ah branch` vs `ah agent branch`.** [`ah branch`](#ah-branch) is the
+> provider-agnostic, script-first surface for provisioning and managing branches
+> across **any** snapshot provider (and, with `--remote-server`, on a server) —
+> prefer it for task-manager/automation use and for non-AgentHarborFS providers.
+> `ah agent branch` is the interactive, **AgentHarborFS-specific** convenience that
+> _enters_ a branch shell by default and is tuned for hands-on local use. Both
+> create branches through the same resource-intent ledger, both honor the
+> `[branch]` lifecycle hooks, and both stack with `ah agent sandbox`.
+
+```text
+ah agent branch [SUBCOMMAND] [OPTIONS]
+
+DESCRIPTION
+  Interactive branch management for AgentHarborFS filesystem branches. Creates,
+  enters, lists, and deletes branches. When invoked without a subcommand,
+  opens an interactive fuzzy selector to choose and enter an existing branch.
+
+  Branches provide isolated filesystem views (copy-on-write overlays) for
+  agent coding sessions. They are stackable with `ah agent sandbox` — enter
+  a branch first, then launch a sandbox inside the branch shell for full
+  process + filesystem isolation.
+
+SUBCOMMANDS
+  create    Create a new branch and optionally enter it
+  enter     Enter an existing branch (fuzzy select if no ID given)
+  list      List active branches
+  delete    Delete a branch and reclaim its storage
+
+GLOBAL OPTIONS
+  --mount <PATH>     AgentHarborFS mount point (default: $XDG_RUNTIME_DIR/agentharborfs)
+```
+
+##### ah agent branch create
+
+```text
+ah agent branch create [SNAPSHOT_ID] [OPTIONS]
+
+DESCRIPTION
+  Create a new AgentHarborFS branch, optionally from a specific snapshot. If no
+  snapshot ID is given, the most recent snapshot is used. By default, enters
+  the branch by spawning the user's $SHELL.
+
+OPTIONS
+  --name <NAME>              Human-readable name for the branch
+  --command <CMD...>         Command to run inside the branch (default: $SHELL)
+  --fs-snapshots <TYPE>      Filesystem snapshot provider override (for --dry-run)
+  --dry-run                  Report what kind of snapshot would be created without
+                             actually creating anything (provider, score, CoW support)
+  --no-enter                 Create the branch but don't enter it
+
+ARGUMENTS
+  SNAPSHOT_ID                Snapshot ID to branch from (default: most recent)
+```
+
+Examples:
+
+```bash
+# Create a branch from the latest snapshot and enter it
+ah agent branch create --name my-feature
+
+# Dry-run: see which provider would be used
+ah agent branch create --dry-run
+
+# Create a branch without entering it
+ah agent branch create --no-enter --name experiment
+```
+
+Exit codes:
+
+- 0 success (or dry-run report); non-zero on creation errors or missing snapshots.
+
+##### ah agent branch enter
+
+```text
+ah agent branch enter [BRANCH] [--] [COMMAND...]
+
+DESCRIPTION
+  Enter an existing AgentHarborFS branch. If no branch ID or name is given, opens
+  an interactive fuzzy selector. Spawns $SHELL by default, or the specified
+  command. Sets the AH_BRANCH_ID environment variable in the spawned process
+  for integration with `ah agent sandbox`.
+
+ARGUMENTS
+  BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
+  COMMAND                    Command to run (default: $SHELL)
+```
+
+Examples:
+
+```bash
+# Interactive fuzzy-select a branch
+ah agent branch enter
+
+# Enter a specific branch by ID
+ah agent branch enter 0000000000000042
+
+# Enter a branch and run a specific command
+ah agent branch enter my-feature -- bash -c "make test"
+```
+
+Exit codes:
+
+- 0 success; non-zero on branch lookup failure or command exit code propagation.
+
+##### ah agent branch list
+
+```text
+ah agent branch list [OPTIONS]
+
+DESCRIPTION
+  List all active AgentHarborFS branches.
+
+OPTIONS
+  --json                     Emit machine-readable JSON output
+```
+
+Examples:
+
+```bash
+ah agent branch list
+ah agent branch list --json
+```
+
+Exit codes:
+
+- 0 success; non-zero on communication errors with the AgentHarborFS daemon.
+
+##### ah agent branch delete
+
+```text
+ah agent branch delete [BRANCH] [OPTIONS]
+
+DESCRIPTION
+  Delete an AgentHarborFS branch and reclaim its storage. If no branch ID or name
+  is given, opens an interactive fuzzy selector. Prompts for confirmation
+  unless --yes is given.
+
+OPTIONS
+  -f, --force                Force deletion even if branch has bound processes
+  -y, --yes                  Skip confirmation prompt
+
+ARGUMENTS
+  BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
+```
+
+Examples:
+
+```bash
+# Interactive deletion with confirmation
+ah agent branch delete
+
+# Force-delete a specific branch
+ah agent branch delete my-feature --force --yes
+```
+
+Exit codes:
+
+- 0 success; non-zero on deletion errors.
+
+##### Stacking with ah agent sandbox
+
+Branches and sandboxes are designed to be stackable. The recommended workflow is:
+
+1. Enter a branch (provides filesystem isolation via CoW overlay):
+
+   ```bash
+   ah agent branch enter my-feature
+   ```
+
+2. Inside the branch shell, add process isolation:
+   ```bash
+   ah agent sandbox -- bash
+   ```
+
+The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
+
+- Filesystem (AgentHarborFS) snapshot/branch utilities:
+  - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.
+  - `ah agent fs snapshot [--recorder-socket <PATH>]` — Create a snapshot of the enclosing repository session.
+
+#### ah agent fs snapshot
+
+```text
+ah agent fs snapshot [OPTIONS]
+
+DESCRIPTION
+  Create a filesystem snapshot at the current state using the detected snapshot provider. During agent recording sessions, coordinates snapshot creation with the recorder via IPC.
+
+OPTIONS
+  --recorder-socket <PATH>    IPC socket path for recorder notification (optional)
+```
+
+Behavior:
+
+- **Repository Selection**: Uses standard [Repository Selection](../CLI-Repository-Selection.md) logic
+- **Provider Selection**: Applies [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm
+- **Snapshot Creation**: Creates filesystem snapshot using the selected provider
+- **Recorder Coordination**: When --recorder-socket is provided, notifies the recorder process via Unix domain socket (TCP on Windows) using length-prefixed SSZ protocol before creating the snapshot
+
+Implementation notes:
+
+- When --recorder-socket is specified, MUST notify the recorder via length-prefixed SSZ protocol over Unix domain socket (TCP on Windows) before creating the snapshot
+- Errors MUST be descriptive and include provider-specific error information
+
+Examples:
+
+```bash
+# Create a snapshot with default settings
+ah agent fs snapshot
+
+# Create snapshot for recorder coordination during agent recording
+ah agent fs snapshot --recorder-socket /tmp/recorder.sock
+```
+
+Exit codes:
+
+- 0 success; non‑zero on snapshot creation errors, provider selection failures, or IPC communication errors.
+  - `ah agent fs snapshots <SESSION_ID>` — List snapshots created in a particular agent coding session.
+  - `ah agent fs branch create <SNAPSHOT_ID> [--name <NAME>]` — Create a writable branch from a snapshot.
+  - `ah agent fs branch bind <BRANCH_ID>` — Bind the current (or specified) process to the branch view.
+  - `ah agent fs branch exec <BRANCH_ID> -- <COMMAND> [ARGS...]` — Bind then exec a command within the branch context.
+
+TODO: Use the consistent style used in the rest of the document when describing the commands above.
+
+
+
+---
+[← Back to CLI Overview](README.md)

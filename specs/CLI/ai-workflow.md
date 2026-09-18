@@ -1,0 +1,792 @@
+# AH CLI: AI Ask, Research, Spec, and Implementation Workflows
+
+[← Back to CLI Overview](README.md)
+
+---
+
+### 9a) AI Ask & Research (`ah bundle`, `ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
+
+Top-level commands for querying AI services and driving phase-oriented workflows from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented). See [Long-Horizon-Task-Execution.md SS Phase-Oriented CLI Commands](../Long-Horizon-Task-Execution.md#phase-oriented-cli-commands) for how these commands map to execution phases.
+
+**Uniform command shape.** The phase commands `ah research`, `ah spec`, and `ah plan`
+share one shape and one knob vocabulary: **`new`** creates the artifact (a rigid/quick
+pass), **`refine`** drives an existing artifact to its convergence gate (a first-class
+agentic campaign), and `consolidate` / `status` support them. All expose the same knobs —
+`--loop {rigid|smart|agentic|program}`, `--until-converged` (default) / `--rounds N`,
+`--auto-answer`, the `--deep-research|--deep-think|--instant` modality, reviewers/facets,
+and the standard workspace-isolation flags. The **only** legitimate difference between them
+is the artifact and its convergence criterion: features → completeness, spec → soundness,
+plan → milestone-graph coherence, and (for `ah implement`) code → milestone completion.
+`ah task`/`ah implement` share the same `--loop` spectrum and `--auto-answer` boundary.
+
+#### ah bundle
+
+```text
+ah bundle [OPTIONS] <NAME>
+ah bundle --list
+
+SYNOPSIS
+  ah bundle commercial-model
+  ah bundle commercial-model --out-dir .cache/bundles/
+  ah bundle webui --stdout | ah ask "Review this"
+  ah bundle --list
+
+DESCRIPTION
+  Produce a named context bundle: pack the files declared in the
+  [bundles.<name>] config (its `primer` then its `include` set) into a single
+  review/context artifact. Bundles are the first-class, config-driven successor
+  to the ad-hoc `repomix-*` Justfile targets, and are consumed by
+  `ah ask --attach-bundle`, `ah research --attach-bundle`, and `ah spec refine`
+  (one bundle per subsystem). The packer backend (repomix or equivalent) is an
+  implementation detail; the named bundle is the contract.
+
+ARGUMENTS
+  NAME                  Bundle name defined under [bundles.<name>] in config
+
+OPTIONS
+  --list                List configured bundles (name, include globs, size) and exit
+  --out <FILE>          Write the packed bundle to FILE
+  --out-dir <DIR>       Write to DIR/<name>.<ext> (default: repo bundle cache dir)
+  --stdout              Emit the packed bundle to stdout instead of a file
+  --format <FMT>        Output style: markdown (default) | xml (overrides config)
+  --max-tokens <N>      Single-submission budget (overrides config); warn + split above
+
+CONFIGURATION
+  [bundles.commercial-model]
+  include    = ["specs/Billing*.md", "crates/ah-billing/**"]
+  primer     = ["specs/Glossary.md", "specs/Architecture-Map.md"]
+  max-tokens = 120000
+```
+
+```bash
+# Pack a named bundle into the cache dir
+ah bundle commercial-model
+
+# Attach a bundle to a question (equivalent to piping ah bundle --stdout)
+ah ask --attach-bundle commercial-model "Review the seat-charge model for contradictions"
+
+# List available bundles
+ah bundle --list
+```
+
+#### ah ask
+
+```text
+ah ask [OPTIONS] [QUESTION]
+
+SYNOPSIS
+  ah ask "What is Rust?"
+  ah ask --service claude "Explain monads"
+  ah ask --all "Compare Rust and Go"
+  ah ask --prompt-file question.md
+  cat brief.md | ah ask
+
+DESCRIPTION
+  Ask AI a question and get a quick answer. Queries browser-automated chat
+  services (ChatGPT, Claude, Gemini, Grok) or local agent CLIs. Supports
+  multi-provider fan-out, thinking level control, and JSON output.
+
+  Question input (precedence order, first match wins):
+    1. Positional argument: ah ask "What is Rust?"
+    2. --prompt-file <FILE>: for longer prepared questions
+    3. Stdin (piped): auto-detected when stdin is not a TTY
+
+  Default selection: picks the first service in the configured preference
+  list that has an authenticated browser profile.
+
+  `ah ask` can also trigger the managed login-acquisition workflow.
+  `--allow-login` permits selecting a browser-backed service even when its
+  profile is not already authenticated. On Linux, if a selected browser service
+  fails with an authentication error during the query, AH runs one re-auth
+  pass: verify current status, survey installed browsers, attempt a best-effort
+  session import into the managed profile, and if that fails closed, surface
+  interactive login either on the local desktop or through WebUI
+  `/remote-view`, then retry the query once. On macOS M8, the same flow now
+  covers status, survey, and best-effort import, but interactive login
+  surfacing still waits for M9.
+
+ARGUMENTS
+  QUESTION              The question to ask (optional if using --prompt-file or stdin)
+
+OPTIONS
+  --service <SERVICE>        Use specific service (chatgpt, claude, gemini, grok)
+  --all                      Fan out to ALL online chat services with profiles
+  --with-agents              Also query local agents with active credentials
+  --only-agents              Only query local agents (no browser services)
+  --include <SERVICES>       Restrict to named services/agents (comma-separated)
+  --exclude <SERVICES>       Skip named services/agents (comma-separated)
+  --allow-login              Allow selecting services without authenticated
+                             profiles; on Linux this may surface the managed
+                             interactive-login flow, and on macOS M8 it enables
+                             survey + best-effort import before failing closed
+  --model <MODEL>            Request specific model (service-dependent)
+  --attach-bundle <NAMES>    Attach one or more named context bundles (see
+                             `ah bundle` and Configuration.md `[bundles.*]`) as
+                             question context. Comma-separated; repeatable.
+  --browser-profile <NAME>   Browser profile for auth
+  --timeout <SECONDS>        Per-service timeout (default: 120)
+  --stream                   Enable streaming output
+  --no-stream                Disable streaming output
+  --json                     JSON output mode
+
+  Research mode:
+  --deep-research            Deep research mode (formerly `ah research` behavior).
+                             Enables deep_research, longer timeout (600s), auto-selects
+                             services that support deep research, and supports batch
+                             file output. Adds all output flags from the old ah research
+                             command: -o, --output-dir, --topic, --filename-template.
+
+  Thinking level flags (mutually exclusive):
+  --instant                  Fast response, no extended thinking (default)
+  --think                    Enable thinking / reasoning mode
+  --xthink                   Extra thinking: higher reasoning budget
+  --deep-think               Maximum reasoning depth
+
+CONFIGURATION
+  [ask]
+  service-preference = ["chatgpt", "claude", "gemini", "grok"]
+  agent-preference = ["claude", "codex", "grok", "copilot", "cursor", "gemini", "amp"]
+  timeout = 120
+  stream = true
+  thinking-level = "instant"
+  allow-login = false
+```
+
+```bash
+# Quick question
+ah ask "What is Rust?"
+
+# Use Claude with thinking
+ah ask --service claude --think "Prove sqrt(2) is irrational"
+
+# Fan out to all services, JSON output
+ah ask --all --json "What is the meaning of life?"
+
+# Pipe from file
+cat brief.md | ah ask --service chatgpt
+
+# Deep research (replaces old ah research behavior)
+ah ask --deep-research "Latest advances in quantum error correction"
+
+# Deep research with batch output
+ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
+```
+
+#### ah research (feature-discovery lifecycle)
+
+`ah research` mirrors `ah spec`: **discovery** is a rigid fan-out, **completeness
+refinement** is a first-class agentic campaign. Completeness is the research
+analogue of soundness, so refinement follows the same doctrine — see
+[Spec-Writing.md §Specification Refinement Methodology](../Spec-Writing.md#specification-refinement-methodology)
+and [Long-Horizon-Task-Execution.md Phase 3](../Long-Horizon-Task-Execution.md#phase-3-coherence--completeness-refinement).
+It reuses the `ah implement --loop` runtime, named [bundles](README.md#ah-bundle),
+and the standard workspace isolation modes (isolation-agnostic — worktree
+optional).
+
+```text
+ah research new [OPTIONS] <DESCRIPTION>        # rigid — broad multi-facet fan-out
+ah research refine [OPTIONS] [<facet-glob>]    # agentic (default) — to the convergence gate
+ah research consolidate [OPTIONS] [<glob>]     # smart — dedup/merge/split, resolve contradictions
+ah research status                             # render the coverage ledger
+
+SYNOPSIS
+  ah research "Build me a clone of product P"        # shortcut for `ah research new`
+  ah research refine --facets market,technical,competitive,user
+  ah research status
+
+DESCRIPTION
+  new          Broad feature discovery (rigid): fan research queries across
+               facets and services into a feature catalog of small org-mode
+               files (ah-lib/specs/Feature-Catalog.md format) + Feature-Index.org.
+               EVERY provider's answer is consolidated into the catalog, not
+               just the first: the union of the features found, each carrying
+               `:reported_by:`. Cross-provider contradictions and any provider
+               that failed are recorded in Feature-Index.org's "Discovery
+               Sweep" section, so a three-of-four sweep says which one is
+               missing. Defaults to deep-research modality. (Old deep-research
+               behavior moved to `ah ask --deep-research`.)
+  refine       Drive the catalog to the convergence gate (completeness is the
+               research convergence criterion; agentic by default): bundle ->
+               >=2 independent isolated facet angles -> completeness critic ->
+               apply -> consolidate -> gate. Resumable via a durable coverage
+               ledger. Each angle runs in a chosen modality
+               (deep-research | deep-think | plain ask).
+  consolidate  Dedup/merge/split features and resolve contradictions only.
+  status       Render coverage signals from the ledger.
+
+ARGUMENTS
+  DESCRIPTION           Project description (new)
+  facet-glob            Select facet angles by name (refine/consolidate)
+
+OPTIONS (new)
+  --output-dir <DIR>    Feature catalog dir (default: specs/<Project>/features/)
+  --service <SERVICE>   Use specific service for research queries
+  --all                 Fan out to all online services (default)
+  --include <SERVICES>  Restrict to named services (comma-separated)
+  --exclude <SERVICES>  Skip named services (comma-separated)
+  --deep-research       Deep-research modality (default for new)
+
+OPTIONS (refine / consolidate)
+  --facets <SPEC>       Independent angles (market,technical,competitive,user
+                        and/or personas). Default >=2 distinct; a single-facet
+                        completeness claim is refused (correlated blind spots).
+  --with-agents / --only-agents  Add / route to local agents (fed the same
+                        prompt, told to use web research) as angles
+  --deep-research | --deep-think | --instant  Query modality per angle
+                        (default: deep-think — it matches the proven manual review flow, and
+                        deep research is much slower). Orthogonal to angle identity.
+  --attach-bundle <NAMES>   Attach named context bundles as query context
+  --loop <MODE>         agentic (default) | rigid (weaker deterministic fallback)
+  --until-converged     Run to the convergence (completeness) gate (default)
+  --rounds <N>          Cap the number of rounds instead
+  --sandbox / --working-copy  Standard workspace isolation (see `ah implement`)
+  --delivery <commit|no-commit|branch|pr>  Per-round checkpoint policy; the
+                        campaign vocabulary, identical to `ah spec refine`'s
+  --delivery-branch-suffix <SUFFIX>  Disambiguate concurrent branch campaigns
+
+SHARED
+  --task-executor <ENGINE>  native | agent-harbor (ah) | manager-harness (mh).
+                        Default: agent-harbor (so --auto-answer defaults to `all`).
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically.
+
+OUTPUT FILES
+  specs/<Project>/features/*.org       Individual feature files
+  specs/<Project>/Feature-Index.org    Dependency graph summary +
+                                              discovery-sweep record (which
+                                              providers answered, which did
+                                              not and why, what they disputed)
+  .feature-discovery/<project>.milestones.org Durable coverage ledger, milestone-file format (refine)
+
+CONFIGURATION
+  [research]
+  service-preference = ["chatgpt", "gemini", "claude", "grok"]
+  timeout = 600
+  output-dir = "specs/"
+```
+
+```bash
+# Discover features for a project idea (shortcut for `ah research new`)
+ah research "Build me a clone of product P with features X, Y, Z"
+
+# Drive the catalog to completeness with independent facet angles
+ah research refine --facets market,technical,competitive,user
+
+# Inspect coverage signals
+ah research status
+
+# For deep research (old ah research behavior), use:
+ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
+```
+
+#### ah spec (specification lifecycle)
+
+`ah spec` is a lifecycle command: **generation** is a rigid pipeline, **refinement**
+is a first-class agentic campaign. See [Spec-Writing.md](../Spec-Writing.md#ah-spec--command-architecture)
+for the authoritative architecture, methodology, and convergence gate.
+
+```text
+ah spec new [OPTIONS] [DESCRIPTION]        # rigid — generate a document suite
+ah spec refine [OPTIONS] [<bundle-glob>]   # agentic (default) — review to convergence
+ah spec consolidate [OPTIONS] [<bundle-glob>]  # smart — redundancy/contradiction pass
+ah spec status [<bundle-glob>]             # render the refinement ledger
+
+SYNOPSIS
+  ah spec "Build me a clone of product P"          # shortcut for `ah spec new`
+  ah spec new --deep "New billing module"          # deep gen hands off to refine
+  ah spec refine commercial-model --reviewers chatgpt,gemini
+  ah spec status
+
+DESCRIPTION
+  new         Generate a complete specification suite (rigid pipeline). --quick
+              (1 iteration, minimal) | --deep (generate, then hand off to refine
+              instead of a single coherence pass). Uses an `ah research` feature
+              catalog as input if available.
+  refine      Run the external-design-review refinement loop to convergence over
+              one or more subsystem bundles: bundle -> >=2 independent isolated
+              reviewers -> un-primed triage -> design-as-planned apply ->
+              consolidate -> gate. Agentic by default, reusing the
+              `ah implement --loop agentic` runtime; resumable via a durable
+              per-subsystem ledger.
+  consolidate Removal/simplification/contradiction-resolution pass only.
+  status      Render per-subsystem convergence signals from the ledger.
+
+INTERNAL SUB-TOOLS (hidden from `--help`; not a stable surface)
+  The refinement loop body runs in ah-lib and calls back into `ah` for the three
+  steps that must have exactly one implementation. They are hidden because they
+  are the loop's seam, not an operator's vocabulary, and calling them by hand
+  writes campaign state directly:
+  bundle       Resolve and write the project's refinement bundles, so a campaign
+               started from the CLI and one resumed by a loop refine the same
+               units under the same names.
+  record-round Append one round to the durable ledger. The ONLY writer of that
+               format; it re-derives `:convergence_verdict:` from the gate, so
+               what a caller supplies is the round's SIGNALS, never its verdict.
+               Each property's meaning is normative in Spec-Writing.md
+               "The round record" — notably `:reviewers:`, which is the reviewers
+               whose verdicts the round could READ, clean or dirty alike, and
+               never the ones that merely agreed. Supplying false signals by hand
+               is the same as editing the ledger file by hand, which the format
+               has always permitted.
+  checkpoint   Commit one round's applied edits per `--delivery`, including the
+               `no-commit` sentinel.
+
+ARGUMENTS
+  DESCRIPTION                Project description (new; optional if --from-features given)
+  bundle-glob                Select subsystem bundles by name (refine/consolidate/status)
+
+OPTIONS (new)
+  --from-features <DIR>      Use existing feature catalog as input
+  --quick                    Quick mode: 1 iteration, minimal spec (default)
+  --deep                     Deep mode: generate then hand off to `ah spec refine`
+  --output-dir <DIR>         Output directory (default: specs/<Project>/)
+
+OPTIONS (refine / consolidate)
+  --reviewers <SPEC>         Reviewer set: models (chatgpt,gemini) and/or personas
+                             (chatgpt:security,chatgpt:sre). Default >=2 distinct;
+                             a single-reviewer convergence claim is refused.
+  --with-agents / --only-agents  Add / route to local agents (fed the same
+                             review prompt, told to use web research) as reviewers
+  --deep-research | --deep-think | --instant  Query modality per review
+                             (default: deep-think — it matches the proven manual review flow, and
+                             deep research is much slower). Orthogonal to reviewer identity.
+  --loop <MODE>              agentic (default, a supervising agent drives every step,
+                             and ends its own turn) | smart (the fixed round, with a
+                             mostly-stateless Manager deciding between rounds:
+                             continue, rotate lenses, force a consolidation pass, or
+                             stop) | rigid (the fixed round on a fixed cadence).
+                             In both fixed modes the stop is the mechanical
+                             convergence gate, re-read from the durable ledger after
+                             each round: a Manager `stop` ends the work and never
+                             certifies it.
+  --until-converged          Run to the convergence gate (default)
+  --rounds <N>               Cap the number of rounds instead
+  --sandbox / --working-copy Standard workspace isolation (see `ah implement`);
+                             the loop is isolation-agnostic (worktree optional)
+  --delivery <commit|no-commit|branch|pr>
+                             How each round's applied edits reach you (default:
+                             commit). `commit` commits the round on the current
+                             branch; `no-commit` leaves the edits uncommitted in
+                             the working copy for review and records the
+                             `(no-commit)` sentinel as the round's
+                             `:checkpoint_commit:`; `branch` commits each round
+                             on `spec-refine/<project>`; `pr` does `branch` and
+                             then prepares a pull request (best-effort `gh`,
+                             degrading to `branch` when `gh` is absent).
+                             Orthogonal to `--working-copy`, which governs where
+                             the campaign RUNS rather than how its edits arrive.
+  --delivery-branch-suffix <SUFFIX>
+                             Disambiguate concurrent `--delivery branch|pr`
+                             campaigns: the branch becomes
+                             `spec-refine/<project>-<suffix>`.
+
+OUTPUT FILES
+  specs/<Project>/*.md                 Generated / refined spec suite
+  specs/<Project>/Spec-Index.md        Index of all produced spec files
+  .spec-refinement/<project>.milestones.org   Durable refinement ledger, milestone-file format (refine)
+
+CONFIGURATION
+  [spec]
+  mode = "quick"
+  output-dir = "specs/"
+  # Subsystems are named bundles — see [bundles.*] and `ah bundle`.
+```
+
+> **This `--delivery` is not [`ah task`'s](#ah-task).**
+> The flag names collide; the vocabularies are disjoint and stay that way. A
+> refinement campaign's `--delivery` is a **per-round checkpoint policy inside a
+> campaign that is still running** — it answers "where do the edits round 3 just
+> applied end up?" A task's `--delivery` is a **hand-off policy for a finished
+> result** — it answers "how do I receive the work?" Neither value set means
+> anything in the other's position: a campaign cannot deliver round 3 as a
+> `patch` and then continue, and a task whose whole product is the deliverable
+> has nothing to leave `no-commit`. `branch` and `pr` appear in both and mean
+> what they say in each, which is why the collision is easy to miss and worth
+> stating. `ah plan refine` and `ah research refine` are refinement campaigns and
+> take the campaign vocabulary.
+
+```bash
+# Generate specs from scratch (shortcut for `ah spec new`)
+ah spec "Build me a clone of product P with features X, Y, Z"
+
+# Deep generation, which hands off to the refinement campaign
+ah spec new --deep "New billing and subscription module"
+
+# Refine one subsystem bundle to convergence with two independent reviewers
+ah spec refine commercial-model --reviewers chatgpt,gemini
+
+# Inspect convergence signals across subsystems
+ah spec status
+```
+
+#### ah plan (milestone plan lifecycle)
+
+`ah plan` follows the same lifecycle shape as `ah spec` and `ah research`:
+**generation** (`new`) is a rigid/quick pass, **refinement** (`refine`) is a first-class
+agentic campaign that drives an existing plan to its convergence gate. The plan's
+convergence criterion is milestone-graph coherence (dependencies sound, every deliverable
+covered by a verification, ordering respects priorities). `ah plan refine` reuses the
+`ah implement --loop agentic` runtime exactly as `ah spec refine` does.
+
+```text
+ah plan new [OPTIONS]                       # rigid/quick — generate a milestone plan
+ah plan refine [OPTIONS] [<milestone-glob>] # agentic (default) — drive to the coherence gate
+ah plan status                              # render the plan-refinement ledger
+
+SYNOPSIS
+  ah plan --from-spec specs/figma-clone/ --from-features specs/features/  # == plan new
+  ah plan new --milestones 5
+  ah plan refine --until-converged
+
+DESCRIPTION
+  new          Generate a .milestones.org file from feature catalogs and
+               specifications: an AI agent analyzes the feature graph,
+               determines implementation order from dependencies/priorities,
+               and produces a structured milestone plan.
+  refine       Review an existing plan against its specs/features and drive it
+               to the coherence gate (agentic by default): re-review for gaps,
+               apply fixes, consolidate, gate. Resumable via a durable ledger.
+  status       Render coherence signals from the ledger.
+
+OPTIONS (new)
+  --from-spec <DIR>          Directory containing spec files
+  --from-features <DIR>      Directory containing feature catalog files
+  --milestones <N>           Target milestone count (default: auto)
+  --output <FILE>            Output file (default: plan.milestones.org)
+
+OPTIONS (refine)
+  --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
+  --until-converged          Run to the coherence gate (default)
+  --rounds <N>               Cap the number of rounds instead
+  --sandbox / --working-copy Standard workspace isolation (see `ah implement`)
+  --delivery <commit|no-commit|branch|pr>
+                             Per-round checkpoint policy; the campaign
+                             vocabulary, identical to `ah spec refine`'s
+  --delivery-branch-suffix <SUFFIX>
+                             Disambiguate concurrent branch campaigns
+
+  # `--iterations {1|auto|N}` is a backward-compatible shorthand spanning new+refine:
+  #   1    == `new` only, no refine pass         (equivalent to `--loop rigid`, draft-only)
+  #   auto == generate then refine to the gate   (equivalent to `--loop agentic --until-converged`)
+  #   N    == generate then N refine rounds       (equivalent to `--rounds N`)
+
+SHARED
+  --task-executor <ENGINE>   native | agent-harbor (ah) | manager-harness (mh).
+                             Default: agent-harbor (so --auto-answer defaults to `all`).
+  --auto-answer <CATEGORIES> Categories AH may answer automatically (all modes; see note).
+
+OUTPUT FILES
+  plan.milestones.org        Milestone plan with deliverables and verification
+
+CONFIGURATION
+  [plan]
+  default-milestones = 5
+```
+
+```bash
+# Generate a plan from specs and features (bare `ah plan` == `ah plan new`)
+ah plan --from-spec specs/figma-clone/ \
+       --from-features specs/figma-clone/features/
+
+# Generate with a specific milestone count
+ah plan new --from-spec specs/my-project/ --milestones 8
+
+# Drive an existing plan to its coherence gate
+ah plan refine --until-converged
+```
+
+Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`)
+and therefore defaults `--auto-answer` to `all`. The consent boundary applies to **all**
+modes, including the one-shot `ah plan new`: if generation raises a blocking question, the
+Manager's context is assembled on demand at that point and the boundary is applied. See the
+`ah task` notes above, [Configuration.md](../Configuration.md#manager-section), and
+[Agent-Question-Automation.md](../Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+
+> Implementation note: the `ah plan` clap surface currently exposes the single-command form;
+> the `new`/`refine` split above is the target shape shared with `ah spec`/`ah research`.
+
+#### ah implement (milestone execution)
+
+```text
+ah implement [OPTIONS] [FILE] [MILESTONE_RANGE] [GUIDANCE]
+
+SYNOPSIS
+  ah implement
+  ah implement M3
+  ah implement M3-M5
+  ah implement --dry-run
+  ah implement <file>                       # plan file as first positional
+  ah implement <file> M3                     # file + single milestone
+  ah implement <file> M3 "<guidance>"        # file + milestone + sub-agent brief
+  ah implement --loop=agentic <file>         # agentic campaign over <file>
+
+DESCRIPTION
+  Run the standard implementation loop for a milestones plan. Orchestrates:
+  implementation -> review -> supervisor loop. Supports implementing the
+  full plan or specific milestones.
+
+  Review happens at two places, and they are different things. WITHIN an
+  iteration, independent reviewer SESSIONS read the working tree through
+  distinct lenses and each writes its own findings file for the supervisor.
+  AT the milestone boundary, the loop shells out to
+  `ah review milestone <ID> <FILE>`, which runs the integrity + completion gate
+  and closes the milestone only if every gate passes. All four `--loop` modes
+  use that one boundary command; a refusal sends the loop back to the
+  implementer and never flips `:status:`.
+
+  The plan path may be an inline `.milestones.org` file, an indexed milestone
+  wiki root, or a split-only milestone directory. For wiki inputs,
+  `ah implement` extracts the ordered execution list from the authoritative
+  `* Milestones` stubs, `* Milestone Index` table, or per-page
+  `:milestone_order:` metadata defined in `ah-lib/specs/Milestones-Files.md`,
+  then proceeds through that normalized list as if it had come from a single
+  inline file.
+
+  Every `--loop` mode runs on the Generalized Workflow Engine: `ah implement`
+  normalizes its flags and hands the campaign to `ah exec implement`, whose
+  router picks the loop script for the mode (`ah-lib/loops/{rigid,smart,
+  agentic,program}/implement.ts`). The loop body — which phases run, in what
+  order, from which prompt template — is therefore an ah-lib asset an operator
+  can override with `--ah-lib` / `--ah-lib-overlay` rather than a compiled-in
+  pipeline. Milestone selection (`M3`, `M3-M5`, bare) is resolved there too, by
+  the workflow SDK, so the selector has exactly one implementation.
+
+  Two argument combinations keep the older native `packages/loop-driver` path,
+  because each names behaviour the engine has no equivalent for:
+  `--milestone-strategy backlog` (Axis B's curated-backlog sub-agent loop,
+  including `auto` resolving to it from a `:complexity: large` milestone), and
+  `--mode transparent`, whose contract is to copy that driver's source into a
+  per-task workspace so it can be edited for the run. `--loop agentic` is never
+  affected by either: it launches a supervising agent and never used the loop
+  driver.
+
+ARGUMENTS
+  FILE                  Optional milestone file (or wiki root / split dir) as
+                        the FIRST positional. Recognized when the token is a
+                        path or carries a `.org` extension. Equivalent to
+                        `-f <FILE>`; the documented agentic inner-spawn form
+                        `ah implement <file> <milestone> "<guidance>"` relies on
+                        this. When `-f/--file` is given explicitly, the leading
+                        positional is treated as MILESTONE_RANGE instead.
+  MILESTONE_RANGE       Specific milestone (M3) or range (M3-M5).
+                        For wiki roots, ranges are resolved against the
+                        extracted ordered milestone list. Omit to run all
+                        pending milestones.
+  GUIDANCE              Optional trailing sub-agent brief for a single-milestone
+                        run (ignored for ranges / whole-plan runs).
+
+OPTIONS
+  -f, --file <PATH>     Milestone file or split milestone directory to execute
+                        (default: plan.milestones.org)
+  --agent <TYPE>        Agent software to use (default: claude)
+  --dry-run             Show execution plan without executing
+
+                        NOT IMPLEMENTED — WITHDRAWN: `--parallel` (run independent
+                        milestones in parallel). This block used to list it while
+                        the binary rejected it with `unexpected argument`.
+                        WITHDRAWN by M32 rather than left open: `ah implement`
+                        runs every phase of a milestone in ONE working copy, and
+                        two milestone IMPLEMENTERS in one tree is the interference
+                        case `Task-Orchestration-SDK.md` warns about — a node is
+                        not a pure function of its inputs, so the absence of a
+                        data dependency is not the absence of interference. Making
+                        it safe means a workspace per milestone plus a merge, i.e.
+                        routing `ah implement` onto the M16/M18 graph pipeline;
+                        that is a port, not a flag. Reason recorded under M32 of
+                        `ah-workflow-commands.milestones.org`. This absence is
+                        asserted by `ah-cli`'s `cli_doc_flag_parity` test, so the
+                        flag cannot reappear in the binary while this note stands.
+  --pin-agent           Make `--agent` a HARD restriction rather than a soft
+                        default: exports `AH_FORCE_AGENT`, which overrides even an
+                        explicit `--agent` on a command the campaign spawns. Use
+                        when only one agent is available/authenticated.
+  --model <NAME>        Model override passed to the launched agent sessions.
+  --mode <MODE>         `opaque` (default) uses the installed loop driver;
+                        `transparent` copies that driver's source into a per-task
+                        workspace so it can be edited for the run. `transparent` is
+                        one of the two argument combinations that keep the native
+                        `packages/loop-driver` path (see DESCRIPTION).
+  --no-sandbox          Disable the sandbox (enabled by default). Threaded
+                        explicitly through to REST task creation so a no-sandbox
+                        run is stated by the operator rather than inherited as an
+                        accidental default.
+  --working-copy <MODE> Filesystem isolation for the campaign's workspace:
+                        `auto|cow-overlay|worktree|in-place` (the legacy alias
+                        `isolated` decodes to `auto`). Mapped to the loop driver's
+                        `--working-copy-mode`. (default: in-place)
+  --timeout <MS>        Optional per-session wall-clock deadline in milliseconds
+                        (integer 1..2147483647).
+                        Omit it for the default unbounded behavior: implementation,
+                        coordination, reviewer, supervisor, heartbeat, and
+                        program-authoring sessions wait for terminal lifecycle
+                        state, cancellation, or process/transport failure, with no
+                        deadline timer. An explicit deadline cancels a session that
+                        is still active when it expires. Session-based rigid, smart,
+                        and program loops support this option; agentic mode rejects
+                        it because its live supervisor is governed by process
+                        liveness and the relaunch watchdog instead. The retained
+                        native loop-driver path also honors an explicit value. In
+                        curated-backlog direct-agent mode, expiry terminates the
+                        child as an iteration cap so the outer restart can resume
+                        from the work already produced.
+  --max-retries <N>     Max implement->review iterations per milestone before the
+                        loop gives up on it. Threaded to the loop driver's
+                        `--max-iterations`. NO CLI DEFAULT: when omitted, the loop
+                        driver's own default applies.
+  --loop <MODE>         Outer-loop mode (Axis A):
+                          rigid   - hardcoded implementation->review->supervisor
+                                    loop (deterministic control flow)
+                          smart   - the rigid loop plus a mostly-stateless Manager
+                                    agent that injects judgment at decision points
+                          agentic - a capable agent session drives the whole
+                                    process with no fixed loop, deciding each step
+                                    live using `ah` commands and spawning sub-agents
+                          program - the Manager writes a deterministic loop program
+                                    for the task (given the SDK + workflow examples),
+                                    which then runs (Transparent-Mode authoring)
+                        (default: rigid)
+  --milestone-strategy <MODE>
+                        Inner per-milestone loop (Axis B). Review is NOT part of
+                        the inner loop — the Axis-A outer loop reviews and runs the
+                        `ah milestone complete` gate once the inner loop reports the
+                        milestone done. Also settable via the REST task-launch API.
+                          backlog - the "milestone file is the backlog" engine
+                                    driven by the fixed loop driver (deterministic,
+                                    cheaper, no live stop judgment beyond the gate)
+                          single  - one implementer session per milestone (cheapest;
+                                    for trivial milestones)
+                          auto    - (default) pick from the milestone's :complexity:
+                                    property (`large` -> backlog, otherwise single)
+                        (default: auto)
+
+                        NOT ACCEPTED TODAY: `agentic-backlog` — an AGENT driving
+                        the milestone and curating the backlog itself. It is the
+                        Axis-B strategy `packages/loop-driver` calls CUSTOM, and
+                        it is reachable only through the retained native path;
+                        `ah implement --milestone-strategy agentic-backlog` is
+                        refused by clap. Porting it to ah-lib is recorded as an
+                        open item under M10 of `ah-workflow-commands.milestones.org`.
+
+                        NOT IMPLEMENTED: `--task-executor <ENGINE>`. This block
+                        used to list it as `native | agent-harbor | manager-harness`
+                        with an `agent-harbor` default; the binary answers
+                        `unexpected argument '--task-executor'`. It is not merely
+                        unwired — `ah implement` IS the orchestrated loop, and
+                        `ImplementArgs::effective_engine()` returns the
+                        `agent-harbor` engine unconditionally, so `native` and
+                        `manager-harness` name shapes this command has no meaning
+                        for. Corrected by M32 against the binary. The
+                        engine-derived `--auto-answer` default below is what the
+                        fixed engine buys you, and it is real.
+  --auto-answer <CATEGORIES>  Categories AH may answer automatically (see `ah task`
+                        and Configuration.md). Engine-derived default: `all` under
+                        the default agent-harbor engine.
+  --allow-unverified-program  Run a `--loop program` artifact this campaign did
+                        not author. `--loop program` persists the Manager-authored
+                        loop to `.ah/program-authoring/task-loop.mjs` and reuses it on
+                        a later run,
+                        which is what makes an operator's edits to it survive. But
+                        that is an ordinary path in the workspace: a program
+                        committed to the repository, or left by another campaign,
+                        sits there too, and running it hands it this run's
+                        task-scoped SDK credential. So an artifact is reused
+                        silently only when the loop authored it for THIS plan and
+                        milestone selection, and is refused otherwise until this
+                        flag accepts it. A hand-edited program is NOT refused —
+                        only reported. Whatever runs is printed first; `--dry-run`
+                        prints the artifact already present and says whether a real
+                        run would reuse or refuse it.
+
+OUTPUT FILES
+  Code changes per milestone
+  Review JSON files per milestone boundary
+  Updated milestone status in .milestones.org. For indexed milestone wiki
+  plans, status updates are written to both the root execution index and the
+  selected detail page. For split-only directories, updates are written to the
+  selected detail page.
+
+CONFIGURATION
+  NOT IMPLEMENTED: there is no `[implement]` config section. This block used to
+  show one (`agent`, `max-retries`, `parallel`, `loop`, `milestone-strategy`),
+  and nothing reads it: no `[implement]` table exists in `ah-config-types`,
+  `crates/ah-cli/src/config.rs` or `Configuration.md`, so every key in it was
+  silently ignored. Two of the five were also wrong on their own terms —
+  `parallel` names a flag that does not exist (see the `--parallel` note above),
+  and `milestone-strategy = "agentic-backlog"` named a default the binary does
+  not accept as a value at all (the real default is `auto`). Removed by M32
+  against the binary; `ah implement` is configured by its flags, plus the
+  `AH_AGENT` env fallback behind `--agent`.
+```
+
+`ah implement` executes a **single milestone campaign** (all milestones in the
+plan, or a selected milestone/range). It is Level 2 of the two execution levels
+described in [Long-Horizon Task Execution → Execution Levels and the
+Rigid↔Dynamic Spectrum](../Long-Horizon-Task-Execution.md#execution-levels-and-the-rigiddynamic-spectrum);
+it is invoked either by the planning workflow's implementation phase or directly
+by a user. `--loop` selects a point on the rigid↔dynamic spectrum (Axis A) and
+`--milestone-strategy` selects the inner per-milestone strategy (Axis B).
+Milestone closure is performed by
+[`ah review milestone`](#ah-review-milestone) — which delegates to the same
+check-then-close logic as [`ah milestone complete`](#ah-milestone-complete) —
+not by editing `:status:` directly.
+
+```bash
+# Execute all pending milestones
+ah implement
+
+# Execute a specific milestone
+ah implement M3
+
+# Execute a range
+ah implement M3-M5
+
+# Preview what would happen
+ah implement --dry-run
+
+# Use a specific agent and plan file
+ah implement --agent codex --file specs/MVP.milestones.org
+```
+
+#### Multi-provider output format
+
+**Single provider**: Stream directly to stdout (same as ask-expert).
+
+**Multiple providers** (`--all`):
+
+```
+[ChatGPT] (gpt-4o, 3.2s)
+────────────────────────────────────────
+<response>
+
+[Claude] (claude-4-sonnet, 2.8s)
+────────────────────────────────────────
+<response>
+```
+
+**JSON mode** (`--json`):
+
+```json
+{
+  "question": "...",
+  "results": [
+    {
+      "provider": "chatgpt",
+      "content": "...",
+      "model": "gpt-4o",
+      "duration_ms": 3200,
+      "error": null
+    },
+    {
+      "provider": "claude",
+      "content": "...",
+      "model": "claude-4-sonnet",
+      "duration_ms": 2800,
+      "error": null
+    }
+  ]
+}
+```
+
+
+
+---
+[← Back to CLI Overview](README.md)

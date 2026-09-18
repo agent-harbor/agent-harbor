@@ -88,6 +88,7 @@ New features often start in cross-cutting design documents (`Planned-Features/`)
 Milestone execution files (`.milestones.org`) track progress and coordinate execution:
 
 - **Namespace Milestone IDs**: Use unique, greppable IDs (e.g. `AUTH-M1`, `FS-M2`, `CLI-M0`, `SC13`, `BI2`) to prevent collisions across campaigns.
+- **Dedicated Milestone Directory**: Maintain all milestone files in a dedicated `milestones/` directory at the repository root. Keeping execution ledgers consolidated in one directory separates ephemeral tracking state from permanent specification documents, prevents clutter in specification trees, and makes milestone discovery trivial for automation.
 - **Status Claims Ground Truth**: A milestone is marked complete only when deliverables exist in the tree and verification tests actively pass in CI.
 - **High-Assurance Verification**: Pair critical tests with mutation proofs (`falsifying_mutation`), anti-vacuity guards (`vacuity_guard`), and negative controls (`negative_control`).
 - **Nudge Towards Real Boundaries**: Prefer execution against real compilers and filesystems; declare `allowed_mocks` with clear rationale when strategic mocks are necessary.

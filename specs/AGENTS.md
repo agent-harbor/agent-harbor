@@ -1,46 +1,44 @@
-# Agent Harbor Specs
+# Agent Harbor Specifications and Engineering Guidelines
 
-This folder contains a work-in-progress specification for the next iteration of the agent-harbor product.
+This directory contains the authoritative specifications for the Agent Harbor system.
 
-The main ideas of the product are described in the [Product-One-Pager](../docs/Product-One-Pager.md) document. Please read it.
+The core architecture, processes, executables, long-lived services, and extensibility traits are exhaustively documented in the authoritative architecture reference:
+👉 **[Component Architecture](../docs/Component-Architecture.md)**
 
-Currently, the spec is not finalized and we are not ready to start the implementation of the software. The folder `specs/Initial Developer Input` contains files that should be treated as a ground truth for the specification effort. You are expected to work on the markdown files in the `specs/Public` folder, which should detail everything with a much higher precision, but please note that not all information in them has been fully reviewed by the development team yet.
+For high-level conceptual background, see the [Product One-Pager](../docs/Product-One-Pager.md).
 
-Files in the public folder should never refer to documents in the `specs/Initial Developer Input` folder or the `specs/Research` folder, where we put preliminary-research findings that also haven't been fully vetted.
+## Repository Organization
 
-Your goal is to build a very comprehensive specification, meeting the goals stated in the initial developer input and expanding upon them with solid research and engineering. You may use the information provided in the preliminary research findings, but please verify it, potentially by building a small PoC programs.
+The repository follows a structured separation between specifications, execution ledgers, contributor guides, and research:
 
-The public spec should be a stand-alone document that never references other folders. In other words, your job is to transform the content from the other folders into a high-quality spec.
+- **`specs/`**: Authoritative specifications defining system behaviors, protocols, CLI interfaces, and data models. Specifications are living documents that reflect current production reality and approved future capabilities.
+- **`milestones/`**: Machine-parseable execution ledgers (`.plan.org` and `.milestones.org`) tracking granular tasks, verification criteria, and implementation progress across sessions.
+- **`docs/`**: Contributor documentation, architecture overviews (such as [Component-Architecture.md](../docs/Component-Architecture.md)), and operator guides.
+- **`docs/research/`**: Exploratory research, proof-of-concept write-ups, and background investigations.
+- **`ah-lib/`**: Reusable shared schemas, templates, and Spec-Driven Development guides (such as [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md)).
 
-For each file in the `spec/Public` folder, there will be a corresponding file in the `spec/Implementation Progress` folder. This is a place to store information regarding what was already prototyped or implemented for production use. The files in this folder should contain references to source code files that are a good starting point for someone who wants to see the code behind the spec.
+## Planning the Implementation and Tracking Progress
 
-Some of the markdown files have standardized Obsidian headers indicating their current review status. Avoid modifying files with status "Reviewed" or "Final" unless explicitly asked.
-
-## Planning the implementation and tracking progress
-
-Implementation efforts have now started on the agent-harbor MVP. Implementation plans break down the work into granular tasks and milestones, each with well-defined success criteria that can be tested with fully automated tests.
+Implementation work in Agent Harbor follows Spec-Driven Development. Work is broken down into granular milestones, each backed by explicit verification criteria and automated integration tests.
 
 ### Milestone and Plan Files
 
-Milestone and plan files track implementation progress and coordinate work between agents and humans. **All new tracking files MUST use Emacs Org-mode format** (`.milestones.org` or `.plan.org`) for stricter structure and machine-parseability.
+Milestone and plan files track implementation progress and coordinate work between agents and human contributors. All milestone tracking files are maintained in the `milestones/` directory and **MUST use Emacs Org-mode format** (`.milestones.org` or `.plan.org`) for strict structure and machine parseability.
 
-When starting a new initiative or milestone tracking effort, create a `.plan.org` file following the template and structure defined in [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md). Use `.milestones.org` for documents following the milestone-file spec format.
+When starting a new initiative or milestone tracking effort, create a `.plan.org` file in `milestones/` following the template and structure defined in [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md). Use `.milestones.org` for documents following the milestone-file spec format.
 
 **Full specification:** See [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) for the complete milestone file specification, including:
-
 - Document structure and mandatory properties
 - Session update patterns (agents MUST update milestone/plan files at session end)
 - Test name requirements (greppable, unique, prefixed)
 - Linting rules and validation
 - Example complete milestone file
 
-**Legacy files:** Existing `.status.md` files (our earlier practice) should be migrated to `.plan.org` format. During the transition period, both formats may exist, but prefer `.plan.org` for all new work.
-
 ### Key Principles
 
 1. **Granular milestones**: Break work into small, testable tasks
 2. **Automated verification**: Every deliverable must have automated tests
-3. **Session discipline**: Every agent session MUST end with a status file update
+3. **Session discipline**: Every agent session MUST end with a status file update in `milestones/`
 4. **No deviation**: When blocked, document the problem rather than changing goals
 5. **Test-first planning**: Define verification criteria before implementation
 
@@ -57,7 +55,7 @@ These reports will be forwarded to senior developers and management who may adju
 
 ### Integration with Long-Horizon Task Execution
 
-Status files are the primary coordination mechanism for the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor agent. The supervisor:
+Plan and milestone files are the primary coordination mechanism for the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor agent. The supervisor:
 
 1. Reads the status file to understand current state
 2. Launches implementation agents to work on the next milestone
@@ -66,27 +64,15 @@ Status files are the primary coordination mechanism for the [Long-Horizon Task E
 
 ### Testing Strategy
 
-It's extremely important that the tasks are very granular and that they can be verified with automated tests. Prefer integration tests over unit tests, but apply reasonable judgment on a case-by-case basis.
+It is critical that tasks are granular and verified with automated tests. Prefer integration tests over unit tests, testing across real filesystem, process, and network boundaries.
 
-All implementation plans and testing strategies will be reviewed before the implementation efforts starts. Ideally, the plans will identify various development tracks that can be started in parallel without interfering with each other.
-
-When applicable, plan the creation of reusable Rust crates that can be tested in isolation. We start from the building blocks and then assemble them into larger and larger components.
-
-Don't be shy to propose any specific software or technology for the testing strategy. We are willing to invest a lot of effort in making the described system as robust as possible by creating very sophisticated test harnesses for every single component.
-
-Try to make the milestones and the tasks in the plan as granular as possible. One strategy for this is to first think about the big picture and then to systematically break down the big items into smaller and smaller tasks.
-
-Good luck. Take your time to do this properly.
+All implementation plans and testing strategies should identify parallel development tracks where applicable. Implement reusable Rust crates with clean boundaries that can be tested in isolation, then integrate them into system daemons and CLI tools.
 
 ## Specs Maintenance
 
 - Before committing any change to the `specs/` folder, run `just lint-specs` from the project root. This performs Markdown linting, link checking, spell checking, prose/style linting, and Mermaid diagram validation.
 
-If the prek hook blocks your commit, run `just lint-specs`, address the reported issues, and commit again.
-
-## API Design Guidelines During Spec Development
-
-During the specification design phase, prioritize consistent and clear terminology over backward compatibility concerns (we haven't shipped anything based on this spec yet). API endpoints, message formats, and data structures should use the most accurate and consistent terminology available, even if this means changing names as the spec evolves. This allows for cleaner, more maintainable specifications without being constrained by early naming decisions that may become outdated.
+If the pre-commit hook blocks your commit, run `just lint-specs`, address the reported issues, and commit again.
 
 ## Mermaid Diagram Guidelines (authoring)
 
