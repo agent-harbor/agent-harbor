@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2's from-source-cargo ACQUISITION half is landed and tested — lockfile reader, pinned vendor manifest, vendor action, convention, and the authoring tool. Next is the compile half: a `cargo_package` constructor beside `autotools_package` / `cmake_package` / `meson_package`, then the first recipe through the whole shape, which is what turns `e2e_cargo_built_tool_tier_from_source` green. M3 and M4 still realize their tools from upstream release archives.
-  :last_updated: 2026-09-17
+  :next_steps: The remaining work is four pieces of infrastructure, each blocking more than one milestone. A worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. An npm provisioning channel is the single blocker for four of the ten coding agents (M6). Sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8). And `ELECTRON_BUILDER_CACHE` pointed at materialised prefixes is what makes the MSI build need no network (M3) — four cache entries, one of which bundles Microsoft's signtool and so raises the same redistribution question as the vendor-binary agents.
+  :last_updated: 2026-09-18
   :current_milestone: M8
-  :executive_summary: All four test legs green on Windows with env.ps1 absent — ah-core 702 passed, the platform submodule 611 passed with 0 skipped, the WebUI type-check clean, and the full 27-hook lint gate passing against the same config every platform uses. All 35 packages are in the shared cache.
+  :executive_summary: M0, M2, M4 and M9 are complete; M1, M3, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
   :END:
 
 * Introduction
