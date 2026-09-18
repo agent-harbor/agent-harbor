@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789718733027,
+  "lastUpdate": 1789732301491,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -4184,6 +4184,192 @@ window.BENCHMARK_DATA = {
             "value": 294.64,
             "unit": "ms",
             "extra": "295 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "505583fc95ff81f1eea6e015e4e44f092c9eeee8",
+          "message": "fix(fleet): make the two-owner enrollment split intentional, and sound\n\nM2 split enrollment ownership across two processes — `auto` rows in the\nper-user daemon, `operator` rows in `ah server enrollment-agent` — and that\ncontradicted three normative passages. This resolves the contradiction in\nfavour of the implementation, because the alternative does not work: nothing in\nthis checkout ever auto-starts the enrollment agent on a workstation.\n`ensure_daemon_running` always spawns `ah server start`, and the only\nenrollment-agent auto-start is the in-VM carrier path. Binding `auto` rows to\nthat daemon would make automatic enrollment depend on an operator having\ninstalled a system service, which is exactly the case §2.4 exists to eliminate.\n\nExecutor-Enrollment.md §2.2, Auto-Daemonization.md §Automatic fleet enrollment\nand REST-Service/API.md §Single-topology now describe two owners split by\nprovenance, with the invariant that makes it sound: the row sets are disjoint\nand exactly one process ever dials for a given executor_id, so the server never\narbitrates between two claimants of one identity and `ah logout` can never\ndisturb a row an operator asserted. §2.2's reasoning — one identity and one\nQUIC connection per enrollment, cross-session batching, one presence subject —\nis unchanged; it now holds per owner. API.md states the convergence target\nrather than pretending it has been reached.\n\nTwo defects the split exposed are fixed rather than documented.\n\n`ah enroll status` queried one daemon's control socket, so on a host running\nthe enrollment agent an `auto` row's recorded `last_error` was unreachable —\ndefeating the §2.4.2 requirement that a failed automatic enrollment be\n\"surfaced by ah enroll status\". Status now renders the union of what a daemon\nreports and what the registry holds, one row per enrollment, distinguishing\n\"not owned by this responder\" from \"daemon offline\".\n\nThe per-user daemon hardcoded the XDG state directory, so an operator who\ninstalled with `--state-dir` got two registries instead of one. The state\ndirectory is now declared with an `enrollment.state-dir` configuration key that\nboth processes read. A per-invocation flag was the wrong shape: it leaves no\nrecord the other process can read. A relative value is logged and ignored,\nbecause resolving against each process's working directory is precisely the\ndivergence the key exists to prevent, and a daemon started with a `--state-dir`\nthat disagrees warns naming both paths.\n\nBoth fixes verified by mutation: ignoring the config key and dropping\nregistry-only rows each make their test fail, the first naming the two\nregistries it would have produced.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-18T14:25:36+03:00",
+          "tree_id": "15e0094a5ec8954aa5aba61f8adf8c5741899f2c",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/505583fc95ff81f1eea6e015e4e44f092c9eeee8"
+        },
+        "date": 1789732298738,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2018.97,
+            "unit": "ms",
+            "extra": "2019 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2018.97,
+            "unit": "ms",
+            "extra": "2019 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2056.95,
+            "unit": "ms",
+            "extra": "2057 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.53,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2034.21,
+            "unit": "ms",
+            "extra": "2034 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 13,
+            "unit": "ms",
+            "extra": "13 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.25,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.25,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 481.57,
+            "unit": "ms",
+            "extra": "482 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 87.7,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 102.15,
+            "unit": "ms",
+            "extra": "102 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 294.95,
+            "unit": "ms",
+            "extra": "295 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 63.82,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 63.82,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 485.01,
+            "unit": "ms",
+            "extra": "485 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 84.3,
+            "unit": "ms",
+            "extra": "84 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 109.86,
+            "unit": "ms",
+            "extra": "110 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 289.17,
+            "unit": "ms",
+            "extra": "289 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
