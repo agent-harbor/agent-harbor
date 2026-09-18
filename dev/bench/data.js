@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789690203545,
+  "lastUpdate": 1789715321418,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -3812,6 +3812,192 @@ window.BENCHMARK_DATA = {
             "value": 315.03,
             "unit": "ms",
             "extra": "315 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "891beb8b4cdc767e0fad72183aa9cfcdd516841a",
+          "message": "feat(fleet): land Fleet Connect M2 — daemon-owned automatic fleet enrollment\n\nSigning in is now the whole act. The per-user daemon reconciles this host's\nfleet membership against the platform sessions `ah login` writes: a session\nwith no `auto` enrollment row gets one, mints itself a self-enroll capability\nwith the bearer token it already holds, redeems it over the existing §3.7\nbootstrap path, and brings up a real mTLS QUIC connection loop; an `auto` row\nwhose session is gone is disconnected and its identity material wiped. No\nbootstrap token is pasted, no `ah enroll` runs, and no org administrator is in\nthe loop (Executor-Enrollment.md §2.4, Auto-Daemonization.md §_Automatic fleet\nenrollment_).\n\n`fleet::reconcile_once` is the only code that decides which rows should exist,\nso the daemon's startup pass, the new `ReconcileFleet` control-socket RPC that\n`ah login` / `ah logout` poke, and `ah logout`'s in-process teardown cannot\ndevelop three answers to one question. `reconcile_never_failing` applies\n§2.4.2's \"never fails the user's command\" rule in exactly one place, and the\nstartup pass is spawned rather than awaited so an unreachable platform cannot\ndelay readiness. Failures land on `EnrollmentEntry.last_error` rather than in\nthe memory of a daemon that will idle out, because an offline laptop is\nprecisely when the user asks `ah enroll status` why.\n\nThree things were not previously true and had to become true for the milestone\nto mean anything. `broadcast_goodbye` emitted a log line and nothing on the\nwire; `EnrollmentHandle` now carries the live `quinn::Connection`, so shutdown\nwrites a real `ControlMessage::Goodbye` the access point decodes — the server\nmarks the executor offline at once instead of waiting out a heartbeat.\n`save_atomic` made a single write atomic but not a whole read-modify-write\ncycle, so a new `flock`-style `RegistryLock` on a sibling `enrollments.lock`\nspans the cycle for both the reconciler and every mutating `ah enroll`\nsubcommand. And `GET /api/v1/executors` could neither report provenance nor\nlist a gateway-backed executor outside multi-tenant mode: `Executor.source` is\nnow derived from `issued_svids.owner_user_id` (omitted when unreadable, because\n§2.4.4 hangs an alerting decision off it), and the gate is `byo_executor_enabled`\nrather than `deployment_mode == MultiTenant` — the query underneath was always\norg-scoped, so the old gate was withholding a caller's own fleet, not isolating\nanyone's.\n\nVerification, per Designing-Automated-Tests.md, is three lower-layer entries\ndriving `fleet::reconcile_once` and the real `ah enroll install` binary, plus\nfour end-to-end entries booting a real `ah server start` platform, a real\nper-user daemon spawned by `ah login` itself, a real mint, a real redemption\nand a real mTLS QUIC handshake, with only the LLM mocked.\n\nTwo of those tests did not actually cover the deliverable they were filed\nagainst, which mutation testing found and this change fixes.\n`test_reconcile_and_enroll_install_do_not_tear_registry` passed with the\nreconciler's lock deleted, because `reconcile_once` finishes in milliseconds\nwhile `ah enroll install` is a process spawn — the two read-modify-write\nwindows never overlapped, so twelve rounds of the race raced nothing. It now\nopens with a deterministic phase that holds the lock and requires each writer\nto wait for it. `e2e_enrollment_failure_never_fails_the_user_command` passed\nwith the startup pass changed from `tokio::spawn` to an inline `await`, because\nit timed readiness by the PID file, which phase 4a publishes *before* the\nfleet pass runs; it now observes the phase-4b readiness channel, the same\nsignal `ensure_daemon_running` waits on and the only one that can tell\n\"spawned\" from \"awaited\".\n\nM2 carries one open decision, recorded in the milestone file: the `auto`\nconnection loops live in the per-user daemon rather than in the single\nenrollment daemon §2.2 mandates, because nothing in this checkout ever starts\n`ah server enrollment-agent` on a workstation. That keeps the feature working\ntoday at the cost of three normative spec statements, and needs either a spec\namendment or a unification milestone.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-18T09:16:36+03:00",
+          "tree_id": "db5e2a4f8249a985b49abae22b1d4e81f4c38ef4",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/891beb8b4cdc767e0fad72183aa9cfcdd516841a"
+        },
+        "date": 1789715319162,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 3042.02,
+            "unit": "ms",
+            "extra": "3042 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 3042.02,
+            "unit": "ms",
+            "extra": "3042 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2696.7,
+            "unit": "ms",
+            "extra": "2697 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.74,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2670.1,
+            "unit": "ms",
+            "extra": "2670 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 16.92,
+            "unit": "ms",
+            "extra": "17 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 338.82,
+            "unit": "ms",
+            "extra": "339 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 338.82,
+            "unit": "ms",
+            "extra": "339 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 746.59,
+            "unit": "ms",
+            "extra": "747 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 122.43,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 239.86,
+            "unit": "ms",
+            "extra": "240 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 397.84,
+            "unit": "ms",
+            "extra": "398 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 367.72,
+            "unit": "ms",
+            "extra": "368 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 367.72,
+            "unit": "ms",
+            "extra": "368 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 707.26,
+            "unit": "ms",
+            "extra": "707 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 126.78,
+            "unit": "ms",
+            "extra": "127 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 207.55,
+            "unit": "ms",
+            "extra": "208 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 372.93,
+            "unit": "ms",
+            "extra": "373 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
