@@ -11,7 +11,7 @@
   "scripts": {
     "generate-build-info": "node scripts/generate-build-info.mjs",
     "dev": "vite",
-    "build": "tsc && electron-builder",
+    "build": "tsc --noEmit && vite build && electron-builder",
     "build:dev": "vite build || true && vite build --config vite.onboarding.config.ts",
     "preview": "vite preview",
     "lint": "node scripts/check-eslint-coverage.mjs && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
