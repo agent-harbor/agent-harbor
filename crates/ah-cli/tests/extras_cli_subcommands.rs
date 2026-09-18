@@ -20,6 +20,288 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "../../ah-extras/tests/support/active_proxy_fixture.rs"]
+mod active_proxy_fixture;
+#[path = "../../ah-extras/tests/support/mod.rs"]
+mod active_proxy_log;
+
+fn is_git_variable(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")
+}
+
+/// A fixture's cwd does not override Git's inherited repository or config
+/// routing. Remove ambient and explicitly supplied Git variables per command;
+/// never perturb the parallel test process's global environment.
+fn scrub_git_environment(command: &mut Command) -> &mut Command {
+    let keys: Vec<_> = std::env::vars_os()
+        .map(|(key, _)| key)
+        .chain(command.get_envs().map(|(key, _)| key.to_os_string()))
+        .filter(|key| is_git_variable(key))
+        .collect();
+    for key in keys {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// Deliberately redirect only a disposable command to another disposable repo.
+fn poison_git_routing<'a>(command: &'a mut Command, decoy: &Path) -> &'a mut Command {
+    command
+        .env("GIT_DIR", decoy.join(".git"))
+        .env("GIT_WORK_TREE", decoy)
+        .env("GIT_COMMON_DIR", decoy.join(".git"))
+        .env("GIT_INDEX_FILE", decoy.join(".git/index"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "safe.directory")
+        .env("GIT_CONFIG_VALUE_0", decoy)
+        // Windows environment names are case-insensitive. Unknown Git keys
+        // must be scrubbed too, without a fragile allowlist of today's keys.
+        .env("gIt_Review_Probe", "must-not-reach-child")
+}
+
+#[test]
+fn test_active_proxy_strict_schema_and_inert_install() {
+    use ah_extras::{PublisherIdentity, Registry, load_extra};
+    use std::io::Write;
+    active_proxy_log::logged("active_proxy_real_cli_probe", |log| {
+        let temp = tempfile::tempdir()?;
+        let ah_home = temp.path().join("home");
+        let src = write_extra_source(temp.path(), "proxy-cli", "1.0.0");
+        let mut manifest = active_proxy_fixture::append_parts(&src)?;
+        // Compile a genuine native hermetic marker executable. No script or
+        // ambient interpreter is confused with proof of native execution.
+        let probe_source = temp.path().join("probe.rs");
+        fs::write(
+            &probe_source,
+            r#"fn main() { std::fs::write(std::env::args_os().nth(1).expect("marker"), b"executed").unwrap(); }"#,
+        )?;
+        let probe = src.join("active/plugin.exe");
+        let output = Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&probe_source)
+            .arg("-o")
+            .arg(&probe)
+            .output()?;
+        writeln!(log, "native probe compilation: {output:?}")?;
+        assert!(output.status.success());
+        let marker = temp.path().join("execution-marker");
+        let positive = Command::new(&probe).arg(&marker).output()?;
+        writeln!(log, "independent positive execution control: {positive:?}")?;
+        assert!(positive.status.success());
+        assert_eq!(fs::read(&marker)?, b"executed");
+        fs::remove_file(&marker)?;
+        manifest.entrypoints[0].digest =
+            ah_extras::active_proxy::payload_digest(&fs::read(&probe)?);
+        manifest.entrypoints[0].argv = vec![marker.to_string_lossy().into_owned()];
+        fs::write(src.join("active/plugin.toml"), toml::to_string(&manifest)?)?;
+        let registry = Registry::new(temp.path().join("market"));
+        let publisher = PublisherIdentity::from_seed("probe-publisher", [83; 32]);
+        registry.publish(&load_extra(&src)?, &src, &publisher)?;
+        let verified = registry.verify("proxy-cli", "1.0.0")?;
+        assert!(!marker.exists(), "capture/publish/verify executed plugin");
+        let (ok, out, err) = run_extras(
+            &ah_home,
+            &[
+                "extras",
+                "install",
+                "proxy-cli",
+                "--marketplace",
+                temp.path().join("market").to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        writeln!(log, "install ok={ok}\nstdout={out}\nstderr={err}")?;
+        assert!(ok);
+        assert!(!marker.exists(), "install executed plugin");
+        let (ok, out, err) = run_extras(&ah_home, &["extras", "--json", "info", "proxy-cli"]);
+        writeln!(log, "info JSON ok={ok}\nstdout={out}\nstderr={err}")?;
+        assert!(ok);
+        let info: Value = serde_json::from_str(&out)?;
+        assert_eq!(
+            info["active_proxy_plugins"],
+            serde_json::to_value(verified.info().active_proxy_plugins)?
+        );
+        assert_eq!(info["privileged"], true);
+        assert_eq!(info["affects_sessions"], true);
+        let (ok, out, err) = run_extras(&ah_home, &["extras", "info", "proxy-cli"]);
+        writeln!(log, "info human ok={ok}\nstdout={out}\nstderr={err}")?;
+        assert!(ok);
+        assert!(out.contains("requests security-sensitive access"));
+        for needle in [
+            "Active Proxy",
+            "grant-blocked",
+            "response-mutation",
+            "code-execution",
+            "/command",
+            "deadline_ms",
+            &manifest.entrypoints[0].digest,
+        ] {
+            assert!(out.contains(needle), "missing inspection {needle}");
+        }
+        assert!(!marker.exists(), "info executed plugin");
+
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo)?;
+        let decoy = temp.path().join("decoy");
+        fs::create_dir(&decoy)?;
+        let decoy_init = scrub_git_environment(
+            Command::new("git").args(["init", "--quiet"]).current_dir(&decoy),
+        )
+        .output()?;
+        writeln!(log, "disposable decoy initialization: {decoy_init:?}")?;
+        assert!(decoy_init.status.success());
+        let decoy_config = fs::read(decoy.join(".git/config"))?;
+
+        // The unsanitized control is read-only and points only at the decoy.
+        // It proves cwd alone does not isolate Git before testing our scrubber.
+        let routed = poison_git_routing(
+            scrub_git_environment(
+                Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&repo),
+            ),
+            &decoy,
+        )
+        .output()?;
+        writeln!(log, "read-only poisoned routing control: {routed:?}")?;
+        assert!(routed.status.success());
+        assert_eq!(
+            Path::new(std::str::from_utf8(&routed.stdout)?.trim()).canonicalize()?,
+            decoy.canonicalize()?
+        );
+
+        let mut init_command = Command::new("git");
+        init_command.args(["init", "--quiet"]).current_dir(&repo);
+        scrub_git_environment(poison_git_routing(&mut init_command, &decoy));
+        // Fail before any write if a regression leaves explicit poison active.
+        assert!(
+            !init_command
+                .get_envs()
+                .any(|(key, value)| is_git_variable(key) && value.is_some())
+        );
+        let init = init_command.output()?;
+        writeln!(log, "isolated repository initialization: {init:?}")?;
+        assert!(init.status.success());
+        assert!(repo.join(".git").is_dir());
+        let actual_root = scrub_git_environment(poison_git_routing(
+            Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&repo),
+            &decoy,
+        ))
+        .output()?;
+        writeln!(log, "sanitized repository selection: {actual_root:?}")?;
+        assert!(actual_root.status.success());
+        assert_eq!(
+            Path::new(std::str::from_utf8(&actual_root.stdout)?.trim()).canonicalize()?,
+            repo.canonicalize()?
+        );
+
+        let scoped = scrub_git_environment(poison_git_routing(
+            Command::new(env!("CARGO_BIN_EXE_ah"))
+                .env("AH_HOME", &ah_home)
+                .current_dir(&repo)
+                // Configuration discovery takes the explicit root --repo option;
+                // merely changing cwd does not populate repository-scope paths.
+                .arg("--repo")
+                .arg(&repo)
+                .args(["extras", "add", "proxy-cli", "--scope", "repo", "--yes"]),
+            &decoy,
+        ))
+        .output()?;
+        writeln!(log, "untrusted-scope add: {scoped:?}")?;
+        assert!(scoped.status.success());
+        let warning = String::from_utf8_lossy(&scoped.stderr);
+        assert!(warning.contains("requests security-sensitive access; not authority"));
+        assert!(!warning.contains("grants secret/MCP/plugin access"));
+        assert!(!marker.exists(), "untrusted-scope add executed plugin");
+        assert_eq!(fs::read(decoy.join(".git/config"))?, decoy_config);
+        assert!(!decoy.join(".git/index").exists());
+        assert!(!decoy.join(".agents").exists());
+
+        let observer_src = write_extra_source(temp.path(), "observer-cli", "1.0.0");
+        active_proxy_fixture::append_parts(&observer_src)?;
+        fs::copy(&probe, observer_src.join("active/plugin.exe"))?;
+        let mut observer = manifest.clone();
+        observer.rules[0].role = ah_extras::active_proxy::RuleRole::ObserveOriginal;
+        observer.rules[0].policy.risk_class = ah_extras::active_proxy::RiskClass::ObserveOnly;
+        observer.rules[0].write_set.clear();
+        observer.rules[0].stages.transformer = None;
+        fs::write(
+            observer_src.join("active/plugin.toml"),
+            toml::to_string(&observer)?,
+        )?;
+        let (ok, out, err) = run_extras(
+            &ah_home,
+            &[
+                "extras",
+                "install",
+                "observer-cli",
+                "--from",
+                observer_src.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        writeln!(log, "observer install ok={ok}\nstdout={out}\nstderr={err}")?;
+        assert!(ok);
+        let (ok, out, err) = run_extras(&ah_home, &["extras", "info", "observer-cli"]);
+        writeln!(log, "observer info ok={ok}\nstdout={out}\nstderr={err}")?;
+        assert!(ok);
+        assert!(out.contains("code-execution / response-inspection requests"));
+        assert!(!out.contains("response-mutation"));
+        assert!(!marker.exists(), "observer install/info executed plugin");
+
+        let stored_before = fs::read(ah_home.join("extras/proxy-cli/extra.toml"))?;
+        let config_before = fs::read(ah_home.join("config.toml"))?;
+        let good_nested = toml::to_string(&manifest)?;
+        let mut incompatible = manifest.clone();
+        incompatible.protocol_range = ">=99".into();
+        let mut future_host = manifest.clone();
+        future_host.minimum_host_version = "999.0.0".into();
+        let mut wrong_platform = manifest.clone();
+        let other = if manifest.platforms[0] == ah_extras::active_proxy::Platform::LinuxX86_64 {
+            ah_extras::active_proxy::Platform::WindowsX86_64
+        } else {
+            ah_extras::active_proxy::Platform::LinuxX86_64
+        };
+        wrong_platform.platforms = vec![other];
+        wrong_platform.entrypoints[0].platform = other;
+        for invalid in [
+            format!("unknown=true\n{good_nested}"),
+            good_nested.replace("active/plugin.exe", "../escape.exe"),
+            toml::to_string(&incompatible)?,
+            toml::to_string(&future_host)?,
+            toml::to_string(&wrong_platform)?,
+        ] {
+            fs::write(src.join("active/plugin.toml"), invalid)?;
+            let (ok, out, err) = run_extras(
+                &ah_home,
+                &[
+                    "extras",
+                    "install",
+                    "proxy-cli",
+                    "--from",
+                    src.to_str().unwrap(),
+                    "--yes",
+                ],
+            );
+            writeln!(
+                log,
+                "invalid mixed install ok={ok}\nstdout={out}\nstderr={err}"
+            )?;
+            assert!(!ok);
+            assert!(!marker.exists());
+            assert_eq!(
+                fs::read(ah_home.join("extras/proxy-cli/extra.toml"))?,
+                stored_before
+            );
+            assert_eq!(fs::read(ah_home.join("config.toml"))?, config_before);
+        }
+        // A valid signed source remains available after every negative control.
+        assert_eq!(
+            registry.verify("proxy-cli", "1.0.0")?.info().active_proxy_plugins[0].manifest,
+            manifest
+        );
+        Ok(())
+    });
+}
+
 /// Write a minimal, non-privileged (skills-only) Extra source tree at
 /// `<parent>/<name>/` and return its directory.
 fn write_extra_source(parent: &Path, name: &str, version: &str) -> std::path::PathBuf {
@@ -40,11 +322,11 @@ fn write_extra_source(parent: &Path, name: &str, version: &str) -> std::path::Pa
 /// Run `ah extras ...` against an isolated `AH_HOME` and return
 /// `(success, stdout, stderr)`.
 fn run_extras(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_ah"))
-        .env("AH_HOME", ah_home)
-        .args(args)
-        .output()
-        .expect("run ah binary");
+    let output = scrub_git_environment(
+        Command::new(env!("CARGO_BIN_EXE_ah")).env("AH_HOME", ah_home).args(args),
+    )
+    .output()
+    .expect("run ah binary");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).to_string(),

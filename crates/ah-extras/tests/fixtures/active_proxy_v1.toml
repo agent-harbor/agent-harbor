@@ -1,0 +1,57 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+schema_version = 1
+protocol_range = "^1.0"
+minimum_host_version = "0.1.0"
+platforms = ["windows-x86_64"]
+item_kinds = ["tool_call", "text"]
+resources = [
+  { path = "active/data.json", digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" },
+]
+capabilities = []
+
+[concurrency]
+max_in_flight = 1
+order_independent = true
+
+[limits]
+deadline_ms = 1000
+memory_bytes = 16777216
+max_message_bytes = 65536
+queue_capacity = 4
+stderr_bytes = 4096
+restart_budget = 1
+
+[[entrypoints]]
+platform = "windows-x86_64"
+path = "active/plugin.exe"
+digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+argv = []
+
+[[rules]]
+id = "command"
+revision = "1"
+role = "mutate"
+applicability = { providers = [
+  "openai",
+], clients = [
+  "codex",
+], tools = [
+  "shell",
+] }
+read_set = [{ kind = "tool-field", tool = "shell", pointer = "/command" }]
+write_set = [{ kind = "tool-field", tool = "shell", pointer = "/command" }]
+composes_after = []
+deterministic = true
+idempotent = true
+compatibility_fixtures = []
+stages = { matcher = "shell-matcher", validator = "shell-validator", transformer = "shell-transform", output_validator = "shell-output" }
+
+[rules.policy]
+item_kinds = ["tool_call"]
+risk_class = "silent_safe"
+fallback_policy = "block"
+required_project_evidence = []
+required_executables = []
+limits = { deadline_ms = 500, memory_bytes = 8388608, max_message_bytes = 32768, queue_capacity = 2, stderr_bytes = 2048, restart_budget = 0 }

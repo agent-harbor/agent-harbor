@@ -20,6 +20,14 @@ Top-level `ah` subcommands relevant to agent-driven work:
 
 # Testing your changes
 
+**On native Windows, invoke `just` directly.** Recipes already use `repro exec`
+to enter the development environment declared in `repro.nim`; `env.ps1` has
+been retired. Do not override Just's shell or wrap it manually. Do not route
+ordinary Windows builds or tests through WSL. Use WSL
+only for explicitly Linux/WSL behavior or a Nix-only operation.
+Git Bash must precede System32's WSL `bash` launcher on `PATH` so Repro's
+`bash` entrypoint selects the native shell.
+
 > [!CAUTION]
 > **Do not run `just test-all` as a reflex on the host.** It chains broad
 > Rust, WebUI, Electron, and benchmark work and is rarely the right first
@@ -43,8 +51,10 @@ Top-level `ah` subcommands relevant to agent-driven work:
   guest isolation for a known reason.
 - Lint the codebase with `just lint-rust`. Don't disable lints just to
   make the linter happy. ALWAYS try to fix the code first.
-- Once tests and lints pass, run `prek run` to catch any remaining
-  issues before handing off the task.
+- Once tests and lints pass, run the single cross-platform hook configuration
+  inside the development environment (`repro exec -- prek run --files ...` on
+  Windows), including every changed and untracked file in the explicit list.
+  This checkout does not currently define a `just prek-changed` recipe.
 
 ## 🧪 Testing Tips
 

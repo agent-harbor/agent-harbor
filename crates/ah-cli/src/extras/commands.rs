@@ -30,7 +30,7 @@ fn trust_policy(config: &ConfigResult) -> TrustPolicy {
 }
 
 /// Confirm-before-install gate (EX7). A local `--from` source is UNSIGNED; when
-/// it is also **privileged** (grants secret/MCP/plugin access) and the trust
+/// it is also **privileged** (requests security-sensitive access) and the trust
 /// policy would `warn`, require explicit approval: `--yes`, or an interactive
 /// "yes". A `refuse` policy is left to fail closed in the service; an `allow`
 /// policy installs silently. Non-interactive contexts without `--yes` defer to
@@ -57,7 +57,7 @@ fn confirm_unsigned_install(
         Ok(Some(_)) => {
             if std::io::stdin().is_terminal() {
                 eprint!(
-                    "Extra '{name}' is PRIVILEGED (grants secret/MCP/plugin access) and is being \
+                    "Extra '{name}' is PRIVILEGED (requests security-sensitive access) and is being \
                      installed from an UNSIGNED source. Install anyway? [y/N] "
                 );
                 std::io::stderr().flush().ok();
@@ -482,6 +482,9 @@ fn info_extra(name: &str, json: bool) -> Result<()> {
                 "mcp_servers": info.mcp_servers.iter().map(|m| json!({"name": m.name, "transport": m.transport, "url": m.url, "command": m.command})).collect::<Vec<_>>(),
                 "credentials": info.credentials.iter().map(|c| json!({"name": c.name, "kind": c.kind, "scopes": c.scopes, "inject_as": c.inject_as})).collect::<Vec<_>>(),
                 "plugins": info.plugins,
+                "ui_plugins": info.ui_plugins,
+                "active_proxy_plugins": info.active_proxy_plugins,
+                "affects_sessions": info.affects_sessions,
             }))?
         );
         return Ok(());
@@ -490,9 +493,10 @@ fn info_extra(name: &str, json: bool) -> Result<()> {
     println!("Extra: {} ({})", info.name, info.version);
     println!("  {}", info.description);
     println!(
-        "  privileged: {} (grants secret/MCP/plugin access → security-critical)",
+        "  privileged: {} (requests security-sensitive access; warning, not authority)",
         info.privileged
     );
+    println!("  affects sessions: {}", info.affects_sessions);
     if !info.skills.is_empty() {
         println!("  skills:");
         for skill in &info.skills {
@@ -529,6 +533,32 @@ fn info_extra(name: &str, json: bool) -> Result<()> {
         for plugin in &info.plugins {
             println!("    - {plugin}");
         }
+    }
+    if !info.ui_plugins.is_empty() {
+        println!(
+            "  UI plugins (code-execution requests): {}",
+            info.ui_plugins.join(", ")
+        );
+    }
+    for part in &info.active_proxy_plugins {
+        let response_request = if part.requests.iter().any(|request| {
+            matches!(
+                request.name,
+                ah_extras::capability::CapabilityName::ToolArgumentsWrite
+                    | ah_extras::capability::CapabilityName::ResponseTextWrite
+            )
+        }) {
+            "response-mutation"
+        } else {
+            "response-inspection"
+        };
+        println!(
+            "  Active Proxy: {} (code-execution / {response_request} requests; grant-blocked, runtime unavailable)",
+            part.id
+        );
+        // Serialize the same captured typed projection used by HTTP/catalog:
+        // exact executable argv/digests, rules, scopes and ceilings remain visible.
+        println!("{}", serde_json::to_string_pretty(part)?);
     }
     Ok(())
 }
