@@ -78,10 +78,20 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      # The dev shell provides python3, as it does for every other Nix job
+      # here. It replaces an `actions/setup-python@v5` step, which installed
+      # a second Python beside the one the flake and repro.nim already
+      # declare -- and on a `nixos` runner that is the dev-env bypass the
+      # shared-dev-env policy forbids. Safe by inspection:
+      # `scripts/update-agent-versions.py` imports only the standard library
+      # (argparse, difflib, hashlib, json, os, re, sys, time, urllib,
+      # datetime), so it needs no site-packages the dev shell lacks.
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          python-version: '3.12'
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
 
       - name: Snapshot before state
         id: before

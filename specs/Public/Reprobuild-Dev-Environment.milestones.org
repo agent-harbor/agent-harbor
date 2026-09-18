@@ -1482,21 +1482,52 @@
           characters and the host's own 95 entries are untouched; a machine
           with a longer ambient PATH than this one still crosses the limit.
           Worth revisiting if it bites again.
-    - [ ] Three CI jobs still bypass the declared dev env and install a
+    - [X] CI jobs that bypassed the declared dev env and installed a
           toolchain in YAML — the pattern
           [CI: Shared Deterministic Dev Environment](../../../metacraft-dev-guidelines/policies/ci-shared-dev-env.md)
           forbids first. Found by auditing this repository's own workflows
-          against that policy after the Windows legs were cleaned up:
+          against that policy after the Windows legs were cleaned up. Two of
+          the three are fixed; the third is a different kind of problem and
+          has its own entry below.
 
-          | workflow | step | what it installs |
-          |---+---+---|
-          | =backstore-macos.yml= | =dtolnay/rust-toolchain@stable= | a Rust toolchain at whatever =stable= means today, on a =nix-darwin= runner, rather than the 1.92.0 this repo pins |
-          | =update-agent-versions.yml= | =actions/setup-python@v5= | a Python beside the one =repro.nim= provisions |
-          | =vscode-extension-publish.yml= | =actions/setup-node@v5= | a Node beside the pinned =node@24.16.0= |
+          =backstore-macos.yml= installed a Rust toolchain with
+          =dtolnay/rust-toolchain@stable= — on a =nix-darwin= runner, which
+          already has a dev shell — so the leg compiled against whatever
+          =stable= meant on the day it ran rather than the 1.92.0 this repo
+          pins. A rustc release could turn it red with nothing here
+          changing, and a clippy lint that fires on the pinned toolchain
+          could pass there or the reverse. Replaced with the =setup-nix=
+          action and =devshell: default=, the shape every other Nix job in
+          =ci.yml= uses. Its last step also read =cargo nextest -p <crate>=
+          with no subcommand, which exits "unrecognized subcommand" — so
+          that step had never passed. Now =cargo nextest run -p=.
 
-          Each is a mechanical change — swap the setup step for the
-          shared =setup-dev-env= action and route the commands through
-          =dev-exec= — and none of them was made here, because none can
-          be validated from a Windows workstation: two are macOS or
-          publish-gated and the third runs only on a version-bump schedule.
-          They need an owner who can watch a run.
+          =update-agent-versions.yml= installed a second Python with
+          =actions/setup-python@v5=, also on a =nixos= runner. Safe to
+          replace by inspection: =scripts/update-agent-versions.py= imports
+          only the standard library, so it needs nothing the dev shell
+          lacks. Same =setup-nix= swap.
+    - [X] =dev-bin/yarn= was committed mode 644 while every other POSIX shim
+          beside it is 755, so it could not be invoked from =PATH= on Linux
+          or macOS at all. Invisible on Windows, where =yarn.cmd= is what
+          runs and the execute bit is not consulted, which is why it
+          survived. Found while establishing whether the vscode-publish job
+          below could use it. Now 755.
+    - [ ] =vscode-extension-publish.yml= needs a runner migration rather
+          than a step swap, which is why it is not fixed here. It carries
+          three violations rather than the one the first audit counted:
+          =actions/setup-node@v5=, =extractions/setup-just@v3=, and
+          =corepack enable= — the last of which contradicts this
+          repository's own recorded decision, written out at length in
+          =dev-bin/yarn=: Corepack downloads yarn from the npm registry into
+          a mutable user-global location, of a version =package.json= names
+          but does not pin by content, when the release is already vendored
+          at =.yarn/releases/yarn-4.13.0.cjs=.
+
+          None of the three can be swapped for a dev-env step, because the
+          job runs on =ubuntu-latest= and there is no dev env on a
+          GitHub-hosted runner to swap them for. Moving it to
+          =[self-hosted, linux, x64]= is the actual fix and is also what §5
+          requires of every job; it was not done blind because this is the
+          release path for a published extension, and a mistake here does
+          not show up as a red check but as a broken publish.
