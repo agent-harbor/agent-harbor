@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789754577909,
+  "lastUpdate": 1789764945434,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -4556,6 +4556,192 @@ window.BENCHMARK_DATA = {
             "value": 316.52,
             "unit": "ms",
             "extra": "317 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "7aea61d781f45c9bd0502ca1d0714323b0431f38",
+          "message": "feat(computer-use): capture VoiceOver speech through a custom synthesis provider (M3.b1)\n\nImplements the macOS production speech-capture path: an\nAVSpeechSynthesisProviderAudioUnit packaged as a com.apple.AudioUnit-Speech\napp extension, published as a system voice, selected as VoiceOver's primary\nvoice, and tapped so VoiceOver's own reading of the AppKit accessibility\nfixture comes back out as NDJSON.\n\nThe API is not the one the milestone named. There is no\nSFSpeechSynthesisProvider — Speech.framework ships only the *recognition*\nAPI (SFSpeechRecognizer and friends). Speech *synthesis* providers are\nAVSpeechSynthesisProviderAudioUnit, declared in\nAVFAudio.framework/Headers/AVSpeechSynthesisProvider.h and annotated\nAPI_AVAILABLE(ios(16.0), macos(13.0), tvos(16.0)). A provider is an audio\nunit of type `ausp`, packaged as an app extension, in plain Objective-C.\n\nAn .appex builds with the Command Line Tools alone, but must be sandboxed.\nAn .appex is just an Info.plist, a Mach-O whose entry point is\n_NSExtensionMain, and a signature — all three reachable from clang(1) and\ncodesign(1), with no .xcodeproj and no xcodebuild. Two values are not\ndiscoverable from the SDK and were read off Apple's own MacinTalkAUSP.appex:\nthe extension point com.apple.AudioUnit-Speech, and the audio component type\n`ausp` with the tag Synthesizer. The one hard requirement is the App Sandbox:\nan ad-hoc-signed .appex with no entitlements is refused outright — pkd logs\n\"plug-ins must be sandboxed\" and pluginkit never lists it. Adding\ncom.apple.security.app-sandbox registers it, and a\ntemporary-exception.files.absolute-path.read-write for /tmp/ reopens exactly\nthe path the tap needs. Ad-hoc signing is sufficient throughout: no developer\nidentity, no notarisation, no provisioning profile.\n\nDriving VoiceOver needs three things, none of them a preference that can be\nwritten ahead of time. VoiceOverStarter is a *toggle*, and on an account\nwhere VoiceOver has never run it launches the \"VoiceOver Quickstart\" splash\ninstead of VoiceOver — Escape cancels, only \"Use VoiceOver\" starts it, and\nnothing in com.apple.universalaccess, com.apple.Accessibility or the VoiceOver\ngroup container suppresses it beforehand. VoiceOver's voice is not a defaults\nkey: its preference lives in a group container and, on a fresh account, holds\nno voice key at all, so the voice is selected by driving VoiceOver Utility's\nSpeech pane. And scrod resolves the selected voice to an audio component once\nand holds it, so after the bundle is installed or replaced VoiceOver goes\nsilent while `say -v` keeps working; killing scrod (launchd respawns it)\nrestores capture. Every click in the support library is located by reading the\naccessibility tree and clicking the element's own reported bounds, so a layout\nchange fails a lookup rather than clicking the wrong control.\n\nThe wire schema is Linux's, reused unchanged. AHClassifyKind in the provider\nis a transliteration of _classify_kind in the speech-dispatcher output module\n— same word lists, same precedence — and the test compares the two classifiers\nrather than trusting the comment. The event is the shared SpeechEvent (text,\nkind, source, timestamp, seq), with `source` the only field that differs by\nplatform (voiceover vs orca).\n\nA latent M2.g1 Linux bug fell out of the port. read_events_from_log computed\nthe log path with Path::with_extension(\"log\"), turning\n/tmp/ah-speech-dispatcher.sock into /tmp/ah-speech-dispatcher.log — but both\ntaps append the suffix to the whole path, writing …sock.log. `ah desktop\nsr-get-speech` on Linux was therefore reading a file that never exists and\nalways reporting \"No speech events captured.\"; the M2.g1 tests being pending\nis why nobody saw it. The path is now computed once by speech_log_path, and\nbecause all four Linux speech tests are still pending it carries its own unit\nguard rather than relying on the macOS e2e.\n\nTwo real `ah` defects surfaced while driving VoiceOver, and both are fixed\nhere rather than worked around. Neither is reachable from the e2e, so each\ncarries its own unit test, and each test was verified by reverting its fix and\nwatching it fail.\n\n- press_key set the event's modifier flags only when they were non-zero. A\n  keyboard event created from an event source *inherits* that source's idea of\n  which modifiers are held, so skipping the call did not mean \"no modifiers\",\n  it meant \"whatever was held last\". Under VoiceOver, whose modifier is\n  Control-Option, a plain `ah desktop key tab` issued after `ah desktop key\n  ctrl+alt+right` arrived as VoiceOver+Tab and announced \"Ignoring next\n  keypress\", and every later key inherited the same ghost modifiers. Flags are\n  now set unconditionally, zero included. The decision moved into the pure\n  key_event_plan, which returns the press/release pair press_key posts, so\n  plain_keys_are_planned_with_an_explicit_empty_modifier_mask can assert it\n  without a window server.\n- macos_substrate.rs propagated kAXErrorFailure (-25200) out of\n  AXUIElementCopyAttributeValue, so one uncooperative element aborted a whole\n  tree walk: a full-depth `ah desktop tree --app \"VoiceOver Utility\"` failed\n  while --max-depth 3 of the same app succeeded, because elements in that\n  app's menu bar refuse AXTitle. An attribute the server declines to produce\n  is an absent attribute to a tree walk, so it joins the errors already\n  treated as absent. The classification moved into the pure\n  classify_attribute_error; ax_error_failure_reads_as_an_absent_attribute pins\n  -25200 and the rest of the absent family, and\n  permission_and_unclassified_ax_errors_stay_fatal pins the other half, so the\n  widening cannot quietly turn into swallowing a revoked Accessibility grant\n  (-25211) or an unclassified error (-25201, -25206).\n\nOnly macOS 26.5 was measured. Everything above was measured end to end on a\nfreshly built managed executor guest (macOS 26.5 / 25F71, arm64). No 14.x,\n15.x or 16.x guest was ever exercised — the managed executor image pins a\nsingle base — so the deliverable is narrowed to 26.5 and checked off only for\nthat version. The earlier \"macOS 14.5 and later\" wording was a specification\nchoice nobody ran, not an API limit; widening it again requires a second\nimage, and that is tracked as an outstanding task.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-18T23:09:02+03:00",
+          "tree_id": "1c7a0f77ae354f7dd8cc6da991e1e500729d81d7",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/7aea61d781f45c9bd0502ca1d0714323b0431f38"
+        },
+        "date": 1789764943646,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 3635.14,
+            "unit": "ms",
+            "extra": "3635 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 3635.14,
+            "unit": "ms",
+            "extra": "3635 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2601.11,
+            "unit": "ms",
+            "extra": "2601 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 11.43,
+            "unit": "ms",
+            "extra": "11 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2567.9,
+            "unit": "ms",
+            "extra": "2568 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 23.61,
+            "unit": "ms",
+            "extra": "24 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 317.16,
+            "unit": "ms",
+            "extra": "317 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 317.16,
+            "unit": "ms",
+            "extra": "317 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 736,
+            "unit": "ms",
+            "extra": "736 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 151.21,
+            "unit": "ms",
+            "extra": "151 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 89.18,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 486.48,
+            "unit": "ms",
+            "extra": "486 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 364.5,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 364.5,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 522.93,
+            "unit": "ms",
+            "extra": "523 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 86.19,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 140.76,
+            "unit": "ms",
+            "extra": "141 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 295.97,
+            "unit": "ms",
+            "extra": "296 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
