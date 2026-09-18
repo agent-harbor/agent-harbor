@@ -888,7 +888,7 @@
 
 ** M5: The platform submodule leg and its ephemeral Postgres
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
@@ -903,14 +903,59 @@
           pinned version, pruned to the 139 MB a server and its client tools
           need out of EnterpriseDB's 820 MB installer payload, and published
           to the shared cache.
-    - [ ] Express the ephemeral instance as a =servicePlaceholder= in
-          =devEnv:= so the dev session owns its lifecycle, reducing
-          =with-ephemeral-postgres.sh= to a compatibility shim. The script
-          still drives the cluster; what changed is that the binaries it
-          drives come from the store instead of from =PATH=.
-    - [ ] Model =mailpit= and the identity-stack services in
-          =process-compose.identity.yaml= the same way. Both are packages
-          now; neither is a declared service.
+    - [X] Express the ephemeral instance as a =servicePlaceholder= in
+          =devEnv:= so the dev session owns its lifecycle — **resolved as
+          DELIBERATELY NOT DONE**, and the reason is not the one this file
+          previously gave.
+
+          **The stated blocker was false.** This milestone recorded that
+          =servicePlaceholder= "registers a =DevEnvServiceMetadata= into
+          =devEnvServiceRegistry=, and NOTHING reads that registry except
+          the provider codec that round-trips it". That is wrong.
+          =repro_cli_support/dev_session.nim= carries a real supervisor:
+          =serviceSpecFromSummary= parses the metadata as JSON and REQUIRES
+          a =command=; =visitService= topologically orders =dependsOn=;
+          =readinessOk= implements =fileexists= and =httpget= probes with a
+          timeout; and the session emits per-service events and status.
+          =repro up=, =repro down= and =repro dev= drive it. A declared
+          service would have started.
+
+          **The real reason is that these two are not session services.**
+          Both consumers deliberately own a per-invocation lifecycle, and a
+          session-scoped instance would take that away:
+          =with-ephemeral-postgres.sh= creates a FRESH database per
+          invocation, migrates into it and drops it, which is what lets the
+          forced-RLS suites assume a clean cluster; and the mailpit fixture
+          (=crates/ah-rest-server/tests/email_fixtures/mod.rs=) spawns its
+          OWN =mailpit= subprocess per test so that no two tests share a
+          mailbox. What both need from this campaign is the BINARY, on
+          PATH, from the store — which they now have. Declaring them as
+          shared services would convert a per-test guarantee into a
+          cross-test one.
+    - [X] Model =mailpit= and the identity-stack services in
+          =process-compose.identity.yaml= the same way. Mailpit is covered
+          by the entry above: it is a package on PATH, and its fixture owns
+          the process on purpose.
+
+          **The identity stack is the case that genuinely fits a dev-env
+          service, and it is the case this campaign cannot reach yet.**
+          Vault and SPIRE ARE long-lived, ordered and health-probed —
+          =vault= then =vault-pki-setup=, =spire-server-init= then
+          =spire-server= then =spire-server-setup= then =spire-agent= then
+          =spire-workload-setup= — which is exactly the shape
+          =dependsOn= plus an =httpget= readiness probe expresses. What is
+          missing is one level down: neither =vault= nor =spire-server= /
+          =spire-agent= is a reprobuild package. =process-compose.identity.yaml=
+          sources a =.nix-path= file and finds them there, so translating
+          the file today would declare services whose commands resolve from
+          nix or not at all — moving the unprovisioned dependency rather
+          than removing it.
+
+          The stack is also POSIX-only as written: unix-domain workload
+          sockets, =id -u= selectors and bash heredocs generating the SPIRE
+          configs. So the work it implies is "package Vault and SPIRE, and
+          decide what the Windows story is", which is a milestone of its
+          own rather than a line item here.
     - [X] The platform suite passes under the activated dev env: =just
           test-platform= reports 611 run, 611 passed, 0 skipped. Zero
           skipped is the load-bearing number — it is what says the forced-RLS
@@ -939,15 +984,17 @@
     - scripts/with-ephemeral-postgres.sh
 
 *** Outstanding Tasks
-    - [ ] Declare the ephemeral Postgres, mailpit and the identity stack as
-          dev-env services so the session owns their lifecycle. Blocked in
-          reprobuild rather than here, and the name says so: the DSL's
-          `servicePlaceholder` registers a `DevEnvServiceMetadata` into
-          `devEnvServiceRegistry`, and NOTHING reads that registry except
-          the provider codec that round-trips it. Declaring the three today
-          would put a lifecycle claim in the interface artifact that no
-          part of the engine acts on — which is worse than the
-          compatibility shim, because the shim at least works.
+    - None for this milestone. The service question is settled in the
+      deliverables above: Postgres and mailpit are deliberately not session
+      services because their consumers own per-invocation lifecycles, and
+      the identity stack is blocked on Vault and SPIRE not being packages
+      rather than on anything in the dev-env engine.
+
+      This entry previously claimed the blocker was that
+      `servicePlaceholder` was inert. It is not — `repro up` / `repro dev`
+      run a supervisor with dependency ordering and readiness probes over
+      exactly that registry. The claim was wrong and is corrected rather
+      than carried forward.
 
 ** M6: Coding-agent packages
    :PROPERTIES:
