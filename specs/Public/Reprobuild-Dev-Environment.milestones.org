@@ -1575,76 +1575,55 @@
     - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/clang.nim
 
 *** Outstanding Tasks
-    - [ ] Share one realized Rust distribution between rustc, cargo, clippy
+    - [X] Share one realized Rust distribution between rustc, cargo, clippy
           and rustfmt instead of realizing four copies of the same archive.
+          **Done, and measured on the real distribution.**
 
           The four declare IDENTICAL realize inputs — same url, same
           sha256 (=7e536d87...=), =archiveType = "tar.xz"=,
-          =stripComponents = 1=, no prunes — and differ only in
+          =stripComponents = 1=, no prunes, no aliases — and differ only in
           =executablePath=, which is a VIEW into the prefix rather than
           anything that affects what gets extracted. So the four trees are
           byte-identical, at about 975 MB each.
 
-          Two shapes, with different reach:
+          Realize now looks for a prefix a sibling already built from the
+          same declaration and hardlinks it, after the shared cache and
+          before the network. Shape 1 of the two below, with the
+          correctness gap closed rather than accepted.
 
-          1. Hardlink-clone. Extract once, then hardlink every file into the
-             other three prefixes. Paths, receipts, GC roots and cache keys
-             all stay exactly as they are, so the blast radius is one
-             function. It reclaims the DISK and nothing else: four cache
-             entries still exist and a clean machine still substitutes four
-             copies.
+          **Keyed on a declaration, not on a digest collision.** The four
+          share a byte-identical =lockIdentity= per platform, which is the
+          recipe author saying these are one realization; two packages that
+          merely happened to share an archive would not share that string.
 
-             **What makes this concrete is that the clone source can be
-             identified from data the store ALREADY records.** The four
-             packages declare an IDENTICAL =lockIdentity= per platform —
-             =tarball:rust@1.92.0:linux:sha256:d2ccef59...= is byte-for-byte
-             the same string in =rustc.nim=, =cargo.nim=, =clippy.nim= and
-             =rustfmt.nim= — and =.repro-receipt= already carries
-             =lockIdentity=, =provenanceChecksum= and =adapter=. So the
-             clone is justified by a DECLARATION rather than inferred from a
-             digest collision: realize looks for an existing tarball prefix
-             with the same lock identity and the same checksum, and
-             hardlinks from it.
+          **And on everything that changes the SEALED bytes**, which is
+          what writing this found and what the earlier sketch missed. A
+          prefix is not a pure function of its archive: realize also copies
+          the declared program under =executableAlias=, writes a launcher
+          pair for =launcher=, and drops =prunePaths=. A clone ignoring
+          those would carry an alias the cloning package never declared —
+          one prefix id holding different bytes on two machines, with
+          whichever published first deciding what everyone substitutes.
+          Receipt **v3** records all three so a candidate can be asked
+          whether its tree is the one a fresh extraction would produce; a
+          v1/v2 receipt decodes them empty and therefore only matches a
+          plan declaring none, because "empty" and "unknown" are the same
+          bytes and refusing is the safe direction.
 
-             **What the receipt must gain first, found by writing the
-             clone and then backing it out.** A realized prefix is not a
-             pure function of the archive: realize also writes PER-PACKAGE
-             files into it before sealing — ``executableAlias`` copies the
-             declared program under a second name, and ``launcher`` writes
-             a launcher pair. So a clone taken from a sibling that declared
-             an alias carries that alias, while a FRESH extraction of the
-             same package would not. Two machines would then hold different
-             bytes under the same prefix id, and whichever published first
-             would decide what everyone else substitutes. That is a
-             content-addressing defect, not a cosmetic one.
+          **Verified live, not only in unit tests.** With =rustfmt='s
+          prefix deleted and the shared cache disabled so the substitution
+          path could not answer instead, a re-realize produced a working
+          =rustfmt= whose =bin/cargo.exe= reports exactly two hardlinks —
+          one in =cargo='s prefix, one in =rustfmt='s — and the volume
+          lost 8 MB rather than 0.96 GB. Unit coverage is
+          =reprobuild/tests/unit/t_sibling_prefix_clone.nim=.
 
-             The receipt records ``declaredExecutablePath`` but not
-             ``executableAlias``, ``launcher`` or ``prunePaths``, and
-             ``exportedExecutables`` is left empty by the tarball adapter —
-             so a candidate cannot currently be asked whether its tree is
-             the one a fresh extraction would produce. The three fields are
-             the same class of gap: everything that changes the sealed bytes
-             has to be answerable FROM the prefix, not only from the recipe
-             that made it.
+          Shape 2 below — one cache ENTRY serving four packages — remains
+          the version worth having and is unaffected by this: four entries
+          still exist, so a clean machine still substitutes four copies.
+          What this removes is the local duplication, which was the larger
+          and more immediate cost.
 
-             So the order is: extend ``RealizationReceipt`` with the
-             realize inputs that affect content (it is a versioned binary
-             envelope, and an old receipt simply fails to match, which is
-             the safe direction), THEN clone against them. Guarding on
-             ``lockIdentity`` alone is not enough, and a clone that is
-             usually right is worse than none.
-          2. Content-address the prefix on the realize inputs and make each
-             package's path a junction onto it. That makes ONE cache entry
-             serve four packages, which is the version worth having —
-             and it touches the receipt, the GC root set and the cache key,
-             so it needs reprobuild's own suite behind it.
-
-          NOT a third option, though it looks like one: collapsing the four
-          into a single =rust= package with =executableAlias=. That field
-          gives one realized file a second name on PATH; it does not let one
-          package stand in for four public interfaces, and doing it would
-          take away a consumer's ability to depend on =cargo= without
-          depending on =clippy=.
     - [ ] The clean-machine rehearsal. It needs the same thing M2's
           =e2e_cargo_built_tool_tier_from_source= needs — a worker whose
           network can be denied — and the two should share it: one that
