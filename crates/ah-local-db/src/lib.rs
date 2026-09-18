@@ -45,6 +45,7 @@ mod session_branch_compatibility;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
+pub mod session_obligations;
 pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
@@ -204,7 +205,21 @@ pub use safety_action_store::{
 
 /// Database-time helpers (Durable-Execution-State-and-HA M4 §4): lease
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
-pub use db_time::{db_now, db_now_plus};
+pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
+
+/// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
+/// continuation, and executor-assignment persistence.
+pub use session_obligations::{
+    ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
+    AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
+    ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission, LaunchFence,
+    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
+    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
+    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
+    StartEffects, StartPhase, StoredContinuationOperation,
+};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

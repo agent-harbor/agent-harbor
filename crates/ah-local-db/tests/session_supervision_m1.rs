@@ -3885,7 +3885,7 @@ fn legacy_session(id: &str, status: &str) -> SessionRecord {
         forked_from_session_id: None,
         forked_from_moment_id: None,
         forked_from_snapshot_id: None,
-        agentfs_branch_id: None,
+        agentharborfs_branch_id: None,
         base_snapshot_id: None,
         head_snapshot_id: None,
         starting_point_selection_kind: None,
@@ -5129,7 +5129,7 @@ fn fork_admission(
             branch_id: effects.branch_intent_id.clone(),
             resource_plans: vec![ResourceIntentPlan {
                 branch_id: effects.branch_intent_id.clone(),
-                provider: ResourceProvider::AgentfsBranch,
+                provider: ResourceProvider::AgentHarborFsBranch,
                 resource_kind: "writable-branch".to_string(),
                 planned_name: unique("fork-branch"),
                 idempotency_token: effects.resource_intent_ids[0].clone(),

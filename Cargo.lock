@@ -757,6 +757,7 @@ dependencies = [
 name = "ah-activation-store"
 version = "0.1.0"
 dependencies = [
+ "ah-domain-types",
  "ah-test-paths",
  "assert_cmd",
  "serde",
@@ -2211,6 +2212,7 @@ dependencies = [
 name = "ah-local-db"
 version = "0.5.0"
 dependencies = [
+ "ah-activation-store",
  "ah-connectivity",
  "ah-domain-types",
  "ah-vault-crypto",

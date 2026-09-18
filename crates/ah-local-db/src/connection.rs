@@ -512,6 +512,33 @@ fn build_short_lived_schema_repair(
     }))
 }
 
+/// Serialize a native SQLite filename without interpreting path characters as
+/// URI syntax. In particular, Windows' `\\?\` prefix and literal `%`/`#` are
+/// path data, not a query, escape, or fragment. This performs no filesystem I/O.
+/// Relative SQLite-special basenames are qualified with `./` so literal
+/// `:memory:` and `file:...` names cannot select memory or a native SQLite URI.
+/// See <https://www.sqlite.org/uri.html> and SQLx's SQLite connect options.
+pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
+    if path.as_os_str().is_empty() || path.to_str().is_none() {
+        return Err(crate::Error::generic(
+            "SQLite filename must be nonempty UTF-8",
+        ));
+    }
+    let text = path.to_str().expect("UTF-8 checked above");
+    let qualified;
+    let filename = if text == ":memory:" || text.starts_with("file:") {
+        qualified = Path::new(".").join(path);
+        qualified.as_path()
+    } else {
+        path
+    };
+    Ok(SqliteConnectOptions::new()
+        .filename(filename)
+        .create_if_missing(true)
+        .to_url_lossy()
+        .to_string())
+}
+
 fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
     let raw_path = url.strip_prefix("sqlite:")?;
     let (raw_path, query) =
@@ -1858,6 +1885,12 @@ impl Database {
         let path = Self::default_daemon_path()?;
         let url = format!("sqlite:{}", path.display());
         Self::open(&url, &PoolConfig::default()).await
+    }
+
+    /// Open a known native SQLite filename, preserving literal URI characters.
+    /// URL/configuration callers should continue using [`Self::open`] instead.
+    pub async fn open_sqlite_path(path: &Path, config: &PoolConfig) -> crate::Result<Self> {
+        Self::open(&sqlite_url_from_path(path)?, config).await
     }
 
     /// Open a new database connection with the specified URL and pool configuration.

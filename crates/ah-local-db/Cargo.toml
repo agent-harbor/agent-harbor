@@ -14,6 +14,7 @@ repository.workspace = true
 ah-core-integration = []
 
 [dependencies]
+ah-activation-store = { workspace = true }
 ah-domain-types = { workspace = true }
 # M8c: envelope-encrypted + key-committing-AEAD-checksummed executor spool
 # segments reuse the vault's AEAD/seal/open layer rather than rolling new crypto.

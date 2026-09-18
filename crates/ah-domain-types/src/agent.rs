@@ -54,6 +54,214 @@ pub enum AgentSoftware {
     CloudJules,
 }
 
+/// Matching rule used by the canonical [`AgentSoftware`] alias registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentSoftwareAliasMatch {
+    /// Compare case-insensitively before punctuation normalization.
+    Exact,
+    /// Compare after lowercasing and removing `-` and `_`.
+    Normalized,
+}
+
+/// One executable alias-to-software mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AgentSoftwareAlias {
+    pub alias: &'static str,
+    pub software: AgentSoftware,
+    pub match_rule: AgentSoftwareAliasMatch,
+}
+
+const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
+    // `anti-gravity` is the historical clap alias for the CLI. It must be
+    // checked before punctuation normalization, which would collide with the
+    // distinct `antigravity` GUI integration.
+    AgentSoftwareAlias {
+        alias: "anti-gravity",
+        software: AgentSoftware::AntiGravity,
+        match_rule: AgentSoftwareAliasMatch::Exact,
+    },
+    AgentSoftwareAlias {
+        alias: "codex",
+        software: AgentSoftware::Codex,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "codexacp",
+        software: AgentSoftware::Codex,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "claude",
+        software: AgentSoftware::Claude,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "claudecode",
+        software: AgentSoftware::Claude,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "claudecodeacp",
+        software: AgentSoftware::Claude,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "copilot",
+        software: AgentSoftware::Copilot,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "githubcopilot",
+        software: AgentSoftware::Copilot,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "gemini",
+        software: AgentSoftware::Gemini,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "geminicli",
+        software: AgentSoftware::Gemini,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "googlegemini",
+        software: AgentSoftware::Gemini,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "opencode",
+        software: AgentSoftware::Opencode,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "opencodelocal",
+        software: AgentSoftware::Opencode,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "qwen",
+        software: AgentSoftware::Qwen,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "qwencode",
+        software: AgentSoftware::Qwen,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cursor",
+        software: AgentSoftware::CursorCli,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cursorcli",
+        software: AgentSoftware::CursorCli,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cursoragent",
+        software: AgentSoftware::CursorCli,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cursorgui",
+        software: AgentSoftware::Cursor,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cursorapp",
+        software: AgentSoftware::Cursor,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "goose",
+        software: AgentSoftware::Goose,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "grok",
+        software: AgentSoftware::Grok,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "grokbuild",
+        software: AgentSoftware::Grok,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "amp",
+        software: AgentSoftware::Amp,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "ampcode",
+        software: AgentSoftware::Amp,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "agy",
+        software: AgentSoftware::AntiGravity,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "agycli",
+        software: AgentSoftware::AntiGravity,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "antigravitycli",
+        software: AgentSoftware::AntiGravity,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "antigravity",
+        software: AgentSoftware::Antigravity,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "antigravitygui",
+        software: AgentSoftware::Antigravity,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "antigravitylauncher",
+        software: AgentSoftware::Antigravity,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "acp",
+        software: AgentSoftware::Acp,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "acpclient",
+        software: AgentSoftware::Acp,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cloudcodex",
+        software: AgentSoftware::CloudCodex,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cloudcopilot",
+        software: AgentSoftware::CloudCopilot,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cloudcursor",
+        software: AgentSoftware::CloudCursor,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "cloudjules",
+        software: AgentSoftware::CloudJules,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+];
+
 impl std::fmt::Display for AgentSoftware {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.cli_arg())
@@ -339,29 +547,24 @@ impl AgentSoftware {
     ///
     /// Accepts various formats like "claude", "claude-code", "ClaudeCode", etc.
     pub fn from_str_flexible(s: &str) -> Option<Self> {
-        match s.to_lowercase().replace(['-', '_'], "").as_str() {
-            "codex" | "codexacp" => Some(AgentSoftware::Codex),
-            "claude" | "claudecode" | "claudecodeacp" => Some(AgentSoftware::Claude),
-            "copilot" | "githubcopilot" => Some(AgentSoftware::Copilot),
-            "gemini" | "geminicli" | "googlegemini" => Some(AgentSoftware::Gemini),
-            "opencode" | "opencodelocal" => Some(AgentSoftware::Opencode),
-            "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
-            "cursor" | "cursorcli" | "cursoragent" => Some(AgentSoftware::CursorCli),
-            "cursorgui" | "cursorapp" => Some(AgentSoftware::Cursor),
-            "goose" => Some(AgentSoftware::Goose),
-            "grok" | "grokbuild" => Some(AgentSoftware::Grok),
-            "amp" | "ampcode" => Some(AgentSoftware::Amp),
-            "agy" | "agycli" | "antigravitycli" => Some(AgentSoftware::AntiGravity),
-            "antigravity" | "antigravitygui" | "antigravitylauncher" => {
-                Some(AgentSoftware::Antigravity)
-            }
-            "acp" | "acpclient" => Some(AgentSoftware::Acp),
-            "cloudcodex" => Some(AgentSoftware::CloudCodex),
-            "cloudcopilot" => Some(AgentSoftware::CloudCopilot),
-            "cloudcursor" => Some(AgentSoftware::CloudCursor),
-            "cloudjules" => Some(AgentSoftware::CloudJules),
-            _ => None,
+        if let Some(entry) = AGENT_SOFTWARE_ALIASES.iter().find(|entry| {
+            entry.match_rule == AgentSoftwareAliasMatch::Exact
+                && entry.alias.eq_ignore_ascii_case(s)
+        }) {
+            return Some(entry.software);
         }
+        let normalized = s.to_lowercase().replace(['-', '_'], "");
+        AGENT_SOFTWARE_ALIASES
+            .iter()
+            .find(|entry| {
+                entry.match_rule == AgentSoftwareAliasMatch::Normalized && entry.alias == normalized
+            })
+            .map(|entry| entry.software)
+    }
+
+    /// Return the single executable alias inventory used by flexible parsing.
+    pub fn canonical_aliases() -> &'static [AgentSoftwareAlias] {
+        AGENT_SOFTWARE_ALIASES
     }
 
     /// Get all available agent software variants.

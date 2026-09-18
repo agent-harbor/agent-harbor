@@ -2957,7 +2957,7 @@ impl SessionObligationStore {
              launch_surface_id, management_mode, desired_progress, observed_execution, \
              terminal_evidence_kind, terminal_evidence_json, legacy_status, profile_generation, \
              execution_epoch, start_phase, admitted_at, updated_at) \
-             SELECT 'legacy:' || id, {selected_org}, id, task_id, agentfs_branch_id, \
+             SELECT 'legacy:' || id, {selected_org}, id, task_id, agentharborfs_branch_id, \
              'legacy_session_projection', \
              CASE WHEN status IN ('completed','failed','cancelled','stopped') \
                   THEN 'legacy_terminal' ELSE 'legacy_unmanaged' END, \
