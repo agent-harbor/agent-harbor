@@ -299,6 +299,21 @@
       status: passing
       file: crates/ah-rest-server/tests/executor_self_enroll.rs
 
+    - test_name: test_unauthenticated_self_enroll_denial_is_logged
+      description: A self-enroll carrying no authenticated principal is refused AND recorded; the deny row carries the tenant's anonymous actor marker, which is a digest rather than a raw value and is no principal's pseudonym, and it links into the tenant's own hash chain
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_enroll_share_widens_owner_scoped_executor_to_team
+      description: The real ah binary resolves the executor id from its staged bootstrap payload, POSTs to the documented share route with the platform session belonging to that server, widens the enrollment for a team the caller belongs to, and is refused with no authorization row written for a team the caller does not
+      status: passing
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
+
+    - test_name: test_unauthenticated_share_denial_is_logged
+      description: An anonymous executor.share refusal appends exactly one deny row carrying the tenant's unauthenticated-actor marker, the tenant's policy version, and the target executor id, while the wire code stays share_forbidden so the caller cannot distinguish itself from an unauthorized one
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
 *** Out of scope
     - Daemon behavior: the reconciliation pass that calls this mint (M2)
     - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
@@ -431,18 +446,52 @@
     load-bearing assertion would fail for a reason that has nothing to do with
     self-enrollment.
 
-    **Two gaps this milestone knowingly leaves open.** First, the decision
-    record covers every exit that has an actor to pseudonymize, but the
-    `403 self_enroll_forbidden` for a request carrying *no* authenticated
-    principal returns before a `DecisionContext` exists and so writes no row —
-    there is no actor to hash, and inventing one would put a fictional
-    pseudonym in the evidence. Second, `ah enroll share --team` is covered on
-    the side that enforces anything: `share_executor` is exercised through the
-    real handler for owner-only widening, live team membership, and immediate
-    withdrawal when a member leaves the team. The CLI plumbing around it
-    (resolving the enrollment, reading the staged `vm_id`, picking the platform
-    session) has no test of its own; it does no authorization, but a regression
-    in it would surface as a broken command rather than a failing suite.
+    **The decision record has no unlogged exit.** A request carrying *no*
+    authenticated principal is refused before any authorization question is
+    asked, and that refusal is now recorded like every other one. The obstacle
+    was `actor_id_hash`: there is no principal to pseudonymize, and the two
+    obvious answers are both dishonest — a raw sentinel breaks the column's
+    "only ever a digest" invariant, and `hash_actor(org, "anonymous")`
+    fabricates a person by making the row indistinguishable from the pseudonym
+    of a principal actually named `anonymous`. The answer is
+    `hash_unauthenticated_actor`: the same shape (64 hex characters,
+    tenant-scoped, no raw value) under its **own domain separator**, so
+    producing it from `hash_actor` would take a cross-domain SHA-256 collision
+    and a reader can conclude "this decision had no principal" from the value
+    alone. The tenant is never in doubt — `TenantContext` is a required
+    extractor and every middleware path that reaches the handler inserts one —
+    so the row links into the chain of the organization whose fleet the caller
+    tried to join, keeping that chain contiguous. Every row under the marker is
+    a deny by construction, and the rate-limit counter reads only ALLOW rows,
+    so the marker being shared across a tenant's anonymous callers can never
+    spend anybody's budget. The wire code stays `403 self_enroll_forbidden`
+    (API.md's contract) while the record says `self_enroll_unauthenticated`:
+    the response is a contract and the record is evidence, and neither is bent
+    to match the other.
+
+    **`ah enroll share --team` is covered on both sides.** `share_executor` is
+    exercised through the real handler for owner-only widening, live team
+    membership, and immediate withdrawal when a member leaves the team. The CLI
+    plumbing around it — resolving the enrollment, reading the staged `vm_id`,
+    picking the platform session — is covered by
+    `test_enroll_share_widens_owner_scoped_executor_to_team`, which runs the
+    real `ah` binary against the real handler over real HTTP. Only the tenant
+    middleware is stood in for, because turning a bearer token into a principal
+    is precisely the input that test needs to vary, and the stand-in does it the
+    same way: no recognized token, no principal, no handler.
+
+    **`executor.share` logs its anonymous refusals too.** Closing the
+    `self_enroll` hole exposed the identical one next door: `share_executor`
+    refused a request with no authenticated principal before its
+    `DecisionContext` existed, so the one class of caller most worth having
+    evidence about left none. Sharing is the verb that widens who may be placed
+    onto a machine, which makes an unattributable attempt at it exactly what an
+    operator would later go looking for. The handler now resolves the principal
+    to an `Option`, builds the context from the policy read (which supplies the
+    `policy_version` and `access_epoch` a row must pin), and denies through
+    `deny_as`. The wire code stays `share_forbidden` so an anonymous caller
+    still cannot distinguish itself from an unauthorized one; only the record
+    separates them, by `reason_code` and the actor marker.
 
 *** Key Source Files
     - platform/crates/ah-platform-api/src/middleware.rs - Permission::SelfEnrollExecutor and the role_grants rows that grant it to every member role.
@@ -460,6 +509,7 @@
     - crates/ah-cli/src/daemon/runtime.rs - ah server start now applies the executor environment overrides.
     - crates/ah-rest-server/tests/executor_self_enroll.rs - The six lower-layer verification tests plus the rate-limit and rotation regressions.
     - crates/ah-cli/tests/self_enroll_quic_e2e.rs - The real-server, real-daemon, real-QUIC verification test.
+    - crates/ah-cli/tests/ah_enroll_cli_tests.rs - The ah enroll share CLI verification test and its real-handler HTTP fixture.
 
 ** M2: Daemon-owned automatic fleet enrollment
    :PROPERTIES:

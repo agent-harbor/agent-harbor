@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish the independently reviewed root integration only after its normal signed merge and actual committed-HEAD source contracts pass, then satisfy PR546 required CI and protected dev landing. Final commit and HEAD-check results are recorded in the final-root-review evidence checkpoint. Landed platform50a2 has a fresh exact GitHub Nix attestation; no new milestone. Product CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
+  :next_steps: Publish the independently reviewed a3eee+70652df integration only after its normal signed merge and actual HEAD checks recorded in the external review checkpoint, preserving attested platform50a2; then require PR546 CI/protected landing. Serial focused native review and the real wrong-pin mutation pass; the upstream Unix-only enroll-share integration test remains locally unqualified, not a Windows zero-test pass. No new milestone. Product CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
   :last_updated: 2026-09-18
   :current_milestone: EX18e
-  :executive_summary: EX18e is implemented and published as e1bdd, not yet landed in product dev. Platform repairs 0353738 and 50a2ed5 are reviewed, signed and landed; fresh actual GitHub Nix attestation confirms final50a2. Independent review accepts the nine-path root reconciliation and unchanged feature bytes. Normal signed-merge and actual HEAD-check verdicts are separate recorded publication gates; PR546 required CI and protected product landing remain open.
+  :executive_summary: EX18e is implemented and published as e1bdd, not yet landed in product dev. Signed a3eee294 completes the accepted nine-path integration and real HEAD source checks. Independent review accepts the pinned upstream70652df integration, preserving all EX18e bytes and landed, attested platform50a2 while retaining the upstream anonymous-denial logging and enroll-share coverage. Serial focused native qualification and the wrong-pin mutation pass; normal merge/HEAD evidence is recorded separately before publication. PR546 required CI/protected landing remain open.
   :END:
 
 * Introduction
@@ -105,6 +105,66 @@
       status: passing
 
 *** Implementation Details
+    Single-commit upstream sync (2026-09-18): signed, reviewed
+    =a3eee29451e133430e7b45ee94f53c3e115a7ce8= passed actual committed-HEAD
+    source and release-identity contracts before fresh fetch found exactly
+    =70652dfbfc65728780d44d035c768d19b691a190= above =02e7=. The normal
+    no-commit merge preserves its six non-lock paths exactly. The only conflict
+    is the upstream platform lock tuple advancing to older =806=; retaining
+    the independently accepted =50a2= tuple leaves =flake.lock= byte-identical
+    to =a3eee=. Platform stays clean at =50a2=, all three source oracles and
+    legacy identity are unchanged, and no new Nix attestation is needed.
+    All 18 actual locked metadata graphs pass (2187-byte
+    =ex18e-upstream706-metadata-20260918.log=), as does the normal real
+    source-pin contract (72-byte =ex18e-upstream706-source-pin-20260918.log=).
+    The new CLI share test is inside the pre-existing file-wide =cfg(unix)=
+    guard. It is not run as an empty Windows selection. Upstream Fleet-Connect
+    marks it passing, but no new unique runtime log is supplied there, and no
+    explicit workflow lane for this integration binary is found; required
+    general Rust CI uses unit shards. This is inherited Unix coverage not
+    locally qualified, not permission to remove the guard or expand CI.
+    Native focused local-db library and REST enrollment gates retain normal
+    PostgreSQL/resource setup and =--locked --retries 0=; the handler fixtures
+    themselves use the existing in-process database rather than proving a new
+    PostgreSQL handler path. The final serial local-db gate passes 302/302,
+    zero skips (73597-byte =ex18e-upstream706-local-db-serial-20260918.log=,
+    retained JUnit 58308 bytes); REST passes 12/12, zero skips (12564-byte
+    =ex18e-upstream706-rest-20260918.log=, retained JUnit 3481 bytes).
+    The original 302-pass local-db log is retained as provisional recipe
+    evidence because the REST prelude overlapped; REST's actual database,
+    test and report phase began after local-db shutdown and JUnit capture.
+    The final local-db rerun began only after REST fully exited; subsequent
+    recipes are serial. All applicable normal seven-path hooks pass without
+    rewrites (26807-byte =ex18e-upstream706-seven-path-hooks-20260918.log=),
+    including strict workspace all-target Clippy, actual per-file rustfmt,
+    and milestone lint with a freshly built CLI. Unmatched hooks are not
+    claimed as executed. Only this result/status prose was updated afterward;
+    independent review owns final ledger checks. At that author boundary the
+    integration was uncommitted and unpublished, awaiting the review below.
+
+    Independent upstream706 review (2026-09-18) verifies all six upstream
+    non-lock blobs exactly, all 23 non-ledger feature files against signed
+    =e1bdd=, and the unchanged attested =50a2= source identity. Author JUnit
+    contains the stated 302 and 12 actual tests plus one setup entry per file.
+    Serial independent native reruns pass the new local-db case (1 executed,
+    301 deliberately filtered, no ignored tests) and the complete REST target
+    (12/12, zero skips). Logs are
+    =ex18e-upstream706-review-local-db-qualified-20260918.log= and
+    =ex18e-upstream706-review-rest-20260918.log=, with separate retained JUnit.
+    The initial reviewer filter invocation failed at Bash parsing before any
+    test executed; its log is retained, not counted as test evidence.
+    Temporarily restoring the actual upstream =806= tuple in =flake.lock=
+    causes the unchanged real-HEAD release guard to reject precisely the
+    unreviewed immutable input. Exact restoration of =50a2= passes the same
+    guard; no expected value, test assertion or platform checkout was changed.
+    The wrong-pin and restored-positive logs retain both control outcomes.
+    Genuine signed-merge hooks, actual postcommit HEAD contracts, signature,
+    expected-parent and clean-tree checks are recorded in
+    =D:/ah/repro-support/ex18e-upstream706-review-evidence-20260918.json=
+    before publication rather than assuming future verdicts here. Prior
+    full-root/full-spec failures and the Unix-only CLI limitation remain open;
+    this bounded integration does not claim a new broad-suite or protected-CI pass.
+
     Final independent root review (2026-09-18) accepts the exact nine-path
     =b06f7b8 + 02e7= integration against the landed =50a2ed5= GitHub source
     attestation. All three independent revision/NAR/time oracles, product lock,

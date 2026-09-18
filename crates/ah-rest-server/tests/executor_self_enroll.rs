@@ -16,6 +16,8 @@
 //! 4. `test_self_enrolled_executor_is_owner_scoped_for_placement`
 //! 5. `test_self_enroll_cannot_claim_another_tenants_device`
 //! 6. `test_self_enroll_decisions_are_logged_allow_and_deny`
+//! 7. `test_unauthenticated_self_enroll_denial_is_logged` — the decision-record
+//!    contract's remaining exit: a request with no authenticated principal.
 //!
 //! The seventh (`e2e_self_enroll_token_redeems_over_real_quic`) is the
 //! higher-layer companion and lives in
@@ -861,6 +863,195 @@ async fn test_self_enroll_decisions_are_logged_allow_and_deny() {
     );
 }
 
+/// §3.4.1 says **every** decision on a privileged verb appends a row, and the
+/// one exit M1 reached without writing one was the `403` for a request carrying
+/// no authenticated principal at all — there was no actor to pseudonymize.
+///
+/// That path is reachable in production: in multi-tenant mode an `AhSdkToken`
+/// resolves a real `TenantContext` alongside
+/// `AuthenticatedTenantPrincipal::default()` (see
+/// `middleware/tenant.rs::resolve_tenant_from_request_credentials`), and so does
+/// any upstream-injected tenant context. An unauthenticated attempt on
+/// somebody's fleet is precisely the event an evidence trail exists for.
+///
+/// What the row may say about the actor is the delicate part, and this test
+/// pins all three halves of the answer: the column holds a digest (never a raw
+/// value), that digest is **not** the pseudonym of any principal — including
+/// the sentinel names an implementation might reach for — and the row still
+/// links into the tenant's own chain rather than a chain of its own.
+#[tokio::test]
+async fn test_unauthenticated_self_enroll_denial_is_logged() {
+    const ORG: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    /// Display metadata the caller controls. None of it may reach the record.
+    const DEVICE_NAME: &str = "alice-mbp";
+
+    // Multi-tenant: the single-user deployment is the one mode in which a
+    // missing user id is not ambiguity (there is exactly one principal), and it
+    // therefore mints instead of refusing. The hole being closed is the hosted
+    // one.
+    let mut config = ServerConfig::default();
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some(GATEWAY_URL.to_string());
+    config.deployment_mode = ah_rest_server::DeploymentMode::MultiTenant;
+    let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
+    let tenant_ctx = tenant(ORG);
+    let log = PolicyDecisionLogStore::new(state.db.pool());
+
+    // Pin a non-default policy version so the assertions below prove the row is
+    // stamped from the tenant's policy rather than from a constant.
+    OrgExecutorPolicyStore::new(state.db.pool())
+        .set_self_enroll_allowed(ORG, true, "acme-fleet-policy", "v9", 0)
+        .await
+        .expect("set policy");
+
+    // No principal at all — user_id AND role absent, which is exactly what the
+    // SDK-token and upstream-context paths insert.
+    let anonymous = AuthenticatedTenantPrincipal::default();
+    assert_eq!(anonymous.user_id, None, "this test's premise");
+
+    let denied = self_enroll(
+        Extension(tenant_ctx.clone()),
+        Extension(anonymous),
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(SelfEnrollRequest {
+            device_id: DEVICE_A.to_string(),
+            device_name: Some(DEVICE_NAME.to_string()),
+            platform: None,
+        }),
+    )
+    .await;
+
+    // The wire contract is unchanged: API.md documents `self_enroll_forbidden`,
+    // and this 403 must not distinguish itself from the authorization denials.
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let (code, _) = error_detail(denied).await;
+    assert_eq!(code, "self_enroll_forbidden");
+
+    // (1) The decision is on the record.
+    let rows = log.list_for_tenant(ORG).await.expect("read decision log");
+    assert_eq!(
+        rows.len(),
+        1,
+        "a refusal with no principal must still append exactly one row; got {rows:?}"
+    );
+    let row = &rows[0];
+
+    // (2) It records a DENY on the self-enroll verb, and says precisely why.
+    assert_eq!(row.decision, PolicyDecisionOutcome::Deny);
+    assert_eq!(row.verb, "executor.self_enroll");
+    assert_eq!(
+        row.reason_code, "self_enroll_unauthenticated",
+        "the record is evidence and may be more precise than the wire code"
+    );
+    assert_eq!(
+        row.policy_version, "v9",
+        "the row must pin the tenant's policy version"
+    );
+    assert!(!row.request_id.is_empty());
+    assert!(!row.trace_id.is_empty());
+    let logged_executor = row.executor_id.as_deref().expect("the row names the target executor");
+    assert!(
+        logged_executor.starts_with("byo-"),
+        "the row must name the derived executor id, got {logged_executor:?}"
+    );
+
+    // (3) No raw principal identifier — and no raw anything else the caller
+    // supplied. The actor column holds a digest, so there is no room for one.
+    assert_eq!(row.actor_id_hash.len(), 64);
+    assert!(
+        row.actor_id_hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "actor_id_hash must be a digest, not a literal: {}",
+        row.actor_id_hash
+    );
+    let serialized = format!("{row:?}");
+    for raw in [DEVICE_A, DEVICE_NAME] {
+        assert!(
+            !serialized.contains(raw),
+            "a raw caller-supplied value leaked into the decision row: {serialized}"
+        );
+    }
+
+    // (4) The digest is the tenant's "no principal" marker, and it is nobody's
+    // pseudonym. A fabricated actor — `hash_actor(org, "anonymous")` and
+    // friends — would put a fictional person in the evidence, so the marker
+    // must be distinguishable from every one of them.
+    assert_eq!(
+        row.actor_id_hash,
+        ah_local_db::hash_unauthenticated_actor(ORG),
+        "an unauthenticated denial must carry the tenant's anonymous marker"
+    );
+    for fabricated in [
+        "",
+        "anonymous",
+        "unauthenticated",
+        "none",
+        "null",
+        "nobody",
+        "-",
+        "single-user",
+        ORG,
+    ] {
+        assert_ne!(
+            row.actor_id_hash,
+            hash_actor(ORG, fabricated),
+            "the marker must not be the pseudonym of a principal named {fabricated:?}"
+        );
+    }
+    // It is tenant-scoped like every other actor value, so two organizations'
+    // logs still cannot be joined on "the anonymous one".
+    assert_ne!(
+        row.actor_id_hash,
+        ah_local_db::hash_unauthenticated_actor("some-other-org")
+    );
+
+    // (5) The row lives in THIS tenant's chain — the organization whose fleet
+    // the caller tried to join — and a subsequent authenticated decision links
+    // onto it rather than starting a chain beside it.
+    assert_eq!(row.seq, 1);
+    assert_eq!(
+        row.prev_hash,
+        ah_local_db::policy_decision_log::GENESIS_PREV_HASH.to_vec()
+    );
+    assert_eq!(log.verify_chain(ORG).await.expect("verify"), Ok(()));
+
+    let allowed = mint_self_enroll(
+        &state,
+        &tenant_ctx,
+        &member("user-alice", "viewer"),
+        DEVICE_B,
+    )
+    .await;
+    assert_eq!(
+        allowed.status(),
+        StatusCode::OK,
+        "the anonymous denial must not have poisoned the tenant"
+    );
+    let rows = log.list_for_tenant(ORG).await.expect("read decision log");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].seq, 2);
+    assert_eq!(
+        rows[1].prev_hash, rows[0].event_hash,
+        "the authenticated decision must link onto the anonymous one"
+    );
+    assert_ne!(
+        rows[1].actor_id_hash, rows[0].actor_id_hash,
+        "a real principal must never share the anonymous marker"
+    );
+    assert_eq!(log.verify_chain(ORG).await.expect("verify"), Ok(()));
+
+    // (6) The marker is shared by every anonymous caller of this tenant, which
+    // is safe only because it can never buy anything: the rate-limit counter
+    // reads ALLOW rows, and an unauthenticated decision is always a deny.
+    assert_eq!(
+        log.count_allows_since(ORG, &row.actor_id_hash, "executor.self_enroll", 0)
+            .await
+            .expect("count"),
+        0,
+        "an unauthenticated denial must never count toward anyone's mint budget"
+    );
+}
+
 // =============================================================================
 // Rate limiting (the `403 self_enroll_forbidden` deliverable's companion)
 // =============================================================================
@@ -1001,4 +1192,108 @@ async fn a_fresh_database_has_the_policy_decision_log() {
         .await
         .expect("the migration must have created policy_decision_log");
     assert_eq!(count, 0);
+}
+
+/// An anonymous refusal on `executor.share` is a decision, and §3.4.1 says every
+/// decision for a privileged verb — allow *and* deny — is on the record.
+///
+/// `share_executor` had the same hole `self_enroll` did: the "no authenticated
+/// user" branch refused before a `DecisionContext` existed, so the one class of
+/// caller most worth having evidence about was the one class that left none.
+/// Sharing is the verb that widens who may be placed onto a machine, which makes
+/// an unattributable attempt at it exactly the thing an operator would later go
+/// looking for.
+#[tokio::test]
+async fn test_unauthenticated_share_denial_is_logged() {
+    const ORG: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const TARGET_EXECUTOR: &str = "byo-deadbeefdeadbeef-alice-mbp";
+    const TEAM: &str = "team-platform";
+
+    let mut config = ServerConfig::default();
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some(GATEWAY_URL.to_string());
+    config.deployment_mode = ah_rest_server::DeploymentMode::MultiTenant;
+    let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
+    let tenant_ctx = tenant(ORG);
+    let log = PolicyDecisionLogStore::new(state.db.pool());
+
+    // A non-default policy version, so an assertion on it cannot be satisfied by
+    // a hardcoded constant.
+    OrgExecutorPolicyStore::new(state.db.pool())
+        .set_self_enroll_allowed(ORG, true, "acme-fleet-policy", "v11", 0)
+        .await
+        .expect("set policy");
+
+    let anonymous = AuthenticatedTenantPrincipal::default();
+    assert_eq!(anonymous.user_id, None, "this test's premise");
+
+    let denied = share_executor(
+        Extension(tenant_ctx.clone()),
+        Extension(anonymous),
+        State(state.clone()),
+        Path(TARGET_EXECUTOR.to_string()),
+        HeaderMap::new(),
+        Json(ShareExecutorRequest {
+            team_id: TEAM.to_string(),
+        }),
+    )
+    .await;
+
+    // The wire contract is unchanged: an anonymous caller must not be able to
+    // tell itself apart from an unauthorized one.
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let (code, _) = error_detail(denied).await;
+    assert_eq!(code, "share_forbidden");
+
+    let rows = log.list_for_tenant(ORG).await.expect("read decision log");
+    assert_eq!(
+        rows.len(),
+        1,
+        "an anonymous share refusal must still append exactly one row; got {rows:?}"
+    );
+    let row = &rows[0];
+
+    assert_eq!(row.decision, PolicyDecisionOutcome::Deny);
+    assert_eq!(row.verb, "executor.share");
+    assert_eq!(
+        row.reason_code, "share_unauthenticated",
+        "the record may be more precise than the wire code, and here it must be"
+    );
+    assert_eq!(
+        row.policy_version, "v11",
+        "the row must pin the tenant's policy version, not a constant"
+    );
+    assert_eq!(
+        row.executor_id.as_deref(),
+        Some(TARGET_EXECUTOR),
+        "the row must name the executor the caller tried to widen"
+    );
+
+    // The actor is a digest and is the tenant's "no principal" marker — not a
+    // fabricated person, and not a raw value.
+    assert_eq!(row.actor_id_hash.len(), 64);
+    assert!(
+        row.actor_id_hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "actor_id_hash must be a digest: {}",
+        row.actor_id_hash
+    );
+    assert_eq!(
+        row.actor_id_hash,
+        ah_local_db::hash_unauthenticated_actor(ORG),
+        "an unauthenticated denial must carry the tenant's anonymous marker"
+    );
+    for fabricated in ["", "anonymous", "unauthenticated", "none", "nobody"] {
+        assert_ne!(
+            row.actor_id_hash,
+            ah_local_db::hash_actor(ORG, fabricated),
+            "the marker must not collide with the pseudonym of a principal named {fabricated:?}"
+        );
+    }
+
+    // Nothing the caller supplied appears in the clear.
+    let serialized = format!("{row:?}");
+    assert!(
+        !serialized.contains(TEAM),
+        "a raw caller-supplied value leaked into the decision row: {serialized}"
+    );
 }
