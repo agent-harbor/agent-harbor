@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789764945434,
+  "lastUpdate": 1789770498283,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -4742,6 +4742,192 @@ window.BENCHMARK_DATA = {
             "value": 295.97,
             "unit": "ms",
             "extra": "296 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "c75cad147a85cb98eefa7a5058955d537ddc34b4",
+          "message": "refactor(computer-use): drop the dead capture buffer from the notification path\n\n`buffer_for_capture` returned a fresh, unshared `SpeechEventBuffer`, so the\n`buffer.push(...)` loop after the capture wrote into an `Arc` nothing else held\nand dropped it on return. Its doc comment claimed the events were \"queryable\nbefore the process exits\", which they were not.\n\nThe log file is the only channel out of this capture -- the notification\nbackend is a bounded, self-contained run with no long-lived manager to hang a\nbuffer off, and `sr-get-speech` reads the log from a separate process anyway.\nRemove the buffer and say that in the comment instead of overstating it.\n\nBehaviour is unchanged: the log append was already the durable step and is what\nthe e2e measures. 227 desktop unit tests pass.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-19T00:56:34+03:00",
+          "tree_id": "9a7bd06ac526f1c14d8fafb75b6cc7c1ca5f44db",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/c75cad147a85cb98eefa7a5058955d537ddc34b4"
+        },
+        "date": 1789770496324,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 4196.11,
+            "unit": "ms",
+            "extra": "4196 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 4196.11,
+            "unit": "ms",
+            "extra": "4196 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 4245.32,
+            "unit": "ms",
+            "extra": "4245 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 13.55,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 4211.46,
+            "unit": "ms",
+            "extra": "4211 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 24.34,
+            "unit": "ms",
+            "extra": "24 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 314.38,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 314.38,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 479.98,
+            "unit": "ms",
+            "extra": "480 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 87.38,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 102.27,
+            "unit": "ms",
+            "extra": "102 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 287.69,
+            "unit": "ms",
+            "extra": "288 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 114.07,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 114.07,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 589.41,
+            "unit": "ms",
+            "extra": "589 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 116.18,
+            "unit": "ms",
+            "extra": "116 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 140.63,
+            "unit": "ms",
+            "extra": "141 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 332.12,
+            "unit": "ms",
+            "extra": "332 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
