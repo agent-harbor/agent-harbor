@@ -735,56 +735,63 @@
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] Make the MSI build need no network. Scoped properly now, against
-          electron-builder's own source rather than against its log output,
-          and the blocker turned out to be a different one than recorded.
+    - [ ] Make the MSI build need no network. Measured now rather than
+          reasoned about, because reasoning about it produced two wrong
+          answers in a row.
 
-          **=winCodeSign= is NOT needed, on Windows, without a certificate.**
-          That was the recorded blocker, on the grounds that the archive
-          bundles Microsoft's =signtool= and so raises the same
-          redistribution question as the vendor-binary agents. It does not
-          arise. Two code paths reach =getSignVendorPath()= and neither runs
-          here: =winPackager.js= uses =executeAppBuilder rcedit= when
-          =process.platform= is =win32= or =darwin= and only falls back to
-          the wine/=winCodeSign= path on Linux; and =signUsingSigntool=
-          returns =false= at its =cscInfo == null && !customSign= branch,
-          which is BEFORE the vendor path is resolved. The "signing with
-          signtool.exe" line in the build log is printed by =signWindows=
-          before that check, which is what made it look otherwise.
+          **What a cold cache actually costs, measured.** Pointing
+          =ELECTRON_BUILDER_CACHE= at an empty directory and running
+          =yarn workspace agent-harbor-gui run build= downloads FOUR
+          archives, 9.8 MB, and succeeds:
 
-          So the set is three entries, all redistributable: =wix-4.0.0.5512.2=
-          (already a package), =nsis-3.0.4.1=, and =nsis-resources-3.4.1=.
-          Both nsis archives were fetched and their SHA-512s match the
-          constants in =NsisTarget.js= and =nsisUtil.js= byte for byte, so
-          the artefacts are pinned and identified:
+          | artefact                | size    | sha256                                                             |
+          |-------------------------+---------+--------------------------------------------------------------------|
+          | =winCodeSign-2.6.0=     | 5.6 MB  | =cdaec7154dda7cc31f88d886e2489379a0625a737d610b5ae7f62a12f16743a4=   |
+          | =wix-4.0.0.5512.2=      | 2.2 MB  | already packaged as =wix=                                            |
+          | =nsis-3.0.4.1=          | 1.3 MB  | =9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa=   |
+          | =nsis-resources-3.4.1=  | 731 kB  | =593a9a92ef958321293ac6a2ee61e64bf1bd543142a5bd6b3d310709cc924103=   |
 
-          | artefact              | sha256                                                           |
-          |-----------------------+------------------------------------------------------------------|
-          | =nsis-3.0.4.1=          | =9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa= |
-          | =nsis-resources-3.4.1=  | =593a9a92ef958321293ac6a2ee61e64bf1bd543142a5bd6b3d310709cc924103= |
+          The two nsis SHA-512s match the constants in =NsisTarget.js= and
+          =nsisUtil.js= byte for byte, so those artefacts are identified as
+          well as pinned.
 
-          Note that the stdlib's existing =nsis= package is NOT the one to
-          point at: it pins NSIS 3.12 from SourceForge, while
-          electron-builder wants electron-builder-binaries' repackaged
-          3.0.4.1 with its own plugin set. Different version, different
-          layout.
+          **And a pre-populated cache means ZERO downloads**, verified by
+          re-running against the now-warm directory: no =downloading= line,
+          both the MSI and the NSIS installer produced. So the mechanism is
+          settled — the remaining work is only where the four directories
+          come from, and it is three packages plus a materialisation step
+          that junctions four prefixes into
+          =$ELECTRON_BUILDER_CACHE/{wix,nsis}/<name>-<version>=.
 
-          **The real blocker is a modelling gap.** =nsis-resources-3.4.1= is
-          a flat archive of =plugins/x86-unicode/*.dll= and friends with NO
-          executable in it at all, and reprobuild's tarball provisioning
-          assumes a package IS a command: an empty =executablePath= defaults
-          to =bin/<executableName>=, and the realizer's post-condition then
-          fails with "materialized tarball lacks executable". Pointing
-          =executablePath= at one of the DLLs would satisfy the check and
-          put =plugins/x86-unicode= on PATH, which is both untrue and a
-          waste of the Windows PATH budget M9 measured.
+          **Correction: =winCodeSign= IS fetched.** An earlier revision of
+          this task said it was not, from reading electron-builder's code:
+          =winPackager.js= takes the wine/=winCodeSign= branch only on
+          Linux, and =signUsingSigntool= returns at its =cscInfo == null=
+          branch before resolving the vendor path. The build disagrees. It
+          downloads =winCodeSign-2.6.0= during
+          "updating asar integrity executable resource", BEFORE the first
+          "no signing info identified, signing is skipped" — so the resolve
+          happens on a path the two greps above did not cover. The lesson is
+          the general one: for a question about what a tool DOES, run it.
 
-          So closing this needs reprobuild to be able to say "this package
-          is a DIRECTORY, not a command" for a tarball entry — the same
-          distinction the from-source side already makes with its =files=
-          member kind. That is the piece to design first; the two packages
-          and the =ELECTRON_BUILDER_CACHE= materialisation are
-          straightforward once it exists.
+          That matters because =winCodeSign= bundles Microsoft's =signtool=,
+          so publishing it to the SHARED cache raises the same
+          redistribution question M6 raises for the vendor-binary agents.
+          Worth one more experiment before designing around it: delete just
+          that entry from a warm cache and rebuild. If the build succeeds
+          without re-fetching it, the download is a resolve the Windows path
+          never consumes, and the package can be scoped
+          fetch-on-user-behalf rather than published.
+
+          **The modelling objection recorded here earlier was also wrong.**
+          =nsis-resources-3.4.1= carries no executable, and tarball
+          provisioning does assume a package is a command — but the catalog
+          already has the idiom for this: =mesa_gl_headers=, =xorgproto=,
+          =hwdata= and =wayland_protocols= all point =executablePath= at an
+          ANCHOR file (a header, a =.pc=, a data file) rather than at a
+          program. =nsis-resources= can do the same. The only real cost is
+          that the anchor's directory lands on PATH, which on Windows spends
+          from the ~1 KB of headroom M9 measured.
 
 ** M4: Python, uv, and the lint / prek gate
    :PROPERTIES:
