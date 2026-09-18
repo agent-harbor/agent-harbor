@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The remaining work is four pieces of infrastructure, each blocking more than one milestone. A worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. An npm provisioning channel unblocks four of the ten coding agents (M6) -- and it is two tasks, not one: two of the four publish zero-dependency bundles and need only a command that runs a script through an interpreter, while the other two need a real closure resolver. Sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8). And `ELECTRON_BUILDER_CACHE` pointed at materialised prefixes is what makes the MSI build need no network (M3) — four cache entries, one of which bundles Microsoft's signtool and so raises the same redistribution question as the vendor-binary agents.
+  :next_steps: The remaining work is three pieces of infrastructure plus one machine. The machine first: M1's full `just test-rust` needs more than 44 GB of `target` on a single-job build, which this workstation does not have -- it is a CI-runner job, and the CI work landed here is what makes that leg affordable. A worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. An npm provisioning channel unblocks four of the ten coding agents (M6) -- and it is two tasks, not one: two of the four publish zero-dependency bundles and need only a command that runs a script through an interpreter, while the other two need a real closure resolver. Sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8).
   :last_updated: 2026-09-18
   :current_milestone: M8
-  :executive_summary: M0, M2, M4 and M9 are complete; M1, M3, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
+  :executive_summary: M0, M2, M3, M4 and M9 are complete; M1, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
   :END:
 
 * Introduction
@@ -640,15 +640,17 @@
 
 ** M3: Node, yarn PnP, WebUI, and Electron
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
 
    Two of this milestone's four deliverables were written as "put X in the
    catalog" and are closed by a DECISION not to, recorded below with its
-   reason. The other two are done, and the second of them was closed by
-   fixing a build that had never worked.
+   reason. The other two are done, and each was closed by finding something
+   that had never worked: an Electron build script that could not produce
+   the entry point it packaged, and a WiX realization that sat on PATH
+   where electron-builder never looks.
 
 *** Deliverables
     - [X] Bring the stdlib =node= interface's Windows realization up to the
@@ -685,30 +687,42 @@
           drifting is a browser that does not match the driver — which
           presents as a flaky test, not as a version error. The retired
           =env.ps1= made the same choice, and it holds.
-    - [-] A =wix3= realization wired to the =electron-builder= MSI target.
-          The realization is landed and is the byte-identical artifact:
-          =wix@4.0.0.5512.2= is
-          =electron-builder-binaries/wix-4.0.0.5512.2.7z=, the same archive
-          =app-builder-lib='s =MsiTarget.ts= names in its
-          =getBinFromUrl("wix", "4.0.0.5512.2", ...)=, and =candle.exe= /
-          =light.exe= are on PATH from the store.
+    - [X] A =wix3= realization wired to the =electron-builder= MSI target,
+          replacing the ad-hoc download with the same byte-identical toolset
+          electron-builder expects — and then the other three archives
+          beside it, because one was never enough.
 
-          What is NOT closed is that electron-builder does not look at PATH.
-          It resolves from its own cache under
-          =%LOCALAPPDATA%\electron-builder\Cache\wix\wix-4.0.0.5512.2\=, so
-          on a host whose cache is cold it downloads the archive the catalog
-          has already realized. The pin guarantees the two are the same
-          bytes; it does not stop the download. See Outstanding Tasks.
+          electron-builder does not look at PATH. Its MSI and NSIS targets
+          resolve four archives through =getBinFromUrl=, which reads
+          =<cache>/<name>/<name>-<version>/= and DOWNLOADS when that
+          directory is absent, so a realized =wix= prefix on PATH bought
+          nothing. Measured: an empty =ELECTRON_BUILDER_CACHE= costs four
+          downloads and 9.8 MB.
+
+          All four are packages now — =wix= plus =electron-builder-nsis=,
+          =electron-builder-nsis-resources= and
+          =electron-builder-win-code-sign= — and =repro.nim= points
+          =ELECTRON_BUILDER_CACHE= under =.repro/= with a
+          =setup-electron-builder-cache= task that links the realized
+          prefixes into the layout electron-builder reads.
+
+          Verified end to end: =just electron-build= produces
+          =Agent Harbor 0.1.0.msi= and =Agent Harbor Setup 0.1.0.exe= with
+          ZERO downloads, every archive out of the store.
+
     - [X] The WebUI CSR build and the Electron packaging recipes run under
           the activated dev env. Verified: =just electron-build= produces
           =Agent Harbor 0.1.0.msi= (95 MB) and =Agent Harbor Setup
           0.1.0.exe= (85 MB), with the WebUI CSR bundle, the =@electron/
           rebuild= native-dependency pass, the MSI and the NSIS installer
           all running inside the activated environment.
-
 *** Verification
     - test_name: bash -c "just electron-build && test -f electron-app/release/0.1.0/'Agent Harbor 0.1.0.msi'"
       description: The WebUI CSR bundle and the Electron MSI target complete with Node, yarn and the WiX toolset resolved from the dev environment, and the MSI is produced.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_electron_builder_binaries.nim"
+      description: Each of the four electron-builder cache entries names the archive electron-builder asks for, the NSIS one is distinguished from the upstream nsis package, the resources package anchors on a file because it has no program, and only the code-signing bundle refuses republication.
       status: passing
 
 *** Implementation Details
@@ -730,6 +744,27 @@
       =--noEmit= rather than plain =tsc= because the emitted =dist/= was
       dead output that nothing consumed; the type check is the part worth
       keeping.
+    - **=winCodeSign= is needed even with no certificate, and reading the
+      source says otherwise.** =winPackager.js= takes the wine/=winCodeSign=
+      branch only on Linux, and =signUsingSigntool= returns at its
+      =cscInfo == null= check BEFORE resolving the vendor path. The build
+      disagrees: an empty-cache run downloads it during "updating asar
+      integrity executable resource", before the first "signing is skipped"
+      line, and deleting only that entry from a warm cache makes it the
+      single download of the next run. The lesson generalises — for a
+      question about what a tool DOES, run it.
+    - That archive bundles Microsoft's =signtool=, so it is packaged with
+      =nonRedistributable = true= (M6). The realize log is the evidence the
+      flag works: =electron-builder-nsis= and
+      =electron-builder-nsis-resources= were published to the shared cache
+      and the signing bundle was not.
+    - **=nsis-resources= has no program in it**, so its declaration anchors
+      on =plugins/x86-unicode/nsis7z.dll= — the idiom =mesa_gl_headers=,
+      =xorgproto= and =wayland_protocols= use for header and data trees.
+      That needed =.dll= added to the realizer's data-declaration
+      extensions, where =.so= already was; without it the package's realize
+      depended on Windows reporting execute permission for ordinary files
+      rather than on a stated rule.
     - Several =file source doesn't exist= warnings remain and are correct
       rather than broken: =electron-builder.yml= lists the release-profile
       Rust binaries (=ah.exe=, =llm-api-proxy.exe=,
@@ -737,105 +772,23 @@
       models, and =just electron-build= does not build or fetch those. A
       shippable installer needs them; a packaging run that proves the
       toolchain does not.
-    - Signing is skipped — =no signing info identified= — because no
-      certificate is configured on a developer workstation. The signtool
-      invocation itself comes from electron-builder's =winCodeSign= cache
-      entry, which is the same download question as =wix=.
 
 *** Key Source Files
     - electron-app/package.json
     - electron-app/electron-builder.yml
+    - scripts/materialize-electron-builder-cache.sh
     - dev-bin/yarn
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] Make the MSI build need no network. Measured now rather than
-          reasoned about, because reasoning about it produced two wrong
-          answers in a row.
-
-          **What a cold cache actually costs, measured.** Pointing
-          =ELECTRON_BUILDER_CACHE= at an empty directory and running
-          =yarn workspace agent-harbor-gui run build= downloads FOUR
-          archives, 9.8 MB, and succeeds:
-
-          | artefact                | size    | sha256                                                             |
-          |-------------------------+---------+--------------------------------------------------------------------|
-          | =winCodeSign-2.6.0=     | 5.6 MB  | =cdaec7154dda7cc31f88d886e2489379a0625a737d610b5ae7f62a12f16743a4=   |
-          | =wix-4.0.0.5512.2=      | 2.2 MB  | already packaged as =wix=                                            |
-          | =nsis-3.0.4.1=          | 1.3 MB  | =9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa=   |
-          | =nsis-resources-3.4.1=  | 731 kB  | =593a9a92ef958321293ac6a2ee61e64bf1bd543142a5bd6b3d310709cc924103=   |
-
-          The two nsis SHA-512s match the constants in =NsisTarget.js= and
-          =nsisUtil.js= byte for byte, so those artefacts are identified as
-          well as pinned.
-
-          **And a pre-populated cache means ZERO downloads**, verified by
-          re-running against the now-warm directory: no =downloading= line,
-          both the MSI and the NSIS installer produced. So the mechanism is
-          settled — the remaining work is only where the four directories
-          come from, and it is three packages plus a materialisation step
-          that junctions four prefixes into
-          =$ELECTRON_BUILDER_CACHE/{wix,nsis}/<name>-<version>=.
-
-          **Correction: =winCodeSign= IS fetched.** An earlier revision of
-          this task said it was not, from reading electron-builder's code:
-          =winPackager.js= takes the wine/=winCodeSign= branch only on
-          Linux, and =signUsingSigntool= returns at its =cscInfo == null=
-          branch before resolving the vendor path. The build disagrees. It
-          downloads =winCodeSign-2.6.0= during
-          "updating asar integrity executable resource", BEFORE the first
-          "no signing info identified, signing is skipped" — so the resolve
-          happens on a path the two greps above did not cover. The lesson is
-          the general one: for a question about what a tool DOES, run it.
-
-          That matters because =winCodeSign= bundles Microsoft's =signtool=,
-          so publishing it to the SHARED cache raises the same
-          redistribution question M6 raises for the vendor-binary agents.
-          The experiment that would have let us design around it was run and
-          says no: deleting ONLY that entry from a warm cache and rebuilding
-          re-downloads it — it is the single download of that run — and
-          the build then succeeds. So it is consumed, not merely resolved,
-          and it has to be provisioned like the other three.
-
-          **Which makes this task BLOCKED on M6's enforcement deliverable,
-          not on packaging effort.** =publishToolPrefix= in
-          =repro_tool_profiles= publishes every freshly realized prefix to
-          the shared cache, and the only thing that stops it is the global
-          =REPRO_CACHE_DISABLE= env var or the absence of credentials. There
-          is no per-package flag. So packaging =winCodeSign= today would
-          publish Microsoft's =signtool= to the shared cache from any
-          developer machine that has publish credentials configured —
-          which is exactly what M6's "keep non-redistributable payloads
-          fetch-on-user-behalf and out of the shared cache, enforced by
-          policy rather than by documentation" exists to prevent, and which
-          M6 records as not yet enforced mechanically.
-
-          **That blocker is now gone.** =nonRedistributable = true= on a
-          tarball provisioning entry landed in reprobuild (envelope v18,
-          store-daemon protocol v3), so =winCodeSign= can be packaged and
-          realized without ever being uploaded to the shared cache. What is
-          left here is only the work itself: three packages mirroring
-          =wix.nim=, and a step that junctions the four realized prefixes
-          into =$ELECTRON_BUILDER_CACHE/{wix,nsis}/<name>-<version>=.
-
-          One thing to settle when writing them: the materialisation step
-          has no clean way to ask where a package was realized. =candle.exe=
-          and =makensis.exe= can be found with =command -v=, but
-          =nsis-resources= has no program in it at all — its anchor's
-          directory is on PATH and the step would have to search =$PATH= for
-          the anchor file. A helper that resolves a declared package to its
-          realized prefix would make this and anything like it
-          straightforward.
-
-          **The modelling objection recorded here earlier was also wrong.**
-          =nsis-resources-3.4.1= carries no executable, and tarball
-          provisioning does assume a package is a command — but the catalog
-          already has the idiom for this: =mesa_gl_headers=, =xorgproto=,
-          =hwdata= and =wayland_protocols= all point =executablePath= at an
-          ANCHOR file (a header, a =.pc=, a data file) rather than at a
-          program. =nsis-resources= can do the same. The only real cost is
-          that the anchor's directory lands on PATH, which on Windows spends
-          from the ~1 KB of headroom M9 measured.
+    - [ ] A helper that resolves a declared package to its realized prefix.
+          =scripts/materialize-electron-builder-cache.sh= searches =$PATH=
+          for a file each package is known to contain, because two of the
+          four have no program in them and =command -v= cannot find them.
+          It works — a realized prefix contributes the directory CONTAINING
+          its declared =executablePath= — but every consumer that needs a
+          package's TREE rather than its command will write the same search
+          again.
 
 ** M4: Python, uv, and the lint / prek gate
    :PROPERTIES:
