@@ -234,7 +234,13 @@ pub struct DaemonSetArgs {
 
 impl EnrollArgs {
     pub async fn run(self, config: &crate::config::ConfigResult) -> Result<()> {
-        let paths = paths::EnrollmentPaths::resolve(
+        // `resolve_for_host`, not `resolve`: `ah enroll` must land on the same
+        // `enrollments.toml` the per-user daemon writes `auto` rows to and the
+        // enrollment-agent reads `operator` rows from, including when an
+        // operator relocated it with `[enrollment] state-dir`. The explicit
+        // flags still win, so a caller pinning a directory keeps doing so.
+        let paths = paths::EnrollmentPaths::resolve_for_host(
+            &config.resolved_json,
             self.state_dir.as_deref(),
             self.control_socket.as_deref(),
         )
@@ -365,36 +371,36 @@ fn write_bootstrap_source(
 }
 
 async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
-    // Prefer live daemon status; fall back to on-disk registry.
-    match control_protocol::send_request(
+    // §2.2 promises "one row in `ah enroll list` output per enrollment", and
+    // after Fleet Connect M2 no single daemon can supply them all: the
+    // responding enrollment-agent owns the `operator` rows only. The union of
+    // the live view and the registry is what keeps that promise — see
+    // `union_lines`, which `ah enroll status` renders through as well.
+    let live = match control_protocol::send_request(
         &paths.control_socket,
         &control_protocol::ControlRequest::Status,
     )
     .await
     {
-        Ok(control_protocol::ControlResponse::Status { enrollments }) => {
-            if enrollments.is_empty() {
-                println_line("(no enrollments registered)");
-            } else {
-                for st in enrollments {
-                    println_line(&format_enrollment_list_line(&st));
-                }
-            }
-            Ok(())
-        }
-        _ => {
-            let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
-            if registry.enrollments.is_empty() {
-                println_line("(no enrollments registered)");
-            } else {
-                for e in &registry.enrollments {
-                    let default = registry.default.as_deref() == Some(&e.name);
-                    println_line(&format_registry_list_line(e, default));
-                }
-            }
-            Ok(())
-        }
+        Ok(control_protocol::ControlResponse::Status { enrollments }) => Some(enrollments),
+        _ => None,
+    };
+    let registry = load_registry_for_report(paths, live.is_some())?;
+
+    let lines = union_lines(
+        live.as_deref(),
+        &registry,
+        None,
+        format_enrollment_list_line,
+        format_registry_list_line,
+    );
+    if lines.is_empty() {
+        println_line("(no enrollments registered)");
     }
+    for line in &lines {
+        println_line(line);
+    }
+    Ok(())
 }
 
 async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<()> {
@@ -403,55 +409,139 @@ async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<
         &control_protocol::ControlRequest::Status,
     )
     .await;
-    match resp {
-        Ok(control_protocol::ControlResponse::Status { enrollments }) => {
-            let filtered: Vec<_> = match args.name.as_deref() {
-                Some(filter) => enrollments.into_iter().filter(|e| e.name == filter).collect(),
-                None => enrollments,
-            };
-            for st in &filtered {
-                println_line(&format_enrollment_status_line(st));
-            }
-            if filtered.is_empty() {
-                if let Some(name) = args.name {
-                    bail!("enrollment '{name}' not found");
-                }
-                println_line("(no enrollments registered)");
-            }
-            Ok(())
-        }
+    let live = match resp {
+        Ok(control_protocol::ControlResponse::Status { enrollments }) => Some(enrollments),
         Ok(other) => bail!("unexpected daemon response: {:?}", other),
         Err(err) => {
             warn!(component = "ah-cli", error = %err, "daemon unreachable; falling back to on-disk registry");
-            run_status_from_registry(paths, args.name.as_deref())
+            None
         }
-    }
-}
+    };
+    let registry = load_registry_for_report(paths, live.is_some())?;
 
-/// `ah enroll status` with no daemon answering.
-///
-/// Fleet Connect M2 (§2.4.2) requires a self-enrollment failure to be surfaced
-/// by `ah enroll status`. The daemon that hit the failure may already be gone —
-/// it idles out, and an offline laptop is exactly when the user asks — so this
-/// path reads the reason off the row rather than reporting nothing.
-fn run_status_from_registry(paths: &paths::EnrollmentPaths, filter: Option<&str>) -> Result<()> {
-    let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
-    let mut printed = 0usize;
-    for entry in &registry.enrollments {
-        if filter.is_some_and(|name| name != entry.name) {
-            continue;
-        }
-        let is_default = registry.default.as_deref() == Some(&entry.name);
-        println_line(&format_registry_status_line(entry, is_default));
-        printed += 1;
+    let lines = union_lines(
+        live.as_deref(),
+        &registry,
+        args.name.as_deref(),
+        format_enrollment_status_line,
+        format_registry_status_line,
+    );
+    for line in &lines {
+        println_line(line);
     }
-    if printed == 0 {
-        if let Some(name) = filter {
+    if lines.is_empty() {
+        if let Some(name) = args.name {
             bail!("enrollment '{name}' not found");
         }
         println_line("(no enrollments registered)");
     }
     Ok(())
+}
+
+/// Load the registry for a reporting subcommand (`list` / `status`).
+///
+/// The registry is the union of both owners' rows, so a reporting command reads
+/// it whether or not a daemon answered. When one did, an unreadable registry
+/// degrades to reporting that daemon's own rows rather than failing outright —
+/// half an answer beats none. When nothing answered either, the load error *is*
+/// the answer and is returned.
+fn load_registry_for_report(
+    paths: &paths::EnrollmentPaths,
+    daemon_answered: bool,
+) -> Result<EnrollmentRegistry> {
+    match EnrollmentRegistry::load_or_default(&paths.registry_path()) {
+        Ok(registry) => Ok(registry),
+        Err(err) if daemon_answered => {
+            warn!(
+                component = "ah-cli",
+                error = %format!("{err:#}"),
+                registry = %paths.registry_path().display(),
+                "could not read the enrollment registry; reporting only the rows the \
+                 responding daemon owns"
+            );
+            Ok(EnrollmentRegistry::default())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Why a row is rendered from the on-disk registry rather than from a daemon's
+/// live view of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoLiveStatus {
+    /// Nothing answered the control socket at all.
+    DaemonOffline,
+    /// A daemon answered but does not own this row. Fleet Connect M2 splits
+    /// ownership by provenance (§2.4.4): `ah server enrollment-agent` runs the
+    /// `operator` rows and answers this control socket, while the per-user
+    /// daemon runs the `auto` rows and has no enrollment control socket of its
+    /// own. An `auto` row is therefore absent from the reply on exactly the
+    /// hosts where the enrollment-agent is installed.
+    NotOwnedByResponder,
+}
+
+impl NoLiveStatus {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::DaemonOffline => "(daemon offline)",
+            Self::NotOwnedByResponder => "(no live status; owned by another daemon)",
+        }
+    }
+}
+
+/// Render the union of what a daemon reports and what the registry holds, one
+/// line per enrollment. Shared by `ah enroll list` and `ah enroll status`, which
+/// differ only in their two formatters and in whether a name filter applies.
+///
+/// `live` is `None` when no daemon answered. A row the responding daemon
+/// reports is rendered from its live view; every other registered row is
+/// rendered from disk, which is where §2.4.2's `last_error` lives. Without the
+/// union, an `auto` row's recorded reconciliation failure — the one diagnostic
+/// that answers "why is this machine not in my fleet?" — was unreachable on any
+/// host running an enrollment-agent, because that daemon answers the socket and
+/// reports `operator` rows only. It is also what keeps §2.2's promise of one
+/// `ah enroll list` row per enrollment now that no single daemon holds them all.
+///
+/// Registry order is preserved so the output is stable across runs; rows a
+/// daemon reports that the registry does not know about (a registry truncated
+/// under a running daemon) are appended rather than dropped.
+fn union_lines(
+    live: Option<&[control_protocol::EnrollmentStatus]>,
+    registry: &EnrollmentRegistry,
+    filter: Option<&str>,
+    from_live: impl Fn(&control_protocol::EnrollmentStatus) -> String,
+    from_registry: impl Fn(&EnrollmentEntry, bool, NoLiveStatus) -> String,
+) -> Vec<String> {
+    let matches_filter = |name: &str| filter.is_none_or(|wanted| wanted == name);
+    let absent = if live.is_some() {
+        NoLiveStatus::NotOwnedByResponder
+    } else {
+        NoLiveStatus::DaemonOffline
+    };
+    let live = live.unwrap_or(&[]);
+
+    let mut lines = Vec::new();
+    for entry in &registry.enrollments {
+        if !matches_filter(&entry.name) {
+            continue;
+        }
+        match live.iter().find(|st| st.name == entry.name) {
+            Some(st) => lines.push(from_live(st)),
+            None => {
+                let is_default = registry.default.as_deref() == Some(&entry.name);
+                lines.push(from_registry(entry, is_default, absent));
+            }
+        }
+    }
+    for st in live {
+        if !matches_filter(&st.name) {
+            continue;
+        }
+        if !registry.enrollments.iter().any(|entry| entry.name == st.name) {
+            lines.push(from_live(st));
+        }
+    }
+    lines
 }
 
 async fn run_pause(paths: &paths::EnrollmentPaths, args: PauseArgs) -> Result<()> {
@@ -852,17 +942,22 @@ fn format_enrollment_status_line(st: &control_protocol::EnrollmentStatus) -> Str
     line
 }
 
-/// `ah enroll list` fallback rendering when the daemon is unreachable: the
+/// `ah enroll list` rendering for a row no responding daemon reports: the
 /// on-disk registry knows the provenance even though it knows nothing about
 /// connection state, so the source column is still honest here.
-fn format_registry_list_line(entry: &EnrollmentEntry, is_default: bool) -> String {
+fn format_registry_list_line(
+    entry: &EnrollmentEntry,
+    is_default: bool,
+    absent: NoLiveStatus,
+) -> String {
     let mut line = format!(
-        "{name:<24}  state={state:?}  source={source}  default={default}  {url}  (daemon offline)",
+        "{name:<24}  state={state:?}  source={source}  default={default}  {url}  {marker}",
         name = entry.name,
         state = entry.state,
         source = entry.source,
         default = is_default,
         url = entry.remote_server,
+        marker = absent.marker(),
     );
     // Fleet Connect M2 (§2.4.2): a self-enrollment failure is recorded on the
     // row precisely so it survives the daemon that observed it. The daemon
@@ -875,16 +970,26 @@ fn format_registry_list_line(entry: &EnrollmentEntry, is_default: bool) -> Strin
     line
 }
 
-/// `ah enroll status` fallback rendering when the daemon is unreachable.
+/// `ah enroll status` rendering for a row no responding daemon reports.
 ///
 /// Mirrors [`format_enrollment_status_line`]'s shape for the fields the
 /// on-disk row actually knows, and carries the recorded reconciliation failure
-/// so `ah enroll status` answers "why is this device not in my fleet?" without
-/// a running daemon.
-fn format_registry_status_line(entry: &EnrollmentEntry, is_default: bool) -> String {
+/// so `ah enroll status` answers "why is this device not in my fleet?" whether
+/// the row's owner is down (`DaemonOffline`) or simply is not the daemon that
+/// answered (`NotOwnedByResponder`).
+fn format_registry_status_line(
+    entry: &EnrollmentEntry,
+    is_default: bool,
+    absent: NoLiveStatus,
+) -> String {
     let mut line = format!(
-        "{}: state={:?} source={} remote-server={} default={} (daemon offline)",
-        entry.name, entry.state, entry.source, entry.remote_server, is_default
+        "{}: state={:?} source={} remote-server={} default={} {}",
+        entry.name,
+        entry.state,
+        entry.source,
+        entry.remote_server,
+        is_default,
+        absent.marker()
     );
     if let Some(err) = registry_row_failure_reason(entry) {
         line.push_str(" last-error=");
@@ -928,8 +1033,8 @@ mod tests {
 
     use super::control_protocol::{EnrollmentStatus, EnrollmentStatusState};
     use super::{
-        format_enrollment_list_line, format_enrollment_status_line, format_registry_list_line,
-        write_bootstrap_source,
+        NoLiveStatus, format_enrollment_list_line, format_enrollment_status_line,
+        format_registry_list_line, write_bootstrap_source,
     };
     use crate::enroll::paths::EnrollmentPaths;
 
@@ -1131,11 +1236,13 @@ mod tests {
             &EnrollmentEntry::new("fleet.example.com", "https://fleet.example.com:4111")
                 .with_source(EnrollmentSource::Auto),
             true,
+            NoLiveStatus::DaemonOffline,
         );
         let mut offline_operator_entry =
             EnrollmentEntry::new("ops.example.com", "https://ops.example.com:4111");
         offline_operator_entry.state = EnrollmentState::Paused;
-        let offline_operator = format_registry_list_line(&offline_operator_entry, false);
+        let offline_operator =
+            format_registry_list_line(&offline_operator_entry, false, NoLiveStatus::DaemonOffline);
         log.record(format!("offline auto:     {offline_auto}"));
         log.record(format!("offline operator: {offline_operator}"));
         assert!(

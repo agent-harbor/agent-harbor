@@ -172,9 +172,51 @@ impl EnrollmentAgentArgs {
         external_stop: Option<Arc<Notify>>,
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<()> {
-        let paths =
-            EnrollmentPaths::resolve(self.state_dir.as_deref(), self.control_socket.as_deref())
-                .context("resolve enrollment-daemon paths")?;
+        // Fleet Connect M2 (§2.4.4) splits one registry between two owners: this
+        // daemon runs the `operator` rows and the per-user daemon runs the
+        // `auto` rows. Both therefore have to resolve the same
+        // `enrollments.toml`, which is what `[enrollment] state-dir` declares
+        // and what `resolve_for_host` reads. Loading the merged configuration is
+        // best-effort: a malformed config file must not stop the per-host daemon
+        // from serving the enrollments already on disk.
+        let resolved_config = match crate::config::load_config(None, None, None) {
+            Ok(config) => config.resolved_json,
+            Err(err) => {
+                warn!(
+                    component = "ah-enrollment-daemon",
+                    error = %format!("{err:#}"),
+                    "could not load the merged configuration; falling back to the default \
+                     enrollment state dir"
+                );
+                serde_json::Value::Null
+            }
+        };
+        let paths = EnrollmentPaths::resolve_for_host(
+            &resolved_config,
+            self.state_dir.as_deref(),
+            self.control_socket.as_deref(),
+        )
+        .context("resolve enrollment-daemon paths")?;
+
+        // A `--state-dir` that disagrees with the configured one is the exact
+        // shape that produces two registries — this daemon's `operator` rows in
+        // one file, the per-user daemon's `auto` rows in another — so it is
+        // never allowed to be silent.
+        if let (Some(flag), Some(configured)) = (
+            self.state_dir.as_deref(),
+            crate::enroll::paths::configured_state_dir(&resolved_config),
+        ) {
+            if flag != configured.as_path() {
+                warn!(
+                    component = "ah-enrollment-daemon",
+                    flag_state_dir = %flag.display(),
+                    configured_state_dir = %configured.display(),
+                    "--state-dir overrides [enrollment] state-dir; the per-user daemon \
+                     resolves the configured directory, so `auto` and `operator` rows will \
+                     live in two different enrollments.toml files"
+                );
+            }
+        }
 
         info!(
             component = "ah-enrollment-daemon",

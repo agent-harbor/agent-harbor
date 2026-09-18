@@ -87,14 +87,33 @@ impl FleetContext {
     /// daemon and the CLI cannot disagree about `daemon.accept-remote-tasks`
     /// or about which credentials directory holds the session store.
     pub fn for_host(config: &crate::config::ConfigResult) -> Result<Self> {
-        let paths = EnrollmentPaths::resolve(None, None)
-            .context("resolve enrollment-daemon paths for fleet reconciliation")?;
         let credentials_dir = crate::login::credentials_dir(config)
             .context("resolve credentials dir for fleet reconciliation")?;
+        Self::for_resolved(&config.resolved_json, &credentials_dir)
+    }
+
+    /// [`FleetContext::for_host`]'s body, taking the merged configuration
+    /// document and the credentials directory directly.
+    ///
+    /// Split out so the state-directory resolution can be driven from a test
+    /// without staging a whole config tree (and a login store) on disk;
+    /// `for_host` is a two-line delegation to it, so what the test pins is the
+    /// production path.
+    pub(crate) fn for_resolved(
+        resolved_json: &serde_json::Value,
+        credentials_dir: &std::path::Path,
+    ) -> Result<Self> {
+        // Honour `[enrollment] state-dir`. The per-user daemon owns the `auto`
+        // rows of the same `enrollments.toml` whose `operator` rows
+        // `ah server enrollment-agent` owns (§2.4.4); hardcoding the XDG
+        // default here would give an operator who relocated the state
+        // directory two registries instead of the one the split assumes.
+        let paths = EnrollmentPaths::resolve_for_host(resolved_json, None, None)
+            .context("resolve enrollment-daemon paths for fleet reconciliation")?;
         Ok(Self {
             paths,
-            session_path: SessionStore::path_in(&credentials_dir),
-            accept_remote_tasks: accept_remote_tasks_from_config(config),
+            session_path: SessionStore::path_in(credentials_dir),
+            accept_remote_tasks: accept_remote_tasks_from_resolved(resolved_json),
         })
     }
 }
@@ -107,7 +126,12 @@ impl FleetContext {
 /// member. A non-boolean value is a configuration mistake, not a licence to
 /// pick a side, so it is logged and the default stands.
 pub fn accept_remote_tasks_from_config(config: &crate::config::ConfigResult) -> bool {
-    match config.resolved_json.pointer(ACCEPT_REMOTE_TASKS_POINTER) {
+    accept_remote_tasks_from_resolved(&config.resolved_json)
+}
+
+/// [`accept_remote_tasks_from_config`] against an already-merged document.
+pub fn accept_remote_tasks_from_resolved(resolved_json: &serde_json::Value) -> bool {
+    match resolved_json.pointer(ACCEPT_REMOTE_TASKS_POINTER) {
         None => true,
         Some(serde_json::Value::Bool(value)) => *value,
         Some(other) => {
@@ -830,5 +854,157 @@ pub async fn poke_daemon_reconcile_best_effort(spawn: DaemonSpawn) -> Option<Str
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+
+    use ah_enroll_config::{
+        EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, EnrollmentState,
+        IdentityProviderKind,
+    };
+
+    use super::FleetContext;
+
+    /// Per-test log file. Project testing guideline: each test captures its full
+    /// output to a unique file and prints only the path on failure, so a failing
+    /// run is diagnosable without flooding the console.
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos();
+            let dir = PathBuf::from("target/test-logs/ah-cli/fleet");
+            std::fs::create_dir_all(&dir).expect("create fleet test log dir");
+            let path = dir.join(format!("{name}-{}-{stamp}.log", std::process::id()));
+            let mut file = std::fs::File::create(&path).expect("create fleet test log");
+            writeln!(file, "test={name}").expect("write fleet test log header");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write fleet test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.file.flush();
+                let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    fn operator_row(name: &str, server: &str) -> EnrollmentEntry {
+        EnrollmentEntry {
+            name: name.to_string(),
+            remote_server: server.to_string(),
+            fleet_url: None,
+            identity_provider: IdentityProviderKind::Spiffe,
+            identity_spiffe_socket: None,
+            identity_cert: None,
+            identity_key: None,
+            identity_vault_addr: None,
+            identity_vault_mount: None,
+            identity_vault_role: None,
+            identity_vault_token: None,
+            identity_exec_command: None,
+            bootstrap_source: None,
+            state: EnrollmentState::Active,
+            source: EnrollmentSource::Operator,
+            last_error: None,
+        }
+    }
+
+    /// Fleet Connect M2 defect B: the per-user daemon must reconcile against the
+    /// registry the operator configured, not the XDG default.
+    ///
+    /// M2 splits one `enrollments.toml` between two owners — this daemon runs
+    /// the `auto` rows, `ah server enrollment-agent` runs the `operator` rows.
+    /// The reconciler used to call `EnrollmentPaths::resolve(None, None)`, which
+    /// hardcodes the XDG default state directory, so an operator who relocated
+    /// the enrollment state got two registries instead of the single one the
+    /// split assumes: `auto` rows in the XDG default and `operator` rows in the
+    /// configured directory, neither process aware of the other's.
+    ///
+    /// The assertion is deliberately in two halves. The first pins the resolved
+    /// path, and runs first so a regression cannot proceed to drive a
+    /// reconciliation pass against the developer's real registry. The second
+    /// shows the resolution is load-bearing rather than cosmetic: a pass over
+    /// the configured directory sees, and preserves, the operator row staged
+    /// there (§2.4.4), which it could only have read from that file.
+    #[tokio::test]
+    async fn test_daemon_pool_honors_operator_state_dir() {
+        let mut log = TestLog::new("test_daemon_pool_honors_operator_state_dir");
+
+        let operator_state = tempfile::TempDir::new().expect("create operator state dir");
+        let credentials = tempfile::TempDir::new().expect("create credentials dir");
+
+        // The one thing an operator who relocated the state directory declares.
+        let resolved_json = serde_json::json!({
+            "enrollment": { "state-dir": operator_state.path().to_string_lossy() }
+        });
+
+        // Stage the operator's own registry there, the way
+        // `ah enroll --state-dir <dir> install` would have.
+        let mut staged = EnrollmentRegistry::default();
+        staged.upsert(operator_row("ops", "https://ops.example.com"));
+        staged
+            .save_atomic(&operator_state.path().join("enrollments.toml"))
+            .expect("stage the operator registry");
+        log.record(format!(
+            "staged registry at {}",
+            operator_state.path().display()
+        ));
+
+        let ctx = FleetContext::for_resolved(&resolved_json, credentials.path())
+            .expect("resolve the fleet context");
+        log.record(format!(
+            "resolved state_dir={}",
+            ctx.paths.state_dir.display()
+        ));
+
+        assert_eq!(
+            ctx.paths.state_dir,
+            operator_state.path(),
+            "the per-user daemon resolved {} instead of the configured enrollment state dir {}; \
+             `auto` and `operator` rows would land in two different registries",
+            ctx.paths.state_dir.display(),
+            operator_state.path().display()
+        );
+
+        // No platform session exists (the credentials dir is empty), so the pass
+        // adds no `auto` row and must leave the operator row exactly as it is.
+        let (summary, registry) = super::reconcile_once(&ctx).await.expect("reconciliation pass");
+        log.record(format!("summary={}", summary.to_json()));
+
+        assert_eq!(
+            summary.operator_rows_untouched,
+            vec!["ops".to_string()],
+            "the pass did not see the operator row staged in the configured state dir; \
+             summary={}",
+            summary.to_json()
+        );
+        assert!(
+            registry.get("ops").is_some(),
+            "the operator row vanished from the configured registry; summary={}",
+            summary.to_json()
+        );
     }
 }

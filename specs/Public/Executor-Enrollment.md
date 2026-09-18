@@ -76,17 +76,31 @@ simultaneously — operator's primary cluster + staging cluster;
 developer's local workstation daemon + their employer's central
 server; cross-tenant hosts shared between projects.
 
-**All enrollments are multiplexed inside one enrollment-daemon
-process.** The daemon holds N parallel internal connections, one
-per enrollment, but exposes a unified surface to both sides:
+**An enrollment is multiplexed inside the one enrollment-daemon
+process that owns it**, and the row's **provenance** decides which
+process that is (§2.4.4): host-scoped (`source = "operator"`)
+enrollments belong to the per-host enrollment daemon an operator
+installed; user-scoped (`source = "auto"`) enrollments belong to the
+per-user daemon that owns the login session they were minted from.
+Exactly one process ever dials for a given `executor_id`. A daemon
+holds N parallel internal connections, one per enrollment it owns,
+but exposes a unified surface to both sides:
 
 - **One** systemd unit / launchd plist / Windows service per host
-  (`ah-enrollment-daemon`). Adding a new enrollment does not add a
-  new unit; the same daemon picks it up after a hot reload.
+  (`ah-enrollment-daemon`) for the host's operator-installed
+  enrollments. Adding a new enrollment does not add a new unit; the
+  same daemon picks it up after a hot reload.
 - **One** state directory (`$STATE/agent-harbor/enrollment-daemon/`)
   that holds the enrollment registry (`enrollments.toml`),
   per-enrollment subdirectories with X.509 identity material, and
-  per-enrollment uploader replay-buffers.
+  per-enrollment uploader replay-buffers. It is **shared** across
+  owners: `enrollments.toml` is one file listing every enrollment on
+  the host whatever its provenance, and both daemons serialize their
+  read-modify-write cycles on the sibling `enrollments.lock`. An
+  operator who relocates the directory declares it with the
+  `enrollment.state-dir` configuration key rather than with a
+  per-invocation `--state-dir` flag, so that every process on the host
+  resolves the same file.
 - **One** set of local IPC sockets exposed to local agent processes
   (`$RUNTIME/agent-harbor/task_manager.sock`,
   `$RUNTIME/agent-harbor/notification.sock`); records carry an
@@ -118,7 +132,37 @@ trivially correct (records carry the enrollment selector; the
 daemon's router is a HashMap lookup), and — crucially for NixOS —
 the _configuration_ of enrollments is detached from the _Nix
 package_ of the daemon, so adding a server doesn't require
-recompiling a system generation.
+recompiling a system generation. Every one of those reasons holds
+**per owner**, which is why the split above is by provenance and
+never by enrollment count.
+
+Why two owners and not one: the two provenances have different
+lifetimes and different authority. An operator row is a host-scoped
+assertion that survives every login and logout on the machine, so it
+belongs to the daemon an operator installs as a system service. An
+`auto` row exists only for as long as a particular user's platform
+session does (§2.4.2), and it is minted with that user's credentials
+— so it belongs to the per-user daemon that holds the session, comes
+up with it, and is the process a user's `ah` command already starts
+(Auto-Daemonization.md §_Automatic fleet enrollment_). Binding the
+`auto` rows to the operator's daemon instead would make automatic
+enrollment depend on an operator having installed a system service,
+which is precisely the case §2.4 exists to eliminate: on a personal
+workstation there is no enrollment daemon installed at all, and the
+per-user daemon is the only long-lived process there is. The cost of
+the split is one extra QUIC transport on a host that has both kinds
+of row; the invariant that makes that sound is that the two row sets
+are **disjoint** — an executor identity is dialled by exactly one
+process, so the server never arbitrates between two claimants of one
+identity, and `ah logout` can never disturb a row an operator
+asserted.
+
+The convergence target is a single per-host process that owns both
+row sets, brought up automatically the first time a user runs any
+`ah` command (REST-Service/API.md §_Single-topology architecture_).
+Reaching it requires the auto-daemonization machinery to start the
+enrollment daemon as reliably as it today starts the per-user
+daemon; until it does, the provenance split above is normative.
 
 ### 2.3 Data-driven enrollment management — `ah enroll`
 
@@ -1317,7 +1361,7 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
   the executor's identity) the daemon marks **that specific enrollment**
   terminal and stops its reconnect loop — but the **parent daemon process
   keeps running** to service every other multiplexed enrollment. Because
-  §2.2 mandates that all enrollments share one process (one SVID/identity
+  §2.2 puts every enrollment an owner holds in one process (one SVID/identity
   per _(executor, server)_ pair, multiplexed), tearing down the whole
   process on one server's revocation would sever the daemon's healthy,
   active connections to _other_ servers and abort their running tasks — e.g.

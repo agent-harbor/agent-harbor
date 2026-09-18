@@ -112,7 +112,23 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         agent::enroll::IdentityProvider::Exec => IdentityProviderKind::Exec,
     };
 
-    let paths = EnrollmentPaths::resolve(None, None)?;
+    // Write into the same registry `ah enroll install` and the per-user
+    // daemon's fleet reconciler resolve, including when an operator relocated
+    // it with `[enrollment] state-dir`. Loading the merged configuration is
+    // best-effort here: a deprecated alias must not start failing on a config
+    // error it never read before.
+    let resolved_json = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            tracing::warn!(
+                component = "ah-executor-enroll",
+                error = %format!("{err:#}"),
+                "could not load the merged configuration; using the default enrollment state dir"
+            );
+            serde_json::Value::Null
+        }
+    };
+    let paths = EnrollmentPaths::resolve_for_host(&resolved_json, None, None)?;
     let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
     registry.upsert(EnrollmentEntry {
         name: name.clone(),

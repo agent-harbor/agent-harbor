@@ -176,23 +176,26 @@ for the service shape).
 ##### Single-topology architecture: persistent executor + server
 
 The enrollment protocol has **one** deployment shape. The two
-processes — server and executor — have clean, non-overlapping
+**roles** — server and executor — have clean, non-overlapping
 responsibilities and are always present on every host that runs
-AH (including a single-developer workstation). The "auto-daemon
-plays both roles" duality that earlier drafts described is
-removed: a workstation runs **both** a local server **and** a
-local executor, and the executor enrolls with the local server
-exactly the same way a cloud VM's executor enrolls with a remote
-server.
+AH (including a single-developer workstation): a workstation runs
+**both** a local server **and** a local executor, and the executor
+enrolls with the local server exactly the same way a cloud VM's
+executor enrolls with a remote server.
+
+The target end state is one process per role. It is not reached
+yet: `ah server start` carries the executor role for the host's
+user-scoped enrollments, because nothing brings the executor
+process up on a workstation today — see _Where the executor role
+actually runs_ below for what that means and what would remove it.
 
 **Responsibilities, fixed**:
 
 - **Server (`ah server start`)**: the REST/SSE/WebSocket API the
   WebUI, TUIs, and Electron apps consume. Hosts the session
   database, the AHR recording sink, the AgentHarborFS branch registry,
-  the executor presence tracker. Does NOT run agent code; does
-  NOT mutate user filesystems. Issues SVIDs to executors that
-  redeem enrollment tokens.
+  the executor presence tracker. Does NOT mutate user filesystems.
+  Issues SVIDs to executors that redeem enrollment tokens.
 - **Executor (`ah server enrollment-agent`)**: the persistent
   per-host daemon that drives session execution — spawning agent
   processes, recording PTY / LLM-API frames, materializing
@@ -200,6 +203,28 @@ server.
   to whichever server the session belongs to. Multiplexes
   connections to N enrolled servers per
   [Executor-Enrollment.md §2.2](../Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
+
+**Where the executor role actually runs.** `ah server start` is also
+the per-user daemon that `ah`'s auto-daemonization spawns
+(`Auto-Daemonization.md`), and in that capacity it carries the
+executor role for the host's **user-scoped** enrollments: it holds
+an enrollment pool of the `source = "auto"` rows belonging to the
+login sessions in its `HOME`, and each such connection runs the
+pull-RPC dispatcher, which spawns agent processes. So `ah server
+start` does run agent code, for `auto` rows. The
+`ah server enrollment-agent` process carries the same role for the
+host's **operator-installed** rows. The split is by provenance and
+the row sets are disjoint, so exactly one process dials for a given
+`executor_id` — see
+[Executor-Enrollment.md §2.2](../Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
+The reason it is split at all is that nothing brings the
+enrollment-agent up on a workstation today, so putting the `auto`
+rows in its pool would make automatic enrollment unreachable on
+precisely the machines it exists for. What removes the duality is
+the last sentence of the next paragraph actually holding — the
+auto-daemonization machinery bringing **both** processes up, not
+just the server. Until it does, `ah server start` carrying the
+executor role for `auto` rows is normative.
 
 **The local-workstation case** is just the degenerate version of
 the general topology: two processes on the same machine, talking

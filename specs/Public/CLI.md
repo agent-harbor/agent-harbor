@@ -4582,7 +4582,12 @@ DESCRIPTION
 
 OPTIONS
   --state-dir <PATH>         Override `$STATE/agent-harbor/enrollment-daemon`
-                             (default: $XDG_STATE_HOME-derived).
+                             for this invocation (default: the
+                             `enrollment.state-dir` config key, else
+                             $XDG_STATE_HOME-derived). A value that disagrees
+                             with the config key logs a warning: the per-user
+                             daemon resolves the key, so the host ends up with
+                             two registries instead of one.
   --control-socket <PATH>    Override
                              `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`
                              (default: $XDG_RUNTIME_DIR-derived).
@@ -4664,13 +4669,18 @@ DESCRIPTION
   All mutating subcommands write
   `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
   and signal the running daemon over its control socket so it
-  hot-reloads its connection pool. Reading subcommands prefer the live
-  daemon's status; if the daemon is offline they fall back to the
-  on-disk registry.
+  hot-reloads its connection pool. Reading subcommands (`list`,
+  `status`) report the UNION of what the daemon answering the control
+  socket reports and what the registry holds: after Fleet Connect M2
+  that daemon owns the `operator` rows only, while the per-user daemon
+  owns the `auto` rows, so a row it does not report is rendered from
+  disk (carrying the recorded `last-error`) rather than omitted.
 
 GLOBAL OPTIONS
-  --state-dir <PATH>         Override the state-directory root
-                             (default: $XDG_STATE_HOME-derived).
+  --state-dir <PATH>         Override the state-directory root for this
+                             invocation (default: the
+                             `enrollment.state-dir` config key, else
+                             $XDG_STATE_HOME-derived).
   --control-socket <PATH>    Override the daemon's control-socket path
                              (default: $XDG_RUNTIME_DIR-derived).
 

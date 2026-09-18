@@ -579,11 +579,29 @@ What belongs here is the daemon-side lifecycle:
    outlives the daemon is re-adopted, and its executor re-enrolled, when the
    next daemon starts.
 
-The local executor role itself is unchanged — this is the same per-host
-enrollment daemon of
-[Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon),
-multiplexing N connection loops in one process. Automatic enrollment adds rows
-to that pool; it does not add a process, a unit, or a second transport.
+The local executor role itself is unchanged in kind — the daemon multiplexes N
+connection loops in one process, exactly as the per-host enrollment daemon of
+[Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)
+does. What automatic enrollment adds is a **second owner**, not a second unit.
+Automatic enrollment installs no service, adds no unit, and requires no
+operator step: the rows live in the pool of a daemon the user's own `ah`
+commands already start. On a workstation with no enrollment daemon installed —
+the case §2.4 exists for — the per-user daemon is the only process involved and
+there is nothing else on the host to add.
+
+On a host that _also_ runs an operator-installed enrollment daemon, there are
+consequently two processes holding two QUIC transports to (potentially) the
+same server. That is intended. The two own **disjoint** sets of rows out of one
+`enrollments.toml`, split by provenance: `auto` rows belong to the per-user
+daemon that holds the login session, `operator` rows to the daemon the operator
+installed, and exactly one process ever dials for a given `executor_id`. The
+alternative — one process running every row — would either make automatic
+enrollment depend on an operator having installed a service (which defeats the
+feature on a personal machine), or let `ah logout` tear down a row an operator
+asserted. A second transport is the cheaper of those costs, and it is only paid
+on hosts that already run a system enrollment service. Both processes resolve
+the same state directory, so `ah enroll list` and `ah enroll status` still show
+one row per enrollment across both owners.
 
 ## Resident modes — what the user actually chooses
 

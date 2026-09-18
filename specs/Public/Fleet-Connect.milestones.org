@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 is landed: the per-user daemon reconciles this host's fleet membership on start and on a `ReconcileFleet` poke from `ah login` / `ah logout`, minting a self-enroll capability only when no SVID is on disk, wiping identity material when the session goes away, never touching an operator row, and saying a real on-wire `Goodbye` at shutdown. It carries one open decision — M2 §_Open decision: which process holds the `auto` connection loops_ — because it puts those loops in the per-user daemon rather than in the single enrollment daemon §2.2 mandates, and that needs either a spec amendment or a unification milestone. Next is M3 — revocation recovery: noticing a revoked SVID on reconnect, transparently re-running the §2.4.2 mint, and giving an `auto` executor's disappearance the presence semantics of a closed laptop rather than an operator alert.
+  :next_steps: M2 is landed and its one open decision is resolved: the per-user daemon reconciles this host's fleet membership on start and on a `ReconcileFleet` poke from `ah login` / `ah logout`, minting a self-enroll capability only when no SVID is on disk, wiping identity material when the session goes away, never touching an operator row, and saying a real on-wire `Goodbye` at shutdown. Enrollment ownership is split by provenance across two processes by design — `auto` rows in the per-user daemon, `operator` rows in `ah server enrollment-agent`, exactly one dialler per `executor_id` — and Executor-Enrollment.md §2.2, Auto-Daemonization.md §_Automatic fleet enrollment_ and REST-Service/API.md §_Single-topology architecture_ now say so; see M2 §_Deviations: which process holds the `auto` connection loops_ for the reasoning and the convergence target. Next is M3 — revocation recovery: noticing a revoked SVID on reconnect, transparently re-running the §2.4.2 mint, and giving an `auto` executor's disappearance the presence semantics of a closed laptop rather than an operator alert.
   :last_updated: 2026-09-18
   :current_milestone: M3
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
@@ -582,76 +582,171 @@
       status: passing
       file: crates/ah-cli/tests/fleet_reconcile.rs
 
+    - test_name: test_enroll_status_reports_both_owners_rows
+      description: Against a real `ah server enrollment-agent` that is first asserted to report operator rows only, `ah enroll status` reports both owners' rows out of the shared registry, including the auto row's recorded last-error, and a name filter resolves against the union
+      status: passing
+      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs
+
+    - test_name: test_daemon_pool_honors_operator_state_dir
+      description: With `enrollment.state-dir` set, the per-user daemon's fleet context resolves the operator's state directory rather than the XDG default, and a real reconciliation pass reads and preserves the operator row staged there
+      status: passing
+      file: crates/ah-cli/src/fleet/mod.rs
+
 *** Out of scope
     - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
     - The `ah daemon remote-tasks` CLI surface (M4)
     - Onboarding UI (M5/M6)
 
-*** Open decision: which process holds the `auto` connection loops
+*** Deviations: which process holds the `auto` connection loops
 
-    M2 splits enrollment ownership across two processes — the per-user daemon
-    (`ah server start` / `run_unified_server`) runs `source = auto` rows, and
-    `ah server enrollment-agent` runs `source = operator` rows. The reason is
-    real: nothing in this checkout ever starts the enrollment-agent on a
-    workstation. `ensure_daemon_running`'s production spawn argv is always
-    `ah server start`, and the only auto-spawn of `ah server enrollment-agent`
-    is the in-VM carrier path in `server/bootstrap_from_carrier.rs` (SC10). Had
-    the `auto` loops been put in the enrollment-agent's pool, automatic fleet
-    enrollment would never run in the §2.4 case the feature exists for.
+    **The decision.** Enrollment ownership is split across two processes by the
+    row's provenance, and that is the intended design, not a stopgap. The
+    per-user daemon (`ah server start` / `run_unified_server`) runs
+    `source = auto` rows; `ah server enrollment-agent` runs `source = operator`
+    rows. The three normative passages that said otherwise have been amended to
+    describe it (below), so this is no longer an open question.
 
-    That choice nonetheless contradicts three normative statements, and the
-    contradiction is exercised rather than hypothetical — the logout
-    verification entry boots both processes, each holding its own QUIC
-    connection:
+    **Why.** Nothing in this checkout brings `ah server enrollment-agent` up on
+    a workstation. `ensure_daemon_running`'s production spawn argv is always
+    `ah server start` (`rest_cli.rs:689`, `webui.rs:73`); the only auto-spawn of
+    the enrollment-agent is the in-VM carrier path
+    (`server/bootstrap_from_carrier.rs:1763`, SC10) and the packaged container
+    entrypoints. There is one further spawn — the LR1 `ServiceActivator`
+    fallback (`server/service_activator.rs:173`, `:296`) — but it cannot
+    bootstrap anything: `ensure_executor_available` reaches it only after
+    `resolve_executor_dispatch` has already resolved an *enrolled* executor id
+    out of the database, so it wakes an executor that automatic enrollment
+    already created. Had the `auto` loops been put in the enrollment-agent's
+    pool, automatic fleet enrollment would simply never run in the §2.4 case the
+    feature exists for. Beyond reachability the split is also the correct
+    lifetime boundary: an operator row is a host-scoped assertion that must
+    survive every login and logout on the machine, while an `auto` row exists
+    only as long as one user's platform session and is minted with that user's
+    credentials.
 
-    - Executor-Enrollment.md §2.2: "All enrollments are multiplexed inside one
-      enrollment-daemon process", with one state directory and one router.
-    - Auto-Daemonization.md §_Automatic fleet enrollment_, closing paragraph:
-      automatic enrollment "does not add a process, a unit, or a second
-      transport."
-    - REST-Service/API.md §_Single-topology architecture_: `ah server start` is
-      the **server** role and "does NOT run agent code", while
-      `ah server enrollment-agent` is the **executor** role. `run_unified_server`
-      now unconditionally builds an `EnrollmentPool`, and the pool's
-      `drive_connection` spawns the pull-RPC dispatcher over
-      `InVmLocalServices` — the component that spawns agent processes.
+    **The invariant.** Exactly one process dials for any given `executor_id`,
+    and the row's provenance decides which: user-scoped (`auto`) enrollments
+    belong to the per-user daemon that owns the login session; host-scoped
+    (`operator`) enrollments belong to the per-host enrollment daemon an
+    operator installed. The two row sets are disjoint, out of one
+    `enrollments.toml` guarded by one `enrollments.lock`, so the server never
+    arbitrates between two claimants of one identity and `ah logout` can never
+    disturb a row an operator asserted. The cost is a second QUIC transport on
+    a host that runs both — paid only where a system enrollment service is
+    already installed.
 
-    Three concrete consequences follow, none of them fatal to M2 but all of
-    them owed to whoever resolves this:
+    **What the specs now say.**
 
-    1. The fleet pool and its reconciliation pass are built by **every**
-       `ah server start`, not only by one acting as a per-user daemon, so a
-       dedicated server self-enrolls against whatever login session its `HOME`
-       holds. The e2e harness isolates `HOME`/`AH_HOME` for its platform
-       process specifically to stop that.
-    2. `ah enroll status` talks to the enrollment-agent's control socket, which
-       after M2 reports operator rows only. On a host where that daemon runs,
-       an `auto` row's recorded `last_error` — the diagnostic §2.4.2 requires —
-       is not reachable through `ah enroll status`. On a workstation (no
-       enrollment-agent) the registry fallback renders it, which is the path
-       the verification entry covers.
-    3. The per-user daemon resolves `EnrollmentPaths::resolve(None, None)`, so
-       its `auto` rows always land in the XDG default state directory. An
-       operator who installed the agent with `--state-dir` therefore gets two
-       registries, not the single `enrollments.toml` this milestone's
-       implementation notes assume. Relatedly, the per-user daemon's pool is
-       never wired to an `IpcRouter`, so §2.2's `--enrollment` record routing
-       does not reach `auto` rows.
+    - Executor-Enrollment.md §2.2 no longer claims "all enrollments are
+      multiplexed inside one enrollment-daemon process". It says an enrollment
+      is multiplexed inside the one daemon that *owns* it, names provenance as
+      the owner, and states the one-dialler invariant. §2.2's original "why one
+      process and not N" reasoning — one unit to install and one log to read, a
+      bounded footprint of one QUIC stack and one runtime, record routing that
+      is a HashMap lookup, and enrollment configuration detached from the Nix
+      package — is kept verbatim and re-scoped to hold *per owner*, which is why
+      the split is by provenance and never by enrollment count. So is the
+      per-enrollment isolation bullet: one SVID, one IdentityProvider context,
+      one QUIC connection per enrollment, with no reach from one enrollment into
+      another's state. The state-directory bullet now says the directory is
+      shared across owners. A new paragraph gives the lifetime and reachability
+      argument, and names the convergence target.
+    - Auto-Daemonization.md §_Automatic fleet enrollment_ no longer closes with
+      "it does not add a process, a unit, or a second transport". It says
+      automatic enrollment adds a second *owner*, not a unit — no service, no
+      operator step — and then states plainly that on a host also running an
+      operator-installed enrollment daemon there are two processes holding two
+      transports, why that is sound (disjoint row sets, one dialler per
+      identity), and what the alternative would have cost.
+    - REST-Service/API.md §_Single-topology architecture_ no longer says
+      `ah server start` "does NOT run agent code". A new paragraph says it
+      carries the executor role for the host's user-scoped enrollments — its
+      pool's `drive_connection` spawns the pull-RPC dispatcher over
+      `InVmLocalServices` — while the enrollment-agent carries it for
+      operator-installed rows, and names the condition for convergence, which
+      that section already gestures at: the auto-daemonization machinery must
+      bring **both** processes up. The section's opening claim that the
+      "auto-daemon plays both roles" duality "is removed" is corrected to say
+      the one-process-per-role end state is the target and is not reached yet.
+    - Two supporting keys are documented rather than amended:
+      Configuration.md gains `enrollment.state-dir` (defect 2's record), and
+      CLI.md's `ah enroll` entry now says the reading subcommands report the
+      union of the responding daemon's rows and the registry's (defect 1).
 
-    The invariant that **is** preserved, and that the split was chosen to
-    preserve, is that exactly one process dials for any given `executor_id`,
-    with provenance deciding which. Resolving this means either amending the
-    three spec passages above to say that, or scheduling the shape the specs
-    already describe — API.md's "the auto-daemonization machinery brings both
-    processes up the first time the user runs any `ah` command" — and then
-    moving the `auto` loops into the enrollment-agent's single pool, leaving
-    `run_unified_server` with the reconciler only. The second is the only shape
-    that satisfies §2.2 as written, and it is a milestone of its own.
+    **Two defects the split exposed, both fixed.**
+
+    1. *An `auto` row's diagnostic was unreachable on an operator host.*
+       `ah enroll status` printed the control-socket reply verbatim whenever a
+       daemon answered, and after M2 that reply carries operator rows only — so
+       on exactly the hosts where an enrollment-agent runs, the `last_error`
+       §2.4.2 requires to be "surfaced by `ah enroll status`" was invisible. The
+       registry is the union of both owners' rows, so `status` (and `list`, for
+       §2.2's one-row-per-enrollment promise) now renders that union: the
+       responding daemon's live view for the rows it owns, the on-disk row for
+       every other, tagged `(no live status; owned by another daemon)` rather
+       than the old blanket `(daemon offline)`. A name filter resolves against
+       the union too. With no daemon answering the behaviour is unchanged.
+       Covered by `test_enroll_status_reports_both_owners_rows`, which stages
+       both rows in one registry, boots a *real* enrollment-agent, asserts as a
+       premise that it reports the operator row only, and then requires
+       `ah enroll status` to print both plus the auto row's recorded failure.
+    2. *Two registries when an operator used `--state-dir`.* The per-user daemon
+       called `EnrollmentPaths::resolve(None, None)`, hardcoding the XDG default
+       state directory, so an operator who installed the agent with
+       `--state-dir` got two `enrollments.toml` files. There was no discoverable
+       record of that choice anywhere — `--state-dir` is a per-invocation flag
+       on `ah enroll` and `ah server enrollment-agent` with no environment
+       fallback, no config key, and nothing persisted outside the directory it
+       names. So the fix creates the record rather than guessing at one: the
+       `enrollment.state-dir` configuration key, resolved through a single
+       `EnrollmentPaths::resolve_for_host` that the fleet reconciler, the
+       `ah enroll` tree, `ah executor enroll`, and the enrollment-agent all go
+       through, with the flag still winning for one invocation. The residual
+       case — a flag passed with the key unset — is made loud rather than
+       silent: the enrollment-agent warns at startup naming both paths and the
+       consequence. Covered by `test_daemon_pool_honors_operator_state_dir`,
+       which pins the resolved directory and then shows the resolution is
+       load-bearing by running a real reconciliation pass that reads the
+       operator row staged there.
+
+    **One consequence is the feature working as designed.** The fleet pool and
+    its reconciliation pass are built by **every** `ah server start`, so a
+    process started as a dedicated server reconciles against whatever login
+    session its `HOME` holds. That is what automatic enrollment *is*: signing in
+    on a machine is what puts that machine in your fleet, and a daemon reading
+    the sessions of the home directory it was given is the mechanism, not a leak
+    in it. Its bound is exact — no platform session in that `HOME` means no
+    `auto` rows and no mint, and `daemon.accept-remote-tasks = false` suppresses
+    them even when a session exists. An operator who does not want a server host
+    contributing capacity gives it a `HOME` with no login session, which is what
+    the e2e harness does for its platform process (and why it isolates
+    `HOME`/`AH_HOME` — to keep the test's fleet from containing the developer's
+    laptop, not to paper over a defect).
+
+    **Still open, and correctly out of scope here.** The per-user daemon's pool
+    is not wired to an `IpcRouter`, so §2.2's `--enrollment` record routing does
+    not reach `auto` rows; a local agent process targeting an `auto` enrollment
+    by name has no router to resolve it. That is a missing feature in the
+    per-user daemon's pool, not a consequence of the ownership split, and it
+    belongs with the work that gives `auto` rows the full §2.2 local surface.
+
+    **The convergence target**, recorded so it is not rediscovered: a single
+    per-host process owning both row sets, which is the shape
+    REST-Service/API.md §_Single-topology architecture_ describes — "the
+    auto-daemonization machinery brings both processes up the first time the
+    user runs any `ah` command". That sentence is today true of the server
+    process only, and that is the blocker: until auto-daemonization starts the
+    enrollment daemon as reliably as it starts the per-user daemon, moving the
+    `auto` loops into the enrollment-agent's pool would break automatic
+    enrollment on a workstation. Once it does, the move is mechanical — the
+    reconciler stays in `run_unified_server`, the pool does not — and it is a
+    milestone of its own.
 
 *** Implementation Details
 
-    **Which daemon owns an `auto` row.** The specs assume one per-host daemon;
-    this checkout has two processes. `ah server enrollment-agent` is the §2.3
+    **Which daemon owns an `auto` row.** The specs used to assume one per-host
+    daemon; they now describe the provenance split this section implements (see
+    the design note above). `ah server enrollment-agent` is the §2.3
     per-host multiplexer an operator installs, and `ah server start`
     (`run_unified_server`) is the per-user daemon Auto-Daemonization.md
     describes: it writes the PID file every `ah` command discovers, it is what
@@ -721,10 +816,13 @@
     connection pool by `row_is_connectable`: it has no identity material, so
     handing it to the pool would produce an endless connect-and-backoff loop
     against material that was never written and bury the real error under the
-    connector's. `ah enroll status` gained a registry-backed fallback renderer
-    for the same reason; before M2 the daemon-unreachable path fell through to
+    connector's. `ah enroll status` gained a registry-backed renderer for the
+    same reason; before M2 the daemon-unreachable path fell through to
     `ah enroll list`, which is precisely where the diagnostic would have been
-    dropped.
+    dropped. That renderer is now reached for any row the responding daemon does
+    not own, not only when no daemon answers at all — see the design note's
+    defect 1, without which the diagnostic was unreachable on exactly the hosts
+    running an enrollment-agent.
 
     **`Goodbye` became a wire frame.** `broadcast_goodbye` existed but only
     emitted a log line; the on-wire frame was left for "the connection-ref
@@ -804,7 +902,8 @@
     - crates/ah-cli/src/login/mod.rs - ah login spawns the daemon when none is running and pokes it to reconcile.
     - crates/ah-cli/src/login/session.rs - Enumerable platform sessions, the reconciler's only input on which rows should exist.
     - crates/ah-cli/src/logout.rs - ah logout tears down this server's auto enrollment, wipes its identity material, and pokes a running daemon.
-    - crates/ah-cli/src/enroll/mod.rs - Shared enrollment-name derivation, lock-guarded mutations, and the registry-backed ah enroll status fallback that surfaces a recorded failure.
+    - crates/ah-cli/src/enroll/mod.rs - Shared enrollment-name derivation, lock-guarded mutations, and the union renderers that make ah enroll list / status report both owners' rows.
+    - crates/ah-cli/src/enroll/paths.rs - resolve_for_host and the enrollment.state-dir key both owners resolve the shared registry through.
     - crates/ah-enroll-config/src/lib.rs - RegistryLock and EnrollmentEntry.last_error.
     - crates/ah-core/src/control_plane_wire.rs - ReconcileFleet request and response on the daemon control protocol.
     - crates/ah-daemon/src/rpc/server.rs - The injected FleetReconciler hook and the ReconcileFleet dispatch arm.
