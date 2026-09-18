@@ -49,8 +49,8 @@ packaged behavior.
 
 The current daemon and session ownership split drives the test shape:
 
-- `ah daemon serve` binds `control_sock`, `acp_sock`, `task_manager_sock`, hosts
-  REST, writes `daemon.pid`, and owns daemon accept loops.
+- `ah server start --no-access-point-loop` binds `control_sock`, `acp_sock`, `task_manager_sock`, hosts
+  REST, writes `server.pid`, and owns daemon accept loops.
 - `RecordingAggregator` accepts producer connections on `task_manager_sock`,
   handles `RegisterSession { last_event_seq }`, accepts `SessionEventSeq`, and
   writes `events.ahr`.
@@ -160,8 +160,8 @@ This scenario is the production readiness gate for the daemon protocol.
 The M3 implementation narrows this scenario to the first runner-backed
 production slice and records the remaining surface explicitly in evidence:
 
-- The daemon generations are real `ah daemon serve` subprocesses. Generation
-  N+1 is started with `--upgrade-from <daemon.pid>`, signals generation N to
+- The daemon generations are real `ah server start --no-access-point-loop` subprocesses. Generation
+  N+1 is started with `--upgrade-from <server.pid>`, signals generation N to
   drain with SIGTERM, then rebinds the same control, ACP, REST, and task-manager
   endpoint paths. This is an executable SIGTERM/rebind upgrade slice; it is not
   listener file-descriptor handoff and must not be described as hitless listener
@@ -484,7 +484,7 @@ the M6 fault injection enabled, and asserts:
 
 `e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption`
 is the Linux-local public activation regression for the same failure phase. It
-uses the real `ah daemon activate-installed-version --storage-mode managed`
+uses the real `ah server activate-installed-version --storage-mode managed`
 entry point against a live daemon and runner reference, injects
 `AH_DAEMON_UPGRADE_FAULT=before-adoption`, and verifies the activation command
 fails before publishing `current.json`. This closes the public-command rollback
@@ -501,7 +501,7 @@ previous current runtime before it starts N+1. A hidden command-side fault hook,
 after the N+1 daemon has taken over the PID file and before the command
 publishes the N+1 current pointer. On that fault, or on a real publication
 error after N+1 takeover, the command must start
-`${previous_current.root}/bin/ah daemon serve --daemon-child --upgrade-from
+`${previous_current.root}/bin/ah server start --no-access-point-loop --daemon-child --upgrade-from
 <pid-file>` using the current PID-file state so daemon N drains N+1 and retakes
 the advertised sockets. The command returns a clear failure that says whether
 the daemon rollback succeeded. The activation-store current pointer remains on

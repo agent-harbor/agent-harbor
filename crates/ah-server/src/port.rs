@@ -70,7 +70,7 @@ pub struct CurrentPortOptions {
 
 impl CurrentPortOptions {
     /// Construct options from the calling process's environment, using
-    /// `ah_daemon` defaults for paths and `[current_exe, daemon, serve,
+    /// `ah_server` defaults for paths and `[current_exe, daemon, serve,
     /// --daemon-child]` as the spawn argv.
     ///
     /// Callers that need to pin paths (tests, sandboxed CLI tools) or

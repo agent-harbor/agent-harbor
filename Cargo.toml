@@ -81,7 +81,7 @@ members = [
   # Credentials management
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
-  "crates/ah-daemon",
+  "crates/ah-server",
   # Session lifecycle orchestration for delegated agents (Phase F.4)
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
@@ -393,7 +393,7 @@ ah-container-runtime = { path = "./crates/ah-container-runtime" }
 ah-core = { path = "./crates/ah-core" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
-ah-daemon = { path = "./crates/ah-daemon" }
+ah-server = { path = "./crates/ah-server" }
 ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }

@@ -207,8 +207,7 @@ fn verify_docs_and_capability_registry_consistency() {
     );
 
     let agy_doc =
-        std::fs::read_to_string(repo_root.join("specs/3rd-Party-Agents/AntiGravity.md"))
-            .unwrap();
+        std::fs::read_to_string(repo_root.join("specs/3rd-Party-Agents/AntiGravity.md")).unwrap();
     assert!(
         agy_doc.contains("ah antigravity"),
         "AntiGravity.md must document the GUI launcher's real subcommand"

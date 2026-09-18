@@ -22,10 +22,10 @@ use std::time::Duration;
 use ah_cli::daemon::{DaemonPidFile, RestEndpoint, ServeArgs};
 use ah_cli::webui::{WebuiArgs, run_thin};
 use ah_core::task_manager_wire::{RegisterSessionPayload, TaskManagerMessage};
-use ah_daemon::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
-use ah_daemon::pidfile::WebuiPidShim;
 use ah_local_db::{DEFAULT_TENANT_ID, Database, test_insert_minimal_session_row};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use ah_server::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
+use ah_server::pidfile::WebuiPidShim;
 use anyhow::{Context, Result, bail};
 use axum::{Json, Router, http::StatusCode, routing::get};
 use serde_json::Value;
@@ -704,7 +704,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
         expected_version: None,
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: DAEMON_READY_TIMEOUT,
     };
 

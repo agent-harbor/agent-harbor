@@ -1487,7 +1487,7 @@ fn derive_executor_spiffe_prefix(server_id: &str) -> Option<String> {
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
     /// Unix-domain socket path to bind for ACP clients (default: platform path)
-    #[arg(long = "acp-uds")]
+    #[arg(long = "acp-uds", alias = "acp-sock")]
     pub acp_uds: Option<PathBuf>,
 
     /// External ACP agent command (repeatable). Each value is parsed with shell-style splitting.
@@ -1644,6 +1644,53 @@ pub struct AccessPointArgs {
     /// auto-daemonization spawner sets this.
     #[arg(long = "remote-server", hide = true)]
     pub remote_server: Option<String>,
+
+    /// Internal: marks the process as a background server child spawned by
+    /// the auto-daemonize path or hot upgrade.
+    #[arg(long = "daemon-child", hide = true)]
+    pub daemon_child: bool,
+
+    /// Override the PID file path (test/dev helper). When unset, the
+    /// platform-specific default from `ah_server::paths` is used.
+    #[arg(long = "pid-file", hide = true)]
+    pub pid_file: Option<PathBuf>,
+
+    /// Override the control socket path (test/dev helper). When unset,
+    /// the platform-specific default is used.
+    #[arg(long = "control-sock", hide = true)]
+    pub control_sock: Option<PathBuf>,
+
+    /// Override the legacy `webui.pid` shim path (test/dev helper).
+    #[arg(long = "webui-pid-file", hide = true)]
+    pub webui_pid_file: Option<PathBuf>,
+
+    /// Disable the ACP IPC listener. When set the server does not bind
+    /// `acp_sock` and the PID file's `acp_sock` field is left unset.
+    #[arg(long = "no-acp", hide = true)]
+    pub no_acp: bool,
+
+    /// Override the recording aggregator's task-manager IPC path
+    /// (test/dev helper).
+    #[arg(long = "task-manager-sock", hide = true)]
+    pub task_manager_sock: Option<PathBuf>,
+
+    /// Disable the recording aggregator's task-manager UDS listener.
+    #[arg(long = "no-recording", hide = true)]
+    pub no_recording: bool,
+
+    /// Override the recordings root directory (test/dev helper).
+    #[arg(long = "recordings-dir", hide = true)]
+    pub recordings_dir: Option<PathBuf>,
+
+    /// Internal/test helper for server hot upgrades. When set, a live
+    /// server recorded in this PID file is asked to drain and
+    /// this process takes over the same advertised sockets after it exits.
+    #[arg(long = "upgrade-from", hide = true)]
+    pub upgrade_from: Option<PathBuf>,
+
+    /// Target tokens-per-second value reported in the tray feed.
+    #[arg(long = "target-tokens-per-sec", hide = true)]
+    pub target_tokens_per_sec: Option<f64>,
 }
 
 impl AccessPointArgs {
@@ -2026,9 +2073,17 @@ impl AccessPointArgs {
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
-        let pid_file_path = resolve_pid_file_path(None);
-        let control_sock_path = resolve_control_socket_path(None);
-        let task_manager_sock_path = Some(ah_core::task_manager_wire::task_manager_socket_path());
+        let pid_file_path = resolve_pid_file_path(self.pid_file.as_deref());
+        let control_sock_path = resolve_control_socket_path(self.control_sock.as_deref());
+        let task_manager_sock_path = if self.no_recording {
+            None
+        } else {
+            Some(
+                self.task_manager_sock
+                    .clone()
+                    .unwrap_or_else(ah_core::task_manager_wire::task_manager_socket_path),
+            )
+        };
 
         // Honor `AH_REST_HOST` / `AH_REST_PORT` to match the
         // `ah daemon serve` resolution order. The clap default for
@@ -2046,10 +2101,12 @@ impl AccessPointArgs {
             self.rest_port
         };
 
-        let target_tokens_per_sec = std::env::var("AH_TARGET_TOKENS_PER_SEC")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let target_tokens_per_sec = self.target_tokens_per_sec.unwrap_or_else(|| {
+            std::env::var("AH_TARGET_TOKENS_PER_SEC")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        });
 
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
@@ -2062,12 +2119,12 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
-            webui_pid_file: None,
-            recordings_dir: None,
+            webui_pid_file: self.webui_pid_file.clone(),
+            recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
             idle_timeout_secs: self.idle_timeout,
-            upgrade_from: None,
+            upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
             executor_session_router: shared_executor_router,
@@ -2094,16 +2151,27 @@ impl AccessPointArgs {
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
-        let pid_file_path = resolve_pid_file_path(None);
-        let control_sock_path = resolve_control_socket_path(None);
-        let task_manager_sock_path = Some(ah_core::task_manager_wire::task_manager_socket_path());
+        let pid_file_path = resolve_pid_file_path(self.pid_file.as_deref());
+        let control_sock_path = resolve_control_socket_path(self.control_sock.as_deref());
+        let task_manager_sock_path = if self.no_recording {
+            None
+        } else {
+            Some(
+                self.task_manager_sock
+                    .clone()
+                    .unwrap_or_else(ah_core::task_manager_wire::task_manager_socket_path),
+            )
+        };
         // In daemon-mode we DO bind the daemon's own ACP-bridge socket
         // — that is what `ah daemon serve` always did, and consumers
         // of the legacy auto-daemonization path expect it to be
         // present. `--acp-uds` is otherwise unused in daemon-mode, so
         // honor it here as the daemon ACP bridge socket override.
-        let acp_sock_path =
-            Some(self.acp_uds.clone().unwrap_or_else(ah_acp_bridge::default_uds_path));
+        let acp_sock_path = if self.no_acp {
+            None
+        } else {
+            Some(self.acp_uds.clone().unwrap_or_else(ah_acp_bridge::default_uds_path))
+        };
 
         let rest_host = if let Ok(s) = std::env::var("AH_REST_HOST") {
             s.parse::<IpAddr>()
@@ -2116,10 +2184,12 @@ impl AccessPointArgs {
         } else {
             self.rest_port
         };
-        let target_tokens_per_sec = std::env::var("AH_TARGET_TOKENS_PER_SEC")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let target_tokens_per_sec = self.target_tokens_per_sec.unwrap_or_else(|| {
+            std::env::var("AH_TARGET_TOKENS_PER_SEC")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        });
 
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
@@ -2129,12 +2199,12 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
-            webui_pid_file: None,
-            recordings_dir: None,
+            webui_pid_file: self.webui_pid_file.clone(),
+            recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
             idle_timeout_secs: self.idle_timeout,
-            upgrade_from: None,
+            upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
             executor_session_router: shared_executor_router,
@@ -2470,7 +2540,7 @@ impl AccessPointArgs {
         local_addr: SocketAddr,
     ) -> Result<()> {
         let endpoint = Self::fleet_endpoint_from_socket_addr(local_addr);
-        let deadline = Instant::now() + ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+        let deadline = Instant::now() + ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
         let mut attempts: u64 = 0;
         loop {
             attempts += 1;
@@ -2492,7 +2562,7 @@ impl AccessPointArgs {
                             endpoint.host,
                             endpoint.port,
                             pid_file_path.display(),
-                            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
                             err
                         );
                     }
@@ -2525,12 +2595,12 @@ impl AccessPointArgs {
         pid_file_path: &Path,
         contents: &crate::daemon::DaemonPidFile,
     ) {
-        let default_pid_path = ah_daemon::paths::default_pid_file_path();
+        let default_pid_path = ah_server::paths::default_pid_file_path();
         if pid_file_path != default_pid_path {
             return;
         }
 
-        let legacy_pid_path = ah_daemon::paths::legacy_default_pid_file_path();
+        let legacy_pid_path = ah_server::paths::legacy_default_pid_file_path();
         if legacy_pid_path == pid_file_path {
             return;
         }
@@ -5953,6 +6023,16 @@ mod tests {
             no_access_point_loop: false,
             idle_timeout: 86_400,
             remote_server: None,
+            daemon_child: false,
+            pid_file: None,
+            control_sock: None,
+            webui_pid_file: None,
+            no_acp: false,
+            task_manager_sock: None,
+            no_recording: false,
+            recordings_dir: None,
+            upgrade_from: None,
+            target_tokens_per_sec: None,
         };
 
         let result = args.load_fleet_config();
@@ -5995,6 +6075,16 @@ mod tests {
             no_access_point_loop: false,
             idle_timeout: 86_400,
             remote_server: None,
+            daemon_child: false,
+            pid_file: None,
+            control_sock: None,
+            webui_pid_file: None,
+            no_acp: false,
+            task_manager_sock: None,
+            no_recording: false,
+            recordings_dir: None,
+            upgrade_from: None,
+            target_tokens_per_sec: None,
         };
 
         let result = args.load_fleet_config();

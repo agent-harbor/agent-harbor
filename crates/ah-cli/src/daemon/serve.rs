@@ -46,7 +46,7 @@ pub struct ServeArgs {
     pub daemon_child: bool,
 
     /// Override the PID file path (test/dev helper). When unset, the
-    /// platform-specific default from `ah_daemon::paths` is used.
+    /// platform-specific default from `ah_server::paths` is used.
     #[arg(long, hide = true)]
     pub pid_file: Option<PathBuf>,
 

@@ -29,9 +29,9 @@
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
-use ah_daemon::client::{EnsureDaemonOptions, READY_TOKEN_ENV, ensure_daemon_running};
-use ah_daemon::spawn::spawn_detached;
 use ah_ipc::{ReadinessChannel, ReadinessError};
+use ah_server::client::{EnsureDaemonOptions, READY_TOKEN_ENV, ensure_daemon_running};
+use ah_server::spawn::spawn_detached;
 
 /// The generous backstop a real launcher passes. Nothing here should get
 /// anywhere near it — that is the whole point.
@@ -135,8 +135,8 @@ async fn ensure_daemon_running_fails_fast_when_the_daemon_cannot_start() {
 /// *attempts*, not merely space them out.
 #[tokio::test]
 async fn recorder_does_not_repeat_discovery_for_every_queued_event() {
-    use ah_daemon::recorder::DaemonSessionClient;
     use ah_rest_api_contract::types::SessionStatus;
+    use ah_server::recorder::DaemonSessionClient;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut client = DaemonSessionClient::open(

@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! End-to-end check that the readiness handshake survives a real `fork`+`exec`
-//! via [`ah_daemon::spawn::spawn_detached`] — the exact mechanism the
+//! via [`ah_server::spawn::spawn_detached`] — the exact mechanism the
 //! cold-start launcher and the upgrade hand-off coordinator rely on.
 //!
 //! The unit tests in `ah_ipc::readiness` already cover the primitive in
 //! isolation (across a bare `fork`). These tests close the remaining gap: that
 //! the write FD is actually inherited *through an `exec`* (CLOEXEC cleared on the
 //! channel's write end), that the FD number transported in
-//! [`ah_daemon::client::READY_TOKEN_ENV`] is valid in the spawned program, and
+//! [`ah_server::client::READY_TOKEN_ENV`] is valid in the spawned program, and
 //! that the launcher's waiter observes `Ready` / `Died` accordingly.
 //!
 //! The "daemon" here is a trivial `/bin/sh` invocation: it signals readiness by
@@ -24,9 +24,9 @@ use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ah_daemon::client::{EnsureDaemonOptions, READY_TOKEN_ENV, ensure_daemon_running};
-use ah_daemon::spawn::spawn_detached;
 use ah_ipc::{ReadinessChannel, ReadinessError};
+use ah_server::client::{EnsureDaemonOptions, READY_TOKEN_ENV, ensure_daemon_running};
+use ah_server::spawn::spawn_detached;
 
 const CHILD_EXIT_BUDGET: Duration = Duration::from_secs(10);
 

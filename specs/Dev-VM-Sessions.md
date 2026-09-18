@@ -119,7 +119,7 @@ Three benefits:
 │  HOST                                                               │
 │                                                                      │
 │  ┌─────────────────────────────────────┐                            │
-│  │  ah daemon (per-user, auto-spawned) │  ← Auto-Daemonization.md   │
+│  │  ah server (per-user, auto-spawned) │  ← Auto-Daemonization.md   │
 │  │  REST/SSE on 127.0.0.1:DAEMON_PORT  │                             │
 │  │  + recordings_dir aggregator        │                             │
 │  └────────▲────────────────────────────┘                            │

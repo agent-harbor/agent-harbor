@@ -219,8 +219,9 @@ async fn run() -> Result<()> {
         Some(Commands::BrowserProfiles(_)) => true,
         // browser automation lifecycle/doctor checks may launch Electron.
         Some(Commands::Browser(_)) => true,
-        // Daemon runs are long-lived services; harnesses and service managers
+        // Server runs are long-lived services; harnesses and service managers
         // pass AH_LOG_FILE so startup and health evidence lands in a file.
+        Some(Commands::Server(_)) => true,
         Some(Commands::Daemon(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
@@ -431,7 +432,7 @@ async fn run() -> Result<()> {
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
-            AgentCommands::AccessPoint(ref args) => args.clone().run().await,
+            AgentCommands::AccessPoint(ref args) => (**args).clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = *args.clone();
@@ -613,7 +614,7 @@ async fn run() -> Result<()> {
                 });
             ah_cli::search::run(args, &repo_root).await
         }
-        Some(Commands::Server(args)) => args.run().await,
+        Some(Commands::Server(args)) => args.run(cli.json).await,
         Some(Commands::Executor(args)) => args.run().await,
         Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,

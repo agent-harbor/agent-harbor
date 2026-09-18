@@ -45,12 +45,12 @@ use ah_connectivity::install_default_crypto_provider;
 use ah_connectivity::session_tunnel::{
     open_session_socket_tunnel, serve_session_socket_tunnels, unix_session_socket_connector,
 };
-use ah_daemon::rpc::client::open_session_socket_tunnel_via_daemon;
-use ah_daemon::rpc::server::{
-    SessionTunnelResolver, TunnelEndpoint, serve_control_socket_with_tunnel_resolver,
-};
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+use ah_server::rpc::client::open_session_socket_tunnel_via_daemon;
+use ah_server::rpc::server::{
+    SessionTunnelResolver, TunnelEndpoint, serve_control_socket_with_tunnel_resolver,
+};
 use quinn::{Endpoint, ServerConfig};
 use rcgen::generate_simple_self_signed;
 use rustls::RootCertStore;

@@ -365,7 +365,7 @@ Transport selection:
   `<execution-id>.sock`; `--id` disambiguates when several executions are
   present, otherwise the most-recently-modified socket is used).
 - **Daemon tunnel (`--remote-via-daemon`).** Opens a tunnel through the local
-  `ah daemon`'s control socket (requires `--id`; the daemon socket defaults to
+  `ah server`'s control socket (requires `--id`; the daemon socket defaults to
   `$AH_DAEMON_SOCKET` or `--daemon-socket`). The daemon resolves the
   session-socket path and bridges bytes; the cross-machine executor leg (QUIC)
   remains a documented stub.

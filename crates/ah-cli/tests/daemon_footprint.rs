@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use ah_cli::daemon::footprint::{FootprintArgs, FootprintReport};
-use ah_daemon::client::INPROC_ENV_VAR;
+use ah_server::client::INPROC_ENV_VAR;
 
 /// Build (once per test binary) a fully-migrated daemon SQLite DB and return
 /// its path. The expensive part of a daemon cold start is the first-ever run

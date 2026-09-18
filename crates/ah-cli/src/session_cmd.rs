@@ -1736,7 +1736,7 @@ pub async fn run_session_view_follower(
                 "--remote-via-daemon: daemon socket path not provided and AH_DAEMON_SOCKET missing"
             );
         };
-        let stream = ah_daemon::rpc::client::open_session_socket_tunnel_via_daemon(
+        let stream = ah_server::rpc::client::open_session_socket_tunnel_via_daemon(
             &daemon_sock,
             &session_id,
             execution,

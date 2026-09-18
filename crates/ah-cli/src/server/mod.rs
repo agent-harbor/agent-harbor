@@ -151,10 +151,23 @@ pub enum ServerCommands {
     #[cfg(target_os = "macos")]
     #[command(name = "install")]
     Install(install::InstallArgs),
+    /// Print whether the server is running based on the PID file.
+    Status(crate::daemon::status::StatusArgs),
+    /// Activate an installed Agent Harbor version and hand off a running server.
+    #[command(name = "activate-installed-version")]
+    ActivateInstalledVersion(crate::daemon::activate::ActivateInstalledVersionArgs),
+    /// Clean up an installed version after live references drain.
+    #[command(name = "cleanup-installed-version")]
+    CleanupInstalledVersion(crate::daemon::activate::CleanupInstalledVersionArgs),
+    /// Compatibility alias for pre-installed-version package hooks.
+    #[command(name = "activate-root", hide = true)]
+    ActivateRoot(crate::daemon::activate::ActivateRootArgs),
+    /// Measure the server's RSS, FD, thread, and idle CPU footprint.
+    Footprint(crate::daemon::footprint::FootprintArgs),
 }
 
 impl ServerArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, json: bool) -> Result<()> {
         match self.command {
             Some(ServerCommands::Start(args)) => apply_server_start_defaults(args).run().await,
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
@@ -169,6 +182,11 @@ impl ServerArgs {
             Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
+            Some(ServerCommands::Status(args)) => args.run(json).await,
+            Some(ServerCommands::ActivateInstalledVersion(args)) => args.run().await,
+            Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
+            Some(ServerCommands::ActivateRoot(args)) => args.run().await,
+            Some(ServerCommands::Footprint(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

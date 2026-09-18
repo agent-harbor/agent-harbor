@@ -10889,7 +10889,7 @@ fn vm_session_daemon_options_for(
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
-) -> ah_daemon::client::EnsureDaemonOptions {
+) -> ah_server::client::EnsureDaemonOptions {
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     let mut spawn_env = spawn_env;
     let socket_dir = control_sock_path
@@ -10926,7 +10926,7 @@ fn vm_session_daemon_options_for(
         socket_dir.as_os_str(),
     );
 
-    ah_daemon::client::EnsureDaemonOptions {
+    ah_server::client::EnsureDaemonOptions {
         pid_file_path,
         control_sock_path,
         spawn_args: vec![
@@ -10945,8 +10945,8 @@ fn vm_session_daemon_options_for(
         ],
         spawn_env,
         expected_version: Some(payload_version),
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }
 
@@ -10967,11 +10967,11 @@ fn vm_session_daemon_control_socket_path(pid_file_path: &Path, fallback: PathBuf
 }
 
 async fn ensure_vm_session_daemon_endpoints_once(
-    opts: ah_daemon::client::EnsureDaemonOptions,
+    opts: ah_server::client::EnsureDaemonOptions,
 ) -> anyhow::Result<VmSessionDaemonEndpoints> {
     let pid_file_path = opts.pid_file_path.clone();
     let timeout = opts.overall_timeout;
-    let stream = ah_daemon::client::ensure_daemon_running(opts)
+    let stream = ah_server::client::ensure_daemon_running(opts)
         .await
         .context("ensuring fleet-capable local daemon is running for VM session launch")?;
     drop(stream);
@@ -12518,7 +12518,7 @@ mod tests {
         assert_eq!(opts.spawn_args, expected_args);
         assert_eq!(
             opts.overall_timeout,
-            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
         assert!(opts.spawn_env.contains(&(

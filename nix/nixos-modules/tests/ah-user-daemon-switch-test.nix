@@ -64,7 +64,7 @@ let
   runtimeDir = "/run/user/${toString userUid}";
   activationStore = "${homeDir}/.local/state/agent-harbor/activation-store";
   gcRootsDir = "${homeDir}/.local/state/agent-harbor/nix-gcroots";
-  pidFile = "${homeDir}/.local/state/agent-harbor/daemon.pid";
+  pidFile = "${homeDir}/.local/state/agent-harbor/server.pid";
   evidenceDir = "/var/log/agent-harbor-switch-proof";
   workDir = "/tmp/ah-nixos-switch";
   specialisationName = "agent-harbor-n-plus-one";
@@ -341,7 +341,7 @@ let
         userctl cat agent-harbor.service >"$EVIDENCE_DIR/user-agent-harbor.service"
         grep -q '^X-RestartIfChanged=false$' "$EVIDENCE_DIR/user-agent-harbor.service" ||
           fail "NixOS generated user service lacks X-RestartIfChanged=false"
-        grep -q "^ExecStart=$VERSION_N_PLUS_ONE/bin/ah daemon serve$" "$EVIDENCE_DIR/user-agent-harbor.service" ||
+        grep -q "^ExecStart=$VERSION_N_PLUS_ONE/bin/ah server start --no-access-point-loop$" "$EVIDENCE_DIR/user-agent-harbor.service" ||
           fail "NixOS generated user service does not point at N+1 package"
 
         profile_ah=/run/current-system/sw/bin/ah

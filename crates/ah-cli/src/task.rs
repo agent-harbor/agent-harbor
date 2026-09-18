@@ -929,7 +929,7 @@ impl TaskCreateArgs {
     }
 
     fn task_tracking_database_url() -> Result<String> {
-        let db_path = ah_daemon::recorder::default_daemon_db_path();
+        let db_path = ah_server::recorder::default_daemon_db_path();
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!(

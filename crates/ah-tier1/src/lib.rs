@@ -1866,7 +1866,7 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
         control_sock_path.clone().into_os_string(),
     ));
 
-    let opts = ah_daemon::EnsureDaemonOptions {
+    let opts = ah_server::EnsureDaemonOptions {
         pid_file_path,
         control_sock_path,
         spawn_args: vec![
@@ -1879,14 +1879,14 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
         ],
         spawn_env,
         expected_version: None,
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(10),
     };
 
-    let stream = ah_daemon::ensure_daemon_running(opts)
+    let stream = ah_server::ensure_daemon_running(opts)
         .await
         .map_err(|err| format!("ensuring unified daemon is running: {err}"))?;
-    let task_manager = ah_daemon::rpc::client::RpcTaskManager::connect(stream)
+    let task_manager = ah_server::rpc::client::RpcTaskManager::connect(stream)
         .await
         .map_err(|err| format!("connecting RpcTaskManager to daemon control socket: {err}"))?;
     let session_launcher = build_tier1_session_launcher()?;
@@ -1924,7 +1924,7 @@ fn tier1_daemon_pid_file_path() -> PathBuf {
     env::var_os("AH_DAEMON_PID_FILE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(ah_daemon::paths::default_pid_file_path)
+        .unwrap_or_else(ah_server::paths::default_pid_file_path)
 }
 
 #[cfg(unix)]
@@ -1932,7 +1932,7 @@ fn tier1_daemon_control_socket_path() -> PathBuf {
     env::var_os("AH_DAEMON_CONTROL_SOCK")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(ah_daemon::paths::default_control_socket_path)
+        .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
 #[cfg(not(unix))]

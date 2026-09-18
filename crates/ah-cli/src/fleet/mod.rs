@@ -1098,7 +1098,7 @@ pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>>
         DaemonSpawn::IfAbsent => {
             let opts = crate::rest_cli::strict_local_daemon_ensure_options()
                 .context("resolve the local daemon's control socket")?;
-            ah_daemon::client::ensure_daemon_running(opts)
+            ah_server::client::ensure_daemon_running(opts)
                 .await
                 .context("reach the per-user daemon's control socket")?
         }
@@ -1128,7 +1128,7 @@ pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>>
             }
         }
     };
-    let summary = ah_daemon::rpc::client::reconcile_fleet_on_stream(&mut stream)
+    let summary = ah_server::rpc::client::reconcile_fleet_on_stream(&mut stream)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))
         .context("ask the daemon to reconcile the fleet")?;

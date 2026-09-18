@@ -74,12 +74,12 @@ The runner auto-spawns the daemon on first call to `current_port()`
 a separate terminal:
 
 ```sh
-ah daemon ensure                          # idempotent — exits 0 if up
-ah daemon status                          # confirms PID + REST port
-tail -F ~/Library/Logs/agent-harbor/ah-daemon.log
+ah server ensure                          # idempotent — exits 0 if up
+ah server status                          # confirms PID + REST port
+tail -F ~/Library/Logs/agent-harbor/ah-server.log
 ```
 
-The PID file lands at `~/Library/Application Support/agent-harbor/daemon.pid`
+The PID file lands at `~/Library/Application Support/agent-harbor/server.pid`
 and includes the daemon's REST port (the value the M4 runner threads
 into `AH_DAEMON_URL`).
 

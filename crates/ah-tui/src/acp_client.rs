@@ -1873,8 +1873,8 @@ async fn spawn_task_event_forwarder(
         return spawn_direct_socket_forwarder(socket_path, session_id).await.map(Some);
     }
 
-    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
-    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
+    let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> = vec![
         std::env::var_os("AH_BIN")
             .map(PathBuf::from)
@@ -1882,7 +1882,7 @@ async fn spawn_task_event_forwarder(
             .unwrap_or_else(|| PathBuf::from("ah"))
             .into(),
     ];
-    let client = ah_daemon::recorder::DaemonSessionClient::open(
+    let client = ah_server::recorder::DaemonSessionClient::open(
         session_id.clone(),
         pid_file_path,
         control_sock_path,
@@ -1961,7 +1961,7 @@ async fn spawn_direct_socket_forwarder(
 /// `CoreSessionEvent`s. The caller owns construction of the client (which
 /// in tests lets us inject an in-process daemon).
 fn spawn_task_event_forwarder_with_client(
-    mut client: ah_daemon::recorder::DaemonSessionClient,
+    mut client: ah_server::recorder::DaemonSessionClient,
     session_id: String,
 ) -> tokio::sync::mpsc::UnboundedSender<CoreSessionEvent> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
@@ -2464,8 +2464,8 @@ fn spawn_command_trace_forwarder_for_mode(
         ));
     }
 
-    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
-    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
+    let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> = vec![
         std::env::var_os("AH_BIN")
             .map(PathBuf::from)
@@ -2473,7 +2473,7 @@ fn spawn_command_trace_forwarder_for_mode(
             .unwrap_or_else(|| PathBuf::from("ah"))
             .into(),
     ];
-    let client = ah_daemon::recorder::DaemonSessionClient::open(
+    let client = ah_server::recorder::DaemonSessionClient::open(
         session_id.clone(),
         pid_file_path,
         control_sock_path,
@@ -2526,7 +2526,7 @@ fn spawn_command_trace_forwarder_with_event_sender(
 /// Drive `DaemonSessionClient` from a broadcast stream of `SessionEvent`s.
 /// Caller-injected client lets tests substitute an in-process daemon.
 fn spawn_command_trace_forwarder_with_client(
-    mut client: ah_daemon::recorder::DaemonSessionClient,
+    mut client: ah_server::recorder::DaemonSessionClient,
     mut event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
     session_id: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -3169,10 +3169,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ah_core::task_manager_wire::TaskManagerMessage;
-    use ah_daemon::client::EnsureDaemonOptions;
-    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
-    use ah_daemon::recorder::{DaemonSessionClient, RecordingAggregator};
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+    use ah_server::client::EnsureDaemonOptions;
+    use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
     use chrono::Utc;
     use std::time::Duration;
 

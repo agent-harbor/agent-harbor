@@ -5,7 +5,7 @@
 //! (milestone M14).
 //!
 //! Defect-fix coverage: the reusable `run_interval` driver
-//! (`ah_daemon::vault_sync::spawn_periodic_sync`) is now wired into the LIVE
+//! (`ah_server::vault_sync::spawn_periodic_sync`) is now wired into the LIVE
 //! daemon startup path via [`ah_cli::daemon::vault_sync_startup`], which
 //! [`crate::daemon::runtime::run_unified_server`] calls at startup. These tests
 //! assert the daemon startup path:

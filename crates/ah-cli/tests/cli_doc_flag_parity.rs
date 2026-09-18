@@ -253,8 +253,7 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
 #[test]
 fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented() {
     let root = repo_root();
-    let cli_md = std::fs::read_to_string(root.join("specs/CLI.md"))
-        .expect("read specs/CLI.md");
+    let cli_md = std::fs::read_to_string(root.join("specs/CLI.md")).expect("read specs/CLI.md");
     let bin = ah_binary();
     let globals = globally_documented(&cli_md);
 

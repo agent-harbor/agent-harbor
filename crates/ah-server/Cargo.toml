@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [package]
-name = "ah-daemon"
-description = "Reusable daemon lifecycle helpers (accept-vs-idle loop, setsid spawn, socket cleanup)"
+name = "ah-server"
+description = "Reusable server lifecycle helpers (accept-vs-idle loop, setsid spawn, socket cleanup)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -51,11 +51,11 @@ tracing = { workspace = true }
 # stand-in enrollment connection) and bridge a real recorder session socket over
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
-# Self dev-dependency so `cargo test -p ah-daemon` compiles (and therefore runs)
+# Self dev-dependency so `cargo test -p ah-server` compiles (and therefore runs)
 # the unit tests inside the optional `test_support` module. Without it the
 # module is cfg'd out of the test build and its regression coverage silently
 # never executes. Same pattern as `ah-delegated-agent-session`.
-ah-daemon = { path = ".", features = ["test-support"] }
+ah-server = { path = ".", features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }
 # Used to stand up an in-process mock `POST /recording/append` server for the
 # synchronous flush-and-block-until-acked tests (mock only the network boundary).

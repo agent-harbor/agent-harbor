@@ -121,10 +121,8 @@ fn verify_just_test_mitm_grok_documented() {
     let root = repo_root();
     let justfile = read(&root.join("Justfile"));
     let harness = read(&root.join("scripts/test_mitm_agent.py"));
-    let transport = read(
-        &root
-            .join("specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md"),
-    );
+    let transport =
+        read(&root.join("specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md"));
 
     assert_contains(&justfile, "test-mitm-grok mode=\"ah\":", "Justfile");
     assert_contains(
@@ -169,9 +167,8 @@ fn verify_probe_agent_credential_reload_grok() {
     let root = repo_root();
     let justfile = read(&root.join("Justfile"));
     let probe = read(&root.join("scripts/probe_agent_credential_reload.py"));
-    let fault_doc = read(
-        &root.join("specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md"),
-    );
+    let fault_doc =
+        read(&root.join("specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md"));
 
     assert_contains(
         &justfile,

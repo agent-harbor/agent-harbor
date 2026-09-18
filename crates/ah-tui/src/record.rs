@@ -3048,20 +3048,20 @@ fn daemon_spawn_args_for_recording() -> (
 fn daemon_pid_file_path_for_recording() -> PathBuf {
     std::env::var_os("AH_DAEMON_PID_FILE")
         .map(PathBuf::from)
-        .unwrap_or_else(ah_daemon::paths::default_pid_file_path)
+        .unwrap_or_else(ah_server::paths::default_pid_file_path)
 }
 
 fn daemon_control_socket_path_for_recording() -> PathBuf {
     std::env::var_os("AH_DAEMON_CONTROL_SOCK")
         .map(PathBuf::from)
-        .unwrap_or_else(ah_daemon::paths::default_control_socket_path)
+        .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
-fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSessionClient {
+fn open_daemon_session_client(session_id: &str) -> ah_server::recorder::DaemonSessionClient {
     let pid_file_path = daemon_pid_file_path_for_recording();
     let control_sock_path = daemon_control_socket_path_for_recording();
     let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
-    ah_daemon::recorder::DaemonSessionClient::open(
+    ah_server::recorder::DaemonSessionClient::open(
         session_id.to_string(),
         pid_file_path,
         control_sock_path,
@@ -3071,7 +3071,7 @@ fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSe
 }
 
 async fn send_daemon_session_event_best_effort(
-    client: &mut ah_daemon::recorder::DaemonSessionClient,
+    client: &mut ah_server::recorder::DaemonSessionClient,
     event: SessionEvent,
     description: &str,
 ) {
@@ -3389,7 +3389,7 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
 }
 
 async fn send_sse_event(
-    daemon_client: &mut Option<ah_daemon::recorder::DaemonSessionClient>,
+    daemon_client: &mut Option<ah_server::recorder::DaemonSessionClient>,
     event: SessionEvent,
 ) -> Result<()> {
     if let Some(client) = daemon_client {
@@ -5799,7 +5799,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // PtyData/PtyResize/ExitStatus framing fanned out by the REST
     // server's TaskSocketHub for terminal followers, plus inbound
     // InjectInput / Signal messages from the task manager.
-    let mut daemon_client: Option<ah_daemon::recorder::DaemonSessionClient> =
+    let mut daemon_client: Option<ah_server::recorder::DaemonSessionClient> =
         if args.task_manager_socket.is_some() {
             let session_id =
                 args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
@@ -11836,11 +11836,11 @@ mod daemon_session_client_migration_tests {
     //! because the legacy code path bypasses the daemon entirely.
 
     use super::{daemon_spawn_args_for_recording, send_sse_event};
-    use ah_daemon::client::EnsureDaemonOptions;
-    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
-    use ah_daemon::recorder::{DaemonSessionClient, RecordingAggregator};
     use ah_rest_api_contract::types::{SessionEvent, SessionStatus};
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+    use ah_server::client::EnsureDaemonOptions;
+    use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
     use chrono::Utc;
     use std::path::PathBuf;
     use std::time::Duration;

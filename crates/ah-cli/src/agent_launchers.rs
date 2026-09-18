@@ -1643,7 +1643,7 @@ macro_rules! define_agent_launcher {
                     // client uses the 120 s daemon-discovery budget and would
                     // hang the whole recording session for the full launch
                     // timeout otherwise (see
-                    // `ah_daemon::recorder::DaemonSessionClient::close`).
+                    // `ah_server::recorder::DaemonSessionClient::close`).
                     if std::env::var("AH_TASK_MANAGER_SOCKET")
                         .ok()
                         .filter(|value| !value.is_empty())

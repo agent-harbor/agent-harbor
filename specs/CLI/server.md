@@ -369,38 +369,47 @@ ENVIRONMENT (set on the client side):
 - `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
-#### ah daemon serve (deprecated alias)
+#### ah server status
 
 ```text
-ah daemon serve [OPTIONS]
+ah server status [--pid-file <PATH>] [--json]
 ```
 
 DESCRIPTION
 
-> **Deprecated since SC2 (C).** `ah daemon serve` is now an alias for
-> `ah server start --no-access-point-loop`. The binary prints a
-> deprecation warning to stderr on startup and forwards every argument
-> through the unified server runtime. The alias will be removed in the
-> next release; migrate scripts to `ah server start` directly.
+Print whether the unified Agent Harbor server is currently running based on
+inspecting the PID file. Returns exit code 0 when running, 1 when not running or
+on error.
 
-The full pre-SC2 flag set (`--pid-file`, `--control-sock`, `--acp-sock`,
-`--no-acp`, `--task-manager-sock`, `--no-recording`, `--recordings-dir`,
-`--webui-pid-file`, `--upgrade-from`, `--remote-server`,
-`--target-tokens-per-sec`, `--idle-timeout`, `--rest-host`, `--rest-port`,
-`--no-rest`) is preserved verbatim and re-mapped onto the SC2
-`UnifiedServerConfig`. The daemon's `webui.pid` shim is still written
-when REST is enabled, for backward compatibility with older webui
-clients.
+OPTIONS
 
-NOTE: Legacy ACP transport flags (`--acp-uds`, `--acp-ws`) that
-historically appeared on `ah server` directly are preserved on the
-access-point handler; see `ah server start` above.
+- `--pid-file <PATH>`: Override the PID file path to inspect (defaults to
+  standard `server.pid`).
+- `--json`: Output status outcome in machine-readable JSON format:
+  `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
 
-#### ah daemon autostart / ah daemon remote-tasks
+#### ah server footprint
 
 ```text
-ah daemon autostart    <enable|disable|status> [--json]
-ah daemon remote-tasks <enable|disable|status> [--json]
+ah server footprint [OPTIONS]
+```
+
+DESCRIPTION
+
+Measure the server's RSS, open file descriptors, active threads, and idle CPU
+footprint across multiple execution regimes (cold startup, warm idle, and
+post-load) and emit JSON diagnostics. Used to verify resource bounds specified
+in `Auto-Daemonization.md`.
+
+OPTIONS
+
+- `--json`: Format footprint metrics as structured JSON (default true).
+
+#### ah server autostart / ah server remote-tasks
+
+```text
+ah server autostart    <enable|disable|status> [--json]
+ah server remote-tasks <enable|disable|status> [--json]
 
 DESCRIPTION
   The two user-facing switches for how Agent Harbor runs on this computer.
@@ -417,12 +426,12 @@ DESCRIPTION
   about, quick-launch shortcuts and always-on voice — is in Auto-Daemonization.md
   §"Resident modes".
 
-ah daemon autostart
+ah server autostart
   "Start Agent Harbor automatically when this computer starts."
 
-  Activates the per-user login registration so the daemon, and the Tier-1
+  Activates the per-user login registration so the server, and the Tier-1
   launcher and tray it hosts, come up without the user asking. With it off,
-  every `ah` command still spawns the daemon on demand — that is the floor, not
+  every `ah` command still spawns the server on demand — that is the floor, not
   a degraded mode.
 
   Registration per platform, through the same three backends
@@ -435,13 +444,13 @@ ah daemon autostart
   will start at login rather than at boot and prints the `loginctl enable-linger`
   command; it never runs it, because lingering is a system-level policy change.
 
-ah daemon remote-tasks
+ah server remote-tasks
   "Let me start tasks on this computer from anywhere."
 
-  Controls whether the daemon keeps an automatic executor enrollment live with
+  Controls whether the server keeps an automatic executor enrollment live with
   the server you are signed in to, so agent sessions can be started here from
   the web dashboard or another machine (Executor-Enrollment.md §2.4). Sets
-  `daemon.accept-remote-tasks` and pokes the running daemon to reconcile
+  `daemon.accept-remote-tasks` and pokes the running server to reconcile
   immediately.
 
   Turning it off does NOT make the machine local-only: the platform session,
@@ -555,7 +564,7 @@ DESCRIPTION
 
   NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
   Signing in with `ah login` enrolls this host automatically for as long as the
-  daemon runs, and `ah daemon autostart enable` is the whole of the "keep it
+  server runs, and `ah server autostart enable` is the whole of the "keep it
   enrolled across reboots" decision (Executor-Enrollment.md §2.4). `ah enroll`
   is for the cases automatic enrollment deliberately does not cover: a shared
   build machine or cloud VM administered on someone else's behalf, a host

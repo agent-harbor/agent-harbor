@@ -24,7 +24,7 @@ ah-client-api = { workspace = true }
 # launcher and llm-api-proxy so shim discovery cannot drift per platform.
 ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
-ah-daemon = { workspace = true }
+ah-server = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
@@ -96,7 +96,7 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
-ah-daemon = { workspace = true, features = ["test-support"] }
+ah-server = { workspace = true, features = ["test-support"] }
 ah-ipc = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }

@@ -763,7 +763,7 @@ pub async fn spawn_user_daemon(user: &UserHost, log: &mut TestLog) -> Result<Chi
     let readiness = ah_ipc::ReadinessChannel::new().context("create the readiness channel")?;
     let daemon = ChildGuard(Some(
         user.command()
-            .env(ah_daemon::client::READY_TOKEN_ENV, readiness.token())
+            .env(ah_server::client::READY_TOKEN_ENV, readiness.token())
             .arg("server")
             .arg("start")
             .arg("--acp-uds")

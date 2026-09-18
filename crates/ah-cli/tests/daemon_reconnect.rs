@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_cli::daemon::{DaemonPidFile, ServeArgs};
-use ah_daemon::client::EnsureDaemonOptions;
-use ah_daemon::recorder::DaemonSessionClient;
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+use ah_server::client::EnsureDaemonOptions;
+use ah_server::recorder::DaemonSessionClient;
 use anyhow::Result;
 use std::io::Write as _;
 use tokio::time::Instant;

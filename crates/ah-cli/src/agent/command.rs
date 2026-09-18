@@ -184,7 +184,7 @@ impl SessionContext {
 ///
 /// Abstracted behind a trait so the CLI dispatch test can drive `switch-os`
 /// against an in-memory double while production wires it to the real
-/// [`ah_daemon::uploader::AhrUploader`]-backed flush against the resolved
+/// [`ah_server::uploader::AhrUploader`]-backed flush against the resolved
 /// remote server (see [`UploaderFlusher`]).
 #[async_trait]
 pub trait AhrFlusher: Send + Sync {
@@ -197,7 +197,7 @@ pub trait AhrFlusher: Send + Sync {
 /// remote server, adopts the session's on-disk spool state, then performs the
 /// synchronous flush-and-block-until-acked.
 ///
-/// [`AhrUploader`]: ah_daemon::uploader::AhrUploader
+/// [`AhrUploader`]: ah_server::uploader::AhrUploader
 pub struct UploaderFlusher {
     remote_server: String,
     recordings_dir: std::path::PathBuf,
@@ -219,7 +219,7 @@ impl UploaderFlusher {
 impl AhrFlusher for UploaderFlusher {
     async fn flush_and_block_until_acked(&self, session_id: &str) -> Result<u64> {
         let uploader =
-            ah_daemon::uploader::AhrUploader::new(&self.remote_server, self.recordings_dir.clone())
+            ah_server::uploader::AhrUploader::new(&self.remote_server, self.recordings_dir.clone())
                 .with_context(|| {
                     format!(
                         "failed to construct AHR uploader for remote server {}",
@@ -228,7 +228,7 @@ impl AhrFlusher for UploaderFlusher {
                 })?;
         // Adopt the on-disk `.uploaded` marker so the uploader resumes from the
         // last acknowledged offset rather than re-uploading the whole history.
-        ah_daemon::uploader::ensure_session_loaded(&uploader, session_id).await;
+        ah_server::uploader::ensure_session_loaded(&uploader, session_id).await;
         let acked = uploader.flush_and_block_until_acked(session_id, None, self.deadline).await?;
         // The full history is now durable on the server: finalize the upstream
         // recording at the flushed high-water-mark.

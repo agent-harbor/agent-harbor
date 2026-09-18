@@ -389,7 +389,7 @@ async fn e2e_enrollment_failure_never_fails_the_user_command() -> Result<()> {
     let mut daemon = ChildGuard(Some(
         fixture
             .command()
-            .env(ah_daemon::client::READY_TOKEN_ENV, readiness.token())
+            .env(ah_server::client::READY_TOKEN_ENV, readiness.token())
             .arg("server")
             .arg("start")
             .arg("--no-access-point-loop")

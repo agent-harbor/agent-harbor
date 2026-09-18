@@ -25,8 +25,8 @@ Two consequences follow for a machine in remote mode:
 
 How much of that a given machine participates in is two user-facing switches,
 both on by default: "Start Agent Harbor automatically when this computer
-starts" (`ah daemon autostart`) and "Let me start tasks on this computer from
-anywhere" (`ah daemon remote-tasks`). Neither installs anything — see
+starts" (`ah server autostart`) and "Let me start tasks on this computer from
+anywhere" (`ah server remote-tasks`). Neither installs anything — see
 [Auto-Daemonization](Auto-Daemonization.md) §_Resident modes_.
 
 The majority of the subsystems described in [Local-Mode](Local-Mode.md)—database-backed TaskManager implementations, snapshot orchestration, and the task lifecycle executor—also run inside the access-point server. Remote mode therefore reuses the same core crates (`ah-core`, `ah-local-db`, and the TaskExecutor stack) but exposes them over the REST interface so the TUI/WebUI can drive workspaces from another machine.

@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_client::{RestClient, auth::AuthConfig};
+use ah_server::uploader::{AhrUploader, EncodedFrame};
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;

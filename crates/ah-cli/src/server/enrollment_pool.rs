@@ -1445,7 +1445,7 @@ static EXECUTOR_JOURNAL_RECOVERED: std::sync::atomic::AtomicBool =
 
 async fn build_executor_epoch_fence()
 -> Option<crate::server::pull_rpc_dispatcher::ExecutorEpochFence> {
-    let db_path = ah_daemon::recorder::default_daemon_db_path();
+    let db_path = ah_server::recorder::default_daemon_db_path();
     if let Some(parent) = db_path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             warn!(

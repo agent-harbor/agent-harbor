@@ -144,7 +144,7 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 └───────────┼──────────────────────────────────────┼───────────────────┘
             ▼                                      ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ ah daemon (one per user, detached)                                   │
+│ ah server (one per user, detached)                                   │
 │                                                                      │
 │  ┌─────────────────────────────────────────────────────────────┐     │
 │  │ TaskManager (LocalTaskManager OR GenericRestTaskManager)    │     │
@@ -620,8 +620,8 @@ Three scopes, with different owners:
 | Scope                                                                                                   | Installed by                                                                                                                                                                                      | Activated by                                                         | Needs privilege?                 |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------- |
 | **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah enroll daemon enable` | Yes — paid once, at install time |
-| **Per-user resident registration** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)           | Written by AH itself, because writing into the user's own login items needs no privilege                                                                                                          | `ah daemon autostart enable`                                         | **No**                           |
-| **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah daemon remote-tasks`, Tier-1 settings                            | **No**                           |
+| **Per-user resident registration** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)           | Written by AH itself, because writing into the user's own login items needs no privilege                                                                                                          | `ah server autostart enable`                                         | **No**                           |
+| **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah server remote-tasks`, Tier-1 settings                            | **No**                           |
 
 That split is why onboarding can offer meaningful switches without ever showing
 an admin prompt: the privileged step already happened, and the remaining choices
@@ -688,8 +688,8 @@ Both modes are switchable at any time from the GUI settings, the TUI, or the
 CLI — the CLI being the contract the other two call:
 
 ```
-ah daemon autostart enable|disable|status        # start at startup
-ah daemon remote-tasks enable|disable|status     # accept remote tasks
+ah server autostart enable|disable|status        # start at startup
+ah server remote-tasks enable|disable|status     # accept remote tasks
 ```
 
 Per-platform registration for `autostart`, reusing the three backends that
@@ -950,7 +950,7 @@ choice is locked in:
    that works today on KDE Plasma 6 and Hyprland. The **GNOME
    fallback plan** must be documented up front: ship the same
    binary, but instruct GNOME-Wayland users to bind the daemon's
-   show-overlay command (`ah daemon show-launcher`) to a custom
+   show-overlay command (`ah server show-launcher`) to a custom
    GNOME keybinding via `gsettings` until GNOME ships the portal.
    This is a worse experience than KDE/Hyprland but is the same
    compromise every other launcher (Espanso, Walker, Ulauncher)
@@ -1099,7 +1099,7 @@ inherits. The new spec inherits and extends those tests:
   a live PID with a missing control socket is terminated before respawn,
   and that socket cleanup does not remove a replacement socket file.
 - **Idle-timeout integration test**: spawn the daemon with
-  `--idle-timeout=2s`, send one task, verify `ah daemon status`
+  `--idle-timeout=2s`, send one task, verify `ah server status`
   reports `running`, idle for 2 s, verify the daemon exits and
   cleans up the PID file + sockets.
 - **Foreground reconnection**: launch a long-running mock agent
@@ -1126,10 +1126,10 @@ inherits. The new spec inherits and extends those tests:
 - **Offline tolerance**: with a platform session pointing at an unreachable
   server, assert `ah task` still runs a local session to completion and that
   the enrollment failure is visible in `ah enroll status` and nowhere else.
-- **Resident modes**: `ah daemon autostart enable` then `status` reports
+- **Resident modes**: `ah server autostart enable` then `status` reports
   `enabled` and names a per-user registration; the registration's program path
   is rewritten after the binary moves; `disable` removes it and `status`
-  reports `disabled`. `ah daemon remote-tasks disable` drops the automatic
+  reports `disabled`. `ah server remote-tasks disable` drops the automatic
   enrollment while leaving the platform session, credential sync, and
   cross-machine attach working. No step in either command prompts for
   elevation, and with both modes off every local feature still works through

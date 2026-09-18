@@ -52,10 +52,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ah_daemon::test_support::TestDaemonEnvironment;
 use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, RecData, RecResize, RecSnapshot, Record};
 use ah_recorder::{AhrEvent, AhrWriter, LineIndex, TerminalState, WriterConfig, replay_ahr_file};
 use ah_rest_api_contract::types::SessionEvent;
+use ah_server::test_support::TestDaemonEnvironment;
 use anyhow::Context;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1979,7 +1979,7 @@ fn isolated_ah_runtime_aligns_seeded_home_with_spawned_env() {
 
 #[test]
 fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow::Result<()> {
-    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
     use sysinfo::{Pid as SysPid, ProcessStatus, System};
 
     #[derive(Clone, Copy)]

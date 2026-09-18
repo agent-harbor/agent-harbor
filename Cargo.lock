@@ -30,7 +30,6 @@ dependencies = [
  "ah-cli",
  "ah-config-types",
  "ah-core",
- "ah-daemon",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-extras",
@@ -48,6 +47,7 @@ dependencies = [
  "ah-rest-server",
  "ah-running-agent",
  "ah-scenario-format",
+ "ah-server",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -1137,7 +1137,6 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-credentials-tests",
- "ah-daemon",
  "ah-devcontainer",
  "ah-device-id",
  "ah-domain-types",
@@ -1178,6 +1177,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-semantic-index",
+ "ah-server",
  "ah-snapshot-service",
  "ah-ssh-bridge",
  "ah-starting-point",
@@ -1654,44 +1654,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "ah-daemon"
-version = "0.5.0"
-dependencies = [
- "ah-connectivity",
- "ah-core",
- "ah-daemon",
- "ah-domain-types",
- "ah-ipc",
- "ah-local-db",
- "ah-passthrough-protocol",
- "ah-recorder",
- "ah-rest-api-contract",
- "ah-rest-client",
- "ah-rest-server",
- "ah-vault-sync-client",
- "anyhow",
- "async-trait",
- "axum 0.7.9",
- "chrono",
- "dirs 5.0.1",
- "fs2",
- "futures-util",
- "libc",
- "quinn",
- "rcgen",
- "rustls 0.23.40",
- "serde",
- "serde_json",
- "serial_test",
- "sysinfo",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3227,6 +3189,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-server"
+version = "0.5.0"
+dependencies = [
+ "ah-connectivity",
+ "ah-core",
+ "ah-domain-types",
+ "ah-ipc",
+ "ah-local-db",
+ "ah-passthrough-protocol",
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "ah-rest-client",
+ "ah-rest-server",
+ "ah-server",
+ "ah-vault-sync-client",
+ "anyhow",
+ "async-trait",
+ "axum 0.7.9",
+ "chrono",
+ "dirs 5.0.1",
+ "fs2",
+ "futures-util",
+ "libc",
+ "quinn",
+ "rcgen",
+ "rustls 0.23.40",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-session-supervision"
 version = "0.5.0"
 dependencies = [
@@ -3386,11 +3386,11 @@ name = "ah-tier1"
 version = "0.5.0"
 dependencies = [
  "ah-core",
- "ah-daemon",
  "ah-domain-types",
  "ah-mux",
  "ah-mux-core",
  "ah-repo",
+ "ah-server",
  "ah-tui-multiplexer",
  "ah-voice",
  "ah-workflows",
@@ -3428,7 +3428,6 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-core",
- "ah-daemon",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
@@ -3445,6 +3444,7 @@ dependencies = [
  "ah-rest-mock-client",
  "ah-rest-server",
  "ah-scenario-format",
+ "ah-server",
  "ah-sudo-broker",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
@@ -11562,8 +11562,8 @@ dependencies = [
 name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
- "ah-daemon",
  "ah-scenario-format",
+ "ah-server",
  "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",

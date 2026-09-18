@@ -33,10 +33,10 @@
 #![cfg(unix)]
 
 use ah_cli::show_execution::{FollowerStdio, run_follower};
-use ah_daemon::rpc::client::open_session_socket_tunnel_via_daemon;
-use ah_daemon::rpc::server::{SessionSocketResolver, serve_control_socket_with_tunnel};
 use ah_passthrough_protocol::ServerToFollower;
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+use ah_server::rpc::client::open_session_socket_tunnel_via_daemon;
+use ah_server::rpc::server::{SessionSocketResolver, serve_control_socket_with_tunnel};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

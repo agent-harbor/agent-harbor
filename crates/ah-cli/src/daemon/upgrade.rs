@@ -27,7 +27,7 @@ use super::{DaemonPidFile, is_pid_alive, read_pid_file_opt};
 /// tight budget aborts an upgrade that would otherwise succeed. Same class as
 /// the client discovery budget.
 pub(crate) const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration =
-    ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+    ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
 
 pub(crate) struct ActivationSuccessor<'a> {
     pub runtime_root: &'a Path,
@@ -48,8 +48,9 @@ pub(crate) fn spawn_activation_successor(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| successor.existing.control_sock.clone());
     let mut cmd = StdCommand::new(successor.daemon_bin);
-    cmd.arg("daemon")
-        .arg("serve")
+    cmd.arg("server")
+        .arg("start")
+        .arg("--no-access-point-loop")
         .arg("--daemon-child")
         .arg("--upgrade-from")
         .arg(successor.pid_file_path)
@@ -78,7 +79,7 @@ pub(crate) fn spawn_activation_successor(
         cmd.arg("--no-recording");
     }
     if let Some(acp_sock) = successor.existing.acp_sock.as_ref() {
-        cmd.arg("--acp-sock").arg(acp_sock);
+        cmd.arg("--acp-uds").arg(acp_sock);
     } else {
         cmd.arg("--no-acp");
     }
@@ -96,7 +97,7 @@ pub(crate) fn spawn_activation_successor(
     // takeover polling, so a downgrade/rollback successor is never penalised.
     let readiness = match ReadinessChannel::new() {
         Ok(ch) => {
-            cmd.env(ah_daemon::client::READY_TOKEN_ENV, ch.token());
+            cmd.env(ah_server::client::READY_TOKEN_ENV, ch.token());
             Some(ch)
         }
         Err(err) => {
@@ -213,7 +214,7 @@ pub(crate) fn wait_for_activation_successor_ready(
 }
 
 /// Signal event-driven readiness to whoever spawned us, if they asked for it by
-/// setting [`ah_daemon::client::READY_TOKEN_ENV`]. This is the daemon-side half
+/// setting [`ah_server::client::READY_TOKEN_ENV`]. This is the daemon-side half
 /// of the [`ah_ipc::readiness`] handshake and is used identically by a cold-start
 /// launcher and by the upgrade hand-off coordinator: the successor daemon signals
 /// the moment it has drained the predecessor, rebound the sockets, and written
@@ -223,7 +224,7 @@ pub(crate) fn wait_for_activation_successor_ready(
 /// cannot signal readiness must still serve, and an older launcher that never set
 /// the token must still be able to discover us via the PID file.
 pub(crate) fn signal_readiness_if_requested() {
-    let Some(token) = std::env::var_os(ah_daemon::client::READY_TOKEN_ENV) else {
+    let Some(token) = std::env::var_os(ah_server::client::READY_TOKEN_ENV) else {
         return;
     };
     let token = token.to_string_lossy();
@@ -235,7 +236,6 @@ pub(crate) fn signal_readiness_if_requested() {
     }
 }
 
-#[cfg(unix)]
 pub(crate) async fn request_upgrade_drain(
     pid: u32,
     pid_file: &Path,
@@ -247,11 +247,30 @@ pub(crate) async fn request_upgrade_drain(
         "requesting daemon hot-upgrade drain"
     );
 
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if is_pid_alive(pid) {
-            return Err(err).with_context(|| format!("signalling old daemon pid {pid}"));
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if is_pid_alive(pid) {
+                return Err(err).with_context(|| format!("signalling old daemon pid {pid}"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+        let success = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
+        if success == 0 {
+            let err = std::io::Error::last_os_error();
+            if is_pid_alive(pid) {
+                warn!(
+                    old_pid = pid,
+                    %err,
+                    "GenerateConsoleCtrlEvent failed; waiting for old process to drain or exit"
+                );
+            }
         }
     }
 
@@ -276,7 +295,6 @@ pub(crate) async fn request_upgrade_drain(
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn should_fail_upgrade_before_drain() -> bool {
     matches!(
         std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
@@ -284,7 +302,6 @@ pub(crate) fn should_fail_upgrade_before_drain() -> bool {
     )
 }
 
-#[cfg(unix)]
 pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
     let store_path = std::env::var_os("AH_ACTIVATION_STORE").map(std::path::PathBuf::from);
     let Some(store_path) = store_path else {
@@ -453,7 +470,7 @@ mod tests {
     #[test]
     fn readiness_signal_failure_log_does_not_expose_ready_token() {
         let sentinel = "AH_READY_SENTINEL_TOKEN_NEVER_LOGGED_8e7e9efb";
-        let _env = EnvGuard::set(ah_daemon::client::READY_TOKEN_ENV, sentinel);
+        let _env = EnvGuard::set(ah_server::client::READY_TOKEN_ENV, sentinel);
         let traces = SharedTraceBuffer::new();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)

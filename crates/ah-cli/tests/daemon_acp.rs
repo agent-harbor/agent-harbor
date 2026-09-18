@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_cli::daemon::{DaemonPidFile, ServeArgs};
-use ah_daemon::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
+use ah_server::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
@@ -246,7 +246,7 @@ async fn acp_thin_client_uses_unified_daemon() {
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
         expected_version: None,
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(5),
     };
 

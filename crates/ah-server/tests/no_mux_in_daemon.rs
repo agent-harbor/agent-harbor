@@ -19,7 +19,7 @@
 #[test]
 fn daemon_does_not_link_multiplexer_code() {
     let output = std::process::Command::new(env!("CARGO"))
-        .args(["tree", "-p", "ah-daemon", "--prefix", "none"])
+        .args(["tree", "-p", "ah-server", "--prefix", "none"])
         .output()
         .expect("cargo tree should run");
     assert!(output.status.success(), "cargo tree failed: {:?}", output);
@@ -27,7 +27,7 @@ fn daemon_does_not_link_multiplexer_code() {
     for forbidden in &["ah-mux", "ah-mux-core", "ah-tui-multiplexer"] {
         assert!(
             !tree.lines().any(|l| l.split_whitespace().next() == Some(forbidden)),
-            "ah-daemon must not depend on {forbidden}; got cargo tree output:\n{tree}"
+            "ah-server must not depend on {forbidden}; got cargo tree output:\n{tree}"
         );
     }
 }

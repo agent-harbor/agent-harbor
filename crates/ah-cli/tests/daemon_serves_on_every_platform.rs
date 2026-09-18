@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use ah_cli::daemon::{DaemonPidFile, ServeArgs};
 use ah_core::task_manager::TaskManager;
-use ah_daemon::rpc::client::RpcTaskManager;
+use ah_server::rpc::client::RpcTaskManager;
 use tokio::time::Instant;
 
 /// Budget for the daemon to publish its PID file. A cold start runs the full
@@ -148,7 +148,7 @@ async fn unified_daemon_serves_and_answers_control_socket_rpc_on_this_platform()
     // A readiness token inherited from whatever spawned the test runner names a
     // channel this daemon does not own; drop it so the daemon does not signal a
     // stranger.
-    let _ready_token = EnvGuard::unset(ah_daemon::client::READY_TOKEN_ENV);
+    let _ready_token = EnvGuard::unset(ah_server::client::READY_TOKEN_ENV);
 
     let pid_file = home.path().join("server.pid");
     // A plain filesystem path on purpose: on Windows this is NOT created as a

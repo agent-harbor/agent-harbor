@@ -19,9 +19,9 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use tracing::{info, warn};
 
-use ah_daemon::client::EnsureDaemonOptions;
-use ah_daemon::pidfile::read_pid_file;
 use ah_logging::get_standard_log_path_for_component;
+use ah_server::client::EnsureDaemonOptions;
+use ah_server::pidfile::read_pid_file;
 
 use crate::daemon::{resolve_active_pid_file_path, resolve_control_socket_path};
 
@@ -101,14 +101,14 @@ pub async fn run_thin<W: std::io::Write>(args: WebuiArgs, mut out: W) -> Result<
         spawn_args,
         spawn_env,
         expected_version: Some(payload_version),
-        version_match: ah_daemon::client::PayloadVersionMatch::AllowAny,
+        version_match: ah_server::client::PayloadVersionMatch::AllowAny,
         // Generous: a cold daemon start under load runs migrations + binds its
         // sockets and can take tens of seconds while still making progress;
         // giving up early would fail to reach a healthy daemon in the field.
-        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     };
 
-    let stream = ah_daemon::ensure_daemon_running(opts)
+    let stream = ah_server::ensure_daemon_running(opts)
         .await
         .context("ensuring unified daemon is running")?;
     drop(stream);

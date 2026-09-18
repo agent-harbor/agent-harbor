@@ -1,8 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Tests for `ah_daemon::current_port()` — the M2 deliverable from
-//! `specs/Dev-VM-Sessions.md` §_M2 — `ah_daemon::current_port()`
+//! Tests for `ah_server::current_port()` — the M2 deliverable from
+//! `specs/Dev-VM-Sessions.md` §_M2 — `ah_server::current_port()`
 //! primitive_.
 //!
 //! Each test isolates daemon state under a fresh tempdir and uses the
@@ -24,9 +24,9 @@ use std::time::Duration;
 use anyhow::Result;
 use tempfile::TempDir;
 
-use ah_daemon::client::EnsureDaemonOptions;
-use ah_daemon::pidfile::{DaemonPidFile, RestEndpoint, read_pid_file, write_pid_file_atomic};
-use ah_daemon::port::{CurrentPortOptions, current_port_with_options_for_tests};
+use ah_server::client::EnsureDaemonOptions;
+use ah_server::pidfile::{DaemonPidFile, RestEndpoint, read_pid_file, write_pid_file_atomic};
+use ah_server::port::{CurrentPortOptions, current_port_with_options_for_tests};
 
 /// Shared scaffolding: a tempdir-owned set of paths + a spawn-count
 /// shared across in-process "daemon" invocations so the warm-hit test

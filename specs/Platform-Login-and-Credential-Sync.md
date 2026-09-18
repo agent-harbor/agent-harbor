@@ -133,7 +133,7 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
    the mTLS identity model is still entirely separate from the user's vault
    keys, but the user-visible act that starts it is now the same `ah login`.
    `--no-sync` does not disable it — it only skips the vault; suppress fleet
-   enrollment with `ah daemon remote-tasks disable` (`daemon.accept-remote-tasks`).
+   enrollment with `ah server remote-tasks disable` (`daemon.accept-remote-tasks`).
 
 2. **Unlock or create the vault identity.** On first login the CLI generates the
    user's vault key material (see [Cryptographic Architecture](#cryptographic-architecture))

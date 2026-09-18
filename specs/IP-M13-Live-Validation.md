@@ -116,7 +116,7 @@ The live procedure depends on:
   - Configure via `ah browser-profiles login` (for browser-backed
     services) or via the credentials manager (`ah credentials add`)
     for direct API access.
-- **A running REST server** (`ah daemon` or equivalent) so the CLI
+- **A running REST server** (`ah server` or equivalent) so the CLI
   can POST `/api/v1/tasks` with the substituted outer-agent prompt.
 - **A clean working tree** on the branch the run is being performed
   against, so the agent's discovery pass has a stable view of the
@@ -144,7 +144,7 @@ daemon set up per section 5.
    `ah --auto-daemonize` per the Auto-Daemonization status):
 
    ```bash
-   ah daemon start
+   ah server start
    ```
 
 4. **Run `ah plan`** with the command from section 2. The agent

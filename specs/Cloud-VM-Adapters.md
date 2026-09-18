@@ -114,7 +114,7 @@ guarantee:
 ┌────────────────────────────────────────────────────────────────────┐
 │  HOST                                                             │
 │  ┌─────────────────────────────────────────────────────┐          │
-│  │  ah daemon                                          │          │
+│  │  ah server                                          │          │
 │  │  - VmLifecycleManager (persisted in SQLite)         │          │
 │  │  - Discovers adapters by name on PATH               │          │
 │  │  - Sends JSON request to ah-cloud-<provider> stdin  │          │

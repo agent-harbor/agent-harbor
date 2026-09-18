@@ -20,8 +20,8 @@
 
 pub mod proxy;
 
-use ah_daemon::pidfile::{DaemonPidFile, read_pid_file};
-use ah_daemon::test_support::TestDaemonEnvironment;
+use ah_server::pidfile::{DaemonPidFile, read_pid_file};
+use ah_server::test_support::TestDaemonEnvironment;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

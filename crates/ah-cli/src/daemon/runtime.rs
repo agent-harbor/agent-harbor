@@ -174,7 +174,7 @@ fn remove_stale_socket_file(path: &std::path::Path) {
 /// Build the daemon's `OpenSessionSocketTunnel` resolver (Session-Sharing M12).
 /// Exposed so the wiring is exercised by the same code the daemon runs (see the
 /// `session_view_remote_via_daemon` integration test), not a test-only copy.
-pub fn build_session_socket_resolver() -> ah_daemon::rpc::server::SessionSocketResolver {
+pub fn build_session_socket_resolver() -> ah_server::rpc::server::SessionSocketResolver {
     Arc::new(|session_id: &str, execution_id: &str| {
         let session_id = session_id.to_string();
         let execution_id = execution_id.to_string();
@@ -473,16 +473,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let acp_sock_path = acp_sock_path.as_deref().map(absolutize);
     let task_manager_sock_path = task_manager_sock_path.as_deref().map(absolutize);
 
-    ah_daemon::paths::ensure_parent_dir(&pid_file_path)
+    ah_server::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
-    ah_daemon::paths::ensure_parent_dir(&control_sock_path)
+    ah_server::paths::ensure_parent_dir(&control_sock_path)
         .with_context(|| format!("creating parent dir for {}", control_sock_path.display()))?;
     if let Some(acp) = acp_sock_path.as_ref() {
-        ah_daemon::paths::ensure_parent_dir(acp)
+        ah_server::paths::ensure_parent_dir(acp)
             .with_context(|| format!("creating parent dir for {}", acp.display()))?;
     }
     if let Some(tm) = task_manager_sock_path.as_ref() {
-        ah_daemon::paths::ensure_parent_dir(tm)
+        ah_server::paths::ensure_parent_dir(tm)
             .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
 
@@ -491,100 +491,91 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
-                #[cfg(not(unix))]
-                {
-                    bail!("daemon hot-upgrade is not yet supported on this platform");
+                validate_upgrade_before_drain()?;
+                if should_fail_upgrade_before_drain() {
+                    bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
                 }
-                #[cfg(unix)]
-                {
-                    validate_upgrade_before_drain()?;
-                    if should_fail_upgrade_before_drain() {
-                        bail!(
-                            "daemon hot-upgrade fault injection: failing before old daemon drain"
-                        );
-                    }
 
-                    // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
-                    // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
-                    // a `running` cloud-session lease just because the daemon is
-                    // bouncing. BEFORE we drain the predecessor, publish this
-                    // successor's version in `server_nodes` AND extend the salvage
-                    // window (durably, in DB time) for the drain interval, so the
-                    // successor's reconciler startup pass salvages still-reachable
-                    // executors/leases (they re-heartbeat over fleet QUIC) instead
-                    // of reaping them. The extension survives the bounce precisely
-                    // because it is durable. Best-effort: a failure here never
-                    // blocks the upgrade — the reconciler still honours its
-                    // configured salvage window, only the extra extension is lost.
+                // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
+                // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
+                // a `running` cloud-session lease just because the daemon is
+                // bouncing. BEFORE we drain the predecessor, publish this
+                // successor's version in `server_nodes` AND extend the salvage
+                // window (durably, in DB time) for the drain interval, so the
+                // successor's reconciler startup pass salvages still-reachable
+                // executors/leases (they re-heartbeat over fleet QUIC) instead
+                // of reaping them. The extension survives the bounce precisely
+                // because it is durable. Best-effort: a failure here never
+                // blocks the upgrade — the reconciler still honours its
+                // configured salvage window, only the extra extension is lost.
+                {
+                    let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+                    let upgrade_db_path = ah_server::recorder::default_daemon_db_path()
+                        .to_string_lossy()
+                        .into_owned();
+                    match ah_local_db::Database::open(
+                        &format!("sqlite:{upgrade_db_path}"),
+                        &Default::default(),
+                    )
+                    .await
                     {
-                        let drain_interval = ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-                        let upgrade_db_path = ah_daemon::recorder::default_daemon_db_path()
-                            .to_string_lossy()
-                            .into_owned();
-                        match ah_local_db::Database::open(
-                            &format!("sqlite:{upgrade_db_path}"),
-                            &Default::default(),
-                        )
-                        .await
-                        {
-                            Ok(db) => {
-                                let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                                    .unwrap_or_else(|_| "ah-local".to_string());
-                                let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                                    format!(
-                                        "{}-{}",
-                                        gethostname::gethostname().to_string_lossy(),
-                                        std::process::id()
-                                    )
-                                });
-                                let reattach_window = executor_presence
+                        Ok(db) => {
+                            let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                                .unwrap_or_else(|_| "ah-local".to_string());
+                            let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                                format!(
+                                    "{}-{}",
+                                    gethostname::gethostname().to_string_lossy(),
+                                    std::process::id()
+                                )
+                            });
+                            let reattach_window = executor_presence
                                 .as_ref()
                                 .map(|p| p.cfg().reattach_window)
                                 .unwrap_or(
                                     ah_rest_server::executor_presence::PresenceConfig::production()
                                         .reattach_window,
                                 );
-                                crate::agent::reconciler::publish_upgrade_salvage_extension(
-                                    db.pool(),
-                                    &deployment_id,
-                                    &node_id,
-                                    env!("CARGO_PKG_VERSION"),
-                                    reattach_window,
-                                    drain_interval,
-                                )
-                                .await;
-                            }
-                            Err(err) => {
-                                warn!(
-                                    error = %err,
-                                    "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
-                                );
-                            }
+                            crate::agent::reconciler::publish_upgrade_salvage_extension(
+                                db.pool(),
+                                &deployment_id,
+                                &node_id,
+                                env!("CARGO_PKG_VERSION"),
+                                reattach_window,
+                                drain_interval,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
+                            );
                         }
                     }
+                }
 
-                    // Generous drain budget: the outgoing daemon must finish
-                    // in-flight requests + flush recordings before exiting, which
-                    // under heavy load takes well over 10s while still making
-                    // progress. A tight budget aborts a hot upgrade that would
-                    // otherwise succeed.
-                    request_upgrade_drain(
-                        existing.pid,
-                        &pid_file_path,
-                        ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-                    )
-                    .await?;
-                    if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
-                        let delay_ms = raw
-                            .parse::<u64>()
-                            .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
-                        if delay_ms > 0 {
-                            info!(
-                                delay_ms,
-                                "delaying daemon rebind for deterministic hot-upgrade tests"
-                            );
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
+                // Generous drain budget: the outgoing daemon must finish
+                // in-flight requests + flush recordings before exiting, which
+                // under heavy load takes well over 10s while still making
+                // progress. A tight budget aborts a hot upgrade that would
+                // otherwise succeed.
+                request_upgrade_drain(
+                    existing.pid,
+                    &pid_file_path,
+                    ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                )
+                .await?;
+                if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
+                    let delay_ms = raw
+                        .parse::<u64>()
+                        .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
+                    if delay_ms > 0 {
+                        info!(
+                            delay_ms,
+                            "delaying daemon rebind for deterministic hot-upgrade tests"
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                 }
             } else {
@@ -660,7 +651,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                  AH_FS_RECONCILE_ENABLED"
             );
         } else {
-            let fs_db_path = ah_daemon::recorder::default_daemon_db_path();
+            let fs_db_path = ah_server::recorder::default_daemon_db_path();
             if let Some(parent) = fs_db_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -743,7 +734,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // default is `:memory:`, which is fine for tests but wrong for a
         // long-running daemon — channel registrations and chat history
         // would vanish on every restart.
-        let daemon_db_path = ah_daemon::recorder::default_daemon_db_path();
+        let daemon_db_path = ah_server::recorder::default_daemon_db_path();
         if let Some(parent) = daemon_db_path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
                 warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
@@ -844,7 +835,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
                 .clone()
-                .or_else(|| Some(ah_daemon::recorder::default_recordings_dir())),
+                .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
             database_path,
             token_encryption_key_path,
             public_base_url,
@@ -1789,7 +1780,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         bind_paths.push(p.clone());
     }
     let mut pre_bound =
-        ah_daemon::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
+        ah_server::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
 
     // Phase 2b: pair each pre-bound listener with its accept handler in
     // the same input order used for `bind_paths` above. The
@@ -1797,10 +1788,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // control-socket handler closure here.
     let pre_listeners = pre_bound.take_listeners();
     let mut pre_iter = pre_listeners.into_iter();
-    let mut handlers: Vec<ah_daemon::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
+    let mut handlers: Vec<ah_server::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
     let remote_workspace_proxy = match remote_server.as_deref() {
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => Some(
-            ah_daemon::rpc::server::RemoteWorkspaceProxy::from_url(url).map_err(|err| {
+            ah_server::rpc::server::RemoteWorkspaceProxy::from_url(url).map_err(|err| {
                 anyhow::anyhow!("daemon failed to construct remote workspace proxy: {err}")
             })?,
         ),
@@ -1878,10 +1869,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let remote_workspace_for_loop = remote_workspace_proxy.clone();
     // The `ReconcileFleet` RPC `ah login` / `ah logout` poke so a membership
     // change takes effect immediately rather than at the next daemon start.
-    let fleet_reconciler: Option<ah_daemon::rpc::server::FleetReconciler> =
+    let fleet_reconciler: Option<ah_server::rpc::server::FleetReconciler> =
         fleet_context.clone().map(|ctx| {
             let pool = fleet_pool.clone();
-            let reconciler: ah_daemon::rpc::server::FleetReconciler = Arc::new(move || {
+            let reconciler: ah_server::rpc::server::FleetReconciler = Arc::new(move || {
                 let mut ctx = ctx.clone();
                 let pool = pool.clone();
                 Box::pin(async move {
@@ -1922,7 +1913,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
-    handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+    handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
         control_pre,
         move |stream| {
             let tm = task_manager_for_loop.clone();
@@ -1931,7 +1922,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             let fleet = fleet_reconciler.clone();
             async move {
                 if let Err(err) =
-                    ah_daemon::rpc::server::serve_control_socket_with_remote_tunnel_and_fleet(
+                    ah_server::rpc::server::serve_control_socket_with_remote_tunnel_and_fleet(
                         tm,
                         stream,
                         remote_workspace,
@@ -1950,7 +1941,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");
         let upstream = remote_server.as_deref().map(crate::acp::parse_upstream);
         let idle_secs = idle_timeout_secs;
-        handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+        handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
             acp_pre,
             move |stream| {
                 let upstream = upstream.clone();
@@ -1965,12 +1956,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         ));
     }
 
-    let mut shutdown_uploader: Option<ah_daemon::uploader::AhrUploader> = None;
+    let mut shutdown_uploader: Option<ah_server::uploader::AhrUploader> = None;
     if task_manager_sock_path.is_some() {
         let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
         let recordings_dir = recordings_dir
             .clone()
-            .unwrap_or_else(ah_daemon::recorder::default_recordings_dir);
+            .unwrap_or_else(ah_server::recorder::default_recordings_dir);
         if let Err(err) = std::fs::create_dir_all(&recordings_dir) {
             warn!(
                 path = %recordings_dir.display(),
@@ -1993,7 +1984,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 None
             }
             Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                match ah_daemon::uploader::AhrUploader::new(url, recordings_dir.clone()) {
+                match ah_server::uploader::AhrUploader::new(url, recordings_dir.clone()) {
                     Ok(u) => {
                         info!(remote = %url, "daemon AHR upstream uploader configured");
                         Some(u)
@@ -2008,7 +1999,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         };
         shutdown_uploader = uploader.clone();
         let aggregator =
-            ah_daemon::recorder::RecordingAggregator::with_uploader_and_recordings_index(
+            ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
                 recordings_dir,
                 Some(tray_metrics.clone()),
                 uploader,
@@ -2021,7 +2012,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             path = %tm_pre.socket_path.display(),
             "daemon recording aggregator listening"
         );
-        handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+        handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
             tm_pre,
             move |stream| {
                 let agg = aggregator.clone();
@@ -2055,11 +2046,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // socket files when the accept loop ends, regardless of how it
     // ended).
     let daemon_handle = if rest_endpoint.is_some() {
-        tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers_without_idle(
+        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers_without_idle(
             handlers, pre_bound,
         ))
     } else {
-        tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers(
+        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers(
             handlers,
             pre_bound,
             idle_timeout,
@@ -2100,8 +2091,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // older Windows clients) still see the data; the file is
     // refreshed atomically every time the new PID file is written and
     // removed on graceful shutdown.
-    let legacy_pid_path = ah_daemon::paths::legacy_default_pid_file_path();
-    let legacy_shim_written = if pid_file_path == ah_daemon::paths::default_pid_file_path()
+    let legacy_pid_path = ah_server::paths::legacy_default_pid_file_path();
+    let legacy_shim_written = if pid_file_path == ah_server::paths::default_pid_file_path()
         && legacy_pid_path != pid_file_path
     {
         match write_pid_file_atomic(&legacy_pid_path, &contents) {
@@ -2147,7 +2138,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // (no shim should exist if no REST endpoint is being advertised).
     let webui_shim_path = if let Some(rest) = rest_endpoint.as_ref() {
         let path = resolve_configured_webui_shim_path(webui_pid_file.as_deref(), &pid_file_path);
-        ah_daemon::paths::ensure_parent_dir(&path)
+        ah_server::paths::ensure_parent_dir(&path)
             .with_context(|| format!("creating parent dir for webui shim {}", path.display()))?;
         write_webui_pid_shim(
             &path,

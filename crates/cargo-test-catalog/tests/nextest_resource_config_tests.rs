@@ -269,7 +269,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ide-e2e-emacs)",
     "package(ide-e2e-vim)",
     IDE_E2E_HARNESS_EDITOR_SELECTOR,
-    "package(ah-daemon) & binary(session_socket_tunnel_cross_machine)",
+    "package(ah-server) & binary(session_socket_tunnel_cross_machine)",
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
     "package(ah-remote-session)",
 ];
@@ -682,8 +682,8 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
         // The cross-machine socket tunnel terminates in a real
         // `PassthroughRecorder` PTY running `cat` on a dedicated thread.
-        path: "crates/ah-daemon/tests/session_socket_tunnel_cross_machine.rs",
-        filter_fragments: &["package(ah-daemon) & binary(session_socket_tunnel_cross_machine)"],
+        path: "crates/ah-server/tests/session_socket_tunnel_cross_machine.rs",
+        filter_fragments: &["package(ah-server) & binary(session_socket_tunnel_cross_machine)"],
     },
     CoveredPtySource {
         path: "crates/ah-remote-session-daemon/tests/m3_command_exec.rs",

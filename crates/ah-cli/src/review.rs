@@ -2442,11 +2442,11 @@ async fn ensure_review_recording_daemon(run_dir: &Path) -> anyhow::Result<()> {
 }
 
 async fn ensure_review_recording_daemon_once(
-    opts: ah_daemon::client::EnsureDaemonOptions,
+    opts: ah_server::client::EnsureDaemonOptions,
 ) -> anyhow::Result<()> {
     let pid_file_path = opts.pid_file_path.clone();
     let validation_timeout = opts.overall_timeout;
-    let stream = ah_daemon::client::ensure_daemon_running(opts)
+    let stream = ah_server::client::ensure_daemon_running(opts)
         .await
         .context("ensuring local Agent Harbor daemon is running for review session recording")?;
     drop(stream);
@@ -2998,7 +2998,7 @@ fn prepare_review_recording_ah_binary_from_source(
 
 fn review_recording_daemon_options(
     run_dir: &Path,
-) -> anyhow::Result<ah_daemon::client::EnsureDaemonOptions> {
+) -> anyhow::Result<ah_server::client::EnsureDaemonOptions> {
     let executable = prepare_review_recording_ah_binary(run_dir)?;
     let log_file = ah_logging::get_standard_log_path_for_component("daemon");
     if let Some(parent) = log_file.parent() {
@@ -3035,7 +3035,7 @@ fn review_recording_daemon_options_for(
     acp_sock_path: PathBuf,
     task_manager_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
-) -> ah_daemon::client::EnsureDaemonOptions {
+) -> ah_server::client::EnsureDaemonOptions {
     let mut spawn_env = spawn_env;
     set_spawn_env_override(
         &mut spawn_env,
@@ -3076,7 +3076,7 @@ fn review_recording_daemon_options_for(
         OsStr::new(&payload_version),
     );
 
-    ah_daemon::client::EnsureDaemonOptions {
+    ah_server::client::EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
         control_sock_path: control_sock_path.clone(),
         spawn_args: vec![
@@ -3095,8 +3095,8 @@ fn review_recording_daemon_options_for(
         ],
         spawn_env,
         expected_version: Some(payload_version),
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }
 
@@ -8246,7 +8246,7 @@ mod tests {
         );
         assert_eq!(
             opts.overall_timeout,
-            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
         assert!(opts.spawn_env.contains(&(

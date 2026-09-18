@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! PID file shape and helpers shared between the daemon (`ah daemon serve`)
-//! and CLI clients (`ah_daemon::client::ensure_daemon_running`).
+//! and CLI clients (`ah_server::client::ensure_daemon_running`).
 //!
 //! The on-disk shape is the M2 subset of the schema documented in
 //! `Auto-Daemonization.md` §_PID file_; later milestones extend it with

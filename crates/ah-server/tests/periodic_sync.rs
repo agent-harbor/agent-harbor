@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ah_daemon::vault_sync::{PeriodicSyncConfig, spawn_periodic_sync};
+use ah_server::vault_sync::{PeriodicSyncConfig, spawn_periodic_sync};
 
 /// test_daemon_runs_periodic_sync — the daemon's background-sync driver invokes
 /// sync on its interval and halts on shutdown.

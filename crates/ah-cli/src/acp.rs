@@ -1120,7 +1120,7 @@ async fn run_inline_fallback(
 
 /// Discover or spawn the unified daemon and return its `acp_sock` path.
 ///
-/// When `mode` is `Auto`, this calls `ah_daemon::ensure_daemon_running`
+/// When `mode` is `Auto`, this calls `ah_server::ensure_daemon_running`
 /// (which fork+execs the unified daemon as needed). When `mode` is
 /// `Never` or `Disabled`, this connects only if the daemon is already
 /// up; otherwise it returns an error so the inline fallback path can
@@ -1134,17 +1134,17 @@ async fn ensure_unified_daemon(
     // SC2 (B): prefer the new `server.pid` location; fall back to the
     // legacy `daemon.pid` while migration is in flight.
     let pid_file_path = if std::env::var_os("AH_DAEMON_PID_FILE").is_some() {
-        ah_daemon::paths::pid_file_path_from_env_or_default()
+        ah_server::paths::pid_file_path_from_env_or_default()
     } else {
-        let new_path = ah_daemon::paths::default_pid_file_path();
+        let new_path = ah_server::paths::default_pid_file_path();
         if new_path.exists() {
             new_path
         } else {
-            let legacy = ah_daemon::paths::legacy_default_pid_file_path();
+            let legacy = ah_server::paths::legacy_default_pid_file_path();
             if legacy.exists() { legacy } else { new_path }
         }
     };
-    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
+    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
 
     if matches!(mode, DaemonizeMode::Disabled) {
         bail!("daemonize=disabled and no daemon running");
@@ -1184,37 +1184,37 @@ async fn ensure_unified_daemon(
         std::ffi::OsString::from(&payload_version),
     ));
 
-    let opts = ah_daemon::client::EnsureDaemonOptions {
+    let opts = ah_server::client::EnsureDaemonOptions {
         pid_file_path: pid_file_path.clone(),
         control_sock_path,
         spawn_args,
         spawn_env,
         expected_version: Some(payload_version),
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
         // Generous, and decoupled from idle_timeout: discovery must wait for a
         // cold daemon start (migrations + socket bind) which under load takes
         // tens of seconds while making progress. The previous `idle_timeout.min(10)`
         // capped this at 10s and failed to reach a healthy-but-slow daemon under
         // load.
-        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     };
 
     if matches!(mode, DaemonizeMode::Never) {
         // In Never mode we MUST NOT spawn. Try a direct connect path.
-        match ah_daemon::pidfile::read_pid_file_opt(&pid_file_path)? {
-            Some(pf) if ah_daemon::pidfile::is_pid_alive(pf.pid) => {
+        match ah_server::pidfile::read_pid_file_opt(&pid_file_path)? {
+            Some(pf) if ah_server::pidfile::is_pid_alive(pf.pid) => {
                 return Ok(pf.acp_sock.unwrap_or_else(default_uds_path));
             }
             _ => bail!("daemonize=never and no live daemon found"),
         }
     }
 
-    let stream = ah_daemon::ensure_daemon_running(opts.clone())
+    let stream = ah_server::ensure_daemon_running(opts.clone())
         .await
         .context("ensuring unified daemon is running")?;
     drop(stream);
 
-    let pid = ah_daemon::pidfile::read_pid_file(&opts.pid_file_path)
+    let pid = ah_server::pidfile::read_pid_file(&opts.pid_file_path)
         .with_context(|| format!("reading PID file {}", opts.pid_file_path.display()))?;
     Ok(pid.acp_sock.unwrap_or_else(default_uds_path))
 }

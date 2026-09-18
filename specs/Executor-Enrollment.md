@@ -406,8 +406,8 @@ the installer or the OS package with the privileges that step already has;
 "start at startup" activates a **per-user login registration** and "start tasks
 from anywhere" sets a **config key plus a data row** in `enrollments.toml`. That
 is why onboarding can offer both without an admin prompt. The CLI equivalents
-are `ah daemon autostart` and `ah daemon remote-tasks`
-([CLI.md](CLI.md#ah-daemon-autostart--ah-daemon-remote-tasks)).
+are `ah server autostart` and `ah server remote-tasks`
+([CLI/server.md](CLI/server.md#ah-server-autostart--ah-server-remote-tasks)).
 
 Both default to on for the same reason: a machine that silently drops out of
 the user's fleet every time they close a terminal is a worse default than one

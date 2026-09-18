@@ -36,11 +36,11 @@ use ah_core::workspace_prep::{
     CleanupWorkspaceRequestPayload, HostHandle, PrepareWorkspaceRequestPayload, PreparedWorkspace,
 };
 use ah_core::{AgentExecutionConfig, WorkingCopyMode};
-use ah_daemon::rpc::client::RpcTaskManager;
-use ah_daemon::rpc::server::{
+use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo};
+use ah_server::rpc::client::RpcTaskManager;
+use ah_server::rpc::server::{
     RemoteWorkspaceProxy, serve_control_socket, serve_control_socket_with_remote,
 };
-use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo};
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};

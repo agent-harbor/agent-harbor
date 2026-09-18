@@ -171,9 +171,6 @@ primer  = ["specs/Glossary.md"]
         assert_eq!(outer.bundles.len(), 2);
         assert!(outer.bundles.contains_key("webui"));
         assert!(outer.bundles.contains_key("specs"));
-        assert_eq!(
-            outer.bundles["specs"].primer,
-            vec!["specs/Glossary.md"]
-        );
+        assert_eq!(outer.bundles["specs"].primer, vec!["specs/Glossary.md"]);
     }
 }

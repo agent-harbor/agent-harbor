@@ -25,7 +25,7 @@ tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
 
 [dependencies]
 ah-core = { workspace = true }
-ah-daemon = { workspace = true }
+ah-server = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }

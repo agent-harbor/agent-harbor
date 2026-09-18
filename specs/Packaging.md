@@ -189,7 +189,7 @@ There are two storage modes:
 Installers activate either mode with the same CLI contract:
 
 ```text
-ah daemon activate-installed-version \
+ah server activate-installed-version \
   --installed-version-dir <PATH> \
   --activation-store <PATH> \
   --storage-mode <managed|external-immutable> \
@@ -240,7 +240,7 @@ Installers and package post-install hooks activate a new version as follows:
    required bundled files.
 3. For managed installations, rename the staged directory into
    `versions/<version>` atomically.
-4. Call `ah daemon activate-installed-version` with the finalized installed
+4. Call `ah server activate-installed-version` with the finalized installed
    version directory, storage mode, runtime channel, and any package-manager
    pin.
 5. If a live Agent Harbor daemon is active, the activation command first asks
@@ -259,7 +259,7 @@ cleanup commands must print the live process references that block removal.
 The package-neutral cleanup entry point is:
 
 ```text
-ah daemon cleanup-installed-version \
+ah server cleanup-installed-version \
   --activation-store <PATH> \
   --storage-mode <managed|external-immutable>
 ```
@@ -629,7 +629,7 @@ For native packages, `/usr/bin/ah` is a small launcher or wrapper. It resolves
 the active payload in `/var/lib/agent-harbor/current` and then
 execs `versions/<version>/bin/ah`. Package post-install hooks are responsible
 for activating the newly installed payload into `/var/lib/agent-harbor/versions`
-before invoking `ah daemon activate-installed-version`.
+before invoking `ah server activate-installed-version`.
 
 The `ah-fs-snapshots-daemon` systemd unit avoids package-manager-owned binary
 paths for long-running service execution. It can use a stable launcher in
@@ -1077,7 +1077,7 @@ Packaging requirements that follow:
 
 The mode model, the defaults, and the CLI switches are specified in
 [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_ and
-[CLI.md](CLI.md) (`ah daemon autostart`, `ah daemon remote-tasks`); the
+[CLI.md](CLI.md) (`ah server autostart`, `ah server remote-tasks`); the
 onboarding presentation is in [User-Onboarding.md](User-Onboarding.md).
 
 ### Packaging-Specific Requirements

@@ -877,8 +877,8 @@ accept-remote-tasks = true
 
 Both keys record the user's **intent**. For `autostart` the platform
 supervisor's own registration is the source of truth for whether it is in
-effect, reported by `ah daemon autostart status`; for `accept-remote-tasks` the
-live enrollment state is, reported by `ah daemon remote-tasks status` and
+effect, reported by `ah server autostart status`; for `accept-remote-tasks` the
+live enrollment state is, reported by `ah server remote-tasks status` and
 `ah enroll status`.
 
 #### Step Numbering
@@ -1858,12 +1858,12 @@ remote-server = "https://agent-harbor.com"
 [daemon]
 # "Start Agent Harbor automatically when this computer starts." Records the
 # user's intent; the platform supervisor's own login registration is the source
-# of truth for whether it is in effect (`ah daemon autostart status`).
+# of truth for whether it is in effect (`ah server autostart status`).
 autostart = true
 
 # "Let me start tasks on this computer from anywhere." When true and a platform
 # session exists, the daemon keeps an automatic executor enrollment live so work
-# can be placed here (`ah daemon remote-tasks status`).
+# can be placed here (`ah server remote-tasks status`).
 accept-remote-tasks = true
 
 [onboarding]

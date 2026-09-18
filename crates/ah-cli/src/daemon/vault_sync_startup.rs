@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Wire the daemon's background credential-sync driver
-//! ([`ah_daemon::vault_sync::spawn_periodic_sync`]) into the live daemon
+//! ([`ah_server::vault_sync::spawn_periodic_sync`]) into the live daemon
 //! startup path (milestone M14).
 //!
 //! The reusable `run_interval`-based driver lives in `ah-daemon`; this module is
@@ -39,7 +39,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_daemon::vault_sync::{PeriodicSyncConfig, PeriodicSyncHandle, spawn_periodic_sync};
+use ah_server::vault_sync::{PeriodicSyncConfig, PeriodicSyncHandle, spawn_periodic_sync};
 use ah_vault::Vault;
 use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
 use tracing::{debug, info, warn};

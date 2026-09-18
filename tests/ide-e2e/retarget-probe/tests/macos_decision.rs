@@ -141,10 +141,7 @@ fn verify_macos_model_b_decision_recorded() {
         log.record(format!("checked {relative}"));
     }
 
-    let cross_machine = read_doc(
-        &root,
-        "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
-    );
+    let cross_machine = read_doc(&root, "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md");
     assert_contains_all(
         "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
         &cross_machine,

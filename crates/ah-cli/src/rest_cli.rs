@@ -29,10 +29,10 @@ enum LocalDaemonEnsureMode {
 }
 
 impl LocalDaemonEnsureMode {
-    fn payload_version_match(self) -> ah_daemon::client::PayloadVersionMatch {
+    fn payload_version_match(self) -> ah_server::client::PayloadVersionMatch {
         match self {
-            Self::Strict => ah_daemon::client::PayloadVersionMatch::Exact,
-            Self::Observer => ah_daemon::client::PayloadVersionMatch::AllowAny,
+            Self::Strict => ah_server::client::PayloadVersionMatch::Exact,
+            Self::Observer => ah_server::client::PayloadVersionMatch::AllowAny,
         }
     }
 
@@ -381,7 +381,7 @@ async fn ensure_local_daemon_rest_base_url(
     mode: LocalDaemonEnsureMode,
 ) -> Result<String> {
     let opts = local_daemon_ensure_options(mode)?;
-    let stream = ah_daemon::ensure_daemon_running(opts)
+    let stream = ah_server::ensure_daemon_running(opts)
         .await
         .context("ensuring local daemon REST endpoint is available")?;
     drop(stream);
@@ -404,7 +404,7 @@ async fn ensure_local_daemon_rest_base_url(
                 .context("restarting unhealthy local daemon")?;
 
             let opts = local_daemon_ensure_options(mode)?;
-            let stream = ah_daemon::ensure_daemon_running(opts)
+            let stream = ah_server::ensure_daemon_running(opts)
                 .await
                 .context("ensuring restarted local daemon REST endpoint is available")?;
             drop(stream);
@@ -627,14 +627,14 @@ fn force_kill_local_daemon_process(pid: u32) {
 /// `ah session list` — a second spawn recipe would be a second daemon identity,
 /// and the payload-version match would then churn the daemon on every
 /// alternation between the two commands.
-pub(crate) fn strict_local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOptions>
+pub(crate) fn strict_local_daemon_ensure_options() -> Result<ah_server::client::EnsureDaemonOptions>
 {
     local_daemon_ensure_options(LocalDaemonEnsureMode::Strict)
 }
 
 fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
-) -> Result<ah_daemon::client::EnsureDaemonOptions> {
+) -> Result<ah_server::client::EnsureDaemonOptions> {
     let executable =
         std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
             std::env::current_exe().context("locating current executable for daemon spawn")
@@ -677,8 +677,8 @@ fn local_daemon_ensure_options_with(
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
-    version_match: ah_daemon::client::PayloadVersionMatch,
-) -> ah_daemon::client::EnsureDaemonOptions {
+    version_match: ah_server::client::PayloadVersionMatch,
+) -> ah_server::client::EnsureDaemonOptions {
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     let mut spawn_env = spawn_env;
     set_spawn_env_override(
@@ -697,14 +697,14 @@ fn local_daemon_ensure_options_with(
         "--no-access-point-loop".into(),
     ];
 
-    ah_daemon::client::EnsureDaemonOptions {
+    ah_server::client::EnsureDaemonOptions {
         pid_file_path,
         control_sock_path,
         spawn_args,
         spawn_env,
         expected_version: Some(payload_version),
         version_match,
-        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }
 
@@ -1036,7 +1036,7 @@ mod tests {
         assert_eq!(opts.spawn_args, expected_args);
         assert_eq!(
             opts.overall_timeout,
-            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
         assert!(opts.expected_version.is_some());
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
@@ -1046,7 +1046,7 @@ mod tests {
         }));
         assert_eq!(
             opts.version_match,
-            ah_daemon::client::PayloadVersionMatch::Exact
+            ah_server::client::PayloadVersionMatch::Exact
         );
     }
 
@@ -1063,7 +1063,7 @@ mod tests {
 
         assert_eq!(
             opts.version_match,
-            ah_daemon::client::PayloadVersionMatch::AllowAny
+            ah_server::client::PayloadVersionMatch::AllowAny
         );
         assert!(
             LocalDaemonEnsureMode::Observer.restart_unhealthy(),

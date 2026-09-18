@@ -5,7 +5,7 @@
 #
 # The module performs Nix GC-root orchestration during `darwin-rebuild switch`
 # and installs a LaunchAgent for the user daemon. The LaunchAgent intentionally
-# does not declare launchd Sockets yet because `ah daemon serve` does not check
+# does not declare launchd Sockets yet because `ah server start` does not check
 # in with launchd to consume inherited descriptors.
 
 {
@@ -99,9 +99,9 @@ in
 
     pidFile = lib.mkOption {
       type = lib.types.str;
-      default = "${cfg.applicationSupportDir}/daemon.pid";
-      defaultText = lib.literalExpression ''"${config.services.agent-harbor.applicationSupportDir}/daemon.pid"'';
-      description = "Daemon PID file shared by the activation hook and LaunchAgent.";
+      default = "${cfg.applicationSupportDir}/server.pid";
+      defaultText = lib.literalExpression ''"${config.services.agent-harbor.applicationSupportDir}/server.pid"'';
+      description = "Server PID file shared by the activation hook and LaunchAgent.";
     };
 
     logDir = lib.mkOption {
@@ -146,7 +146,7 @@ in
       export AH_NIX_STORE_BIN=${lib.escapeShellArg cfg.nixStoreBin}
       export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
       export AH_DAEMON_PID_FILE=${doubleQuote cfg.pidFile}
-      ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+      ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
         --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
         --storage-mode external-immutable \
         --runtime-channel nix \
@@ -159,8 +159,9 @@ in
       serviceConfig = {
         ProgramArguments = [
           cfg.launchAgentAh
-          "daemon"
-          "serve"
+          "server"
+          "start"
+          "--no-access-point-loop"
           "--pid-file"
           cfg.pidFile
         ];
@@ -169,8 +170,8 @@ in
           SuccessfulExit = false;
         };
         ProcessType = "Background";
-        StandardOutPath = "${cfg.logDir}/daemon.out.log";
-        StandardErrorPath = "${cfg.logDir}/daemon.err.log";
+        StandardOutPath = "${cfg.logDir}/server.out.log";
+        StandardErrorPath = "${cfg.logDir}/server.err.log";
         EnvironmentVariables = {
           AH_ACTIVATION_STORE = cfg.activationStore;
           AH_RUNTIME_ROOT_CHANNEL = "nix";

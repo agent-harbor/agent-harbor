@@ -73,7 +73,6 @@ use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
 
-use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
@@ -93,6 +92,7 @@ use ah_recorder::passthrough_recorder::{
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
+use ah_server::uploader::{AhrUploader, EncodedFrame};
 use base64::Engine as _;
 
 // SC21 A2: command-trace shim socket plumbing + sidecar AHR writer.
