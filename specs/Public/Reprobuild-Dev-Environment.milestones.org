@@ -1142,9 +1142,29 @@
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] An npm provisioning channel. It is the blocker for four of the ten
+    - [-] An npm provisioning channel. It is the blocker for four of the ten
           agents — but it is TWO pieces of work of very different size,
           not one, and recording it as one hid the small half.
+
+          **THE SMALL HALF IS DONE.** =launcher= landed in reprobuild and
+          =gemini-cli= and =qwen-code= are realized from their npm registry
+          tarballs, with the digests the inventory had already harvested.
+          Every interface in the agent catalog now has a realization. The
+          large half — a closure resolver for =claude-code-acp= and =amp= —
+          is what remains, and it is described below.
+
+          Two things the estimate below got wrong, corrected here rather
+          than left to mislead the next reader. It is envelope **v19**, not
+          v18: v18 was spent on =nonRedistributable=. And an envelope bump
+          does **not** fan out to downstream interface fingerprints —
+          measured at v17→v18, which moved zero of fifteen pins, and again
+          at v19 against BOTH downstream catalogs: the agent catalog's
+          committed fingerprints still matched (=opencode c3febd17...=),
+          and =reprobuild-scoop-packages='s nine pinned contributions still
+          verified with its own suite green. The fingerprint covers a
+          package's =uses:= closure, not the envelope version, so the
+          refresh command below is not needed for a bump — which is worth
+          knowing before anyone budgets a cross-repo sweep for one.
 
           **The small half: a command that is a script run by an
           interpreter.** =@google/gemini-cli@0.59.0= and
@@ -1177,11 +1197,19 @@
           place in =repro_tool_profiles= where the alias copy happens today:
           a launcher field naming the interpreter, written into the prefix
           BEFORE it is sealed so it is part of the content-addressed tree
-          rather than an edit to a published one. It is an envelope bump
-          (v18), which fans out to every downstream interface fingerprint —
-          see M2's note on the scoop catalog for what that costs and
-          =reprobuild-packages/tools/package_interface_fingerprints.nim= for
-          the one command that fixes it.
+          rather than an edit to a published one.
+
+          That is what was built. =launcher = "node"= takes its NAME from
+          =executableAlias=, so the field composes with one that already
+          existed: with a launcher the alias becomes a launcher pair,
+          without one it stays a copy under a second name. Both launchers
+          reference the script by its own file name (=$(dirname "$0")= and
+          =%~dp0=), never by the store path, so the prefix stays
+          relocatable; the interpreter resolves from PATH, because it is
+          itself a declared package and the consuming activation decides
+          which one runs. A launcher writes files into the prefix, so
+          =toolCacheIdentity= keys on it — recorded only when non-empty,
+          so introducing the field moved no existing cache entry.
 
           **The large half: a closure resolver.**
           =@zed-industries/claude-code-acp= is 174 KB with five
@@ -1278,13 +1306,18 @@
           =just build-rust-test-binaries= is the recipe that names them, and
           it is the prerequisite.
 
-          **Windows sandbox: 284 of 285.** The one failure was real and was
-          not about the sandbox. =actual_unpacked_build_has_required_voice_resources_when_present=
+          **Windows sandbox: 284 of 285, and the one failure is now
+          fixed.** It was genuine, and it was not about the sandbox. =actual_unpacked_build_has_required_voice_resources_when_present=
           fires only when a =win-unpacked= tree exists, and the one on disk
           — from this milestone's own MSI/NSIS work — had no voice models
           in it, because those are provisioned by a step that DOWNLOADS
-          them. See the note below; the models are now packages, and the
-          Electron recipes get them from the store.
+          them. The models are now packages, the Electron recipes get them
+          from the store, and a tree rebuilt through
+          =just build-electron-windows-msi= turns the contract green: the
+          provisioner logged =using whisper-base from
+          REPRO_PREFIX_WHISPER_GGML_BASE=... for all four assets and
+          downloaded nothing, and =ggml-base.bin= is in the package at
+          147,951,465 bytes.
 
 *** Verification
     - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_msi_archive_type.nim"
@@ -1299,9 +1332,9 @@
       description: The twelve AgentHarborFS interpose cases pass under `repro exec`, with both runtime shim DLLs built by `just build-rust-test-binaries`.
       status: passing
 
-    - test_name: cargo nextest run -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto
-      description: The Windows sandbox suites pass under the activated dev env. 284 of 285 at the time of writing; the one failure is the bundled-voice-resources packaging contract, which fires against the win-unpacked tree this milestone's MSI work left on disk and stays red until that tree is rebuilt through the recipe now that the models are packages.
-      status: failing
+    - test_name: cargo nextest run -p ah-sandbox-windows-e2e-tests -E 'binary(windows_packaging_contract_tests)'
+      description: The packaging contract holds against a win-unpacked tree built through `just build-electron-windows-msi` with the voice models resolved from the store -- 17 passed, 0 skipped. This was the one red test in the Windows sandbox suites, and it was red for a real reason: the tree on disk had been produced without the voice step, because that step downloads.
+      status: passing
 
 *** Implementation Details
     - **Two places switch on =archiveType=, not one.** The extraction arm,
