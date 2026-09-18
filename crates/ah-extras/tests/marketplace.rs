@@ -185,7 +185,7 @@ fn verify_marketplace_publish_requires_publication_approve() {
     let fetched = registry
         .fetch_verified("figma-wireframing", "1.0.0", &good_dst)
         .expect("the signed artifact verifies");
-    assert_eq!(fetched.identity, outcome.version_identity);
+    assert_eq!(fetched.identity(), &outcome.version_identity);
 
     // --- 4. A tampered artifact FAILS verification. ---
     std::fs::write(
