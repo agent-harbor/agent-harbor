@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789715321418,
+  "lastUpdate": 1789718733027,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -3998,6 +3998,192 @@ window.BENCHMARK_DATA = {
             "value": 372.93,
             "unit": "ms",
             "extra": "373 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@metacraft-labs.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@metacraft-labs.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "07c11a9e444ba7d7e1291504eb47a9ab8196505a",
+          "message": "docs(milestones): record M3, M4, M6, M7 and M8's coverage report against what was run\n\nM4 is complete. Every hook in the single root pre-commit configuration\nruns with its tool resolved from the dev environment, and `prek run\n--all-files` is green. Part of this milestone is closed by a decision\nrather than a package: cspell, markdownlint-cli2 and prettier are npm\npackages and stay in package.json at the same three versions the retired\nenvironment pinned, resolved through yarn.lock's integrity hashes. A\nReprobuild package for one of them would be a SECOND pin of the same\ntool, and the two drifting is not a version error at the point of use --\nit is a hook that formats differently from the one CI runs.\n\nM3 is two decisions and two builds. yarn is a vendored 4.13.0 release\nplus a dev-bin shim, not a package: Corepack's prepare+activate downloads\nfrom the npm registry into a mutable user-global location, which is a\nnetwork fetch of a version named in package.json but not pinned by\ncontent, and on Windows it sometimes fails to materialise a yarn.cmd at\nall. The Playwright browser set stays under the worktree because it is\nversion-coupled to the npm package rather than to anything this catalog\npins, and a second pin drifting presents as a flaky test rather than as a\nversion error.\n\nThe Electron MSI target now completes -- after fixing a build that had\nnever worked, which the dev env is what surfaced. What is NOT closed, and\nis now an outstanding task with the mechanism spelled out: electron-builder\nresolves wix from its own cache rather than from PATH, so the pin\nguarantees the same bytes without stopping the download. Doing wix alone\nwould make a warm-cache host worse, because redirecting the cache root\nforces nsis and winCodeSign to re-download. All three, or none.\n\nM6 gains the generated coverage report and loses a contradiction: the\nagent catalog's inventory listed codex-acp as both packaged and\nuncovered, and amp and claude-code-acp twice each. `[[uncovered]]` now\nmeans one thing and an interface with no realization says why on its own\nrow. Every one of those reasons is npm today, so ONE provisioning channel\ncloses four agents -- which is what lumping the two kinds of gap together\nwas hiding.\n\nM7's tmux tier is done, and the winfsp deliverable is recorded as\ndeliberately open with what closing it would require: an archiveType =\n\"msi\" arm in the realizer, which does not exist, and which would narrow\nthe machine-wide requirement to the driver rather than remove it.\n\nM8's coverage report is done, in two halves, one per federated catalog.",
+          "timestamp": "2026-09-18T10:38:50+03:00",
+          "tree_id": "bd174453473637766a053616b3026db36ea0cf1c",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/07c11a9e444ba7d7e1291504eb47a9ab8196505a"
+        },
+        "date": 1789718731061,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2069.19,
+            "unit": "ms",
+            "extra": "2069 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2069.19,
+            "unit": "ms",
+            "extra": "2069 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2075.59,
+            "unit": "ms",
+            "extra": "2076 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.24,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2051.94,
+            "unit": "ms",
+            "extra": "2052 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.6,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.48,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.48,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 509.34,
+            "unit": "ms",
+            "extra": "509 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 91.41,
+            "unit": "ms",
+            "extra": "91 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 121.71,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 292.33,
+            "unit": "ms",
+            "extra": "292 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 63.9,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 63.9,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 524.2,
+            "unit": "ms",
+            "extra": "524 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 89.78,
+            "unit": "ms",
+            "extra": "90 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 139.76,
+            "unit": "ms",
+            "extra": "140 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 294.64,
+            "unit": "ms",
+            "extra": "295 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
