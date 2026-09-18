@@ -562,9 +562,9 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =5df0808867e42ed82fe4cbac755d298439810c7a=.
+      reviewed platform commit =5f67a7ad5e9b809752f23e416b30aa8345e55e9a=.
       The existing product =flake.lock= and committed superproject gitlink
-      record that exact revision; the reviewed platform lock NAR =sha256-lynzS53OfpOqAhznhy++1XOzR+mXYeuFx1ySZyl+UeY== with lastModified =1789663669=.
+      record that exact revision; the reviewed platform lock NAR =sha256-jmG2vnHtgDKEA4BoayFyYl11nOe9OlQ6MUx/Bedx5PY== with lastModified =1789736793=.
       These exact immutable metadata were independently evaluated through
       credential-free local =builtins.fetchTree= against the checked-out Git
       revision. The earlier six-commit first-party platform delta from the former
