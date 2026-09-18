@@ -1030,13 +1030,26 @@
           one realized file a second NAME and has nothing that runs a file
           through another program.
 
-          One design constraint found while scoping it, because it decides
-          the shape: the from-source resolver takes ONE FILE from
-          =.repro/output/<name>/<name>=, while =emitInstallTreeMirror= copies
-          the whole =usr/= tree to =.repro/output/install/usr/=. A launcher
-          that resolves its target relative to its own location works
-          through the mirror and breaks through the single-file copy, so the
-          two paths have to agree before this is built.
+          The shape to build it in, and the constraint that picks it. A
+          FROM-SOURCE recipe is the wrong home: that resolver takes ONE FILE
+          from =.repro/output/<name>/<name>=, and a launcher separated from
+          the bundle it launches is a broken command. A TARBALL provisioning
+          entry is the right home and has no such problem — the whole
+          realized prefix goes on PATH, and the PATH entry is the DIRECTORY
+          CONTAINING =executablePath=, so a launcher written beside
+          =bundle/gemini.js= puts =bundle/= on PATH with =gemini=,
+          =gemini.cmd= and =gemini.js= all in it and a relative reference
+          between them.
+
+          That makes the change a sibling of =executableAlias=, in the same
+          place in =repro_tool_profiles= where the alias copy happens today:
+          a launcher field naming the interpreter, written into the prefix
+          BEFORE it is sealed so it is part of the content-addressed tree
+          rather than an edit to a published one. It is an envelope bump
+          (v18), which fans out to every downstream interface fingerprint —
+          see M2's note on the scoop catalog for what that costs and
+          =reprobuild-packages/tools/package_interface_fingerprints.nim= for
+          the one command that fixes it.
 
           **The large half: a closure resolver.**
           =@zed-industries/claude-code-acp= is 174 KB with five
