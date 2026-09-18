@@ -322,6 +322,21 @@
 
 *** Outstanding Tasks
     - [ ] Widen from one crate to the full `just test-rust` selector.
+          Attempted and abandoned on this workstation, for a reason that is
+          about the host rather than the code: the selector compiles the
+          whole workspace at `--build-jobs 1` (the Justfile caps it there to
+          avoid LLVM memory exhaustion on Windows), which took 1h45m to
+          reach 816 crates without finishing the link phase and grew
+          `target/` from 19 GB to 44 GB. It then failed linking with
+          `link.exe` exit `0xc0000142` — STATUS_DLL_INIT_FAILED, which
+          is what running out of disk looks like from the linker. The volume
+          had 34 GB free when the run started.
+
+          So the number to plan against is: more than 44 GB of `target`, on
+          a single-job build. That is a CI-runner-sized requirement, not a
+          workstation one, and it is why this item stays open rather than
+          being closed by a green run here. `just test-rust-package ah-core`
+          (702 passed, 3 skipped) remains the recorded evidence.
     - [X] `CARGO_TARGET_DIR` and the workspace rustc wrapper. Answered
           rather than ported: neither belongs in the Windows dev env, and
           `scripts/nix-env.sh` says so itself. That script gates the
