@@ -337,6 +337,20 @@
           workstation one, and it is why this item stays open rather than
           being closed by a green run here. `just test-rust-package ah-core`
           (702 passed, 3 skipped) remains the recorded evidence.
+
+          Two further attempts confirmed it rather than beating it. The
+          second started from 44.7 GB free and was abandoned; the third used
+          the Justfile's own documented escape hatch,
+          `AH_CARGO_DEBUG_ENV='... CARGO_PROFILE_DEV_STRIP=symbols'`, to
+          shrink the test binaries, and did not reach the compile phase in
+          25 minutes — because this workstation was simultaneously
+          running another agent session's parallel build, and the volume
+          the two share is a 1.9 TB ReFS drive that is 98% full of unrelated
+          per-task cargo target roots. A run that needs 44 GB of a 44 GB
+          margin, on a machine whose CPU is contended and whose disk is
+          shared with work that is not this campaign's, is not a
+          verification — it is a coin flip that can take the other
+          session down with it. Hence: a CI runner.
     - [X] `CARGO_TARGET_DIR` and the workspace rustc wrapper. Answered
           rather than ported: neither belongs in the Windows dev env, and
           `scripts/nix-env.sh` says so itself. That script gates the
@@ -721,30 +735,56 @@
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] Make the MSI build need no network. Three electron-builder cache
-          entries are involved and only one is packaged: =wix= (packaged,
-          but resolved from electron-builder's cache rather than PATH),
-          =nsis= (the stdlib has =nsis.nim=; not declared by this project),
-          and =winCodeSign= (no package). The shape that closes it is
-          =ELECTRON_BUILDER_CACHE= pointed at a directory under =.repro/=
-          whose =wix/wix-4.0.0.5512.2=, =nsis/…= and =winCodeSign/…=
-          subdirectories are materialised from realized prefixes. It is
-          four entries rather than three, in fact: =nsis-3.0.4.1= and
-          =nsis-resources-3.4.1= are separate cache entries.
+    - [ ] Make the MSI build need no network. Scoped properly now, against
+          electron-builder's own source rather than against its log output,
+          and the blocker turned out to be a different one than recorded.
 
-          Doing =wix= alone would make things WORSE on a host whose cache
-          is already warm: redirecting the cache root forces the others to
-          re-download. All of them, or none.
+          **=winCodeSign= is NOT needed, on Windows, without a certificate.**
+          That was the recorded blocker, on the grounds that the archive
+          bundles Microsoft's =signtool= and so raises the same
+          redistribution question as the vendor-binary agents. It does not
+          arise. Two code paths reach =getSignVendorPath()= and neither runs
+          here: =winPackager.js= uses =executeAppBuilder rcedit= when
+          =process.platform= is =win32= or =darwin= and only falls back to
+          the wine/=winCodeSign= path on Linux; and =signUsingSigntool=
+          returns =false= at its =cscInfo == null && !customSign= branch,
+          which is BEFORE the vendor path is resolved. The "signing with
+          signtool.exe" line in the build log is printed by =signWindows=
+          before that check, which is what made it look otherwise.
 
-          And =winCodeSign= is not simply unpackaged, it is the hard one:
-          the archive bundles Microsoft's =signtool=, so publishing it to a
-          SHARED cache is the same redistribution question M6 raises for
-          the vendor-binary agents, and the answer is probably
-          fetch-on-user-behalf rather than a cache entry. Worth checking
-          first whether =CSC_IDENTITY_AUTO_DISCOVERY=false= avoids
-          resolving it at all: this build had no certificate, and
-          electron-builder still reached for =signtool= before deciding to
-          skip signing.
+          So the set is three entries, all redistributable: =wix-4.0.0.5512.2=
+          (already a package), =nsis-3.0.4.1=, and =nsis-resources-3.4.1=.
+          Both nsis archives were fetched and their SHA-512s match the
+          constants in =NsisTarget.js= and =nsisUtil.js= byte for byte, so
+          the artefacts are pinned and identified:
+
+          | artefact              | sha256                                                           |
+          |-----------------------+------------------------------------------------------------------|
+          | =nsis-3.0.4.1=          | =9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa= |
+          | =nsis-resources-3.4.1=  | =593a9a92ef958321293ac6a2ee61e64bf1bd543142a5bd6b3d310709cc924103= |
+
+          Note that the stdlib's existing =nsis= package is NOT the one to
+          point at: it pins NSIS 3.12 from SourceForge, while
+          electron-builder wants electron-builder-binaries' repackaged
+          3.0.4.1 with its own plugin set. Different version, different
+          layout.
+
+          **The real blocker is a modelling gap.** =nsis-resources-3.4.1= is
+          a flat archive of =plugins/x86-unicode/*.dll= and friends with NO
+          executable in it at all, and reprobuild's tarball provisioning
+          assumes a package IS a command: an empty =executablePath= defaults
+          to =bin/<executableName>=, and the realizer's post-condition then
+          fails with "materialized tarball lacks executable". Pointing
+          =executablePath= at one of the DLLs would satisfy the check and
+          put =plugins/x86-unicode= on PATH, which is both untrue and a
+          waste of the Windows PATH budget M9 measured.
+
+          So closing this needs reprobuild to be able to say "this package
+          is a DIRECTORY, not a command" for a tarball entry — the same
+          distinction the from-source side already makes with its =files=
+          member kind. That is the piece to design first; the two packages
+          and the =ELECTRON_BUILDER_CACHE= materialisation are
+          straightforward once it exists.
 
 ** M4: Python, uv, and the lint / prek gate
    :PROPERTIES:
