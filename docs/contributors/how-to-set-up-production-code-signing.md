@@ -677,9 +677,8 @@ build-windows:
       shell: pwsh
       run: |
         dev-exec bash -euo pipefail -c 'just electron-build-webui'
-        cd electron-app
-        & ..\env.ps1 "yarn build:dev"
-        & ..\env.ps1 "yarn electron-builder --win --x64"
+        dev-exec bash -euo pipefail -c 'cd electron-app && yarn build:dev'
+        dev-exec bash -euo pipefail -c 'cd electron-app && yarn electron-builder --win --x64'
 
     - name: Sign Electron installers
       uses: azure/artifact-signing-action@v1

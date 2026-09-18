@@ -229,8 +229,48 @@
     - ../reprobuild/libs/repro_dev_env_engine/src/repro_dev_env_engine.nim — interface path and provisioning-mode resolution
 
 *** Outstanding Tasks
-    - [ ] Decide whether `repro dev-env export` should apply tool ops, and
-          what that means for the deactivation tamper seal.
+    - [-] Decide whether `repro dev-env export` should apply tool ops, and
+          what that means for the deactivation tamper seal. **Measured, and
+          the answer is yes — with a trap that makes it more than a
+          one-line change.**
+
+          **What it does today.** =repro exec=, =repro shell= and =repro
+          run= all call =devEnvToolShellOps= and get the realized
+          toolchain on PATH. =repro dev-env export= does not, and that is
+          the arm the SHELL HOOK composes — the "cd into the repo and your
+          environment activates" path, and so the default for anyone using
+          =repro shell hook= or direnv.
+
+          Verified by running it rather than by reading: =repro dev-env
+          export bash= in this repository emits 51 lines carrying
+          =AH_DEV_MODE=, =CC=, =CXX=, =INCLUDE=, =LIB=,
+          =PLAYWRIGHT_BROWSERS_PATH=, =ELECTRON_BUILDER_CACHE= and PATH
+          entries for =node_modules/.bin= and =dev-bin= — and ZERO store
+          paths. None of the 38 declared packages reach PATH. The
+          environment looks activated, sets a compiler, and provides none
+          of the toolchain it declares; every tool resolves from the
+          ambient host PATH. That is the exact failure this campaign
+          exists to remove, sitting in the default activation path.
+
+          **The trap, which is what the original question was pointing
+          at.** The ops themselves are easy: the rollback manifest is
+          built FROM the export plan (=buildRollbackManifest(plan, ...)=),
+          so ops appended to the plan are sealed for deactivation
+          automatically, and the ordering is already decided —
+          =activationOps= applies tool ops as =preOps=, BEFORE the
+          recipe's own, so an explicit =prependPath= can sit in front.
+
+          What breaks is the tamper check. =dev-env deactivate=
+          re-derives the activation script FROM THE REFERENCED RBDE
+          ARTIFACT and re-hashes it; a mismatch means "the user edited
+          their env" and exits 3. Tool ops are not in the artifact — they
+          are computed from the project interface at activation time — so
+          adding them to the emitted script without teaching the
+          re-derivation to recompute them would make EVERY deactivation
+          report tampering. So the change is: emit tool ops in the export
+          plan, and recompute the same ops in the deactivation
+          re-derivation, which requires realize to be idempotent at that
+          point (it is — the prefixes exist by then).
     - [ ] Write `repro.lock`. The bill of materials IS complete now
           (M2 closed the last of it), and the v2 committed-lock schema does
           carry what would need pinning: `packages = [{ name, version,
@@ -813,14 +853,35 @@
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] A helper that resolves a declared package to its realized prefix.
-          =scripts/materialize-electron-builder-cache.sh= searches =$PATH=
-          for a file each package is known to contain, because two of the
-          four have no program in them and =command -v= cannot find them.
-          It works — a realized prefix contributes the directory CONTAINING
-          its declared =executablePath= — but every consumer that needs a
-          package's TREE rather than its command will write the same search
-          again.
+    - [X] A helper that resolves a declared package to its realized prefix.
+          **Done: the activated environment publishes every realized
+          package's prefix as =REPRO_PREFIX_<PACKAGE>=** (uppercased, with
+          everything outside =[A-Za-z0-9]= replaced by =_=), on both
+          activation surfaces — the dev-env artifact path used by
+          =repro shell= / =exec= / =run=, and =repro develop='s own PATH
+          projection, so the two cannot drift.
+
+          =scripts/materialize-electron-builder-cache.sh= no longer
+          searches =$PATH=. It used to look for a file each package was
+          known to contain and then walk up a hard-coded number of
+          directories — necessary because two of the four contain no
+          program anywhere, so =command -v= could not find them at all —
+          which encoded each package's internal layout at the call site,
+          where an upstream repackaging breaks it silently.
+
+          A package with nothing realized publishes NOTHING rather than an
+          empty string. That is deliberate: a consumer joining a path onto
+          an empty value gets one relative to its own working directory,
+          which exists often enough to be found and is never what was
+          meant. Deliberately not routed through the Windows short-junction
+          =binDirsForDevelop= applies either — that exists to keep PATH
+          under cmd.exe's 8191-character limit, and a single variable is
+          not competing for that budget.
+
+          Verified in the real environment: all 38 declared packages
+          export a prefix, and the rewritten script links all four
+          electron-builder entries from them. Unit coverage is
+          =reprobuild/tests/unit/t_prefix_env_ops.nim=.
 
 ** M4: Python, uv, and the lint / prek gate
    :PROPERTIES:
