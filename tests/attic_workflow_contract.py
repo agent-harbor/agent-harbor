@@ -101,14 +101,25 @@ ATTIC_LOGIN_BLOCK = """    if "${attic[@]}" login --set-default ci "$attic_endpo
     fi
 """
 
-ATTIC_PUSH_BLOCK = """    if
-      "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \\
-        "$attic_cache" "${out_path_array[@]}"
-    then
-      :
-    else
-      attic_status=$?
-      error "Attic push failed"
+ATTIC_PUSH_BLOCK = """    local max_attic_retries=3
+    local attic_retry_delay=5
+    local attic_pushed=0
+    for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do
+      if "${attic[@]}" push --jobs 1 --ignore-upstream-cache-filter \\
+        "$attic_cache" "${out_path_array[@]}"; then
+        attic_pushed=1
+        break
+      else
+        attic_status=$?
+        if [[ $attempt -lt $max_attic_retries ]]; then
+          warn "Attic push failed (attempt $attempt/$max_attic_retries with exit code $attic_status), retrying in ${attic_retry_delay}s..."
+          sleep "$attic_retry_delay"
+          attic_retry_delay=$((attic_retry_delay * 2))
+        fi
+      fi
+    done
+    if [[ $attic_pushed -ne 1 ]]; then
+      error "Attic push failed after $max_attic_retries attempts"
       return "$attic_status"
     fi
 """
@@ -476,8 +487,11 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         helper_text.count("$ATTIC_TOKEN") == 4,
         "ATTIC_TOKEN may only be validated, masked, passed to login, and copied for the authenticated read",
     )
+    # Only the exact bounded upload block may wait. Narinfo must still use a
+    # single bounded read, never an indexing delay, HTTP retry or redirect.
+    outside_upload = helper_text.replace(ATTIC_PUSH_BLOCK, "", 1)
     require(
-        "sleep " not in helper_text
+        "sleep " not in outside_upload
         and "--wait" not in helper_text
         and "--retry" not in helper_text
         and "--location" not in helper_text,
@@ -739,6 +753,16 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         ),
         (
             NARINFO_CURL_ARGS_BLOCK,
+            NARINFO_CURL_ARGS_BLOCK.replace("  --show-error\n", "  --show-error\n  --retry 3\n"),
+            "retry a narinfo read",
+        ),
+        (
+            AUTHENTICATED_NARINFO_BLOCK,
+            '    sleep 5\n' + AUTHENTICATED_NARINFO_BLOCK,
+            "wait for narinfo indexing outside the upload block",
+        ),
+        (
+            NARINFO_CURL_ARGS_BLOCK,
             NARINFO_CURL_ARGS_BLOCK.replace(
                 "  --show-error\n", "  --show-error\n  --location\n"
             ),
@@ -829,6 +853,19 @@ def write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def write_fake_sleep(fake_bin: Path) -> None:
+    write_executable(
+        fake_bin / "sleep",
+        """#!/usr/bin/env bash
+set -euo pipefail
+# Successfully record finite numeric delays; the Python trace oracle, not this
+# external boundary, enforces the allowed 5/10 sequence and absence of extras.
+printf 'sleep:%s\\n' "$*" >> "$TEST_EVENT_LOG"
+[[ "$#" -eq 1 && "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]
+""",
+    )
+
+
 def run_helper(
     fake_bin: Path,
     nix_log: Path,
@@ -868,6 +905,7 @@ def run_helper(
         "TEST_REQUIRE_AUTH",
         "TEST_ATTIC_LOGIN_EXIT",
         "TEST_ATTIC_PUSH_EXIT",
+        "TEST_ATTIC_PUSH_SEQUENCE",
         "TEST_METADATA_OUTPUT",
         "TEST_MKDIR_EXIT",
         "TEST_MKTEMP_EXIT",
@@ -877,18 +915,47 @@ def run_helper(
         env.pop(name, None)
     if env_updates:
         env.update(env_updates)
-    return subprocess.run(
-        [str(helper_path), *arguments],
-        cwd=ROOT,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    log_dir = Path(os.environ.get("AH_TEST_LOG_DIR", ROOT / ".result/test-logs"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    # Every real helper invocation retains its output and ordered boundary
+    # trace, including mutant failures. Only synthetic credentials are used.
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix="attic-helper-",
+        suffix=".log",
+        dir=log_dir,
+        delete=False,
+    ) as log:
+        try:
+            result = subprocess.run(
+                [str(helper_path), *arguments],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            log.write(
+                f"helper={helper_path}; arguments={arguments!r}; exit={result.returncode}\n"
+            )
+            log.write(f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}\n")
+            events = Path(env["TEST_EVENT_LOG"])
+            if events.exists():
+                log.write(f"events:\n{events.read_text(encoding='utf-8')}\n")
+            return result
+        except Exception as error:
+            log.write(f"helper invocation failed: {type(error).__name__}: {error}\n")
+            raise
+        finally:
+            log.flush()
+            print(f"helper log: {log.name} ({Path(log.name).stat().st_size} bytes)")
 
 
-def executable_helper_tests() -> int:
+def executable_helper_tests(
+    *, retry_helper_path: Path = HELPER_PATH, retry_only: bool = False
+) -> int:
     cases = 0
     with tempfile.TemporaryDirectory(prefix="ah-attic-contract-") as temp_name:
         temp = Path(temp_name)
@@ -995,8 +1062,18 @@ fi
 if [[ "${1:-}" == push && -n "${TEST_ATTIC_PUSH_EXIT:-}" ]]; then
   exit "$TEST_ATTIC_PUSH_EXIT"
 fi
+if [[ "${1:-}" == push && -n "${TEST_ATTIC_PUSH_SEQUENCE:-}" ]]; then
+  # Count actual child-process calls, never derive attempts from helper state.
+  push_count=$(grep -c '^push ' "$TEST_ATTIC_LOG")
+  read -ra statuses <<< "$TEST_ATTIC_PUSH_SEQUENCE"
+  if ((push_count > ${#statuses[@]})); then
+    exit 98
+  fi
+  exit "${statuses[$((push_count - 1))]}"
+fi
 """,
         )
+        write_fake_sleep(fake_bin)
         write_executable(
             fake_bin / "curl",
             """#!/usr/bin/env bash
@@ -1198,6 +1275,114 @@ exec "{REAL_MV}" "$@"
                 and "contract-secret" not in result.stderr,
                 f"{context} exposed publisher output beyond the mandatory add-mask command",
             )
+
+        # Use the same behavioral oracle for the actual helper and executable
+        # mutants. Fake only external Nix/Attic/curl/sleep boundaries, not the
+        # helper's retry decisions. Different failures expose first/last-status
+        # confusion; success on each attempt proves the finite retry budget.
+        for command in ("build", "metadata"):
+            scenarios = [
+                (statuses, "success")
+                for statuses in ((0,), (71, 0), (71, 72, 0), (71, 72, 73))
+            ]
+            if command == "metadata":
+                scenarios += [((71, 72, 0), "http-401"), ((71, 72, 0), "transport")]
+            for statuses, read_mode in scenarios:
+                context = f"upload retry {command} {statuses} {read_mode}"
+                reset_fake_logs()
+                output_path = temp / "retry-metadata.json"
+                output_path.write_text("previous-metadata\n", encoding="utf-8")
+                args = [command]
+                if command == "metadata":
+                    args += ["--output", str(output_path)]
+                args += [".#packages.x86_64-linux.ah-agents"]
+                result = run_helper(
+                    fake_bin, nix_log, *args,
+                    env_updates={
+                        **publisher_env,
+                        "TEST_ATTIC_PUSH_SEQUENCE": " ".join(map(str, statuses)),
+                        "TEST_CURL_MODE": read_mode,
+                        **({"TEST_NIX_SINGLE_OUTPUT": "1"} if command == "metadata" else {}),
+                    },
+                    helper_path=retry_helper_path,
+                )
+                require(
+                    result.returncode == (
+                        {"http-401": 22, "transport": 7}.get(read_mode, statuses[-1])
+                    ),
+                    f"{context}: wrong terminal status {result.returncode}",
+                )
+                paths = "/nix/store/aaaaaaaa-first"
+                if command == "build":
+                    paths += " /nix/store/bbbbbbbb-second"
+                push_args = (
+                    "push --jobs 1 --ignore-upstream-cache-filter agent-harbor " + paths
+                )
+                expected_events = [
+                    "nix:build -L .#packages.x86_64-linux.ah-agents --no-link --print-out-paths",
+                    "nix:shell --accept-flake-config nixpkgs#attic-client -c attic login --set-default ci https://attic.example/ <redacted>",
+                    "attic:login --set-default ci https://attic.example/ <redacted>",
+                ]
+                for attempt in range(len(statuses)):
+                    expected_events += [
+                        "nix:shell --accept-flake-config nixpkgs#attic-client -c attic " + push_args,
+                        "attic:" + push_args,
+                    ]
+                    if attempt + 1 < len(statuses):
+                        expected_events += [f"sleep:{5 * (2 ** attempt)}"]
+                if statuses[-1] == 0 and command == "metadata":
+                    expected_events += [f"curl:{CURL_AUTH_ARGS}"]
+                    if read_mode == "success":
+                        expected_events += [
+                            "nix:path-info -rSh /nix/store/aaaaaaaa-first",
+                            "nix:path-info -r /nix/store/aaaaaaaa-first",
+                        ]
+                    require_exact_curl_argv(authenticated=True)
+                if statuses[-1] == 0 and command == "metadata" and read_mode == "success":
+                    require(
+                        curl_stdin_log.read_text(encoding="utf-8") == BEARER_STDIN,
+                        f"{context}: authenticated read lost its confined header",
+                    )
+                    require(
+                        json.loads(output_path.read_text(encoding="utf-8")) == {
+                            "system": "x86_64-linux",
+                            "store_path": "/nix/store/aaaaaaaa-first",
+                            "narinfo_url": NARINFO_URL,
+                            "nar_size": "1.0MiB",
+                            "file_size": "512.0KiB",
+                            "closure_size": "196.7 MiB",
+                            "closure_count": "2",
+                        },
+                        f"{context}: wrong published metadata",
+                    )
+                else:
+                    require(
+                        (read_mode != "success" or curl_log.read_text(encoding="utf-8") == "")
+                        and output_path.read_text(encoding="utf-8") == "previous-metadata\n",
+                        f"{context}: unexpected narinfo read or metadata mutation",
+                    )
+                events = event_log.read_text(encoding="utf-8")
+                require(
+                    events.splitlines() == expected_events,
+                    f"{context}: wrong build/login/push/backoff/read order: {events!r}",
+                )
+                expected_stdout = ["::add-mask::contract-secret"]
+                if command == "build" and statuses[-1] == 0:
+                    expected_stdout += paths.split()
+                require(
+                    result.stdout.splitlines() == expected_stdout
+                    and "contract-secret" not in result.stderr + events
+                    and process_violation_log.read_text(encoding="utf-8") == "",
+                    f"{context}: output paths or token confinement violated",
+                )
+                require(
+                    result.stderr.count("retrying in ") == len(statuses) - 1,
+                    f"{context}: unexpected retry diagnostics",
+                )
+                cases += 1
+
+        if retry_only:
+            return cases
 
         reset_fake_logs()
         result = run_helper(
@@ -2138,6 +2323,71 @@ exec "{REAL_MV}" "$@"
     return cases
 
 
+def executable_retry_mutation_tests() -> int:
+    """Kill retry-policy mutations with the same real-process success oracle."""
+    helper = HELPER_PATH.read_text(encoding="utf-8")
+    mutations = (
+        ("one attempt", "max_attic_retries=3", "max_attic_retries=1"),
+        ("two attempts", "max_attic_retries=3", "max_attic_retries=2"),
+        ("four attempts", "max_attic_retries=3", "max_attic_retries=4"),
+        ("wrong first delay", "attic_retry_delay=5", "attic_retry_delay=1"),
+        ("wrong backoff", "attic_retry_delay * 2", "attic_retry_delay * 3"),
+        ("no backoff", '          sleep "$attic_retry_delay"\n', ""),
+        (
+            "delay after last failure", "if [[ $attempt -lt $max_attic_retries ]]; then",
+            "if true; then",
+        ),
+        ("continue after success", "        break\n", "        :\n"),
+        (
+            "delay after success", "        break\n",
+            '        sleep 5\n        break\n',
+        ),
+        (
+            "wrong terminal status",
+            '      error "Attic push failed after $max_attic_retries attempts"\n      return "$attic_status"',
+            '      error "Attic push failed after $max_attic_retries attempts"\n      return 1',
+        ),
+        (
+            "coerce exhausted upload to success", "if [[ $attic_pushed -ne 1 ]]; then",
+            "if false; then",
+        ),
+        (
+            "repeat login per attempt",
+            "    for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do\n",
+            "    for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do\n" + ATTIC_LOGIN_BLOCK,
+        ),
+        (
+            "rebuild per attempt",
+            "    for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do\n",
+            "    for ((attempt = 1; attempt <= max_attic_retries; attempt++)); do\n" + NIX_BUILD_BLOCK,
+        ),
+        (
+            "drop a retried output path", '"$attic_cache" "${out_path_array[@]}"',
+            '"$attic_cache" "${out_path_array[0]}"',
+        ),
+        (
+            "leak credential in retry diagnostics", '          sleep "$attic_retry_delay"\n',
+            '          echo "$ATTIC_TOKEN" >&2\n          sleep "$attic_retry_delay"\n',
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="ah-attic-retry-mutants-") as temp_name:
+        for number, (label, needle, replacement) in enumerate(mutations):
+            require(helper.count(needle) == 1, f"retry mutation fixture missed {label}")
+            mutant = Path(temp_name) / f"retry-mutant-{number}.sh"
+            write_executable(mutant, helper.replace(needle, replacement, 1))
+            try:
+                executable_helper_tests(retry_helper_path=mutant, retry_only=True)
+            except ContractError as error:
+                require(
+                    "upload retry" in str(error),
+                    f"retry mutant {label} failed outside the retry oracle: {error}",
+                )
+                print(f"rejected executable retry mutation {label}: {error}")
+            else:
+                raise ContractError(f"executable retry mutant survived: {label}")
+    return len(mutations)
+
+
 def executable_mutation_tests() -> int:
     """Execute hostile helper variants and prove the behavioral oracle rejects them."""
 
@@ -2147,6 +2397,7 @@ def executable_mutation_tests() -> int:
         temp = Path(temp_name)
         fake_bin = temp / "bin"
         fake_bin.mkdir()
+        write_fake_sleep(fake_bin)
         nix_log = temp / "nix.log"
         attic_log = temp / "attic.log"
         curl_log = temp / "curl.log"
@@ -2917,10 +3168,12 @@ def main() -> None:
     mutations = source_mutation_tests(workflows, helper_text)
     executable_cases = executable_helper_tests()
     executable_mutations = executable_mutation_tests()
+    retry_mutations = executable_retry_mutation_tests()
     runner_cases = executable_ci_runner_tests()
     print(
         f"validated {callers} callers; rejected {mutations} source mutations and "
-        f"{executable_mutations} executable mutations; ran {executable_cases} helper "
+        f"{executable_mutations} executable mutations plus {retry_mutations} retry "
+        f"mutations; ran {executable_cases} helper "
         f"cases and {runner_cases} CI runner cases"
     )
 
