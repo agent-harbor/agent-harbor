@@ -1606,14 +1606,33 @@
              with the same lock identity and the same checksum, and
              hardlinks from it.
 
-             The one gap to close first: =prunePaths= are part of
-             =toolCacheIdentity= but are NOT in the receipt, so two entries
-             sharing a lock identity while pruning differently would clone
-             the wrong bytes. Either the receipt gains the prune set, or the
-             rule "entries sharing a lockIdentity must share their
-             extraction inputs" becomes a test over the catalog. The second
-             is cheaper and is probably right anyway — a lock identity that
-             does not determine the bytes is already a lie.
+             **What the receipt must gain first, found by writing the
+             clone and then backing it out.** A realized prefix is not a
+             pure function of the archive: realize also writes PER-PACKAGE
+             files into it before sealing — ``executableAlias`` copies the
+             declared program under a second name, and ``launcher`` writes
+             a launcher pair. So a clone taken from a sibling that declared
+             an alias carries that alias, while a FRESH extraction of the
+             same package would not. Two machines would then hold different
+             bytes under the same prefix id, and whichever published first
+             would decide what everyone else substitutes. That is a
+             content-addressing defect, not a cosmetic one.
+
+             The receipt records ``declaredExecutablePath`` but not
+             ``executableAlias``, ``launcher`` or ``prunePaths``, and
+             ``exportedExecutables`` is left empty by the tarball adapter —
+             so a candidate cannot currently be asked whether its tree is
+             the one a fresh extraction would produce. The three fields are
+             the same class of gap: everything that changes the sealed bytes
+             has to be answerable FROM the prefix, not only from the recipe
+             that made it.
+
+             So the order is: extend ``RealizationReceipt`` with the
+             realize inputs that affect content (it is a versioned binary
+             envelope, and an old receipt simply fails to match, which is
+             the safe direction), THEN clone against them. Guarding on
+             ``lockIdentity`` alone is not enough, and a clone that is
+             usually right is worse than none.
           2. Content-address the prefix on the realize inputs and make each
              package's path a junction onto it. That makes ONE cache entry
              serve four packages, which is the version worth having —
