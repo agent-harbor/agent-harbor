@@ -1230,7 +1230,7 @@
 
 ** M7: Windows filesystem and sandbox dependencies
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :requires: os.windows
@@ -1306,8 +1306,8 @@
           =just build-rust-test-binaries= is the recipe that names them, and
           it is the prerequisite.
 
-          **Windows sandbox: 284 of 285, and the one failure is now
-          fixed.** It was genuine, and it was not about the sandbox. =actual_unpacked_build_has_required_voice_resources_when_present=
+          **Windows sandbox: 285 of 285, 0 skipped**, after a genuine
+          failure that was not about the sandbox. =actual_unpacked_build_has_required_voice_resources_when_present=
           fires only when a =win-unpacked= tree exists, and the one on disk
           — from this milestone's own MSI/NSIS work — had no voice models
           in it, because those are provisioned by a step that DOWNLOADS
@@ -1332,8 +1332,8 @@
       description: The twelve AgentHarborFS interpose cases pass under `repro exec`, with both runtime shim DLLs built by `just build-rust-test-binaries`.
       status: passing
 
-    - test_name: cargo nextest run -p ah-sandbox-windows-e2e-tests -E 'binary(windows_packaging_contract_tests)'
-      description: The packaging contract holds against a win-unpacked tree built through `just build-electron-windows-msi` with the voice models resolved from the store -- 17 passed, 0 skipped. This was the one red test in the Windows sandbox suites, and it was red for a real reason: the tree on disk had been produced without the voice step, because that step downloads.
+    - test_name: cargo nextest run -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto
+      description: The Windows sandbox suites under the activated dev env -- 285 run, 285 passed, 0 skipped. Includes the bundled-voice-resources packaging contract, which holds against a win-unpacked tree built through `just build-electron-windows-msi` with the models resolved from the store. That contract was the one red test, and it was red for a real reason: the tree on disk had been produced without the voice step, because that step downloads.
       status: passing
 
 *** Implementation Details
@@ -1561,6 +1561,27 @@
              function. It reclaims the DISK and nothing else: four cache
              entries still exist and a clean machine still substitutes four
              copies.
+
+             **What makes this concrete is that the clone source can be
+             identified from data the store ALREADY records.** The four
+             packages declare an IDENTICAL =lockIdentity= per platform —
+             =tarball:rust@1.92.0:linux:sha256:d2ccef59...= is byte-for-byte
+             the same string in =rustc.nim=, =cargo.nim=, =clippy.nim= and
+             =rustfmt.nim= — and =.repro-receipt= already carries
+             =lockIdentity=, =provenanceChecksum= and =adapter=. So the
+             clone is justified by a DECLARATION rather than inferred from a
+             digest collision: realize looks for an existing tarball prefix
+             with the same lock identity and the same checksum, and
+             hardlinks from it.
+
+             The one gap to close first: =prunePaths= are part of
+             =toolCacheIdentity= but are NOT in the receipt, so two entries
+             sharing a lock identity while pruning differently would clone
+             the wrong bytes. Either the receipt gains the prune set, or the
+             rule "entries sharing a lockIdentity must share their
+             extraction inputs" becomes a test over the catalog. The second
+             is cheaper and is probably right anyway — a lock identity that
+             does not determine the bytes is already a lie.
           2. Content-address the prefix on the realize inputs and make each
              package's path a junction onto it. That makes ONE cache entry
              serve four packages, which is the version worth having —
