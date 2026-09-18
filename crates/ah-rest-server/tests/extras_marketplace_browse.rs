@@ -20,6 +20,53 @@ use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependen
 use reqwest::Client;
 use tokio::task::JoinHandle;
 
+#[path = "../../ah-extras/tests/support/active_proxy_fixture.rs"]
+mod active_proxy_fixture;
+
+/// Persistent output for the three existing async browse cases. The log owns no
+/// environment/cwd mutation and remains available after temporary fixtures leave.
+struct BrowseLog {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+}
+impl BrowseLog {
+    fn new(name: &str) -> Self {
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            })
+            .join("test-logs/extras-http");
+        std::fs::create_dir_all(&root).unwrap();
+        let (file, path) = tempfile::Builder::new()
+            .prefix(name)
+            .suffix(".log")
+            .tempfile_in(root)
+            .unwrap()
+            .keep()
+            .unwrap();
+        Self { file, path }
+    }
+    fn record(&mut self, value: &impl std::fmt::Debug) {
+        use std::io::Write;
+        writeln!(self.file, "{value:#?}").unwrap();
+    }
+}
+impl Drop for BrowseLog {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({} bytes)",
+                self.path.display(),
+                self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+            );
+        }
+    }
+}
+
 async fn spawn_mock_server() -> (String, JoinHandle<()>) {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("test bind addr"),
@@ -74,6 +121,7 @@ fn write_privileged_extra(dir: &Path, name: &str, version: &str) {
     )
     .unwrap();
     std::fs::write(dir.join(format!("skills/{name}.md")), "# skill\n").unwrap();
+    active_proxy_fixture::append_parts(dir).expect("mixed Active Proxy catalog fixture");
 }
 
 /// A plain (non-privileged) Extra fixture — no MCP/credential/plugin surface.
@@ -108,6 +156,7 @@ fn populate_registry(market: &Path) {
 /// publisher id, and the latest version's declared-capability audit surface.
 #[tokio::test]
 async fn browse_marketplace_lists_published_extras_with_capability_surface() {
+    let mut log = BrowseLog::new("active-proxy-marketplace-surface-");
     let tmp = tempfile::tempdir().unwrap();
     let market = tmp.path().join("market");
     populate_registry(&market);
@@ -122,6 +171,7 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
     let resp = client.get(&url).send().await.expect("browse request");
     assert!(resp.status().is_success(), "status: {}", resp.status());
     let body: MarketplaceBrowseResponse = resp.json().await.expect("browse json");
+    log.record(&body);
 
     // Two published Extras, sorted by name (publishers.toml is not an Extra).
     assert_eq!(body.extras.len(), 2, "catalog: {:?}", body.extras);
@@ -149,6 +199,21 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
         Some("env:FIGMA_API_KEY")
     );
     assert_eq!(figma.plugins, vec!["figma-plugin".to_string()]);
+    assert_eq!(figma.ui_plugins, ["ui-panel"]);
+    assert!(figma.affects_sessions);
+    assert_eq!(
+        figma.active_proxy_plugins[0].manifest,
+        active_proxy_fixture::manifest()
+    );
+    let verified = Registry::new(&market).verify("figma-wireframing", "1.2.0").unwrap();
+    assert_eq!(
+        figma.active_proxy_plugins,
+        verified.info().active_proxy_plugins
+    );
+    assert_eq!(
+        figma.active_proxy_plugins[0].state,
+        ah_extras::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
+    );
 
     // The plain Extra exposes no privileged capabilities.
     assert!(!body.extras[1].privileged);
@@ -159,6 +224,7 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
 /// The `q` search term filters the catalog by name/description (case-insensitive).
 #[tokio::test]
 async fn browse_marketplace_filters_by_search_term() {
+    let mut log = BrowseLog::new("active-proxy-marketplace-search-");
     let tmp = tempfile::tempdir().unwrap();
     let market = tmp.path().join("market");
     populate_registry(&market);
@@ -173,6 +239,7 @@ async fn browse_marketplace_filters_by_search_term() {
     let resp = client.get(&url).send().await.expect("browse request");
     assert!(resp.status().is_success());
     let body: MarketplaceBrowseResponse = resp.json().await.expect("browse json");
+    log.record(&body);
 
     assert_eq!(
         body.extras.len(),
@@ -186,6 +253,7 @@ async fn browse_marketplace_filters_by_search_term() {
 /// Browsing an empty/nonexistent registry succeeds with an empty catalog.
 #[tokio::test]
 async fn browse_marketplace_empty_registry_is_empty() {
+    let mut log = BrowseLog::new("active-proxy-marketplace-empty-");
     let tmp = tempfile::tempdir().unwrap();
     let empty = tmp.path().join("no-such-market");
 
@@ -199,6 +267,7 @@ async fn browse_marketplace_empty_registry_is_empty() {
     let resp = client.get(&url).send().await.expect("browse request");
     assert!(resp.status().is_success());
     let body: MarketplaceBrowseResponse = resp.json().await.expect("browse json");
+    log.record(&body);
     assert!(body.extras.is_empty());
 }
 

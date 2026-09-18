@@ -1,0 +1,683 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Immutable declared-byte capture. Ambient authority is used only to acquire
+//! the caller's root; every descendant is opened one component at a time with
+//! no-follow semantics, and metadata is checked on the held handle.
+//! See https://github.com/bytecodealliance/cap-std/tree/v4.0.3/cap-fs-ext
+//! for the portable directory and open-options extensions. No plugin is run.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
+
+use crate::schema::{Extra, ExtraManifest};
+
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
+const MAX_DEPTH: usize = 32;
+const PAYLOAD_METADATA: &str = "payload-metadata.toml";
+const RESERVED: &[&str] = &[
+    "extra.toml",
+    "extra.sig",
+    "publisher.toml",
+    "publishers.toml",
+    "revocations.toml",
+    ".provenance.toml",
+    PAYLOAD_METADATA,
+    ".publishers.lock",
+];
+
+/// Portable spelling is deliberately stricter than a host filesystem. This
+/// avoids case-fold, ADS, DOS device, short-name, and separator aliases when a
+/// signed artifact moves between Windows and Unix. Capability scopes are a
+/// separate logical grammar and are not changed by these filesystem rules.
+pub(crate) fn validate_component(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.len() <= 255,
+        "invalid empty/long path component"
+    );
+    ensure!(
+        value != "." && value != "..",
+        "dot path component is forbidden"
+    );
+    ensure!(
+        value
+            .bytes()
+            .all(|b| (b.is_ascii_graphic() || b == b' ') && !b"/\\:<>\"|?*~".contains(&b)),
+        "path component has non-portable characters: {value}"
+    );
+    ensure!(!value.ends_with('.'), "trailing-dot path alias: {value}");
+    ensure!(value.trim() == value, "edge-whitespace path alias: {value}");
+    let stem = value.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    ensure!(
+        !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) && !(stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9')),
+        "reserved device path: {value}"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_registry_component(value: &str) -> Result<()> {
+    validate_component(value)?;
+    ensure!(
+        !RESERVED.contains(&value.to_ascii_lowercase().as_str()),
+        "reserved registry name: {value}"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_path(value: &str) -> Result<()> {
+    ensure!(
+        value.split('/').count() <= MAX_DEPTH,
+        "payload depth limit exceeded"
+    );
+    for component in value.split('/') {
+        validate_component(component)?;
+    }
+    ensure!(
+        !RESERVED
+            .contains(&value.split('/').next().unwrap_or_default().to_ascii_lowercase().as_str()),
+        "reserved payload destination: {value}"
+    );
+    Ok(())
+}
+
+fn check_metadata(metadata: &cap_std::fs::Metadata, directory: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt as WindowsMetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: reject *all* tags, not just symlinks.
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "reparse point is forbidden"
+        );
+    }
+    ensure!(
+        if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        },
+        "special file or wrong payload kind"
+    );
+    if !directory {
+        // On Windows this must be metadata from an open file, not path stat.
+        ensure!(
+            metadata.nlink() == 1,
+            "hard-linked payload file is forbidden"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn open_root(path: &Path) -> Result<Dir> {
+    let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())
+        .with_context(|| format!("open Extra root {}", path.display()))?;
+    check_metadata(
+        &root.dir_metadata().context("inspect Extra root handle")?,
+        true,
+    )?;
+    Ok(root)
+}
+
+pub(crate) fn child_dir(parent: &Dir, name: &str) -> Result<Dir> {
+    validate_component(name)?;
+    let child = parent
+        .open_dir_nofollow(name)
+        .with_context(|| format!("open no-follow payload directory {name}"))?;
+    check_metadata(
+        &child
+            .dir_metadata()
+            .with_context(|| format!("inspect payload directory {name}"))?,
+        true,
+    )?;
+    Ok(child)
+}
+
+fn parent_dir(root: &Dir, path: &str, create: bool) -> Result<(Dir, String)> {
+    let mut components = path.split('/').peekable();
+    let mut parent = root.try_clone().context("clone payload parent handle")?;
+    while let Some(component) = components.next() {
+        validate_component(component)?;
+        if components.peek().is_none() {
+            return Ok((parent, component.to_string()));
+        }
+        if create {
+            match parent.create_dir(component) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("create payload parent directory {component}"));
+                }
+            }
+        }
+        parent = child_dir(&parent, component)?;
+    }
+    bail!("empty payload path")
+}
+
+/// Read from a held regular-file handle. The bounded read also detects growth
+/// after metadata inspection; no allocation trusts an untrusted file length.
+pub(crate) fn read_file(root: &Dir, path: &str, limit: u64) -> Result<Vec<u8>> {
+    read_captured_file(root, path, limit).map(|file| file.bytes)
+}
+
+struct CapturedFile {
+    bytes: Vec<u8>,
+    executable: bool,
+}
+
+fn read_captured_file(root: &Dir, path: &str, limit: u64) -> Result<CapturedFile> {
+    read_file_inner(root, path, limit).map_err(|error| {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            crate::ExtraError::MissingPayload {
+                path: path.into(),
+                source: std::io::Error::new(io.kind(), format!("{error:#}")),
+            }
+            .into()
+        } else {
+            error
+        }
+    })
+}
+
+fn read_file_inner(root: &Dir, path: &str, limit: u64) -> Result<CapturedFile> {
+    let (parent, name) = parent_dir(root, path, false)?;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // A FIFO must not block before its held-handle type can be rejected.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = parent
+        .open_with(name, &options)
+        .with_context(|| format!("open payload {path}"))?;
+    let metadata = file.metadata()?;
+    check_metadata(&metadata, false)?;
+    #[cfg(unix)]
+    let executable = {
+        use cap_std::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    ensure!(
+        metadata.len() <= limit,
+        "payload byte limit exceeded: {path}"
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "payload byte limit exceeded while reading: {path}"
+    );
+    Ok(CapturedFile { bytes, executable })
+}
+
+pub(crate) fn write_new(root: &Dir, path: &str, bytes: &[u8]) -> Result<()> {
+    write_new_mode(root, path, bytes, false)
+}
+
+/// Open the small management-plane lock as a regular no-follow file. Keeping
+/// its handle alive holds the OS lock; it never guards payload/runtime I/O.
+pub(crate) fn publisher_lock(root: &Dir) -> Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).follow(FollowSymlinks::No);
+    let file = root
+        .open_with(".publishers.lock", &options)
+        .context("open publisher registration lock .publishers.lock")?;
+    check_metadata(
+        &file
+            .metadata()
+            .context("inspect publisher registration lock .publishers.lock")?,
+        false,
+    )?;
+    let file = file.into_std();
+    fs2::FileExt::lock_exclusive(&file)
+        .context("acquire exclusive publisher registration lock .publishers.lock")?;
+    Ok(file)
+}
+
+fn write_new_mode(root: &Dir, path: &str, bytes: &[u8], executable: bool) -> Result<()> {
+    let (parent, name) = parent_dir(root, path, true)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).follow(FollowSymlinks::No);
+    let mut file = parent
+        .open_with(name, &options)
+        .with_context(|| format!("create new payload file {path}"))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write new payload file {path}"))?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::PermissionsExt;
+        // Preserve portable execution intent, never setuid/setgid or arbitrary
+        // publisher permissions. Apply to this new held file, not a path.
+        file.set_permissions(cap_std::fs::Permissions::from_mode(if executable {
+            0o755
+        } else {
+            0o644
+        }))
+        .with_context(|| format!("set new payload file permissions {path}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    file.sync_all().with_context(|| format!("sync new payload file {path}"))?;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct PayloadSnapshot {
+    extra: Extra,
+    files: BTreeMap<String, Vec<u8>>,
+    directories: BTreeSet<String>,
+    executables: BTreeSet<String>,
+    portable_metadata: Option<Vec<u8>>,
+}
+
+/// This generated sidecar transports canonical Unix execution intent across
+/// non-Unix filesystems. Its semantic set is authenticated by the v2 digest;
+/// neither arbitrary permissions nor ambient executable-bit guesses are trust.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableMetadata {
+    schema_version: u32,
+    executables: Vec<String>,
+}
+
+impl PortableMetadata {
+    fn resolve(
+        root: &Dir,
+        capture: &Capture,
+        required: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let raw = match read_file(root, PAYLOAD_METADATA, MAX_MANIFEST_BYTES) {
+            Ok(raw) => raw,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                // Fresh source trees need not carry generated metadata. Typed
+                // entrypoints provide portable execution intent on every OS.
+                return Ok(capture.executables.union(required).cloned().collect());
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata: Self = toml::from_str(std::str::from_utf8(&raw)?)?;
+        ensure!(
+            metadata.executables.len() <= MAX_ENTRIES,
+            "executable metadata entry limit exceeded"
+        );
+        ensure!(
+            metadata.schema_version == 1,
+            "unknown portable payload metadata version"
+        );
+        let mut declared = BTreeSet::new();
+        for path in metadata.executables {
+            validate_path(&path)?;
+            ensure!(
+                capture.files.contains_key(&path),
+                "executable marker must name a captured payload file: {path}"
+            );
+            ensure!(declared.insert(path), "duplicate executable marker");
+        }
+        ensure!(
+            required.is_subset(&declared),
+            "portable executable metadata omits a declared Active Proxy entrypoint"
+        );
+        #[cfg(unix)]
+        ensure!(
+            declared == capture.executables,
+            "portable executable metadata disagrees with held file modes"
+        );
+        Ok(declared)
+    }
+}
+
+// Never dump executable bytes, skill context, or accidental sensitive content.
+impl std::fmt::Debug for PayloadSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadSnapshot")
+            .field("identity", &self.extra.version_identity())
+            .field("files", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PayloadSnapshot {
+    pub(crate) fn capture(path: &Path) -> Result<Self> {
+        let root = open_root(path).map_err(|error| {
+            if let Some(io) = error.downcast_ref::<std::io::Error>() {
+                crate::ExtraError::Io {
+                    path: path.join("extra.toml"),
+                    source: std::io::Error::new(io.kind(), format!("{error:#}")),
+                }
+                .into()
+            } else {
+                error
+            }
+        })?;
+        Self::capture_dir(&root)
+    }
+
+    pub(crate) fn capture_dir(root: &Dir) -> Result<Self> {
+        let manifest_bytes =
+            read_file(root, "extra.toml", MAX_MANIFEST_BYTES).map_err(|error| {
+                match error.downcast::<crate::ExtraError>() {
+                    Ok(crate::ExtraError::MissingPayload { path, source }) => {
+                        crate::ExtraError::Io { path, source }.into()
+                    }
+                    Ok(other) => other.into(),
+                    Err(error) => error,
+                }
+            })?;
+        let raw = String::from_utf8(manifest_bytes)?;
+        let manifest: ExtraManifest = toml::from_str(&raw).map_err(crate::ExtraError::Parse)?;
+        manifest.validate()?;
+        let mut capture = Capture::default();
+        let mut declarations: Vec<&str> = manifest.skills.iter().map(|s| s.path.as_str()).collect();
+        declarations.extend(manifest.readme.as_deref());
+        declarations.extend(manifest.ui_plugins.iter().map(|p| p.path.as_str()));
+        declarations.extend(manifest.active_proxy_plugins.iter().map(|p| p.manifest.as_str()));
+        // Bound manifest-only work before reading any declared path. A large
+        // list must not defer its limit until filesystem capture begins.
+        ensure!(
+            declarations.len() <= MAX_ENTRIES,
+            "payload declaration entry limit exceeded"
+        );
+        // Reject overlapping ownership as well as file/directory aliases before
+        // opening a declared path; iteration order must never choose a winner.
+        let mut declared = BTreeSet::<String>::new();
+        for path in declarations {
+            validate_path(path)?;
+            let folded = path.to_ascii_lowercase();
+            ensure!(
+                !overlapping_declaration(&declared, &folded),
+                "overlapping payload declarations: {path}"
+            );
+            declared.insert(folded);
+        }
+        for path in manifest
+            .skills
+            .iter()
+            .map(|s| s.path.as_str())
+            .chain(manifest.readme.as_deref())
+        {
+            capture.file(root, path)?;
+        }
+        for plugin in &manifest.ui_plugins {
+            let (parent, name) = parent_dir(root, &plugin.path, false)?;
+            capture.tree(&child_dir(&parent, &name)?, &plugin.path)?;
+            let manifest_path = format!("{}/ah-plugin.json", plugin.path);
+            let bytes = capture.files.get(&manifest_path).ok_or_else(|| {
+                crate::ExtraError::MissingPayload {
+                    path: manifest_path.clone().into(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "ui_plugin is missing ah-plugin.json",
+                    ),
+                }
+            })?;
+            let plugin_manifest: serde_json::Value =
+                serde_json::from_slice(bytes).with_context(|| {
+                    format!(
+                        "ui_plugin '{}' has an unparseable ah-plugin.json",
+                        plugin.path
+                    )
+                })?;
+            ensure!(
+                plugin_manifest
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "ui_plugin '{}' ah-plugin.json is missing a string 'id'",
+                plugin.path
+            );
+        }
+        let mut active_proxy_inspection = Vec::new();
+        let mut active_executables = BTreeSet::new();
+        for part in &manifest.active_proxy_plugins {
+            capture.file(root, &part.manifest)?;
+            let bytes = &capture.files[&part.manifest];
+            ensure!(
+                bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+                "Active Proxy manifest byte limit exceeded"
+            );
+            let nested: crate::active_proxy::ActiveProxyManifest =
+                toml::from_str(std::str::from_utf8(bytes)?)
+                    .with_context(|| format!("parse Active Proxy part {}", part.id))?;
+            let requests = crate::active_proxy::audit_requests(&nested)?;
+            for (path, digest) in nested.entrypoints.iter().map(|e| (&e.path, &e.digest)).chain(
+                nested
+                    .resources
+                    .iter()
+                    .chain(nested.rules.iter().flat_map(|r| &r.compatibility_fixtures))
+                    .map(|r| (&r.path, &r.digest)),
+            ) {
+                ensure!(
+                    declared.len() < MAX_ENTRIES,
+                    "payload declaration entry limit exceeded"
+                );
+                let folded = path.to_ascii_lowercase();
+                ensure!(
+                    !overlapping_declaration(&declared, &folded),
+                    "overlapping payload declarations: {path}"
+                );
+                declared.insert(folded);
+                capture.file(root, path)?;
+                ensure!(
+                    blake3::hash(&capture.files[path])
+                        .to_hex()
+                        .as_str()
+                        .eq_ignore_ascii_case(digest),
+                    "Active Proxy referenced digest mismatch: {path}"
+                );
+            }
+            active_executables.extend(nested.entrypoints.iter().map(|e| e.path.clone()));
+            let host_compatible = crate::active_proxy::host_compatible(&nested);
+            active_proxy_inspection.push(crate::active_proxy::ActiveProxyInspection {
+                id: part.id.clone(),
+                manifest_path: part.manifest.clone(),
+                manifest: nested,
+                requests,
+                host_compatible,
+                state: crate::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable,
+            });
+        }
+        let mut address = crate::schema::compute_content_address(
+            &raw,
+            capture.files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
+        );
+        let mut portable_metadata = None;
+        if !manifest.ui_plugins.is_empty()
+            || !manifest.active_proxy_plugins.is_empty()
+            || manifest.readme.is_some()
+        {
+            capture.executables = PortableMetadata::resolve(root, &capture, &active_executables)?;
+            // Dedicated entrypoints declare portable execution intent even when
+            // captured on Windows. The signed manifest and v2 hash bind it;
+            // no inferred PATH interpreter or changing broker grant is added.
+            let metadata_bytes = toml::to_string(&PortableMetadata {
+                schema_version: 1,
+                executables: capture.executables.iter().cloned().collect(),
+            })?
+            .into_bytes();
+            // Compact input (or Unix-inferred modes) can expand during
+            // canonical serialization. Reject before signing/materializing an
+            // artifact that our own bounded verifier could never read back.
+            ensure!(
+                metadata_bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+                "generated payload metadata byte limit exceeded"
+            );
+            portable_metadata = Some(metadata_bytes);
+            // Deliberately no legacy fallback for incompletely signed code.
+            // Skill-only manifests retain their original v1 framing/digest.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"ah.extra.complete-payload.v2");
+            hasher.update(address.as_bytes());
+            for directory in &capture.directories {
+                hasher.update(b"ah.extra.directory.v2");
+                hasher.update(&(directory.len() as u64).to_le_bytes());
+                hasher.update(directory.as_bytes());
+            }
+            for executable in &capture.executables {
+                hasher.update(b"ah.extra.executable.v2");
+                hasher.update(&(executable.len() as u64).to_le_bytes());
+                hasher.update(executable.as_bytes());
+            }
+            address = hasher.finalize().to_hex().to_string();
+        } else {
+            // Legacy v1 skill-only payloads are data, not executable authority.
+            capture.executables.clear();
+        }
+        Ok(Self {
+            extra: Extra::from_captured(manifest, raw, address, active_proxy_inspection),
+            files: capture.files,
+            directories: capture.directories,
+            executables: capture.executables,
+            portable_metadata,
+        })
+    }
+
+    pub(crate) fn extra(&self) -> &Extra {
+        &self.extra
+    }
+
+    pub(crate) fn materialize(&self, root: &Dir) -> Result<()> {
+        ensure!(
+            root.entries().context("enumerate payload destination")?.next().is_none(),
+            "payload destination must be empty"
+        );
+        for directory in &self.directories {
+            let (parent, name) = parent_dir(root, directory, true)?;
+            match parent.create_dir(&name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    child_dir(&parent, &name)?;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("create payload directory {directory}"));
+                }
+            }
+        }
+        for (path, bytes) in &self.files {
+            write_new_mode(root, path, bytes, self.executables.contains(path))?;
+        }
+        if let Some(metadata) = &self.portable_metadata {
+            write_new(root, PAYLOAD_METADATA, metadata)?;
+        }
+        write_new(root, "extra.toml", self.extra.raw_manifest().as_bytes())
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    files: BTreeMap<String, Vec<u8>>,
+    directories: BTreeSet<String>,
+    aliases: BTreeMap<String, String>,
+    bytes: u64,
+    executables: BTreeSet<String>,
+}
+
+/// Check only bounded ancestor prefixes and the first possible descendant.
+/// An adjacent lexical predecessor is insufficient: `a-b` sorts between the
+/// ancestor `a` and `a/b`. Every candidate is already portable and depth-limited.
+fn overlapping_declaration(declared: &BTreeSet<String>, path: &str) -> bool {
+    if declared.contains(path) {
+        return true;
+    }
+    for (offset, _) in path.match_indices('/') {
+        if declared.contains(&path[..offset]) {
+            return true;
+        }
+    }
+    let descendants = format!("{path}/");
+    declared
+        .range(descendants.clone()..)
+        .next()
+        .is_some_and(|old| old.starts_with(&descendants))
+}
+
+impl Capture {
+    fn register(&mut self, path: &str) -> Result<()> {
+        validate_path(path)?;
+        let mut prefix = String::new();
+        for component in path.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            let folded = prefix.to_ascii_lowercase();
+            if let Some(existing) = self.aliases.get(&folded) {
+                ensure!(existing == &prefix, "ambiguous payload alias: {prefix}");
+            } else {
+                ensure!(
+                    self.aliases.len() < MAX_ENTRIES,
+                    "payload entry limit exceeded"
+                );
+                self.aliases.insert(folded, prefix.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn file(&mut self, root: &Dir, path: &str) -> Result<()> {
+        self.file_at(root, path, path)
+    }
+
+    fn file_at(&mut self, root: &Dir, source: &str, destination: &str) -> Result<()> {
+        self.register(destination)?;
+        let file = read_captured_file(
+            root,
+            source,
+            MAX_FILE_BYTES.min(MAX_TOTAL_BYTES - self.bytes),
+        )?;
+        self.bytes += file.bytes.len() as u64;
+        if file.executable {
+            self.executables.insert(destination.to_string());
+        }
+        ensure!(
+            self.files.insert(destination.to_string(), file.bytes).is_none(),
+            "duplicate payload file"
+        );
+        Ok(())
+    }
+
+    fn tree(&mut self, root: &Dir, path: &str) -> Result<()> {
+        self.register(path)?;
+        self.directories.insert(path.to_string());
+        for entry in root.entries()? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 payload filename"))?;
+            validate_component(&name)?;
+            let destination = format!("{path}/{name}");
+            // Entry type only selects the operation; the selected operation
+            // checks the actual held handle and rejects replacement/link races.
+            if entry.file_type()?.is_dir() {
+                self.tree(&child_dir(root, &name)?, &destination)?;
+            } else {
+                self.file_at(root, &name, &destination)?;
+            }
+        }
+        Ok(())
+    }
+}

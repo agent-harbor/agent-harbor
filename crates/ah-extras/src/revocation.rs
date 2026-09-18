@@ -39,9 +39,12 @@ use crate::schema::VersionIdentity;
 /// The basename of a revocation list at a registry root or the local store root.
 pub const REVOCATIONS_FILE: &str = "revocations.toml";
 
+const MAX_REVOCATION_BYTES: u64 = 1024 * 1024;
+
 /// A single revocation entry: a withdrawn `(name, version)` (optionally pinned
 /// to a specific content hash), with a human-readable reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Revocation {
     /// The revoked Extra name.
     pub name: String,
@@ -76,6 +79,7 @@ impl Revocation {
 
 /// A revocation list loaded from a `revocations.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevocationList {
     /// The revoked Extra versions.
     #[serde(default)]
@@ -88,15 +92,38 @@ impl RevocationList {
         Self::default()
     }
 
-    /// Load the revocation list at `path`, or an empty list when the file does
-    /// not exist. A malformed file is a hard error (fail closed rather than
-    /// silently treating a corrupt list as "nothing revoked").
+    /// Load at most 1 MiB from the non-hard-linked regular file at `path`. Its parent
+    /// directory is caller-trusted ambient authority; the final portable file
+    /// component is opened relative to a held handle with no-follow semantics.
+    /// Only a missing file/root yields an empty list. Malformed data, unknown
+    /// fields, links, special files and read errors fail closed at install and
+    /// launch instead of turning corrupt policy into "nothing revoked".
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::empty());
-        }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read revocation list {}", path.display()))?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid revocation filename")?;
+        let bytes = crate::payload::open_root(parent)
+            .and_then(|root| crate::payload::read_file(&root, name, MAX_REVOCATION_BYTES));
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                return Ok(Self::empty());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read revocation list {}", path.display()));
+            }
+        };
+        let text = String::from_utf8(bytes)
+            .with_context(|| format!("failed to decode revocation list {}", path.display()))?;
         toml::from_str(&text)
             .with_context(|| format!("failed to parse revocation list {}", path.display()))
     }

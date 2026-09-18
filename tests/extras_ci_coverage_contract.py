@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Keep integration tests out of the --lib coverage hole in required Unix CI.
+
+Parse Actions YAML and Just's own recipe AST, then execute the real matrix
+generator and aggregate decision for successful, failed, cancelled and skipped
+shards. No Cargo build, network service or mutable baseline is needed here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_STEP = "Run complete Extras package tests"
+CONTRACT_STEP = "Verify complete Extras CI coverage"
+PACKAGE_RUN = "just test-rust-package-focused ah-extras --locked --retries 0"
+CONTRACT_RUN = "just test-extras-ci-coverage-contract"
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def mandatory(node: dict, name: str) -> None:
+    require("if" not in node, f"{name}: cannot conditionally skip coverage")
+    require("continue-on-error" not in node, f"{name}: cannot mask failure")
+
+
+def step(job: dict, name: str) -> dict:
+    matches = [item for item in job["steps"] if item.get("name") == name]
+    require(len(matches) == 1, f"expected exactly one {name!r} step")
+    return matches[0]
+
+
+def run_shell(script: str, **env: str) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+        cwd=ROOT,
+        env={**os.environ, "BASH_ENV": "", **env},
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+    )
+    print(f"shell exit={result.returncode}\n{result.stdout}{result.stderr}")
+    return result
+
+
+def recipe_body(recipe: dict) -> str:
+    """Render the two recipes' limited interpolation forms from Just's AST."""
+    lines = []
+    for line in recipe["body"]:
+        parts = []
+        for item in line:
+            if isinstance(item, str):
+                parts.append(item)
+            elif item == [["call", "just_executable"]]:
+                parts.append("{{just_executable()}}")
+            else:
+                require(
+                    len(item) == 1 and len(item[0]) == 2 and item[0][0] == "variable",
+                    "focused recipe must retain literal argv and variable substitutions",
+                )
+                parts.append("{{" + item[0][1] + "}}")
+        lines.append("".join(parts))
+    return "\n".join(lines)
+
+
+def main(just: str) -> None:
+    # BaseLoader preserves GitHub's `on` key (YAML 1.1 otherwise coerces it).
+    workflow = yaml.load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    jobs = workflow["jobs"]
+    for trigger in ("pull_request", "merge_group"):
+        require(trigger in workflow["on"], f"required {trigger} workflow trigger missing")
+    require("paths" not in workflow["on"]["pull_request"], "cannot path-filter this gate")
+    require("paths-ignore" not in workflow["on"]["pull_request"], "cannot path-exclude this gate")
+    test = jobs["test"]
+    require("if" not in test, "required Unix test job cannot conditionally skip")
+    require(test["needs"] == ["test-matrix"], "Unix job must consume test matrix")
+    require(test["strategy"]["matrix"] == "${{ fromJson(needs.test-matrix.outputs.matrix) }}", "Unix matrix wiring changed")
+    require(test["runs-on"] == "${{ matrix.runner }}", "Unix runner must come from matrix")
+    require(test.get("continue-on-error") == "${{ matrix.allowedToFail }}", "Unix job must honor matrix failure policy")
+    extras = step(test, PACKAGE_STEP)
+    require(extras == {"name": PACKAGE_STEP, "run": PACKAGE_RUN}, "complete Extras command must be unfiltered, unconditional and failure-propagating")
+    broad = [index for index, item in enumerate(test["steps"]) if "test-rust-unit-shard" in item.get("run", "")]
+    require(len(broad) == 1 and test["steps"].index(extras) < broad[0], "complete package must run before broad --lib shard")
+
+    lint = jobs["lint"]
+    mandatory(lint, "lint")
+    require(step(lint, CONTRACT_STEP) == {"name": CONTRACT_STEP, "run": CONTRACT_RUN}, "lint must execute the unmasked coverage contract")
+    require(lint["steps"].index(step(lint, CONTRACT_STEP)) < lint["steps"].index(step(lint, "Run Lint")), "contract must precede broader lint")
+
+    matrix_job = jobs["test-matrix"]
+    mandatory(matrix_job, "test-matrix")
+    generators = [item for item in matrix_job["steps"] if item.get("id") == "generate"]
+    require(len(generators) == 1, "exactly one matrix generator required")
+    mandatory(generators[0], "matrix generator")
+    require(matrix_job["outputs"]["matrix"] == "${{ steps.generate.outputs.matrix }}", "matrix output must bind to generator")
+    with tempfile.TemporaryDirectory(prefix="ah-extras-ci-matrix-") as scratch:
+        output = Path(scratch) / "outputs"
+        require(run_shell(generators[0]["run"], GITHUB_OUTPUT=output.as_posix()).returncode == 0, "real matrix generator failed")
+        values = [line.removeprefix("matrix=") for line in output.read_text().splitlines() if line.startswith("matrix=")]
+        require(len(values) == 1, "generator must emit exactly one matrix")
+        matrix = json.loads(values[0])["include"]
+    require({item["name"] for item in matrix} == {"x86_64-linux", "aarch64-darwin"}, "both Unix platforms must run")
+    require(all(item["allowedToFail"] is False for item in matrix), "Unix package coverage must not be allowed to fail")
+
+    parsed = subprocess.run(
+        [just, "--justfile", str(ROOT / "Justfile"), "--dump", "--dump-format", "json"],
+        check=True, text=True, encoding="utf-8", capture_output=True, timeout=30,
+    )
+    recipes = json.loads(parsed.stdout)["recipes"]
+    focused = recipes["test-rust-package-focused"]
+    require(not focused["attributes"], "focused recipe cannot be platform-conditional")
+    expected = (
+        '"{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- '
+        '"{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c '
+        "'CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} "
+        "cargo nextest run -p {{pkg}} --profile single {{args}}'"
+    )
+    require(recipe_body(focused) == expected, "focused recipe must execute the full package via existing guarded nextest wrappers")
+    contract = recipes["test-extras-ci-coverage-contract"]
+    require(not contract["attributes"], "contract recipe cannot be platform-conditional")
+    require(
+        recipe_body(contract) == '@bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"',
+        "contract recipe must invoke its real checker without masking",
+    )
+    wrapper = (ROOT / "tests/extras-ci-coverage-contract-test").read_text(encoding="utf-8")
+    require(
+        'if ! python3 "${root}/tests/extras_ci_coverage_contract.py" "$1" >"$log_file" 2>&1; then' in wrapper
+        and "  exit 1\nfi" in wrapper,
+        "contract wrapper must execute the Python checker and propagate failure",
+    )
+
+    aggregate = jobs["rust-tests"]
+    require(aggregate.get("name") == "Rust tests", "preserve required branch-protection check name")
+    require(aggregate.get("if") == "always()", "aggregate must inspect failed and skipped dependencies")
+    require("continue-on-error" not in aggregate, "aggregate cannot mask failures")
+    require(set(aggregate["needs"]) == {"test", "commercial-platform-pg"}, "aggregate must depend on both Rust workspaces")
+    aggregate_step = step(aggregate, "Check shard results")
+    mandatory(aggregate_step, "aggregate decision")
+    for test_result, platform_result in [("success", "success")] + [
+        pair for failure in ("failure", "cancelled", "skipped")
+        for pair in ((failure, "success"), ("success", failure))
+    ]:
+        script = aggregate_step["run"].replace("${{ needs.test.result }}", test_result).replace(
+            "${{ needs.commercial-platform-pg.result }}", platform_result
+        )
+        result = run_shell(script)
+        require((result.returncode == 0) == (test_result == platform_result == "success"), f"aggregate masked {test_result}/{platform_result}")
+    print("parsed workflow and Just coverage checks passed; real Unix matrix and seven aggregate outcomes verified")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
