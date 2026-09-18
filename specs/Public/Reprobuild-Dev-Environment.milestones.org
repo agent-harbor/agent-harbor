@@ -318,31 +318,34 @@
 
 ** M2: The cargo-built and go-built tool tier, from source
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
 
    The largest single group of Agent Harbor's pinned tools is small Rust and
-   Go CLIs that =toolchain-versions.env= fetches as release binaries. Each has
+   Go CLIs that the retired =env.ps1= fetched as release binaries. Each has
    a buildable upstream tree and a lockfile, which makes them the catalog's
-   first genuine =packages/source/= entries outside the Linux desktop corpus:
-   =cargo-nextest=, =taplo-cli=, =cargo-sort=, =prek=, =just=, =jq=,
+   first genuine =packages/source/= entries outside the Linux desktop
+   corpus: =cargo-nextest=, =taplo-cli=, =cargo-sort=, =prek=, =just=, =jq=,
    =shfmt=, =addlicense=.
 
+   All eight are landed, and all eight were built. Not "the shape is
+   plausible" — each one was fetched from its pinned digest, had its
+   dependency closure materialized from the manifest committed beside its
+   recipe, compiled with no network access, and then run to print its own
+   version.
+
 *** Deliverables
-    - [-] A =from-source-cargo= recipe shape that builds a pinned crate from
+    - [X] A =from-source-cargo= recipe shape that builds a pinned crate from
           its upstream source archive and locked dependency closure, with no
-          network access after the fetch step. The ACQUISITION half is
-          landed and tested; the compile half is the recipe's own =build:=
-          block, which needs a =cargo_package= constructor beside
-          =autotools_package= / =cmake_package= / =meson_package=.
+          network access after the fetch step.
 
           The obstacle was never the build. A =.crate= tarball contains the
           package and nothing else, so =cargo build --offline= needs the
           whole transitive closure already on disk, and the only pinned,
           hash-carrying description of it is the =Cargo.lock= inside the
-          fetched source. Four pieces close that:
+          fetched source. Five pieces close that:
 
           1. =repro_core/cargo_lock= reads a lockfile into a download plan —
              for each registry dependency the =static.crates.io= URL and the
@@ -356,23 +359,49 @@
              the source the fetch action has not run yet. Committing it
              also makes the largest input to the build reviewable and
              diffable.
-          3. =conventions/cargo_vendor_action= emits ONE action that
+          3. =repro_project_dsl/cargo_vendor= emits ONE action that
              materialises the closure — a loop over the manifest, not one
              graph node per crate.
           4. =conventions/from_source_cargo= recognises such a recipe and
              wires fetch → vendor → sentinel.
+          5. =constructors/cargo_package= is the recipe's =build:= half,
+             beside =autotools_package= / =cmake_package= / =meson_package=:
+             fetch → vendor → =cargo build --release --locked --offline= →
+             =cargo install --offline --no-track=.
 
           =reprobuild-packages/tools/cargo_vendor_manifest.nim= is what an
           author runs to produce the manifest, through the same reader the
           convention uses.
-    - [ ] A =from-source-go= recipe shape covering =shfmt= and =addlicense=.
-    - [ ] Canonical interfaces plus from-source realizations for the eight
-          tools named above.
-    - [ ] Scoop realizations for the same interfaces in
-          =reprobuild-scoop-packages=, so a developer can select the fast path
-          without editing =repro.nim=.
-    - [ ] Record which =toolchain-versions.env= pins each landed package
-          supersedes.
+    - [X] A =from-source-go= recipe shape covering =shfmt= and =addlicense=,
+          with =constructors/go_package= as its build half.
+
+          The Go closure needs no vendor manifest, and that asymmetry with
+          the cargo shape is deliberate rather than unfinished. =go.sum=
+          carries =h1:= dirhashes — SHA-256 over a sorted file listing, not
+          over an archive — so =go mod download= verifies the closure
+          against the module's own committed hashes. Reprobuild does not
+          have to restate them; it only has to make sure nothing else can
+          be substituted, which is =GOPROXY=off= for the build step plus a
+          per-recipe =GOMODCACHE= so one recipe cannot borrow another's
+          warm cache and hide a missing requirement.
+    - [X] Canonical interfaces plus from-source realizations for the eight
+          tools named above. Each recipe realizes the SAME version its
+          canonical interface fetches as a release binary, which is what
+          makes them two realizations of one package rather than two
+          packages; =tests/test_tier_realizations_agree.nim= in
+          reprobuild-packages holds that.
+    - [X] Scoop realizations for the same interfaces in
+          =reprobuild-scoop-packages=, so a developer can select the fast
+          path without editing =repro.nim= — for the five that have one.
+          Scoop's =main= bucket carries =just=, =jq=, =shfmt=, =taplo= and
+          =prek=; neither =main= nor =extras= carries =cargo-nextest=,
+          =cargo-sort= or =addlicense=. Those three have the from-source
+          realization and the upstream release binary and no third option,
+          and a contribution naming a manifest that does not exist would
+          turn a missing fast path into a resolution failure.
+    - [X] Record which of the retired DIY environment's pins each landed
+          package supersedes. The table is under Implementation Details
+          below.
 
 *** Verification
     - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_cargo_lock_vendor_plan.nim"
@@ -387,26 +416,129 @@
       description: The convention claims a fetched cargo recipe and declines an in-tree workspace, a Makefile-driven one, and a recipe with no fetch spec or no members.
       status: passing
 
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_from_source_go_recognition.nim"
+      description: The Go convention claims a fetched go recipe, declines a root go.mod as an in-tree module, and declines a recipe naming both go and cargo rather than guessing which toolchain produces the artefact.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild-packages && just test-package 'cargo-nextest' && just test-package taplo && just test-package prek && just test-package jq && just test-package just && just test-package shfmt && just test-package addlicense && just test-package 'cargo-sort'"
+      description: Each of the eight recipes pins a digest rather than a ref, publishes exactly one command, declares the toolchain its closure actually needs, and — for the Rust five — carries a vendor manifest whose crate count is the one that was compiled.
+      status: passing
+
+    - test_name: bash -c "cd ../reprobuild-packages && nim c -r --out:build/test-bin/test-tier-realizations tests/test_tier_realizations_agree.nim"
+      description: For each of the eight, the from-source recipe and the canonical release-archive interface publish the same single command at the same version, so selecting either realization leaves a consuming repro.nim unchanged.
+      status: passing
+
     - test_name: e2e_cargo_built_tool_tier_from_source
       description: Each tool in the tier builds from its pinned source in a network-controlled worker and reports the pinned version.
       status: pending
 
-    - test_name: test_source_and_scoop_realizations_are_interchangeable
-      description: Selecting either realization of one interface yields the same declared executables and leaves the consuming repro.nim unchanged.
-      status: pending
-
 *** Implementation Details
+    - **All eight were built, offline, and the binaries were run.** This is
+      the evidence behind the =[X]= on the third deliverable, gathered on
+      the Windows host this campaign targets:
+
+      | tool          | shape     | closure     | reported version        |
+      |---------------+-----------+-------------+-------------------------|
+      | cargo-sort    | cargo     | 59 crates   | =cargo-sort 2.0.2=      |
+      | just          | cargo     | 172 crates  | =just 1.51.0=           |
+      | taplo         | cargo     | 274 crates  | =taplo 0.10.0=          |
+      | prek          | cargo     | 395 crates  | =prek 0.3.2=            |
+      | cargo-nextest | cargo     | 470 crates  | =cargo-nextest 0.9.124= |
+      | jq            | autotools | bundled     | =jq-1.7.1=              |
+      | shfmt         | go        | =go.sum=    | =v3.12.0=               |
+      | addlicense    | go        | =go.sum=    | ran, prints usage       |
+
+      =addlicense= has no =--version= flag; it answers with its usage text,
+      which is what confirms the binary runs.
+    - **The nasm question, answered rather than worked around.**
+      =cargo-nextest=, =taplo= and =prek= were blocked on one unknown for
+      most of this milestone: their closures carry =ring=, whose x86_64
+      assembly is generated from perlasm sources and needs =nasm= on
+      Windows — a package this catalog does not have. It turns out not to
+      need it. ring 0.17 SHIPS the generated objects, so its build script
+      only ever compiles C, and =ring_core_0_17_14_.lib= in the build
+      output is that C. No new toolchain package was required, and the
+      three recipes carry a test asserting they do not claim =nasm=, so a
+      ring bump that stopped shipping the pregenerated objects fails at the
+      declaration rather than in a build log.
+    - **Where the C compiler comes from is platform-dependent, so the
+      recipes say so.** Four of the closures compile C: =zstd-sys= and
+      =ring= in cargo-nextest, =ring= in taplo, =ring= and =liblzma-sys= in
+      prek. All go through the =cc= crate, which for the
+      =x86_64-pc-windows-msvc= target resolves =cl.exe= — the MSVC
+      installation the dev environment activates through =repro_platform=,
+      not a catalog package. So the =gcc= dependency is gated to the
+      non-Windows targets, where =cc= actually runs it. Declaring it
+      unconditionally would install a toolchain =cc= then declines to use.
+    - **=openssl-sys= is in two closures and builds in neither on
+      Windows**: it sits behind a target =cfg= the msvc triple does not
+      satisfy. prek's closure has no =openssl-sys= at all — it uses rustls,
+      which is what its =ring= is for.
+    - **jq needed two things the other seven did not**, both found by
+      building it and both now in the recipe with the diagnostic they
+      produce:
+
+      1. =-std=gnu17=. The oniguruma 6.9.x bundled in the jq tarball
+         declares its hash-table callbacks with empty parameter lists —
+         =int (*hash)()= — which C23 reads as =(void)=. GCC 16 defaults to
+         =-std=gnu23=, so every call through one is "too many arguments to
+         function". Pinning the dialect the source was written against is
+         the fix; suppressing the diagnostics one at a time is not, because
+         the next one is a different message about the same cause.
+      2. =src/builtin.inc= generated before =make= runs. It is jq's
+         standard library compiled into a C string literal, it is NOT in
+         the tarball, and jq's Makefile generates it with
+         =sed -e 's/$/\\n"/'=. Run from a shell script that pipeline is
+         correct. Run by MSYS2's GNU make 4.4.1 the doubled backslash
+         arrives at sed as a single one, the replacement becomes a REAL
+         newline instead of the two characters =\= and =n=, and every line
+         of the generated header is an unterminated string literal:
+         =./src/builtin.inc:1:1: error: missing terminating " character=.
+         The recipe runs the same pipeline one step earlier and leaves the
+         result newer than its source, which is a no-op where make behaves.
+    - **What the retired DIY environment pinned, and what supersedes it.**
+      =scripts/windows-devenv/toolchain-versions.env= carried all eight at
+      the revision before =env.ps1= was deleted. Seven versions match what
+      the catalog now realizes; =just= is the one that moved, and it moved
+      forward:
+
+      | DIY pin                          | value    | superseded by        |
+      |----------------------------------+----------+----------------------|
+      | =JUST_VERSION=                   | 1.46.0   | =just@1.51.0=        |
+      | =CARGO_NEXTEST_VERSION=          | 0.9.124  | =cargo-nextest@…=    |
+      | =DIY_JQ_VERSION=                 | 1.7.1    | =jq@1.7.1=           |
+      | =PREK_VERSION=                   | 0.3.2    | =prek@0.3.2=         |
+      | =DIY_CARGO_SORT_VERSION=         | 2.0.2    | =cargo-sort@2.0.2=   |
+      | =DIY_TAPLO_CLI_VERSION=          | 0.10.0   | =taplo@0.10.0=       |
+      | =DIY_SHFMT_VERSION=              | 3.12.0   | =shfmt@3.12.0=       |
+      | =DIY_ADDLICENSE_VERSION=         | 1.2.0    | =addlicense@1.2.0=   |
+
+      Four of them — =just=, =cargo-nextest=, =cargo-sort= and =taplo= —
+      were not downloads at all under the DIY system: =env.ps1=
+      =cargo install=\ ed them into =$CARGO_HOME/bin=, which is why that
+      variable was owned by the old environment and is not by this one.
+      The file that remains carries only what is still not a package: the
+      Windows SDK and VC tools versions, the Python runtime triple, WinFsp,
+      and the coding-agent CLI version histories.
+    - **The scoop catalog's four pre-existing pins had all gone stale**, and
+      not in a way that merely mis-reported: =reprobuild-scoop-packages=
+      failed to load its own project interface, because a contribution's
+      =interfaceFingerprint= is checked when the DSL is read. The cause is
+      structural rather than a mistake — the interface artifact envelope
+      grew =executableAlias= (v16) and then =prunePaths= (v17), and every
+      tarball-provisioned interface's fingerprint moves with it. Worth
+      knowing for any future contributor repository: a schema bump is a
+      fan-out to every downstream pin. =reprobuild-packages/tools/
+      package_interface_fingerprints.nim= is what recomputes them.
     - **Validated against real upstream data, not only fixtures.** =just=
       1.51.0's own crate was downloaded from crates.io, its =Cargo.lock=
       (format v4, 173 package entries) read by the tool, and the resulting
       172-crate manifest checked against the live registry: the first eight
       entries downloaded and hash-matched byte for byte, and one unpacked to
       exactly the =<name>-<version>= directory the manifest names, with its
-      =.cargo-checksum.json= written beside it. That exercises the URL
-      construction, the checksum extraction, the v4 parse and the directory
-      convention against the thing they will actually meet.
-    - The convention registers BEFORE the in-tree =rust= convention, and its
-      recognise rejects a project carrying a root =Cargo.toml=. A
+      =.cargo-checksum.json= written beside it.
+    - The cargo convention registers BEFORE the in-tree =rust= convention,
+      and its recognise rejects a project carrying a root =Cargo.toml=. A
       from-source recipe's =Cargo.toml= arrives inside the fetched tarball,
       under =src/=, so it is never at the root when recognition runs; the
       order and the gate are defensive in either direction.
@@ -418,20 +550,30 @@
       a cargo recipe the source alone is not a usable tree, and a sentinel
       that settled before the closure was on disk would report a synthesis
       that cannot build.
+    - =cargo_vendor.nim= passes =--force-local= to =tar= on Windows,
+      because GNU tar reads the leading =C:= of a Windows path as a remote
+      host spec and answers =Cannot connect to C: resolve failed=.
 
 *** Key Source Files
     - ../reprobuild/libs/repro_core/src/repro_core/cargo_lock.nim
-    - ../reprobuild/libs/repro_standard_provider/src/repro_standard_provider/conventions/cargo_vendor_action.nim
+    - ../reprobuild/libs/repro_project_dsl/src/repro_project_dsl/cargo_vendor.nim
     - ../reprobuild/libs/repro_standard_provider/src/repro_standard_provider/conventions/from_source_cargo.nim
+    - ../reprobuild/libs/repro_standard_provider/src/repro_standard_provider/conventions/from_source_go.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/constructors/cargo_package.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/constructors/go_package.nim
     - ../reprobuild-packages/tools/cargo_vendor_manifest.nim
+    - ../reprobuild-packages/tests/test_tier_realizations_agree.nim
+    - ../reprobuild-scoop-packages/repro.nim
 
 *** Outstanding Tasks
-    - [ ] A =cargo_package= constructor beside =autotools_package= /
-          =cmake_package= / =meson_package=, so a recipe's =build:= block
-          can express =cargo build --release --locked --offline= plus the
-          stage-copy without hand-written =shell()=.
-    - [ ] The first recipe through the shape end to end, which is what turns
-          the pending =e2e_cargo_built_tool_tier_from_source= green.
+    - [ ] =e2e_cargo_built_tool_tier_from_source= has no harness. All eight
+          builds were run by hand in an activated dev environment, which is
+          evidence but not a gate: nothing re-runs them, so a =ring= bump
+          that reintroduced the nasm requirement, or a GCC that moved the C
+          dialect again, would be found by whoever next tried to build
+          rather than by CI. What it needs is a worker that can deny
+          network access after the fetch step, which is also what
+          M8's clean-machine rehearsal needs — the two should share it.
 
 ** M3: Node, yarn PnP, WebUI, and Electron
    :PROPERTIES:
