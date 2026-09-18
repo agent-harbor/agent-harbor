@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed with normal signed publication of the accepted publisher-lock repair and required CI/protected dev landing. Independent native review, five compiled mutation checks, all 121 restored Extras tests, final normal hooks and personal source acceptance are complete. Preserve original PR546/signed da363 history and platform50a2. Actual macOS qualification is mandatory before closing the observed lock-open ENOENT; Windows tests cannot establish that verdict. Other required CI failures and the inherited Unix-only enroll-share coverage gap remain separate. No new milestone; persisted grants, atomic installation and runtime integration remain open.
+  :next_steps: Proceed with normal signed publication of the accepted Attic contract correction and required CI/protected dev landing through PR554. Independent complete contract/mutation review, final frozen applicable hooks and personal acceptance are complete. Published publisher-lock repair e258201 passes all 124 macOS Extras tests, including the Unix security regressions; the separate broader library step has 20 failures and remains blocking. Preserve original PR546/signed da363 history and platform50a2. Other required CI failures and the inherited Unix-only enroll-share coverage gap remain separate. No new milestone; persisted grants, atomic installation and runtime integration remain open.
   :last_updated: 2026-09-18
   :current_milestone: EX18e
-  :executive_summary: EX18e is implemented, not yet landed in product dev. Signed aggregate2ce1ae8 preserves the exact reviewed da363 tree on dev706; original signed history remains intact because PR546 is mergeable but not automatically rebaseable under the unchanged rebase-only policy. Fresh macOS CI reproduced the publisher-lock open failure. The bounded existing-open/exclusive-create repair is independently accepted: five compiled mutants are killed, all 121 restored native Extras tests pass, and final unchanged normal hooks pass including strict workspace Clippy. Normal signed publication, actual macOS confirmation and protected landing remain pending.
+  :executive_summary: EX18e is implemented, not yet landed in product dev. The signed linear branch and reviewed publisher-lock repair e258201 are published in rebaseable PR554 under unchanged protections; macOS Extras passed 124/124 with zero skips, while the broader library step failed 20 tests. Original PR546 is closed with obsolete auto-merge disabled; its signed da363 history remains preserved. The bounded Attic lint-blocker correction is independently accepted after the complete real contract, meaningful runtime mutations and final applicable hooks pass, preserving upstream three-attempt uploads, 5/10-second backoff and strict authenticated narinfo handling. Signed publication, remaining CI repairs and protected landing remain pending.
   :END:
 
 * Introduction
@@ -77,6 +77,10 @@
     - [x] Preserve same-capability code updates while detecting every security-request change.
 
 *** Verification
+    - test_name: just test-attic-workflow-contract
+      file: tests/attic_workflow_contract.py
+      description: Normal Just in the pinned contract-specific Nix shell executes 64 helper cases, 205 source mutations, 22 existing runtime mutations, 15 retry mutations and two CI-wrapper controls; production upload behavior and narinfo restrictions remain unchanged.
+      status: passing
     - test_name: publisher_lock_open_modes_split_competing_creation_without_truncation
       file: crates/ah-extras/src/publisher_lock_tests.rs
       description: Actual competing creation preserves bytes and one held lock; a removed winner stays missing instead of being recreated. Native runtime mutation controls qualify these open modes, not Darwin resolution.
@@ -113,6 +117,82 @@
       status: passing
 
 *** Implementation Details
+    Bounded Attic contract integration (2026-09-18): actual required lint job
+    =105440757604= failed the contract after upstream =cdce8713cf= added three
+    upload attempts with 5/10-second backoff. The production helper remains
+    unchanged. Its old single-attempt source oracle and blanket sleep ban are
+    replaced by an exact bounded-upload oracle; sleeps outside that block,
+    narinfo retries, indexing waits and authenticated redirects remain forbidden.
+    Real helper subprocesses exercise each success attempt, exact final failure
+    status, all output paths, one build/login, delay ordering, token confinement
+    and metadata publication only after upload and narinfo success. Finite
+    executable mutants use the same assertions, with persistent unique output
+    and ordered-event logs for every helper invocation.
+
+    Native normal Just stopped before Python with shell quoting (157-byte
+    =ex18e-attic-contract-red-native-20260918.log=); plain WSL Just could not
+    resolve the Windows-format Git worktree pointer (767-byte
+    =ex18e-attic-contract-red-nix-20260918.log=). A direct WSL executable lookup
+    also failed before tests (105 bytes). None is regression-red evidence.
+    Normal Just then ran in a genuine contract-specific Nix shell pinned to
+    the root input's =nixpkgs-unstable= revision =549bd84d6279f9852cae6225e372cc67fb91a4c1=,
+    with compiler/pkg-config/fontconfig/freetype satisfying unchanged entrypoint
+    checks; no shell marker was fabricated and no full project devshell pass is
+    claimed. It reproduced the exact stale block assertion (1342-byte outer
+    =ex18e-attic-contract-red-configured-nix-20260918.log=, 1255-byte inner log).
+    The first corrected run passed 50 callers, 205 source mutations, 22 existing
+    executable mutations, 15 retry mutations, 62 helper cases and two CI-wrapper
+    controls (65-byte =ex18e-attic-contract-green-first-20260918.log=, 21072-byte
+    inner log). The frozen final run also covers HTTP/transport failure after
+    recovered upload: 64 helper cases, the same 205/22/15 mutation controls and
+    two CI-wrapper controls pass (65-byte =ex18e-attic-contract-final-20260918.log=;
+    =attic-workflow-contract.GKAkV6.log=, 21440 bytes). Parent review then corrected
+    the sleep fake to record successful numeric delays, leaving 5/10/no-extra
+    policy enforcement exclusively to the real event-trace oracle. The final
+    corrected source passes the same 64/205/22/15/two controls (65-byte
+    =ex18e-attic-contract-final-recorded-delays-20260918.log=;
+    =attic-workflow-contract.sQ0fuC.log=, 24681 bytes). The fourth-attempt mutant
+    genuinely executes a fourth upload after a recorded 20-second delay;
+    wrong/extra delays fail trace assertions, not fake sleep policy rejection.
+    Native two-path hooks passed without rewrites (3079-byte
+    =ex18e-attic-contract-normal-hooks-20260918.log=), but started before that
+    correction during Repro setup and precede this final ledger update; they
+    are not relabeled a frozen-tree final gate. Independent review and final
+    frozen hooks remain required. No broad Rust qualification, workflow
+    relaxation, source-pin change or new campaign milestone is involved.
+
+    Independent review reran the unchanged complete contract through the same
+    pinned Nix shell and normal Just: all 64 helper cases, 205 source mutations,
+    22 existing executable mutations, 15 retry mutations and two CI-wrapper
+    controls pass (65-byte =ex18e-attic-contract-review-full-20260918.log=;
+    =attic-workflow-contract.CswjKI.log=, 24681 bytes). All 15 generated retry
+    scripts also pass real =bash -n=; this syntax audit is not counted as a
+    runtime kill. Fresh per-invocation logs confirm the fourth actual upload,
+    successful wrong-delay boundaries and semantic trace/status failures
+    (1365-byte =ex18e-attic-contract-review-syntax-20260918.log=). Test and
+    production helper bytes exactly match the author handoff; no assertions
+    were changed or ignored. Final frozen native two-path hooks pass without
+    rewrites (2378-byte =ex18e-attic-contract-review-final-hooks-20260918.log=),
+    including applicable formatting, SPDX and actual milestone validation.
+    Rust and other unmatched hooks correctly report no-file skips; this is
+    not a new broad Rust qualification. Parent personally accepted the scoped
+    source, runtime-mutation evidence and ledger before the signed commit.
+    Only this evidence/status paragraph was finalized after the explicit
+    gate; the normal commit hooks validate the final staged ledger again.
+
+    Fresh Darwin evidence from the GitHub job API and complete retained log:
+    run =35300785291=, job
+    =105462789830=, head =e258201c11d1d28fcf661bb99a33e0cbc1d3b70d=,
+    runner =m3-agent-harbor-001=: the complete Extras package step succeeded
+    from =2026-09-18T02:51:16Z= to =2026-09-18T02:52:39Z=, with 124/124 tests,
+    zero skips (38.160 seconds), including the original publisher concurrency
+    regression and both new Unix symlink/FIFO security tests. The complete
+    1223294-byte =ex18e-published-e258-macos-rust-105462789830-20260918.log=
+    also records the separate broader library step: 13228 run, 13208 passed,
+    20 failed, 60 configured skips (576.642 seconds). This qualifies the
+    repaired publisher lock on actual macOS, not the whole Rust job or
+    protected PR. Remaining failures require separate bounded fixes.
+
     Bounded macOS landing repair (2026-09-18): required CI run =35293360721=,
     job =105440783282= ran 117 Extras tests: 116 passed, one failed, zero
     skipped. The unchanged cross-generation publisher test again reported
