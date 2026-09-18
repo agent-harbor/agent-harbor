@@ -1581,3 +1581,17 @@ cases in the milestones all execute here.
 - [VM-Orchestration/VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md)
   — the `VmSessionLauncher` hook the `CloudVmSessionLauncher` plugs into.
 - Plan: [Durable-Execution-State-and-HA.milestones.org](../milestones/Durable-Execution-State-and-HA.milestones.org).
+
+## Implementation
+
+- [`crates/ah-local-db`](../crates/ah-local-db): SQLite-based write-ahead durability, transactions, and session state ledgers
+- [`crates/ah-local-db/src/crash_recovery.rs`](../crates/ah-local-db/src/crash_recovery.rs): Crash recovery routines and uncommitted state reconciliation
+- [`crates/ah-local-db/src/session_fence.rs`](../crates/ah-local-db/src/session_fence.rs): Multi-process concurrency fencing and split-brain prevention
+- [`crates/ah-core`](../crates/ah-core): Task manager state persistence traits and error handling
+
+## Key Integration Tests
+
+- [`crates/ah-local-db/tests/durable_execution_m11.rs`](../crates/ah-local-db/tests/durable_execution_m11.rs): Durable execution across process crashes and sudden termination
+- [`crates/ah-local-db/tests/session_fence_multiprocess_m11.rs`](../crates/ah-local-db/tests/session_fence_multiprocess_m11.rs): Multi-process concurrency fencing and split-brain prevention
+- [`crates/ah-local-db/tests/durable_execution_m9.rs`](../crates/ah-local-db/tests/durable_execution_m9.rs): State transition durability and journal recovery verification
+

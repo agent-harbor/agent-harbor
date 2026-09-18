@@ -325,3 +325,16 @@ is CI-verified `0 DT_NEEDED`. macOS behaviour is documented, not regressed.
 - MCR (prior art): `~/m/dev/codetracer-specs/Recording-Backends/Multi-Core-Recorder/`
   (`MCR-Multi-Mechanism-Hooking.milestones.org` §MR-M8; `MCR-Interception-Levels.md`;
   macOS: `MCR-macOS-Replay-Symmetry-Options.md`, `MCR-macOS-Stage0-Inject.md`).
+
+## Implementation
+
+- [`crates/ah-static-inject`](../crates/ah-static-inject): Ptrace supervisor, body-patching engine, and seccomp backstop for static binaries
+- [`crates/ah-command-trace-shim-static`](../crates/ah-command-trace-shim-static): Static binary interception shim and execve detouring
+- [`crates/ah-command-trace-server`](../crates/ah-command-trace-server): Interception server receiving routed tool commands
+
+## Key Integration Tests
+
+- [`crates/ah-static-inject/tests/inject_static_target.rs`](../crates/ah-static-inject/tests/inject_static_target.rs): Ptrace injection and execution monitoring on statically linked binaries
+- [`crates/ah-static-inject/tests/hybrid_notifier_fu1_aarch64.rs`](../crates/ah-static-inject/tests/hybrid_notifier_fu1_aarch64.rs): Hybrid notification and body patch verification on aarch64 architectures
+- [`crates/ah-static-inject/tests/hybrid_backstop_aarch64.rs`](../crates/ah-static-inject/tests/hybrid_backstop_aarch64.rs): Seccomp backstop triggering when patched execve path fails
+

@@ -1932,3 +1932,15 @@ This automatically creates the nested JSON structure:
 - **Extensible**: Easy to add configuration support to new subcommands
 - **Testable**: Subcommand overrides can be tested in isolation
 - **Future-Proof**: Works with any subcommand structure via the trait pattern
+
+## Implementation
+
+- [`crates/config-core`](../crates/config-core): Layered configuration parser, precedence resolution, and DB layer merging
+- [`crates/ah-config-types`](../crates/ah-config-types): Configuration schema types, serialization, and validation models
+- [`crates/ah-credentials`](../crates/ah-credentials): Credential configuration precedence and secret resolution
+
+## Key Integration Tests
+
+- [`crates/config-core/tests/cfg1_db_layers.rs`](../crates/config-core/tests/cfg1_db_layers.rs): Layered configuration precedence (system, user, repo, CLI flags) verification
+- [`crates/ah-credentials/tests/config_precedence_integration.rs`](../crates/ah-credentials/tests/config_precedence_integration.rs): Precedence resolution between credential stores and environment variables
+

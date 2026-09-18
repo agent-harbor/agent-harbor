@@ -743,3 +743,17 @@ stream, approval queue, and audit run under test, and `assert.roster` /
   — the external-origin viewer patterns reused for anonymous read-only views.
 - [`AgentHarborFS/Cross-Machine-Branch-Sharing.md`](AgentHarborFS/Cross-Machine-Branch-Sharing.md)
   — the distinct branch/snapshot share the top-bar menu also surfaces.
+
+## Implementation
+
+- [`crates/ah-recorder`](../crates/ah-recorder): PTY event recording, follower fan-out, and permalink generation
+- [`crates/ah-rest-server`](../crates/ah-rest-server): Session sharing REST endpoints, access tokens, and interactive attendee roster
+- [`crates/ah-tui`](../crates/ah-tui): TUI spectator view, follower attachment, and collaboration UI
+
+## Key Integration Tests
+
+- [`crates/ah-rest-server/tests/session_join_client_stage1.rs`](../crates/ah-rest-server/tests/session_join_client_stage1.rs): Session join handshake, authentication, and stream attachment
+- [`crates/ah-rest-server/tests/session_sharing_cli_tui_m12.rs`](../crates/ah-rest-server/tests/session_sharing_cli_tui_m12.rs): CLI and TUI integration for session sharing links and roster management
+- [`crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs`](../crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs): Recording delegation across shared follower streams
+- [`crates/ah-recorder/tests/serve_follower_duplex.rs`](../crates/ah-recorder/tests/serve_follower_duplex.rs): Duplex follower communication and keystroke replication verification
+

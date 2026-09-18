@@ -384,3 +384,16 @@ function establish_paths(fleet):
 ```
 
 This algorithm is normative for initial leader↔follower connectivity in fleets and is referenced by Multi‑OS Testing and CLI orchestration.
+
+## Implementation
+
+- [`crates/ah-fleet-orchestrator`](../crates/ah-fleet-orchestrator): Multi-OS fleet leader and follower coordination, state sync, and health monitoring
+- [`crates/ah-connectivity`](../crates/ah-connectivity): QUIC control channel and SSH-over-CONNECT transport abstractions
+- [`crates/ah-harness-containers`](../crates/ah-harness-containers): Multi-platform container test harness environments
+
+## Key Integration Tests
+
+- [`crates/ah-fleet-orchestrator/tests/leader_followers_multi_os.rs`](../crates/ah-fleet-orchestrator/tests/leader_followers_multi_os.rs): Cross-platform leader-to-follower state distribution and synchronization
+- [`crates/ah-fleet-orchestrator/tests/test_runner_tests.rs`](../crates/ah-fleet-orchestrator/tests/test_runner_tests.rs): Multi-OS automated test execution across heterogeneous runner fleets
+- [`crates/ah-fleet-orchestrator/tests/mock_tests.rs`](../crates/ah-fleet-orchestrator/tests/mock_tests.rs): Network fault injection and fleet split tolerance tests
+

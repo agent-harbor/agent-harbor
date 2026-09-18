@@ -1937,3 +1937,18 @@ Usage: `ssh ubuntu@w-123`.
 - **Async runtime:** `tokio`
 
 That’s the blueprint. Next step: pick the framing (tarpc vs protobuf), then stub the QUIC control loop and a CONNECT handler, and wire a trivial `LaunchSession` RPC.
+
+## Implementation
+
+- [`crates/ah-rest-server/src/handlers/executor_enrollment.rs`](../crates/ah-rest-server/src/handlers/executor_enrollment.rs): Server-side enrollment handler and token verification
+- [`crates/ah-cli/src/server/enrollment_agent.rs`](../crates/ah-cli/src/server/enrollment_agent.rs): Executor enrollment agent CLI command and lifecycle
+- [`crates/ah-enroll-config`](../crates/ah-enroll-config): Enrollment configuration profile structures and credentials store
+- [`crates/ah-fleet-orchestrator`](../crates/ah-fleet-orchestrator): Fleet orchestrator managing enrolled executor instances
+
+## Key Integration Tests
+
+- [`crates/ah-rest-server/tests/executor_enrollment.rs`](../crates/ah-rest-server/tests/executor_enrollment.rs): End-to-end executor enrollment, token handshake, and registration
+- [`crates/ah-cli/tests/enrollment_daemon_control_socket.rs`](../crates/ah-cli/tests/enrollment_daemon_control_socket.rs): Enrollment agent control socket interactions and state propagation
+- [`crates/ah-cli/tests/enrollment_daemon_perms.rs`](../crates/ah-cli/tests/enrollment_daemon_perms.rs): Permission validation and access boundaries for enrolled workers
+- [`crates/ah-cli/tests/enrollment_daemon_reconnect.rs`](../crates/ah-cli/tests/enrollment_daemon_reconnect.rs): Reconnection resilience and backoff during transient network drops
+

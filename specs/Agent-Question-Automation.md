@@ -721,3 +721,16 @@ answer (human path and Manager path with the M8 golden). See
 - [`ah-agent-record.md`](ah-agent-record.md) — the recorder `inject_message` PTY channel used for TUI-driven answers.
 - [`AHR-Event-Fusion.md`](AHR-Event-Fusion.md) — per-agent transport policy the answer transport mirrors.
 - [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md) — the testing principles and harness map.
+
+## Implementation
+
+- [`crates/ah-manager-agent`](../crates/ah-manager-agent): Manager agent answering policy engine and automated resolution heuristics
+- [`crates/ah-workflows`](../crates/ah-workflows): Workflow execution graphs and automated plan resolver
+- [`crates/ah-core`](../crates/ah-core): Core prompt, question capture, and message routing primitives
+
+## Key Integration Tests
+
+- [`crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs`](../crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs): Automated question answering policy boundaries and user fallback
+- [`crates/ah-manager-agent/tests/authoritative_requirements.rs`](../crates/ah-manager-agent/tests/authoritative_requirements.rs): Extraction and validation of authoritative requirements during question resolution
+- [`crates/ah-manager-agent/tests/research_recommendations.rs`](../crates/ah-manager-agent/tests/research_recommendations.rs): Verification of recommendation logic for ambiguous developer questions
+

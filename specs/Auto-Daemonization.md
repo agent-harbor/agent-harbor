@@ -1206,3 +1206,19 @@ inherits. The new spec inherits and extends those tests:
   §_Animated Tray Icon_ and §_Data source_.
 - Today's ACP daemon contract: [ACP.md](ACP.md)
   §_Logging & Clean Shutdown_ and §_TaskManager Event Pipeline_.
+
+## Implementation
+
+- [`crates/ah-daemon`](../crates/ah-daemon): Core daemon process, PID file lifecycle, control socket, and idle shutdown
+- [`crates/ah-daemon/src/spawn.rs`](../crates/ah-daemon/src/spawn.rs): Daemon spawn implementation, detachment, and readiness signaling
+- [`crates/ah-daemon/src/client.rs`](../crates/ah-daemon/src/client.rs): Client discovery routines, socket probing, and auto-spawn triggers
+- [`crates/ah-rest-server`](../crates/ah-rest-server): Per-user REST/SSE daemon server implementation
+- [`crates/ah-local-db`](../crates/ah-local-db): Persistent SQLite storage for daemon state and session records
+
+## Key Integration Tests
+
+- [`crates/ah-cli/tests/daemon_lifecycle.rs`](../crates/ah-cli/tests/daemon_lifecycle.rs): Full daemon spawn, PID file management, and shutdown cycle
+- [`crates/ah-cli/tests/daemon_discovery.rs`](../crates/ah-cli/tests/daemon_discovery.rs): Automatic daemon spawning upon stale or missing socket discovery
+- [`crates/ah-daemon/tests/readiness_handshake.rs`](../crates/ah-daemon/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
+- [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
+

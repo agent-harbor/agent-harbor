@@ -344,3 +344,16 @@ Sources: [LLM Guard Deanonymize](https://protectai.github.io/llm-guard/output_sc
 - [Credentials-Management](Credentials-Management.md) — the orthogonal credential
   brokering / runtime switching the proxy already performs.
 - `crates/llm-api-proxy/src/mitm.rs` — MITM that would host the transform stage.
+
+## Implementation
+
+- [`crates/llm-api-proxy`](../crates/llm-api-proxy): Reversible secret tokenization proxy and streaming traffic scanner
+- [`crates/ah-credentials`](../crates/ah-credentials): Local secret discovery, pattern detection, and credential isolation
+- [`crates/ah-vault`](../crates/ah-vault): Encrypted credential and token persistence store
+
+## Key Integration Tests
+
+- [`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`](../crates/llm-api-proxy/tests/capability_registry_fixtures.rs): Outbound secret masking, tokenization, and reverse mapping fidelity
+- [`crates/llm-api-proxy/tests/agent_request_fixtures.rs`](../crates/llm-api-proxy/tests/agent_request_fixtures.rs): Agent request streaming fixture tests with secret tokenization
+- [`crates/ah-credentials/tests/storage_integration.rs`](../crates/ah-credentials/tests/storage_integration.rs): Integration tests for credential isolation and persistence
+

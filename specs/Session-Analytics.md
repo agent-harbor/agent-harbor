@@ -394,3 +394,15 @@ lifecycle events, `manager_reply`, and session-leadership migration.
   [`TUI-PRD.md`](TUI-PRD.md), [`WebUI-PRD.md`](WebUI-PRD.md) — indicators, snapshot modal,
   and Analytics screen UX.
 - [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md) — commercial metrics.
+
+## Implementation
+
+- [`crates/ah-analytics`](../crates/ah-analytics): Session analytics engine, metric computation, and aggregation routines
+- [`crates/ah-recorder`](../crates/ah-recorder): AHR binary recording capture, event stream indexing, and span tracking
+- [`crates/ah-rest-server/src/ahr_events.rs`](../crates/ah-rest-server/src/ahr_events.rs): REST event publishing and SSE streaming for analytics dashboards
+
+## Key Integration Tests
+
+- [`crates/ah-analytics/tests/prevented_halts.rs`](../crates/ah-analytics/tests/prevented_halts.rs): Verification of prevented-halts metric calculation and telemetry emissions
+- [`crates/ah-analytics/tests/verification.rs`](../crates/ah-analytics/tests/verification.rs): Statistical accuracy and aggregation validation across recorded sessions
+
