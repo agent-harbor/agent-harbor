@@ -212,6 +212,7 @@ members = [
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
   "crates/ah-semantic-index",
+  "crates/ah-session-supervision",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
   "crates/ah-ssh-bridge",
