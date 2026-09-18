@@ -1,6 +1,6 @@
 <!-- Copyright 2026 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil -->
+<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword -->
 
 # macOS managed executor image (M0.d)
 
@@ -143,16 +143,56 @@ convenience path.
 
 ### Grant status, service by service
 
-| Service                    | Row installed | Exercised end to end | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------------------- | ------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kTCCServiceAccessibility` | yes           | **yes**              | `ah desktop doctor --json` inside the image reports `accessibility-permission: supported / granted`, and the four AX-gated features with it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `kTCCServiceScreenCapture` | yes           | no                   | Nothing in the image can exercise it yet. `screencapture(1)` exits **1** with `could not create image from display` **regardless of the grant** — measured four ways: as the system daemon (root, and as `agent-harbor`), as `admin`, and inside the console user's Aqua session via `launchctl asuser 501`. `gui/501` _exists_ and it still fails, so the blocker is that a `--no-graphics` guest has **no display at all**, not merely that `agent-harbor` lacks an Aqua session. The error is display acquisition, not permission — identical with and without the grant. An Aqua session (M0.c Stage B) is necessary but may not be sufficient; a virtual display looks to be required too. |
-| `kTCCServicePostEvent`     | yes           | no                   | Needed for cross-session `CGEvent` synthesis. `doctor` does not probe it, and there is no second session to post into until Stage B.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `kTCCServiceListenEvent`   | yes           | no                   | Needed for event taps. Same situation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Service                    | Row installed | Exercised end to end | Notes                                                                                                                                                                                                                                                                                                                                    |
+| -------------------------- | ------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kTCCServiceAccessibility` | yes           | **yes**              | `ah desktop doctor --json` inside the image reports `accessibility-permission: supported / granted`, and the four AX-gated features with it.                                                                                                                                                                                             |
+| `kTCCServiceScreenCapture` | yes           | **yes**              | Exercised by M0.c Stage B: a binary signed with this image's identity, run as a LaunchAgent inside the executor account's Aqua session, captures a real 1024×768 PNG — in a `--no-graphics` guest. The earlier "no display at all" reading was wrong; see [Screen capture](#screen-capture-and-why-the-earlier-reading-was-wrong) below. |
+| `kTCCServicePostEvent`     | yes           | no                   | Needed for cross-session `CGEvent` synthesis. `doctor` does not probe it, and there is no second session to post into until Stage B.                                                                                                                                                                                                     |
+| `kTCCServiceListenEvent`   | yes           | no                   | Needed for event taps. Same situation.                                                                                                                                                                                                                                                                                                   |
 
 "Row installed" is a real property and the test checks it (present, `auth_value = 2`,
 non-NULL `csreq`). It is not the same as "proven to work", and this table keeps
 the two apart on purpose.
+
+### Screen capture, and why the earlier reading was wrong
+
+This image originally recorded that a `--no-graphics` guest has **no display at
+all**, and that a virtual display would therefore be needed before capture could
+work. That conclusion was wrong, and it is worth writing down why, because the
+evidence that produced it looked convincing.
+
+`screencapture(1)` prints
+
+```text
+could not create image from display
+```
+
+for **every** failure to obtain a frame — including a plain TCC refusal. It is a
+generic message, not a diagnosis, so it could never have distinguished "there is
+no display" from "you may not look at it". Since macOS 15 the CLI sits on
+ScreenCaptureKit, which _does_ tell the two apart: a refusal arrives as
+`SCStreamErrorDomain` code **-3801**, "The user declined TCCs for application,
+window, display capture".
+
+Measured on the pinned base:
+
+- **The display exists.** `CGGetActiveDisplayList` reports exactly one display,
+  id 1, 1024×768, in a `--no-graphics` guest — and ScreenCaptureKit enumerates it
+  as an `SCDisplay`. Booting the same guest with `tart run --vnc-experimental`,
+  or with a real window, changes nothing about either number.
+- **The grant alone is not enough.** Giving `/usr/sbin/screencapture` its own
+  allow row and running it from its own LaunchDaemon still fails identically.
+- **The session is the discriminator.** The same signed binary, carrying the same
+  grant, run as a LaunchAgent inside an Aqua session, captures a real PNG. Run as
+  a system LaunchDaemon it does not fail — ScreenCaptureKit simply _never calls
+  back_, which is why the CLI's timeout looked like a display problem.
+
+So capture needs two things at once: attribution to an identity holding
+`kTCCServiceScreenCapture`, **and** an Aqua session. An Aqua session is
+sufficient; a hypervisor-attached display is not required.
+
+`just computer-use-macos-stage-b-session-viability` asserts both directions,
+including the no-session control, so this cannot quietly regress.
 
 ### Durability
 
@@ -226,11 +266,31 @@ the one-argument `SLSCreateLoginSession`, which hardcodes that bit, must never
 be used. The verification test asserts that neither it nor any console-switch
 entry point appears in the provisioner.
 
-**Provisioning does not create a session.** Turning the off-console session into
-a full interactive `agent-harbor` Aqua login — `gui/<uid>`, a heartbeat
-LaunchAgent, Appium/NSAccessibility reachability, capture, RustDesk attach — is
-M0.c Stage B, and this image is the substrate that work runs on, not a
-deliverable that work is part of.
+**Provisioning does not create a session.** This image is the substrate M0.c
+Stage B runs on, not a deliverable that work is part of.
+
+### What Stage B found about this session
+
+The session the selected method creates is a **loginwindow** session: uid 0,
+off-console, with its own `loginwindow` and `UserEventAgent (LoginWindow)`
+process, and **no `gui/<uid>` domain for anybody**. Creating it does not log the
+executor account in, and nothing in the SkyLight surface does it either — the
+`data` argument's encoding is still unknown, boot auto-login is consumed by the
+console session and is not re-applied to a newly created one, and
+`CGSession -switchToUserID` (the old Fast User Switching CLI) **no longer ships
+on macOS 26.5** — `/System/Library/CoreServices/Menu Extras/User.menu` is gone.
+
+So the off-console create gives a session, but not a _usable_ one. Everything
+Stage B's matrix needs — `gui/<uid>`, LaunchAgents, accessibility, capture — was
+measured instead against an Aqua session obtained the one way that works
+headlessly: **the executor account as the console auto-login user**
+(`/Library/Preferences/com.apple.loginwindow autoLoginUser` plus
+`/etc/kcpassword`). Folding that into the provisioner is the open follow-up; the
+Stage B test currently configures it itself.
+
+The off-console session does persist correctly: it survives the creating process
+exiting and the SSH connection closing, and `SLSReleaseSession` still reaps it
+asynchronously afterwards.
 
 ## Verified on
 

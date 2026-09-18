@@ -262,12 +262,36 @@
       loginwindow — so off-console creation is a precondition for teardown, not just for host
       safety. Both questions answered *yes*; approach (a) is selected. See Implementation
       Details.
-    - [ ] Stage B (full session viability): for each approach that passes stage A or creates
+    - [-] Stage B (full session viability): for each approach that passes stage A or creates
       a session through remoting, verify that (1) launchctl print gui/<uid> succeeds for
       agent-harbor, (2) a per-user LaunchAgent auto-starts and publishes a heartbeat, (3) a
       fixture app launched in that session is reachable through Appium/NSAccessibility, (4)
       screen capture works, (5) RustDesk can attach, (6) the session persists after the
-      creating connection disconnects.
+      creating connection disconnects. *Measured on the M0.d managed image (macOS 26.5/25F71
+      arm64 tart guest) — four of six pass, one is half-measurable, one is blocked.* Results:
+      *(1) PASS* — =gui/502= is *absent* before any GUI login (=Could not find domain for user
+      gui: 502=, captured with the guest deliberately put back into that state) and *present*
+      afterwards (429 services, =type = login=). *(2) PASS* — a per-user LaunchAgent with
+      =RunAtLoad= starts by itself at login and publishes a heartbeat carrying =uid=502= and
+      the Aqua session's own audit id =asid=100002=, so the log proves *where* it started.
+      *(3) HALF* — NSAccessibility *passes*: =AXIsProcessTrusted()=1= and a 41-node
+      AXUIElement tree of the AppKit fixture read from inside the session, carrying every name
+      the golden contract lists (Username, Password, Login, Disabled Action, Status: Ready).
+      *Appium's Mac2 driver could not be run at all*: it drives WebDriverAgentMac, an XCTest
+      target needing a full Xcode, and the pinned base image ships Command Line Tools only
+      (=xcode-select -p= = =/Library/Developer/CommandLineTools=, no =/Applications/Xcode*.app=,
+      and 15 GiB free in a 46 GiB guest). *(4) PASS* — a real 1024x768 PNG, captured *in a
+      =--no-graphics= guest*; this also *overturns M0.d's "no display at all" conclusion* (see
+      Implementation Details). *(5) BLOCKED, not failed* — RustDesk is not packaged for
+      Darwin: =pkgs.rustdesk= sits inside =optionals isLinux= in
+      =nix/package-sets/computer-use.nix=, the Darwin =computerUseRuntimes= set evaluates to no
+      rustdesk entry at all, and the guest has neither a binary nor an app bundle. *(6) PASS* —
+      both session kinds survive: the off-console created session outlives the creating process
+      *and* 90 s with zero SSH connections, and the Aqua session's heartbeat keeps advancing
+      across the same disconnect. *The one that is not a clean pass is the premise*: the
+      session M0.c's method creates is a uid-0 *loginwindow* session with no =gui/<uid>= for
+      anyone, so items (1)-(4) and (6) were measured against an Aqua session obtained by
+      console auto-login instead. See Implementation Details.
     - [X] Approaches to evaluate in order of preference — *primary selected: (a)*:
       (a) *SELECTED.* Private SkyLight API — specifically
       =SLSCreateLoginSessionWithDataAndVisibility(data, len, visibility, &sid, reserved=0)=
@@ -299,6 +323,11 @@
     - test_name: e2e_macos_private_api_session_creation_roundtrip
       description: Integration test (Stage A, part 2). On a managed, disposable macOS test image only — never on a workstation with an interactive user — resolve =SLSCreateLoginSession= (and =CGSCreateLoginSession= / =CGSCreateLoginSessionWithDataAndVisibility= as fallbacks), call =SLSCopySessionList= before and after the create call, and assert that a new session ID is returned and the session count increases. Then call =SLSReleaseSession= and assert the session count returns to its baseline. Record which symbol names produce a successful session object on which macOS versions, and whether the resulting session is reported with =kCGSSessionOnConsoleKey= false and its own =kCGSSessionAuditIDKey=.
       status: pending — automated CI job still to come (needs the M0.d managed image and the guarded =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= helper wired to it). Manual runs of that helper on a disposable macOS 26.5/25F71 arm64 VM have now answered both of M0.c's open questions. With =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)= (=visibility=0=) the create returns 0, grows =SLSCopySessionList= 1→2 with a new session ID carrying its own =kCGSSessionAuditIDKey= (=100073=), and the new session is reported =kCGSSessionOnConsoleKey= *false* with the pre-existing user session keeping the console — the off-console outcome the test asks for. =SLSReleaseSession(sid)= then returns the list to baseline, but *asynchronously* (~5–10 s later, verified with the creating process still alive; an unreleased off-console session instead persisted >40 s and survived process exit, isolating the release as the cause). The earlier "split" result came from =visibility=1= (the =SLSCreateLoginSession= default, bit 0 = =foreground=), which takes the console and cannot be released. The eventual CI assertion should therefore create with =visibility=0= and poll for the post-release shrink rather than reading it synchronously. See Implementation Details.
+
+    - test_name: just computer-use-macos-stage-b-session-viability
+      description: Integration test (Stage B) (=tests/computer-use/e2e_macos_stage_b_session_viability.sh=). Two halves. The *instrument* half runs everywhere, including Linux CI: the Stage B probes and the AppKit fixture exist, the mutating session helper still demands *both* guards (=AH_SKYLIGHT_VM_ONLY_I_UNDERSTAND=1= and =--i-am-on-a-disposable-vm=) and is still wired to no host =just= target even though Stage B gave it =--hold= and =--no-release=, and =rustdesk= is still confined to =optionals isLinux= — so the day it becomes available on Darwin this check fails and matrix item 5 gets re-measured rather than staying "blocked" by inertia. The *live* half runs against a provisioned image (=AH_MACOS_EXECUTOR_VM=) and measures the matrix: it *forces* the before-state by putting console auto-login back on the admin account and rebooting, asserts =gui/<uid>= is absent, runs M0.c's off-console create and asserts the session it yields is a uid-0 loginwindow session with *no* =gui/<uid>= for anybody, then makes the executor account the console auto-login user, reboots, and asserts =gui/<uid>= appears, a =RunAtLoad= LaunchAgent started by itself, its heartbeat carries the session's own audit id, the fixture app runs there, its AXUIElement tree is readable and contains every name the golden contract lists, and a signed-with-the-image's-identity capture writes a real PNG over 10 kB. It carries its own anti-vacuity control, and that control is the whole point: the *same signed binary* with the *same grant*, run as a system LaunchDaemon so it has no Aqua session, must fail to capture — if it ever succeeds, the session is not what makes capture work and the result means nothing. Finally it drops every SSH connection for 60 s and requires both that =gui/<uid>= survives and that the heartbeat advanced while nothing was attached. Refuses other fleets' VM-name prefixes, because the live half reboots the guest and rewrites its login configuration. Skips the live half with a stated reason off macOS or without a provisioned image.
+      status: passing
+      file: Justfile
 
     - test_name: e2e_macos_session_creation_approach_evaluation
       description: Integration test (Stage B). On a managed macOS test image, evaluate each candidate session-creation approach that passes Stage A or creates a session through remoting. For each approach: create the agent-harbor account, verify gui/<uid> is absent before any GUI login, attempt to create an interactive Aqua session, assert whether gui/<uid> appears and a per-user LaunchAgent starts and publishes a heartbeat, launch a fixture app, verify it is reachable through Appium/NSAccessibility, verify screen capture and RustDesk attachment work, then disconnect the creating connection and verify session persistence. Approaches to evaluate in order: (a) private SkyLight API, (b) Apple Remote Management virtual-display login, (c) macOS Screen Sharing localhost virtual-display, (d) manual Fast User Switching as baseline reference. Record pass/fail and session-persistence behavior for each.
@@ -541,8 +570,107 @@
     case (a) fails Stage B on some supported version, but none of them needs to
     be exercised to select the primary.
 
+    *Stage B, and the correction it forced.* Run on the M0.d managed image
+    (macOS 26.5/25F71 arm64, SIP disabled, =agent-harbor= uid 502, =admin= uid
+    501) — never on a workstation.
+
+    *The open question was "is an Aqua session sufficient, or is a display also
+    required?" The answer is that an Aqua session is sufficient, and the display
+    was never missing.* M0.d had measured =screencapture(1)= failing with =could
+    not create image from display= even for the console-holding admin and read
+    that as "a =--no-graphics= guest has no display at all". Three measurements
+    overturn it:
+
+    - *The display exists in every graphics mode.* =CGGetActiveDisplayList=
+      reports =activeCount=1=, display id 1, 1024x768, in a =--no-graphics=
+      guest. Booting the same guest with =tart run --vnc-experimental=, and then
+      with a plain =tart run=, produced *byte-identical* numbers — so the
+      hypervisor's display attachment was never the variable. (=system_profiler
+      SPDisplaysDataType= prints nothing in all three modes, which is what made
+      the guest look display-less.)
+    - *The CLI's message is generic, not diagnostic.* =screencapture(1)= prints
+      that one string for any failure to obtain a frame, a TCC refusal included.
+      Since macOS 15 it sits on ScreenCaptureKit, which distinguishes them:
+      =SCShareableContent= returns =SCStreamErrorDomain= code *-3801*, "The user
+      declined TCCs for application, window, display capture", for a refusal.
+      Granting =/usr/sbin/screencapture= its own allow row and running it from
+      its own LaunchDaemon still failed identically, so the grant alone was never
+      the missing piece either.
+    - *The Aqua session is the discriminator.* A binary signed with the image's
+      pinned identity (=identifier "dev.agentharbor.ah" and certificate leaf =
+      H"b4b5…"=, so TCC's stored =csreq= matches) captured a real *1024x768,
+      986 KB PNG* as a LaunchAgent inside =gui/501=, and later a *233 KB PNG* as
+      =agent-harbor= inside =gui/502= — both in a =--no-graphics= guest. The
+      *same binary with the same grant* run as a system LaunchDaemon produced
+      =SHOT-RESULT TIMEOUT= and no file: outside a session ScreenCaptureKit does
+      not refuse, it simply never calls back. That silence is what the CLI's
+      timeout had been reporting as a display failure.
+
+    So capture needs *attribution to a granted identity AND an Aqua session*, and
+    nothing else. No virtual display, and no different hypervisor invocation.
+    The three-way control, all in the same =--no-graphics= guest, separates the
+    two requirements cleanly — and note that the two failure *modes differ*,
+    which is what makes them diagnosable:
+
+    | identity                | session          | result                                          |
+    |-------------------------+------------------+-------------------------------------------------|
+    | pinned, signed          | Aqua (=gui/502=) | =SHOT-RESULT OK 1024x768=, a 233 757-byte PNG   |
+    | pinned, signed          | none (daemon)    | =SHOT-RESULT TIMEOUT callback-never-fired=      |
+    | signature stripped      | Aqua (=gui/502=) | =SCK-RESULT ERROR … code=-3801= (TCC declined)  |
+
+    *What the selected method's session actually is.*
+    =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,0,&sid,0)= creates session
+    258 with =auditid=100075=, *=uid=0=*, =onConsole=0=, the original session
+    keeping the console — and spawns a real =loginwindow= plus =UserEventAgent
+    (LoginWindow)= at exactly that moment. But it is a *loginwindow* session, not
+    a logged-in one: =launchctl print gui/502= still reports =Could not find
+    domain for user gui: 502=, and =gui/0= reports =Domain does not support
+    specified action=. Creating the session does not log the executor account in,
+    and nothing reachable logs it in afterwards — the =data= argument's encoding
+    is still unknown, boot auto-login is consumed by the console session and is
+    *not* re-applied to a newly created one (measured: a session created with
+    =autoLoginUser=agent-harbor= set still came up =uid=0=), and
+    =CGSession -switchToUserID= *no longer ships on macOS 26.5* (=/System/Library/
+    CoreServices/Menu Extras/User.menu= is absent), so fallback (d) has lost its
+    automation entry point on this OS.
+
+    *How the Aqua session was obtained instead.* Console auto-login for the
+    executor account — =/Library/Preferences/com.apple.loginwindow autoLoginUser=
+    plus an =/etc/kcpassword= — which is fully scriptable and zero-touch. After a
+    reboot, =gui/502= exists with 429 services and =kCGSSessionUserIDKey : 502=
+    holding the console. Everything in the matrix that needs a session was
+    measured there. This is a *different mechanism from the one M0.c selected*,
+    and the milestone should not be read as saying the SkyLight create produces
+    it.
+
+    *Matrix evidence, item by item.* (1) =gui/502= absent before / present after,
+    with the before-state deliberately re-established rather than inherited.
+    (2) A =RunAtLoad= LaunchAgent started by itself at login; its heartbeat lines
+    carry =uid=502 asid=100002=, the Aqua session's own audit id, one second
+    apart from 10:10:19Z with the guest one minute up. (3) NSAccessibility:
+    =AX-TRUSTED=1=, =AX-APP-TITLE=Agent Harbor Test Fixture=, =AX-WINDOWS rc=0
+    count=1=, a 41-node tree containing AXTextField Username/Password, AXButton
+    Login, AXButton "Disabled Action" and "Status: Ready" — every name the golden
+    contract lists. Appium Mac2 itself is *unrunnable in this image*: its Mac2
+    driver drives WebDriverAgentMac (XCTest), which needs a full Xcode, and the
+    pinned base ships Command Line Tools only. (4) Capture, above. (5) RustDesk
+    is absent from Darwin packaging entirely. (6) Persistence: the off-console
+    session created with the new =--no-release= flag outlived its creating
+    process (=creator EXITED=) and 90 s with *zero* SSH connections to the guest,
+    still listed as =kCGSSessionIDKey : 258 / uid 0 / onConsole FALSE= with its
+    loginwindow alive, while =gui/502= and its heartbeat were untouched.
+
+    *Also confirmed in passing.* The create/hold/release cycle still closes
+    cleanly with the longer hold Stage B needs: =RELEASE-VERDICT(direct) final=1
+    baseline=1 shrunk=yes after=6s= following a 150 s hold, and the helper's dual
+    guard still refuses (=REFUSED missing-guard env=ok flag=unset=) when invoked
+    without the flag.
+
 *** Key Source Files
     - =tests/computer-use/support/macos_skylight_session_probe.c= — the read-only dlopen/dlsym probe; carries the read-only safety contract and the symbol table with per-symbol disposition and expectation
+    - =tests/computer-use/support/macos_stage_b_screencapture_probe.m= — Stage B matrix item 4; a ScreenCaptureKit probe that separates a TCC refusal (=-3801=) from a missing display from the no-Aqua-session silence, which =screencapture(1)='s single error string cannot
+    - =tests/computer-use/support/macos_stage_b_accessibility_probe.m= — Stage B matrix item 3; walks the fixture's AXUIElement tree, the layer Appium Mac2 ultimately queries, since Mac2 itself needs an Xcode the image does not have
+    - =tests/computer-use/e2e_macos_stage_b_session_viability.sh= — the Stage B matrix, with the no-session capture control that makes the result non-vacuous
     - =tests/computer-use/support/macos_skylight_session_roundtrip_vmonly.c= — the Stage A part 2/3 mutating helper. Creates a session via =SLSCreateLoginSession= or, with =--visibility N=, via =SLSCreateLoginSessionWithDataAndVisibility(NULL,0,N,&sid,0)= (=N=0= = off-console); enumerates before/after reporting each session's =onConsole=/=uid=/=auditid= and which session holds the console; attempts =SLSReleaseSession= and, with =--switch-back=, an =SLSSwitchConsoleToSession= back to the original session before retrying release. Disposable-VM-only: refuses to run without =AH_SKYLIGHT_VM_ONLY_I_UNDERSTAND=1= and =--i-am-on-a-disposable-vm=, and is not wired to any host =just= target. Documents the disassembly-recovered ABI (including the =visibility= bitmask and the =SLSReleaseSession= "cgsid" message) in its header. It is a separate file from the read-only probe so it cannot weaken the probe's source-level =CALL_NEVER= safety assertion.
     - =tests/computer-use/smoke_macos_skylight_session_symbols_resolve.sh= — smoke test asserting the symbol surface, the alias relationship, the enumeration shape, the public/private key gap, and the source-level safety property
     - =Justfile= — =computer-use-macos-skylight-session-probe= target
@@ -583,6 +711,26 @@
       and stages this helper's source plus the selected call at
       =/opt/agent-harbor/session-creation/= in every guest it builds, without executing
       it; what remains is compiling and running it there under a CI job.
+    - [ ] *Decide what the executor session actually is, now that Stage B has separated the
+      two.* The selected method creates an off-console *loginwindow* session; the Aqua
+      session the matrix needs came from console auto-login for the executor account. Either
+      find a way to log an account into a created off-console session (the =data= payload of
+      =SLSCreateLoginSessionWithDataAndVisibility= is the only unexplored lever left — boot
+      auto-login is not re-applied to created sessions, and =CGSession -switchToUserID= no
+      longer ships on 26.5), or accept auto-login as the mechanism and re-scope the milestone.
+      Note the consequence of accepting it: one Aqua session per guest, on the console, so
+      *concurrent* executor sessions on one macOS host stay unsolved.
+    - [ ] Fold console auto-login for the executor account into
+      =provision-macos-executor-image.sh= (=autoLoginUser= plus =/etc/kcpassword=), so the
+      image ships with a session rather than having the Stage B test configure one. Suppress
+      the first-login Setup Assistant while doing it: the captured frame shows the
+      Accessibility pane covering the desktop on first login, which would sit on top of
+      anything an executor launched.
+    - [ ] Re-measure matrix item 3 through *Appium Mac2* on a substrate that has a full
+      Xcode. The pinned base ships Command Line Tools only, so WebDriverAgentMac cannot even
+      build there; NSAccessibility is proven, the Appium layer above it is not.
+    - [ ] Matrix item 5 (RustDesk) needs a Darwin package before it can be measured at all.
+      Until then the Stage B test asserts the blocker rather than the capability.
     - [ ] If clean off-console creation and teardown cannot be achieved, evaluate whether
       ARD virtual-display login is viable as the primary automated path. If ARD also proves
       unviable (e.g., requires MDM that cannot be scripted), evaluate Screen Sharing
@@ -597,7 +745,7 @@
    :END:
 
 *** Deliverables
-    - [X] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity. *Defined in =nix/vm-recipes/macos-executor/=, then built and measured on a disposable macOS 26.5/25F71 arm64 tart guest — never on a workstation.* The definition pins the base image by digest, creates the dedicated =agent-harbor= account, records M0.c's off-console create/release method (without executing it — creating a session is Stage B), signs =/opt/agent-harbor/AgentHarbor.app= (=dev.agentharbor.ah=) with an image-local code-signing identity, and writes TCC rows keyed to that identity's *code requirement*. =ah desktop doctor --json= run inside the built image reports =accessibility-permission= = =supported= / =granted= for that identity, with all four AX-gated features supported. *What is pre-granted is Accessibility;* the Screen Recording, PostEvent and ListenEvent rows are installed and verifiable in the database but cannot be exercised in this image: =screencapture(1)= exits *1* with =could not create image from display= regardless of the grant, measured as the system daemon (root and =agent-harbor=), as =admin=, and inside the console user's Aqua session via =launchctl asuser 501=. =gui/501= exists and it fails there too, so the blocker is that a =--no-graphics= guest has no display at all, not merely that =agent-harbor= lacks an Aqua session. The failure is display acquisition, not permission -- identical with and without the grant. An Aqua session (M0.c Stage B) is necessary but may not be sufficient; a virtual display looks to be required as well. See Implementation Details.
+    - [X] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity. *Defined in =nix/vm-recipes/macos-executor/=, then built and measured on a disposable macOS 26.5/25F71 arm64 tart guest — never on a workstation.* The definition pins the base image by digest, creates the dedicated =agent-harbor= account, records M0.c's off-console create/release method (without executing it — creating a session is Stage B), signs =/opt/agent-harbor/AgentHarbor.app= (=dev.agentharbor.ah=) with an image-local code-signing identity, and writes TCC rows keyed to that identity's *code requirement*. =ah desktop doctor --json= run inside the built image reports =accessibility-permission= = =supported= / =granted= for that identity, with all four AX-gated features supported. *What is pre-granted is Accessibility, and — since M0.c Stage B — Screen Recording is exercised too;* the PostEvent and ListenEvent rows are installed and verifiable in the database but still unexercised. *The earlier reading of =screencapture(1)= here was wrong and is retracted:* that CLI prints =could not create image from display= for *any* failure to obtain a frame, a plain TCC refusal included, so it never meant a display was missing — and it was not. A =--no-graphics= guest has one 1024x768 display (=CGGetActiveDisplayList=, and ScreenCaptureKit enumerates it as an =SCDisplay=); booting with =tart --vnc-experimental= or with a real window changes nothing. Capture needs *attribution to an identity holding the grant AND an Aqua session*: a binary signed with this image's identity, run as a LaunchAgent inside one, writes a real PNG, while the same binary as a system LaunchDaemon gets no callback at all. See M0.c Stage B's Implementation Details.
     - [X] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
 
 *** Status
@@ -821,7 +969,7 @@
 *** Outstanding Tasks
     - [ ] Keep the macOS managed image artifact versioned so a coding agent can select it by image ID and never depend on an unscripted workstation. The recipe pins its *base* by digest, but the built image is still local-only: publish it (OCI tag + digest) and record the tag in =image.json= so a run can select it rather than rebuild it.
     - [ ] Wire the live half into CI. It is gated on =AH_MACOS_EXECUTOR_VM= and skips with a stated reason without one, so today only the definition half runs unattended; a macOS runner that builds the image and exports that variable closes the gap.
-    - [ ] Exercise =kTCCServiceScreenCapture=, =kTCCServicePostEvent= and =kTCCServiceListenEvent=. The rows are installed and asserted, but nothing in this image can use them until =agent-harbor= has an Aqua session (M0.c Stage B).
+    - [-] Exercise =kTCCServiceScreenCapture=, =kTCCServicePostEvent= and =kTCCServiceListenEvent=. *=kTCCServiceScreenCapture= is now exercised* by M0.c Stage B: signed with this image's identity and run as a LaunchAgent inside the executor account's Aqua session, it captures a real 1024x768 PNG in a =--no-graphics= guest, with the no-session run as the anti-vacuity control. =kTCCServicePostEvent= and =kTCCServiceListenEvent= remain installed-but-unexercised — cross-session =CGEvent= synthesis needs a *second* session to post into, and Stage B found that the off-console session the selected method creates is a uid-0 loginwindow with no =gui/<uid>=, so there is still nothing to post at.
     - [ ] Replace the image-local self-signed code-signing identity with a real Developer ID for any fleet that is not disposable. The TCC mechanism is unchanged; only the anchor differs.
     - [ ] Re-run the build on every other supported macOS version. The TCC schema, the responsible-process attribution rules and the =automationmodetool= authorization right are all version-sensitive, and only 26.5/25F71 has been measured.
     - [ ] Decide whether =doctor= should report the =isolated_executor_session= execution mode inside this image. It currently hardcodes =executionMode: "local"= on macOS, which is the =current_user= vocabulary; M0.f's cross-substrate schema test is where that discrepancy has to be resolved.

@@ -6854,6 +6854,14 @@ computer-use-macos-skylight-session-probe:
 computer-use-macos-managed-executor-image:
     tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
 
+# E2E (M0.c Stage B): the full session-viability matrix — gui/<uid>, a heartbeat
+# LaunchAgent, NSAccessibility reachability of the fixture app, screen capture,
+# and session persistence — measured against a provisioned macOS executor image
+# (AH_MACOS_EXECUTOR_VM=<tart vm>). The live half REBOOTS the guest and rewrites
+# its auto-login configuration, so point it only at a disposable image.
+computer-use-macos-stage-b-session-viability:
+    tests/computer-use/e2e_macos_stage_b_session_viability.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
