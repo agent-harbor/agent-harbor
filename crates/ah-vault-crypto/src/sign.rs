@@ -32,6 +32,9 @@ const PROVENANCE_DOMAIN: &[u8] = b"AH/vault/provenance/v1";
 /// both reuse the same Ed25519 keypair primitive.
 const EXTRA_PUBLISH_DOMAIN: &[u8] = b"AH/extra/publish/v1";
 
+/// Account-authenticated Extra signatures must never verify as legacy tuples.
+const EXTRA_ACCOUNT_PUBLISH_DOMAIN: &[u8] = b"AH/extra/publish/v2";
+
 /// An Ed25519 signing keypair. The signing key zeroizes on drop.
 pub struct ProvenanceSigner {
     signing: SigningKey,
@@ -88,11 +91,25 @@ impl ProvenanceSigner {
     }
 
     /// Sign an **Extra publish** version identity `(name, version, content_hash)`
-    /// under the [`EXTRA_PUBLISH_DOMAIN`] domain. This is the signature the
-    /// Extras Marketplace attaches to a published, content-addressed artifact so
-    /// an installer can verify *who* published it before trusting the payload.
+    /// under the legacy [`EXTRA_PUBLISH_DOMAIN`] domain. It authenticates the
+    /// key and version tuple, NOT an account label that may share that key.
+    /// New publications use [`Self::sign_extra_for_account`].
     pub fn sign_extra(&self, name: &str, version: &str, content_hash: &str) -> [u8; 64] {
         let msg = canonical_extra_message(name, version, content_hash);
+        self.signing.sign(&msg).to_bytes()
+    }
+
+    /// Sign `(publisher_account, name, version, content_hash)` in the distinct
+    /// v2 Extra domain. Fields are UTF-8 bytes prefixed by their u64 BE lengths.
+    /// The account is authenticated even when several accounts share one key.
+    pub fn sign_extra_for_account(
+        &self,
+        publisher_account: &str,
+        name: &str,
+        version: &str,
+        content_hash: &str,
+    ) -> [u8; 64] {
+        let msg = canonical_extra_account_message(publisher_account, name, version, content_hash);
         self.signing.sign(&msg).to_bytes()
     }
 }
@@ -136,6 +153,9 @@ impl ProvenanceVerifier {
     /// Verify an **Extra publish** signature over `(name, version, content_hash)`.
     /// Returns [`CryptoError::SignatureVerification`] on any mismatch or tamper
     /// (a changed field, a wrong key, or a tampered signature).
+    /// Valid legacy wire bytes remain compatible, but weak-key and malleable
+    /// forgeries are deliberately rejected. See
+    /// <https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict>.
     pub fn verify_extra(
         &self,
         name: &str,
@@ -146,7 +166,23 @@ impl ProvenanceVerifier {
         let msg = canonical_extra_message(name, version, content_hash);
         let sig = Signature::from_bytes(signature);
         self.verifying
-            .verify(&msg, &sig)
+            .verify_strict(&msg, &sig)
+            .map_err(|_| CryptoError::SignatureVerification)
+    }
+
+    /// Strictly verify an account-authenticated v2 Extra signature. This does
+    /// not accept v1 signatures and never falls back to a different domain.
+    pub fn verify_extra_for_account(
+        &self,
+        publisher_account: &str,
+        name: &str,
+        version: &str,
+        content_hash: &str,
+        signature: &[u8; 64],
+    ) -> Result<()> {
+        let msg = canonical_extra_account_message(publisher_account, name, version, content_hash);
+        self.verifying
+            .verify_strict(&msg, &Signature::from_bytes(signature))
             .map_err(|_| CryptoError::SignatureVerification)
     }
 }
@@ -173,11 +209,28 @@ fn canonical_message(secret_id: &[u8], version: u64, ciphertext: &[u8], timestam
 /// boundaries cannot be shifted, and the [`EXTRA_PUBLISH_DOMAIN`] prefix keeps
 /// the signature distinct from every other AH signature domain.
 fn canonical_extra_message(name: &str, version: &str, content_hash: &str) -> Vec<u8> {
+    canonical_extra_fields(EXTRA_PUBLISH_DOMAIN, &[name, version, content_hash])
+}
+
+fn canonical_extra_account_message(
+    publisher_account: &str,
+    name: &str,
+    version: &str,
+    content_hash: &str,
+) -> Vec<u8> {
+    canonical_extra_fields(
+        EXTRA_ACCOUNT_PUBLISH_DOMAIN,
+        &[publisher_account, name, version, content_hash],
+    )
+}
+
+/// Both Extra schemes share only the framing primitive, never their domains.
+fn canonical_extra_fields(domain: &[u8], fields: &[&str]) -> Vec<u8> {
     let mut m = Vec::with_capacity(
-        EXTRA_PUBLISH_DOMAIN.len() + 24 + name.len() + version.len() + content_hash.len(),
+        domain.len() + fields.iter().map(|field| 8 + field.len()).sum::<usize>(),
     );
-    m.extend_from_slice(EXTRA_PUBLISH_DOMAIN);
-    for field in [name, version, content_hash] {
+    m.extend_from_slice(domain);
+    for field in fields {
         m.extend_from_slice(&(field.len() as u64).to_be_bytes());
         m.extend_from_slice(field.as_bytes());
     }
