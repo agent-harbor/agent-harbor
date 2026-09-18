@@ -235,10 +235,7 @@ pub(crate) fn write_new(root: &Dir, path: &str, bytes: &[u8]) -> Result<()> {
 /// Open the small management-plane lock as a regular no-follow file. Keeping
 /// its handle alive holds the OS lock; it never guards payload/runtime I/O.
 pub(crate) fn publisher_lock(root: &Dir) -> Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).follow(FollowSymlinks::No);
-    let file = root
-        .open_with(".publishers.lock", &options)
+    let file = open_publisher_lock_file(|options| root.open_with(".publishers.lock", options))
         .context("open publisher registration lock .publishers.lock")?;
     check_metadata(
         &file
@@ -251,6 +248,39 @@ pub(crate) fn publisher_lock(root: &Dir) -> Result<std::fs::File> {
         .context("acquire exclusive publisher registration lock .publishers.lock")?;
     Ok(file)
 }
+
+// Darwin can spuriously return ENOENT when openat(O_CREAT), without O_EXCL,
+// races the first creation of a name. Avoid that kernel create-or-open path:
+// https://github.com/golang/go/issues/81246
+// https://github.com/Soph/macos-openat-enoent
+// Existing locks take one open; first-creation contention takes at most three.
+// A disappearing file or any non-contention error is terminal, never retried.
+// The private opener keeps every operation on the caller's held root and lets
+// tests interleave actual competing creation without timing assumptions.
+fn open_publisher_lock_file(
+    mut open: impl FnMut(&OpenOptions) -> std::io::Result<cap_std::fs::File>,
+) -> std::io::Result<cap_std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).follow(FollowSymlinks::No);
+    match open(&options) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+    options.create_new(true);
+    match open(&options) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another publisher created the lock. Do not truncate its bytes,
+            // follow a replacement symlink, or recreate a removed entry.
+            options.create_new(false);
+            open(&options)
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+#[path = "publisher_lock_tests.rs"]
+mod publisher_lock_tests;
 
 fn write_new_mode(root: &Dir, path: &str, bytes: &[u8], executable: bool) -> Result<()> {
     let (parent, name) = parent_dir(root, path, true)?;
