@@ -6897,6 +6897,19 @@ computer-use-macos-isolated-session-rustdesk:
 computer-use-macos-speech-provider:
     tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh
 
+# E2E (M3.b2): the macOS notification fallback — an AXObserver on
+# kAXAnnouncementRequestedNotification, which captures the announcements an
+# application posts on purpose but never VoiceOver's own readout. It exists
+# because the M3.b1 provider API is macos(13.0) while this one is macos(10.7);
+# the only image this repository pins is 26.5, so the live half records that
+# the fallback is NOT needed there and forces it anyway with
+# --backend notification. The source half runs everywhere, including Linux CI;
+# the live half runs against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart
+# vm>) and stages a fixture app into it, so point it only at a disposable
+# image.
+computer-use-macos-notification-fallback:
+    tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh

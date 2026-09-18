@@ -16,6 +16,10 @@ pub mod linux_pointer;
 pub mod linux_substrate;
 pub mod login_session_cmd;
 pub mod login_surface_registry;
+// Deliberately not gated to macOS: the normalization and kind-classification
+// halves are pure and are asserted on every platform's CI, which is what keeps
+// the three taps' one schema honest. Only the AX observer itself is gated.
+pub mod macos_announcements;
 #[cfg(target_os = "macos")]
 pub mod macos_appium;
 #[cfg(target_os = "macos")]

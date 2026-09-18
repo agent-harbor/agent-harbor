@@ -510,6 +510,29 @@ pub(crate) fn tree_argv(app: Option<&str>, max_depth: u32) -> Vec<String> {
     args
 }
 
+/// `ah desktop sr-start` in the M3.b2 notification mode.
+///
+/// `--backend notification` is spelled out rather than left to `auto` on
+/// purpose: the dispatched leg re-resolves the backend on the guest, and on an
+/// image where the provider path is available `auto` would send the inner leg
+/// down the M3.b1 path instead — turning a fallback test into a silent retest
+/// of the thing it is meant to stand in for.
+pub(crate) fn sr_start_notification_argv(app: &str, seconds: u64, socket: &Path) -> Vec<String> {
+    vec![
+        "desktop".to_string(),
+        "sr-start".to_string(),
+        "--backend".to_string(),
+        "notification".to_string(),
+        "--app".to_string(),
+        app.to_string(),
+        "--duration".to_string(),
+        seconds.to_string(),
+        "--socket".to_string(),
+        socket.to_string_lossy().to_string(),
+        "--json".to_string(),
+    ]
+}
+
 pub(crate) fn action_argv(path: &str, action: &str, value: Option<&str>) -> Vec<String> {
     // `ah desktop action <path> <action>` — both positional.
     let mut args = vec![

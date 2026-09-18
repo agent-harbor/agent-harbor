@@ -2151,21 +2151,188 @@
 
 ** M3.b2: macOS notification fallback path
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3.b1
    :END:
 
 *** Deliverables
-    - [ ] Implement the fallback macOS path using `NSAccessibilityAnnouncementRequestedNotification` on older managed test images where needed.
+    - [-] Implement the fallback macOS path using =NSAccessibilityAnnouncementRequestedNotification= on older managed test images where needed. *The path is implemented and measured end to end; the "older image" half is not, and cannot be here.* Split the deliverable in two and the state is exact:
+      - *Implemented and measured:* =ah desktop sr-start --backend notification --app <app>= registers an =AXObserver= for =kAXAnnouncementRequestedNotification= on the target application, normalizes each announcement, classifies it with the same rules the other two taps use, and appends it to the same capture log in the same =SpeechEvent= shape — so =sr-get-speech=, =sr-last-utterance= and =sr-assert-speech= cannot tell which macOS path produced an event. Measured on a freshly built managed executor guest (macOS 26.5 / 25F71, arm64): the fixture posts announcements, the observer captures them, and =ah desktop sr-get-speech --json= reads them back through =ah_domain_types::speech_events::SpeechEvent=. *21 passed, 0 failed, 0 skipped.*
+      - *Not measured, and not measurable here:* "on older managed test images". The only managed macOS image this repository pins is 26.5, which is far above the =macos(13.0)= floor the provider path needs, so no image exists on which this fallback is the *only* option. The live half therefore states that fact in its own output rather than implying otherwise, and forces the fallback with an explicit =--backend notification=. Marking this half done would require a second image; see Outstanding Tasks.
+
+      *And the deliverable's premise deserves one correction, because it changes what the fallback can ever be asked to do.* =NSAccessibilityAnnouncementRequestedNotification= is not a general screen-reader speech tap and cannot be made into one. It is, in the SDK's own words (=AppKit.framework/Headers/NSAccessibilityConstants.h=), how "an application ... request[s] that an announcement be made to the user by an assistive application such as VoiceOver" — a string an application *posts on purpose*. VoiceOver's own readout is composed by VoiceOver from an element's role, title and value and is never posted anywhere, so no observer of this notification can see it. The fallback recovers *what the application chose to say*, not *what the user heard*. That is a strict subset of what M3.b1 captures, and it is exactly the subset this milestone's test asks for ("trigger an announcement in the fixture").
 
 *** Verification
-    - test_name: e2e_macos_voiceover_notification_fallback_on_older_image
-      description: Integration test. On an older managed macOS runner designated for fallback coverage, disable the custom speech provider path, enable the notification-based capture path, trigger an announcement in the fixture, and assert the expected normalized utterance is still observed. Construct by selecting the fallback image explicitly in the test matrix and validating the same public event schema.
-      status: pending
+    - test_name: just computer-use-macos-notification-fallback
+      description: Integration test (=tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh=). The *source* half runs everywhere, including Linux CI, and pins what a future edit could silently break: that the observer is created with =AXObserverCreateWithInfoCallback= and not the plain =AXObserverCreate= (only the info variant delivers a =userInfo= dictionary, and therefore the announcement string at all); that the =kAXAnnouncementRequestedNotification= and =kAXAnnouncementKey= literals are the SDK's spelling, which matters because both are =CFSTR= macros rather than exported symbols, so a typo would link fine and simply never fire; that all *three* taps — the Linux speech-dispatcher module, the macOS provider, and this one — classify kinds with the same word lists in the same precedence; that the fixture posts on the application element with both required =userInfo= keys; that the dispatched argv spells out =--backend notification= rather than =auto=, which on a 26.5 guest would re-resolve to the M3.b1 path and turn this into a retest of M3.b1; and, against the pinned SDK headers, that =AVSpeechSynthesisProviderAudioUnit= is =macos(13.0)= while =NSAccessibilityAnnouncementRequestedNotification= is =macos(10.7)= and that =MACOS_PROVIDER_MIN_VERSION= agrees with the former. The *live* half measures the whole chain on a provisioned guest: it records the guest's =sw_vers= and says outright that at 26.5 the fallback is *not* needed and is being forced; it asserts the M3.b1 provider bundle, extension registration and voice are all absent, so a capture here cannot be the provider path's; it builds and runs the AppKit fixture; it triggers the announcements; and it requires the normalized utterance, the shared schema and a second kind. Four anti-vacuity controls, because "some JSON appeared" is trivially true of a test that measures nothing: the same triggers fired with *no observer attached* must capture nothing (they do); the same capture run with the observer attached to a *different application* while the fixture announces must capture nothing (0 events — AX notification delivery is per-process, and this is what makes the capture provably the observer's); the asserted text is the *normalized* one, so a tap that passed bytes through fails (the fixture posts =Alert:\001  changes  were saved= and the schema must carry =Alert: changes were saved=); and a phrase nobody announced must not be found by =sr-assert-speech= (=ASSERT_TIMEOUT=). Verified non-vacuous by changing what the fixture announces: 2 of the 21 checks fail, naming the texts actually captured. Measured on a freshly built image: *21 passed, 0 failed, 0 skipped*, with six captured events across three kinds and VoiceOver never started.
+      status: passing
+      file: Justfile
+
+    - test_name: the_provider_path_is_selected_only_from_macos_13_0_up
+      description: Unit test for the version floor that decides which macOS capture path runs — the entire technical content of the deliverable's "where needed". The e2e cannot reach this decision: the only managed image is 26.5, where the version arm always picks =Provider=, so the sub-13.0 half of the rule has no other guard anywhere. Walks 10.15, 12.6, 12.7.6, 13.0, 13.0.1, 14.5, 26.5 and the major-only spellings =13= and =12=. Verified non-vacuous by changing =MACOS_PROVIDER_MIN_VERSION= to =(10, 7)=: =left: Provider, right: Notification=. Its companion =an_explicit_backend_overrides_the_version_rule_in_both_directions= pins the forcing direction, which is what makes the fallback measurable at all on an image new enough for the provider, and =an_unreadable_version_keeps_the_provider_path= pins that a version string nobody can parse keeps the *complete* path rather than silently degrading to announcements-only — a degradation that would present as "the screen reader went quiet" with nothing in the output to say why.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/speech.rs
+
+    - test_name: announcements_normalize_control_characters_and_whitespace_runs
+      description: Unit test for the normalization contract the public schema depends on. The e2e asserts the *outcome* of normalization on one string; this asserts the rule, including the cases the fixture does not produce — a newline, a tab, leading and trailing space, and an announcement consisting of nothing but control characters, which must normalize to the empty string so the caller drops it instead of publishing a control character as an event's =text=. Verified non-vacuous by narrowing the split predicate to =c.is_whitespace()=: =left: "Status:\u{1} Saved", right: "Status: Saved"=. Its companion =announcement_kinds_match_the_shared_classifier_precedence= pins the Rust classifier against the precedence the other two taps encode, using utterances that match *two* word lists at once so membership alone cannot pass it; verified non-vacuous by swapping the alert and state arms: =left: State, right: Alert=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/macos_announcements.rs
 
 *** Implementation Details
 
+    *The central question first: is this fallback needed on any image this
+    repository can reach? No — and that is a measurement, not an opinion.*
+    =AVSpeechSynthesisProviderAudioUnit= is annotated =API_AVAILABLE(ios(16.0),
+    macos(13.0), tvos(16.0))=; =NSAccessibilityAnnouncementRequestedNotification=
+    is =API_AVAILABLE(macos(10.7))=. Both floors are read out of the pinned SDK
+    headers by the test rather than restated from memory. The gap between them
+    — 10.7 versus 13.0 — is the whole of "older managed test images where
+    needed". The managed executor image pins a single base at macOS 26.5, which
+    is more than a decade above the provider floor, so *there is no reachable
+    image on which the provider path is unavailable*. The live half reads the
+    guest's =sw_vers= and says so in its own output:
+
+    #+begin_example
+    PASS  the guest is recorded as needing the fallback, or not
+          (macOS 26.5/25F71 is above the macos(13.0) provider floor:
+           the fallback is NOT needed here and is being forced)
+    #+end_example
+
+    That is why the deliverable is =[-]= rather than =[X]=. Everything the
+    fallback *does* is measured; the circumstance the milestone names it for is
+    not reproducible here.
+
+    *What the notification can and cannot observe.* This is the finding that
+    bounds every test built on this path, and it is a property of the API, not
+    of the implementation:
+
+    - *Observable.* Announcements an application posts deliberately, through
+      =NSAccessibilityPostNotificationWithUserInfo(NSApp,
+      NSAccessibilityAnnouncementRequestedNotification, …)=: live-region
+      updates, status changes, "changes were saved". The string arrives under
+      =kAXAnnouncementKey= as *plain text*, not as SSML — unlike the provider
+      path, which receives VoiceOver's SSML and has to strip it.
+    - *Not observable.* Everything VoiceOver generates itself. Tabbing to a
+      control and hearing "Username edit text" posts no announcement: that
+      sentence is composed by VoiceOver out of the element's role, title and
+      value and never exists as a posted string. Nor do hints, earcons, the
+      rotor, verbosity announcements, or "read all". M3.b1's headline
+      capture — VoiceOver naming =Username=, =Password= and =Login= across 16
+      utterances while Tab moved focus — has *no* analogue on this path and
+      never will.
+
+    So the fallback is a fallback in the strict sense: it recovers a subset,
+    and the subset is "what the application chose to say".
+
+    *=AXObserverCreateWithInfoCallback= is the load-bearing choice.* The older
+    =AXObserverCreate= hands its callback the observer, the element and the
+    notification name and nothing else. The announcement lives in the
+    notification's =userInfo=, which only the info variant delivers. Swapping
+    one for the other would compile, register and fire — and capture empty
+    strings forever, which is why the test asserts the entry point rather than
+    trusting it. Neither observer entry point carries an availability macro in
+    the pinned SDK at all, so it is the *notification's* =macos(10.7)= that
+    dates this path; what the test can and does assert about the observer is
+    the shape the implementation depends on, namely that
+    =AXObserverCallbackWithInfo= takes a =CFDictionaryRef info=.
+
+    The observer is registered on the *application* element, because
+    =NSAccessibilityConstants.h= says announcements are posted for the
+    application element and AX notification delivery is per-element. That
+    per-process delivery is not a detail — it is what makes the strongest
+    anti-vacuity control possible: running the identical capture with the
+    observer attached to =Finder= while the fixture announces yields *zero*
+    events, which is what proves the six events in the real run came from this
+    observer rather than from a stale log or some ambient tap.
+
+    *Two behavioural differences from M3.b1, both measured rather than
+    assumed.*
+
+    - *No screen reader is required.* The provider path produces nothing unless
+      VoiceOver is running and pointed at the provider voice; =scrod= even has
+      to be killed to re-bind it. An announcement notification is posted
+      whether or not any assistive application is listening, so the fallback
+      captures with VoiceOver absent. The live run asserts no VoiceOver process
+      exists, which also means this suite never has to start one.
+    - *Nothing is installed.* There is no =.appex=, no =pluginkit=
+      registration, no =/Applications= bundle, no code signature, no =scrod=
+      dance, no VoiceOver Utility automation. The capture is an =AXObserver= in
+      the =ah= process. The one thing it does need is the Accessibility grant,
+      which on the managed image belongs to the signed bundle identity — so
+      =sr-start= routes itself through the same isolated-session dispatch the
+      other verbs use, and a run attributed to sshd instead would fail with
+      =kAXErrorAPIDisabled= (the error message says exactly that rather than
+      reporting an empty capture).
+
+    *The event schema is unchanged, deliberately.* The fallback emits the same
+    =ah_domain_types::speech_events::SpeechEvent= — =text=, =kind=, =source=,
+    =timestamp=, =seq= — into the same =<socket>.log= the provider tap appends
+    to, seeded from the capture already on disk so =seq= stays monotonic across
+    the capture rather than across the process. =source= is =voiceover=, the
+    same value the provider path uses. That is a considered choice and worth
+    recording, because in this mode VoiceOver is demonstrably *not* running:
+    the notification is a request *addressed to* an assistive application, the
+    field names the macOS screen-reader channel rather than a live process, and
+    a macOS-only third value would be a schema change M3.b3 would have to
+    answer for. Real capture, from the run above:
+
+    #+begin_example
+    {"text":"Alert: changes were saved","kind":"alert","source":"voiceover","timestamp":"2026-09-18T21:18:47.153892+00:00","seq":1}
+    {"text":"Agent Harbor announcement fallback online","kind":"announcement","source":"voiceover","timestamp":"2026-09-18T21:18:47.159384+00:00","seq":2}
+    {"text":"Login button activated","kind":"label","source":"voiceover","timestamp":"2026-09-18T21:18:50.077725+00:00","seq":3}
+    #+end_example
+
+    The first line is the normalization assertion made concrete. The fixture
+    posts =Alert:\001  changes  were saved= — a C0 control character and two
+    doubled spaces — and the schema carries =Alert: changes were saved=. The
+    rule is the same one the provider applies to the tail of its SSML pipeline:
+    whitespace *and* control characters are token separators, runs collapse to
+    one space, and an utterance that normalizes to nothing is dropped rather
+    than published. One schema means one spelling of the same utterance
+    whichever macOS path captured it.
+
+    *One schema, now across three implementations.* M3.b1's e2e compared the
+    Linux module's classifier with the macOS provider's. There is now a third,
+    in Rust, because in this mode =ah= itself produces the event rather than
+    reading one a tap wrote. The parity check was extended to compare all three
+    — word lists and precedence, parsed out of the Python, the Objective-C and
+    the Rust — so "the same public event schema" remains a comparison rather
+    than a comment. It currently reports =3 rules, word for word, across
+    Python, Objective-C and Rust=.
+
+    *The fixture gained an announcement trigger, and no accessibility tree
+    change.* =saveAction= (already reachable as Cmd+S) posts two announcements
+    that classify into two different kinds, the first carrying the
+    normalization noise; =loginClicked= posts a third. Posting a notification
+    does not alter the exposed tree, so =golden-contract.json= is untouched and
+    =just computer-use-fixtures-smoke= still reports 28 passed. Two independent
+    triggers on purpose: a single flaky keystroke must not read as "the
+    observer saw nothing".
+
+    *Selection is a pure function, and that is where the version floor lives.*
+    =resolve_macos_speech_backend(requested, product_version)= takes the
+    operator's =--backend= and =sw_vers -productVersion= and returns
+    =Provider= or =Notification=: an explicit choice always wins, otherwise
+    =MACOS_PROVIDER_MIN_VERSION= decides, and an unreadable version keeps the
+    provider path rather than silently degrading. The explicit-override
+    direction is not a convenience — without it the fallback would be
+    unmeasurable on every image this repository pins. Being pure, it is the
+    only place the sub-13.0 behaviour can be asserted at all, and its unit test
+    is the one that fails when the floor is moved.
+
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/macos_announcements.rs= — the =AXObserver= on =kAXAnnouncementRequestedNotification=: framework bindings, the run-loop pump, normalization, kind classification, and the error mapping that names a missing Accessibility grant instead of reporting an empty capture
+    - =crates/ah-cli/src/use_cmd/desktop/speech.rs= — =MacosSpeechBackend=, =MACOS_PROVIDER_MIN_VERSION=, the pure =resolve_macos_speech_backend= and its unit tests; =sr-start --backend/--app/--duration= and =run_notification_capture=
+    - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= — =sr_start_notification_argv=, the dispatched argv that pins the backend so the in-session leg cannot re-resolve to the provider path
+    - =fixtures/computer-use/appkit/fixture.m= — =-announce:=, and the two trigger sites (Cmd+S and the Login button) that post the announcements the test observes
+    - =tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh= — the M3.b2 end-to-end test
+    - =Justfile= — =computer-use-macos-notification-fallback= target
+
+*** Outstanding Tasks
+    - [ ] Exercise the fallback on an image below macOS 13.0, and only then mark the deliverable =[X]=. Everything above was measured on 26.5, where the fallback is *not* needed and had to be forced. The claim the deliverable actually makes — that this path covers images too old for a synthesis provider — needs an image on which =AVSpeechSynthesisProviderAudioUnit= genuinely does not exist. This is the same gap M3.b1 records for its own version floor, and one second image would close both.
+    - [ ] Decide whether =auto= should ever select this backend in production. It currently can, below 13.0, and that is the right rule for the version it encodes — but the two paths are *not* interchangeable (see Implementation Details), so an =auto= that silently drops from "everything VoiceOver says" to "announcements only" is a capability change a caller cannot see. M3.b3 owns the =desktop_sr_*= surface and should decide whether the active backend belongs in the tool's reported capabilities.
+    - [ ] Give the notification capture a daemonised mode. It runs for =--duration= seconds and exits, because the isolated-session dispatch runs it as a one-shot LaunchAgent and waits; that is enough for a test and not enough for an agent session that wants announcements observed for as long as an application is up. This is the same gap =sr-start= has on the provider path, where it holds the socket in the foreground until Ctrl-C.
+    - [ ] Observe more than one application at a time, or decide not to. AX notification delivery is per-process, so =--app= is mandatory and the capture sees exactly one application — measured, as the =Finder= control shows. A session-wide view would mean one observer per running application plus a subscription to application launches.
 
 ** M3.b3: macOS desktop_sr_* tools and schema conformance
    :PROPERTIES:

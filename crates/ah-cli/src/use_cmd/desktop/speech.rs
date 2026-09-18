@@ -7,8 +7,8 @@
 //!
 //! This module implements milestones M2.g1 (speech-dispatcher output module
 //! integration), M2.g2 (public `desktop_sr_*` CLI tools), M2.g3
-//! (Appium + Orca concurrency contract) and M3.b1 (the macOS custom speech
-//! synthesis provider).
+//! (Appium + Orca concurrency contract), M3.b1 (the macOS custom speech
+//! synthesis provider) and M3.b2 (the macOS notification fallback).
 //!
 //! # Architecture
 //!
@@ -25,6 +25,13 @@
 //!   `AVSpeechSynthesisProviderAudioUnit` packaged as a
 //!   `com.apple.AudioUnit-Speech` app extension, which publishes a voice that
 //!   VoiceOver (or any `AVSpeechSynthesizer` client) can be pointed at.
+//! * **macOS, fallback** — an `AXObserver` on
+//!   `kAXAnnouncementRequestedNotification`, selected by `--backend
+//!   notification`. It is *not* a general speech tap: it sees only the
+//!   announcements an application posts on purpose, never VoiceOver's own
+//!   readout. It exists because the provider API is `macos(13.0)` while the
+//!   announcement notification is `macos(10.7)`. See
+//!   [`super::macos_announcements`] and [`resolve_macos_speech_backend`].
 //!
 //! The wire schema is identical on both, deliberately: the same `text`,
 //! `kind`, `source`, `timestamp` and `seq` fields, differing only in the
@@ -137,6 +144,110 @@ const DEFAULT_SOCKET_PATH: &str = "/tmp/ah-speech-voiceover.sock";
 /// Must stay equal to `kAHConfigPath` in `ah_speech_provider.m`.
 #[cfg(target_os = "macos")]
 const MACOS_PROVIDER_CONFIG_PATH: &str = "/tmp/ah-speech-provider.json";
+
+// ---------------------------------------------------------------------------
+// Which macOS capture path to use (M3.b2)
+// ---------------------------------------------------------------------------
+
+/// The two macOS speech-capture paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosSpeechBackend {
+    /// M3.b1: the `AVSpeechSynthesisProviderAudioUnit` app extension, selected
+    /// as VoiceOver's primary voice. Captures everything VoiceOver says.
+    Provider,
+    /// M3.b2: an `AXObserver` on
+    /// `kAXAnnouncementRequestedNotification`. Captures only the announcements
+    /// applications post on purpose — see
+    /// [`super::macos_announcements`] for the exact bound.
+    Notification,
+}
+
+impl std::fmt::Display for MacosSpeechBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provider => write!(f, "provider"),
+            Self::Notification => write!(f, "notification"),
+        }
+    }
+}
+
+/// The macOS release that first shipped `AVSpeechSynthesisProviderAudioUnit`.
+///
+/// Read off the annotation in
+/// `AVFAudio.framework/Headers/AVSpeechSynthesisProvider.h`:
+/// `API_AVAILABLE(ios(16.0), macos(13.0), tvos(16.0))`. This is the floor the
+/// whole notion of a "fallback for older managed test images" rests on: below
+/// it there is no synthesis-provider API to register at all, while
+/// `NSAccessibilityAnnouncementRequestedNotification` and
+/// `AXObserverCreateWithInfoCallback` both go back to macOS 10.7.
+pub const MACOS_PROVIDER_MIN_VERSION: (u32, u32) = (13, 0);
+
+/// Pick the macOS capture path.
+///
+/// `requested` is the operator's `--backend` (`auto`, `provider`,
+/// `notification`); `product_version` is `sw_vers -productVersion` for the host
+/// the capture will run on.
+///
+/// The rules, in order:
+///
+/// 1. An explicit `provider` or `notification` always wins. The milestone's
+///    test needs to force the fallback *on an image where the provider path
+///    works*, so "auto picked provider for you" must never be unskippable.
+/// 2. Otherwise the version decides, against [`MACOS_PROVIDER_MIN_VERSION`].
+/// 3. An unreadable version falls back to `Provider` rather than guessing
+///    `Notification`, because the provider path is the complete one: silently
+///    degrading a working capture to "announcements only" would look exactly
+///    like a screen reader that had gone quiet.
+pub fn resolve_macos_speech_backend(
+    requested: Option<&str>,
+    product_version: Option<&str>,
+) -> Result<MacosSpeechBackend> {
+    match requested.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("provider") => return Ok(MacosSpeechBackend::Provider),
+        Some("notification") => return Ok(MacosSpeechBackend::Notification),
+        None | Some("") | Some("auto") => {}
+        Some(other) => anyhow::bail!(
+            "unknown speech backend '{other}'; expected auto, provider or notification"
+        ),
+    }
+
+    let Some(version) = product_version.and_then(parse_macos_version) else {
+        return Ok(MacosSpeechBackend::Provider);
+    };
+    if version >= MACOS_PROVIDER_MIN_VERSION {
+        Ok(MacosSpeechBackend::Provider)
+    } else {
+        Ok(MacosSpeechBackend::Notification)
+    }
+}
+
+/// `(major, minor)` from a `sw_vers -productVersion` string, or `None`.
+///
+/// Tolerates `13`, `13.0`, `13.0.1` and trailing whitespace; rejects anything
+/// whose leading component is not a number, because a wrong guess here silently
+/// selects the wrong capture path.
+fn parse_macos_version(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    Some((major, minor))
+}
+
+/// `sw_vers -productVersion` for this host.
+#[cfg(target_os = "macos")]
+fn macos_product_version() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
 /// The VoiceOver on/off toggle. It is a toggle, not a start, so
 /// [`voiceover_is_running`] gates every call to it.
@@ -401,6 +512,23 @@ pub struct SrStartArgs {
     #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
     pub socket: PathBuf,
 
+    /// macOS capture path: `auto` (default), `provider` (M3.b1) or
+    /// `notification` (M3.b2, announcements only). Ignored on Linux, which has
+    /// one tap.
+    #[arg(long, default_value = "auto")]
+    pub backend: String,
+
+    /// Application whose announcements to observe. Required by, and only used
+    /// by, the `notification` backend: AX notification delivery is per-process,
+    /// so there is no desktop-wide announcement stream to subscribe to.
+    #[arg(long)]
+    pub app: Option<String>,
+
+    /// Stop capturing after this many seconds instead of waiting for Ctrl-C.
+    /// Required by the `notification` backend, whose run loop owns its thread.
+    #[arg(long)]
+    pub duration: Option<u64>,
+
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
@@ -531,6 +659,21 @@ impl SrStartArgs {
             anyhow::bail!("desktop sr-start is only supported on Linux and macOS");
         }
 
+        // The macOS fallback path (M3.b2) shares nothing with the socket-based
+        // capture above: it is an AX observer, not a tap that a separate
+        // process writes into, so it owns the whole command rather than
+        // parameterising a step of it.
+        #[cfg(target_os = "macos")]
+        {
+            if resolve_macos_speech_backend(
+                Some(&self.backend),
+                macos_product_version().as_deref(),
+            )? == MacosSpeechBackend::Notification
+            {
+                return self.run_notification_capture().await;
+            }
+        }
+
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut capture = ConcurrentSpeechCapture::new(Some(self.socket.clone()));
@@ -567,6 +710,157 @@ impl SrStartArgs {
             Ok(())
         }
     }
+}
+
+/// How long the notification backend captures for when `--duration` is absent.
+///
+/// Bounded rather than open-ended because the isolated-session dispatch runs
+/// the capture as a one-shot LaunchAgent and waits for it to exit
+/// (`DISPATCH_TIMEOUT` is 180s); an unbounded run there would be reported as a
+/// dispatch timeout rather than as a capture.
+#[cfg(target_os = "macos")]
+const DEFAULT_NOTIFICATION_CAPTURE_SECONDS: u64 = 30;
+
+#[cfg(target_os = "macos")]
+impl SrStartArgs {
+    /// The M3.b2 fallback: observe `kAXAnnouncementRequestedNotification` on
+    /// one application for a bounded window and append every announcement to
+    /// the same capture log the provider tap writes.
+    ///
+    /// Writing to the *same* log, in the *same* `SpeechEvent` shape, is what
+    /// makes this a fallback rather than a second product: `sr-get-speech`,
+    /// `sr-last-utterance` and `sr-assert-speech` are untouched and cannot tell
+    /// which path produced an event.
+    async fn run_notification_capture(self) -> Result<()> {
+        use super::macos_announcements as announcements;
+
+        let app = self.app.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "desktop sr-start --backend notification needs --app: AX notification \
+                 delivery is per-process, so there is no desktop-wide announcement \
+                 stream to subscribe to"
+            )
+        })?;
+        let seconds = self.duration.unwrap_or(DEFAULT_NOTIFICATION_CAPTURE_SECONDS);
+
+        // On the managed executor image the Accessibility grant belongs to the
+        // signed bundle identity, and only a launchd job inside the executor
+        // account's Aqua session is attributed to it. An observer registered
+        // from an SSH-attributed process gets kAXErrorAPIDisabled.
+        if let Some(isolated) = super::macos_isolated::active()? {
+            if !isolated.running_inside() {
+                let stdout = isolated.dispatch(
+                    &super::macos_isolated::sr_start_notification_argv(&app, seconds, &self.socket),
+                )?;
+                print!("{stdout}");
+                return Ok(());
+            }
+        }
+
+        let pid = announcements::resolve_app_pid(&app)?;
+        let log_path = speech_log_path(&self.socket);
+        // Seed from the capture already on disk, exactly as the provider tap
+        // does: `seq` orders the capture, not the process.
+        let mut seq = std::fs::read_to_string(&log_path)
+            .map(|existing| existing.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+            .unwrap_or(0);
+
+        let buffer = self.buffer_for_capture();
+        let captured = tokio::task::spawn_blocking(move || {
+            let mut events: Vec<SpeechEvent> = Vec::new();
+            let count = announcements::observe_announcements(
+                pid,
+                std::time::Duration::from_secs(seconds),
+                |raw| {
+                    let text = announcements::normalize_announcement(&raw);
+                    // A pure-control-character announcement normalizes away;
+                    // publishing it would put a control character in the
+                    // schema's `text`.
+                    if text.is_empty() {
+                        return;
+                    }
+                    seq += 1;
+                    events.push(SpeechEvent {
+                        kind: announcements::classify_kind(&text),
+                        text,
+                        // The platform tag the schema already carries. In this
+                        // mode VoiceOver need not be running at all — the
+                        // notification is a *request addressed to* an assistive
+                        // application — but the source is still the macOS
+                        // screen-reader channel, and a macOS-only third value
+                        // would be a schema change M3.b3 has to answer for.
+                        source: "voiceover".to_string(),
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        seq,
+                    });
+                },
+            )?;
+            anyhow::Ok((count, events))
+        })
+        .await??;
+
+        let (_delivered, events) = captured;
+        append_events_to_log(&log_path, &events)?;
+        for event in &events {
+            buffer.push(event.clone());
+        }
+
+        if self.json {
+            let dr = DesktopResult {
+                session_id: String::new(),
+                command: "desktop_sr_start".into(),
+                success: true,
+                data: Some(serde_json::json!({
+                    "socket": self.socket.display().to_string(),
+                    "log": log_path.display().to_string(),
+                    "backend": MacosSpeechBackend::Notification.to_string(),
+                    "app": app,
+                    "durationSeconds": seconds,
+                    "captured": events.len(),
+                    "status": "completed",
+                })),
+                error: None,
+            };
+            println!("{}", serde_json::to_string_pretty(&dr)?);
+        } else {
+            println!(
+                "Captured {} announcement(s) from {app} in {seconds}s. Log: {}",
+                events.len(),
+                log_path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// A buffer for the in-process view of the capture.
+    ///
+    /// The notification backend is a bounded, self-contained run, so unlike the
+    /// socket path there is no long-lived manager to hang this off; the log
+    /// file is the durable channel and this exists so the events are queryable
+    /// before the process exits.
+    fn buffer_for_capture(&self) -> SpeechEventBuffer {
+        SpeechEventBuffer::new()
+    }
+}
+
+/// Append events to the capture log in the NDJSON spelling both taps use.
+#[cfg(target_os = "macos")]
+fn append_events_to_log(log_path: &std::path::Path, events: &[SpeechEvent]) -> Result<()> {
+    use std::io::Write;
+
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .with_context(|| format!("open the speech capture log {}", log_path.display()))?;
+    for event in events {
+        writeln!(file, "{}", serde_json::to_string(event)?)
+            .with_context(|| format!("append to {}", log_path.display()))?;
+    }
+    Ok(())
 }
 
 impl SrStopArgs {
@@ -1032,6 +1326,85 @@ fn read_events_from_log(socket_path: &std::path::Path) -> Result<Vec<SpeechEvent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The version floor that decides which macOS capture path runs.
+    ///
+    /// This is the whole of M3.b2's "where needed": the provider path cannot
+    /// exist below macOS 13.0 because
+    /// `AVSpeechSynthesisProviderAudioUnit` is annotated
+    /// `API_AVAILABLE(…, macos(13.0), …)`, while the notification path reaches
+    /// back to 10.7. The e2e cannot reach this decision at all — the only
+    /// managed image is 26.5, where the version arm always picks `Provider` —
+    /// so the sub-13.0 half of the rule has no other guard.
+    ///
+    /// Verified non-vacuous by changing `MACOS_PROVIDER_MIN_VERSION` to
+    /// `(10, 7)`: the 12.6 and 10.15 cases fail with
+    /// `left: Provider, right: Notification`.
+    #[test]
+    fn the_provider_path_is_selected_only_from_macos_13_0_up() {
+        let auto =
+            |version: &str| resolve_macos_speech_backend(Some("auto"), Some(version)).unwrap();
+
+        // Below the floor there is no synthesis-provider API to register.
+        assert_eq!(auto("10.15"), MacosSpeechBackend::Notification);
+        assert_eq!(auto("12.6"), MacosSpeechBackend::Notification);
+        assert_eq!(auto("12.7.6"), MacosSpeechBackend::Notification);
+        // The floor itself is inclusive.
+        assert_eq!(auto("13.0"), MacosSpeechBackend::Provider);
+        assert_eq!(auto("13.0.1"), MacosSpeechBackend::Provider);
+        assert_eq!(auto("14.5"), MacosSpeechBackend::Provider);
+        // The only version this milestone actually measured.
+        assert_eq!(auto("26.5"), MacosSpeechBackend::Provider);
+        // A major-only string is a valid productVersion.
+        assert_eq!(auto("13"), MacosSpeechBackend::Provider);
+        assert_eq!(auto("12"), MacosSpeechBackend::Notification);
+    }
+
+    /// An explicit `--backend` must beat the version rule in *both*
+    /// directions.
+    ///
+    /// The forcing direction is load-bearing for the milestone: M3.b2's test
+    /// exercises the fallback on an image where the provider path works, so an
+    /// `auto` that could not be overridden would make the fallback
+    /// unmeasurable on every image this repository can reach.
+    #[test]
+    fn an_explicit_backend_overrides_the_version_rule_in_both_directions() {
+        assert_eq!(
+            resolve_macos_speech_backend(Some("notification"), Some("26.5")).unwrap(),
+            MacosSpeechBackend::Notification,
+            "the fallback has to be forceable on an image new enough for the provider"
+        );
+        assert_eq!(
+            resolve_macos_speech_backend(Some("provider"), Some("12.6")).unwrap(),
+            MacosSpeechBackend::Provider,
+            "and the provider has to be forceable, so a wrong version read cannot hide it"
+        );
+        // Spelling is tolerated the way a CLI flag has to be.
+        assert_eq!(
+            resolve_macos_speech_backend(Some(" Notification "), Some("26.5")).unwrap(),
+            MacosSpeechBackend::Notification,
+        );
+        assert!(resolve_macos_speech_backend(Some("provider-ish"), Some("26.5")).is_err());
+    }
+
+    /// An unreadable version keeps the *complete* path rather than silently
+    /// degrading to announcements-only, which would present as "the screen
+    /// reader went quiet" with nothing in the output to say why.
+    #[test]
+    fn an_unreadable_version_keeps_the_provider_path() {
+        for version in [None, Some(""), Some("tahoe"), Some("x.y")] {
+            assert_eq!(
+                resolve_macos_speech_backend(Some("auto"), version).unwrap(),
+                MacosSpeechBackend::Provider,
+                "productVersion {version:?}"
+            );
+        }
+        assert_eq!(
+            resolve_macos_speech_backend(None, Some("12.6")).unwrap(),
+            MacosSpeechBackend::Notification,
+            "an absent --backend is `auto`, not `provider`"
+        );
+    }
 
     /// The log suffix is appended to the whole socket path, never substituted
     /// for its extension.

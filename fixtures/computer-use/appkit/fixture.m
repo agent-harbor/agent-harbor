@@ -135,12 +135,55 @@
   NSApplication.sharedApplication.mainMenu = mainMenu;
 }
 
+// Request that an assistive application speak `text` (M3.b2).
+//
+// This is the *only* macOS mechanism by which an application can put a string
+// into the screen reader's mouth, and it is what the M3.b2 notification
+// fallback observes: `NSAccessibilityAnnouncementRequestedNotification`
+// carries the string under `NSAccessibilityAnnouncementKey`, and an
+// `AXObserver` created with `AXObserverCreateWithInfoCallback` receives it as
+// `kAXAnnouncementKey`.
+//
+// Two details are load-bearing rather than decorative:
+//
+//   * it is posted for the *application* element, which is what
+//     NSAccessibilityConstants.h says to do ("This notification should be
+//     posted for the application element") and what the observer registers on;
+//   * NSAccessibilityPriorityKey is required for this notification, not
+//     optional, so it is always supplied.
+//
+// Nothing here changes the exposed accessibility tree, which is why the
+// fixture's golden contract is untouched by this addition.
+- (void)announce:(NSString *)text {
+  NSAccessibilityPostNotificationWithUserInfo(
+      NSApplication.sharedApplication,
+      NSAccessibilityAnnouncementRequestedNotification, @{
+        NSAccessibilityAnnouncementKey : text,
+        NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh),
+      });
+}
+
 - (void)loginClicked {
   [self setStatusText:@"Status: Logged in"];
+  // Classifies as `label` under the shared classifier, giving the fallback a
+  // third reachable kind.
+  [self announce:@"Login button activated"];
 }
 
 - (void)saveAction {
   [self setStatusText:@"Status: Saved"];
+
+  // Two announcements from one keyboard-reachable trigger (Cmd+S), chosen so
+  // that a capture that measures nothing cannot pass:
+  //
+  //   * they classify into two *different* kinds (`alert`, then
+  //     `announcement`), so a tap that hardcoded one kind fails; and
+  //   * the first carries a C0 control character and doubled spaces, so the
+  //     "normalized utterance" the milestone asks about is a real assertion
+  //     rather than an identity — the observed text must be
+  //     "Alert: changes were saved", not the bytes posted here.
+  [self announce:@"Alert:\001  changes  were saved"];
+  [self announce:@"Agent Harbor announcement fallback online"];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
