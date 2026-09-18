@@ -231,7 +231,17 @@
 *** Outstanding Tasks
     - [ ] Decide whether `repro dev-env export` should apply tool ops, and
           what that means for the deactivation tamper seal.
-    - [ ] Write `repro.lock` once the bill of materials is complete.
+    - [ ] Write `repro.lock`. The bill of materials IS complete now
+          (M2 closed the last of it), and the v2 committed-lock schema does
+          carry what would need pinning: `packages = [{ name, version,
+          source, selection }]`, the solved graph. What is missing is the
+          input side. `repro lock solve` / `refresh` resolve their inputs
+          from a `repro.solver` sidecar or a compiled recipe adjacent to
+          the lock, and this project has declared no `lockFile`, so there
+          is nothing for the verb to read. The step that closes it is a
+          `lockFile` declaration in `repro.nim` plus a decision about which
+          platform the committed lock describes — the solved graph is
+          per-platform, and this repository is built on three.
 
 ** M1: Rust toolchain floor
    :PROPERTIES:
@@ -312,8 +322,18 @@
 
 *** Outstanding Tasks
     - [ ] Widen from one crate to the full `just test-rust` selector.
-    - [ ] Port `CARGO_TARGET_DIR` and the workspace rustc wrapper that
-          `scripts/nix-env.sh` sets into `devEnv:`.
+    - [X] `CARGO_TARGET_DIR` and the workspace rustc wrapper. Answered
+          rather than ported: neither belongs in the Windows dev env, and
+          `scripts/nix-env.sh` says so itself. That script gates the
+          `RUSTC_WORKSPACE_WRAPPER` export behind a `uname` check that
+          EXCLUDES MSYS and MinGW, with the note that native Windows
+          recipes enter through `repro exec` instead and use Cargo's
+          checkout-local `target/` by default. The wrapper exists to
+          isolate an absolute-path hash that Cargo computes for workspace
+          members on Unix when a shared `CARGO_TARGET_DIR` is in play;
+          without the shared target dir there is nothing to isolate, and
+          giving native Cargo a Bash wrapper would break it. Verified: the
+          activated environment exports neither variable.
     - [ ] Add the arm64 Windows slice once a runner can exercise it.
 
 ** M2: The cargo-built and go-built tool tier, from source
@@ -693,10 +713,23 @@
           and =winCodeSign= (no package). The shape that closes it is
           =ELECTRON_BUILDER_CACHE= pointed at a directory under =.repro/=
           whose =wix/wix-4.0.0.5512.2=, =nsis/…= and =winCodeSign/…=
-          subdirectories are materialised from realized prefixes. Doing
-          =wix= alone would make things WORSE on a host whose cache is
-          already warm: redirecting the cache root forces the other two to
-          re-download. All three, or none.
+          subdirectories are materialised from realized prefixes. It is
+          four entries rather than three, in fact: =nsis-3.0.4.1= and
+          =nsis-resources-3.4.1= are separate cache entries.
+
+          Doing =wix= alone would make things WORSE on a host whose cache
+          is already warm: redirecting the cache root forces the others to
+          re-download. All of them, or none.
+
+          And =winCodeSign= is not simply unpackaged, it is the hard one:
+          the archive bundles Microsoft's =signtool=, so publishing it to a
+          SHARED cache is the same redistribution question M6 raises for
+          the vendor-binary agents, and the answer is probably
+          fetch-on-user-behalf rather than a cache entry. Worth checking
+          first whether =CSC_IDENTITY_AUTO_DISCOVERY=false= avoids
+          resolving it at all: this build had no certificate, and
+          electron-builder still reached for =signtool= before deciding to
+          skip signing.
 
 ** M4: Python, uv, and the lint / prek gate
    :PROPERTIES:
@@ -848,7 +881,14 @@
 
 *** Outstanding Tasks
     - [ ] Declare the ephemeral Postgres, mailpit and the identity stack as
-          dev-env services so the session owns their lifecycle.
+          dev-env services so the session owns their lifecycle. Blocked in
+          reprobuild rather than here, and the name says so: the DSL's
+          `servicePlaceholder` registers a `DevEnvServiceMetadata` into
+          `devEnvServiceRegistry`, and NOTHING reads that registry except
+          the provider codec that round-trips it. Declaring the three today
+          would put a lifecycle claim in the interface artifact that no
+          part of the engine acts on — which is worse than the
+          compatibility shim, because the shim at least works.
 
 ** M6: Coding-agent packages
    :PROPERTIES:
