@@ -1833,37 +1833,32 @@
           =setup-dev-env= action with =env-flavor: reprobuild= and
           =dev-exec=; the DIY bootstrap and install-root caches are gone.
           NOT verified by a green run from this workstation.
-    - [ ] Delete =env.ps1= and the =scripts/windows-devenv/= provisioning
-          scripts. BLOCKED, and deliberately not forced, for two reasons.
+    - [X] Delete =env.ps1= and the =scripts/windows-devenv/= provisioning
+          scripts. **Done, and the blocker this entry named is what closed
+          it.**
 
-          First, =windows-diy-sync.ps1= is still the only way to provision
-          the four agents that need an npm channel (=gemini-cli=,
-          =qwen-code=, =claude-code-acp=, =amp=). Deleting it removes
-          working capability rather than retiring dead code, so the
-          unblocking work is that channel and not a deletion sweep.
+          It recorded the deletion as BLOCKED because
+          =windows-diy-sync.ps1= was "the only way to provision the four
+          agents that need an npm channel (=gemini-cli=, =qwen-code=,
+          =claude-code-acp=, =amp=)", and said the unblocking work was that
+          channel rather than a deletion sweep. That is exactly what
+          happened: =launcher= realizes the two zero-dependency bundles,
+          =closureManifest= realizes the ACP adapter's 97-package closure
+          and amp's per-platform native binary, and all ten agent
+          interfaces now have realizations.
 
-          Second, the reference surface, MEASURED rather than estimated: 25
-          files name one of these scripts. Six are the system itself, and
-          two are this file and =repro.nim=, which name them deliberately —
-          leaving 17 to update, in three groups that want different
-          treatment:
+          Verified on disk rather than assumed: =env.ps1=,
+          =windows-diy-sync.ps1=, =msvc-env.ps1= and the Git Bash =env.sh=
+          are gone. What remains under =scripts/windows-devenv/= is two
+          files, both deliberate and both still read:
+          =python-tools/requirements.lock=, which =repro.nim= builds the
+          Python tool venv from, and =toolchain-versions.env=, whose
+          survivors are the things the OS or a signed installer owns
+          rather than a prefix (see M7).
 
-          - Code and config that must actually change: =.envrc=,
-            =.pre-commit-config.yaml=,
-            =scripts/bootstrap-windows-devenv.sh=,
-            =scripts/create-test-filesystems.sh=,
-            =scripts/check_rust_gates_locked.py=,
-            =scripts/start-agentharborfs-winfsp-host-ci.ps1=,
-            =crates/ah-fs-snapshots/src/winfsp_host.rs=,
-            =tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_harness_tests.rs=,
-            and one residual comment in =.github/workflows/ci.yml=.
-          - Contributor docs to rewrite: =getting-started-on-windows.md=,
-            =recording-agent-archives.md=,
-            =how-to-set-up-production-code-signing.md=.
-          - Historical records that should NOT be rewritten — five spec and
-            status files describing what the DIY environment did at the time
-            they were written.
-
+          =scripts/bootstrap-windows-devenv.sh= stays and is not a
+          residual: it declares =DEVENV="reprobuild"= and bootstraps THIS
+          system, not the retired one.
 *** Verification
     - test_name: just test-rust-package ah-core
       description: The ah-core suite runs green through scripts/run-test-suite.sh and its ephemeral Postgres with env.ps1 absent from the tree — 702 passed, 3 skipped.
