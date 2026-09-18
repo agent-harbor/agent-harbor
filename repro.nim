@@ -98,6 +98,9 @@ import repro_dsl_stdlib/packages/mailpit
 import repro_dsl_stdlib/packages/ergo
 import repro_dsl_stdlib/packages/postgresql
 import repro_dsl_stdlib/packages/piper
+import repro_dsl_stdlib/packages/whisper_ggml_base
+import repro_dsl_stdlib/packages/piper_voice_lessac_medium
+import repro_dsl_stdlib/packages/piper_voice_lessac_medium_config
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
 import repro_dsl_stdlib/packages/wix
@@ -214,6 +217,22 @@ package agentHarbor:
     "neovim >=0.11"
     "windows-terminal"
     "piper"
+
+    ## The weights the Windows installer BUNDLES, so that building it
+    ## needs no network. `provision-voice-models-windows` used to download
+    ## these as a build step, which is a fetch that succeeds on any machine
+    ## with a network and therefore fails at PACKAGING time — not at
+    ## dependency-resolution time — on one without. Declared, they are
+    ## resolved before the build starts and substituted from the shared
+    ## cache on a second machine.
+    ##
+    ## The two Piper entries are one voice: an ONNX graph and the JSON
+    ## config describing its sample rate and phoneme inventory. The runtime
+    ## needs both, so both are declared; `piper` above is the engine that
+    ## reads them.
+    "whisper-ggml-base"
+    "piper-voice-lessac-medium"
+    "piper-voice-lessac-medium-config"
 
     ## The remaining two contributor-gate hooks. ``nixpkgs-fmt-rnix`` is
     ## deliberately NOT here: the retired env.ps1 cargo-installed it, but

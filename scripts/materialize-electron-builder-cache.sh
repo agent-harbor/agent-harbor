@@ -15,18 +15,16 @@
 #
 # Locating a realized prefix
 # --------------------------
-# There is no helper that resolves a declared package to its prefix, so this
-# searches PATH for a file each package is known to contain. That works
-# because a realized prefix contributes the directory CONTAINING its
-# declared `executablePath`:
-#
-#   wix                                candle.exe          at the prefix root
-#   electron-builder-nsis              Bin/makensis.exe    -> parent of Bin
-#   electron-builder-nsis-resources    plugins/x86-unicode/nsis7z.dll
-#   electron-builder-win-code-sign     windows-10/x64/signtool.exe
-#
-# The last two have no program in them and no program near them, which is
-# why this cannot simply use `command -v`.
+# The activated environment publishes every realized package's prefix as
+# `REPRO_PREFIX_<PACKAGE>`, so this reads the answer instead of deriving it.
+# It used to search PATH for a file each package was known to contain and
+# then walk up a hard-coded number of directories — which was necessary
+# because two of these four packages contain no program anywhere
+# (`electron-builder-nsis-resources` is an NSIS plugin tree,
+# `electron-builder-win-code-sign` is a signing bundle nested two levels
+# down), so `command -v` could not find them at all. That encoded each
+# package's internal layout here, where an upstream repackaging would have
+# broken it silently.
 set -euo pipefail
 
 cache="${ELECTRON_BUILDER_CACHE:-}"
@@ -35,26 +33,6 @@ if [[ -z "${cache}" ]]; then
   echo "  The dev env sets it; run this inside 'repro exec'." >&2
   exit 2
 fi
-
-# Find the directory on PATH that holds $1, then walk up $2 levels.
-find_prefix() {
-  local needle="$1" up="$2" dir candidate
-  local IFS=':'
-  for dir in ${PATH}; do
-    [[ -n "${dir}" ]] || continue
-    candidate="${dir}/${needle}"
-    if [[ -e "${candidate}" ]]; then
-      local prefix="${dir}"
-      local i
-      for ((i = 0; i < up; i++)); do
-        prefix="$(dirname "${prefix}")"
-      done
-      printf '%s\n' "${prefix}"
-      return 0
-    fi
-  done
-  return 1
-}
 
 link_entry() {
   local group="$1" dirname="$2" prefix="$3"
@@ -75,20 +53,28 @@ link_entry() {
 
 missing=0
 try_link() {
-  local group="$1" dirname="$2" needle="$3" up="$4" prefix
-  if prefix="$(find_prefix "${needle}" "${up}")"; then
-    link_entry "${group}" "${dirname}" "${prefix}"
-  else
-    echo "materialize-electron-builder-cache: no prefix on PATH contains ${needle}" >&2
+  local group="$1" dirname="$2" var="$3"
+  local prefix="${!var:-}"
+  if [[ -z "${prefix}" ]]; then
+    echo "materialize-electron-builder-cache: ${var} is unset" >&2
     echo "  Is the package declared in repro.nim's uses: block?" >&2
     missing=1
+    return
   fi
+  if [[ ! -d "${prefix}" ]]; then
+    echo "materialize-electron-builder-cache: ${var} points at ${prefix}," \
+      "which is not a directory" >&2
+    missing=1
+    return
+  fi
+  link_entry "${group}" "${dirname}" "${prefix}"
 }
 
 echo "materializing ${cache}"
-try_link wix  wix-4.0.0.5512.2       "candle.exe"                       0
-try_link nsis nsis-3.0.4.1           "makensis.exe"                     1
-try_link nsis nsis-resources-3.4.1   "nsis7z.dll"                       2
-try_link winCodeSign winCodeSign-2.6.0 "signtool.exe"                   2
+try_link wix         wix-4.0.0.5512.2    REPRO_PREFIX_WIX
+try_link nsis        nsis-3.0.4.1        REPRO_PREFIX_ELECTRON_BUILDER_NSIS
+try_link nsis        nsis-resources-3.4.1 \
+  REPRO_PREFIX_ELECTRON_BUILDER_NSIS_RESOURCES
+try_link winCodeSign winCodeSign-2.6.0   REPRO_PREFIX_ELECTRON_BUILDER_WIN_CODE_SIGN
 
 exit "${missing}"

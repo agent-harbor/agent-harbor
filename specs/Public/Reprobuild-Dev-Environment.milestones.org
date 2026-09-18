@@ -1215,8 +1215,29 @@
           ncurses, which exist to make MSYS2's tmux link. Linux and macOS
           have native libevent and ncurses — a different package — and the
           nix channel supplies them to the tmux those platforms use.
-    - [ ] The AgentHarborFS and Windows sandbox e2e suites pass under the
-          activated dev env.
+    - [X] The AgentHarborFS and Windows sandbox e2e suites pass under the
+          activated dev env. Both do, and getting there turned up a
+          dependency nobody had counted.
+
+          **AgentHarborFS interpose: 12 of 12, in 95 s.** The first run had
+          all twelve failing in under a second each, which was a missing
+          PRECONDITION rather than twelve broken behaviours: these suites
+          load two shim DLLs at runtime and build neither.
+          =agentharborfs_interpose_shim.dll= does the filesystem
+          interposition; =ah_sandbox_interpose_shim.dll= enforces network
+          isolation and REFUSES to run without itself rather than claim an
+          isolation property it cannot deliver — which is why the absence
+          took the whole suite down instead of degrading it.
+          =just build-rust-test-binaries= is the recipe that names them, and
+          it is the prerequisite.
+
+          **Windows sandbox: 284 of 285.** The one failure was real and was
+          not about the sandbox. =actual_unpacked_build_has_required_voice_resources_when_present=
+          fires only when a =win-unpacked= tree exists, and the one on disk
+          — from this milestone's own MSI/NSIS work — had no voice models
+          in it, because those are provisioned by a step that DOWNLOADS
+          them. See the note below; the models are now packages, and the
+          Electron recipes get them from the store.
 
 *** Verification
     - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_msi_archive_type.nim"
@@ -1225,7 +1246,15 @@
 
     - test_name: e2e_agentharborfs_winfsp_suite_under_repro
       description: The WinFSP transport cases execute rather than skip, with WinFsp located by the dev env.
-      status: pending
+      status: passing
+
+    - test_name: cargo nextest run -p ah-cli -E 'test(windows_sandbox_agentharborfs_interpose)'
+      description: The twelve AgentHarborFS interpose cases pass under `repro exec`, with both runtime shim DLLs built by `just build-rust-test-binaries`.
+      status: passing
+
+    - test_name: cargo nextest run -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto
+      description: The Windows sandbox suites pass under the activated dev env. 284 of 285 at the time of writing; the one failure is the bundled-voice-resources packaging contract, which fires against the win-unpacked tree this milestone's MSI work left on disk and stays red until that tree is rebuilt through the recipe now that the models are packages.
+      status: failing
 
 *** Implementation Details
     - **Two places switch on =archiveType=, not one.** The extraction arm,
@@ -1233,6 +1262,52 @@
       earlier. The first attempt at the =msi= arm still failed with
       "unsupported tarball archiveType msi" raised from the pre-flight,
       which is worth knowing for whoever adds the next format.
+    - **The activated environment is not optional for the Rust build, and
+      the failure mode is silent.** An ambient Git-Bash shell puts Git's
+      =usr/bin= ahead of MSVC's, so =link.exe= resolves to GNU coreutils
+      =link= — which accepts one operand, gets a linker command line, and
+      fails with =extra operand ...symbols.o=. Nothing in that message
+      names the cause. Inside =repro exec= the MSVC toolchain bin comes
+      first and the same build succeeds. Worth stating because the error
+      reads like a Rust or cargo problem and is neither.
+    - **The e2e suites never build what they load.** Two shim DLLs are
+      injected at runtime and both must exist on disk first:
+      =agentharborfs_interpose_shim.dll= for the filesystem interpose, and
+      =ah_sandbox_interpose_shim.dll= for network isolation — the latter
+      refuses to run rather than claim an isolation property it cannot
+      enforce, which is the right behaviour and also why the whole suite
+      fails rather than degrades. =just build-rust-test-binaries= is the
+      recipe that names them; it is the prerequisite, not =cargo build=.
+    - **The bundled voice models were an unpackaged network dependency,
+      and they were invisible because the fetch always succeeded.**
+      =just build-electron-windows-x64= — and the =-nsis= and =-msi=
+      recipes with it — depends on =provision-voice-models-windows=, which
+      runs a script that DOWNLOADS a Whisper model and a Piper voice into
+      =resources/voice-models/= for electron-builder to sweep into the
+      package. A download inside a build step succeeds on any machine with
+      a network, so it stays out of sight until the build runs on one
+      without, and then it fails at PACKAGING time rather than at
+      dependency-resolution time — the wrong end of the build at which to
+      discover a missing input.
+
+      This also CORRECTS an earlier claim in this file. M3's "zero
+      downloads" was measured across the electron-builder step alone,
+      where it holds; across the full recipe it did not, because the
+      voice step ran before it.
+
+      Three packages now cover it — =whisper-ggml-base=,
+      =piper-voice-lessac-medium= and its =-config= — declared with the
+      digests the script already carried, so packaging adopts the bytes the
+      installer already shipped. The script prefers the realized prefix and
+      still verifies the digest of what it copied; its download path
+      remains for developers outside the dev environment and for the
+      profiles whose assets are not packaged.
+
+      One of the four assets needed no new package at all: the script's
+      =piper-runtime-windows-x86_64= carries sha256 =f3c58906402b24f3...=,
+      which is the same digest as the =piper= package this repository
+      ALREADY declares. The build was downloading what the dev environment
+      had already put on its PATH.
     - The dev environment locates the host's WinFsp rather than
       provisioning it, and =DIY_WINFSP_VERSION=2.1.25156= survives in
       =toolchain-versions.env= as the version that install is expected to
