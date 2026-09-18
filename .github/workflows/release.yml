@@ -1344,10 +1344,12 @@ jobs:
           }
 
       - name: Install JS dependencies
-        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
+        shell: bash
+        run: dev-exec yarn install --immutable
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
+        shell: bash
+        run: dev-exec just build-electron-windows-x64
 
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
@@ -1373,13 +1375,14 @@ jobs:
       # installers are still produced, just unsigned.
       - name: Sign Windows installers (Azure Artifact Signing)
         if: ${{ env.AZURE_CODE_SIGNING_ENDPOINT != '' }}
+        shell: bash
         env:
           AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
           AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: dev-exec bash -euo pipefail -c 'bash scripts/sign-windows-local.sh'
+        run: dev-exec bash scripts/sign-windows-local.sh
 
       - name: Collect Windows artifacts
         run: |

@@ -805,10 +805,12 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies
-        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
+        shell: bash
+        run: dev-exec yarn install --immutable
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
+        shell: bash
+        run: dev-exec just build-electron-windows-x64
 
       - name: Collect Windows artifacts
         run: |
@@ -878,10 +880,12 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install JS dependencies
-        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
+        shell: bash
+        run: dev-exec yarn install --immutable
 
       - name: Install Playwright browsers
-        run: dev-exec bash -euo pipefail -c 'node ./node_modules/playwright/cli.js install chromium firefox'
+        shell: bash
+        run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -897,7 +901,8 @@ jobs:
             cargo-windows-v3-${{ runner.arch }}-
 
       - name: Build test binaries
-        run: dev-exec bash -euo pipefail -c 'just build-rust-test-binaries'
+        shell: bash
+        run: dev-exec just build-rust-test-binaries
 
       # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
       # so the windows_sandbox_agentharborfs_interpose_* integration tests in
@@ -923,7 +928,8 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/3)
-        run: dev-exec bash -euo pipefail -c 'just test-rust-shard ${{ matrix.shard }} 3'
+        shell: bash
+        run: dev-exec just test-rust-shard ${{ matrix.shard }} 3
 
       - name: Unmount AgentHarborFS WinFsp host
         if: always()
