@@ -3225,6 +3225,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-session-supervision"
+version = "0.5.0"
+dependencies = [
+ "ah-activation-store",
+ "ah-domain-types",
+ "ah-local-db",
+ "anyhow",
+ "async-trait",
+ "orgize",
+ "proc-macro2",
+ "regex",
+ "rowan 0.15.18",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.117",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ah-snapshot-service"
 version = "0.5.0"
 dependencies = [
