@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Independent review accepts the bounded assignment-admission correction on frozen foundation root27/tree8768207aa35c188b8391d3d121d0eeeeda631a1d and unchanged platform4/tree618ff332d99c98e20ee177d7c9bc9cb68bf16f73. Fresh independent ledger7de1e842 passes30/30 plus guard,0fail/errors/skips,47.869s total; restored ledger01c10a14 passes30/30 plus guard; strict8dc4e406 and unchanged format600ffb37 pass. Retain fixture REDs26/30 and28/30 and discriminating lock/missing-result controls28/30 and29/30. Exact sources, logs and retirement are in owner-composed-review-20260916/m1-assignment-correction-handoff.md and m1-assignment-correction-audit.json; independent disposition/retirement are in m1-assignment-correction-independent-review.md and m1-assignment-correction-independent-audit.json. Prior independent primitives4/platform17/routing passed; that review identified the now-corrected assignment race, not foundation acceptance. The isolated MSVC CRLF transport correction is now independently reviewed and landed as b0356b28f20d7192f2c03e4c678acb7a3b90d078 on a807fc5f, exact tree 270c0413bd62e764e9ae1f8123a920cc4c58c1d4, carrying only scripts/windows-devenv/env.sh and test-bootstrap-exit.ps1: restored bootstrap4bcf676c passes372 observations, shell-unit1f6defe6 passes9 tests and hooksd2b4d04d passes7 applicable hooks; fresh independent bootstrap455964817656458a859b31610cfd6f0b, shell-unit37f22b27b54d48f89d8c3fd9856df8f7 and hooks20cbc2250b8a403cbb614ebd6219332a repeat those results, and scoped MAIN prek passed exit0 on the two landed paths; the old-parser control8845e09e fails at CRLF after LF passes. Exact evidence is in owner-composed-review-20260916/m1-msvc-crlf-handoff.md, m1-msvc-crlf-audit.json, m1-msvc-crlf-independent-review.md and m1-msvc-crlf-independent-audit.json. SDK drafts remain unaccepted; genuine SDK probe7a1659d3/3ecccc19 reached cl/link and failed uuid.lib resolution due to the now-corrected Bash record terminator, not a missing installed library. No native SDK probe has yet run against the landed parser, so that prerequisite stays exactly as RED as before the landing. Next resume the explicit prepared Windows ONNX SDK and selected canonical native-closure prerequisite, starting with explicit null checks on the loader fixture's OrtGetApiBase/GetApi pointers and proper AH_PREPARED_ORT_SDK_ROOT test-capability enrollment that does not break the existing no-ORT bootstrap lane, then complete required RLS/hosted/remaining strict/root+platform hooks and packaging commit/gitlink/flake.lock alignment without bypass. Foundation remains unlanded. Preserve full runtime161/165 RED and signed-RLS07b8063f pre-test link RED, prior capacity interruption and all historical failures. Resource-table forced-RLS, admission-before-pin retention, physical durability, loaded-runtime/agent closure, native Nix registration, capsule wiring, Unix/full-domain/full-suite qualification and M0/full registry gates remain open. Full just lint-specs remains required; Org stays unstaged. M1 remains in_progress/unaccepted; no M2. Protected tools/seeds/denied cleanup roots remain unchanged.
+  :next_steps: This branch's original Windows-DIY campaign is abandoned. Upstream deleted env.ps1 and the entire Windows DIY provisioning system in c1eb1c9c8 and never carried the ah-test-paths runtime snapshot/driver subsystem this campaign invented; the project is migrating to Reprobuild, whose repro.nim has landed upstream for provisioning with a granular build graph for builds and test execution as the stated next step. The product work was therefore ported onto upstream dev rather than continued in place: commit 851ad263f adds crates/ah-session-supervision, the ah-local-db ledger foundation and its M1 integration tests, the ah-credentials account references, and this specification. During that port the local migration pair 20260917000001_namespace_session_effects was renumbered to 20260918000002 because it collided with upstream 20260917000001_add_policy_decision_log in both the sqlite and postgres directories. Not ported: everything targeting env.ps1, scripts/windows-devenv or ah-test-paths runtime snapshots, and the review-recording-daemon containment work upstream fixed independently in 4d8396d1f. Next: wire the ported modules into ah-local-db/src/lib.rs, ah-domain-types, ah-core, ah-activation-store and ah-proc-contain against current upstream, then re-derive M1 verification from targets that exist today. Every gate, seed, receipt and UUID in the historical checkpoints ran against deleted infrastructure and is evidence of past work only. M1 remains in_progress; no milestone is complete.
   :last_updated: 2026-09-18
   :current_milestone: M1
-  :executive_summary: Typed payloada807fc5f, SQLitec4d09e693 and generic filesystem lifetime460e6cf99 remain landed. The unlanded ledger/profile/hosted-schema foundation now includes a source-lock-before-read assignment fix and fail-closed checked missing-row handling. Real PostgreSQL and independent file-backed WAL SQLite races pass; controlled removal reproduces stale assignment publication and unauthorized pin/allocation effects. Restored full ledger30 plus guard, focused strict and final formatting pass. Independent review accepts only this correction with fresh ledger30 plus guard; the separate MSVC CRLF transport fix is independently reviewed and landed as b0356b28f with actual parser/nested-environment regression coverage and repeated bounded gates, which unblocks but does not itself satisfy the native SDK prerequisite. Explicit prepared ONNX SDK/canonical closure drafts remain unaccepted and native-ORT-blocked broader validation remains pending; full runtime161/165 stays RED, M1 remains in_progress, and no M2 work has begun.
+  :executive_summary: The durable session supervision product work now lives on upstream dev as commit 851ad263f: the ah-session-supervision crate, the ah-local-db session-supervision ledger with its migrations and M1 integration tests, the ah-credentials account references, and this specification. That commit is purely additive and not yet wired into the workspace shared modules, so it is not expected to build. The campaign's former verification methodology -- prepared-only Windows DIY activation, installed runtime seeds and the bespoke ah-test-paths snapshot/publication driver -- is abandoned rather than carried forward, because upstream deleted the first two and never adopted the third. Per specification section 7.1 the CLI surface stays thin: supervision extends RunningAgent::set_model, the session-file converter, the existing branch requests and ah agent command switch-os through one durable SessionContinuationOperation coordinator, adding no competing resource. M1 remains in_progress and unaccepted; its verification entries still reference retired targets and must be re-derived.
   :END:
 
 * Introduction
@@ -25,105 +25,86 @@
 
 ** Current implementation reality
 
-  Owner/resolver prerequisite =6348281d0974dec2bc6c914f46aa5cac9a55b13f=
-  landed with exact tree =faab062a1161393750d08d1da8f10496616a3c98=.
-  The 67-file commit includes retained exact-process daemon replacement,
-  retryable failed retirement, typed runtime resolvers and their consumers,
-  complete native argument batching, and explicit Nextest profile forwarding.
-  Unrelated preparation, credentials, ACP and launcher changes were preserved;
-  the normal index is empty. No milestone is newly completed.
+  This campaign's original approach is abandoned. This section records what is
+  actually true; the historical checkpoints further below do not.
 
-  Owner-commit default-profile real-AH run =55038= passes 1/1, zero skipped,
-  206.354 seconds, UUID =6ddf1ec3-5f01-42dc-9b94-5c50a9a34ae7=. Both native
-  retirement/root-absence receipts and independently checked roots pass.
-  The new composite cell uses its existing finite focused 600-second budget
-  under a test-specific default override; no operation deadline or assertion
-  changed. Focused real-AH =94802= and prior-owner runtime =60210=161/161 remain
-  separately qualified historical evidence. That owner commit passed strict
-  workspace Clippy and twelve matching hooks; the follow-up's independent
-  runtime/lint results below do not establish full-workspace test acceptance.
+*** What happened
 
-  The review checkpoint retains an unintended commitlint stash/restore event:
-  sealed publication and all compiler retirement completed at 07:03:30 UTC,
-  before the 07:05:02 source stash. The running test consumed immutable copied
-  binaries, and all 41 captured proposal sources match. Future commitlint
-  must use a verified no-stash invocation or its configured entry directly.
+  The branch that produced those checkpoints diverged from mainline at
+  =38cfdb244= on 2026-08-24 and fell 492 commits behind. In that window
+  upstream deleted =env.ps1= and the entire Windows DIY provisioning system
+  (=c1eb1c9c8=), leaving only =toolchain-versions.env= and a Python lock under
+  =scripts/windows-devenv/=. Upstream also never carried the =ah-test-paths=
+  runtime snapshot/publication driver that this campaign invented: upstream's
+  =crates/ah-test-paths= is =Cargo.toml=, =src/lib.rs= and one
+  worktree-isolation test. The project is migrating to Reprobuild; =repro.nim=
+  has landed upstream for provisioning, and expressing builds and test
+  execution as a granular build graph is the stated next step.
 
-  The separate closed native lane now passes all 25 inventoried units under
-  the unchanged default profile: CLI12 (=49b84ca9-f89c-41ec-8c06-a2a674d5786f=),
-  daemon2 (=89ad3044-d089-4750-acf7-4b26343b335e=) and TUI11
-  (=b159a175-8257-4ee4-b856-044694c2c33c=). Independent literal-name inventories,
-  source hashes, durable logs and exact native retirement/root absence are
-  retained in =owner-composed-review-20260916/unit-*-verification.json=.
-  The fixed preparation-recipe assertion is included in CLI12. That receipt
-  predates only the subsequent daemon =cfg(test)= fixture correction; daemon
-  production and CLI sources are unchanged, not a claim of whole-source equality.
-  The first recorder run timed out because its shorter Nextest lifetime could
-  not serve the longer-lived inherited TEMP scope; flushed diagnostics exposed
-  the pre-connect rejection. The corrected exact self-exec fixture proves its
-  private ownership, retains every original IPC assertion and confirms child
-  retirement. Three deterministic cleanup-policy cases preserve a sentinel on
-  unconfirmed retirement; they do not simulate actual Windows failures. Both
-  failed runs and the intermediate pass remain retained. No timeout or assertion
-  was weakened. The daemon2 receipt predates only the subsequent diagnostic
-  =eprintln!= to non-panicking =writeln!= correction; fixture behavior and
-  assertions are unchanged, not a claim of whole-source equality.
-  Independent routing and the normal configured =single= runtime pass162/162,
-  zero skipped, UUID =d45aded7-2b64-4682-8cb2-98a1d05789fc=. Additional concurrent
-  =default= coverage remains open:146passed,14failed,2timed out, zero skipped.
-  Five direct incomplete-classifier errors expose an existing publication race;
-  the other failures are not assumed to share that cause. Original lint failure
-  =39730= and all failure evidence remain in =unit-review-findings.md=.
-  After the diagnostic-only correction, configured full hooks =17516= pass,
-  including strict workspace Clippy; no source/path/index/seed changes occurred.
-  =unit-review-hooks-d12c328a957a46e397a1863723537a8b.log.result.json= binds that
-  result. Independent review landed the corrected nine-file patch as
-  =bb7ce8cfa2e96455a46421e2c8f0d57d735d8344= on =6348281d0=, exact tree
-  =a052a4464295dfd03eaf16b461b9fc5752a66f18=. The landing receipt verifies
-  all154 MAIN and11 candidate saved working-file bytes unchanged, both normal
-  indices empty and candidate HEAD synchronized. No push occurred. Only this
-  unstaged status was subsequently updated; full spec lint remains required.
-  These are bounded candidate-source receipts, not acceptance of unrelated
-  dirty MAIN changes or the complete workspaces.
-  The uncommitted classifier candidate publishes a complete immutable v1 base
-  before allocation and a separately protected witness before resume. Final
-  correction regressions8/8, proc63/63 and all8 matching hooks pass; exact native roots are
-  absent. Older readers classify the base but deny private admission; this is
-  not full rolling-version compatibility. Historical normal runtime160/162 predates
-  the reparse-pin and retirement-retry corrections: bootstrap interruption hits its original20s
-  deadline, and the newly observed preserved-mtime campaign reaches cumulative180s
-  after its invalidation assertions passed. Timing causality/comparison remains
-  a landing prerequisite. Source hashes, JUnit, cleanup and qualifications are in
-  [[file:D:/ah-codex-targets/long-temp-review-20260915-327bcae4/target/test-logs/owner-composed-review-20260916/classifier-implementation-handoff.md][the classifier publication checkpoint]].
-  Independent review first reproduced foreign deletion in both final/staging
-  retirement-retry cells; the original RED evidence remains in
-  [[file:D:/ah-codex-targets/long-temp-review-20260915-327bcae4/target/test-logs/owner-composed-review-20260916/classifier-independent-review.md][the independent classifier review]].
-  The correction retains the original file object across retries, verifies each
-  named alias without following reparse replacements and deletes through that
-  same pinned handle. Removed, absent or foreign aliases are never revisited.
-  The reviewer regression and new partial-cleanup/locked/reparse/error cells pass;
-  final focused =64926=8/8, proc =28164=63/63 and hooks =82711= all pass with
-  unchanged source/index/seed. Exact native and fixture work roots are absent.
-  Only the scoped sources were synchronized; no staging or commit occurred.
-  Source hashes, native semantics, receipts and remaining qualifications are in
-  [[file:D:/ah-codex-targets/long-temp-review-20260915-327bcae4/target/test-logs/owner-composed-review-20260916/classifier-retirement-handoff.md][the classifier retirement correction checkpoint]].
-  Subsequent independent review passes final-source8/8 (UUID
-  =8a8de137-dc30-45a5-8a36-7619ba5f3e41=), bootstrap17.950s under its original20s
-  limit, and canonical176.432s under unchanged180s total/60s phase limits.
-  Canonical controller-crash retirement completes175.997s before enclosing
-  fallback; the narrow timing margin remains a reliability risk, not proof of
-  environmental causality. Both current cases and all exact outer/nested roots
-  retire successfully. Historical full-suite REDs remain retained.
-  Fresh scoped approval lands =fb609efda2d1810fc4db348cfcd0291959c52929=,
-  exact tree =ad9bb2c29f781b0483d7e3754041d9eac03c0517= on =bb7ce8cfa=,
-  with only four source files. All158 captured working-file bytes are preserved;
-  MAIN/candidate HEADs match and both normal indices are empty. No push occurred.
-  Review and landing evidence are in
-  [[file:D:/ah-codex-targets/long-temp-review-20260915-327bcae4/target/test-logs/owner-composed-review-20260916/classifier-retirement-review.md][the independent retirement review]].
-  Broader native/default, full-root/platform, held-terminal and full spec-lint
-  gates remain open. M1 remains =in_progress= and unaccepted.
+  The product work was therefore ported onto upstream rather than continued in
+  place. Commit =851ad263f=, on upstream =1c1d87713=, adds as pure additions:
 
+  - =crates/ah-session-supervision=, the M1 product crate.
+  - The =ah-local-db= session-supervision ledger: =session_obligations.rs=,
+    its migrations, and the M1 integration tests with their support modules.
+  - The =ah-credentials= account reference work.
+  - This specification and this milestone record.
+
+  During the port the local migration pair
+  =20260917000001_namespace_session_effects= was renumbered to
+  =20260918000002=, because it collided with upstream's
+  =20260917000001_add_policy_decision_log= in both the sqlite and postgres
+  directories and sqlx requires unique migration versions. The file bytes are
+  unchanged and were verified identical by blob hash; the two =include_str!=
+  references in =effect_namespace_upgrade.rs= were updated to match.
+
+*** What was deliberately not ported
+
+  - Everything targeting =env.ps1=, =scripts/windows-devenv/=, or the
+    =ah-test-paths= runtime snapshot/driver subsystem.
+  - The prepared-only Windows DIY activation, the installed runtime seeds, and
+    the publication/lease machinery every historical gate below depended on.
+  - The Windows ONNX SDK prerequisite draft, which existed only to satisfy
+    that machinery.
+  - The review-recording-daemon containment work: upstream fixed the same
+    problem independently in =4d8396d1f=.
+
+*** Status of the evidence recorded below
+
+  Every gate, seed, receipt, UUID and RED/GREEN claim in the historical
+  checkpoints ran against infrastructure that no longer exists. They record
+  past work; they are not evidence about the current tree. No verification
+  entry in this file should be read as currently satisfied -- including those
+  marked =passing= -- because the targets they name have been retired.
+
+*** What remains
+
+  - Wire the ported modules into the shared files they need:
+    =ah-local-db/src/lib.rs=, =ah-domain-types=, =ah-core=,
+    =ah-activation-store= and =ah-proc-contain=, merged against current
+    upstream rather than replayed from the campaign branch.
+  - Re-derive M1's verification from targets that exist today, under the
+    project's stated rules: the build system builds the binaries tests need,
+    tests consume them from their expected locations, and tests never build
+    binaries themselves.
+  - Per specification section 7.1 the CLI surface stays thin. Supervision
+    extends =RunningAgent::set_model=, the session-file converter, the
+    existing branch requests, and =ah agent command switch-os= through one
+    durable =SessionContinuationOperation= coordinator. It adds no competing
+    resource and performs no conversion, allocation or process exit in the
+    CLI. Both gaps section 7.1 names remain open: the REST model handler
+    records an envelope without dispatching to a live registry, and branch
+    requests still inherit the parent's agent and executor.
+
+  M1 remains =in_progress= and unaccepted. No milestone is complete.
 ** Earlier checkpoints (historical, not current status)
+
+  These checkpoints are retained for provenance only. They describe gates run
+  against the deleted Windows DIY environment and the retired =ah-test-paths=
+  snapshot driver, so their receipts, seeds, UUIDs and pass/fail claims do not
+  describe the current tree. Do not treat any of them as a satisfied
+  requirement, and do not rerun them: the commands and targets they name are
+  gone.
 
   The review-confirmed Windows replacement defects are corrected in a frozen,
   uncommitted six-file slice: =ah-daemon/Cargo.toml= and =service_lifetime.rs=,
