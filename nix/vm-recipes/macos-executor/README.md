@@ -1,6 +1,6 @@
 <!-- Copyright 2026 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword -->
+<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword subrole -->
 
 # macOS managed executor image (M0.d)
 
@@ -28,8 +28,20 @@ nix/vm-recipes/macos-executor/build-macos-executor-image.sh \
                      | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/ah" \
     --keep-running
 
+# Console auto-login only takes effect on the NEXT boot, and the builder does
+# not reboot. Without this the console user is still `admin`, and the M3.c
+# contract test correctly fails at "the executor account holds a long-lived
+# Aqua session". Reboot once, then wait for the guest to come back.
+sshpass -p admin ssh admin@"$(tart ip ah-macos-executor)" sudo shutdown -r now
+
 AH_MACOS_EXECUTOR_VM=ah-macos-executor just computer-use-macos-managed-executor-image
 ```
+
+> **Always build a fresh guest.** Re-provisioning one that has already reached
+> the login window cannot suppress Setup Assistant — that suppression only lands
+> before the executor account's first console login. A redeployed guest presents
+> as "the fixture's window has no accessibility element", which is a stale guest,
+> never a reader bug. Delete it and build again.
 
 The builder refuses VM names belonging to other fleets (`repro-vm-…`), writes
 SSH host keys to a throwaway file rather than `~/.ssh/known_hosts`, and never
@@ -291,6 +303,82 @@ Stage B test currently configures it itself.
 The off-console session does persist correctly: it survives the creating process
 exiting and the SSH connection closing, and `SLSReleaseSession` still reaps it
 asynchronously afterwards.
+
+### The long-lived isolated session (M3.c)
+
+That follow-up is now closed: **the provisioner establishes the session**. The
+`isolatedSession` block in `image.json` records the mechanism and step 9 of the
+provisioner applies it — `autoLoginUser` in
+`/Library/Preferences/com.apple.loginwindow` plus `/etc/kcpassword`, written
+together because setting the name while leaving another account's password
+behind makes loginwindow attempt the login, fail, and sit at the login screen
+forever. A freshly built guest reports `kCGSSessionUserNameKey = agent-harbor`,
+`kCGSessionLoginDoneKey = TRUE` and a live `gui/<uid>` on first boot.
+
+Work is dispatched into that session as a **per-invocation LaunchAgent whose
+`ProgramArguments[0]` is the signed bundle executable**, bootstrapped with
+`launchctl bootstrap gui/<uid>`. That is not a stylistic choice: TCC attributes
+a decision to the responsible process, a launchd job is its own, and wrapping
+the binary in a shell script would move responsibility onto `/bin/sh` and lose
+the grant silently. `/usr/local/bin/ah-isolated` is the companion runner, for
+the same reason `ah-executor-doctor` exists:
+
+```bash
+ah-isolated desktop tree --app Fixture --json
+```
+
+Verified by `just computer-use-macos-isolated-session`.
+
+### Build fresh. Never re-provision a guest that has already logged in
+
+This is the one operational rule that is easy to violate and expensive to
+diagnose, so it gets its own section.
+
+On a **freshly built** guest — `build-macos-executor-image.sh --name <fresh>`,
+which clones the pinned base and provisions it before the executor account has
+ever reached a login window — the session comes up clean. There is no
+`Setup Assistant`/`MiniBuddy` process in it, an application has a real
+`AXUIElement` window, and every control the fixture's golden contract names is
+reachable:
+
+```text
+AX-TRUSTED=1
+AX-WINDOWS rc=0 count=1
+AX role=AXApplication title=Agent Harbor Test Fixture
+AX   role=AXWindow title=Agent Harbor Test Fixture
+AX     role=AXStaticText value=Username … AXButton title=Login … AXStaticText value=Status: Ready
+AX-RESULT OK nodes=43
+```
+
+Re-running the provisioner against a **long-lived** guest whose executor account
+has already logged in once does not produce that, and cannot. Setup Assistant
+suppression works by seeding the account's `com.apple.SetupAssistant.plist` from
+the admin account before that account's first console login; after the first
+login it is too late. `Setup Assistant -MiniBuddyYes` then owns a full-screen
+`loginwindow` window at layer 2004, and from inside that session an
+application's window is not vended as an accessibility element at all:
+
+```text
+AXWindows err=0 count=1
+  win[0] equalsApp=1 role=AXApplication pos=<err -25205> size=<err -25205>
+```
+
+`AXWindows[0]` is `CFEqual` to the **application** element and answers
+`kAXErrorAttributeUnsupported (-25205)` for position, size and subrole, so
+nothing below the window is reachable. That symptom reads exactly like a broken
+accessibility reader or a macOS-version regression, and it is neither — it is a
+stale guest. **Delete it and build a fresh one; do not debug the reader.**
+
+Two related notes, both measured while chasing this:
+
+- The `DidSee*` keys are not the gate. The admin account has seven of them still
+  `0` and gets no MiniBuddy, while an account with thirty-two set to `TRUE` can
+  still get it. Seeding the whole plist from an account that has demonstrably
+  completed setup is exact by construction and does not drift when Apple adds a
+  pane, which is why the provisioner does that instead.
+- Do **not** try to kill Setup Assistant when you do meet it. It is part of the
+  login, and `pkill` on it logs the session out (`kCGSessionIsLoggingOutKey`
+  turns `TRUE` and `gui/<uid>` disappears).
 
 ## Verified on
 

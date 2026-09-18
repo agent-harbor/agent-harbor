@@ -365,7 +365,120 @@ if [[ -n "$helper_source" && -f "$helper_source" ]]; then
 fi
 echo "    recorded $session_dir/session-creation.json (not executed - Stage B)"
 
-# --- 9. The provisioned-state manifest --------------------------------------
+# --- 9. The long-lived isolated Aqua session (M3.c) ---------------------------
+#
+# M0.d staged the session-creation method but deliberately created no session.
+# M3.c needs one that is *long-lived* and is a property of the image rather than
+# of whatever a test happened to configure, and M0.c Stage B established that
+# console auto-login for the executor account is the only mechanism that gives
+# an account a working Aqua session headlessly on macOS 26.5.
+#
+# Both halves of auto-login must move together. `autoLoginUser` names the
+# account and /etc/kcpassword holds its obfuscated password; setting the name
+# while leaving another account's password behind makes loginwindow attempt the
+# login, fail, and sit at the login screen forever - which looks exactly like a
+# guest that never finished booting.
+
+step "isolated session: console auto-login for $account_name"
+auto_login_user="$(jq_get isolatedSession.autoLoginUser)"
+kcpassword_path="$(jq_get isolatedSession.kcpasswordPath)"
+loginwindow_prefs="$(jq_get isolatedSession.loginwindowPreferences)"
+dispatch_dir="$(jq_get isolatedSession.dispatchDirectory)"
+isolated_runner="$(jq_get isolatedSession.runner)"
+
+[[ "$auto_login_user" == "$account_name" ]] ||
+  die "isolatedSession.autoLoginUser ($auto_login_user) must be the executor account ($account_name)"
+
+# The account's password is its own name (set in step 1), so the obfuscation
+# below encodes exactly that.
+sudo /usr/bin/python3 -c '
+import sys
+# Apple`s fixed XOR key for /etc/kcpassword, padded to a multiple of 12 bytes.
+key = bytes([0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F])
+pw = sys.argv[1].encode()
+buf = pw + b"\x00" * (12 - (len(pw) % 12))
+open(sys.argv[2], "wb").write(bytes(b ^ key[i % len(key)] for i, b in enumerate(buf)))
+' "$account_name" "$kcpassword_path"
+sudo chmod 600 "$kcpassword_path"
+sudo defaults write "$loginwindow_prefs" autoLoginUser "$auto_login_user"
+echo "    autoLoginUser=$auto_login_user (takes effect on the next boot)"
+
+# A session with Setup Assistant in it is not a usable session.
+#
+# The first console login of a freshly created account starts Setup Assistant,
+# and on this image it takes the display: while it is up, an application the
+# executor launches has a `gui/<uid>` job, a menu bar, and an AX-reachable
+# application element -- but its window never gets an accessibility presence.
+# `AXWindows` reports `count = 1` whose single element answers `AXRole =
+# AXApplication` with no position or size, so the golden-contract controls are
+# absent from the tree and every read looks like an empty app.
+#
+# Killing it is not an option either: Setup Assistant is part of the login, and
+# `pkill` on it logs the session out (measured: kCGSessionIsLoggingOutKey turns
+# TRUE and gui/<uid> disappears). It has to be suppressed *before* the first
+# login instead, which is what these keys do.
+step "suppressing Setup Assistant for $account_name"
+setup_prefs="$account_home/Library/Preferences/com.apple.SetupAssistant.plist"
+admin_setup_prefs="/Users/$(whoami)/Library/Preferences/com.apple.SetupAssistant.plist"
+sudo mkdir -p "$account_home/Library/Preferences"
+
+# The gate is *not* the `DidSee*` keys, which is the obvious guess and the wrong
+# one: measured on this image, the admin account -- for which MiniBuddy does not
+# run -- has `DidSeeAppStore`, `DidSeeSyncSetup`, `DidSeeTouchIDSetup` and four
+# others still 0, while an executor account with thirty-two of them set to TRUE
+# still got MiniBuddy. What the admin has and a fresh account does not is the
+# `InitialAccount*`, `LastSeen*` and `MiniBuddy*` bookkeeping that Setup
+# Assistant writes when it finishes.
+#
+# So rather than guessing at that bookkeeping key by key, the image copies it
+# from an account that has demonstrably been through setup: the base image's own
+# admin. That is exact by construction and does not drift when Apple adds a
+# pane.
+if [[ -f "$admin_setup_prefs" ]]; then
+  sudo cp "$admin_setup_prefs" "$setup_prefs"
+  echo "    seeded from $admin_setup_prefs"
+else
+  echo "    WARNING: $admin_setup_prefs is missing; MiniBuddy may hold the session" >&2
+fi
+sudo chown "$account_name:staff" "$setup_prefs"
+sudo chmod 600 "$setup_prefs"
+# This account is not the Mac's initial account, whatever the seed says, and
+# there is no setup left to resume.
+sudo -u "$account_name" defaults write "$setup_prefs" InitialAccountOnMac -bool FALSE
+sudo -u "$account_name" defaults write "$setup_prefs" MiniBuddyShouldLaunchToResumeSetup -bool FALSE
+sudo -u "$account_name" defaults write "$setup_prefs" MiniBuddyLaunchReason -int 0
+sudo -u "$account_name" defaults write "$setup_prefs" LastSeenBuddyBuildVersion -string "$(sw_vers -buildVersion)"
+sudo -u "$account_name" defaults write "$setup_prefs" LastSeenCloudProductVersion -string "$(sw_vers -productVersion)"
+echo "    $setup_prefs"
+
+# Where dispatched jobs put their plists and captured output. Sticky-writable so
+# the dispatching leg (root, or the admin account over SSH) and the in-session
+# leg (the executor account) can both use it without one owning the other's
+# files.
+sudo mkdir -p "$dispatch_dir"
+sudo chmod 1777 "$dispatch_dir"
+
+# A companion runner, for the same reason ah-executor-doctor exists: so nobody
+# has to remember which environment variable selects the isolated backend, and
+# so the dispatch runs with enough privilege to bootstrap into another user's
+# GUI domain.
+sudo tee "$isolated_runner" >/dev/null <<RUNNER
+#!/bin/sh
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Run an \`ah desktop\` verb against this image's long-lived isolated Aqua
+# session. The verb itself executes as a LaunchAgent inside gui/$account_uid, so
+# TCC attributes it to the signed bundle identity rather than to sshd.
+set -eu
+exec sudo env AH_DESKTOP_SESSION_BACKEND=macos-isolated \\
+  AH_MACOS_ISOLATED_MANIFEST="$manifest_path" \\
+  "$bundle_path/$bundle_exec" "\$@"
+RUNNER
+sudo chmod 755 "$isolated_runner"
+echo "    runner $isolated_runner"
+
+# --- 10. The provisioned-state manifest --------------------------------------
 
 step "manifest: $manifest_path"
 cdhash="$(codesign -dv --verbose=4 "$bundle_path" 2>&1 | sed -n 's/^CDHash=//p')"
@@ -374,7 +487,7 @@ cdhash="$(codesign -dv --verbose=4 "$bundle_path" 2>&1 | sed -n 's/^CDHash=//p')
 # terminate whatever literal it was embedded in.
 /usr/bin/python3 -c '
 import json, subprocess, sys, time
-name, uid, path, identifier, requirement, cdhash = sys.argv[1:7]
+name, uid, path, executable, identifier, requirement, cdhash, auto_login, dispatch_dir, runner = sys.argv[1:11]
 print(json.dumps({
     "provisionedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "productVersion": subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip(),
@@ -382,12 +495,24 @@ print(json.dumps({
     "account": {"name": name, "uid": uid},
     "bundle": {
         "path": path,
+        # Recorded explicitly so the routing code never has to assume the
+        # layout inside the bundle: this is the exact argv[0] a dispatched
+        # LaunchAgent must run for TCC to see the signed identity.
+        "executable": executable,
         "identifier": identifier,
         "designatedRequirement": requirement,
         "cdhash": cdhash,
     },
+    "isolatedSession": {
+        "mechanism": "console-auto-login",
+        "autoLoginUser": auto_login,
+        "guiDomain": "gui/" + uid,
+        "dispatchDirectory": dispatch_dir,
+        "runner": runner,
+    },
 }, indent=2))
-' "$account_name" "$account_uid" "$bundle_path" "$bundle_id" "$designated_requirement" "$cdhash" |
+' "$account_name" "$account_uid" "$bundle_path" "$bundle_exec" "$bundle_id" "$designated_requirement" \
+  "$cdhash" "$auto_login_user" "$dispatch_dir" "$isolated_runner" |
   sudo tee "$manifest_path" >/dev/null
 sudo chmod 644 "$manifest_path"
 

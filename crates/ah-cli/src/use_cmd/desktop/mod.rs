@@ -18,7 +18,10 @@ pub mod login_session_cmd;
 pub mod login_surface_registry;
 #[cfg(target_os = "macos")]
 pub mod macos_appium;
+#[cfg(target_os = "macos")]
+pub mod macos_isolated;
 pub mod macos_substrate;
+pub mod mcp_exec;
 pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;

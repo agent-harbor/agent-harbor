@@ -10,7 +10,14 @@
 //! | Platform | Tree source | Element actions | Raw input |
 //! |----------|-------------|-----------------|-----------|
 //! | Linux    | AT-SPI via the Appium WebDriver session | Appium | Appium actions / virtual pointer |
-//! | macOS    | Appium **Mac2** WebDriver session | Mac2 | `CGEvent` |
+//! | macOS, current-user | Appium **Mac2** WebDriver session | Mac2 | `CGEvent` |
+//! | macOS, isolated executor session | `AXUIElement`, inside the managed image's Aqua session | `AXUIElement` | `CGEvent` |
+//!
+//! The macOS isolated row is Computer-Use **M3.c**; [`super::macos_isolated`]
+//! explains why it cannot use Mac2 (XCTest needs a full Xcode the managed image
+//! does not carry) and why the work is dispatched through
+//! `launchctl bootstrap gui/<uid>` rather than simply run (TCC attributes to the
+//! responsible process, and the image revokes the blanket `sshd` grant).
 //!
 //! Routing through one module keeps the per-verb command code platform-free,
 //! so a change to the vocabulary or the session-resolution rules lands in a
@@ -57,6 +64,14 @@ pub async fn fetch_tree(
 
     #[cfg(target_os = "macos")]
     {
+        // Computer-Use M3.c: the managed executor image's long-lived
+        // `agent-harbor` Aqua session reads through `AXUIElement`, not Mac2 —
+        // Mac2 is XCTest and needs a full Xcode the image does not carry. See
+        // `super::macos_isolated`.
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.fetch_tree(app, max_depth).await;
+        }
+
         let mac2 = macos::open(session, force_new, endpoint, app).await?;
         let tree = mac2.client().read_tree(mac2.id(), max_depth).await;
         mac2.close().await;
@@ -88,6 +103,9 @@ pub async fn fetch_tree(
 pub async fn type_text(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.type_text(text).await;
+        }
         let text = text.to_string();
         return tokio::task::spawn_blocking(move || super::macos_substrate::type_text(&text))
             .await?;
@@ -104,6 +122,9 @@ pub async fn type_text(text: &str) -> Result<()> {
 pub async fn press_key(combo: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.press_key(combo).await;
+        }
         let combo = combo.to_string();
         return tokio::task::spawn_blocking(move || super::macos_substrate::press_key(&combo))
             .await?;
@@ -128,6 +149,9 @@ pub async fn perform_action(
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.perform_action(path, action, value).await;
+        }
         let mac2 = macos::open(session, force_new, endpoint, app).await?;
         let outcome = async {
             let element = mac2.client().element_at_path(mac2.id(), path).await?;
@@ -160,6 +184,9 @@ pub async fn focus_element(
 pub async fn click_at(x: f64, y: f64, button: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.click_at(x, y, button).await;
+        }
         let button = button.to_string();
         return tokio::task::spawn_blocking(move || {
             super::macos_substrate::click_at(x, y, &button)
@@ -211,6 +238,13 @@ pub async fn drag(from: (f64, f64), to: (f64, f64)) -> Result<()> {
 /// move their cursor and type into their session, rather than into an isolated
 /// nested one.
 pub fn drives_local_session() -> bool {
+    // Computer-Use M3.c: on the managed executor image the automation goes into
+    // the `agent-harbor` account's own Aqua session, not the operator's, so the
+    // warning this gates would be false there.
+    #[cfg(target_os = "macos")]
+    if super::macos_isolated::selected() {
+        return false;
+    }
     cfg!(target_os = "macos")
 }
 

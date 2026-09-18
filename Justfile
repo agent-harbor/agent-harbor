@@ -6862,6 +6862,30 @@ computer-use-macos-managed-executor-image:
 computer-use-macos-stage-b-session-viability:
     tests/computer-use/e2e_macos_stage_b_session_viability.sh
 
+# E2E (M3.c): macOS isolated-session routing — the CLI and the MCP server must
+# agree on the tree read from the managed image's long-lived `agent-harbor` Aqua
+# session, the operator's control session must be provably unperturbed, and the
+# RustDesk roundtrip's packaging blocker must still be the blocker it claims.
+# The source halves run everywhere, including Linux CI; the live halves run
+# against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>) and stage a
+# fixture app into the guest, so point them only at a disposable image.
+computer-use-macos-isolated-session: computer-use-macos-isolated-session-contract computer-use-macos-isolated-session-control computer-use-macos-isolated-session-rustdesk
+
+# E2E (M3.c): the CLI and the MCP server must return identical normalized trees
+# for the fixture running in the isolated session.
+computer-use-macos-isolated-session-contract:
+    tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh
+
+# E2E (M3.c): automation in the agent session must leave the operator's control
+# session — frontmost application and clipboard — untouched.
+computer-use-macos-isolated-session-control:
+    tests/computer-use/e2e_macos_primary_control_session_is_not_perturbed.sh
+
+# E2E (M3.c): the RustDesk click roundtrip's packaging blocker, asserted at the
+# source so it fails the day it stops being a blocker.
+computer-use-macos-isolated-session-rustdesk:
+    tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh

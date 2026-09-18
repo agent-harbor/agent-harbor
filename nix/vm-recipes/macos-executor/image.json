@@ -43,6 +43,20 @@
     "installedAt": "/opt/agent-harbor/session-creation",
     "runDuringProvisioning": false
   },
+  "isolatedSession": {
+    "milestone": "M3.c",
+    "mechanism": "console-auto-login",
+    "autoLoginUser": "agent-harbor",
+    "loginwindowPreferences": "/Library/Preferences/com.apple.loginwindow",
+    "kcpasswordPath": "/etc/kcpassword",
+    "guiDomainTemplate": "gui/<uid>",
+    "dispatchEntryPoints": ["launchctl bootstrap gui/<uid>", "launchctl asuser <uid>"],
+    "dispatchDirectory": "/var/tmp/agent-harbor/isolated",
+    "runner": "/usr/local/bin/ah-isolated",
+    "backendEnv": "AH_DESKTOP_SESSION_BACKEND=macos-isolated",
+    "why": "M0.c Stage B measured every alternative. The off-console SkyLight create recorded under sessionCreation yields a uid-0 loginwindow session with no gui/<uid> for anybody, so nothing can be automated in it; the one-argument SLSCreateLoginSession takes the console and cannot be released; and CGSession -switchToUserID no longer ships on macOS 26.5. Console auto-login for the executor account is the only mechanism that produces a working Aqua session headlessly, and a macOS guest admits exactly one. So the image gives that single session to agent-harbor, established at boot and outliving every SSH connection, and isolation from the operator comes from the VM boundary rather than from a second session on the same machine. That is why M3.c supports macOS isolated mode only on this image family.",
+    "attribution": "Work is dispatched into the session as a per-invocation LaunchAgent whose ProgramArguments[0] is the signed bundle executable itself. TCC attributes a decision to the responsible process: a launchd job is its own, so the pre-granted rows apply, whereas an ah started over SSH is attributed to sshd -- whose blanket grants this image deliberately revokes. Wrapping the binary in a shell script would move responsibility onto /bin/sh and silently lose the grant."
+  },
   "bundle": {
     "path": "/opt/agent-harbor/AgentHarbor.app",
     "identifier": "dev.agentharbor.ah",

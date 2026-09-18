@@ -19,6 +19,17 @@ pub struct McpServerArgs {
     /// Appium endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
+
+    /// Speak MCP over stdio.
+    ///
+    /// Accepted and ignored: stdio is the only transport this server has, and
+    /// the flag exists because every caller and every document already spells
+    /// the invocation `ah desktop mcp-server --stdio`. Rejecting it turned the
+    /// server into an immediate clap usage error with empty stdout, which reads
+    /// exactly like "the MCP server produced no result" — see the M3.c
+    /// CLI/MCP contract test, where that is precisely what it looked like.
+    #[arg(long)]
+    pub stdio: bool,
 }
 
 impl McpServerArgs {
@@ -136,11 +147,36 @@ impl McpServerArgs {
             }
         };
 
-        // Serialize the DesktopRequest as the tool result.
-        // Actual execution will be wired in a follow-up when the Appium
-        // executor integration is ready.
-        let result_text =
-            serde_json::to_string_pretty(&desktop_request).unwrap_or_else(|_| "{}".to_string());
+        // Computer-Use M3.c: when an isolated executor session is selected the
+        // request is *executed*, through the same `provider` functions the CLI
+        // verbs call — which is what makes the CLI and MCP payloads identical by
+        // construction rather than by hand. Without such a route the server
+        // keeps its describe-only behaviour (the Appium executor integration for
+        // current-user mode is tracked separately). See `super::mcp_exec`.
+        let result_text = match super::mcp_exec::execute(
+            &desktop_request,
+            self.session.as_deref(),
+            &self.endpoint,
+        )
+        .await
+        {
+            Ok(Some(value)) => {
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+            }
+            Ok(None) => {
+                serde_json::to_string_pretty(&desktop_request).unwrap_or_else(|_| "{}".to_string())
+            }
+            // A failed automation call must surface as a JSON-RPC error. Falling
+            // back to a description here would hand the client a plausible
+            // looking success for something that never ran.
+            Err(e) => {
+                return json_rpc_error(
+                    request.id.clone(),
+                    -32603,
+                    &format!("{tool_name} failed: {e:#}"),
+                );
+            }
+        };
 
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -187,6 +223,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_documented_invocation_parses() {
+        // `ah desktop mcp-server --stdio` is how every caller spells it,
+        // including tests/computer-use/e2e_linux_mcp_roundtrip_matches_cli_tree_output.sh.
+        // When the flag was not declared, clap refused the command and wrote
+        // nothing to stdout — which is indistinguishable from an MCP server that
+        // ran and produced no result.
+        use clap::Parser;
+        crate::Cli::try_parse_from(["ah", "desktop", "mcp-server", "--stdio"])
+            .expect("`ah desktop mcp-server --stdio` must parse");
+    }
+
+    #[test]
     fn test_json_rpc_error_format() {
         let err = json_rpc_error(Some(serde_json::json!(1)), -32601, "Method not found");
         let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
@@ -208,6 +256,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(1)),
@@ -230,6 +279,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(2)),
@@ -254,6 +304,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(3)),
@@ -280,6 +331,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: None,
@@ -295,6 +347,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(99)),
@@ -311,6 +364,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         // Unknown method with no id = notification, should be silently ignored.
         let request = JsonRpcRequest {
@@ -327,6 +381,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(4)),

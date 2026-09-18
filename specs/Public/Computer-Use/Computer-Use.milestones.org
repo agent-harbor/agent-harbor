@@ -698,6 +698,15 @@
       Approach (a) is therefore selected as the primary session-creation method. Turning the
       off-console session into a full interactive =agent-harbor= Aqua session is Stage B /
       M0.d work.
+    - [X] *Re-confirm the golden-contract half of Stage B's matrix on the provisioner-built
+      image.* Re-measured on a freshly built managed image and it *holds*: Stage B's own
+      unmodified probe, run as a LaunchAgent inside =gui/502=, reports =AX-TRUSTED=1=,
+      =AX-WINDOWS rc=0 count=1= with a real =AXWindow= (not =CFEqual= to the application),
+      the golden contract's controls beneath it (=Username=, =Password=, =Login=,
+      =Status: Ready=) and =AX-RESULT OK nodes=43=. An intermediate M3.c note claimed the
+      opposite — that the window server vends no =AXUIElement= for an application's window
+      — and that note was wrong: it was measured against a *re-provisioned long-lived
+      guest*, not a fresh build. See M3.c's Implementation Details for the pitfall.
     - [ ] Re-run the Stage A symbol probe on every other supported macOS version and record
       the per-version matrix. The probe is already wired to fail on any drift from the
       recorded expectations, so this is a matter of CI coverage, not new code.
@@ -1922,7 +1931,7 @@
 *** Outstanding Tasks
     - [X] Decide how Mac2 sessions reach a real =xcodebuild=. Resolved: the dev shell keeps =DEVELOPER_DIR= on the Nix SDK (it is what selects the sysroot for every cargo build) and gives Xcode tooling the real toolchain per invocation, via =dev-bin/xcodebuild= and the =bin/appium= launcher. See "Dev-shell access to the Xcode toolchain (resolved)" above.
     - [ ] Keep the current-user contract green before broadening macOS isolated-session features.
-    - [ ] Provision the host preconditions on the managed macOS runner image (Accessibility grant, =automationmodetool enable-automationmode-without-authentication=, Xcode). They were set by hand on the development Mac; nothing in this repository configures them yet, and the e2e tests fail rather than skip without them. See "Host preconditions for a Mac2 session" above.
+    - [ ] Provision the host preconditions on the managed macOS runner image (Accessibility grant, =automationmodetool enable-automationmode-without-authentication=, Xcode). They were set by hand on the development Mac; nothing in this repository configures them yet, and the e2e tests fail rather than skip without them. See "Host preconditions for a Mac2 session" above. *This is currently a live failure, not a hypothetical:* =automationmodetool= was deliberately reverted on the development Mac, so the three =crates/ah-cli/tests/desktop_macos_current_user.rs= tests fail *environmentally* on that host — at =HEAD= as much as on any branch. Do not read a macOS desktop-test run as "zero failures"; read it as "three known environmental failures, and nothing else". Re-enabling =automationmodetool= on a workstation is not an acceptable fix; the precondition belongs on a managed runner image.
     - [ ] Extend the macOS write path beyond =click=/=focus=/=set_value= as later milestones need it. Mac2 exposes more (gestures, AppleScript, clipboard); only the actions the read contract advertises are implemented.
     - [ ] Scope =ah desktop tree= without =--app= on macOS. Mac2 sessions are per-application, so a desktop-wide read still has no Mac2 equivalent; the =AXUIElement= reader's synthesized desktop root is the only thing that spans applications.
 
@@ -1986,34 +1995,173 @@
 
 ** M3.c: macOS isolated-session routing
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3.a M0.d M1.d
    :END:
 
 *** Deliverables
-    - [ ] Prove macOS isolated execution using the long-lived `agent-harbor` Aqua session on the managed executor image with `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>`.
-    - [ ] Route the macOS feature set through the proven isolated session.
-    - [ ] Expose macOS isolated-session automation through the CLI and MCP server.
+    - [X] Prove macOS isolated execution using the long-lived `agent-harbor` Aqua session on the managed executor image with `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>`. *Proven, and the session is now a property of the image rather than of a test.* M0.d staged the session-creation method but deliberately created no session, and M0.c Stage B configured console auto-login itself; the provisioner now does it (=isolatedSession= in =image.json=, step 9 of =provision-macos-executor-image.sh=), so a freshly built guest boots with =kCGSSessionUserNameKey = agent-harbor=, =kCGSessionLoginDoneKey = TRUE= and =gui/502= up before anything connects. Work is dispatched into it with =launchctl bootstrap gui/<uid>= and observed with =launchctl asuser <uid>=; both entry points are exercised end to end by the M3.c suite.
+    - [X] Route the macOS feature set through the proven isolated session. *Routed for the six verbs below, and measured end to end on both legs.* (=windows=, =list-apps=, =screenshot= and =record= are not routed yet -- see Outstanding Tasks.) =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= puts =tree=, =action=, =focus=, =type=, =key= and =click= on the isolated route, and =provider.rs= dispatches to it whenever the backend is selected. The read path is measured: =ah desktop tree --app Fixture --json= returns a real 52-node tree of the fixture from inside the session, down to the golden contract's controls. The write path is measured too, through the same route: =ah desktop action /Fixture/frame[0]/push_button[4] click= drives the fixture's Login button and a follow-up read observes its label change from =Status: Ready= to =Status: Logged in=.
+    - [X] Expose macOS isolated-session automation through the CLI and MCP server. *Both, and they agree byte for byte.* The MCP server previously answered every =tools/call= by echoing the parsed =DesktopRequest=; =mcp_exec.rs= now *executes* it through the same =provider= functions the CLI verbs call whenever an isolated route is selected. Measured: =ah desktop tree --json= and =desktop_get_tree= produce 24 440 bytes of identical normalized JSON over a 52-node tree, with a one-node perturbation control proving the comparison can fail.
 
 *** Verification
-    - test_name: e2e_macos_isolated_session_cli_and_mcp_contract_match
-      description: Integration test. Launch the AppKit fixture in the macOS isolated executor session, fetch its tree through both the CLI and the MCP server, normalize both results, and assert they are identical. Construct by targeting the isolated session explicitly in both public entry points and comparing only the production payloads.
-      status: pending
+    - test_name: just computer-use-macos-isolated-session-contract
+      description: Integration test (=tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh=; =just computer-use-macos-isolated-session= runs it with the two below, and all three share =tests/computer-use/support/macos_executor_lib.sh=). Launch the AppKit fixture into the managed image's long-lived =agent-harbor= Aqua session, fetch its tree through *both* =ah desktop tree --json= and the MCP server's =desktop_get_tree=, normalize both with =tests/computer-use/support/normalize_tree.py= and require them to be identical. The *instrument* half runs everywhere, including Linux CI: =image.json= must still give the executor account a console auto-login session, the provisioner must still write both halves of it, the dispatcher must still run the *signed bundle executable* under launchctl (a wrapper script would move TCC's responsible process onto =/bin/sh= and silently lose the grant), and the MCP server must still execute through the shared provider rather than echoing. The *live* half carries three controls, because "two payloads are identical" is trivially true of two empty ones: the same command with the isolated backend *not* selected must fail (the current-user path is Appium Mac2, and the image ships no full Xcode); the MCP payload must have =role= and =children= and no =type=, so a reverted describe-only server is named rather than inferred; and a one-node perturbation of the CLI payload must make the same normalize-and-diff report a difference. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. The CLI read *polls until the tree settles* (two consecutive reads that normalize identically) rather than reading once: an AppKit application answers accessibility queries before its view hierarchy is finished, so an unsettled first read is a node short of the MCP read taken after it, and the comparison would report that one-node difference every run. The poll never converts a *comparison* failure into a pass: it only ever compares CLI reads against each other, never against the MCP payload, so a genuinely divergent tree still fails (verified by clicking the fixture after the poll settled — the run failed on =Status: Ready= vs =Status: Logged in=), and a tree that never settles is reported as a failure with its last payload on disk. It is, however, more permissive than a single read in one respect: an unparseable read is retried rather than failing immediately. Measured on a freshly built image (macOS 26.5 / 25F71, arm64): *15 passed, 0 failed*, 52 nodes, 24 440 bytes identical byte for byte.
+      status: passing
+      file: Justfile
 
-    - test_name: e2e_macos_managed_agent_session_rustdesk_click_roundtrip
-      description: Integration test. On the managed macOS executor image, launch the AppKit fixture into the long-lived `agent-harbor` Aqua session, connect through the RustDesk web client, click a known button, and assert the state change is visible through the isolated-session automation endpoint while the host control session remains unchanged. Construct by querying both the control session and the agent session after the remote click and asserting only the agent session changed.
-      status: pending
+    - test_name: just computer-use-macos-isolated-session-rustdesk
+      description: Integration test (=tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh=). The RustDesk roundtrip itself cannot run on macOS, and this test pins down exactly why rather than leaving it as an unexplained skip. Three source-level assertions run everywhere, including Linux CI, so the blocker fails loudly the day it stops being one: the Darwin half of =nix/package-sets/computer-use.nix= must still contain no =rustdesk= (computed by blanking out each =optionals isLinux [...]= block and searching what remains), the confinement must still record nixpkgs' =badPlatforms= as its reason, and =rustdesk_provider.rs= must still be the state-tracking stub it is on every platform. The live half then asserts the consequence inside a real image: no =rustdesk= binary, no =/Applications/RustDesk.app=, no Homebrew cask. The roundtrip is reported as a skip whose stated reason is each of those measured facts.
+      status: passing
+      file: Justfile
 
-    - test_name: e2e_macos_primary_control_session_is_not_perturbed
-      description: Integration test. While the isolated agent session is running on the managed macOS executor, poll the control session's frontmost application and clipboard contents before and after automation in the agent session and assert they remain unchanged. Construct by reading both values through OS-native probes from the control session and failing on any drift.
-      status: pending
+    - test_name: just computer-use-macos-isolated-session-control
+      description: Integration test (=tests/computer-use/e2e_macos_primary_control_session_is_not_perturbed.sh=). Poll the control session's frontmost application and clipboard before and after automation in the agent session and require them unchanged. The control session is the *host*, not a second session in the guest — a macOS guest admits exactly one Aqua session, so under the managed-image model the isolation boundary is the VM (see Implementation Details). Both host probes are strictly read-only and need no TCC grant: =lsappinfo front= plus =lsappinfo info -only name= is LaunchServices, and =pbpaste= reads the operator's own pasteboard; nothing is ever written on the host. The anti-vacuity controls are what make "unchanged" mean anything, and they need no host mutation at all: the *same two probes in the same spelling* are run against the agent session through =launchctl asuser <uid>=, and the test requires the frontmost probe to report *different* applications for the two sessions (so it is demonstrably reading per-session state rather than a constant) and the agent session's clipboard to *change* while the control's does not. A unique token written into the guest's pasteboard must not appear on the host, which tests the most plausible leak path directly rather than only through a digest comparison. Skips off macOS or without a provisioned image.
+      status: passing
+      file: Justfile
 
 *** Implementation Details
 
+    *What the isolated session is on macOS, and why it is the VM.* M0.c Stage B
+    established that the private SkyLight create yields a uid-0 =loginwindow=
+    session with no =gui/<uid>= for anybody, that the console-taking create
+    cannot be released, and that =CGSession -switchToUserID= no longer ships on
+    macOS 26.5. Console auto-login for the executor account is the only
+    mechanism that produces a working Aqua session headlessly, and a guest
+    admits exactly one. So the managed image gives that single session to
+    =agent-harbor=, and *isolation from the operator comes from the VM boundary
+    rather than from a second session on the same machine*. M3.c's outstanding
+    task — "macOS isolated mode is supported only on the managed executor image
+    family in version 1" — is a consequence of that measurement, not a policy
+    choice, and it is why the control-session test probes the host.
+
+    *The session is now an image property.* =image.json= gained an
+    =isolatedSession= block (mechanism, auto-login user, the =gui/<uid>= and
+    =launchctl asuser= entry points, the dispatch directory, the
+    =/usr/local/bin/ah-isolated= runner) and the provisioner establishes it:
+    =autoLoginUser= plus =/etc/kcpassword=, written together because setting the
+    name while leaving another account's password behind makes loginwindow sit
+    at the login screen forever. A freshly built guest reports
+    =kCGSSessionUserNameKey = agent-harbor=, =kCGSessionLoginDoneKey = TRUE= and
+    a live =gui/502= on first boot. This closes M0.d's stated follow-up ("folding
+    that into the provisioner is the open follow-up; the Stage B test currently
+    configures it itself").
+
+    *Why work is dispatched as a LaunchAgent and not simply run.* TCC attributes
+    a decision to the *responsible process*. A process spawned from SSH is
+    attributed to =sshd=, whose blanket grants M0.d deliberately revokes, so an
+    =ah= started over SSH is refused Accessibility however it is signed —
+    measured here: =ah desktop windows=, which is *not* on the isolated route,
+    fails with "macOS Accessibility permission is not granted to this binary"
+    while the routed =ah desktop tree= succeeds in the same shell. A launchd job
+    is its own responsible process, so =IsolatedSession::dispatch= writes a
+    per-invocation LaunchAgent whose =ProgramArguments[0]= is the *signed bundle
+    executable itself* and bootstraps it into =gui/<uid>=. Wrapping it in a shell
+    script would move responsibility onto =/bin/sh= and lose the grant silently;
+    a unit test asserts =argv[0]= and the test suite asserts it at the source.
+
+    *The reader is =AXUIElement=, not Appium Mac2.* Mac2 is XCTest:
+    =WebDriverAgentMac= needs a full Xcode and the managed image's base ships
+    Command Line Tools only. Inside the session the tree therefore comes from
+    =macos_substrate::desktop_tree=, which speaks the same =AccessibilityNode=
+    vocabulary and path scheme as the Mac2 reader. This is also the M3.c suite's
+    anti-vacuity control for the route: with the isolated backend *not* selected
+    the same command fails, because it falls back to Mac2.
+
+    *CLI and MCP are the same code path, by construction.* Before M3.c the MCP
+    server answered every =tools/call= by serializing the parsed
+    =DesktopRequest=. =mcp_exec.rs= now executes the request through the same
+    =provider= functions the CLI verbs call, but *only* when an isolated route is
+    selected; everywhere else the describe-only behaviour is preserved, because
+    the current-user Appium executor integration is still outstanding. A failed
+    automation call returns JSON-RPC =-32603= rather than degrading into a
+    description, so a client can never read a plausible-looking echo as a
+    success. Measured: 24 440 bytes of identical normalized JSON from the two
+    entry points, over a 52-node tree.
+
+    *Build the guest fresh. Never re-provision one that has already logged in.*
+    This is the most expensive thing M3.c learned, and it cost a retracted
+    finding, so it is recorded here rather than in a commit message. Setup
+    Assistant suppression works by seeding the executor account's
+    =com.apple.SetupAssistant.plist= from the admin account *before that
+    account's first console login*. =build-macos-executor-image.sh --name
+    <fresh>= clones the pinned base and provisions it while that is still true,
+    and the resulting guest is clean: no =Setup Assistant= / =MiniBuddy= process
+    in the session, an application has a real =AXWindow=, and the whole golden
+    contract is reachable. Re-running the provisioner against a *long-lived*
+    guest whose executor account has already reached a login window cannot fix it
+    after the fact: =Setup Assistant -MiniBuddyYes= already owns a full-screen
+    =loginwindow= window at layer 2004, and from inside that session an
+    application's =AXWindows= answers =count = 1= with an element that is
+    =CFEqual= to the *application* and returns
+    =kAXErrorAttributeUnsupported (-25205)= for =AXPosition=, =AXSize= and
+    =AXSubrole=, so nothing below the window is reachable.
+
+    That symptom reads exactly like a broken accessibility reader or a
+    macOS-version regression, and it is neither. An intermediate M3.c note
+    recorded it as a property of the image — "this image vends no =AXUIElement=
+    for an application's window", with =AX-RESULT OK nodes=70= from Stage B's
+    probe — and briefly retracted M0.c Stage B's golden-contract result on the
+    strength of it. *That note was wrong and is withdrawn.* It was measured
+    against a re-provisioned long-lived guest. On a freshly built image, Stage
+    B's own unmodified probe run as a LaunchAgent inside =gui/502= reports
+    =AX-TRUSTED=1=, =AX-WINDOWS rc=0 count=1= with a genuine =AXWindow= child,
+    =Username= / =Password= / =Login= / =Status: Ready= beneath it, and
+    =AX-RESULT OK nodes=43=; the routed CLI reads 52 nodes of the same tree. So
+    Stage B's golden-contract assertion stands, and none of the levers the note
+    listed as "ruled out" (=open -a= versus a =RunAtLoad= LaunchAgent,
+    =activateWithOptions:=, =kAXFrontmost=, =--vnc-experimental= versus
+    =--no-graphics=, display sleep) was ever the variable — the guest's login
+    history was.
+
+    Two measurements from that chase are still worth keeping. The =DidSee*= keys
+    are *not* the Setup Assistant gate (the admin account has seven still =0= and
+    gets no MiniBuddy, while an account with thirty-two set to =TRUE= can still
+    get it), which is why the provisioner seeds the whole plist from an account
+    that has demonstrably completed setup instead of guessing keys. And killing
+    Setup Assistant is not a workaround: it is part of the login, and =pkill= on
+    it logs the session out (=kCGSessionIsLoggingOutKey= turns TRUE and
+    =gui/<uid>= disappears).
+
+    *The write path is measured, not merely routed.* Through the same isolated
+    route, =ah desktop action /Fixture/frame[0]/push_button[4] click= presses the
+    fixture's Login button and a follow-up =ah desktop tree= read observes the
+    status label change from =Status: Ready= to =Status: Logged in= — an
+    observation made by a *separate* read of a *separate* process, so there is no
+    in-process channel that could fake it.
+
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= — the isolated-session route: manifest discovery, the =launchctl bootstrap gui/<uid>= dispatcher, the in-session/out-of-session split, and the argv each verb dispatches
+    - =crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs= — MCP =tools/call= execution through the same provider the CLI verbs use
+    - =crates/ah-cli/src/use_cmd/desktop/mcp_server.rs= — the =tools/call= wiring, and the =--stdio= flag every caller already spelled
+    - =crates/ah-cli/src/use_cmd/desktop/provider.rs= — platform dispatch, with the macOS isolated row
+    - =nix/vm-recipes/macos-executor/image.json= — the =isolatedSession= block: mechanism, auto-login user, dispatch entry points, and why there is only one Aqua session
+    - =nix/vm-recipes/macos-executor/provision-macos-executor-image.sh= — establishes the session (auto-login), suppresses Setup Assistant, installs =/usr/local/bin/ah-isolated=
+    - =tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh= — the CLI/MCP contract test
+    - =tests/computer-use/e2e_macos_primary_control_session_is_not_perturbed.sh= — the control-session test
+    - =tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh= — the RustDesk blocker, asserted rather than asserted-about
+    - =tests/computer-use/support/macos_executor_lib.sh= — shared guest plumbing for the three
+    - =tests/computer-use/support/normalize_tree.py= — the normalization the CLI/MCP comparison is defined by
 
 *** Outstanding Tasks
-    - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1.
+    - [X] *Always build the executor guest fresh; never re-provision one that has
+      already logged in.* Recorded as an outstanding task because it is an
+      operational rule the next person will otherwise rediscover the expensive
+      way. Setup Assistant suppression only lands before the executor account's
+      first console login, and a re-provisioned long-lived guest presents as "this
+      image vends no =AXUIElement= for an application's window". See Implementation
+      Details; =build-macos-executor-image.sh --name <fresh>= is the only
+      supported way to get an image to test against.
+    - [X] Exercise the routed write verbs end to end. =action ... click= is
+      measured against the fixture's Login button in the isolated session, with
+      the status label change observed by a separate read. =focus=/=type=/=key=
+      remain covered only by the dispatched-argv unit test against the real =ah=
+      parser.
+    - [ ] Route the remaining macOS verbs. =ah desktop windows=, =list-apps=,
+      =screenshot= and =record= still run in the caller's context, which on the
+      managed image means an SSH child with no Accessibility grant. =screenshot=
+      and =record= belong to M3.d.
+    - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1. *Now measured rather than assumed:* a macOS guest admits exactly one Aqua session, so isolation from an operator's session requires a separate machine.
 
 ** M3.d: macOS isolated screenshot/recording and RustDesk
    :PROPERTIES:

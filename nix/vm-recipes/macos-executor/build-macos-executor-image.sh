@@ -157,6 +157,26 @@ done
   die "ssh to $vm_name never came up"
 }
 
+# The readiness loop above ends the moment one attempt succeeds, but it got
+# there by failing authentication repeatedly - and sshd penalises a source that
+# does that (`PerSourcePenalties`, on by default since OpenSSH 9.8). The very
+# next connection can therefore be refused with "Permission denied" against a
+# guest that is demonstrably up and whose password is demonstrably right. Every
+# subsequent step retries rather than treating the first refusal as fatal.
+retry_ssh() { # description command...
+  local what="$1"
+  shift
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8; do
+    if "$@"; then
+      return 0
+    fi
+    echo "    $what: attempt $attempt failed, retrying in 15s" >&2
+    sleep 15
+  done
+  die "$what failed after 8 attempts"
+}
+
 # --- the binary's Nix closure ------------------------------------------------
 #
 # A dev-shell `ah` links dylibs by absolute /nix/store path (libiconv) and finds
@@ -174,27 +194,38 @@ if [[ -n "$store_roots" ]]; then
   # shellcheck disable=SC2086
   closure="$(nix-store -qR $store_roots 2>/dev/null || printf '%s\n' "$store_roots")"
   echo "    $(grep -c . <<<"$closure") store path(s)"
-  (cd / && tar -c -f - $(sed 's|^/||' <<<"$closure")) |
-    sshpass -p "$admin_user" ssh "${ssh_opts[@]}" "$admin_user@$vm_ip" 'sudo tar -x -p -f - -C /'
+  ship_closure() {
+    (cd / && tar -c -f - $(sed 's|^/||' <<<"$closure")) |
+      sshpass -p "$admin_user" ssh "${ssh_opts[@]}" "$admin_user@$vm_ip" 'sudo tar -x -p -f - -C /'
+  }
+  retry_ssh "staging the closure" ship_closure
 else
   echo "    none (statically linked against system libraries only)"
 fi
 
 echo "==> staging provisioner"
-sshpass -p "$admin_user" scp "${ssh_opts[@]}" \
-  "$recipe_dir/provision-macos-executor-image.sh" \
-  "$image_json" \
-  "$helper_source" \
-  "$ah_binary" \
-  "$admin_user@$vm_ip:/tmp/" >/dev/null
+stage_provisioner() {
+  sshpass -p "$admin_user" scp "${ssh_opts[@]}" \
+    "$recipe_dir/provision-macos-executor-image.sh" \
+    "$image_json" \
+    "$helper_source" \
+    "$ah_binary" \
+    "$admin_user@$vm_ip:/tmp/" >/dev/null
+}
+retry_ssh "staging the provisioner" stage_provisioner
 
 echo "==> provisioning"
-sshpass -p "$admin_user" ssh "${ssh_opts[@]}" "$admin_user@$vm_ip" \
-  "AH_MACOS_EXECUTOR_PROVISION_I_UNDERSTAND=1 bash /tmp/provision-macos-executor-image.sh \
-     --ah-binary /tmp/$(basename "$ah_binary") \
-     --image-json /tmp/$(basename "$image_json") \
-     --admin-password $admin_user \
-     --helper-source /tmp/$(basename "$helper_source")"
+run_provisioner() {
+  sshpass -p "$admin_user" ssh "${ssh_opts[@]}" "$admin_user@$vm_ip" \
+    "AH_MACOS_EXECUTOR_PROVISION_I_UNDERSTAND=1 bash /tmp/provision-macos-executor-image.sh \
+       --ah-binary /tmp/$(basename "$ah_binary") \
+       --image-json /tmp/$(basename "$image_json") \
+       --admin-password $admin_user \
+       --helper-source /tmp/$(basename "$helper_source")"
+}
+# Not retried: the provisioner is idempotent, but a failure inside it is a real
+# defect in the image definition and must not be papered over by a second run.
+run_provisioner
 
 echo "==> verifying"
 sshpass -p "$admin_user" ssh "${ssh_opts[@]}" "$admin_user@$vm_ip" \
