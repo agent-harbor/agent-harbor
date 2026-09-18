@@ -1162,6 +1162,45 @@
    :END:
 
 *** Deliverables
+    - [X] A =winfsp= package whose realization installs the pinned MSI's
+          payload without a machine-wide installer step where that is
+          possible, and declares the kernel driver requirement explicitly
+          where it is not. Both halves are now true, and the second is the
+          interesting one.
+
+          **The payload is realizable, and now is.** =archiveType = "msi"=
+          landed in reprobuild: realize runs
+          =msiexec /a <msi> /qn TARGETDIR=<prefix>=, an ADMINISTRATIVE
+          install that lays the payload out at its logical hierarchy, writes
+          files and nothing else, and needs no elevation — which is the
+          distinction that makes an MSI packageable at all, since a normal
+          =/i= install registers services, writes the registry and here
+          would load a driver. Verified unelevated on the pinned WinFsp MSI:
+          the prefix carries =inc/winfsp/winfsp.h=, =lib/winfsp-x64.lib= and
+          the =fsptool= / =launchctl= commands, and the =.msi= that an
+          administrative install copies beside the payload is dropped. The
+          digest is the one the retired =toolchain-versions.env= carried as
+          =WINFSP_SHA256_MSI=, re-verified against the upstream asset.
+
+          **And Agent Harbor deliberately does not declare it**, which took
+          reading =winfsp-sys='s build script to establish rather than
+          assume. That crate has two modes: its DEFAULT one compiles against
+          =winfsp/{inc,lib}= VENDORED INSIDE THE CRATE, and only its opt-in
+          =system= feature reads
+          =HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir=. This repository
+          uses the default. So the build half was never the problem here —
+          nothing in this repository needs WinFsp's headers or import
+          library from anywhere — and declaring the package would add a PATH
+          entry whose =winfsp-x64.dll= shadows the installed one for no
+          benefit. Same bytes today, because both are pinned at 2.1.25156;
+          a machine whose driver differed from the pin is exactly the
+          user-mode/kernel mismatch that shadowing would make confusing.
+
+          What remains true is the part that cannot change: the kernel-mode
+          driver is loaded by the OS from a signed machine-wide install.
+          =repro.nim= locates it, puts its =bin= on PATH, and diagnoses its
+          absence by name — because without that the WinFSP transport cases
+          SKIP, and a skipped test reports green while proving nothing.
     - [X] =tmux= on the MSYS2 runtime modelled as a package with its
           libevent and ncurses closure. =tmux@3.6.a-1=,
           =msys2-libevent@2.1.12-4= and =msys2-ncurses@6.6-1= are three
@@ -1176,53 +1215,39 @@
           ncurses, which exist to make MSYS2's tmux link. Linux and macOS
           have native libevent and ncurses — a different package — and the
           nix channel supplies them to the tmux those platforms use.
-    - [ ] A =winfsp= package. Deliberately still open, and the reason is
-          recorded in =toolchain-versions.env= beside the surviving pin:
-          WinFsp is a kernel-mode filesystem driver loaded by the OS from a
-          signed machine-wide install. It cannot run out of a
-          content-addressed prefix.
-
-          What a package COULD carry is the user-mode half — =winfsp-x64.dll=,
-          the headers and import library that =winfsp-sys='s build script
-          needs, and =launchctl= / =fsptool= — extracted from the pinned
-          MSI's payload without a machine-wide installer step. That needs
-          an =archiveType = "msi"= arm in the realizer, which does not exist
-          today: =extractTarballArchive= handles =tar.*=, =zip=, =7z= and
-          =raw= and raises "unsupported tarball archiveType" for anything
-          else. And it would not remove the machine-wide requirement, only
-          narrow it to the driver, so the deliverable's own wording — "where
-          that is possible … and declares the kernel driver requirement
-          explicitly where it is not" — is what closing it means.
     - [ ] The AgentHarborFS and Windows sandbox e2e suites pass under the
           activated dev env.
 
 *** Verification
+    - test_name: bash -c "cd ../reprobuild && nim c -r tests/unit/t_msi_archive_type.nim"
+      description: An administrative install yields the MSI's payload at its logical hierarchy without installing it, the stray .msi is dropped, and an unrecognised archive type is still refused by name.
+      status: passing
+
     - test_name: e2e_agentharborfs_winfsp_suite_under_repro
-      description: The WinFSP transport cases execute rather than skip, with WinFsp provisioned by the dev env.
+      description: The WinFSP transport cases execute rather than skip, with WinFsp located by the dev env.
       status: pending
 
 *** Implementation Details
-    - The dev environment locates the host's WinFsp rather than provisioning
-      it: =C:\Program Files (x86)\WinFsp\bin= is on PATH, and
-      =DIY_WINFSP_VERSION=2.1.25156= survives in
+    - **Two places switch on =archiveType=, not one.** The extraction arm,
+      and a pre-flight =tar= listing that runs several hundred lines
+      earlier. The first attempt at the =msi= arm still failed with
+      "unsupported tarball archiveType msi" raised from the pre-flight,
+      which is worth knowing for whoever adds the next format.
+    - The dev environment locates the host's WinFsp rather than
+      provisioning it, and =DIY_WINFSP_VERSION=2.1.25156= survives in
       =toolchain-versions.env= as the version that install is expected to
-      be. That file's own header says what the survivors have in common —
+      be. That file's own header says what the survivors have in common:
       each is something the OS or a signed installer owns, not something a
       prefix can hold.
 
 *** Key Source Files
-    - scripts/windows-devenv/toolchain-versions.env
     - ../reprobuild/libs/repro_tool_profiles/src/repro_tool_profiles.nim
+    - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/winfsp.nim
+    - scripts/windows-devenv/toolchain-versions.env
+    - scripts/start-agentharborfs-winfsp-host-ci.ps1
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] An =archiveType = "msi"= arm in =extractTarballArchive=, if the
-          user-mode WinFsp half is worth a package. =msiexec /a <msi> /qn
-          TARGETDIR=<dir>= performs an administrative install — it lays the
-          payload out at its logical install hierarchy and needs no
-          elevation — which is the Windows-native answer; the catalog also
-          already carries =lessmsi= for the same job. Neither is wired to a
-          =tarball= provisioning entry.
 
 ** M8: Cache publication and clean-machine substitution
    :PROPERTIES:
