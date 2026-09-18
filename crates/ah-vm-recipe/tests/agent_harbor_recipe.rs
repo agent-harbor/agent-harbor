@@ -1792,6 +1792,75 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
     });
 }
 
+/// Every declared dependency-input glob must match at least one tracked file
+/// in the REAL repository.
+///
+/// `capture_layer3_source_plan` fails closed when a glob matches nothing, so a
+/// stale entry left behind by a file deletion breaks `ah vm starting-point`
+/// outright: the Layer-3 project image cache key cannot be computed, and no
+/// VM or devcontainer starting point can be materialized at all.
+///
+/// The neighbouring dependency-warmup regressions deliberately run against a
+/// synthetic repository that fabricates one tracked match per declared input,
+/// which keeps them hermetic but makes them structurally incapable of noticing
+/// a glob that matches nothing here. This one therefore runs against
+/// `repo_root()` itself, which is the only place the rot is observable.
+#[test]
+fn production_recipe_dependency_inputs_match_tracked_files() {
+    run_logged_dependency_recipe_test("production-recipe-dependency-inputs-tracked", |log| {
+        let repo = repo_root();
+        let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        recipe_paths.sort();
+
+        let mut checked = BTreeSet::new();
+        for recipe_path in recipe_paths {
+            if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let recipe_text = fs::read_to_string(&recipe_path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            // Only dependency-first recipes declare a Layer-3 input surface.
+            if recipe.layer3_source.is_none() {
+                continue;
+            }
+            let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+
+            // Materializing runs the same capture the production cache-key
+            // path runs, so a glob matching no tracked file fails here exactly
+            // as it does in `ah vm starting-point`.
+            let destination = tempfile::tempdir()?;
+            materialize_layer3_dependency_context(&recipe, &repo, destination.path()).map_err(
+                |error| {
+                    anyhow::anyhow!(
+                        "{} declares a dependency input that matches no tracked file \
+                         in the real repository: {error:#}",
+                        relative_recipe.display()
+                    )
+                },
+            )?;
+
+            let declared_globs: usize =
+                recipe.layer3_stages().iter().map(|stage| stage.cache_key_inputs.len()).sum();
+            writeln!(
+                log,
+                "recipe={} declared_cache_key_input_globs={}",
+                relative_recipe.display(),
+                declared_globs
+            )?;
+            checked.insert(relative_recipe);
+        }
+
+        anyhow::ensure!(
+            !checked.is_empty(),
+            "no dependency-first recipe was checked; the production Layer-3 input \
+             surface would be unguarded"
+        );
+        Ok(())
+    });
+}
+
 #[test]
 fn dependency_warmup_recipes_materialize_executable_workspace_compiler_wrapper() {
     run_logged_dependency_recipe_test(

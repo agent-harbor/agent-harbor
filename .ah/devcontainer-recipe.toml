@@ -101,7 +101,6 @@ cache_key_inputs = [
   "packages/workflow-sdk/package.json",
   "packages/workspace-manager-harness/package.json",
   "platform/package.json",
-  "scripts/windows-devenv/node-tools/package.json",
   "webui/admin/package.json",
   "webui/app/package.json",
   "webui/e2e-tests/package.json",
