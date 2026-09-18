@@ -179,6 +179,16 @@ impl LoginArgs {
         store.upsert(entry);
         store.save(&session_path)?;
 
+        // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet
+        // enrollment_ step 2: poke the per-user daemon so this machine joins
+        // the fleet now rather than at the next daemon start, spawning one if
+        // none is running — logging in is precisely the moment the user asked
+        // to be reachable. Best-effort by construction: a fleet that cannot be
+        // reached does not un-sign-in the user (§2.4.2).
+        let fleet_summary =
+            crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::IfAbsent)
+                .await;
+
         // Mark the vault (if one exists locally) as "unlocked since login" so
         // `ah logout` has an observable lock action to undo. M2 has no
         // persistent unlock-key keystore (that is M5); this marker is the
@@ -197,12 +207,18 @@ impl LoginArgs {
                 "synced": false,
                 "no_sync": self.no_sync,
                 "session_path": session_path,
+                "fleet": fleet_summary
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
             }))?;
         } else {
             if refreshed {
                 print_line(&format!("Refreshed existing session for {server}."));
             }
             print_line(&format!("Logged in to {server}."));
+            if fleet_summary.is_some() {
+                print_line("This computer is joining your fleet; run `ah enroll status` to check.");
+            }
             if synced {
                 print_line(
                     "Vault enrollment and credential sync are not available yet (M3/M4); \

@@ -3686,6 +3686,7 @@ Accepted event types (minimum set):
 
 - `GET /api/v1/executors` → Execution hosts (terminology aligned with CLI.md).
   - Response entries include: `id`, `os`, `arch`, `snapshotCapabilities` (e.g., `zfs`, `btrfs`, `overlay`, `copy`), and health.
+  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
     - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).

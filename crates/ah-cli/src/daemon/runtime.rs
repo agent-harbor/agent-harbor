@@ -1807,9 +1807,64 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         _ => None,
     };
 
+    // Fleet Connect M2: the per-user daemon owns this machine's membership in
+    // the user's fleet (Auto-Daemonization.md §_Automatic fleet enrollment_).
+    // It holds one connection loop per `source = "auto"` enrollment row, in the
+    // same process — "automatic enrollment adds rows to that pool; it does not
+    // add a process, a unit, or a second transport". Operator rows stay with
+    // `ah server enrollment-agent`, the §2.3 per-host multiplexer an operator
+    // installs; this pool is only ever handed daemon-owned rows.
+    let fleet_pool: Arc<crate::server::enrollment_pool::EnrollmentPool> =
+        Arc::new(crate::server::enrollment_pool::EnrollmentPool::new(
+            crate::server::enrollment_pool::PoolConfig::new(Arc::new(
+                crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
+            )),
+        ));
+    // The pool's own idle-shutdown ticker belongs to the enrollment daemon's
+    // lifecycle, not this one: the unified daemon has its own idle timeout and
+    // a second one racing it would tear the fleet down while the daemon still
+    // serves local work.
+    fleet_pool
+        .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
+        .await;
+
+    let fleet_context = match crate::config::load_config(None, None, None)
+        .context("load configuration for fleet reconciliation")
+        .and_then(|cfg| crate::fleet::FleetContext::for_host(&cfg))
+    {
+        Ok(ctx) => Some(ctx),
+        Err(err) => {
+            // Step 3: a reconciliation problem never stops the daemon from
+            // serving local work.
+            warn!(
+                error = %format!("{err:#}"),
+                "could not resolve fleet-reconciliation inputs; automatic fleet enrollment disabled for this daemon"
+            );
+            None
+        }
+    };
+
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
     let remote_workspace_for_loop = remote_workspace_proxy.clone();
+    // The `ReconcileFleet` RPC `ah login` / `ah logout` poke so a membership
+    // change takes effect immediately rather than at the next daemon start.
+    let fleet_reconciler: Option<ah_daemon::rpc::server::FleetReconciler> =
+        fleet_context.clone().map(|ctx| {
+            let pool = fleet_pool.clone();
+            let reconciler: ah_daemon::rpc::server::FleetReconciler = Arc::new(move || {
+                let ctx = ctx.clone();
+                let pool = pool.clone();
+                Box::pin(async move {
+                    // The RPC reports what happened, including per-row
+                    // failures, but a per-row failure is not an RPC failure:
+                    // §2.4.2 keeps it off the user's command.
+                    let summary = crate::fleet::reconcile_never_failing(&ctx, Some(&pool)).await;
+                    Ok(summary.to_json())
+                })
+            });
+            reconciler
+        });
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -1824,13 +1879,15 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             let tm = task_manager_for_loop.clone();
             let remote_workspace = remote_workspace_for_loop.clone();
             let resolver = session_socket_resolver.clone();
+            let fleet = fleet_reconciler.clone();
             async move {
                 if let Err(err) =
-                    ah_daemon::rpc::server::serve_control_socket_with_remote_and_tunnel(
+                    ah_daemon::rpc::server::serve_control_socket_with_remote_tunnel_and_fleet(
                         tm,
                         stream,
                         remote_workspace,
                         Some(resolver),
+                        fleet,
                     )
                     .await
                 {
@@ -2089,6 +2146,25 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     };
 
+    // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
+    // step 1: with the REST, control and task-manager listeners bound, run the
+    // fleet-reconciliation pass **on a background task**. Two properties are
+    // deliberate and load-bearing:
+    //
+    // * It is spawned, not awaited. The `ah` command that spawned this daemon
+    //   is waiting on the PID file, which was written above; a mint against an
+    //   unreachable server must not delay it, and step 3 forbids a
+    //   reconciliation failure from failing that command at all.
+    // * It runs through `reconcile_never_failing`, so an error is logged and
+    //   recorded on the row rather than propagated. A machine with no network
+    //   is a fully functional Agent Harbor install.
+    let fleet_startup_pass = fleet_context.clone().map(|ctx| {
+        let pool = fleet_pool.clone();
+        tokio::spawn(async move {
+            crate::fleet::reconcile_never_failing(&ctx, Some(&pool)).await;
+        })
+    });
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
@@ -2123,6 +2199,33 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             Ok(())
         }
     };
+
+    // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
+    // step 4: announce `Goodbye` on every auto enrollment so the server marks
+    // this executor offline promptly instead of waiting out the heartbeat
+    // timeout, then tear the connection loops down.
+    //
+    // The startup pass is aborted first: a daemon that is shutting down must
+    // not be in the middle of minting a new enrollment it is about to say
+    // goodbye to.
+    if let Some(handle) = fleet_startup_pass {
+        handle.abort();
+        let _ = handle.await;
+    }
+    {
+        let announced = crate::server::enrollment_pool::broadcast_goodbye(
+            fleet_pool.handles(),
+            "daemon shutting down",
+        )
+        .await;
+        if announced > 0 {
+            info!(
+                announced,
+                "announced Goodbye on this host's automatic fleet enrollments"
+            );
+        }
+        fleet_pool.shutdown().await;
+    }
 
     // M14: stop the background credential-sync driver cleanly so its in-flight
     // pass finishes (or is cancelled at the next tick boundary) before the

@@ -121,6 +121,16 @@ impl SessionStore {
         self.sessions.is_empty()
     }
 
+    /// Every stored session, in a stable (server-URL) order.
+    ///
+    /// Fleet Connect M2's reconciler walks this to decide which `auto`
+    /// enrollment rows should exist (Executor-Enrollment.md §2.4.4): the login
+    /// store is the *only* input on the "should this row exist?" side, so it has
+    /// to be enumerable rather than only queryable by name.
+    pub fn entries(&self) -> impl Iterator<Item = &SessionEntry> {
+        self.sessions.values()
+    }
+
     /// Persist atomically with owner-only (0600) permissions on Unix.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {

@@ -619,6 +619,19 @@ fn force_kill_local_daemon_process(pid: u32) {
     }
 }
 
+/// Fleet Connect M2: the options `ah login` uses to spawn-or-find the per-user
+/// daemon before poking it with `ReconcileFleet`.
+///
+/// Routed through the same builder every other on-demand client uses so a
+/// daemon spawned by `ah login` is byte-identical to one spawned by
+/// `ah session list` — a second spawn recipe would be a second daemon identity,
+/// and the payload-version match would then churn the daemon on every
+/// alternation between the two commands.
+pub(crate) fn strict_local_daemon_ensure_options() -> Result<ah_daemon::client::EnsureDaemonOptions>
+{
+    local_daemon_ensure_options(LocalDaemonEnsureMode::Strict)
+}
+
 fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
 ) -> Result<ah_daemon::client::EnsureDaemonOptions> {

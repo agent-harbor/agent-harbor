@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 is landed: `executor.self_enroll` is a real permission in the platform matrix, `POST /api/v1/executors/self-enroll` mints an owner-scoped capability keyed by `(tenant, device_id)`, and every decision lands in the tamper-evident `policy_decision_log`. Next is M2 — the daemon-side fleet reconciliation that calls this mint on start, ties `auto` rows to platform sessions, and tears them down on `ah logout`.
-  :last_updated: 2026-09-17
-  :current_milestone: M2
+  :next_steps: M2 is landed: the per-user daemon reconciles this host's fleet membership on start and on a `ReconcileFleet` poke from `ah login` / `ah logout`, minting a self-enroll capability only when no SVID is on disk, wiping identity material when the session goes away, never touching an operator row, and saying a real on-wire `Goodbye` at shutdown. It carries one open decision — M2 §_Open decision: which process holds the `auto` connection loops_ — because it puts those loops in the per-user daemon rather than in the single enrollment daemon §2.2 mandates, and that needs either a spec amendment or a unification milestone. Next is M3 — revocation recovery: noticing a revoked SVID on reconnect, transparently re-running the §2.4.2 mint, and giving an `auto` executor's disappearance the presence semantics of a closed laptop rather than an operator alert.
+  :last_updated: 2026-09-18
+  :current_milestone: M3
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
   :END:
 
@@ -513,7 +513,7 @@
 
 ** M2: Daemon-owned automatic fleet enrollment
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
@@ -523,57 +523,301 @@
     condition for this machine being in the fleet.
 
 *** Deliverables
-    - [ ] Fleet-reconciliation pass on daemon start: for every platform session
+    - [X] Fleet-reconciliation pass on daemon start: for every platform session
       in the login store, ensure an `auto` enrollment row and a live connection
       loop; for every `auto` row with no matching session, disconnect and wipe
       its identity material
-    - [ ] Operator rows are never touched by reconciliation, in either
+    - [X] Operator rows are never touched by reconciliation, in either
       direction
-    - [ ] `ReconcileFleet` control-socket RPC in `ah-core::control_plane_wire`,
+    - [X] `ReconcileFleet` control-socket RPC in `ah-core::control_plane_wire`,
       so `ah login` / `ah logout` take effect immediately
-    - [ ] `ah login` spawns the daemon if none is running, then pokes it;
+    - [X] `ah login` spawns the daemon if none is running, then pokes it;
       `ah logout` tears down that server's auto enrollment and wipes its
       identity material
-    - [ ] Self-enroll mint performed by the daemon using the stored platform
+    - [X] Self-enroll mint performed by the daemon using the stored platform
       session, skipped entirely when a valid SVID is already present
-    - [ ] Reconciliation runs on a background task and never blocks or fails
+    - [X] Reconciliation runs on a background task and never blocks or fails
       the `ah` command that spawned the daemon; failures are recorded on the
       row and surfaced by `ah enroll status`
-    - [ ] `Goodbye` on each auto enrollment at shutdown so the server marks the
+    - [X] `Goodbye` on each auto enrollment at shutdown so the server marks the
       executor offline promptly instead of waiting out heartbeats
-    - [ ] `daemon.accept-remote-tasks` config key honored (the mode surface
+    - [X] `daemon.accept-remote-tasks` config key honored (the mode surface
       itself lands in M4; M2 honors the key)
-    - [ ] Reconciliation is serialized with the existing `enrollments.toml`
+    - [X] Reconciliation is serialized with the existing `enrollments.toml`
       lock so a concurrent `ah enroll install` cannot produce a torn row
 
 *** Verification
     - test_name: e2e_login_enrolls_machine_without_ah_enroll
       description: Against a real server and daemon, an executor appears in GET /api/v1/executors after `ah login` alone, with source=auto, and the test asserts no `ah enroll` was invoked
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m2_e2e.rs
 
     - test_name: e2e_daemon_stop_marks_executor_offline_promptly
       description: Stopping the daemon drives the executor to offline via an observed Goodbye rather than a heartbeat timeout, and a restart returns the same executor_id
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m2_e2e.rs
 
     - test_name: e2e_logout_removes_enrollment_and_wipes_identity
       description: `ah logout` tears down the auto connection loop and deletes the per-enrollment identity material, while an operator row on the same host stays connected
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m2_e2e.rs
 
     - test_name: e2e_enrollment_failure_never_fails_the_user_command
-      description: With the platform session pointing at an unreachable server, `ah task` still drives a real agent session to completion; the failure appears only in `ah enroll status`
-      status: pending
+      description: With the platform session pointing at an unreachable (black-holed) server, the daemon signals readiness well inside the mint's own 30s budget while the mint is still outstanding, `ah task create` succeeds without leaking the failure, a real ACP agent session runs to completion under the same conditions, and the failure appears only on the row and in `ah enroll status`
+      status: passing
+      file: crates/ah-cli/tests/fleet_failure_never_fails_command_e2e.rs
 
     - test_name: test_reconcile_leaves_operator_rows_untouched
       description: Reconciliation with zero platform sessions removes every auto row and leaves every operator row, its state, and its identity material intact
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_reconcile.rs
 
     - test_name: test_accept_remote_tasks_off_suppresses_auto_rows
       description: With daemon.accept-remote-tasks = false, a valid platform session produces no auto enrollment while remote fleet access and credential sync still work
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_reconcile.rs
 
     - test_name: test_reconcile_and_enroll_install_do_not_tear_registry
-      description: A concurrent reconciliation and `ah enroll install` leave a well-formed registry containing both rows, under the existing atomic lock-guarded upsert
-      status: pending
+      description: Both the reconciler and `ah enroll install` are shown to block on the shared `enrollments.lock` while it is held, and a concurrent reconciliation and `ah enroll install` leave a well-formed registry containing both rows
+      status: passing
+      file: crates/ah-cli/tests/fleet_reconcile.rs
+
+*** Out of scope
+    - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
+    - The `ah daemon remote-tasks` CLI surface (M4)
+    - Onboarding UI (M5/M6)
+
+*** Open decision: which process holds the `auto` connection loops
+
+    M2 splits enrollment ownership across two processes — the per-user daemon
+    (`ah server start` / `run_unified_server`) runs `source = auto` rows, and
+    `ah server enrollment-agent` runs `source = operator` rows. The reason is
+    real: nothing in this checkout ever starts the enrollment-agent on a
+    workstation. `ensure_daemon_running`'s production spawn argv is always
+    `ah server start`, and the only auto-spawn of `ah server enrollment-agent`
+    is the in-VM carrier path in `server/bootstrap_from_carrier.rs` (SC10). Had
+    the `auto` loops been put in the enrollment-agent's pool, automatic fleet
+    enrollment would never run in the §2.4 case the feature exists for.
+
+    That choice nonetheless contradicts three normative statements, and the
+    contradiction is exercised rather than hypothetical — the logout
+    verification entry boots both processes, each holding its own QUIC
+    connection:
+
+    - Executor-Enrollment.md §2.2: "All enrollments are multiplexed inside one
+      enrollment-daemon process", with one state directory and one router.
+    - Auto-Daemonization.md §_Automatic fleet enrollment_, closing paragraph:
+      automatic enrollment "does not add a process, a unit, or a second
+      transport."
+    - REST-Service/API.md §_Single-topology architecture_: `ah server start` is
+      the **server** role and "does NOT run agent code", while
+      `ah server enrollment-agent` is the **executor** role. `run_unified_server`
+      now unconditionally builds an `EnrollmentPool`, and the pool's
+      `drive_connection` spawns the pull-RPC dispatcher over
+      `InVmLocalServices` — the component that spawns agent processes.
+
+    Three concrete consequences follow, none of them fatal to M2 but all of
+    them owed to whoever resolves this:
+
+    1. The fleet pool and its reconciliation pass are built by **every**
+       `ah server start`, not only by one acting as a per-user daemon, so a
+       dedicated server self-enrolls against whatever login session its `HOME`
+       holds. The e2e harness isolates `HOME`/`AH_HOME` for its platform
+       process specifically to stop that.
+    2. `ah enroll status` talks to the enrollment-agent's control socket, which
+       after M2 reports operator rows only. On a host where that daemon runs,
+       an `auto` row's recorded `last_error` — the diagnostic §2.4.2 requires —
+       is not reachable through `ah enroll status`. On a workstation (no
+       enrollment-agent) the registry fallback renders it, which is the path
+       the verification entry covers.
+    3. The per-user daemon resolves `EnrollmentPaths::resolve(None, None)`, so
+       its `auto` rows always land in the XDG default state directory. An
+       operator who installed the agent with `--state-dir` therefore gets two
+       registries, not the single `enrollments.toml` this milestone's
+       implementation notes assume. Relatedly, the per-user daemon's pool is
+       never wired to an `IpcRouter`, so §2.2's `--enrollment` record routing
+       does not reach `auto` rows.
+
+    The invariant that **is** preserved, and that the split was chosen to
+    preserve, is that exactly one process dials for any given `executor_id`,
+    with provenance deciding which. Resolving this means either amending the
+    three spec passages above to say that, or scheduling the shape the specs
+    already describe — API.md's "the auto-daemonization machinery brings both
+    processes up the first time the user runs any `ah` command" — and then
+    moving the `auto` loops into the enrollment-agent's single pool, leaving
+    `run_unified_server` with the reconciler only. The second is the only shape
+    that satisfies §2.2 as written, and it is a milestone of its own.
+
+*** Implementation Details
+
+    **Which daemon owns an `auto` row.** The specs assume one per-host daemon;
+    this checkout has two processes. `ah server enrollment-agent` is the §2.3
+    per-host multiplexer an operator installs, and `ah server start`
+    (`run_unified_server`) is the per-user daemon Auto-Daemonization.md
+    describes: it writes the PID file every `ah` command discovers, it is what
+    `ensure_daemon_running` spawns, and its listeners are the "REST / control /
+    task-manager listeners" §_Automatic fleet enrollment_ step 1 names. M2
+    therefore gives the **per-user** daemon an `EnrollmentPool` of its own and
+    splits ownership by provenance rather than by file: the per-user daemon runs
+    `auto` rows, the enrollment-agent runs `operator` rows, and
+    `enrollments.toml` stays one file that `ah enroll list` shows in full. The
+    alternative — letting both processes run every row — would open two QUIC
+    connections for one `executor_id` and make the server arbitrate between two
+    claimants of one identity. On a laptop (the §2.4 case) no enrollment-agent
+    is installed at all, so the split costs nothing there; on an operator host
+    it is what keeps `ah logout` from disturbing a row the operator asserted.
+
+    **One pass, three callers.** `fleet::reconcile_once` is the only code that
+    decides which rows should exist. The daemon's startup task, the
+    `ReconcileFleet` RPC, and `ah logout` all go through it, so "which rows
+    should exist" cannot develop two answers. `reconcile_and_apply` adds the
+    pool half; `reconcile_never_failing` adds §2.4.2's "never fails the user's
+    command" rule in exactly one place, so neither caller can forget it.
+    `ah logout` deliberately runs the registry half **in-process** rather than
+    delegating to the daemon: with no daemon running there would otherwise be
+    nothing to tear the row down, and the next daemon start would silently
+    re-enroll a machine whose owner had explicitly signed out.
+
+    **A lock, because an atomic write is not an atomic cycle.**
+    `EnrollmentRegistry::save_atomic` already made a single write atomic
+    (temp file, fsync, rename), which is why no reader ever sees a half-written
+    file. That is not the property this milestone needs. Reconciliation and
+    `ah enroll install` each perform a read-modify-write of the whole registry,
+    and two of those interleaving lose whichever row was written
+    second-to-last — a torn registry assembled out of two perfectly atomic
+    writes. `RegistryLock` is a new `flock`-style advisory lock on a sibling
+    `enrollments.lock` file (a lock on the registry itself would be detached by
+    the rename) held across the entire cycle by every mutating `ah enroll`
+    subcommand and by the reconciler.
+
+    **The mint is skipped by looking where the connector writes.** §2.4.2 step 4
+    says a mint happens on first enrollment and after a revocation, never on
+    every daemon start. `has_identity_material` tests for `cert.pem` and
+    `key.pem` under the same `<per-enrollment dir>/<name>` path
+    `production_connector::identity_dir_for_bootstrap_source` writes them to, so
+    the two cannot drift. It checks presence only, deliberately: the connector
+    is the component that learns an SVID is no longer accepted, because it is
+    the one that presents it, and a second validity judgement here would give
+    the daemon two answers to one question. A materially expired SVID surfaces
+    as a connect failure, which is M3's revocation recovery.
+
+    **A staged capability counts as a mint.** `ah login` writes the session,
+    spawns the daemon (whose startup pass reconciles) and then pokes it (which
+    reconciles again), so two passes overlap on every first sign-in. Testing
+    only for an SVID would have the second pass mint a duplicate capability and
+    spend the user's §2.4.5 rate-limit budget on a certificate it already holds
+    a ticket for, which is what `e2e_login_enrolls_machine_without_ah_enroll`
+    catches by counting mints on the wire. The skip therefore also covers an
+    unredeemed `bootstrap.json`, and it reads the token's own `exp` rather than
+    the file's presence: a capability is single-use and at most fifteen minutes,
+    so a staged token that aged out must not strand the enrollment for as long
+    as the file survives.
+
+    **Failures live on the row.** `EnrollmentEntry.last_error` is new. §2.4.2
+    requires a self-enrollment failure to be "recorded on the enrollment row and
+    surfaced by `ah enroll status`", and a process-local error would not survive
+    the daemon that saw it — the daemon idles out, and an offline laptop is
+    exactly when the user asks. A row whose mint failed is kept out of the
+    connection pool by `row_is_connectable`: it has no identity material, so
+    handing it to the pool would produce an endless connect-and-backoff loop
+    against material that was never written and bury the real error under the
+    connector's. `ah enroll status` gained a registry-backed fallback renderer
+    for the same reason; before M2 the daemon-unreachable path fell through to
+    `ah enroll list`, which is precisely where the diagnostic would have been
+    dropped.
+
+    **`Goodbye` became a wire frame.** `broadcast_goodbye` existed but only
+    emitted a log line; the on-wire frame was left for "the connection-ref
+    refactor". That refactor is here: `EnrollmentHandle` carries a
+    `LiveConnection` (the `quinn::Connection` plus the `Hello` identity the
+    access point validates against), published after the `HelloAck` and cleared
+    when the connection ends. Shutdown now opens a bidi stream and writes a real
+    `ControlMessage::Goodbye`, which the access point's
+    `handle_executor_connection` decodes, logs, and answers by releasing the
+    gateway claim and forgetting the presence row. The existing structured log
+    line stays, because the LR1 idle-shutdown coverage asserts on it. Delivery
+    is best-effort with a two-second bound on the peer's acknowledgement: a peer
+    that is itself going away must not hold the daemon's shutdown open, and
+    failing shutdown over an undeliverable Goodbye would be worse than the
+    heartbeat timeout it is trying to avoid.
+
+    **`daemon.accept-remote-tasks`.** Read straight out of the merged
+    configuration (`/daemon/accept-remote-tasks`), the way `acp.*` is read,
+    rather than added to `SchemaRoot`; M4 owns the `ah daemon remote-tasks`
+    surface and can land the typed section with it. Default **true**, per
+    Auto-Daemonization.md §_The mode matrix_. Off, the pass removes every auto
+    row and adds none, and — this is the part that makes the mode honest rather
+    than a disguised logout — it does not touch the session store, so credential
+    sync and remote fleet access keep working; the machine simply contributes no
+    capacity.
+
+    **The fleet view had to learn provenance.** The milestone's first
+    verification entry asserts `GET /api/v1/executors` lists the machine "with
+    source=auto", and neither half of that was true: `Executor` had no `source`
+    field, and the gateway-backed branch of `list_executors` was gated on
+    `deployment_mode == MultiTenant`, so a single-user `ah server start` with a
+    fleet listener up never listed a connected executor at all. The gate was
+    never about tenancy — the query underneath is org-scoped in every mode — so
+    it is now `platform.byo_executor_enabled`. `source` is derived from
+    `issued_svids.owner_user_id`, which is written at redemption from the signed
+    bootstrap token's scope and is set only by the self-enroll mint: a bound
+    owner *is* the durable record that a user's own daemon enrolled this device.
+    When the SVID row cannot be read the field is omitted rather than guessed,
+    because §2.4.4 hangs an alerting decision off it and a wrong provenance is
+    worse than none.
+
+    **Test layering, and the one stand-in.** The three `test_` entries drive
+    `fleet::reconcile_once` and the real `ah enroll install` binary, which is
+    where the §2.4.4 ownership rule, the mode, and the lock are actually
+    decided. The four `e2e_` entries boot a real `ah server start` platform
+    (real REST, real fleet QUIC, real SQLite read from outside both processes),
+    a real per-user daemon spawned by `ah login` itself, a real mint, a real
+    redemption and a real mTLS QUIC handshake. One thing is stood in for and it
+    is worth naming: `ah login` speaks the RFC 8628 device grant, whose
+    endpoints live in the hosted control plane (`platform/crates/ah-platform-api`,
+    a separate Cargo workspace) and are not served by `ah server start` at all.
+    The harness therefore answers those three routes itself and reverse-proxies
+    every other request verbatim to the real server, so the session `ah login`
+    writes is a real session whose bearer token the daemon presents to the real
+    mint. That proxy also counts mints, which is how
+    `e2e_daemon_stop_marks_executor_offline_promptly` holds the daemon to
+    §2.4.2 step 4 across a restart.
+
+    **`e2e_enrollment_failure_never_fails_the_user_command` uses a black hole,
+    not a refused port.** A refused connection fails in microseconds and would
+    not discriminate a background reconciliation from a blocking one. The test's
+    unreachable platform accepts the connection, reads the request and never
+    answers, so the mint stays outstanding for its full thirty-second budget
+    while the test asserts the daemon reached readiness and the user's work ran.
+    The agent session is driven through `ah agent record` around a real ACP
+    client talking to a real `mock-agent`, because `ah task create --agent acp`
+    cannot forward an ACP agent command today (`ah acp client --acp-agent-cmd`
+    is a required flag with no environment fallback) and `--model mock` mocks
+    nothing; `ah task create` is still run, and still asserted to succeed, as
+    the user command the failure must not reach.
+
+*** Key Source Files
+    - crates/ah-cli/src/fleet/mod.rs - The reconciliation pass, the self-enroll mint, the identity wipe, the accept-remote-tasks gate, and the daemon poke used by login and logout.
+    - crates/ah-cli/src/daemon/runtime.rs - The per-user daemon's enrollment pool, its background startup pass, the ReconcileFleet handler, and the Goodbye broadcast at shutdown.
+    - crates/ah-cli/src/server/enrollment_pool.rs - LiveConnection on the handle and the real on-wire Goodbye frame that replaces the log-only announcement.
+    - crates/ah-cli/src/server/enrollment_agent.rs - Provenance split: the operator daemon now runs only operator-owned rows.
+    - crates/ah-cli/src/login/mod.rs - ah login spawns the daemon when none is running and pokes it to reconcile.
+    - crates/ah-cli/src/login/session.rs - Enumerable platform sessions, the reconciler's only input on which rows should exist.
+    - crates/ah-cli/src/logout.rs - ah logout tears down this server's auto enrollment, wipes its identity material, and pokes a running daemon.
+    - crates/ah-cli/src/enroll/mod.rs - Shared enrollment-name derivation, lock-guarded mutations, and the registry-backed ah enroll status fallback that surfaces a recorded failure.
+    - crates/ah-enroll-config/src/lib.rs - RegistryLock and EnrollmentEntry.last_error.
+    - crates/ah-core/src/control_plane_wire.rs - ReconcileFleet request and response on the daemon control protocol.
+    - crates/ah-daemon/src/rpc/server.rs - The injected FleetReconciler hook and the ReconcileFleet dispatch arm.
+    - crates/ah-daemon/src/rpc/client.rs - reconcile_fleet_on_stream, the one-shot poke login and logout send.
+    - crates/ah-rest-api-contract/src/types.rs - Executor.source, the fleet view's enrollment provenance.
+    - crates/ah-rest-server/src/handlers/capabilities.rs - Gateway-backed executors are listed wherever BYO enrollment is enabled, with provenance read off the issued SVID.
+    - crates/ah-cli/tests/fleet_reconcile.rs - The three lower-layer verification tests.
+    - crates/ah-cli/tests/fleet_connect_m2_e2e.rs - The login, daemon-stop and logout end-to-end verification tests.
+    - crates/ah-cli/tests/fleet_failure_never_fails_command_e2e.rs - The unreachable-platform end-to-end verification test.
+    - crates/ah-cli/tests/enrollment_pool_multiplexer.rs - Existing pool fixture updated for the new row field.
+    - crates/ah-cli/tests/enrollment_daemon_reconnect.rs - Existing reconnect fixture updated for the new row field.
+    - public-repo/api/openapi.json - Regenerated for Executor.source.
+    - specs/Public/REST-Service/API.md - Documents the new source field on GET /api/v1/executors.
 
 ** M3: Revocation recovery and desktop presence semantics
    :PROPERTIES:

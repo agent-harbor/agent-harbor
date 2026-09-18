@@ -12,9 +12,9 @@ use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest, ClearTaskRequest, ControlRequest,
     ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
     LaunchCommandsRequest, LaunchTaskRequest, OpenSessionSocketTunnelRequest,
-    PrepareSessionRequest, PrepareWorkspaceRequest, RegisterExternalSessionRequest,
-    SaveDraftRequest, SendPromptRequest, SetMcpConfigPathRequest, StopTaskRequest,
-    SubscribeTaskEventsRequest,
+    PrepareSessionRequest, PrepareWorkspaceRequest, ReconcileFleetRequest,
+    RegisterExternalSessionRequest, SaveDraftRequest, SendPromptRequest, SetMcpConfigPathRequest,
+    StopTaskRequest, SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchCommand,
@@ -199,6 +199,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::CleanupWorkspace(r) => r.request_id,
                 ControlResponse::OpenSessionSocketTunnel(r) => r.request_id,
                 ControlResponse::SendPrompt(r) => r.request_id,
+                ControlResponse::ReconcileFleet(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -783,5 +784,43 @@ pub async fn open_session_socket_tunnel_via_daemon(
         other => Err(format!(
             "unexpected reply to OpenSessionSocketTunnel: {other:?}"
         )),
+    }
+}
+
+/// Fleet Connect M2: ask a running daemon to reconcile the fleet **now**.
+///
+/// `ah login` and `ah logout` call this after writing the platform session
+/// store so the membership change takes effect immediately rather than at the
+/// next daemon start (`Auto-Daemonization.md` §_Automatic fleet enrollment_
+/// step 2).
+///
+/// Takes a connected stream rather than a socket path because `ah login` has
+/// already had to go through `ensure_daemon_running` (which spawns the daemon
+/// when none is up and hands back a live control connection); reconnecting by
+/// path afterwards would race a daemon that is still finishing its bind.
+///
+/// On success returns the daemon's JSON summary of what it did.
+pub async fn reconcile_fleet_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<String, String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::ReconcileFleet(ReconcileFleetRequest { request_id });
+    req.write_to(stream).await.map_err(|e| format!("write ReconcileFleet: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read ReconcileFleet response: {e}"))?;
+    match resp {
+        ControlResponse::ReconcileFleet(r) if r.request_id == request_id => {
+            match serde_json::from_slice::<std::result::Result<String, String>>(&r.result_json) {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("decode ReconcileFleet result: {e}")),
+            }
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to ReconcileFleet: {other:?}")),
     }
 }

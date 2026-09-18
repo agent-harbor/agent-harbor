@@ -13,7 +13,7 @@ use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
     OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
+    ReconcileFleetResponse, RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
     SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
 };
 use ah_core::task_manager::{
@@ -97,6 +97,29 @@ fn path_resolver_as_tunnel(resolver: SessionSocketResolver) -> SessionTunnelReso
         )
     })
 }
+
+/// Fleet Connect M2: the daemon-side callable that runs a fleet-reconciliation
+/// pass for the `ReconcileFleet` control RPC.
+///
+/// Injected the same way [`SessionTunnelResolver`] is, and for the same reason:
+/// the reconciler lives in `ah-cli` (it needs the enrollment registry, the
+/// login session store and the enrollment pool), and `ah-cli` depends on
+/// `ah-daemon`, not the other way round. Returning `Result<String, String>`
+/// keeps this crate free of the reconciler's own types — the `Ok` payload is
+/// the JSON summary the CLI renders.
+pub type FleetReconciler = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no reconciler wired in answers.
+///
+/// Deliberately an error rather than an empty success: a caller must be able to
+/// tell "this daemon reconciled and there was nothing to do" from "this daemon
+/// does not do fleet reconciliation at all".
+pub const FLEET_RECONCILER_UNCONFIGURED: &str = "fleet reconciler not configured in this daemon";
 
 const REMOTE_WORKSPACE_PREPARE_PATH: &str = "/api/v1/workspaces/prepare";
 const REMOTE_WORKSPACE_CLEANUP_PATH: &str = "/api/v1/workspaces/cleanup";
@@ -198,7 +221,7 @@ pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: impl IpcStream + 'static,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), None, None).await
+    serve_control_socket_inner(task_manager, Box::new(stream), None, None, None).await
 }
 
 pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static>(
@@ -206,7 +229,7 @@ pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static
     stream: impl IpcStream + 'static,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), None, remote_workspace).await
+    serve_control_socket_inner(task_manager, Box::new(stream), None, remote_workspace, None).await
 }
 
 /// M13e2 (N6a): same as [`serve_control_socket`] but with an optional
@@ -233,6 +256,7 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
         Box::new(stream),
         resolver.map(path_resolver_as_tunnel),
         None,
+        None,
     )
     .await
 }
@@ -246,7 +270,7 @@ pub async fn serve_control_socket_with_tunnel_resolver<TM: TaskManager + ?Sized 
     stream: impl IpcStream + 'static,
     resolver: Option<SessionTunnelResolver>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), resolver, None).await
+    serve_control_socket_inner(task_manager, Box::new(stream), resolver, None, None).await
 }
 
 /// Same as [`serve_control_socket_with_remote`] but additionally injects an
@@ -265,6 +289,7 @@ pub async fn serve_control_socket_with_remote_and_tunnel<TM: TaskManager + ?Size
         Box::new(stream),
         resolver.map(path_resolver_as_tunnel),
         remote_workspace,
+        None,
     )
     .await
 }
@@ -280,7 +305,36 @@ pub async fn serve_control_socket_with_remote_and_tunnel_resolver<
     remote_workspace: Option<RemoteWorkspaceProxy>,
     resolver: Option<SessionTunnelResolver>,
 ) -> Result<()> {
-    serve_control_socket_inner(task_manager, Box::new(stream), resolver, remote_workspace).await
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver,
+        remote_workspace,
+        None,
+    )
+    .await
+}
+
+/// Fleet Connect M2: the production daemon's full control-socket surface —
+/// remote workspace proxy, session tunnel, **and** the `ReconcileFleet` RPC
+/// `ah login` / `ah logout` poke.
+pub async fn serve_control_socket_with_remote_tunnel_and_fleet<
+    TM: TaskManager + ?Sized + 'static,
+>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionSocketResolver>,
+    fleet_reconciler: Option<FleetReconciler>,
+) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        remote_workspace,
+        fleet_reconciler,
+    )
+    .await
 }
 
 async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
@@ -288,6 +342,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     stream: BoxedIpcStream,
     resolver: Option<SessionTunnelResolver>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
+    fleet_reconciler: Option<FleetReconciler>,
 ) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
@@ -412,6 +467,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             writer.clone(),
             next_subscription_id.clone(),
             remote_workspace.clone(),
+            fleet_reconciler.clone(),
         )
         .await;
     }
@@ -430,6 +486,7 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     writer: Arc<Mutex<ControlWriter>>,
     next_subscription_id: Arc<AtomicU64>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
+    fleet_reconciler: Option<FleetReconciler>,
 ) {
     match req {
         ControlRequest::Ping(id) => {
@@ -919,6 +976,39 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     request_id: id,
                     ok: false,
                     error: b"session-socket tunnel resolver not configured".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::ReconcileFleet(r) => {
+            // Fleet Connect M2 (Auto-Daemonization.md §_Automatic fleet
+            // enrollment_ step 2). The reconciler itself lives in `ah-cli`;
+            // this arm only carries its answer, and answers honestly when no
+            // reconciler was injected.
+            let id = r.request_id;
+            let result: Result<String, String> = match fleet_reconciler.as_ref() {
+                Some(reconcile) => reconcile().await,
+                None => Err(FLEET_RECONCILER_UNCONFIGURED.to_string()),
+            };
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode ReconcileFleet result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::ReconcileFleet(ReconcileFleetResponse {
+                    request_id: id,
+                    result_json,
                 }),
             )
             .await;

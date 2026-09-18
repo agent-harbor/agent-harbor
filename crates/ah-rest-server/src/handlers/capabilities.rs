@@ -186,6 +186,10 @@ async fn list_executors_legacy(
             health: "healthy".to_string(),
             overlay: None,
             org_id: h.org_id.clone(),
+            // The in-memory host registry predates enrollment provenance and
+            // holds no evidence either way; saying nothing is the honest
+            // answer, and Fleet Connect M2 does not invent one.
+            source: None,
         })
         .collect();
 
@@ -195,10 +199,16 @@ async fn list_executors_legacy(
     // task placement: a current gateway lease bound to an active issued SVID.
     // This makes the WebUI inventory agree with the scheduler without trusting
     // cleartext executor claims or leaking another org/team's executor ids.
-    if state.config.deployment_mode == DeploymentMode::MultiTenant
-        && state.config.platform.enabled
-        && state.config.platform.byo_executor_enabled
-    {
+    //
+    // Fleet Connect M2 widened this from multi-tenant-only to "wherever BYO
+    // executors are enabled". The gate was never about tenancy — the query
+    // below is org-scoped in every mode, and in a single-user deployment the
+    // one org is the caller's — it was about which deployments had hosted
+    // gateways at all. A single-user `ah server start` with the fleet listener
+    // up has exactly the same split-process problem, and before this the
+    // machine a user had just enrolled by signing in was invisible in the very
+    // endpoint that answers "what is in my fleet?".
+    if state.config.platform.byo_executor_enabled {
         let gateways = ExecutorGatewayStore::new(state.db.pool())
             .list_active_for_team(
                 DEFAULT_CELL_ID,
@@ -220,21 +230,49 @@ async fn list_executors_legacy(
             })?;
         let mut known_ids: HashSet<String> =
             all_executors.iter().map(|executor| executor.id.clone()).collect();
+        let svids = ah_local_db::IssuedSvidStore::new(state.db.pool());
         for gateway in gateways {
-            if known_ids.insert(gateway.executor_id.clone()) {
-                all_executors.push(Executor {
-                    id: gateway.executor_id,
-                    // Gateway ownership does not yet durably persist the
-                    // Hello platform labels. Keep those display-only fields
-                    // honest instead of guessing from the REST server host.
-                    os: "unknown".to_string(),
-                    arch: "unknown".to_string(),
-                    snapshot_capabilities: vec![],
-                    health: "healthy".to_string(),
-                    overlay: None,
-                    org_id: gateway.org_id,
-                });
+            if !known_ids.insert(gateway.executor_id.clone()) {
+                continue;
             }
+            // Fleet Connect M2 §2.4.4: provenance comes off the issued SVID,
+            // not off anything the executor claims. `owner_user_id` is written
+            // at redemption from the signed bootstrap token's scope, and only
+            // the self-enroll mint puts an owner on a token — so a bound owner
+            // *is* the record that a user's own daemon enrolled this device.
+            let source = match gateway.svid_serial.as_deref() {
+                Some(serial) => match svids.get_by_serial(serial).await {
+                    Ok(Some(row)) if row.owner_user_id.is_some() => Some("auto".to_string()),
+                    Ok(Some(_)) => Some("operator".to_string()),
+                    // No row, or an unreadable one: report nothing rather than
+                    // guessing. A wrong provenance is worse than none, because
+                    // §2.4.4 hangs an alerting decision off it.
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            executor_id = %gateway.executor_id,
+                            error = %err,
+                            "could not read the issued SVID backing this gateway; \
+                             reporting its enrollment provenance as unknown"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            all_executors.push(Executor {
+                id: gateway.executor_id,
+                // Gateway ownership does not yet durably persist the
+                // Hello platform labels. Keep those display-only fields
+                // honest instead of guessing from the REST server host.
+                os: "unknown".to_string(),
+                arch: "unknown".to_string(),
+                snapshot_capabilities: vec![],
+                health: "healthy".to_string(),
+                overlay: None,
+                org_id: gateway.org_id,
+                source,
+            });
         }
     }
 

@@ -83,6 +83,19 @@ impl LogoutArgs {
         };
         store.save(&session_path)?;
 
+        // 2b) Fleet Connect M2: tear down this server's automatic enrollment
+        //     and wipe its identity material (Executor-Enrollment.md §2.4.4).
+        //
+        //     The registry half runs in-process, because it must happen whether
+        //     or not a daemon is up: leaving a valid SVID on disk would let the
+        //     next daemon start silently re-enroll a machine whose owner
+        //     explicitly signed out. The daemon is then poked — but never
+        //     spawned — so a running one drops the connection loop at once.
+        //
+        //     Operator rows are untouched here as everywhere else; an operator
+        //     row on this host stays connected across a logout.
+        let fleet = fleet_teardown(config, server.as_deref()).await;
+
         // 3) Lock the vault: drop the in-memory unlock key (a fresh process
         //    holds none) and remove the on-disk "unlocked since login" marker
         //    so the vault is observably locked. The synced ciphertext remains.
@@ -113,9 +126,15 @@ impl LogoutArgs {
                 "remote_signed_out": remote_signed_out,
                 "wiped": wiped,
                 "forget_device_stub": self.forget_device,
+                "fleet_enrollments_removed": fleet.removed,
             }))?;
         } else {
             print_line("Logged out: local session revoked.");
+            for name in &fleet.removed {
+                print_line(&format!(
+                    "Removed this computer from the fleet of '{name}' and wiped its enrollment identity."
+                ));
+            }
             if vault_present {
                 print_line("Vault locked (synced ciphertext kept on disk for offline use).");
             }
@@ -134,6 +153,67 @@ impl LogoutArgs {
         }
         Ok(())
     }
+}
+
+/// What the fleet teardown half of `ah logout` did.
+#[derive(Debug, Default)]
+struct FleetTeardown {
+    /// Names of the `auto` enrollments removed.
+    removed: Vec<String>,
+}
+
+/// Remove this host's automatic enrollment for `server` (or for every signed-out
+/// server, when none resolved) and poke a running daemon to drop the loop.
+///
+/// Never fails the logout. A user who asked to be signed out is signed out; a
+/// fleet that could not be told is a diagnostic, not a veto.
+async fn fleet_teardown(config: &ConfigResult, server: Option<&str>) -> FleetTeardown {
+    let mut teardown = FleetTeardown::default();
+
+    let ctx = match crate::fleet::FleetContext::for_host(config) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "could not resolve the enrollment registry; this host's automatic enrollment was not torn down"
+            );
+            return teardown;
+        }
+    };
+
+    // The session was already removed above, so a normal pass computes the
+    // right desired set: this server's auto row is now an orphan and the pass
+    // removes it and wipes its identity. Running the same code path the daemon
+    // runs is what keeps `ah logout` and daemon start from disagreeing about
+    // which rows should exist.
+    match crate::fleet::reconcile_once(&ctx).await {
+        Ok((summary, _registry)) => teardown.removed = summary.removed,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "fleet reconciliation during logout failed; falling back to a direct removal"
+            );
+            // Fall back to the narrow removal when a full pass could not run,
+            // so a broken session store cannot strand an enrollment.
+            if let Some(server) = server {
+                match crate::fleet::forget_auto_enrollment(&ctx, server) {
+                    Ok(true) => {
+                        if let Ok(name) = crate::enroll::derive_name_from_server(server) {
+                            teardown.removed.push(name);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "could not remove this host's automatic enrollment"
+                    ),
+                }
+            }
+        }
+    }
+
+    crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::Never).await;
+    teardown
 }
 
 /// Best-effort `POST /api/v1/auth/signout`. The platform does not implement

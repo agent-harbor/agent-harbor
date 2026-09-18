@@ -42,6 +42,7 @@ pub mod executor;
 pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
+pub mod fleet;
 pub mod gc;
 #[cfg(target_os = "linux")]
 pub(crate) mod headless_sway;

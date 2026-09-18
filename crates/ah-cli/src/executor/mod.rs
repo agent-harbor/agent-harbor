@@ -133,6 +133,7 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         // human act, so the row it writes is operator-owned and the daemon's
         // reconciliation must never touch it.
         source: EnrollmentSource::Operator,
+        last_error: None,
     });
     registry.save_atomic(&paths.registry_path())?;
 

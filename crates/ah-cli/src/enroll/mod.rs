@@ -12,6 +12,7 @@
 //! `crate::server::enrollment_agent`.
 
 pub(crate) mod bootstrap_token;
+pub(crate) use bootstrap_token::bootstrap_token_expiry_unix;
 pub mod control_protocol;
 pub mod daemon_config;
 pub mod paths;
@@ -25,6 +26,7 @@ use tracing::warn;
 
 use ah_enroll_config::{
     EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, EnrollmentState, IdentityProviderKind,
+    RegistryLock,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -260,6 +262,12 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
     {
         bail!("--bootstrap-token requires --identity-provider spiffe");
     }
+    // Fleet Connect M2: hold the registry lock across the whole
+    // read-modify-write. The daemon's reconciliation pass takes the same lock,
+    // so an install racing a reconcile can no longer lose whichever row was
+    // written first — `save_atomic` makes one write atomic, not one cycle.
+    let _lock = RegistryLock::acquire(&paths.registry_path())
+        .context("acquire the enrollment-registry lock")?;
     let mut registry =
         EnrollmentRegistry::load_or_default(&paths.registry_path()).context("load registry")?;
 
@@ -290,6 +298,9 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         // hatch — the row is *promoted* to operator in place, and the daemon
         // stops reconciling it away.
         source: EnrollmentSource::Operator,
+        // An operator install is an assertion, not a reconciliation outcome;
+        // clear any diagnostic a previous auto row left behind.
+        last_error: None,
     };
 
     let replaced = registry.upsert(entry);
@@ -412,12 +423,40 @@ async fn run_status(paths: &paths::EnrollmentPaths, args: StatusArgs) -> Result<
         Ok(other) => bail!("unexpected daemon response: {:?}", other),
         Err(err) => {
             warn!(component = "ah-cli", error = %err, "daemon unreachable; falling back to on-disk registry");
-            run_list(paths).await
+            run_status_from_registry(paths, args.name.as_deref())
         }
     }
 }
 
+/// `ah enroll status` with no daemon answering.
+///
+/// Fleet Connect M2 (§2.4.2) requires a self-enrollment failure to be surfaced
+/// by `ah enroll status`. The daemon that hit the failure may already be gone —
+/// it idles out, and an offline laptop is exactly when the user asks — so this
+/// path reads the reason off the row rather than reporting nothing.
+fn run_status_from_registry(paths: &paths::EnrollmentPaths, filter: Option<&str>) -> Result<()> {
+    let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
+    let mut printed = 0usize;
+    for entry in &registry.enrollments {
+        if filter.is_some_and(|name| name != entry.name) {
+            continue;
+        }
+        let is_default = registry.default.as_deref() == Some(&entry.name);
+        println_line(&format_registry_status_line(entry, is_default));
+        printed += 1;
+    }
+    if printed == 0 {
+        if let Some(name) = filter {
+            bail!("enrollment '{name}' not found");
+        }
+        println_line("(no enrollments registered)");
+    }
+    Ok(())
+}
+
 async fn run_pause(paths: &paths::EnrollmentPaths, args: PauseArgs) -> Result<()> {
+    let _lock = RegistryLock::acquire(&paths.registry_path())
+        .context("acquire the enrollment-registry lock")?;
     let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
     let entry = registry
         .get_mut(&args.name)
@@ -436,6 +475,8 @@ async fn run_pause(paths: &paths::EnrollmentPaths, args: PauseArgs) -> Result<()
 }
 
 async fn run_resume(paths: &paths::EnrollmentPaths, args: ResumeArgs) -> Result<()> {
+    let _lock = RegistryLock::acquire(&paths.registry_path())
+        .context("acquire the enrollment-registry lock")?;
     let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
     let entry = registry
         .get_mut(&args.name)
@@ -454,6 +495,8 @@ async fn run_resume(paths: &paths::EnrollmentPaths, args: ResumeArgs) -> Result<
 }
 
 async fn run_set_default(paths: &paths::EnrollmentPaths, args: SetDefaultArgs) -> Result<()> {
+    let _lock = RegistryLock::acquire(&paths.registry_path())
+        .context("acquire the enrollment-registry lock")?;
     let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
     registry.set_default(&args.name)?;
     registry.save_atomic(&paths.registry_path())?;
@@ -467,6 +510,8 @@ async fn run_set_default(paths: &paths::EnrollmentPaths, args: SetDefaultArgs) -
 }
 
 async fn run_uninstall(paths: &paths::EnrollmentPaths, args: UninstallArgs) -> Result<()> {
+    let _lock = RegistryLock::acquire(&paths.registry_path())
+        .context("acquire the enrollment-registry lock")?;
     let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
     if registry.remove(&args.name).is_none() {
         bail!("enrollment '{}' not found", args.name);
@@ -726,11 +771,24 @@ fn derive_name(args: &InstallArgs) -> Result<String> {
         }
         return Ok(name.clone());
     }
-    let parsed = url::Url::parse(&args.remote_server)
-        .with_context(|| format!("--remote-server is not a valid URL: {}", args.remote_server))?;
+    derive_name_from_server(&args.remote_server)
+}
+
+/// The enrollment `<name>` a server URL maps to: its host.
+///
+/// Extracted from [`derive_name`] because the Fleet Connect M2 reconciler must
+/// derive **the same** name from a platform session's server URL that
+/// `ah enroll install --remote-server <same url>` would derive. If the two ever
+/// disagreed, `ah enroll install` against a server the daemon already
+/// auto-enrolled would create a second row instead of performing §2.4.4's
+/// documented in-place promotion — and the daemon would go on reconciling the
+/// orphan.
+pub fn derive_name_from_server(remote_server: &str) -> Result<String> {
+    let parsed = url::Url::parse(remote_server)
+        .with_context(|| format!("not a valid server URL: {remote_server}"))?;
     let host = parsed
         .host_str()
-        .with_context(|| format!("--remote-server has no host: {}", args.remote_server))?;
+        .with_context(|| format!("server URL has no host: {remote_server}"))?;
     Ok(host.to_string())
 }
 
@@ -798,14 +856,56 @@ fn format_enrollment_status_line(st: &control_protocol::EnrollmentStatus) -> Str
 /// on-disk registry knows the provenance even though it knows nothing about
 /// connection state, so the source column is still honest here.
 fn format_registry_list_line(entry: &EnrollmentEntry, is_default: bool) -> String {
-    format!(
+    let mut line = format!(
         "{name:<24}  state={state:?}  source={source}  default={default}  {url}  (daemon offline)",
         name = entry.name,
         state = entry.state,
         source = entry.source,
         default = is_default,
         url = entry.remote_server,
-    )
+    );
+    // Fleet Connect M2 (§2.4.2): a self-enrollment failure is recorded on the
+    // row precisely so it survives the daemon that observed it. The daemon
+    // being offline is the case where that matters most, so the fallback
+    // renderer must not be the one place the diagnostic is dropped.
+    if let Some(err) = registry_row_failure_reason(entry) {
+        line.push_str("  last-error=");
+        line.push_str(&err);
+    }
+    line
+}
+
+/// `ah enroll status` fallback rendering when the daemon is unreachable.
+///
+/// Mirrors [`format_enrollment_status_line`]'s shape for the fields the
+/// on-disk row actually knows, and carries the recorded reconciliation failure
+/// so `ah enroll status` answers "why is this device not in my fleet?" without
+/// a running daemon.
+fn format_registry_status_line(entry: &EnrollmentEntry, is_default: bool) -> String {
+    let mut line = format!(
+        "{}: state={:?} source={} remote-server={} default={} (daemon offline)",
+        entry.name, entry.state, entry.source, entry.remote_server, is_default
+    );
+    if let Some(err) = registry_row_failure_reason(entry) {
+        line.push_str(" last-error=");
+        line.push_str(&err);
+        line.push_str(" not-connected-because=");
+        line.push_str(&err);
+    }
+    line
+}
+
+/// The recorded reconciliation failure for a row, if it has one.
+///
+/// Only daemon-owned rows report one: `last_error` is written exclusively by
+/// reconciliation, which never touches an operator row (§2.4.4), so a non-empty
+/// value on an operator row could only be hand-edited — and narrating a
+/// hand-edited field back at the operator would be inventing a diagnostic.
+fn registry_row_failure_reason(entry: &EnrollmentEntry) -> Option<String> {
+    if !entry.is_daemon_owned() {
+        return None;
+    }
+    entry.last_error.as_deref().filter(|err| !err.is_empty()).map(str::to_string)
 }
 
 /// User-facing line of output. Avoids `println!` directly so we can

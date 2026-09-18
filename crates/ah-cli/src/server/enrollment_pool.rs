@@ -111,8 +111,47 @@ pub struct EnrollmentHandle {
     pub entry: EnrollmentEntry,
     pub status: Arc<RwLock<EnrollmentRuntimeStatus>>,
     pub notify_reload: Arc<Notify>,
+    /// Fleet Connect M2: the live QUIC connection and the identity its `Hello`
+    /// claimed, published by [`drive_connection`] once the `HelloAck` lands and
+    /// cleared the moment that connection ends.
+    ///
+    /// This exists so [`broadcast_goodbye`] can put a real `Goodbye` frame on
+    /// the wire at shutdown. Before M2 the connection was private to
+    /// `drive_connection` and the "Goodbye" was a log line only, which meant the
+    /// server learned an executor was gone by waiting out its heartbeat —
+    /// exactly the delay Auto-Daemonization.md §_Automatic fleet enrollment_
+    /// step 4 exists to remove.
+    pub live: Arc<RwLock<Option<LiveConnection>>>,
     abort: AbortHandle,
     spawned_at: Instant,
+}
+
+/// A connected enrollment: the QUIC connection plus the authorization context
+/// the `Goodbye` must echo back (the access point validates the tenant on
+/// every control message).
+#[derive(Clone)]
+pub struct LiveConnection {
+    pub conn: quinn::Connection,
+    pub executor_id: String,
+    pub org_id: String,
+    pub project_id: Option<String>,
+}
+
+/// The shared per-enrollment handles one task owns, created together in
+/// [`EnrollmentPool::spawn_task`] and threaded through the task body.
+///
+/// Bundled rather than passed one by one because the supervisor and the
+/// connection driver each need all four, and a seven- or eight-parameter
+/// signature is where a mis-ordered `Arc` stops being a compile error.
+pub struct TaskChannels {
+    /// Runtime telemetry surfaced by `ah enroll status`.
+    pub status: Arc<RwLock<EnrollmentRuntimeStatus>>,
+    /// Poked by [`EnrollmentPool::reload`] and [`EnrollmentPool::set_state`].
+    pub notify_reload: Arc<Notify>,
+    /// LR1 idle-shutdown counters for this enrollment.
+    pub activity: Arc<Mutex<EnrollmentActivity>>,
+    /// Fleet Connect M2: the live connection the shutdown Goodbye is sent on.
+    pub live: Arc<RwLock<Option<LiveConnection>>>,
 }
 
 impl EnrollmentHandle {
@@ -125,6 +164,11 @@ impl EnrollmentHandle {
     /// Currently-observed runtime state. Cheap clone.
     pub async fn current_status(&self) -> EnrollmentRuntimeStatus {
         self.status.read().await.clone()
+    }
+
+    /// The live connection, if this enrollment currently has one.
+    pub async fn live_connection(&self) -> Option<LiveConnection> {
+        self.live.read().await.clone()
     }
 }
 
@@ -683,12 +727,18 @@ impl EnrollmentPool {
         let activity_entry = Arc::new(Mutex::new(EnrollmentActivity::default()));
         self.activity.write().await.insert(entry.name.clone(), activity_entry.clone());
 
+        let live: Arc<RwLock<Option<LiveConnection>>> = Arc::new(RwLock::new(None));
+
         let task_status = status.clone();
-        let task_notify = notify_reload.clone();
         let task_entry = entry.clone();
         let task_config = self.config.clone();
         let task_name = entry.name.clone();
-        let task_activity = activity_entry.clone();
+        let task_channels = TaskChannels {
+            status: status.clone(),
+            notify_reload: notify_reload.clone(),
+            activity: activity_entry.clone(),
+            live: live.clone(),
+        };
 
         let mut join_set = self.join_set.lock().await;
         let abort = join_set.spawn(async move {
@@ -699,14 +749,8 @@ impl EnrollmentPool {
             // reason and lets the supervisor restart cleanly.
             use futures_util::FutureExt;
             let task_name_inner = task_name.clone();
-            let inner = run_enrollment_task(
-                task_name.clone(),
-                task_entry,
-                task_status.clone(),
-                task_notify,
-                task_config,
-                task_activity,
-            );
+            let inner =
+                run_enrollment_task(task_name.clone(), task_entry, task_channels, task_config);
             let result = std::panic::AssertUnwindSafe(inner).catch_unwind().await;
             let reason = match result {
                 Ok(()) => "exited normally".to_string(),
@@ -739,6 +783,7 @@ impl EnrollmentPool {
             entry,
             status,
             notify_reload,
+            live,
             abort,
             spawned_at: Instant::now(),
         });
@@ -768,11 +813,15 @@ impl EnrollmentPool {
 async fn run_enrollment_task(
     name: String,
     entry: EnrollmentEntry,
-    status: Arc<RwLock<EnrollmentRuntimeStatus>>,
-    notify_reload: Arc<Notify>,
+    channels: TaskChannels,
     config: PoolConfig,
-    activity: Arc<Mutex<EnrollmentActivity>>,
 ) {
+    let TaskChannels {
+        status,
+        notify_reload,
+        activity,
+        live,
+    } = channels;
     // 1-indexed attempt counter that drives the
     // `BackoffPolicy::delay_for_attempt` schedule. The first connect
     // happens immediately (no delay); each failed attempt advances the
@@ -832,10 +881,13 @@ async fn run_enrollment_task(
                     &name,
                     &entry,
                     &conn,
-                    &status,
-                    &notify_reload,
+                    &DriveHandles {
+                        status: &status,
+                        notify_reload: &notify_reload,
+                        activity: &activity,
+                        live: &live,
+                    },
                     config.heartbeat,
-                    &activity,
                 )
                 .await;
 
@@ -997,15 +1049,27 @@ async fn build_executor_epoch_fence()
     }
 }
 
+/// Borrowed view of [`TaskChannels`] for the duration of one connection.
+struct DriveHandles<'a> {
+    status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
+    notify_reload: &'a Arc<Notify>,
+    activity: &'a Arc<Mutex<EnrollmentActivity>>,
+    live: &'a Arc<RwLock<Option<LiveConnection>>>,
+}
+
 async fn drive_connection(
     name: &str,
     entry: &EnrollmentEntry,
     conn: &quinn::Connection,
-    status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
-    notify_reload: &Arc<Notify>,
+    handles: &DriveHandles<'_>,
     heartbeat: HeartbeatPolicy,
-    activity: &Arc<Mutex<EnrollmentActivity>>,
 ) {
+    let DriveHandles {
+        status,
+        notify_reload,
+        activity,
+        live,
+    } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
     // REST `/vm-sessions/launch` mint step). Falls back to the
@@ -1030,6 +1094,28 @@ async fn drive_connection(
         org_id = %hello_ident.org_id,
         "Hello acknowledged; entering heartbeat loop"
     );
+
+    // Fleet Connect M2: publish the live connection so the shutdown path can
+    // send a real `Goodbye` on it. Cleared on every exit from this function by
+    // the guard below, so a stale connection can never be announced to.
+    *live.write().await = Some(LiveConnection {
+        conn: conn.clone(),
+        executor_id: hello_ident.executor_id.clone(),
+        org_id: hello_ident.org_id.clone(),
+        project_id: hello_ident.project_id.clone(),
+    });
+    let live_slot: Arc<RwLock<Option<LiveConnection>>> = (*live).clone();
+    let _live_guard = scopeguard::guard((), move |()| {
+        // `drive_connection` is not `async fn drop`-capable, so clear the slot
+        // from a detached task. It is a single write to an `RwLock<Option<_>>`
+        // and the supervisor's next connect overwrites it regardless, so a lost
+        // race here degrades to "the slot briefly names a closed connection" —
+        // and `broadcast_goodbye` already tolerates a closed connection.
+        let live_slot = live_slot.clone();
+        tokio::spawn(async move {
+            *live_slot.write().await = None;
+        });
+    });
 
     // SC7 / M15: spawn the in-VM pull-RPC dispatcher. It accepts each
     // inbound bidi stream (the host opens one per RPC, e.g.
@@ -1061,7 +1147,7 @@ async fn drive_connection(
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
         Arc::new(in_vm_services);
     let dispatcher_conn = conn.clone();
-    let dispatcher_activity = activity.clone();
+    let dispatcher_activity: Arc<Mutex<EnrollmentActivity>> = (*activity).clone();
 
     // M4 §4: build the executor-side epoch fence over a DURABLE executor-local
     // DB so a stale-epoch RPC is rejected in production AND the highest-accepted
@@ -2753,21 +2839,32 @@ impl IpcRouter {
 // Convenience: test/in-process channel-based AHR placeholder
 // =============================================================================
 
-/// M15: broadcast a `Goodbye{reason}` for every currently-connected
-/// enrollment.
+/// M15 / Fleet Connect M2: announce `Goodbye{reason}` for every
+/// currently-connected enrollment.
 ///
-/// Called from the daemon's SIGTERM path right before tearing down the
-/// pool. The current M15 wiring emits a structured log line per
-/// enrollment that journald / the operator dashboard observe; the
-/// on-wire frame ride-along depends on the per-enrollment
-/// `quinn::Connection` being promoted out of `drive_connection` into
-/// the handle, which is part of the production pull-RPC wiring
-/// follow-up. Tests assert the structured log is emitted; production
-/// observers (the access-point) treat a closed QUIC connection as the
-/// signal in the meantime.
+/// Called from the daemon's shutdown path right before tearing down the pool.
+/// Two things happen per enrollment:
 ///
-/// Returns the number of enrollments the daemon announced Goodbye for.
+/// * A `ControlMessage::Goodbye` frame is written on a fresh bidi stream of the
+///   live QUIC connection. The access point's
+///   `handle_executor_connection` reads it, stops servicing the connection,
+///   releases the gateway claim and forgets the presence row — so the executor
+///   goes offline at once instead of after the heartbeat timeout
+///   (Auto-Daemonization.md §_Automatic fleet enrollment_ step 4). This is the
+///   load-bearing half; before M2 it did not happen at all.
+/// * A structured log line is emitted for journald / the operator dashboard.
+///   The existing LR1 idle-shutdown coverage asserts on that line, so it stays.
+///
+/// Best-effort by construction: a connection that has already gone away cannot
+/// be told anything, and failing shutdown over it would be worse than the
+/// heartbeat timeout it is trying to avoid. A send failure is logged and the
+/// enrollment is still counted as announced only if the frame actually went
+/// out.
+///
+/// Returns the number of enrollments the daemon delivered a Goodbye for.
 pub async fn broadcast_goodbye(handles: SharedHandleMap, reason: &str) -> usize {
+    use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Goodbye};
+
     let map = handles.read().await;
     let mut announced = 0usize;
     for (name, handle) in map.iter() {
@@ -2778,15 +2875,70 @@ pub async fn broadcast_goodbye(handles: SharedHandleMap, reason: &str) -> usize 
         if !matches!(st.state, RuntimeState::Available | RuntimeState::Degraded) {
             continue;
         }
-        info!(
-            component = "ah-enrollment-pool",
-            enrollment = %name,
-            reason = %reason,
-            "executor goodbye announced"
-        );
-        announced += 1;
+        let Some(live) = handle.live_connection().await else {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                reason = %reason,
+                "enrollment reports a connection but published none; skipping Goodbye"
+            );
+            continue;
+        };
+
+        let mut authz = AuthzContext::new(live.org_id.clone());
+        if let Some(project) = live.project_id.as_deref() {
+            authz = authz.with_project(project);
+        }
+        let frame = ControlMessage::Goodbye(Goodbye::new(authz, reason));
+        match send_goodbye_frame(&live.conn, &frame).await {
+            Ok(()) => {
+                info!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    executor_id = %live.executor_id,
+                    reason = %reason,
+                    "executor goodbye announced"
+                );
+                announced += 1;
+            }
+            Err(err) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    executor_id = %live.executor_id,
+                    reason = %reason,
+                    error = %err,
+                    "failed to deliver executor goodbye; the server will fall back to the heartbeat timeout"
+                );
+            }
+        }
     }
     announced
+}
+
+/// Write one control frame on a fresh bidi stream and flush it.
+///
+/// The access point reads a follow-up control message per bidi stream until
+/// EOF, so the send half must be finished — and, critically, the data must have
+/// actually left this process before the daemon exits. `finish()` only marks
+/// the stream complete locally; `stopped()` waits for the peer's acknowledgement
+/// of the reset/finish, which is what makes "the server saw our Goodbye" true
+/// rather than hopeful.
+async fn send_goodbye_frame(
+    conn: &quinn::Connection,
+    frame: &ah_connectivity::control_messages::ControlMessage,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    let bytes = serde_json::to_vec(frame).context("serialize Goodbye")?;
+    let (mut send, _recv) = conn.open_bi().await.context("open Goodbye control stream")?;
+    send.write_all(&bytes).await.context("write Goodbye frame")?;
+    send.finish().context("finish Goodbye send half")?;
+    // Bounded: a peer that is itself going away must not hold the daemon's
+    // shutdown open. The frame is already queued by this point, and QUIC will
+    // deliver it with the connection close that follows.
+    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    Ok(())
 }
 
 /// A `(name, frame_count)` accounting receiver used by the integration

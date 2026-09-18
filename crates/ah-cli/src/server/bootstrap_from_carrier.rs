@@ -1499,6 +1499,7 @@ fn seed_enrollment(
         // in the fleet by an operator (§3.7), not by a signed-in user's
         // daemon, so the row is operator-owned.
         source: EnrollmentSource::Operator,
+        last_error: None,
     };
     let mut changed = match registry.get(&name) {
         Some(existing) if existing == &entry => false,

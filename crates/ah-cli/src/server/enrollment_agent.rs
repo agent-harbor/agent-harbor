@@ -279,8 +279,15 @@ impl EnrollmentAgentArgs {
             ),
         }
 
-        state.pool.start(&registry).await;
-        state.log_initial_inventory(&registry).await;
+        // Fleet Connect M2 §2.4.4: `auto` rows belong to the per-user daemon
+        // (`ah server start`), which mints them, owns their lifetime and says
+        // Goodbye for them. This daemon is the §2.3 per-host multiplexer an
+        // operator installs; running the same auto row here too would open a
+        // second QUIC connection for one executor id and make the server
+        // arbitrate between two claimants of the same identity.
+        let operator_rows = operator_owned_rows(&registry);
+        state.pool.start(&operator_rows).await;
+        state.log_initial_inventory(&operator_rows).await;
 
         // M11: pick the secure bind variant when the groups resolved;
         // fall back to the legacy 0600 variant in dev mode.
@@ -628,6 +635,38 @@ async fn run_idle_ticker(
     }
 }
 
+/// The rows `ah server enrollment-agent` is responsible for: the operator-owned
+/// ones (Executor-Enrollment.md §2.3).
+///
+/// Fleet Connect M2 splits enrollment ownership by provenance rather than by
+/// file: `source = "auto"` rows are minted, connected and torn down by the
+/// per-user daemon (§2.4), and `source = "operator"` rows by this one. The
+/// registry stays a single file — `ah enroll list` still shows both, and
+/// `ah enroll install` still promotes an auto row in place — but exactly one
+/// process dials for any given row.
+///
+/// The registry's `default` is carried through unchanged: it names the
+/// enrollment local sessions use, which is an operator-facing choice, and
+/// dropping it here would silently change which enrollment untagged AHR records
+/// route to on an operator host.
+pub(crate) fn operator_owned_rows(registry: &EnrollmentRegistry) -> EnrollmentRegistry {
+    let enrollments: Vec<_> = registry
+        .enrollments
+        .iter()
+        .filter(|row| !row.is_daemon_owned())
+        .cloned()
+        .collect();
+    let default = registry
+        .default
+        .clone()
+        .filter(|name| enrollments.iter().any(|row| &row.name == name));
+    EnrollmentRegistry {
+        version: registry.version,
+        default,
+        enrollments,
+    }
+}
+
 /// In-memory view of the running daemon. M10 holds:
 /// - the [`EnrollmentPool`] (one task per enrollment),
 /// - the on-disk [`EnrollmentRegistry`] snapshot (so `reload` can
@@ -671,8 +710,10 @@ impl DaemonState {
         &self,
         new_registry: EnrollmentRegistry,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let triple = self.pool.reload(&new_registry).await;
-        *self.registry.write().await = new_registry;
+        // Fleet Connect M2 §2.4.4: only operator rows are this daemon's to run.
+        let operator_rows = operator_owned_rows(&new_registry);
+        let triple = self.pool.reload(&operator_rows).await;
+        *self.registry.write().await = operator_rows;
         triple
     }
 

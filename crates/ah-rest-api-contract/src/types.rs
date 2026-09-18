@@ -5387,6 +5387,21 @@ pub struct Executor {
     /// - The value is derived from the enrollment token's org_id claim
     #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+
+    /// Provenance of the enrollment that put this executor in the fleet:
+    /// `"operator"` for a row a human installed with `ah enroll install`
+    /// (Executor-Enrollment.md §2.3), `"auto"` for one the signed-in user's
+    /// per-user daemon enrolled on their behalf (§2.4).
+    ///
+    /// §2.4.4 makes the distinction load-bearing for display: an `auto`
+    /// executor going offline is the expected outcome of closing a laptop,
+    /// while an `operator` executor's disappearance is an operator alert. A
+    /// fleet view that cannot tell them apart cannot present either honestly.
+    ///
+    /// Absent when the server has no durable evidence either way (the
+    /// in-memory host-registry rows, which predate enrollment provenance).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Overlay information for executors

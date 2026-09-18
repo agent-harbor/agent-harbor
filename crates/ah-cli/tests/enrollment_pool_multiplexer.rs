@@ -424,6 +424,7 @@ fn entry(name: &str, remote: &str) -> EnrollmentEntry {
         // daemon-owned `auto` provenance (§2.4.4) is exercised in
         // `ah-enroll-config`'s registry round-trip test.
         source: ah_enroll_config::EnrollmentSource::Operator,
+        last_error: None,
     }
 }
 
