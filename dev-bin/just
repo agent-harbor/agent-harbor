@@ -23,6 +23,11 @@ real_just() {
       printf '%s\n' "$candidate"
       return 0
     fi
+    candidate="$dir/just.exe"
+    if [[ "$dir" != "$self_dir" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
   done
   printf 'ERROR: could not find the real just binary in PATH\n' >&2
   return 127
