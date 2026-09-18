@@ -101,6 +101,9 @@ import repro_dsl_stdlib/packages/piper
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
 import repro_dsl_stdlib/packages/wix
+import repro_dsl_stdlib/packages/electron_builder_nsis
+import repro_dsl_stdlib/packages/electron_builder_nsis_resources
+import repro_dsl_stdlib/packages/electron_builder_win_code_sign
 import repro_dsl_stdlib/packages/tmux
 import repro_dsl_stdlib/packages/msys2_libevent
 import repro_dsl_stdlib/packages/msys2_ncurses
@@ -222,9 +225,23 @@ package agentHarbor:
     "taplo >=0.10"
     "cargo-sort >=2"
 
-    ## The WiX toolset electron-builder's MSI target expects, pinned to the
-    ## byte-identical artifact it would otherwise download at build time.
+    ## The four archives electron-builder's MSI and NSIS targets resolve
+    ## from their OWN cache rather than from PATH, pinned to the
+    ## byte-identical artifacts it would otherwise download at build time.
+    ##
+    ## Measured: with `ELECTRON_BUILDER_CACHE` empty, a Windows MSI build
+    ## downloads all four -- 9.8 MB -- and with it populated it downloads
+    ## nothing. `scripts/materialize-electron-builder-cache.sh` links the
+    ## realized prefixes into the layout it reads, and `devEnv:` below points
+    ## the variable at a directory under `.repro/`.
+    ##
+    ## `electron-builder-nsis` is NOT the `nsis` package: that one pins
+    ## upstream's 3.12 from SourceForge, while electron-builder wants its
+    ## own repackaged 3.0.4.1 with its plugin set.
     "wix"
+    "electron-builder-nsis"
+    "electron-builder-nsis-resources"
+    "electron-builder-win-code-sign"
 
     ## tmux, and the two MSYS2 runtime packages it links. Windows has no
     ## native tmux, so all three come from MSYS2 and all three have to be on
@@ -312,6 +329,33 @@ package agentHarbor:
     ## version-coupled to the Playwright package, and cheap to re-fetch.
     setEnv "PLAYWRIGHT_BROWSERS_PATH",
       projectRoot / ".repro" / "playwright-browsers"
+
+    ## ---------------------------------------------------------------
+    ## electron-builder's binary cache.
+    ## ---------------------------------------------------------------
+    ##
+    ## Unlike Playwright, this one IS worth provisioning: the four archives
+    ## are small, pinned by digest, and version-coupled to electron-builder
+    ## itself rather than to anything that moves. The reason it needs a
+    ## variable at all is that electron-builder does not look at PATH -- its
+    ## MSI and NSIS targets read `<cache>/<name>/<name>-<version>/` and
+    ## download when the directory is absent, so having `candle.exe` and
+    ## `makensis.exe` on PATH buys nothing.
+    ##
+    ## Pointed under `.repro/` rather than at the user-global default so a
+    ## `repro clean` takes it, and so the contents are the store's
+    ## realizations rather than whatever a previous ad-hoc build downloaded.
+    ##
+    ## Populated by a task rather than at activation, for the same reason
+    ## the Python and agent tool trees are: a dev env must not do work every
+    ## time a shell opens. The task is cheap and idempotent -- it links four
+    ## junctions and skips any that exist.
+    setEnv "ELECTRON_BUILDER_CACHE",
+      projectRoot / ".repro" / "electron-builder-cache"
+
+    task("setup-electron-builder-cache",
+      "bash scripts/materialize-electron-builder-cache.sh",
+      "Link the realized electron-builder archives into its cache layout")
 
     ## ---------------------------------------------------------------
     ## The locked Python tool environment.
