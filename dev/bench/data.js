@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789674320207,
+  "lastUpdate": 1789690203545,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -3626,6 +3626,192 @@ window.BENCHMARK_DATA = {
             "value": 467.65,
             "unit": "ms",
             "extra": "468 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "70652dfbfc65728780d44d035c768d19b691a190",
+          "message": "fix(executors): log every anonymous denial, and test the share CLI path\n\nCloses the two gaps M1's verifier disclosed rather than hid, plus the sibling\nit uncovered and a desync of my own making.\n\nExecutor-Enrollment.md §3.4.1 says every decision for a privileged verb — allow\nand deny — appends a policy_decision_log row. Both `self_enroll` and\n`share_executor` refused a request carrying no authenticated principal *before*\ntheir DecisionContext existed, so the one class of caller most worth having\nevidence about was the one class that left none. Both now resolve the principal\nto an Option, build the context from the policy read that supplies the\npolicy_version and access_epoch a row must pin, and deny through `deny_as`.\n\nThe actor column is the interesting part. A raw sentinel would break the \"only\never a digest\" invariant; `hash_actor(org, \"anonymous\")` would fabricate a\nperson indistinguishable from the pseudonym of a principal actually named that.\n`hash_unauthenticated_actor(org)` is the same shape under its own domain\nseparator: tenant-scoped, 64 hex chars, no raw value, and a reader can conclude\n\"this decision had no principal\" from the value alone. The tests assert the\nmarker collides with none of nine candidate sentinels.\n\nThe wire code stays `self_enroll_forbidden` / `share_forbidden` so an anonymous\ncaller cannot distinguish itself from an unauthorized one; only the record\nseparates them, via reason_code and the marker. The response is a contract and\nthe record is evidence, and neither is bent to match the other.\n\n`ah enroll share --team` now has CLI coverage: the real ah binary, over real\nHTTP, against the real handler, with the executor id resolved from the staged\nbootstrap payload rather than passed on the command line. It asserts the\nrequest carries the platform session belonging to that server, that live team\nmembership gates the widening, and that a refusal writes no authorization row.\n\nAlso re-locks the platform flake input. The M1 gitlink bump moved the submodule\nwithout re-locking inputs.platform, which broke\nplatform_submodule_api_surface_stays_in_sync — a test that exists precisely to\ncatch that drift, and did. Both pointers now sit at the same platform dev\ncommit.\n\nah-rest-server: 1954 run, 1954 passed, 9 skipped, 0 failed (baseline 1952).\nEach new test was verified by mutation: removing the logging makes them fail\nwith an empty decision log.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-18T02:06:33+03:00",
+          "tree_id": "2e097c495b6533fd79197a3ca93a985de2cbb6c7",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/70652dfbfc65728780d44d035c768d19b691a190"
+        },
+        "date": 1789690201876,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2118.67,
+            "unit": "ms",
+            "extra": "2119 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2118.67,
+            "unit": "ms",
+            "extra": "2119 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2247.18,
+            "unit": "ms",
+            "extra": "2247 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.87,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2222.61,
+            "unit": "ms",
+            "extra": "2223 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 13.77,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 314.78,
+            "unit": "ms",
+            "extra": "315 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 314.78,
+            "unit": "ms",
+            "extra": "315 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 524.24,
+            "unit": "ms",
+            "extra": "524 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 93.15,
+            "unit": "ms",
+            "extra": "93 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 131.52,
+            "unit": "ms",
+            "extra": "132 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 310.66,
+            "unit": "ms",
+            "extra": "311 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 113.89,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 113.89,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 554.89,
+            "unit": "ms",
+            "extra": "555 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 98.78,
+            "unit": "ms",
+            "extra": "99 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 90.99,
+            "unit": "ms",
+            "extra": "91 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 315.03,
+            "unit": "ms",
+            "extra": "315 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
