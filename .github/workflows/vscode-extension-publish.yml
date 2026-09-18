@@ -21,7 +21,26 @@ concurrency:
 jobs:
   publish:
     name: Publish extension marketplaces
-    runs-on: ubuntu-latest
+    # Self-hosted with the project's own dev shell, as every other Node job
+    # in this repository runs (see webui-tests.yml). This replaced
+    # `ubuntu-latest` plus three separate tool installs — `setup-node`,
+    # `setup-just`, and `corepack enable` — none of which could be swapped
+    # for a dev-env step while the job ran on a GitHub-hosted runner, because
+    # there is no dev env there to swap them for.
+    #
+    # `corepack enable` is the one worth naming: it downloads yarn from the
+    # npm registry into a mutable user-global location, of a version
+    # package.json names but does not pin by content, when the release is
+    # already vendored at .yarn/releases/yarn-4.13.0.cjs and `yarnPath` in
+    # .yarnrc.yml already points every yarn entry point at it. dev-bin/yarn
+    # carries the full reasoning.
+    #
+    # VALIDATING A CHANGE TO THIS JOB: dispatch it manually with the default
+    # `dry_run: true`. That path packages the extension and exercises both
+    # marketplace CLIs with `--help`, without publishing anything, which is
+    # what makes an environment change here checkable before a release tag
+    # depends on it.
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
       contents: read
     env:
@@ -31,17 +50,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Setup Node
-        uses: actions/setup-node@v5
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          node-version: '24'
-          cache: yarn
-
-      - name: Setup just
-        uses: extractions/setup-just@v3
-
-      - name: Enable Corepack
-        run: corepack enable
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
 
       - name: Install dependencies
         run: yarn install --immutable

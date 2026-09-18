@@ -1553,21 +1553,29 @@
           runs and the execute bit is not consulted, which is why it
           survived. Found while establishing whether the vscode-publish job
           below could use it. Now 755.
-    - [ ] =vscode-extension-publish.yml= needs a runner migration rather
-          than a step swap, which is why it is not fixed here. It carries
-          three violations rather than the one the first audit counted:
-          =actions/setup-node@v5=, =extractions/setup-just@v3=, and
-          =corepack enable= — the last of which contradicts this
-          repository's own recorded decision, written out at length in
-          =dev-bin/yarn=: Corepack downloads yarn from the npm registry into
-          a mutable user-global location, of a version =package.json= names
-          but does not pin by content, when the release is already vendored
-          at =.yarn/releases/yarn-4.13.0.cjs=.
+    - [X] =vscode-extension-publish.yml= moved to a self-hosted runner and
+          the dev shell, which removed all three of its violations at once
+          rather than one at a time — =actions/setup-node@v5=,
+          =extractions/setup-just@v3=, and =corepack enable=. None of them
+          could be swapped for a dev-env step while the job ran on
+          =ubuntu-latest=, because there is no dev env on a GitHub-hosted
+          runner to swap them for; the runner was the fix.
 
-          None of the three can be swapped for a dev-env step, because the
-          job runs on =ubuntu-latest= and there is no dev env on a
-          GitHub-hosted runner to swap them for. Moving it to
-          =[self-hosted, linux, x64]= is the actual fix and is also what §5
-          requires of every job; it was not done blind because this is the
-          release path for a published extension, and a mistake here does
-          not show up as a red check but as a broken publish.
+          =corepack enable= is the one worth naming. It downloads yarn from
+          the npm registry into a mutable user-global location, of a version
+          =package.json= names but does not pin by content, when the release
+          is already vendored at =.yarn/releases/yarn-4.13.0.cjs= and
+          =yarnPath= already points every yarn entry point at it. So the job
+          was contradicting this repository's own recorded decision, written
+          out at length in =dev-bin/yarn=.
+
+          The shape is the one =webui-tests.yml= already uses on the same
+          runner class: =setup-nix= with =devshell: default=, then bare
+          =yarn install --immutable= and =just=. And this job can be
+          validated before a release depends on it — dispatching it
+          manually with the default =dry_run: true= packages the extension
+          and exercises both marketplace CLIs without publishing, which is
+          noted in the workflow itself.
+
+          With this, NO workflow in this repository installs a toolchain in
+          YAML. The audit that found these greps clean across all 29.
