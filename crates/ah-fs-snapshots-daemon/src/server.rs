@@ -1446,9 +1446,10 @@ impl DaemonState {
              mount point (e.g. within AH_test_zfs/test_dataset) rather than creating separate \
              ZFS pools or operating on host system datasets.\n\n\
              To change allowed datasets, modify --allowed-zfs-dataset flags in \
-             scripts/start-ah-fs-snapshots-daemon.sh, or remove all flags to disable restrictions.",
+             scripts/start-ah-fs-snapshots-daemon.sh.{}",
             dataset,
             self.allowed_zfs_datasets.join(", "),
+            removing_flags_guidance(),
         ))
     }
 
@@ -1548,9 +1549,10 @@ impl DaemonState {
              'just create-test-filesystems'. Tests should create repos inside the test Btrfs \
              subvolume rather than creating separate Btrfs loop devices.\n\n\
              To change allowed paths, modify --allowed-btrfs-path flags in \
-             scripts/start-ah-fs-snapshots-daemon.sh, or remove all flags to disable restrictions.",
+             scripts/start-ah-fs-snapshots-daemon.sh.{}",
             path,
             self.allowed_btrfs_paths.join(", "),
+            removing_flags_guidance(),
         ))
     }
 
@@ -3686,6 +3688,22 @@ fn canonicalize_best_effort(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Explain what dropping every allowlist flag actually does.
+///
+/// This is deliberately colocated with [`unrestricted_required_msg`] so the
+/// two operator-facing explanations of the same rule cannot drift apart: an
+/// empty allowlist means "reject everything" in production, and only
+/// `--unrestricted` (or dev mode) restores the legacy default-open behaviour.
+/// Guidance that instead reads "remove all flags to disable restrictions"
+/// would send a production operator looking for a way out of a daemon that is
+/// refusing every request, and the only thing they would find is the
+/// default-open switch.
+fn removing_flags_guidance() -> &'static str {
+    " Removing every flag does NOT disable restrictions: with no allowlist the daemon fails \
+     CLOSED and rejects every operation, unless it was started with --unrestricted or in dev \
+     mode (AH_DEV_MODE=1). Prefer widening the allowlist over opting into default-open."
+}
+
 /// Error message returned when a destroy/clone is attempted with no
 /// allowlist configured and the daemon is not in unrestricted mode.
 fn unrestricted_required_msg(kind: &str, target: &str) -> String {
@@ -4869,6 +4887,52 @@ exit 99
         assert!(state.validate_zfs_dataset("pool/ok@snap1").is_ok());
         assert!(state.validate_zfs_dataset("pool/ok/child").is_ok());
         assert!(state.validate_zfs_dataset("pool/ok-ah_clone_42").is_ok());
+    }
+
+    /// The out-of-allowlist denial messages must not tell an operator that
+    /// dropping every flag disables restrictions. That advice was true only
+    /// under the old default-open behaviour; the validators now fail closed,
+    /// so following it leaves the daemon rejecting everything and points the
+    /// reader at `--unrestricted` as the apparent remedy. Assert the accurate
+    /// guidance instead, for both the ZFS and Btrfs messages.
+    #[test]
+    fn restriction_denials_do_not_advise_removing_the_allowlist() {
+        let log = write_zfs_security_test_log(
+            "restriction-denial-guidance",
+            "verifies out-of-allowlist denials describe fail-closed behaviour accurately\n",
+        );
+        // Match the crate convention: on panic the guard prints the log path
+        // and its size so a failing run points at the artifact directly.
+        let _failure_log = FailureLog(log.clone());
+        let state = state_with_allowlist(
+            vec!["pool/ok".to_string()],
+            vec!["/srv/ok".to_string()],
+            false,
+        );
+
+        let zfs = state.validate_zfs_dataset("pool/elsewhere").expect_err("expected ZFS denial");
+        let btrfs = state.validate_btrfs_path("/srv/elsewhere").expect_err("expected Btrfs denial");
+
+        for (kind, message) in [("ZFS", &zfs), ("Btrfs", &btrfs)] {
+            assert!(
+                !message.contains("remove all flags to disable restrictions"),
+                "{kind} denial still advises removing every flag to disable restrictions; \
+                 the validators fail closed. message={message:?}; log={}",
+                log.display()
+            );
+            assert!(
+                message.contains("fails CLOSED"),
+                "{kind} denial does not state that an empty allowlist fails closed; \
+                 message={message:?}; log={}",
+                log.display()
+            );
+            assert!(
+                message.contains("--unrestricted") && message.contains("AH_DEV_MODE=1"),
+                "{kind} denial does not name the two real default-open switches; \
+                 message={message:?}; log={}",
+                log.display()
+            );
+        }
     }
 
     #[test]
