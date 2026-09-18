@@ -8,13 +8,13 @@ REM materialised by Corepack at environment setup.
 
 setlocal
 set "REPO_ROOT=%~dp0.."
-set "YARN_RELEASE=%REPO_ROOT%\.yarn\releases\yarn-4.13.0.cjs"
+set "AH_YARN_RELEASE=%REPO_ROOT%\.yarn\releases\yarn-4.13.0.cjs"
 
-if not exist "%YARN_RELEASE%" (
-  echo dev-bin/yarn.cmd: missing %YARN_RELEASE% 1>&2
+if not exist "%AH_YARN_RELEASE%" (
+  echo dev-bin/yarn.cmd: missing %AH_YARN_RELEASE% 1>&2
   echo   The pinned yarn release is vendored in this repository; restore it 1>&2
   echo   with "git checkout -- .yarn/releases". 1>&2
   exit /b 127
 )
 
-node "%YARN_RELEASE%" %*
+node "%AH_YARN_RELEASE%" %*
