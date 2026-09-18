@@ -1415,3 +1415,21 @@
           characters and the host's own 95 entries are untouched; a machine
           with a longer ambient PATH than this one still crosses the limit.
           Worth revisiting if it bites again.
+    - [ ] Three CI jobs still bypass the declared dev env and install a
+          toolchain in YAML — the pattern
+          [CI: Shared Deterministic Dev Environment](../../../metacraft-dev-guidelines/policies/ci-shared-dev-env.md)
+          forbids first. Found by auditing this repository's own workflows
+          against that policy after the Windows legs were cleaned up:
+
+          | workflow | step | what it installs |
+          |---+---+---|
+          | =backstore-macos.yml= | =dtolnay/rust-toolchain@stable= | a Rust toolchain at whatever =stable= means today, on a =nix-darwin= runner, rather than the 1.92.0 this repo pins |
+          | =update-agent-versions.yml= | =actions/setup-python@v5= | a Python beside the one =repro.nim= provisions |
+          | =vscode-extension-publish.yml= | =actions/setup-node@v5= | a Node beside the pinned =node@24.16.0= |
+
+          Each is a mechanical change — swap the setup step for the
+          shared =setup-dev-env= action and route the commands through
+          =dev-exec= — and none of them was made here, because none can
+          be validated from a Windows workstation: two are macOS or
+          publish-gated and the third runs only on a version-bump schedule.
+          They need an owner who can watch a run.

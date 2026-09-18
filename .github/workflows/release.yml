@@ -1343,11 +1343,8 @@ jobs:
             }
           }
 
-      - name: Install JS dependencies (DIY env)
+      - name: Install JS dependencies
         run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
-
-      - name: Ensure just is available (DIY env)
-        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
 
       - name: Build Windows Electron installers (NSIS + MSI)
         run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
