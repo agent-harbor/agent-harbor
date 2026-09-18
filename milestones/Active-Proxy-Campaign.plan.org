@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish the independently reviewed a3eee+70652df integration only after its normal signed merge and actual HEAD checks recorded in the external review checkpoint, preserving attested platform50a2; then require PR546 CI/protected landing. Serial focused native review and the real wrong-pin mutation pass; the upstream Unix-only enroll-share integration test remains locally unqualified, not a Windows zero-test pass. No new milestone. Product CI/landing, macOS lock-open ENOENT, persisted grants, atomic installation and runtime integration remain open.
+  :next_steps: Proceed with normal signed publication of the accepted publisher-lock repair and required CI/protected dev landing. Independent native review, five compiled mutation checks, all 121 restored Extras tests, final normal hooks and personal source acceptance are complete. Preserve original PR546/signed da363 history and platform50a2. Actual macOS qualification is mandatory before closing the observed lock-open ENOENT; Windows tests cannot establish that verdict. Other required CI failures and the inherited Unix-only enroll-share coverage gap remain separate. No new milestone; persisted grants, atomic installation and runtime integration remain open.
   :last_updated: 2026-09-18
   :current_milestone: EX18e
-  :executive_summary: EX18e is implemented and published as e1bdd, not yet landed in product dev. Signed a3eee294 completes the accepted nine-path integration and real HEAD source checks. Independent review accepts the pinned upstream70652df integration, preserving all EX18e bytes and landed, attested platform50a2 while retaining the upstream anonymous-denial logging and enroll-share coverage. Serial focused native qualification and the wrong-pin mutation pass; normal merge/HEAD evidence is recorded separately before publication. PR546 required CI/protected landing remain open.
+  :executive_summary: EX18e is implemented, not yet landed in product dev. Signed aggregate2ce1ae8 preserves the exact reviewed da363 tree on dev706; original signed history remains intact because PR546 is mergeable but not automatically rebaseable under the unchanged rebase-only policy. Fresh macOS CI reproduced the publisher-lock open failure. The bounded existing-open/exclusive-create repair is independently accepted: five compiled mutants are killed, all 121 restored native Extras tests pass, and final unchanged normal hooks pass including strict workspace Clippy. Normal signed publication, actual macOS confirmation and protected landing remain pending.
   :END:
 
 * Introduction
@@ -77,6 +77,14 @@
     - [x] Preserve same-capability code updates while detecting every security-request change.
 
 *** Verification
+    - test_name: publisher_lock_open_modes_split_competing_creation_without_truncation
+      file: crates/ah-extras/src/publisher_lock_tests.rs
+      description: Actual competing creation preserves bytes and one held lock; a removed winner stays missing instead of being recreated. Native runtime mutation controls qualify these open modes, not Darwin resolution.
+      status: passing
+    - test_name: publisher_lock_preserves_contents_parent_identity_and_exclusive_handle
+      file: crates/ah-extras/src/publisher_lock_tests.rs
+      description: Held-parent and file identity, original contents, and an independent exclusive-lock contention/release positive control remain intact.
+      status: passing
     - test_name: test_active_proxy_signed_capture_and_security_dimensions
       file: crates/ah-extras/tests/active_proxy_packaging.rs
       description: Real mixed signed packages retain captured requests and reject tampering; code-only and security changes traverse the shared update comparator.
@@ -105,6 +113,75 @@
       status: passing
 
 *** Implementation Details
+    Bounded macOS landing repair (2026-09-18): required CI run =35293360721=,
+    job =105440783282= ran 117 Extras tests: 116 passed, one failed, zero
+    skipped. The unchanged cross-generation publisher test again reported
+    =open publisher registration lock .publishers.lock= with =ENOENT=.
+    The 546593-byte =ex18e-published-da363-macos-rust-105440783282-20260918.log=
+    retains the actual failure. The
+    [[https://github.com/golang/go/issues/81246][upstream syscall report]] and
+    [[https://github.com/Soph/macos-openat-enoent][original C reproduction]]
+    independently isolate concurrent first-name =openat(O_CREAT)= without
+    =O_EXCL=; this matches the pinned cap-primitives path. The exact Apple
+    kernel branch remains unproven. The repair first opens an existing lock,
+    exclusively creates only on =NotFound=, and performs one existing-file
+    open only if creation returns =AlreadyExists=. All paths retain the held
+    parent and no-follow options; regular-file/hardlink validation, unchanged
+    contents, original I/O errors and the exclusive OS lock remain required.
+    There is no retry loop or ambient absolute-path fallback.
+
+    Test-first evidence: two selected policy tests compiled and failed on the
+    original create-or-open behavior (7749-byte
+    =ex18e-publisher-lock-red-selected-20260918.log=; JUnit 4901 bytes).
+    The earlier 3302-byte selector-quoting failure ran no tests and is not red
+    regression evidence. New tests cover real competing creation, 16-by-16
+    concurrent first opens with one inode and serialized counter updates,
+    retained-parent identity, an independent exclusive-lock positive control,
+    preserved bytes, hard links and precise terminal errors. Unix-only tests
+    cover symlink insertion at every open phase and a FIFO in a bounded child.
+    Windows results and deterministic error injection are not Darwin runtime
+    proof. The first native probe passed four of five new tests; the parent
+    replacement fixture failed because cap-primitives intentionally prevents
+    Windows directory renames through its held sharing mode. The corrected
+    fixture asserts that exact Windows refusal while retaining real Unix
+    replacement and common inode/content/exclusive-lock controls. The selected
+    publisher run then passed 19/19 (102 filtered, 8392-byte log). The frozen
+    complete package, including an added real disappearing-winner control,
+    passes 121/121 with zero skips (31044-byte
+    =ex18e-publisher-lock-full-package-20260918.log=; JUnit 26454 bytes).
+    These use native Just/Repro, two workers, normal resource/PostgreSQL guards
+    and =--locked --retries 0=. The first normal three-path hook run passed
+    strict workspace all-target/all-feature Clippy and milestone lint, but
+    correctly exited 1 after rustfmt wrapped one test log statement (7749-byte
+    =ex18e-publisher-lock-normal-hooks-20260918.log=). That formatting-only
+    change does not alter the tested behavior. A redundant second invocation
+    was interrupted during Repro setup (zero-byte
+    =ex18e-publisher-lock-normal-hooks-final-20260918.log=; no gate verdict);
+    all owned processes exited. Final unchanged normal hooks and mutation
+    review belong to the independent reviewer. Fresh macOS CI and every other
+    protected landing check remain open.
+
+    Independent publisher-lock review (2026-09-18) retains the author's exact
+    production and test bytes, including unchanged =verified_payload.rs=.
+    Five separately compiled native mutants fail for the intended runtime
+    assertions: create-or-open mode, recreating a genuinely removed competing
+    lock, opening again after a terminal error, missing exclusive OS locking,
+    and accepting an actual hard-linked lock. Each selected run executes one
+    test (44 filtered), returns 100, and retains full output and JUnit; source
+    hashes are restored between runs. The restored complete package then
+    passes 121/121, zero skips, in 7.427 seconds (31044-byte
+    =ex18e-publisher-lock-review-full-extras-20260918.log=; JUnit 26454 bytes).
+    No compiler failure, empty selection, ignored test or timeout is counted
+    as a killed mutation. No-follow remains set at every phase; removing it
+    only from exclusive creation may be equivalent because =O_EXCL= already
+    refuses an existing symlink, so no such mutation kill is claimed.
+    The two Unix-only symlink/FIFO tests still require actual Unix execution;
+    none of this native evidence closes the observed Darwin failure. Final
+    normal hooks, signed-commit acceptance and precise logs are recorded in
+    =D:/ah/repro-support/ex18e-publisher-lock-review-evidence-20260918.json=.
+    Prior broad-root/full-spec limitations and other protected CI failures
+    remain open; this review does not claim a new full-suite pass.
+
     Single-commit upstream sync (2026-09-18): signed, reviewed
     =a3eee29451e133430e7b45ee94f53c3e115a7ce8= passed actual committed-HEAD
     source and release-identity contracts before fresh fetch found exactly
