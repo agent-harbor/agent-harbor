@@ -51,7 +51,7 @@ use ah_enroll_config::{
 use crate::enroll::derive_name_from_server;
 use crate::enroll::paths::EnrollmentPaths;
 use crate::login::session::{SessionEntry, SessionStore};
-use crate::server::enrollment_pool::EnrollmentPool;
+use crate::server::enrollment_pool::{EnrollmentPool, RemintRefusal};
 
 /// Config key governing the "Let me start tasks on this computer from
 /// anywhere" mode (Configuration.md §Keys, Auto-Daemonization.md §_Resident
@@ -501,6 +501,11 @@ async fn ensure_auto_row(
         .clone()
         .unwrap_or_else(|| ah_device_id::resolve_device_name(None));
 
+    // First enrollment has no retry loop to fail closed out of — the next
+    // reconciliation pass is the retry — so the classification is flattened
+    // here. `RemintRefusal`'s `Display` still names the withholding policy, and
+    // §2.4.2 wants that recorded on the row and surfaced by `ah enroll status`,
+    // which is exactly what the caller does with this error.
     let mint = mint_self_enroll_token(session, device_id.as_str(), &device_name).await?;
 
     let bootstrap_path =
@@ -588,13 +593,23 @@ struct MintedCapability {
     fleet_url: String,
 }
 
+/// The wire code the self-enroll route returns when the verb is not available
+/// to this caller (API.md §Executor Fleet). It is the one refusal a later
+/// attempt cannot change, which is what makes it terminal rather than
+/// rate-limited; see [`RemintRefusal`].
+const SELF_ENROLL_FORBIDDEN: &str = "self_enroll_forbidden";
+
 /// `POST {server}/api/v1/executors/self-enroll` with the platform session's
 /// bearer token (§2.4.2 step 2).
+///
+/// Failures are classified rather than flattened: see [`RemintRefusal`] for why
+/// "the tenant withholds this verb" must not be answered with the same
+/// indefinite retry as "the network is down".
 async fn mint_self_enroll_token(
     session: &SessionEntry,
     device_id: &str,
     device_name: &str,
-) -> Result<MintedCapability> {
+) -> std::result::Result<MintedCapability, RemintRefusal> {
     let base = url::Url::parse(&session.server)
         .with_context(|| format!("platform session server is not a URL: {}", session.server))?;
     let url = base
@@ -627,7 +642,13 @@ async fn mint_self_enroll_token(
         // the outstanding enrollment; both are exactly what an operator needs
         // in `ah enroll status`, so carry the server's own words rather than
         // paraphrasing them.
-        anyhow::bail!("self-enroll refused: HTTP {status}: {}", summarize(&body));
+        if let Some(refusal) = policy_denial(status, &body) {
+            return Err(refusal);
+        }
+        return Err(RemintRefusal::Transient(anyhow::anyhow!(
+            "self-enroll refused: HTTP {status}: {}",
+            summarize(&body)
+        )));
     }
     let minted: SelfEnrollResponse =
         serde_json::from_slice(&body).context("decode the self-enroll response")?;
@@ -635,6 +656,48 @@ async fn mint_self_enroll_token(
         executor_id: minted.executor_id,
         bootstrap_token: minted.bootstrap_token,
         fleet_url: minted.fleet_url,
+    })
+}
+
+/// Classify a failed mint response as §2.4.5's terminal policy denial, or not.
+///
+/// Both halves of the test are load-bearing and neither is sufficient alone. The
+/// status must be `403`, because `self_enroll_forbidden` is the code and a proxy
+/// that rewrote the body would not rewrite the status; and the body's `error`
+/// must be that code, because a 403 from an intermediary (an expired SSO
+/// cookie, a WAF) says nothing about the tenant's policy and must stay
+/// retryable. Anything else — 5xx, 429, 409, an unparseable body — is transient,
+/// which is the direction that cannot strand a machine.
+fn policy_denial(status: reqwest::StatusCode, body: &[u8]) -> Option<RemintRefusal> {
+    if status != reqwest::StatusCode::FORBIDDEN {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if parsed.get("error").and_then(serde_json::Value::as_str)? != SELF_ENROLL_FORBIDDEN {
+        return None;
+    }
+    let detail = parsed
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // `policy_name` is the server's own structured answer. A server too old to
+    // send it still names the policy inside `detail`, so the diagnostic falls
+    // back to the whole sentence rather than to nothing: §2.4.5 asks for a
+    // diagnostic that names the policy, and the sentence does.
+    let policy = parsed
+        .get("policy_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "unnamed (the server did not report one)".to_string());
+    Some(RemintRefusal::PolicyDenied {
+        policy,
+        detail: if detail.is_empty() {
+            summarize(body)
+        } else {
+            detail
+        },
     })
 }
 
@@ -830,7 +893,10 @@ impl SelfEnrollRecovery {
 
 #[async_trait::async_trait]
 impl crate::server::enrollment_pool::RevocationRecovery for SelfEnrollRecovery {
-    async fn remint(&self, entry: &EnrollmentEntry) -> Result<EnrollmentEntry> {
+    async fn remint(
+        &self,
+        entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
         remint_auto_enrollment(&self.ctx, &entry.name).await
     }
 }
@@ -857,7 +923,10 @@ impl crate::server::enrollment_pool::RevocationRecovery for SelfEnrollRecovery {
 /// deleted only once a replacement capability is in hand. A crash between the
 /// two leaves a staged, unredeemed capability, which the next reconciliation
 /// pass recognizes (`staged_capability_is_usable`) rather than minting over.
-async fn remint_auto_enrollment(ctx: &FleetContext, name: &str) -> Result<EnrollmentEntry> {
+async fn remint_auto_enrollment(
+    ctx: &FleetContext,
+    name: &str,
+) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
     let registry_path = ctx.paths.registry_path();
 
     // Same lock the reconciler and `ah enroll install` take: a re-mint is a
@@ -879,10 +948,11 @@ async fn remint_auto_enrollment(ctx: &FleetContext, name: &str) -> Result<Enroll
     // authority over a row a human asserted, and that includes re-minting its
     // identity. An operator row reaching here would mean the ownership split
     // leaked, so it is refused rather than repaired.
-    anyhow::ensure!(
-        row.is_daemon_owned(),
-        "enrollment '{name}' is operator-owned; the daemon must not re-mint its identity"
-    );
+    if !row.is_daemon_owned() {
+        return Err(RemintRefusal::Transient(anyhow::anyhow!(
+            "enrollment '{name}' is operator-owned; the daemon must not re-mint its identity"
+        )));
+    }
 
     let store = SessionStore::load(&ctx.session_path)
         .with_context(|| format!("load platform session store {}", ctx.session_path.display()))?;
@@ -908,9 +978,28 @@ async fn remint_auto_enrollment(ctx: &FleetContext, name: &str) -> Result<Enroll
         .clone()
         .unwrap_or_else(|| ah_device_id::resolve_device_name(None));
 
-    let mint = mint_self_enroll_token(&session, device_id.as_str(), &device_name)
-        .await
-        .context("re-run the self-enroll mint after a refused SVID")?;
+    // NOT wrapped in a `context`: doing so would flatten the refusal into an
+    // opaque `anyhow::Error` and the episode would retry a policy denial
+    // forever, which is the exact failure §2.4.5 names.
+    let mint = match mint_self_enroll_token(&session, device_id.as_str(), &device_name).await {
+        Ok(mint) => mint,
+        Err(refusal) => {
+            // The diagnostic belongs on the row as well as in the runtime
+            // status: the row survives the daemon that observed the refusal, so
+            // `ah enroll status` can still explain a machine that is not
+            // enrolled after a restart. The registry lock is already held.
+            record_failure(
+                &mut registry,
+                name,
+                &row.remote_server,
+                &refusal.to_string(),
+            );
+            registry
+                .save_atomic(&registry_path)
+                .with_context(|| format!("save {}", registry_path.display()))?;
+            return Err(refusal);
+        }
+    };
 
     // The replacement capability is in hand, so the refused material can go.
     // Only the identity directory: the staged `bootstrap.json` written below is
@@ -1079,6 +1168,7 @@ mod tests {
 
     use super::FleetContext;
     use crate::enroll::paths::EnrollmentPaths;
+    use crate::server::enrollment_pool::RemintRefusal;
 
     /// Per-test log file. Project testing guideline: each test captures its full
     /// output to a unique file and prints only the path on failure, so a failing
@@ -1242,6 +1332,72 @@ mod tests {
             "an unreadable certificate must be treated as unusable, not as usable; {}",
             log.context()
         );
+    }
+
+    /// Fleet Connect M3 regression test for the §2.4.5 classifier.
+    ///
+    /// Only the tenant's OWN refusal is terminal. `policy_denial` decides
+    /// whether a failed mint ends the recovery episode, so both of its mistakes
+    /// are expensive in opposite directions: calling a transient failure
+    /// terminal strands a machine that a retry would have recovered, and calling
+    /// the tenant's refusal transient restores the indefinite 60 s-cap retry
+    /// loop §2.4.5 exists to stop. Every arm below is one of those mistakes.
+    #[test]
+    fn policy_denial_classifies_only_the_tenants_own_refusal_as_terminal() {
+        use reqwest::StatusCode;
+
+        let forbidden = br#"{"error":"self_enroll_forbidden","detail":"organization policy `no-laptops` (version 3) withholds executor.self_enroll for this organization","policy_name":"no-laptops"}"#;
+
+        match super::policy_denial(StatusCode::FORBIDDEN, forbidden) {
+            Some(RemintRefusal::PolicyDenied { policy, detail }) => {
+                assert_eq!(policy, "no-laptops");
+                assert!(
+                    detail.contains("withholds executor.self_enroll"),
+                    "the server's own words must be carried verbatim, got: {detail}"
+                );
+            }
+            other => panic!("a 403 self_enroll_forbidden is the terminal case, got {other:?}"),
+        }
+
+        // A server too old to send the field still names the policy in its
+        // sentence, so the diagnostic degrades rather than disappearing.
+        let no_field = br#"{"error":"self_enroll_forbidden","detail":"organization policy `no-laptops` withholds executor.self_enroll"}"#;
+        match super::policy_denial(StatusCode::FORBIDDEN, no_field) {
+            Some(RemintRefusal::PolicyDenied { detail, .. }) => assert!(
+                detail.contains("no-laptops"),
+                "the fallback diagnostic must still name the policy, got: {detail}"
+            ),
+            other => panic!("the missing field must not make the refusal transient, got {other:?}"),
+        }
+
+        // A 403 that is NOT this route's refusal says nothing about the
+        // tenant's policy — an expired SSO cookie, a WAF, a misrouted proxy —
+        // and must stay retryable.
+        assert!(
+            super::policy_denial(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"forbidden","detail":"access denied by gateway"}"#
+            )
+            .is_none(),
+            "a 403 from an intermediary must not be treated as the tenant's decision"
+        );
+        assert!(
+            super::policy_denial(StatusCode::FORBIDDEN, b"<html>403 Forbidden</html>").is_none(),
+            "an unparseable body is not evidence of a policy decision"
+        );
+
+        // …and neither is anything a later attempt could plausibly fix.
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::CONFLICT,
+            StatusCode::UNAUTHORIZED,
+        ] {
+            assert!(
+                super::policy_denial(status, forbidden).is_none(),
+                "only a 403 carries this route's policy refusal; {status} must stay transient"
+            );
+        }
     }
 
     fn operator_row(name: &str, server: &str) -> EnrollmentEntry {

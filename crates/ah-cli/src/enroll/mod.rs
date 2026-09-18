@@ -963,11 +963,25 @@ fn format_enrollment_list_line(st: &control_protocol::EnrollmentStatus) -> Strin
     line
 }
 
-fn format_enrollment_status_line(st: &control_protocol::EnrollmentStatus) -> String {
+/// The exact line `ah enroll status` prints for one enrollment.
+///
+/// Public so a test can assert on what a user actually sees rather than on the
+/// struct behind it: every field here exists to be read by a person, and a
+/// field that reaches the struct but never the line is not surfaced.
+pub fn format_enrollment_status_line(st: &control_protocol::EnrollmentStatus) -> String {
     let mut line = format!(
         "{}: state={:?} source={} remote-server={} default={} spawned-secs={}",
         st.name, st.state, st.source, st.remote_server, st.is_default, st.spawned_secs
     );
+    // Fleet Connect M3 (§2.4.1): re-mint activity, reported only while there is
+    // any. A steady-state enrollment has never re-minted, and a column of zeroes
+    // on every healthy row would bury the one row that is actually struggling.
+    if st.remint_attempts > 0 || st.remints_succeeded > 0 {
+        line.push_str(&format!(
+            " remint-attempts={} remints-succeeded={}",
+            st.remint_attempts, st.remints_succeeded
+        ));
+    }
     if let Some(err) = st.last_error.as_deref().filter(|err| !err.is_empty()) {
         line.push_str(" last-error=");
         line.push_str(err);
@@ -1147,6 +1161,8 @@ mod tests {
                 "LR4: redeem bootstrap JWT: enrollment response missing cert_pem".to_string(),
             ),
             source: EnrollmentSource::Operator,
+            remint_attempts: 0,
+            remints_succeeded: 0,
         };
 
         let list_line = format_enrollment_list_line(&status);
@@ -1184,6 +1200,8 @@ mod tests {
             is_default: false,
             last_error: None,
             source: EnrollmentSource::Operator,
+            remint_attempts: 0,
+            remints_succeeded: 0,
         };
         let auto = EnrollmentStatus {
             name: "fleet.example.com".to_string(),
@@ -1193,6 +1211,8 @@ mod tests {
             is_default: true,
             last_error: Some("self-enroll refused: executor.self_enroll not granted".to_string()),
             source: EnrollmentSource::Auto,
+            remint_attempts: 0,
+            remints_succeeded: 0,
         };
 
         let operator_line = format_enrollment_list_line(&operator);

@@ -677,6 +677,29 @@ pub(crate) async fn create_sub_session(
         &state.placements.task_requires(&task_id),
         &request.requires,
     );
+    // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
+    // owner-scoped — "placement only considers it for sessions whose requesting
+    // principal is its enrolling user" — so placement has to be told the
+    // principal, and this route is the one place that knows it.
+    //
+    // The principal is the TASK's owner, not the caller's credential. This
+    // route is reached with a task-scoped SDK token (`spawnSession`) and by the
+    // task-graph scheduler (which has no request at all), neither of which
+    // carries a user: a Manager spawning a sub-session is acting for the person
+    // whose task it is, and that is exactly what `tasks.created_by_user_id`
+    // records. A task with no attribution resolves through the same
+    // `owner_principal` rule the self-enroll mint binds owners with, so the two
+    // sides cannot disagree about who the single user of a single-user
+    // deployment is.
+    let requesting_user = crate::handlers::executor_enrollment::owner_principal(
+        state.config.deployment_mode,
+        task.created_by_user_id.as_deref(),
+    );
+    let mut scope =
+        ah_local_db::placement::PlacementScope::org(tenant_ctx.org_id().as_ref().to_string());
+    if let Some(user_id) = requesting_user {
+        scope = scope.for_user(user_id);
+    }
     // Fleet Connect M3: the capability match decides WHICH executors could do
     // the work; the presence registry decides which of those may be given new
     // work at all. §6.7.1 stops placement at `Degraded`, regardless of how the
@@ -685,6 +708,7 @@ pub(crate) async fn create_sub_session(
         state.db.pool(),
         &required_features,
         Some(state.executor_presence.as_ref()),
+        &scope,
     )
     .await?;
 

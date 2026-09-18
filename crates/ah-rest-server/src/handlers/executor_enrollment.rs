@@ -95,14 +95,37 @@ pub struct EnrollResponse {
 pub struct EnrollErrorBody {
     pub error: String,
     pub detail: String,
+    /// The organization policy the refusal was decided under, present on every
+    /// refusal that went through [`deny`]/[`deny_as`] (§2.4.5: the daemon "fails
+    /// closed with a diagnostic naming the policy").
+    ///
+    /// It is a field rather than a phrase inside `detail` because a daemon has
+    /// to put the name in front of a human — on the enrollment row and in
+    /// `ah enroll status` — and scraping it back out of an English sentence
+    /// would make that diagnostic depend on the sentence's wording.
+    /// `skip_serializing_if` keeps every body that has no policy behind it
+    /// byte-identical to what this route returned before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_name: Option<String>,
 }
 
 fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::response::Response {
+    err_under_policy(status, code, None, detail)
+}
+
+/// [`err`] for a refusal that a named organization policy decided.
+fn err_under_policy(
+    status: StatusCode,
+    code: &str,
+    policy_name: Option<String>,
+    detail: impl Into<String>,
+) -> axum::response::Response {
     (
         status,
         Json(EnrollErrorBody {
             error: code.to_string(),
             detail: detail.into(),
+            policy_name,
         }),
     )
         .into_response()
@@ -424,6 +447,36 @@ const SELF_ENROLL_RATE_WINDOW_SECS: i64 = 60;
 /// their machine in exactly the way a hosted member owns theirs.
 const SINGLE_USER_PRINCIPAL_ID: &str = "single-user";
 
+/// The principal an owner-scoped decision is made for.
+///
+/// This is deliberately **one** function rather than a rule restated per call
+/// site, because §2.4.5's owner scoping only works if the two sides agree: the
+/// id written onto `issued_svids.owner_user_id` when a machine self-enrolls, and
+/// the id placement later compares it against. If the mint anchored a
+/// single-user deployment's laptop to `single-user` and placement asked for
+/// `None`, every self-enrolled machine would silently stop receiving its own
+/// owner's work.
+///
+/// A blank id is treated as absent — an empty string is not a principal — and a
+/// multi-tenant caller with no principal stays `None`, which is the fail-closed
+/// answer on both sides.
+pub(crate) fn owner_principal(
+    deployment_mode: crate::DeploymentMode,
+    user_id: Option<&str>,
+) -> Option<String> {
+    match user_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Some(id.to_string()),
+        // A single-user deployment is the one case where the absence of a user
+        // id is not ambiguity: there is exactly one principal and the tenant
+        // names it, so the binding is anchored to a stable per-deployment id
+        // rather than carving out a mode in which executors have no owner.
+        None if matches!(deployment_mode, crate::DeploymentMode::SingleUser) => {
+            Some(SINGLE_USER_PRINCIPAL_ID.to_string())
+        }
+        None => None,
+    }
+}
+
 /// The decision context assembled once per self-enroll request and threaded
 /// through both the allow and the deny paths, so every exit records the same
 /// actor pseudonym, policy version and epoch.
@@ -432,6 +485,10 @@ struct DecisionContext {
     actor_id_hash: String,
     request_id: String,
     trace_id: String,
+    /// The policy the decision is made under, carried so every refusal can name
+    /// it (§2.4.5). The version below pins WHICH revision decided; this names
+    /// the thing an administrator would go and look up.
+    policy_name: String,
     policy_version: String,
     access_epoch: i64,
 }
@@ -560,7 +617,12 @@ async fn deny_as(
         ),
     )
     .await;
-    err(status, code, detail)
+    // Every refusal that reaches here was decided under exactly one policy, so
+    // the body names it. §2.4.5 needs this on the `self_enroll` path in
+    // particular — the daemon must fail closed "with a diagnostic naming the
+    // policy" — and there is no denial on these routes for which naming it
+    // would be wrong.
+    err_under_policy(status, code, Some(ctx.policy_name.clone()), detail)
 }
 
 /// `POST /api/v1/executors/self-enroll`
@@ -685,17 +747,7 @@ pub async fn self_enroll(
     // `hash_unauthenticated_actor` for why the absent principal gets a marker of
     // its own rather than a fabricated pseudonym.
     let owner_user_id: Option<String> =
-        match principal.user_id.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => Some(id.to_string()),
-            None if matches!(
-                state.config.deployment_mode,
-                crate::DeploymentMode::SingleUser
-            ) =>
-            {
-                Some(SINGLE_USER_PRINCIPAL_ID.to_string())
-            }
-            None => None,
-        };
+        owner_principal(state.config.deployment_mode, principal.user_id.as_deref());
     // The tenant is always resolved by the time a request reaches this handler
     // — `TenantContext` is a required extractor and every middleware path that
     // reaches here inserts one — so an anonymous denial still has exactly one
@@ -709,6 +761,7 @@ pub async fn self_enroll(
         },
         request_id: request_id_from(&headers),
         trace_id: trace_id_from(&headers),
+        policy_name: policy.policy_name.clone(),
         policy_version: policy.policy_version.clone(),
         access_epoch: policy.access_epoch,
     };
@@ -1023,6 +1076,7 @@ pub async fn share_executor(
         },
         request_id: request_id_from(&headers),
         trace_id: trace_id_from(&headers),
+        policy_name: policy.policy_name.clone(),
         policy_version: policy.policy_version,
         access_epoch: policy.access_epoch,
     };

@@ -255,15 +255,25 @@ pub fn effective_requirements(
 /// rule on top of the capability match: an executor that is **not** `Available`
 /// receives no new placements. See [`drop_executors_not_accepting_placements`]
 /// for why a *missing* presence row is not a refusal.
+///
+/// `scope` carries the org and the **requesting principal**, and applies
+/// Executor-Enrollment.md §2.4.5's owner scoping through
+/// [`ExecutorPlacementMatcher::with_owner_scope`]: a self-enrolled machine is a
+/// candidate only for its enrolling user, or for a live member of a team that
+/// user widened it to with `ah enroll share --team`. The scope is a required
+/// argument rather than an option because "we could not work out who this is
+/// for" must fail closed — and it can only fail closed if every caller is made
+/// to answer the question.
 pub async fn choose_executor(
     pool: &sqlx::AnyPool,
     required_features: &[RequiredFeature],
     presence: Option<&crate::executor_presence::ExecutorPresenceRegistry>,
+    scope: &ah_local_db::placement::PlacementScope,
 ) -> ServerResult<Option<String>> {
     if required_features.is_empty() {
         return Ok(None);
     }
-    let matcher = ExecutorPlacementMatcher::new(pool);
+    let matcher = ExecutorPlacementMatcher::new(pool).with_owner_scope(scope.clone());
     match matcher.find_candidates(required_features).await {
         // The candidate list is already sorted score-desc then id-asc, so the
         // head is the placement and the order is stable across runs.

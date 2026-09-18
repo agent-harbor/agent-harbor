@@ -10,9 +10,22 @@
 //! * `test_revocation_of_one_enrollment_spares_the_others`
 //! * `test_enroll_install_promotes_auto_row_in_place`
 //! * `test_remint_is_rate_limited_after_repeated_revocation`
+//! * `test_pausing_an_enrollment_stops_its_remint_episode`
+//! * `test_policy_denied_mint_fails_closed_naming_the_policy`
+//! * `test_enroll_status_reports_remint_activity`
+//! * `test_remint_episode_does_not_disturb_a_sibling_enrollment`
 //!
 //! plus one regression test that belongs with them,
 //! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit`.
+//!
+//! The last four are the **recovering** pool — one with a
+//! [`RevocationRecovery`] installed — which is the configuration the per-user
+//! daemon runs and the one where a refused identity produces activity rather
+//! than silence: it can be paused mid-episode, it can be refused by policy
+//! rather than by circumstance, it has activity worth reporting, and it does all
+//! of that beside a sibling enrollment that must not notice.
+//!
+//! [`RevocationRecovery`]: ah_cli::server::enrollment_pool::RevocationRecovery
 //!
 //! The first and third drive a real [`EnrollmentPool`] over real mTLS QUIC
 //! against the shared mock access point, because the behaviour under test is
@@ -34,7 +47,7 @@ use std::time::{Duration, Instant};
 use ah_cli::enroll::paths::EnrollmentPaths;
 use ah_cli::fleet::{FleetContext, reconcile_once};
 use ah_cli::server::enrollment_pool::{
-    BackoffPolicy, EnrollmentPool, RevocationRecovery, RuntimeState,
+    BackoffPolicy, EnrollmentPool, RemintRefusal, RevocationRecovery, RuntimeState,
 };
 use ah_enroll_config::{
     EnrollmentEntry, EnrollmentRegistry, EnrollmentSource, IdentityProviderKind,
@@ -388,7 +401,10 @@ impl RecordingRemint {
 
 #[async_trait::async_trait]
 impl RevocationRecovery for RecordingRemint {
-    async fn remint(&self, entry: &EnrollmentEntry) -> Result<EnrollmentEntry> {
+    async fn remint(
+        &self,
+        entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
         self.calls.lock().await.push(Instant::now());
         let _ = &self.ca_cert_der;
         let (cert_der, key_der) = issue_leaf(
@@ -1020,5 +1036,745 @@ async fn test_enroll_install_promotes_auto_row_in_place() -> Result<()> {
         "reconciliation must not wipe a promoted row's identity material; {}",
         log.context()
     );
+    Ok(())
+}
+
+// =============================================================================
+// test_pausing_an_enrollment_stops_its_remint_episode
+// =============================================================================
+
+/// A [`RevocationRecovery`] that counts its calls and always succeeds, issuing a
+/// genuinely new SVID each time so the executor re-dials with fresh material.
+struct CountingRemint {
+    ca: Arc<mock_fleet_access_point::TestCa>,
+    connector: Arc<TestConnector>,
+    target: std::net::SocketAddr,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingRemint {
+    fn new(
+        ca: Arc<mock_fleet_access_point::TestCa>,
+        connector: Arc<TestConnector>,
+        target: std::net::SocketAddr,
+    ) -> Self {
+        Self {
+            ca,
+            connector,
+            target,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl RevocationRecovery for CountingRemint {
+    async fn remint(
+        &self,
+        entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (cert_der, key_der) = issue_leaf(
+            &self.ca,
+            &format!("spiffe://example.org/ah/executor/{}", entry.name),
+            &[],
+            true,
+        )?;
+        self.connector
+            .insert(
+                &entry.name,
+                TestSvidBlob {
+                    cert_der,
+                    key_der,
+                    target: self.target,
+                },
+            )
+            .await;
+        Ok(entry.clone())
+    }
+}
+
+/// Fleet Connect M3 verification entry.
+///
+/// Pausing an enrollment stops its re-mint episode instead of hurrying it up.
+///
+/// The defect this pins is specific and counter-intuitive. `set_state` publishes
+/// `Paused` and then pokes `notify_reload` — and `notify_reload` is the very
+/// `Notify` the re-mint backoff waits on, so a pause *shortens* the wait. An
+/// episode that does not re-read the state therefore answers "stop" by minting
+/// SOONER, and keeps minting for as long as the server keeps refusing: a paused
+/// laptop hammering the §2.4.5 rate-limited mint endpoint of the fleet its owner
+/// just told it to leave alone.
+///
+/// The fixture is built so that failure is visible. The mock refuses this
+/// identity on every `Hello`, so the episode never ends on its own; the schedule
+/// is short enough that several steps fit inside the observation window; and the
+/// count is sampled AFTER a settle period, so the one in-flight mint a pause can
+/// legitimately race is not mistaken for the loop continuing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_pausing_an_enrollment_stops_its_remint_episode");
+
+    const NAME: &str = "paused-and-revoked";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    let (cert_der, key_der) = issue_leaf(
+        &ca,
+        &format!("spiffe://example.org/ah/executor/{NAME}"),
+        &[],
+        true,
+    )?;
+    connector
+        .insert(
+            NAME,
+            TestSvidBlob {
+                cert_der,
+                key_der,
+                target: server.addr(),
+            },
+        )
+        .await;
+    // Refused from the first Hello and never relented: without a pause this
+    // episode runs for as long as the process does.
+    server.revoke_svid_for(NAME).await;
+
+    let recovery = Arc::new(CountingRemint::new(
+        ca.clone(),
+        connector.clone(),
+        server.addr(),
+    ));
+    let schedule = vec![
+        Duration::from_millis(100),
+        Duration::from_millis(200),
+        Duration::from_millis(300),
+    ];
+    let config = pool_config(connector.clone())
+        .with_revocation_recovery(recovery.clone())
+        .with_remint_backoff(BackoffPolicy {
+            schedule: schedule.clone(),
+            cap: *schedule.last().expect("non-empty schedule"),
+        });
+    let pool = EnrollmentPool::new(config);
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
+
+    // The episode is genuinely running before the pause — otherwise "it stopped"
+    // would be indistinguishable from "it never started".
+    let running = wait_until(Duration::from_secs(20), || {
+        let recovery = recovery.clone();
+        async move { recovery.calls() >= 2 }
+    })
+    .await;
+    log.record(format!("re-mints before the pause: {}", recovery.calls()));
+    assert!(
+        running,
+        "the recovery episode must be under way before the pause, or this test proves \
+         nothing; observed {} re-mints; {}",
+        recovery.calls(),
+        log.context()
+    );
+
+    // --- The pause -----------------------------------------------------------
+    pool.set_state(NAME, ah_enroll_config::EnrollmentState::Paused)
+        .await
+        .context("pause the enrollment")?;
+
+    // Settle: a mint already in flight when the pause landed is allowed to
+    // finish. What must not happen is another one after it.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after_pause = recovery.calls();
+    let refusals_after_pause = server.observations(NAME).await.refusals;
+    log.record(format!(
+        "after the pause settled: re-mints={after_pause} refusals={refusals_after_pause}"
+    ));
+
+    // Several scheduled steps' worth of quiet. An episode that ignored the pause
+    // would have minted at least twice more inside this window — and, because
+    // the pause pokes the same `Notify` the backoff sleeps on, sooner than the
+    // schedule would otherwise have allowed.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let calls_now = recovery.calls();
+    log.record(format!("two seconds later: re-mints={calls_now}"));
+    assert_eq!(
+        calls_now,
+        after_pause,
+        "a paused enrollment must mint nothing: the episode kept asking the \
+         self-enroll mint for a new identity after the operator stopped it \
+         ({after_pause} → {calls_now}); {}",
+        log.context()
+    );
+    assert_eq!(
+        server.observations(NAME).await.refusals,
+        refusals_after_pause,
+        "a paused enrollment must also stop dialling the access point; {}",
+        log.context()
+    );
+
+    let status = {
+        let handles = pool.handles();
+        let map = handles.read().await;
+        map.get(NAME).context("paused handle")?.current_status().await
+    };
+    log.record(format!("paused status = {status:?}"));
+    assert_eq!(
+        status.state,
+        RuntimeState::Paused,
+        "the enrollment must REPORT itself paused — a recovery episode that \
+         overwrote the state with `Lost` would leave `ah enroll status` telling \
+         the user their pause did not take; {}",
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+// =============================================================================
+// test_policy_denied_mint_fails_closed_naming_the_policy
+// =============================================================================
+
+/// The name an administrator would look up. Carried end to end — from the
+/// refusal the recovery returns, through the runtime status, into the line
+/// `ah enroll status` prints.
+const WITHHOLDING_POLICY: &str = "no-personal-laptops";
+
+/// A [`RevocationRecovery`] whose mint the tenant's policy withholds, exactly as
+/// `POST /api/v1/executors/self-enroll` answers once `executor.self_enroll` is
+/// revoked org-wide (`403 self_enroll_forbidden`, body naming the policy).
+struct PolicyDeniedRemint {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl RevocationRecovery for PolicyDeniedRemint {
+    async fn remint(
+        &self,
+        _entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(RemintRefusal::PolicyDenied {
+            policy: WITHHOLDING_POLICY.to_string(),
+            detail: format!(
+                "organization policy `{WITHHOLDING_POLICY}` (version 3) withholds \
+                 executor.self_enroll for this organization"
+            ),
+        })
+    }
+}
+
+/// Fleet Connect M3 verification entry.
+///
+/// A mint the tenant's policy withholds ends the episode and names the policy.
+///
+/// Executor-Enrollment.md §2.4.5: "a tenant that does not want personal laptops
+/// in its fleet at all revokes `executor.self_enroll` org-wide, and the daemon's
+/// self-enrollment then **fails closed with a diagnostic naming the policy** —
+/// it does not silently fall back to an unauthenticated local-only mode." Before
+/// this, every mint failure was one shape: the episode retried at the 60 s cap
+/// for as long as the process lived, so an administrator's org-wide decision was
+/// answered with a permanent 1-per-minute stream of refused requests and a
+/// diagnostic that said only "re-mint failed".
+///
+/// Three things are asserted together, because any two without the third would
+/// pass on a broken implementation: the mint is asked **once**, the enrollment
+/// stops dialling, and the recorded error names the policy.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_policy_denied_mint_fails_closed_naming_the_policy");
+
+    const NAME: &str = "policy-denied";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    let (cert_der, key_der) = issue_leaf(
+        &ca,
+        &format!("spiffe://example.org/ah/executor/{NAME}"),
+        &[],
+        true,
+    )?;
+    connector
+        .insert(
+            NAME,
+            TestSvidBlob {
+                cert_der,
+                key_der,
+                target: server.addr(),
+            },
+        )
+        .await;
+    server.revoke_svid_for(NAME).await;
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recovery = Arc::new(PolicyDeniedRemint {
+        calls: calls.clone(),
+    });
+    // A deliberately TIGHT re-mint schedule: if the refusal were treated as
+    // transient, this test would see a second mint within ~10 ms, so the
+    // "asked exactly once" assertion below cannot pass by being slow.
+    let config = pool_config(connector.clone())
+        .with_revocation_recovery(recovery.clone())
+        .with_remint_backoff(BackoffPolicy {
+            schedule: vec![Duration::from_millis(10)],
+            cap: Duration::from_millis(10),
+        });
+    let pool = EnrollmentPool::new(config);
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
+
+    let handles = pool.handles();
+    let named_the_policy = wait_until(Duration::from_secs(20), || {
+        let handles = handles.clone();
+        async move {
+            let map = handles.read().await;
+            match map.get(NAME) {
+                Some(h) => h
+                    .current_status()
+                    .await
+                    .last_error
+                    .is_some_and(|err| err.contains(WITHHOLDING_POLICY)),
+                None => false,
+            }
+        }
+    })
+    .await;
+    let status = {
+        let map = handles.read().await;
+        map.get(NAME).context("policy-denied handle")?.current_status().await
+    };
+    log.record(format!("status after the policy denial = {status:?}"));
+    assert!(
+        named_the_policy,
+        "§2.4.5 requires the daemon to fail closed with a diagnostic NAMING the \
+         policy; `ah enroll status` would have shown {:?}; {}",
+        status.last_error,
+        log.context()
+    );
+
+    // Asked once, and never again: a policy denial is not a transient failure,
+    // and retrying it at the cap forever is what this replaces.
+    let refusals_at_terminal = server.observations(NAME).await.refusals;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let calls_now = calls.load(std::sync::atomic::Ordering::SeqCst);
+    log.record(format!(
+        "mints={calls_now} refusals={} (were {refusals_at_terminal})",
+        server.observations(NAME).await.refusals
+    ));
+    assert_eq!(
+        calls_now,
+        1,
+        "a withheld verb must be asked for exactly once — retrying cannot change \
+         the tenant's answer, and this endpoint is per-user rate limited; {}",
+        log.context()
+    );
+    assert_eq!(
+        server.observations(NAME).await.refusals,
+        refusals_at_terminal,
+        "the enrollment must stop its reconnect loop too, rather than dialling an \
+         identity nothing will replace; {}",
+        log.context()
+    );
+    assert!(
+        status.svid_revoked,
+        "the refusal that started the episode is still what the status reports; {}",
+        log.context()
+    );
+
+    // The diagnostic reaches the surface a user reads. `ah enroll status` prints
+    // this exact line.
+    let rendered = ah_cli::enroll::format_enrollment_status_line(
+        &ah_cli::enroll::control_protocol::EnrollmentStatus {
+            name: NAME.to_string(),
+            remote_server: remote.clone(),
+            state: ah_cli::enroll::control_protocol::EnrollmentStatusState::Active,
+            spawned_secs: 5,
+            is_default: true,
+            last_error: status.last_error.clone(),
+            source: EnrollmentSource::Auto,
+            remint_attempts: status.remint_attempts,
+            remints_succeeded: status.remints_succeeded,
+        },
+    );
+    log.record(format!("ah enroll status line: {rendered}"));
+    assert!(
+        rendered.contains(WITHHOLDING_POLICY),
+        "the policy's name must reach the line `ah enroll status` prints, or the \
+         diagnostic exists only in a struct: {rendered}; {}",
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+// =============================================================================
+// test_enroll_status_reports_remint_activity
+// =============================================================================
+
+/// Fleet Connect M3 verification entry.
+///
+/// `ah enroll status` reports re-mint activity, so "this machine is not
+/// connected" can be told apart from "this machine is not even trying".
+///
+/// The two counters live on the pool's runtime status, and until now stopped
+/// there: `snapshot_status` did not carry them and no renderer printed them, so
+/// `remint_attempts`' own doc comment — which claimed it was surfaced — was
+/// false of the code. The three states a user needs to distinguish are all here:
+/// **no attempt** (nothing to report), **attempted and succeeded** (the identity
+/// was replaced and the server still refused it, which is the §6.7.1 loop), and
+/// the arithmetic between them.
+///
+/// The counters are read out of the real [`DaemonState::snapshot_status`] the
+/// control socket answers `ah enroll status` with — not off the handle — because
+/// the gap this closes was precisely between the handle and the snapshot.
+///
+/// [`DaemonState::snapshot_status`]: ah_cli::server::enrollment_agent::DaemonState::snapshot_status
+#[tokio::test(flavor = "multi_thread")]
+async fn test_enroll_status_reports_remint_activity() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_enroll_status_reports_remint_activity");
+
+    const NAME: &str = "reminting";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    let (cert_der, key_der) = issue_leaf(
+        &ca,
+        &format!("spiffe://example.org/ah/executor/{NAME}"),
+        &[],
+        true,
+    )?;
+    connector
+        .insert(
+            NAME,
+            TestSvidBlob {
+                cert_der,
+                key_der,
+                target: server.addr(),
+            },
+        )
+        .await;
+    server.revoke_svid_for(NAME).await;
+
+    let recovery = Arc::new(CountingRemint::new(
+        ca.clone(),
+        connector.clone(),
+        server.addr(),
+    ));
+    let config = pool_config(connector.clone())
+        .with_revocation_recovery(recovery.clone())
+        .with_remint_backoff(BackoffPolicy {
+            schedule: vec![Duration::from_millis(50)],
+            cap: Duration::from_millis(50),
+        });
+    let state = ah_cli::server::enrollment_agent::DaemonState::new_with_config(config);
+    let remote = format!("https://{}", server.addr());
+    state.pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
+
+    let reported = wait_until(Duration::from_secs(20), || {
+        let state = &state;
+        async move {
+            state.snapshot_status().await.iter().any(|row| {
+                row.name == NAME && row.remint_attempts >= 2 && row.remints_succeeded >= 2
+            })
+        }
+    })
+    .await;
+    let rows = state.snapshot_status().await;
+    let row = rows
+        .iter()
+        .find(|row| row.name == NAME)
+        .cloned()
+        .context("the enrollment must appear in the status snapshot")?;
+    log.record(format!(
+        "snapshot: attempts={} succeeded={}",
+        row.remint_attempts, row.remints_succeeded
+    ));
+    assert!(
+        reported,
+        "the status snapshot the control socket answers `ah enroll status` with must \
+         carry re-mint activity; got attempts={} succeeded={}; {}",
+        row.remint_attempts,
+        row.remints_succeeded,
+        log.context()
+    );
+    assert_eq!(
+        row.remint_attempts as u64,
+        row.remints_succeeded,
+        "every re-mint in this fixture succeeds, so the two counters must agree — a \
+         divergence here means one of them is not being carried; {}",
+        log.context()
+    );
+
+    let rendered = ah_cli::enroll::format_enrollment_status_line(&row);
+    log.record(format!("ah enroll status line: {rendered}"));
+    assert!(
+        rendered.contains(&format!("remint-attempts={}", row.remint_attempts))
+            && rendered.contains(&format!("remints-succeeded={}", row.remints_succeeded)),
+        "re-mint activity must reach the line `ah enroll status` prints: {rendered}; {}",
+        log.context()
+    );
+
+    // A quiet enrollment says nothing: a column of zeroes on every healthy row
+    // would bury the one row that is struggling.
+    let quiet = ah_cli::enroll::control_protocol::EnrollmentStatus {
+        remint_attempts: 0,
+        remints_succeeded: 0,
+        ..row.clone()
+    };
+    let quiet_line = ah_cli::enroll::format_enrollment_status_line(&quiet);
+    assert!(
+        !quiet_line.contains("remint-attempts="),
+        "an enrollment that has never re-minted must not report re-mint activity: \
+         {quiet_line}; {}",
+        log.context()
+    );
+
+    state.pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+// =============================================================================
+// test_remint_episode_does_not_disturb_a_sibling_enrollment
+// =============================================================================
+
+/// Fleet Connect M3 verification entry.
+///
+/// §6.7.1's scoping rule, in the **recovering** configuration.
+///
+/// `test_revocation_of_one_enrollment_spares_the_others` covers the
+/// non-recovering pool, where the refused enrollment simply stops. That is the
+/// quiet case. The loud one is this: a pool WITH a `RevocationRecovery`
+/// installed, where the refused enrollment neither stops nor idles — it mints,
+/// re-dials, is refused, backs off and mints again, indefinitely. Every one of
+/// those steps touches the registry lock, the connector and the pool's shared
+/// handle map, which are exactly the things a sibling's live connection also
+/// depends on.
+///
+/// Scoping is structurally guaranteed here — the episode lives inside one task —
+/// but a structure nothing exercises is a claim, and both existing recovering
+/// tests run a single enrollment, so the claim had no witness. The sibling's
+/// `stable_id` (its QUIC connection identity) and its heartbeat counter are the
+/// two observations that would move if the episode leaked: a reconnect changes
+/// the id, and a stalled task stops the heartbeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_remint_episode_does_not_disturb_a_sibling_enrollment() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_remint_episode_does_not_disturb_a_sibling_enrollment");
+
+    const REMINTING: &str = "reminting-laptop";
+    const SIBLING: &str = "steady-prod";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    for name in [REMINTING, SIBLING] {
+        let (cert_der, key_der) = issue_leaf(
+            &ca,
+            &format!("spiffe://example.org/ah/executor/{name}"),
+            &[],
+            true,
+        )?;
+        connector
+            .insert(
+                name,
+                TestSvidBlob {
+                    cert_der,
+                    key_der,
+                    target: server.addr(),
+                },
+            )
+            .await;
+    }
+
+    let recovery = Arc::new(CountingRemint::new(
+        ca.clone(),
+        connector.clone(),
+        server.addr(),
+    ));
+    let config = pool_config(connector.clone())
+        .with_revocation_recovery(recovery.clone())
+        .with_remint_backoff(BackoffPolicy {
+            schedule: vec![Duration::from_millis(50), Duration::from_millis(100)],
+            cap: Duration::from_millis(100),
+        });
+    let pool = EnrollmentPool::new(config);
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![
+        entry(REMINTING, &remote),
+        entry(SIBLING, &remote),
+    ]))
+    .await;
+
+    // Both connected, and both acknowledged BY THE ACCESS POINT, before anything
+    // is revoked — `Available` alone is published before the Hello is answered.
+    let handles = pool.handles();
+    for name in [REMINTING, SIBLING] {
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let handles = handles.clone();
+                async move {
+                    let map = handles.read().await;
+                    match map.get(name) {
+                        Some(h) => {
+                            matches!(h.current_status().await.state, RuntimeState::Available)
+                        }
+                        None => false,
+                    }
+                }
+            })
+            .await,
+            "{name} must be connected before the revocation; {}",
+            log.context()
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let server = &server;
+                async move { server.observations(name).await.hellos >= 1 }
+            })
+            .await,
+            "the access point must have answered {name}'s Hello; {}",
+            log.context()
+        );
+    }
+
+    // The sibling's running session, and the connection identity it is carried
+    // on. `EnrollmentPool::tear_down` DELETES the activity row, so its survival
+    // is a real assertion about the sibling's task rather than about a counter
+    // nobody would have touched.
+    {
+        let activity = pool.activity();
+        let map = activity.read().await;
+        let row = map.get(SIBLING).context("the sibling has an activity row")?;
+        row.lock().await.open_sessions += 1;
+    }
+    let sibling_stable_id = {
+        let map = handles.read().await;
+        map.get(SIBLING).context("sibling handle")?.current_status().await.stable_id
+    };
+    assert!(
+        sibling_stable_id.is_some(),
+        "the sibling must have a live QUIC connection id to compare against; {}",
+        log.context()
+    );
+    let sibling_hellos_before = server.observations(SIBLING).await.hellos;
+    let sibling_heartbeats_before = server.observations(SIBLING).await.heartbeats;
+
+    // --- One identity is revoked, and its owner re-mints, and re-mints --------
+    server.revoke_svid_for(REMINTING).await;
+    server.close_connections_for(REMINTING).await;
+
+    let episode_running = wait_until(Duration::from_secs(20), || {
+        let recovery = recovery.clone();
+        async move { recovery.calls() >= 3 }
+    })
+    .await;
+    log.record(format!(
+        "re-mints during the episode: {}; refusals={}",
+        recovery.calls(),
+        server.observations(REMINTING).await.refusals
+    ));
+    assert!(
+        episode_running,
+        "the episode must really be running — repeatedly minting, dialling and \
+         being refused — or the sibling is not being disturbed by anything; \
+         observed {} re-mints; {}",
+        recovery.calls(),
+        log.context()
+    );
+
+    // --- …and the sibling is demonstrably undisturbed -------------------------
+    let sibling_status = {
+        let map = handles.read().await;
+        map.get(SIBLING).context("sibling handle")?.current_status().await
+    };
+    log.record(format!("sibling status = {sibling_status:?}"));
+    assert_eq!(
+        sibling_status.state,
+        RuntimeState::Available,
+        "the sibling must still be Available while the other enrollment re-mints; {}",
+        log.context()
+    );
+    assert_eq!(
+        sibling_status.stable_id,
+        sibling_stable_id,
+        "the sibling must keep the SAME QUIC connection — a reconnect would have \
+         aborted its running session, which is what §6.7.1 forbids; {}",
+        log.context()
+    );
+    assert_eq!(
+        server.observations(SIBLING).await.hellos,
+        sibling_hellos_before,
+        "the sibling must not have re-handshaked; {}",
+        log.context()
+    );
+    assert_eq!(
+        server.observations(SIBLING).await.refusals,
+        0,
+        "the sibling's identity was never refused; {}",
+        log.context()
+    );
+    assert_eq!(
+        sibling_status.remint_attempts,
+        0,
+        "one enrollment's re-mint episode must not be recorded against another; {}",
+        log.context()
+    );
+    assert!(
+        !sibling_status.svid_revoked,
+        "one enrollment's revocation must not be recorded against another; {}",
+        log.context()
+    );
+
+    // Heartbeats are still PROGRESSING, not merely non-zero: a sibling whose
+    // task had been starved by the episode would look identical to a healthy one
+    // on every counter above.
+    let still_beating = wait_until(Duration::from_secs(10), || {
+        let server = &server;
+        async move { server.observations(SIBLING).await.heartbeats > sibling_heartbeats_before + 2 }
+    })
+    .await;
+    assert!(
+        still_beating,
+        "the sibling must still be heartbeating on its original connection \
+         (before={sibling_heartbeats_before}, now={}); {}",
+        server.observations(SIBLING).await.heartbeats,
+        log.context()
+    );
+
+    // Its running session survived with it.
+    {
+        let activity = pool.activity();
+        let map = activity.read().await;
+        let row = map.get(SIBLING).with_context(|| {
+            format!(
+                "the sibling's activity row must survive — its absence means the pool \
+                 tore the enrollment down; {}",
+                log.context()
+            )
+        })?;
+        assert_eq!(
+            row.lock().await.open_sessions,
+            1,
+            "the sibling's running session must survive the other enrollment's \
+             re-mint episode; {}",
+            log.context()
+        );
+    }
+
+    pool.shutdown().await;
+    server.shutdown().await;
     Ok(())
 }

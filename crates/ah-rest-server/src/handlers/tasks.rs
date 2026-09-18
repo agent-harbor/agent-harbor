@@ -851,6 +851,7 @@ fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
 pub async fn create_task(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     body_bytes: axum::body::Bytes,
 ) -> ServerResult<(StatusCode, Json<CreateTaskResponse>)> {
@@ -1243,11 +1244,26 @@ pub async fn create_task(
         id: Some(ah_local_db::TaskId(task_id.clone())),
         prompt: request.prompt.clone(),
         workspace_path,
-        // This OSS handler is scoped only by `TenantContext`; it carries no
-        // authenticated per-user identity (that flows in the commercial platform
-        // layer, which stamps the owning user for Platform-Analytics PM0). Leave
-        // the attribution unset here.
-        created_by_user_id: None,
+        // WHOSE task this is. Beyond Platform-Analytics PM0's attribution, this
+        // is the principal Fleet Connect M1 (§2.4.5) places the task's sessions
+        // for: a self-enrolled machine is owner-scoped, and `create_sub_session`
+        // reads the requesting principal off this column, because the SDK token
+        // a `spawnSession` arrives with names no user.
+        //
+        // Only a REAL principal is recorded. A single-user deployment resolves
+        // none, and it deliberately does not get the synthetic owner id the
+        // self-enroll mint anchors that deployment's executors to: this column
+        // is also PM0's attribution join key, and manufacturing a user there
+        // would put a person in the analytics who does not exist. The placement
+        // side supplies that anchor instead — see `owner_principal` — so the two
+        // agree about who the single user is without this column having to
+        // claim it.
+        created_by_user_id: principal
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
     };
     task_store_db.create(&task_params).await.map_err(|e| {
         tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");

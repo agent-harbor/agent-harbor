@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 is landed. A refused identity is now a contract rather than a guess — `HELLO_ACK_SVID_NOT_ACTIVE` with one classifier both sides go through — revocation is enforced on every database backend rather than only on hosted PostgreSQL, and the per-user daemon recovers from it by re-running the §2.4.2 mint under a rate limit, scoped to the affected connection loop so the process and every sibling enrollment survive. M2's knowingly-deferred SVID-expiry gap is closed with it: the mint-skip test now parses the certificate instead of counting files. `ah enroll install` over an `auto` row promotes it in place and keeps the identity, and an `auto` executor's `Degraded → Lost → Reaped` walk stops placements exactly as an operator host's does while raising no operator alert. Next is M4 — the two resident modes (`ah daemon autostart`, `ah daemon remote-tasks`) and the per-user login registration behind the first checkbox.
+  :next_steps: M0-M3 are landed and the residuals M1 and M3 disclosed are closed. Owner scoping is no longer a matcher capability nothing called: `create_sub_session` derives the requesting principal from the task's owner, so a self-enrolled laptop is placeable by its owner and by nobody else. A paused enrollment no longer answers the pause by re-minting sooner; a mint the tenant's policy withholds fails closed naming the policy instead of retrying at the 60 s cap forever; and `ah enroll status` reports re-mint activity rather than holding two counters nothing read. Underneath them, a refused identity is a contract rather than a guess — `HELLO_ACK_SVID_NOT_ACTIVE` with one classifier both sides go through — revocation is enforced on every database backend rather than only on hosted PostgreSQL, and the per-user daemon recovers from it by re-running the §2.4.2 mint under a rate limit, scoped to the affected connection loop so the process and every sibling enrollment survive. Next is M4 — the two resident modes (`ah daemon autostart`, `ah daemon remote-tasks`) and the per-user login registration behind the first checkbox.
   :last_updated: 2026-09-18
   :current_milestone: M4
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
@@ -309,6 +309,11 @@
       status: passing
       file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
 
+    - test_name: test_choose_executor_applies_owner_scope_from_the_requesting_principal
+      description: A sub-session spawned inside one user's task is placed on that user's self-enrolled machine, while the identical spawn inside another org member's task is refused rather than borrowing it; the scope is derived by the running server from the task's owner, not built by the test
+      status: passing
+      file: crates/ah-rest-server/tests/sdk_placement.rs
+
     - test_name: test_unauthenticated_share_denial_is_logged
       description: An anonymous executor.share refusal appends exactly one deny row carrying the tenant's unauthenticated-actor marker, the tenant's policy version, and the target executor id, while the wire code stays share_forbidden so the caller cannot distinguish itself from an unauthorized one
       status: passing
@@ -397,10 +402,39 @@
     live member of a team it has been widened to, with the membership read
     through `team_members.status = 'active'` so removing someone from the team
     withdraws the grant immediately. A scope with no requesting user excludes
-    every owner-scoped executor, which is the fail-closed direction. Note that
-    `PlacementScope` has no production callers yet — OT5 left the
-    session-launch wiring for later, and M1 adds the owner dimension at the
-    same layer rather than inventing a second one.
+    every owner-scoped executor, which is the fail-closed direction.
+
+    **Owner scoping is applied by the launch path, not merely available to it.**
+    The matcher's owner predicate is reached from `create_sub_session`, which is
+    the one caller of `choose_executor` and therefore the only place a session
+    is matched against the fleet. It is applied through a second entry point,
+    `ExecutorPlacementMatcher::with_owner_scope`, rather than through OT5's
+    `with_scope`: OT5's scope answers "which executors belong to this org's
+    fleet" and drops every executor with no enrollment row, which is what makes
+    its cross-org isolation hold — and would turn one milestone's owner check
+    into a fleet-wide placement outage in any deployment whose work runs on
+    locally-configured hosts. `with_owner_scope` drops an executor only when the
+    org holds a live enrollment binding it to a different owner. Both entry
+    points apply the same `OWNER_SCOPE_PREDICATE` constant, so the two cannot
+    disagree about what ownership means.
+
+    **The requesting principal is the task's owner.** `create_sub_session` is
+    reached with a task-scoped SDK token and by the task-graph scheduler, which
+    has no request at all; neither carries a user, and asking the credential
+    would have produced `None` on every call and quietly excluded every
+    self-enrolled machine from its own owner's work. A Manager spawning a
+    sub-session acts for the person whose task it is, which is exactly what
+    `tasks.created_by_user_id` records, so `create_task` now stamps it from the
+    authenticated principal. Only a real principal goes in that column — it is
+    also Platform-Analytics PM0's attribution join key, and a single-user
+    deployment writing the synthetic owner id there would put a person in the
+    analytics who does not exist. The synthetic anchor is supplied on the
+    placement side instead, by the same `owner_principal` function the mint binds
+    owners with, so the id written onto `issued_svids.owner_user_id` and the id
+    placement compares it against are produced by one rule. A multi-tenant
+    request that resolves no principal leaves the column NULL and the scope
+    unnamed, which excludes every owner-scoped executor — the fail-closed
+    direction.
 
     **Takeover versus idempotency.** A second mint by the owner while a valid
     SVID is outstanding is `409 enrollment_already_active` carrying the
@@ -500,7 +534,10 @@
     - crates/ah-local-db/src/policy_decision_log.rs - Tenant-scoped actor hashing, the per-tenant tamper chain, chain verification, and the rate-limit counter.
     - crates/ah-local-db/src/executor_policy.rs - Per-org self-enroll policy, policy_version, and the tenant access_epoch.
     - crates/ah-local-db/src/enrollment.rs - IssuedSvidRow.owner_user_id and the tenant-qualified outstanding-SVID lookup the mint and share paths use.
-    - crates/ah-local-db/src/placement.rs - PlacementScope.requesting_user_id and the shared owner-scope predicate both scoped branches apply.
+    - crates/ah-local-db/src/placement.rs - PlacementScope.requesting_user_id, the shared owner-scope predicate every scoped branch applies, and with_owner_scope, the entry point a launch path uses.
+    - crates/ah-rest-server/src/placement.rs - choose_executor takes the requesting principal's scope and applies the owner predicate over the capability match.
+    - crates/ah-rest-server/src/handlers/sdk.rs - create_sub_session derives that scope from the task's owner, for both spawnSession and the task-graph scheduler.
+    - crates/ah-rest-server/src/handlers/tasks.rs - create_task stamps tasks.created_by_user_id through the same owner_principal rule the self-enroll mint binds owners with.
     - crates/ah-rest-server/src/handlers/executor_enrollment.rs - The self-enroll and share handlers, the deterministic device-scoped executor id, and the decision-recording helpers.
     - crates/ah-rest-server/src/enrollment/tokens.rs - The owner binding carried on the signed bootstrap token.
     - crates/ah-rest-server/src/config.rs - The self-enrollment mint budget and the shared executor environment overrides.
@@ -510,6 +547,7 @@
     - crates/ah-rest-server/tests/executor_self_enroll.rs - The six lower-layer verification tests plus the rate-limit and rotation regressions.
     - crates/ah-cli/tests/self_enroll_quic_e2e.rs - The real-server, real-daemon, real-QUIC verification test.
     - crates/ah-cli/tests/ah_enroll_cli_tests.rs - The ah enroll share CLI verification test and its real-handler HTTP fixture.
+    - crates/ah-rest-server/tests/sdk_placement.rs - The owner-scoping verification test, driven through the real server's spawnSession route.
 
 ** M2: Daemon-owned automatic fleet enrollment
    :PROPERTIES:
@@ -972,6 +1010,26 @@
       status: passing
       file: crates/ah-cli/tests/fleet_connect_m3.rs
 
+    - test_name: test_pausing_an_enrollment_stops_its_remint_episode
+      description: Pausing an enrollment mid-episode stops its re-mint loop and its dialling rather than shortening the backoff, and the enrollment still reports itself paused
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_policy_denied_mint_fails_closed_naming_the_policy
+      description: A mint refused by the tenant's org-wide policy is asked for exactly once, stops the reconnect loop, and records a diagnostic naming the withholding policy on the line ah enroll status prints
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_enroll_status_reports_remint_activity
+      description: The status snapshot the control socket answers ah enroll status with carries re-mint attempts and successes, they are rendered on the status line, and an enrollment that has never re-minted reports nothing
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_remint_episode_does_not_disturb_a_sibling_enrollment
+      description: On a recovering pool running two enrollments, one repeatedly refused and re-minting leaves the other on the same QUIC connection with heartbeats still progressing and its running session intact
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
 *** Out of scope
     - The `ah daemon remote-tasks` CLI surface and the two resident-mode
       checkboxes (M4)
@@ -1067,6 +1125,55 @@
     with no identity material at all, failed for a different reason, and never
     reached the mint again. Everything the function touches belongs to one task,
     which is what keeps §6.7.1's scoping true.
+
+    **Owning the loop means owning the two ways out of it.** A supervisor loop
+    notices a pause at its head; an episode that has taken the loop away from the
+    supervisor has to notice it itself, and the coupling makes the failure worse
+    than a missed check. `EnrollmentPool::set_state` publishes `Paused` and then
+    pokes `notify_reload`, which is the same `Notify` the re-mint backoff sleeps
+    on — so an episode that did not re-read the state answered a pause by minting
+    *sooner*, and kept minting for as long as the server kept refusing. The state
+    is now re-read before every mint and immediately after the wait, and the
+    refusal record no longer overwrites a `Paused` that arrived while the
+    connection was being refused. The decision is a third `RecoveryDecision`
+    variant rather than a `Terminal`: a paused enrollment is not finished, it is
+    parked, and it re-enters recovery on its next refusal after `ah enroll
+    resume`.
+
+    **A refusal the tenant meant is not a refusal to retry.** §2.4.5 ends with a
+    requirement the backoff alone cannot meet — an organization that revokes
+    `executor.self_enroll` org-wide must see the daemon "fail closed with a
+    diagnostic naming the policy". Every mint failure used to be one shape, so an
+    administrator's decision was answered with a permanent one-per-minute stream
+    of refused requests at the 60 s cap and a diagnostic that said only "re-mint
+    failed". `RemintRefusal` splits the two: everything a later attempt might fix
+    — offline, 5xx, 429, an expired login — is `Transient` and keeps the existing
+    rate-limited retry, while a `403 self_enroll_forbidden` is `PolicyDenied` and
+    ends the episode. Both halves of that classification are load-bearing and
+    neither is sufficient alone: the status must be 403 because a proxy that
+    rewrote the body would not rewrite the status, and the body's `error` must be
+    the code because a 403 from an intermediary says nothing about the tenant's
+    policy and must stay retryable. Anything unrecognized is transient, which is
+    the direction that cannot strand a machine. The policy's name travels as a
+    field (`EnrollErrorBody.policy_name`, written by the handler's own
+    `DecisionContext`) rather than as a phrase inside the English detail, because
+    the daemon has to put it in front of a person and scraping it back out of a
+    sentence would make the diagnostic depend on the sentence's wording; a server
+    too old to send the field falls back to the detail, which names the policy
+    too.
+
+    **Re-mint activity is reported, which is what makes the diagnostic
+    legible.** `remint_attempts` and `remints_succeeded` reached the pool's
+    runtime status and stopped there — `snapshot_status` did not carry them and
+    no renderer printed them — so `remint_attempts`' own doc comment, which
+    claimed it was surfaced, was false of the code. Both now travel through
+    `EnrollmentStatus` to the line `ah enroll status` prints, because the three
+    states a user needs to tell apart all look like "not connected": no re-mint
+    attempted, one being backed off, and several that succeeded and were refused
+    anyway. They are printed only when non-zero — a column of zeroes on every
+    healthy row would bury the one row that is struggling — and they are what
+    makes the §2.4.5 policy diagnostic beside them readable as an end state
+    rather than as a pause.
 
     **M2's knowingly-deferred SVID-expiry gap is closed.** M2's mint-skip test
     was presence-only (`has_identity_material`), on the reasoning that the
@@ -1166,27 +1273,35 @@
     parent process and every sibling enrollment survive — holds in both cases,
     and is what `test_revocation_of_one_enrollment_spares_the_others` pins.
 
-    **`choose_executor` can now fail where it previously returned "no
-    placement".** A capability match that finds executors, all of which are
-    `Degraded` or worse, is a `503` naming §6.7.1 rather than `Ok(None)`. This is
-    a new failure mode for a caller that previously always got an answer, and it
-    is deliberate: `Ok(None)` means "place it anywhere" to `create_sub_session`,
-    which would have landed the work on the very host the presence filter
-    excluded, and `NoMatchingExecutor` would have sent an operator hunting for a
-    capability that is installed and simply unreachable right now.
+    **`choose_executor` can now fail where it previously placed the work.** Its
+    `Ok` arm never carried "no placement" to correct: `find_candidates` answers
+    an unmet requirement with `Err(NoMatchingExecutor)`, so a candidate list that
+    came back was always non-empty and the old code returned its head. What M3
+    adds is a filter over that list, and a filter can empty it — a capability
+    match that finds executors, every one of which is `Degraded` or worse. That
+    case is now a `503` naming §6.7.1, which is a genuinely new failure mode for
+    a caller that previously always got an executor id. It is deliberate, and
+    both alternatives are worse: `Ok(None)` means "place it anywhere" to
+    `create_sub_session`, which would land the work on the very host the presence
+    filter just excluded, and `NoMatchingExecutor` would send an operator hunting
+    for a capability that is installed and simply unreachable right now.
 
 *** Key Source Files
     - crates/ah-connectivity/src/control_messages.rs - HELLO_ACK_SVID_NOT_ACTIVE and hello_ack_refused_for_svid, the two-sided contract that lets an executor tell a refused identity from a failed attempt.
     - crates/ah-cli/src/agent/access_point.rs - ensure_presented_svid_is_active on every database backend, the bounded wait for the refusal to reach the peer, and the presence registration that carries enrollment provenance.
-    - crates/ah-cli/src/server/enrollment_pool.rs - The RevocationRecovery hook, the rate-limited recovery episode, the ConnectionOutcome split, and the HelloOutcome that distinguishes a refused identity from a refused attempt.
-    - crates/ah-cli/src/fleet/mod.rs - SelfEnrollRecovery and remint_auto_enrollment, plus identity_material_is_usable, which closes M2's presence-only SVID-expiry gap.
+    - crates/ah-cli/src/server/enrollment_pool.rs - The RevocationRecovery hook, the rate-limited recovery episode and its pause and policy-denied exits, RemintRefusal, the ConnectionOutcome split, and the HelloOutcome that distinguishes a refused identity from a refused attempt.
+    - crates/ah-cli/src/fleet/mod.rs - SelfEnrollRecovery and remint_auto_enrollment, the policy_denial classifier that tells a withheld verb from a transient failure, plus identity_material_is_usable, which closes M2's presence-only SVID-expiry gap.
+    - crates/ah-cli/src/enroll/control_protocol.rs - EnrollmentStatus carries re-mint activity to ah enroll status.
+    - crates/ah-cli/src/server/enrollment_agent.rs - snapshot_status carries the re-mint counters into the control-socket status reply.
+    - crates/ah-cli/src/enroll/mod.rs - format_enrollment_status_line renders re-mint activity and the policy diagnostic.
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs - EnrollErrorBody.policy_name, so a refusal names the policy that decided it as a field rather than as prose.
     - crates/ah-cli/src/daemon/runtime.rs - Installs the self-enroll recovery on the per-user daemon's fleet pool, and only there.
     - crates/ah-cli/src/enroll/mod.rs - Promotion in place: a daemon-owned row's identity is carried forward wherever the operator did not state a replacement.
     - crates/ah-rest-server/src/executor_presence.rs - EnrollmentProvenance, raises_operator_alert, accepts_new_placements, and the transition outcome that reports the alert decision as a value.
     - crates/ah-rest-server/src/placement.rs - The placement gate that reads presence and never reads provenance, and the distinct answer for "matched but none available".
     - crates/ah-rest-server/src/handlers/sdk.rs - Sub-session placement consults the presence registry.
     - crates/ah-rest-server/src/handlers/capabilities.rs - The fleet view derives Executor.source through the same EnrollmentProvenance the alerting uses.
-    - crates/ah-cli/tests/fleet_connect_m3.rs - The three lower-layer verification tests, plus test_a_failed_handshake_does_not_reset_the_mint_rate_limit, the regression test for the episode counter.
+    - crates/ah-cli/tests/fleet_connect_m3.rs - The seven lower-layer verification tests, plus test_a_failed_handshake_does_not_reset_the_mint_rate_limit, the regression test for the episode counter.
     - crates/ah-cli/tests/fleet_connect_m3_e2e.rs - The end-to-end revocation-recovery verification test.
     - crates/ah-rest-server/tests/fleet_connect_m3_presence.rs - The presence-semantics verification test and the full alert matrix.
     - crates/ah-cli/tests/common/mock_fleet_access_point.rs - The shared mock access point, now able to refuse one named executor's SVID, plus the dialing test connector and pool fixtures.

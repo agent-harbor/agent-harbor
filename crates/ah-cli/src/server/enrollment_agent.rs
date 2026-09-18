@@ -763,7 +763,7 @@ impl DaemonState {
     /// runtime `RuntimeState` is squashed into the M9 `Active|Paused`
     /// public shape so the existing control-protocol clients don't
     /// have to learn the M10 vocabulary in the same release.
-    pub(crate) async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
+    pub async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
         let default = self.pool.current_default().await;
         let entries = self.pool.list().await;
         let mut out = Vec::with_capacity(entries.len());
@@ -782,6 +782,12 @@ impl DaemonState {
                 // §2.4.4: the row's provenance travels with its status so the
                 // CLI can distinguish daemon-owned rows from operator rows.
                 source: handle.entry.source,
+                // Fleet Connect M3: re-mint activity travels with the status for
+                // the same reason the error does — it is the difference between
+                // "not connected and doing something about it" and "not
+                // connected and not".
+                remint_attempts: status.remint_attempts,
+                remints_succeeded: status.remints_succeeded,
             });
         }
         out

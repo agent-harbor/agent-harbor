@@ -83,12 +83,18 @@ pub struct EnrollmentRuntimeStatus {
     /// to 0 only when the access point has actually **accepted** this
     /// identity, so it measures the *current* recovery episode rather
     /// than the enrollment's whole life — and so a failed handshake
-    /// between two refusals cannot restart the schedule at zero. Surfaced because it is also the rate limiter's counter:
-    /// a test that could not read it could not tell a backed-off
-    /// re-mint from one that simply had not been attempted yet.
+    /// between two refusals cannot restart the schedule at zero.
+    ///
+    /// It is also the rate limiter's counter, and it is carried out
+    /// through [`crate::enroll::control_protocol::EnrollmentStatus`]
+    /// to `ah enroll status`, so a user looking at a machine that is
+    /// not connecting can tell a re-mint that is being backed off from
+    /// one that has not been attempted at all.
     pub remint_attempts: u32,
     /// Fleet Connect M3: re-mints that actually produced a fresh
-    /// capability. Monotonic for the life of the task.
+    /// capability. Monotonic for the life of the task, and likewise
+    /// reported by `ah enroll status`: `attempts` without `succeeded`
+    /// is a mint the server keeps refusing.
     pub remints_succeeded: u64,
 }
 
@@ -242,10 +248,72 @@ pub trait RevocationRecovery: Send + Sync + 'static {
     ///
     /// Implementations must leave the enrollment ready to redeem on the next
     /// connect attempt — stale SVID removed, fresh capability staged — and must
-    /// persist whatever the registry needs to survive a daemon restart. An
-    /// `Err` is a transient failure (offline, expired login, mint refused): the
-    /// supervisor keeps the enrollment and retries on the next backoff step.
-    async fn remint(&self, entry: &EnrollmentEntry) -> Result<EnrollmentEntry>;
+    /// persist whatever the registry needs to survive a daemon restart.
+    ///
+    /// The two failure shapes are [`RemintRefusal`]'s, and the distinction is
+    /// the whole of §2.4.5's "fails closed with a diagnostic naming the policy".
+    async fn remint(
+        &self,
+        entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal>;
+}
+
+/// Why a re-mint did not produce replacement identity material.
+///
+/// Executor-Enrollment.md §2.4.5 ends with a requirement the backoff alone
+/// cannot meet: "a tenant that does not want personal laptops in its fleet at
+/// all revokes `executor.self_enroll` org-wide, and the daemon's self-enrollment
+/// then **fails closed with a diagnostic naming the policy** — it does not
+/// silently fall back to an unauthenticated local-only mode." A daemon that
+/// answers an administrator's org-wide decision by retrying forever at the 60 s
+/// cap is not failing closed; it is failing loudly and indefinitely, against an
+/// endpoint whose answer cannot change until a human changes it.
+///
+/// So the two are separate answers rather than one error string. Everything a
+/// later attempt might fix — offline, a 5xx, a 429, an expired login — is
+/// [`RemintRefusal::Transient`] and keeps the existing rate-limited retry.
+/// A `403 self_enroll_forbidden` is [`RemintRefusal::PolicyDenied`]: the episode
+/// ends, the policy's name is recorded where `ah enroll status` will read it,
+/// and the mint endpoint is left alone.
+#[derive(Debug)]
+pub enum RemintRefusal {
+    /// A later attempt may succeed. Retried under
+    /// [`PoolConfig::remint_backoff`].
+    Transient(anyhow::Error),
+    /// The tenant withholds the verb. Retrying cannot change the answer, so the
+    /// recovery episode stops here.
+    PolicyDenied {
+        /// The organization policy that withheld `executor.self_enroll`, named
+        /// so an administrator can look the thing up rather than guess.
+        policy: String,
+        /// The server's own words, carried verbatim into the diagnostic.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for RemintRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(err) => write!(f, "{err:#}"),
+            Self::PolicyDenied { policy, detail } => {
+                write!(
+                    f,
+                    "self-enrollment is withheld by organization policy `{policy}`: {detail}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RemintRefusal {}
+
+impl From<anyhow::Error> for RemintRefusal {
+    /// Anything an implementation reports with `?` is transient unless it says
+    /// otherwise — the safe default, because treating an unclassified failure as
+    /// terminal would strand a machine over a blip.
+    fn from(err: anyhow::Error) -> Self {
+        Self::Transient(err)
+    }
 }
 
 /// Backoff schedule used by the per-enrollment task between reconnect
@@ -924,6 +992,11 @@ enum RecoveryDecision {
     /// This enrollment cannot recover here. §6.7.1: mark **that** enrollment
     /// terminal and stop its reconnect loop, leaving every sibling alone.
     Terminal,
+    /// The operator paused this enrollment while the episode was running. Hand
+    /// control back to the supervisor, whose loop head parks on `notify_reload`
+    /// until it is resumed. This is not terminal: a resumed enrollment re-enters
+    /// recovery on its next refusal.
+    Paused,
 }
 
 /// Per-enrollment task body. Runs an unbounded
@@ -1074,6 +1147,9 @@ async fn run_enrollment_task(
                                 continue;
                             }
                             RecoveryDecision::Terminal => return,
+                            // The loop head parks a paused enrollment on
+                            // `notify_reload`; going there is the whole answer.
+                            RecoveryDecision::Paused => continue,
                         }
                     }
                 }
@@ -1104,6 +1180,7 @@ async fn run_enrollment_task(
                             continue;
                         }
                         RecoveryDecision::Terminal => return,
+                        RecoveryDecision::Paused => continue,
                     }
                 } else {
                     warn!(
@@ -1169,6 +1246,19 @@ async fn run_enrollment_task(
 /// zero every round trip and mint on every retry, which is precisely what the
 /// limit exists to prevent. It is reset only when a connection is actually
 /// accepted.
+///
+/// Containment cuts both ways, and an episode that owns its own loop owns the
+/// two ways out of it that the supervisor would otherwise have noticed:
+///
+/// * **A pause.** `EnrollmentPool::set_state` publishes `Paused` and pokes
+///   `notify_reload` — the same `Notify` this loop waits on — so an episode that
+///   did not re-read the state would answer a pause by minting *sooner*. It is
+///   re-read before every mint, and [`RecoveryDecision::Paused`] hands control
+///   back to the supervisor's parking loop.
+/// * **A terminal refusal.** A mint the tenant's policy withholds
+///   ([`RemintRefusal::PolicyDenied`]) cannot be fixed by waiting, so §2.4.5's
+///   "fail closed with a diagnostic naming the policy" ends the episode instead
+///   of retrying at the 60 s cap forever.
 #[allow(clippy::too_many_arguments)]
 async fn recover_refused_identity(
     name: &str,
@@ -1181,7 +1271,16 @@ async fn recover_refused_identity(
 ) -> RecoveryDecision {
     {
         let mut s = status.write().await;
-        s.state = RuntimeState::Lost;
+        // A pause that landed while the connection was being refused must not be
+        // overwritten by the refusal record, or the loop below would read `Lost`
+        // and mint once against an enrollment the operator has stopped. The
+        // refusal itself is still recorded — `last_error` and `svid_revoked` are
+        // what the refusal *observed*, and they stay true of a paused row — but
+        // `Paused` is the operator's decision and outranks this task's view of
+        // the connection.
+        if !matches!(s.state, RuntimeState::Paused) {
+            s.state = RuntimeState::Lost;
+        }
         s.stable_id = None;
         s.last_error = Some(format!("svid revoked: {reason}"));
         s.svid_revoked = true;
@@ -1203,7 +1302,31 @@ async fn recover_refused_identity(
         return RecoveryDecision::Terminal;
     };
 
+    // A paused enrollment mints nothing. This is checked here rather than only
+    // in the supervisor's loop head because `notify_reload` is shared: the very
+    // poke `set_state` sends to publish a pause is the one that CUTS the wait
+    // below short, so an episode that did not re-read the state would answer
+    // "you have been paused" by minting sooner — and, because each successful
+    // mint hands back a `Reconnect` that starts the cycle again, would keep
+    // doing so for as long as the server kept refusing.
+    macro_rules! stop_if_paused {
+        () => {
+            if matches!(status.read().await.state, RuntimeState::Paused) {
+                info!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempts = *remint_attempts,
+                    "enrollment was paused mid-recovery; ending the re-mint episode \
+                     without asking the mint again"
+                );
+                return RecoveryDecision::Paused;
+            }
+        };
+    }
+
     loop {
+        stop_if_paused!();
+
         // Rate limit. Attempt 0 of an episode is not delayed — a laptop waking
         // up after its identity was reaped should rejoin at once — and every
         // repeat walks the schedule, jittered so a fleet that lost its
@@ -1221,6 +1344,8 @@ async fn recover_refused_identity(
                 _ = tokio::time::sleep(delay) => {}
                 _ = notify_reload.notified() => {}
             }
+            // Re-read after the wait: see above — the wake-up may BE the pause.
+            stop_if_paused!();
         }
         *remint_attempts = remint_attempts.saturating_add(1);
         {
@@ -1244,8 +1369,29 @@ async fn recover_refused_identity(
                 drop(s);
                 return RecoveryDecision::Reconnect(Box::new(fresh));
             }
-            Err(err) => {
-                let err_chain = format!("{err:#}");
+            // §2.4.5's fail-closed exit. The tenant withholds the verb, so the
+            // next request would be refused for the same reason by the same
+            // policy; the episode stops and the diagnostic names the policy, on
+            // the row `ah enroll status` reads.
+            Err(RemintRefusal::PolicyDenied { policy, detail }) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    policy = %policy,
+                    error = %detail,
+                    "self-enrollment is withheld by organization policy; this enrollment \
+                     is terminal and no further mint will be attempted"
+                );
+                let mut s = status.write().await;
+                s.last_error = Some(format!(
+                    "self-enrollment is withheld by organization policy `{policy}`: {detail}"
+                ));
+                drop(s);
+                return RecoveryDecision::Terminal;
+            }
+            Err(refusal) => {
+                let err_chain = refusal.to_string();
                 warn!(
                     component = "ah-enrollment-pool",
                     enrollment = %name,
