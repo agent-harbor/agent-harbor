@@ -99,7 +99,7 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 
 | Command Group | Specification | Summary |
 | --- | --- | --- |
-| `ah daemon` | [daemon.md](./daemon.md) | Daemon activation, package hooks, and hot-upgrade handoff |
+| `ah server` | [server.md](./server.md) | Long-lived server, package activation hooks, enrollment agent, worker daemons, and fleet orchestration |
 | `ah` / `ah tui` | [tui.md](./tui.md) | Terminal user interface, Arena mode, and multiplexer integration |
 | `ah task` | [task.md](./task.md) | Task creation, execution locations, scheduled tasks, and remote runs |
 | `ah session` | [session.md](./session.md) | Session lifecycle, interactive driving, sharing, viewing, diffs, and timeline |
@@ -112,7 +112,6 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah shell-completion` | [completion.md](./completion.md) | Shell autocompletion script generation and installation |
 | `ah bundle` / `ah ask` / `ah research` / `ah spec` / `ah plan` / `ah implement` | [ai-workflow.md](./ai-workflow.md) | AI research campaigns, bundle creation, and spec/plan workflows |
 | `ah chat` / `ah cloud-agent` | [chat.md](./chat.md) | Cloud LLM chat and ephemeral agent sessions |
-| `ah server` | [server.md](./server.md) | Long-lived server, enrollment agent, worker daemons, and fleet orchestration |
 | `ah vm` | [vm.md](./vm.md) | VM management, lifecycle, recipes, and virtualization drivers |
 | `ah executor` | [executor.md](./executor.md) | Remote executor management, status, and draining |
 | `ah gc` | [gc.md](./gc.md) | Garbage collection of workspaces, sessions, and snapshots |
@@ -128,11 +127,11 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 
 ### Local State
 
-Local enumeration and management of running sessions is backed by the canonical state database described in [State-Persistence.md](../State-Persistence.md). The SQLite database is authoritative; no PID files are used.
+Local enumeration and management of running sessions is backed by the canonical state database described in [State-Persistence.md](../State-Persistence.md). The SQLite database is authoritative for task and session records.
 
-### Daemonization
+### Server Lifecycle and Auto-Spawning
 
-`ah webui`, `ah server`, and `ah executor enroll --rest-api yes` all invoke the shared **daemon** path in the codebase.
+`ah webui`, `ah server`, and CLI auto-spawning all invoke the shared server lifecycle in the codebase, with liveness recorded in `server.pid`.
 
 ### Multiplexer Integration
 

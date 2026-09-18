@@ -1,10 +1,10 @@
 ---
-title: Daemon Hot Upgrades
+title: Server Hot Upgrades
 status: Draft, Needs-Implementation
 last_updated: 2026-05-22
 ---
 
-# Daemon Hot Upgrades
+# Server Hot Upgrades
 
 ## Summary
 
@@ -95,14 +95,14 @@ The current unified daemon work is specified in
 [Auto-Daemonization](Auto-Daemonization.md) and implemented across these
 entry points:
 
-- `crates/ah-cli/src/daemon.rs` starts `ah daemon serve`, binds
+- `crates/ah-cli/src/daemon.rs` starts `ah server start`, binds
   `control_sock`, `acp_sock`, and `task_manager_sock`, hosts REST, writes
-  `daemon.pid`, and owns the accept loop.
-- `crates/ah-daemon/src/lifecycle.rs` binds Unix-domain sockets, creates
+  `server.pid`, and owns the accept loop.
+- `crates/ah-server/src/lifecycle.rs` binds Unix-domain sockets, creates
   cleanup guards, and runs the accept-vs-idle loop.
-- `crates/ah-daemon/src/rpc/server.rs` serves the control-plane SSZ RPC used
+- `crates/ah-server/src/rpc/server.rs` serves the control-plane SSZ RPC used
   by CLI/TUI clients.
-- `crates/ah-daemon/src/recorder.rs` accepts recorder connections on
+- `crates/ah-server/src/recorder.rs` accepts recorder connections on
   `task_manager_sock`, writes `events.ahr`, and already has reconnect with
   `RegisterSession { last_event_seq }`.
 - `crates/ah-core/src/control_plane_wire.rs` defines the control socket
@@ -168,7 +168,7 @@ upgrade-safe.
 
 ### Daemon Recording Aggregator
 
-`crates/ah-daemon/src/recorder.rs` is the daemon-side AHR aggregator. It already
+`crates/ah-server/src/recorder.rs` is the daemon-side AHR aggregator. It already
 has the seed of the reconnect protocol:
 
 - Producers register with `TaskManagerMessage::RegisterSession`.
@@ -666,7 +666,7 @@ The daemon PID file gains generation and upgrade fields:
   serving again.
 
 PID file updates are atomic write plus rename, as in
-`crates/ah-daemon/src/pidfile.rs`.
+`crates/ah-server/src/pidfile.rs`.
 
 ### Durable Upgrade Transaction
 
@@ -758,7 +758,7 @@ upgrade guarantee.
 The new daemon starts as:
 
 ```text
-ah daemon serve --upgrade-from <old-pid> --expected-generation <old-generation>
+ah server start --upgrade-from <old-pid> --expected-generation <old-generation>
 ```
 
 Before contacting the old daemon, it must:
@@ -1042,7 +1042,7 @@ failed solely because the daemon changed generation.
   executing files from them.
 - Record active process references in runner manifests and a small install
   manifest so cleanup can be retried later.
-- Package activation hooks run `ah daemon activate-installed-version` after
+- Package activation hooks run `ah server activate-installed-version` after
   the new installed-version directory is complete.
 - If the old daemon does not support hot upgrade, the installer must leave old
   runners alone and perform a regular daemon restart only when no direct
@@ -1090,7 +1090,7 @@ package-manager-neutral daemon entry point is:
 <!-- cspell:ignore gcroots -->
 
 ```text
-ah daemon activate-installed-version \
+ah server activate-installed-version \
   --installed-version-dir /nix/store/...-agent-harbor \
   --storage-mode external-immutable \
   --runtime-channel nix \
@@ -1103,7 +1103,7 @@ Nix-specific orchestration around that generic command:
 
 - The activation script creates the daemon's indirect Nix GC root with
   `nix-store --add-root --indirect` while realizing the package before calling
-  `ah daemon activate-installed-version`.
+  `ah server activate-installed-version`.
 - The package wrapper exports `AH_RUNTIME_ROOT`, `AH_RUNTIME_ROOT_CHANNEL=nix`,
   `AH_LIB_DIR`, `AH_BIN`, `AH_NIX_STORE_BIN`, and `AH_NIX_GC_ROOTS_DIR`.
   `AH_LIB_DIR` follows the selected runtime root so prompt, skill, and workflow
@@ -1123,7 +1123,7 @@ The generic command is safe for activation hooks:
 - If no daemon PID file exists, or if the PID file is stale, it exits
   successfully after updating the current pointer.
 - If a live old daemon is present, it starts
-  `${installedVersionDir}/bin/ah daemon serve --upgrade-from <pid-file>` and
+  `${installedVersionDir}/bin/ah server start --upgrade-from <pid-file>` and
   passes the old advertised sockets from the PID file. The command publishes
   `current.json` only after the successor daemon has taken over the PID file; a
   successor failure before takeover leaves the previous current pointer intact.
@@ -1312,8 +1312,8 @@ Expose metrics:
 ### M1: Protocol Skeleton
 
 - Extend the PID file schema with generation, state, and upgrade socket.
-- Add `ah daemon activate-installed-version` and
-  `ah daemon serve --upgrade-from`.
+- Add `ah server activate-installed-version` and
+  `ah server start --upgrade-from`.
 - Add an upgrade socket handler with hello/version negotiation.
 - Test same-user validation, generation mismatch rejection, and rollback before
   any listener transfer.

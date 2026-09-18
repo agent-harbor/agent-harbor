@@ -9,7 +9,7 @@
 
 | Command Group | Specification | Summary |
 | --- | --- | --- |
-| `ah daemon` | [daemon.md](CLI/daemon.md) | Package hooks, version activation, and daemon handoff |
+| `ah server` | [server.md](CLI/server.md) | Long-lived server, package activation hooks, enrollment agent, worker daemons, and fleet orchestration |
 | `ah` / `ah tui` | [tui.md](CLI/tui.md) | Interactive terminal dashboard, Arena mode, multiplexer integration |
 | `ah task` | [task.md](CLI/task.md) | Task creation, execution locations, scheduled tasks, and remote runs |
 | `ah session` | [session.md](CLI/session.md) | Session lifecycle, interactive driving, sharing, viewing, diffs, and timeline |
@@ -22,7 +22,6 @@
 | `ah shell-completion` | [completion.md](CLI/completion.md) | Shell autocompletion script generation and installation |
 | `ah bundle` / `ah ask` / `ah research` / `ah spec` / `ah plan` / `ah implement` | [ai-workflow.md](CLI/ai-workflow.md) | AI research campaigns, bundle creation, and spec/plan workflows |
 | `ah chat` / `ah cloud-agent` | [chat.md](CLI/chat.md) | Cloud LLM chat and ephemeral agent sessions |
-| `ah server` | [server.md](CLI/server.md) | Long-lived server, enrollment agent, worker daemons, and fleet orchestration |
 | `ah vm` | [vm.md](CLI/vm.md) | VM management, lifecycle, recipes, and virtualization drivers |
 | `ah executor` | [executor.md](CLI/executor.md) | Remote executor management, status, and draining |
 | `ah gc` | [gc.md](CLI/gc.md) | Garbage collection of workspaces, sessions, and snapshots |
@@ -62,7 +61,7 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="9a-ai-ask--research-ah-bundle-ah-ask-ah-research-ah-spec-ah-plan-ah-implement"></a>**AI Workflows**: see [ai-workflow.md](CLI/ai-workflow.md)
 - <a id="ah-agent-command--agent-invoked-in-session-commands"></a>**ah agent command**: see [server.md](CLI/server.md#ah-agent-command--agent-invoked-in-session-commands)
 - <a id="ah-agent-inject-into-parent--provisional"></a>**ah agent inject-into-parent**: see [server.md](CLI/server.md)
-- <a id="ah-daemon-autostart--ah-daemon-remote-tasks"></a>**Daemon Autostart**: see [daemon.md](CLI/daemon.md)
+- <a id="ah-daemon-autostart--ah-daemon-remote-tasks"></a>**Daemon Autostart**: see [server.md](CLI/server.md)
 - <a id="20-direct-agent-launchers-ah-codex-ah-claude-"></a>**Direct Agent Launchers**: see [direct-launchers.md](CLI/direct-launchers.md)
 - <a id="21-code-ah-code"></a>**ah code**: see [code.md](CLI/code.md)
 - <a id="22-review-ah-review"></a>**ah review**: see [review.md](CLI/review.md)

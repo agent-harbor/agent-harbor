@@ -30,6 +30,161 @@ See also: [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolid
 [Project-VM-Recipes.md](../Project-VM-Recipes.md),
 [Auto-Daemonization.md](../Auto-Daemonization.md).
 
+### Package Hooks and Version Activation
+
+Package managers and installers use a daemon activation command to publish a
+newly installed Agent Harbor version for future invocations and, when a daemon
+is already running, to request the hot-upgrade handoff. This command is a
+package-manager-neutral boundary: it understands installed Agent Harbor version
+directories, activation-store metadata, daemon PID/socket discovery, and daemon
+handoff. It does **not** understand how a package manager stages, pins, or
+garbage-collects those installed files.
+
+#### ah server activate-installed-version
+
+```text
+ah server activate-installed-version [OPTIONS]
+```
+
+DESCRIPTION
+
+Activate a complete installed Agent Harbor version and make it current for new
+daemon/session processes. If the current daemon PID file names a live old
+daemon, the command starts the new version's daemon binary with the hot-upgrade
+handoff flags and passes through the advertised sockets from the PID file. The
+current pointer is published after the successor daemon has taken over the PID
+file; if the successor fails before takeover, activation fails and the previous
+current pointer remains in place. If no daemon is running, activation succeeds
+after publishing the current version.
+
+This command is intended for package activation hooks, Home Manager activation
+scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and
+Windows installer/app activation helpers. It is safe to run repeatedly for the
+same installed version.
+
+OPTIONS
+
+- `--installed-version-dir <PATH>`: Complete Agent Harbor version directory to
+  activate. The directory must contain the daemon binary and every file needed
+  by future daemon/session processes.
+- `--activation-store <PATH>`: Mutable Agent Harbor activation store. Defaults
+  from `AH_ACTIVATION_STORE` when set.
+- `--storage-mode <managed|external-immutable>`: How lifecycle is owned.
+  `managed` means the directory is under the activation store and Agent Harbor
+  cleanup may remove it after live references drain. `external-immutable` means
+  a package manager owns the directory and Agent Harbor only records references.
+- `--version-id <ID>`: Stable installed-version identifier. Required for
+  `managed`; optional for `external-immutable` when the directory basename is
+  sufficient for diagnostics.
+- `--runtime-channel <NAME>`: Package channel or installer family such as
+  `nix`, `native-linux`, `portable-linux`, `appimage`, `homebrew`, `macos-app`, or
+  `windows-msi`. Defaults to `package`.
+- `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
+  to `<installed-version-dir>/bin/ah`.
+- `--runtime-pin <PATH>`: Optional package-manager-owned pin that keeps an
+  external immutable version alive while this daemon generation is running. Nix
+  passes an indirect GC root here; other package managers may omit it.
+- `--pid-file <PATH>`: Hidden package/test override for daemon PID discovery.
+- `--control-sock <PATH>`: Hidden package/test override when the PID file cannot
+  provide a control socket.
+
+ARGUMENTS
+
+None.
+
+Examples
+
+```bash
+# Nix/Home Manager: package manager owns the immutable store path and GC root.
+ah server activate-installed-version \
+  --installed-version-dir /nix/store/hash-agent-harbor \
+  --storage-mode external-immutable \
+  --runtime-channel nix \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store" \
+  --runtime-pin "$XDG_STATE_HOME/agent-harbor/nix-gcroots/daemon-hash"
+
+# Native Linux: package hook has already copied the payload into the activation store.
+ah server activate-installed-version \
+  --installed-version-dir /var/lib/agent-harbor/versions/1.2.3 \
+  --storage-mode managed \
+  --version-id 1.2.3 \
+  --runtime-channel native-linux \
+  --activation-store /var/lib/agent-harbor
+
+# Portable Linux tarball: user extracted an immutable side-by-side payload.
+ah server activate-installed-version \
+  --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.3-x86_64-linux" \
+  --storage-mode external-immutable \
+  --runtime-channel portable-linux \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# Linux AppImage: user created an immutable side-by-side AppImage root.
+ah server activate-installed-version \
+  --installed-version-dir "$HOME/.local/share/agent-harbor/versions/agent-harbor-appimage-1.2.3-x86_64-linux" \
+  --storage-mode external-immutable \
+  --runtime-channel appimage \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+```
+
+Package integrations must not call this command before their installed-version
+directory is complete and validated. The command may probe executable bits and
+`ah --version`, but installer-specific checks such as package signatures,
+code-signing identities, Nix GC roots, Homebrew cleanup policy, LaunchDaemon
+installation, or MSI file-lock behavior remain the installer's responsibility.
+
+#### ah server cleanup-installed-version
+
+```text
+ah server cleanup-installed-version [OPTIONS]
+```
+
+DESCRIPTION
+
+Clean up or probe an installed Agent Harbor version through the activation
+store. The command refuses the current managed version and refuses any root with
+live daemon, runner, mount, mapped-shim, voice, or external references. When
+cleanup is blocked, it prints the blocking reference id, kind, PID when known,
+referenced root, and GC root when present.
+
+For `managed` storage, Agent Harbor owns the directory under the activation
+store and may remove it after it is no longer current and no live references
+point at it. For `external-immutable` storage, the package manager owns the
+directory; the command checks live blockers and then reports that the root is
+not managed without deleting package-owned files.
+
+OPTIONS
+
+- `--activation-store <PATH>`: Mutable Agent Harbor activation store. Defaults
+  from `AH_ACTIVATION_STORE` when set.
+- `--storage-mode <managed|external-immutable>`: Lifecycle ownership for the
+  cleanup request.
+- `--version-id <ID>`: Managed installed-version identifier to remove. Required
+  for `managed`.
+- `--installed-version-dir <PATH>`: External immutable installed-version
+  directory to probe. Required for `external-immutable`.
+
+Examples
+
+```bash
+# Remove an old managed native Linux activation-store version after references drain.
+ah server cleanup-installed-version \
+  --storage-mode managed \
+  --version-id 1.2.2 \
+  --activation-store /var/lib/agent-harbor
+
+# Probe a Nix store path before allowing package-manager garbage collection.
+ah server cleanup-installed-version \
+  --storage-mode external-immutable \
+  --installed-version-dir /nix/store/hash-agent-harbor \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# Probe an old portable tarball extraction before user-owned cleanup.
+ah server cleanup-installed-version \
+  --storage-mode external-immutable \
+  --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.2-x86_64-linux" \
+  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+```
+
 #### ah server start
 
 ```text

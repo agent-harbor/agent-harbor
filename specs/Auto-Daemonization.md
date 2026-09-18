@@ -1,6 +1,6 @@
 ---
 title: Auto-Daemonization — Unified Per-User Daemon for the AH CLI
-status: Draft, Needs-Implementation
+status: Implemented, Production
 last_updated: 2026-05-18
 ---
 
@@ -17,7 +17,7 @@ client (CLI, WebUI, GUI tray, ACP client) has been connected for a while.
 The lifecycle (on-demand spawn, idle shutdown, socket discovery, stale-
 socket recovery) reuses the mechanism already implemented for
 `ah acp --daemonize=auto` — see
-[`crates/ah-cli/src/acp.rs:1148–1249`](../../crates/ah-cli/src/acp.rs).
+[`crates/ah-cli/src/acp.rs`](../crates/ah-cli/src/acp.rs).
 Locally launched agent processes continue to run **in the foreground of
 the user's terminal** and inherit its environment, but they **report**
 session events to the local daemon through the existing
@@ -35,14 +35,14 @@ service surfaces:
   per-user SQLite database directly
   ([State-Persistence.md](State-Persistence.md)) and spawns agents inline
   via `LocalTaskManager`
-  ([`crates/ah-core/src/local_task_manager.rs`](../../crates/ah-core/src/local_task_manager.rs)).
+  ([`crates/ah-core/src/local_task_manager.rs`](../crates/ah-core/src/local_task_manager.rs)).
 - **Remote mode** ([Remote-Mode.md](Remote-Mode.md)): the CLI talks to a
   remote `ah serve` over REST via `GenericRestTaskManager`
-  ([`crates/ah-core/src/rest_task_manager.rs`](../../crates/ah-core/src/rest_task_manager.rs)).
+  ([`crates/ah-core/src/rest_task_manager.rs`](../crates/ah-core/src/rest_task_manager.rs)).
 - **`ah webui`** ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)): runs in
   the foreground, writes a PID file, allocates a port, hosts the REST API
   and WebUI assets — but has no idle-shutdown story
-  ([`crates/ah-cli/src/webui.rs`](../../crates/ah-cli/src/webui.rs)).
+  ([`crates/ah-cli/src/webui.rs`](../crates/ah-cli/src/webui.rs)).
 - **`ah acp server`** ([ACP.md](ACP.md)): auto-detaches via
   `setsid()`, listens on a Unix-domain socket, idles out after 24 h,
   forwards JSON-RPC to a downstream agent or remote server.
@@ -87,7 +87,7 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   terminal, inherit its environment, and attach to the user's
   multiplexer pane. They **report** to the daemon via UDS using the
   existing `TaskManagerMessage` framing
-  ([`crates/ah-core/src/task_manager_wire.rs`](../../crates/ah-core/src/task_manager_wire.rs)).
+  ([`crates/ah-core/src/task_manager_wire.rs`](../crates/ah-core/src/task_manager_wire.rs)).
 - **Streaming AHR upstream**: when a remote server is configured, the
   daemon streams recording events to the server as they are produced,
   rather than batching them at session end.
@@ -113,7 +113,7 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   through `GenericRestTaskManager`. Remote-mode behavior is preserved.
 - **Multi-user / shared daemons.** One daemon per OS user. Permissions
   on the UDS remain `0o600` as in
-  [`acp.rs:1161`](../../crates/ah-cli/src/acp.rs).
+  [`acp.rs:1161`](../crates/ah-cli/src/acp.rs).
 - **Installing services from the CLI or the onboarding wizard.** System-scope
   services are the installer's and the OS package's job, and they are already
   handled there ([Packaging.md](Packaging.md)). On-demand spawn remains the
@@ -176,7 +176,7 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 | TaskManager hosting      | CLI/TUI process owns it directly (`tui.rs:2475–2607`)                                                                                    | Daemon owns it; CLI talks to it via thin RPC                               |
 | REST + SSE               | `ah webui` foreground process                                                                                                            | Daemon process                                                             |
 | ACP gateway (UDS bridge) | `ah acp server` daemon (separate process)                                                                                                | Same daemon process                                                        |
-| Recording event sink     | Recorder writes to recorder-owned `events.ahr`; REST server keeps a parallel registry (`crates/ah-rest-server/src/ahr_events.rs:39–142`) | Daemon is the single sink; recorder streams to it via `TaskManagerMessage` |
+| Recording event sink     | Recorder writes to recorder-owned `events.ahr`; REST server keeps a parallel registry (`crates/ah-rest-server/src/ahr_events.rs`) | Daemon is the single sink; recorder streams to it via `TaskManagerMessage` |
 | Tray data aggregation    | Not implemented (today the tray spec assumes a future `/api/v1/metrics/tokens` endpoint)                                                 | Daemon owns the aggregation                                                |
 | Local DB writes          | CLI writes directly                                                                                                                      | Daemon writes; CLI requests are RPCs                                       |
 
@@ -198,9 +198,9 @@ A single PID file replaces today's `webui.pid` for unified discovery:
 
 | Platform | Path                                                        |
 | -------- | ----------------------------------------------------------- |
-| Linux    | `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/daemon.pid` |
-| macOS    | `~/Library/Application Support/agent-harbor/daemon.pid`     |
-| Windows  | `%LOCALAPPDATA%\agent-harbor\daemon.pid`                    |
+| Linux    | `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid` |
+| macOS    | `~/Library/Application Support/agent-harbor/server.pid`     |
+| Windows  | `%LOCALAPPDATA%\agent-harbor\server.pid`                    |
 
 The path is overridden by `AH_HOME` analogous to the local DB
 ([State-Persistence.md](State-Persistence.md) §_DB Locations_).
@@ -228,14 +228,14 @@ Atomic write, stale-detection, and cleanup-on-shutdown follow
 - **Control socket** (`control_sock`): a per-user UDS dedicated to
   CLI-initiated RPC. The CLI's `TaskManager` client connects here.
   Path follows `ah_acp_bridge::default_uds_path()` conventions
-  ([`crates/ah-acp-bridge/src/lib.rs:1041–1066`](../../crates/ah-acp-bridge/src/lib.rs))
+  ([`crates/ah-acp-bridge/src/lib.rs:1041–1066`](../crates/ah-acp-bridge/src/lib.rs))
   but uses filename `daemon.sock`. When `AH_HOME` is set and
   `AH_DAEMON_CONTROL_SOCK` is not set, the default control socket is
   `$AH_HOME/daemon.sock`, matching the AH_HOME-scoped PID file and
   preventing isolated daemons from sharing the normal per-user socket.
 - **Task-manager socket** (`task_manager_sock`): the existing
   recorder-IPC UDS (`task_manager_socket_path()` in
-  [`task_manager_wire.rs:156`](../../crates/ah-core/src/task_manager_wire.rs)).
+  [`task_manager_wire.rs:156`](../crates/ah-core/src/task_manager_wire.rs)).
   Foreground agent processes (recorders) write
   `TaskManagerMessage::SessionEvent`/`PtyData`/… here. AH-managed
   auto-spawn paths that use an AH_HOME-scoped daemon must also set a
@@ -249,7 +249,7 @@ Atomic write, stale-detection, and cleanup-on-shutdown follow
   private namespace as the control socket.
 - **REST + SSE TCP port**: the existing `ah webui` port-discovery
   algorithm (default 3001, sequential probe up to +99) is reused
-  ([`webui.rs:95–174`](../../crates/ah-cli/src/webui.rs)).
+  ([`webui.rs:95–174`](../crates/ah-cli/src/webui.rs)).
 
 > **Why three UDSs and one TCP port?** Each protocol family already has
 > a stable path/port and well-tested clients. Consolidating them into
@@ -277,7 +277,7 @@ Atomic write, stale-detection, and cleanup-on-shutdown follow
 
 This is the same probe→spawn→retry pattern implemented by
 `forward_uds()` in
-[`acp.rs:1015–1130`](../../crates/ah-cli/src/acp.rs); we generalize it
+[`acp.rs:1015–1130`](../crates/ah-cli/src/acp.rs); we generalize it
 into a daemon-discovery helper.
 
 The missing/stale probe and spawn step are serialized with a local advisory
@@ -298,7 +298,7 @@ PID/socket recovery.
 
 The `ah acp` implementation already specifies and tests the spawn
 mechanism that this design adopts wholesale
-([`acp.rs:1199–1249`](../../crates/ah-cli/src/acp.rs)):
+([`acp.rs:1199–1249`](../crates/ah-cli/src/acp.rs)):
 
 ```rust
 unsafe { cmd.pre_exec(|| { libc::setsid(); Ok(()) }); }
@@ -311,7 +311,7 @@ cmd.envs(std::env::vars())     // forward env so PATH / agent
 
 The new spawn path uses the same primitives. Differences:
 
-- Subcommand becomes `ah daemon serve --pid-file <path>
+- Subcommand becomes `ah server start --no-access-point-loop --pid-file <path>
 --control-sock <path> --task-manager-sock <path> --acp-sock <path>
 --rest-host 127.0.0.1 --idle-timeout <secs>` (a single new
   internal subcommand replaces both `ah acp server --daemon-child` and
@@ -328,7 +328,7 @@ The new spawn path uses the same primitives. Differences:
 
 The daemon's main loop is the same accept-vs-idle-timer
 `tokio::select!` already at
-[`acp.rs:1163–1184`](../../crates/ah-cli/src/acp.rs):
+[`acp.rs:1163–1184`](../crates/ah-cli/src/acp.rs):
 
 ```rust
 let idle = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
@@ -354,7 +354,7 @@ loop {
 - An active recording write.
 
 **Default timeout**: 86 400 s (24 h), matching ACP today
-([`acp.rs:184`](../../crates/ah-cli/src/acp.rs)). Configurable via
+([`acp.rs:184`](../crates/ah-cli/src/acp.rs)). Configurable via
 `daemon.idleTimeoutSecs` (Configuration.md key, see
 [Configuration.md](Configuration.md)). The right _policy_ default
 (short timeout, infinite, or split-tier) depends on the daemon's
@@ -380,7 +380,7 @@ On `SIGTERM` / `SIGINT` (or idle-timeout expiry):
    this is belt-and-suspenders) and persists final session status to
    SQLite.
 4. Unlink PID file and all owned UDSs (the existing `SocketCleanup`
-   Drop guard, [`acp.rs:1190–1197`](../../crates/ah-cli/src/acp.rs)).
+   Drop guard, [`acp.rs:1190–1197`](../crates/ah-cli/src/acp.rs)).
 5. Foreground agent processes are **not killed**. They keep running
    attached to the user's terminal; they will reconnect to the next
    daemon spawned for them. (See _Foreground reconnection_ below.)
@@ -394,9 +394,9 @@ daemon what an enrolled executor is to a remote server.
 
 | Concept                                    | Remote (`ah executor enroll`)                                                | Local (under auto-daemonization)                                                                                                          |
 | ------------------------------------------ | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Long-lived coordinator                     | `ah serve` on a remote host                                                  | `ah daemon` on the user's machine                                                                                                         |
+| Long-lived coordinator                     | `ah serve` on a remote host                                                  | `ah server` on the user's machine                                                                                                         |
 | Foreground worker                          | Executor process; runs jobs the server dispatches                            | Foreground agent (`ah claude`, `ah codex`, …) running in the user's terminal                                                              |
-| Coordinator → worker control               | QUIC streams ([Multi-OS Testing](Multi-OS-Testing.md) §_Connectivity Layer_) | `TaskManagerMessage::InjectInput`, `Signal`, … (already in [`task_manager_wire.rs:23–47`](../../crates/ah-core/src/task_manager_wire.rs)) |
+| Coordinator → worker control               | QUIC streams ([Multi-OS Testing](Multi-OS-Testing.md) §_Connectivity Layer_) | `TaskManagerMessage::InjectInput`, `Signal`, … (already in [`task_manager_wire.rs:23–47`](../crates/ah-core/src/task_manager_wire.rs)) |
 | Worker → coordinator events                | Heartbeats + RPC ([Executor-Enrollment.md](Executor-Enrollment.md))          | `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` / `ExitStatus`                                                               |
 | Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                           |
 | Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                                  |
@@ -440,7 +440,7 @@ When the user creates a task from the WebUI, there is no inheriting
 terminal. The daemon spawns the agent itself using the same
 recording infrastructure as `ah agent record`: the recorder
 allocates a PTY pair via `portable_pty::native_pty_system().openpty(...)`
-([`crates/ah-recorder/src/pty.rs:116–126`](../../crates/ah-recorder/src/pty.rs))
+([`crates/ah-recorder/src/pty.rs:116–126`](../crates/ah-recorder/src/pty.rs))
 and runs the agent attached to the slave side. The agent therefore
 has a real TTY, isatty() returns true, line discipline and signal
 delivery work normally — it runs "as if" in a terminal even though
@@ -477,11 +477,11 @@ the daemon:
 
 1. Constructs a `GenericRestTaskManager` pointed at the remote URL
    (using `RestClient::from_url`,
-   [`crates/ah-rest-client`](../../crates/ah-rest-client/)).
+   [`crates/ah-rest-client`](../crates/ah-rest-client/)).
 2. Serves CLI control RPCs by translating to remote REST calls — the
    same way `ah acp server --remote-server <url>` already bridges
    today via `run_rest_bridge_with_client`
-   ([`acp.rs:1303`](../../crates/ah-cli/src/acp.rs)).
+   ([`acp.rs:1303`](../crates/ah-cli/src/acp.rs)).
 3. **Still hosts the local task-manager socket.** Foreground agents
    continue to report locally; the daemon then re-emits their events
    to the remote server. This is critical because:
@@ -495,7 +495,7 @@ the daemon:
 The current branch (`smart-daemonize`) finalized local AHR persistence
 via the recorder's `events.ahr` and the REST server's
 `AhrEventWriterRegistry`
-([`crates/ah-rest-server/src/ahr_events.rs:39–142`](../../crates/ah-rest-server/src/ahr_events.rs)).
+([`crates/ah-rest-server/src/ahr_events.rs`](../crates/ah-rest-server/src/ahr_events.rs)).
 Upstream streaming is the next gap.
 
 **Required REST contract additions** (to be specified in
@@ -1046,8 +1046,8 @@ Required updates (out of scope here, listed for traceability):
   reference Auto-Daemonization for the daemon lifecycle.
 - **[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_WebUI Process
   Management_** — `ah webui` becomes an alias / thin wrapper that
-  delegates to `ah daemon serve`; the PID-file path moves to
-  `daemon.pid` (with a deprecation period accepting `webui.pid` as
+  delegates to `ah server start --no-access-point-loop`; the PID-file path moves to
+  `server.pid` (with a deprecation period accepting `webui.pid` as
   fallback for older GUI builds).
 - **[REST-Service/API.md](REST-Service/API.md)** — add the AHR
   streaming endpoints described above and the
@@ -1061,12 +1061,12 @@ Required updates (out of scope here, listed for traceability):
   the spawned process is the unified daemon. The CLI flags
   (`--daemonize`, `--idle-timeout`, `--remote-server`,
   `--endpoint`) keep their current meaning. Test fixture
-  `AH_ACP_TEST_INPROC_DAEMON` ([`acp.rs:1205`](../../crates/ah-cli/src/acp.rs))
+  `AH_ACP_TEST_INPROC_DAEMON` ([`acp.rs:1205`](../crates/ah-cli/src/acp.rs))
   is generalized to `AH_DAEMON_INPROC` so the same in-process
   test pattern applies to all daemon-bearing tests.
 - **`ah webui`** continues to work for users / GUIs that depend on
   the `webui.pid` location. The new daemon writes both
-  `daemon.pid` and (during the deprecation window) a compatible
+  `server.pid` and (during the deprecation window) a compatible
   `webui.pid` shim with the same JSON shape.
 - **CLI behavior change**: commands that previously made direct
   SQLite writes now route through the daemon. For most users this
@@ -1142,13 +1142,13 @@ inherits. The new spec inherits and extends those tests:
 - **Cross-platform**: Linux is the reference; macOS uses the same
   paths; Windows is documented as "named-pipe equivalent + manual
   daemon start" until the `setsid()` equivalent lands (matching
-  today's ACP coverage, [`acp.rs:1071–1079`](../../crates/ah-cli/src/acp.rs)).
+  today's ACP coverage, [`acp.rs:1071–1079`](../crates/ah-cli/src/acp.rs)).
 
 ## Open questions
 
 1. **Two PID files during deprecation.** Should the daemon write
-   both `daemon.pid` and `webui.pid` (compatible-shape) or only
-   `daemon.pid` while the GUI Electron code is updated? Lean
+   both `server.pid` and `webui.pid` (compatible-shape) or only
+   `server.pid` while the GUI Electron code is updated? Lean
    toward the dual-write because the GUI's existing PID-file logic
    ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Process Discovery
    and Spawning_) is content with finding _any_ live process at
@@ -1185,18 +1185,18 @@ inherits. The new spec inherits and extends those tests:
 ## References
 
 - Existing implementation: ACP daemon
-  [`crates/ah-cli/src/acp.rs:1148–1249`](../../crates/ah-cli/src/acp.rs)
+  [`crates/ah-cli/src/acp.rs`](../crates/ah-cli/src/acp.rs)
   (spawn, idle loop, socket cleanup).
 - Existing implementation: webui PID file + port discovery
-  [`crates/ah-cli/src/webui.rs:95–238`](../../crates/ah-cli/src/webui.rs).
+  [`crates/ah-cli/src/webui.rs`](../crates/ah-cli/src/webui.rs).
 - Existing implementation: TaskManagerMessage wire format
-  [`crates/ah-core/src/task_manager_wire.rs:18–168`](../../crates/ah-core/src/task_manager_wire.rs).
+  [`crates/ah-core/src/task_manager_wire.rs`](../crates/ah-core/src/task_manager_wire.rs).
 - TaskManager trait
-  [`crates/ah-core/src/task_manager.rs:1325–1423`](../../crates/ah-core/src/task_manager.rs).
+  [`crates/ah-core/src/task_manager.rs`](../crates/ah-core/src/task_manager.rs).
 - Local vs remote construction sites in TUI
-  [`crates/ah-cli/src/tui.rs:2474–2607`](../../crates/ah-cli/src/tui.rs).
+  [`crates/ah-cli/src/tui.rs`](../crates/ah-cli/src/tui.rs).
 - AHR event recording
-  [`crates/ah-rest-server/src/ahr_events.rs:39–142`](../../crates/ah-rest-server/src/ahr_events.rs)
+  [`crates/ah-rest-server/src/ahr_events.rs`](../crates/ah-rest-server/src/ahr_events.rs)
   and the format spec [ah-agent-record.md](ah-agent-record.md).
 - Executor / coordinator analogue:
   [Executor-Enrollment.md](Executor-Enrollment.md),
@@ -1209,9 +1209,9 @@ inherits. The new spec inherits and extends those tests:
 
 ## Implementation
 
-- [`crates/ah-daemon`](../crates/ah-daemon): Core daemon process, PID file lifecycle, control socket, and idle shutdown
-- [`crates/ah-daemon/src/spawn.rs`](../crates/ah-daemon/src/spawn.rs): Daemon spawn implementation, detachment, and readiness signaling
-- [`crates/ah-daemon/src/client.rs`](../crates/ah-daemon/src/client.rs): Client discovery routines, socket probing, and auto-spawn triggers
+- [`crates/ah-server`](../crates/ah-server): Core daemon process, PID file lifecycle, control socket, and idle shutdown
+- [`crates/ah-server/src/spawn.rs`](../crates/ah-server/src/spawn.rs): Daemon spawn implementation, detachment, and readiness signaling
+- [`crates/ah-server/src/client.rs`](../crates/ah-server/src/client.rs): Client discovery routines, socket probing, and auto-spawn triggers
 - [`crates/ah-rest-server`](../crates/ah-rest-server): Per-user REST/SSE daemon server implementation
 - [`crates/ah-local-db`](../crates/ah-local-db): Persistent SQLite storage for daemon state and session records
 
@@ -1219,6 +1219,6 @@ inherits. The new spec inherits and extends those tests:
 
 - [`crates/ah-cli/tests/daemon_lifecycle.rs`](../crates/ah-cli/tests/daemon_lifecycle.rs): Full daemon spawn, PID file management, and shutdown cycle
 - [`crates/ah-cli/tests/daemon_discovery.rs`](../crates/ah-cli/tests/daemon_discovery.rs): Automatic daemon spawning upon stale or missing socket discovery
-- [`crates/ah-daemon/tests/readiness_handshake.rs`](../crates/ah-daemon/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
+- [`crates/ah-server/tests/readiness_handshake.rs`](../crates/ah-server/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
 - [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
 
