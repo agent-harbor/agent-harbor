@@ -332,6 +332,13 @@ def validate_justfile(text: str) -> None:
         "Just gate wiring",
     )
     require_count(text, "test-ah-migrate-reproducibility:", 1, "Just gate wiring")
+    require_count(
+        text,
+        'test-ah-migrate-reproducibility-contract:\n'
+        '    @bash "{{root-dir}}/tests/ah-migrate-reproducibility-contract-test"\n',
+        1,
+        "standalone Just contract wiring",
+    )
 
 
 def git_output(*args: str) -> str:
@@ -614,6 +621,43 @@ def expect_rejected(
     except ContractError:
         return
     raise ContractError(f"mutation {name!r} was incorrectly accepted")
+
+
+def validate_platform_gitlink_only_advance_regression() -> None:
+    """Reject the actual 2daa2e4b1 drift: new Git checkout, old complete lock.
+
+    Keep this previous immutable identity explicit. Deriving the expected
+    identity from the lock under test would make an equally stale lock and
+    oracle agree, defeating the release-source review boundary.
+    """
+
+    previous_lock = json.loads(FLAKE_LOCK.read_text(encoding="utf-8"))
+    previous_lock["nodes"]["platform"]["locked"] = {
+        "lastModified": 1789531230,
+        "narHash": "sha256-9BQtmnG1PZOUPq+VQ0yZdIoiWEZUHwqppHUsHE+O1LM=",
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "rev": "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8",
+        "type": "github",
+    }
+    try:
+        validate_release_source_identity(
+            json.dumps(previous_lock),
+            FLAKE_NIX.read_text(encoding="utf-8"),
+            LEGACY_BRIDGE_NIX.read_text(encoding="utf-8"),
+            OT8_MILESTONE.read_text(encoding="utf-8"),
+            gitlink_rev=PLATFORM_REV,
+            checkout_rev=PLATFORM_REV,
+            checkout_status="",
+        )
+    except ContractError as error:
+        require(
+            str(error)
+            == "source identity: platform flake lock is not the reviewed immutable input",
+            f"gitlink-only advance failed for an incidental reason: {error}",
+        )
+    else:
+        raise ContractError("gitlink-only platform advance accepted the previous lock")
 
 
 def validate_source_identity_mutations() -> int:
@@ -930,7 +974,16 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
             "",
         ),
     )
-    return len(script_mutations) + len(workflow_mutations) + 1
+    expect_rejected(
+        "bypass-standalone-contract-suite",
+        validate_justfile,
+        replace_once(
+            justfile,
+            '    @bash "{{root-dir}}/tests/ah-migrate-reproducibility-contract-test"\n',
+            "    true\n",
+        ),
+    )
+    return len(script_mutations) + len(workflow_mutations) + 2
 
 
 def main() -> None:
@@ -941,10 +994,14 @@ def main() -> None:
     validate_workflow(workflow)
     validate_justfile(justfile)
     validate_source_identity()
+    validate_platform_gitlink_only_advance_regression()
     validate_shallow_checkout()
     mutation_count = validate_source_identity_mutations()
     mutation_count += validate_mutations(script, workflow, justfile)
-    print(f"validated production sources and rejected {mutation_count} hostile mutations")
+    print(
+        f"validated production sources and gitlink-only advance regression; "
+        f"rejected {mutation_count} hostile mutations"
+    )
 
 
 if __name__ == "__main__":

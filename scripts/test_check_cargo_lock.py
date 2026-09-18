@@ -8,8 +8,8 @@ The fixture cases run a real Cargo against a target-specific dependency graph
 that has the same shape as the workspace's pinned ``detours-rs`` dependency.
 They exercise both directions of the historical lock ping-pong: an edge left in
 the lock after its manifest declaration is removed, and a declaration added
-without regenerating the lock. The repository case checks the real lock under
-every supported target family.
+without regenerating the lock. The repository case checks both required real
+workspace locks under every supported target family.
 """
 
 from __future__ import annotations
@@ -69,6 +69,9 @@ EXPECTED_PORTABILITY_TARGETS = (
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 )
+# Independent acceptance set: deriving this from the gate would let removal
+# of platform coverage make both the implementation and its regression green.
+EXPECTED_REQUIRED_WORKSPACES = ("Cargo.toml", "platform/Cargo.toml")
 # One configuration, every platform. Windows used to run a reduced hook file
 # of its own; the Reprobuild dev environment provisions the same tools on all
 # three, so there is no second file to keep in step. The loops below still
@@ -707,25 +710,66 @@ class ThisRepositoryTests(LoggedCargoTestCase):
         )
 
     def test_the_workspace_lock_satisfies_every_supported_target(self) -> None:
-        manifest = ROOT / "Cargo.toml"
-        lock = ROOT / "Cargo.lock"
-        before = lock.read_bytes()
-        checks = check_cargo_lock.check_portable(manifest, cargo=CARGO)
-        for target, result in checks:
-            self.record(target or "complete graph", result)
-            self.assertEqual(
-                result.returncode,
-                0,
-                self.detail(
-                    f"Cargo.lock does not satisfy --locked for "
-                    f"{target or 'the complete graph'}"
-                ),
-            )
+        """Root metadata cannot prove an external path dependency's platform lock.
+
+        Exercise real Cargo for each independent workspace, and verify the
+        returned workspace identity so accidentally querying root twice cannot
+        stand in for platform coverage. Even a rejected lock must stay unchanged.
+        """
+
         self.assertEqual(
-            lock.read_bytes(),
-            before,
-            self.detail("the read-only lock gate modified Cargo.lock"),
+            check_cargo_lock.DEFAULT_WORKSPACES,
+            EXPECTED_REQUIRED_WORKSPACES,
+            self.detail("required workspace coverage drifted"),
         )
+        manifests = [ROOT / relative for relative in EXPECTED_REQUIRED_WORKSPACES]
+        for manifest in manifests:
+            self.assertTrue(
+                manifest.is_file(),
+                self.detail(f"required workspace is missing: {manifest}"),
+            )
+            self.assertTrue(
+                manifest.with_name("Cargo.lock").is_file(),
+                self.detail(f"required workspace lock is missing: {manifest}"),
+            )
+        before = {
+            manifest.with_name("Cargo.lock"): manifest.with_name("Cargo.lock").read_bytes()
+            for manifest in manifests
+        }
+        try:
+            for manifest in manifests:
+                workspace = manifest.relative_to(ROOT).as_posix()
+                checks = check_cargo_lock.check_portable(manifest, cargo=CARGO)
+                for target, result in checks:
+                    label = f"{workspace}: {target or 'complete graph'}"
+                    self.record(label, result)
+                    self.assertEqual(
+                        result.returncode,
+                        0,
+                        self.detail(f"{label} does not satisfy --locked"),
+                    )
+                    metadata = json.loads(result.stdout)
+                    self.assertEqual(
+                        Path(metadata["workspace_root"]).resolve(),
+                        manifest.parent.resolve(),
+                        self.detail(f"{label} checked the wrong workspace"),
+                    )
+                    self.assertTrue(
+                        metadata["workspace_members"],
+                        self.detail(f"{label} resolved an empty workspace"),
+                    )
+                self.assertEqual(
+                    tuple(target for target, _ in checks),
+                    (None, *EXPECTED_PORTABILITY_TARGETS),
+                    self.detail(f"{workspace} did not check every required graph"),
+                )
+        finally:
+            for lock, original_bytes in before.items():
+                self.assertEqual(
+                    lock.read_bytes(),
+                    original_bytes,
+                    self.detail(f"the read-only lock gate modified {lock}"),
+                )
 
 
 class GitEnvironmentIsolationTests(unittest.TestCase):
