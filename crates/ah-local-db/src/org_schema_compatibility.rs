@@ -330,6 +330,25 @@ fn authenticate_pre_rename_metadata(
     Ok(())
 }
 
+/// Versions that entered the migration set numbered BELOW migrations that had
+/// already been released, so a released history may legitimately have skipped
+/// them and still be authentic rather than tampered with.
+///
+/// `20260903000001_add_session_supervision_ledger` is the only one so far: it
+/// reached the tree on 2026-09-18 (commit 2680732463) numbered below
+/// `20260914000001_rename_session_agentharborfs_branch`, which had reached it on
+/// 2026-09-14 (commit 942626f6c6). Every deployment that migrated between those
+/// two dates therefore holds a history with a hole at exactly this version — a
+/// hole the *next* upgrade fills, because SQLx applies a pending lower version.
+/// Rejecting that shape would make those deployments permanently unopenable for
+/// a reason that is entirely our own numbering mistake.
+///
+/// Nothing weakens here: every applied record is still matched against the
+/// immutable manifest by version, description, success and checksum, and a
+/// history containing a version this binary does not know is still refused. The
+/// only tolerance added is a *missing* entry at a version on this list.
+const BACK_DATED_MIGRATION_VERSIONS: &[i64] = &[20260903000001];
+
 fn authenticate_known_metadata(
     migrator: &Migrator,
     applied: &HashMap<i64, AppliedMigration>,
@@ -345,8 +364,15 @@ fn authenticate_known_metadata(
             expected.len()
         )));
     }
-    for (position, migration) in expected.iter().take(applied.len()).enumerate() {
+    let mut unmatched = applied.len();
+    for (position, migration) in expected.iter().enumerate() {
+        if unmatched == 0 {
+            break;
+        }
         let Some(record) = applied.get(&migration.version) else {
+            if BACK_DATED_MIGRATION_VERSIONS.contains(&migration.version) {
+                continue;
+            }
             return Err(migration_error(format!(
                 "migration history is not an exact prefix at position {position} (expected version {})",
                 migration.version
@@ -361,6 +387,12 @@ fn authenticate_known_metadata(
                 migration.version
             )));
         }
+        unmatched -= 1;
+    }
+    if unmatched != 0 {
+        return Err(migration_error(format!(
+            "migration history has {unmatched} record(s) this binary does not know"
+        )));
     }
     Ok(())
 }

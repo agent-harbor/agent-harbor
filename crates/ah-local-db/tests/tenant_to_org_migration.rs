@@ -29,6 +29,14 @@ const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const RENAME_VERSION: i64 = 20260721000001;
 const PRE_AGENTHARBORFS_RENAME_MAX_VERSION: i64 = 20260909000001;
 const AGENTHARBORFS_RENAME_VERSION: i64 = 20260914000001;
+/// `20260903000001_add_session_supervision_ledger` reached the tree on
+/// 2026-09-18 (commit 2680732463) numbered BELOW the 2026-09-14 branch-column
+/// rename, so it is a back-dated version: released histories exist both with and
+/// without it, and the ones without it applied the rename first.
+const SUPERVISION_LEDGER_VERSION: i64 = 20260903000001;
+/// The relocated legacy backfill. It must sort strictly above the rename so the
+/// branch column it reads is unambiguously `agentharborfs_branch_id`.
+const LEGACY_SESSION_BACKFILL_VERSION: i64 = 20260919000001;
 const POSTGRES_START_ATTEMPTS: usize = 8;
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
 const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
@@ -38,6 +46,18 @@ const RELEASED_INITIAL_SQLITE_SHA384: &str = "14f9c7b560dec7c3efea53ea623eff2f52
 const RELEASED_POSTGRES_M2_SHA384: &str = "0649a8fa7ba857ad55077aece11f48c5faa6cc4143ea651d8a6b5d3f5a4ca87c313bcfd2141e4584ef2e6bfa6fe75dad";
 const RELEASED_MIGRATION_MANIFEST_SHA384: &str = "14ae1edd24c239671e7cd62164e23996273b0f249a66c767f74f641e3ee415ef5066d51a2d69596b27094a37ff521d90";
 const PRE_AGENTHARBORFS_REBRAND_MIGRATION_MANIFEST_SHA384: &str = "d43fbf31a521cf93524b4b91d359443cb23bf6e3c3ee3c93085e9a436e27cdd0aeb64a9b9bf71174804c965ae405d5c1";
+/// The exact bytes `20260903000001_add_session_supervision_ledger` shipped with
+/// in commit 2680732463, before its legacy backfill moved to
+/// `20260919000001_backfill_legacy_session_obligations`. Databases that applied
+/// the original still carry these bytes' SHA-384 in `_sqlx_migrations`, so the
+/// fixture is what a test needs to rebuild that history, and its checksum is the
+/// value `SESSION_SUPERVISION_LEDGER_REWRITE` must repair from.
+const RELEASED_SUPERVISION_LEDGER_SQLITE: &str =
+    include_str!("fixtures/20260903000001_add_session_supervision_ledger.released-sqlite.up.sql");
+const RELEASED_SUPERVISION_LEDGER_POSTGRES: &str =
+    include_str!("fixtures/20260903000001_add_session_supervision_ledger.released-postgres.up.sql");
+const RELEASED_SUPERVISION_LEDGER_SQLITE_SHA384: &str = "84680d2fc66d358ed7fbd99eda6acdcfa95ad559fd8356565e6d78c111e264d8e59837017043deee7b1022222f73486d";
+const RELEASED_SUPERVISION_LEDGER_POSTGRES_SHA384: &str = "ee945a63ebcf0e02260fd2de20ceb0cb1d671a7ac59225d33cad64356f2260bcaee910185c6e377b3a77f30919ff2ded";
 const E7D_SQLITE_CHECKSUM_MANIFEST: &str =
     include_str!("../migration-compatibility/e7d62955a-sqlite.sha384");
 const E7D_POSTGRES_CHECKSUM_MANIFEST: &str =
@@ -215,17 +235,23 @@ impl Drop for TestLog {
     }
 }
 
-fn migrator_through(source: &Migrator, version: i64) -> Migrator {
+/// Build a migrator from an arbitrary subset of `source`.
+///
+/// A back-dated migration file leaves a *gap* in released histories rather than
+/// a prefix: the version is low, but installations that upgraded before the file
+/// existed skipped it and applied everything above it. Reproducing that state
+/// needs a predicate, not a ceiling.
+fn migrator_selecting(source: &Migrator, keep: impl Fn(i64) -> bool) -> Migrator {
     Migrator {
         migrations: Cow::Owned(
-            source
-                .iter()
-                .filter(|migration| migration.version <= version)
-                .cloned()
-                .collect(),
+            source.iter().filter(|migration| keep(migration.version)).cloned().collect(),
         ),
         ..Migrator::DEFAULT
     }
+}
+
+fn migrator_through(source: &Migrator, version: i64) -> Migrator {
+    migrator_selecting(source, |candidate| candidate <= version)
 }
 
 async fn reset_to_released_postgres_schema(pool: &sqlx::PgPool) {
@@ -3586,4 +3612,682 @@ async fn postgres_schema_only_agentharborfs_branch_supports_old_and_current_sess
     assert!(branches.contains(&("current-session", Some("current-updated"))));
     assert!(branches.contains(&("store-written-session", Some("store-updated-branch"))));
     log.record("old/current task-session branch roundtrip, current SessionStore writes, hostile drift rejection, old restart, and full-current contraction passed");
+}
+
+/// Apply one migration's SQL and record it exactly as SQLx would.
+///
+/// SQLx refuses to run a migrator that does not contain every already-applied
+/// version (`MigrateError::VersionMissing`), so a history that has to be built
+/// around a *changed* migration file cannot be produced with `Migrator::run` —
+/// the file's released bytes and its released checksum have to be recorded here
+/// instead.
+async fn apply_and_record_sqlite_migration(
+    pool: &sqlx::SqlitePool,
+    version: i64,
+    description: &str,
+    sql: &str,
+    checksum: Vec<u8>,
+) {
+    let mut connection = pool
+        .acquire()
+        .await
+        .unwrap_or_else(|error| panic!("acquire SQLite connection for {version}: {error}"));
+    connection
+        .execute(sql)
+        .await
+        .unwrap_or_else(|error| panic!("apply released SQLite migration {version}: {error}"));
+    drop(connection);
+    let recorded = sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (?, ?, 1, ?, 0)",
+    )
+    .bind(version)
+    .bind(description)
+    .bind(checksum)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|error| panic!("record released SQLite migration {version}: {error}"));
+    assert_eq!(recorded.rows_affected(), 1);
+}
+
+/// PostgreSQL counterpart of [`apply_and_record_sqlite_migration`].
+async fn apply_and_record_postgres_migration(
+    pool: &sqlx::PgPool,
+    version: i64,
+    description: &str,
+    sql: &str,
+    checksum: Vec<u8>,
+) {
+    let mut connection = pool
+        .acquire()
+        .await
+        .unwrap_or_else(|error| panic!("acquire PostgreSQL connection for {version}: {error}"));
+    connection
+        .execute(sql)
+        .await
+        .unwrap_or_else(|error| panic!("apply released PostgreSQL migration {version}: {error}"));
+    drop(connection);
+    let recorded = sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES ($1, $2, TRUE, $3, 0)",
+    )
+    .bind(version)
+    .bind(description)
+    .bind(checksum)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|error| panic!("record released PostgreSQL migration {version}: {error}"));
+    assert_eq!(recorded.rows_affected(), 1);
+}
+
+/// Assert `version` is recorded successful and carries the checksum of the
+/// migration file currently in the tree.
+async fn assert_applied_with_current_checksum(
+    pool: &AnyPool,
+    migrator: &Migrator,
+    version: i64,
+    postgres: bool,
+) {
+    let query = if postgres {
+        "SELECT description, CAST(CASE WHEN success THEN 1 ELSE 0 END AS BIGINT), checksum \
+         FROM _sqlx_migrations WHERE version = $1"
+    } else {
+        "SELECT description, CAST(success AS INTEGER), checksum \
+         FROM _sqlx_migrations WHERE version = ?"
+    };
+    let (description, success, checksum): (String, i64, Vec<u8>) = sqlx::query_as(query)
+        .bind(version)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|error| panic!("read migration metadata for {version}: {error}"));
+    let current = current_up_migration(migrator, version);
+    assert_eq!(description, current.description);
+    assert_eq!(success, 1, "migration {version} is not recorded successful");
+    assert_eq!(
+        checksum.as_slice(),
+        current.checksum.as_ref(),
+        "migration {version} does not carry the current file checksum"
+    );
+}
+
+/// The conservative legacy projection for one session:
+/// `(obligation_id, management_mode, desired_progress, branch_id, row_count)`.
+async fn legacy_projection(
+    pool: &AnyPool,
+    session_id: &str,
+    postgres: bool,
+) -> (String, String, String, Option<String>, i64) {
+    let (count_query, row_query) = if postgres {
+        (
+            "SELECT COUNT(*) FROM session_obligations WHERE session_id = $1",
+            "SELECT obligation_id, management_mode, desired_progress, branch_id \
+             FROM session_obligations WHERE session_id = $1",
+        )
+    } else {
+        (
+            "SELECT COUNT(*) FROM session_obligations WHERE session_id = ?",
+            "SELECT obligation_id, management_mode, desired_progress, branch_id \
+             FROM session_obligations WHERE session_id = ?",
+        )
+    };
+    let count: i64 = sqlx::query_scalar(count_query)
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|error| panic!("count obligations for {session_id}: {error}"));
+    let (obligation_id, management_mode, desired_progress, branch_id): (
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(row_query)
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|error| panic!("read obligation for {session_id}: {error}"));
+    (
+        obligation_id,
+        management_mode,
+        desired_progress,
+        branch_id,
+        count,
+    )
+}
+
+/// The released supervision-ledger bytes must stay pinned, and they must differ
+/// from the file now in the tree — otherwise the checksum rewrite that keeps
+/// in-order databases openable would be silently unnecessary or, worse, wrong.
+#[test]
+fn released_supervision_ledger_fixtures_pin_the_rewritten_checksums() {
+    let mut log = TestLog::new("released-supervision-ledger-fixture-checksums");
+    for (label, fixture, expected, migrator) in [
+        (
+            "sqlite",
+            RELEASED_SUPERVISION_LEDGER_SQLITE,
+            RELEASED_SUPERVISION_LEDGER_SQLITE_SHA384,
+            &SQLITE_MIGRATOR,
+        ),
+        (
+            "postgres",
+            RELEASED_SUPERVISION_LEDGER_POSTGRES,
+            RELEASED_SUPERVISION_LEDGER_POSTGRES_SHA384,
+            &POSTGRES_MIGRATOR,
+        ),
+    ] {
+        let actual = checksum_hex(&Sha384::digest(fixture.as_bytes()));
+        log.record(format!("{actual}  released-{label}"));
+        assert_eq!(
+            actual, expected,
+            "the released {label} supervision-ledger fixture changed; it records history"
+        );
+        let current = checksum_hex(
+            current_up_migration(migrator, SUPERVISION_LEDGER_VERSION).checksum.as_ref(),
+        );
+        log.record(format!("{current}  current-{label}"));
+        assert_ne!(
+            actual, current,
+            "the {label} supervision ledger no longer differs from its released bytes; \
+             remove SESSION_SUPERVISION_LEDGER_REWRITE instead of keeping a no-op repair"
+        );
+        assert!(
+            fixture.contains("agentfs_branch_id"),
+            "the released {label} fixture must retain the pre-rebrand column it read"
+        );
+    }
+    log.record("released supervision-ledger fixtures matched their pinned checksums");
+}
+
+/// Population (A): the history produced by every installation that upgraded
+/// between 2026-09-14 and 2026-09-18. `20260914000001` renamed
+/// `sessions.agentfs_branch_id`, and the back-dated `20260903000001` did not
+/// exist yet, so it is still pending against a renamed schema. Before the fix
+/// `Database::open` failed with `no such column: agentfs_branch_id`, which made
+/// the local state database unopenable.
+#[tokio::test]
+async fn test_backdated_supervision_ledger_upgrades_renamed_sqlite_database() {
+    let mut log = TestLog::new("backdated-supervision-ledger-renamed-sqlite");
+    let temp = tempfile::tempdir().expect("create back-dated SQLite tempdir");
+    let path = temp.path().join("renamed-without-ledger.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .expect("parse back-dated SQLite URL")
+                .create_if_missing(true),
+        )
+        .await
+        .expect("open back-dated SQLite fixture");
+    migrator_selecting(&SQLITE_MIGRATOR, |version| {
+        version <= AGENTHARBORFS_RENAME_VERSION && version != SUPERVISION_LEDGER_VERSION
+    })
+    .run(&pool)
+    .await
+    .expect("apply the real released history that skipped the back-dated version");
+
+    let branch_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('sessions') WHERE name LIKE '%branch_id'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect back-dated SQLite session branch columns");
+    assert_eq!(
+        branch_columns,
+        vec!["agentharborfs_branch_id".to_string()],
+        "population (A) must already have the renamed branch column"
+    );
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?")
+            .bind(SUPERVISION_LEDGER_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("inspect back-dated SQLite ledger metadata");
+    assert_eq!(
+        pending, 0,
+        "population (A) must not have applied the back-dated version"
+    );
+    let highest: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("inspect back-dated SQLite migration ceiling");
+    assert_eq!(
+        highest, AGENTHARBORFS_RENAME_VERSION,
+        "population (A) must sit exactly at the rename"
+    );
+
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)")
+        .bind(ORG_A)
+        .bind("Back-dated SQLite")
+        .bind("back-dated-sqlite")
+        .execute(&pool)
+        .await
+        .expect("seed back-dated SQLite org");
+    for (id, status, ended_at) in [
+        ("sqlite-running-session", "running", None),
+        (
+            "sqlite-completed-session",
+            "completed",
+            Some("2026-09-16T01:00:00Z"),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (id, org_id, status, started_at, ended_at, \
+             agentharborfs_branch_id) VALUES (?, ?, ?, '2026-09-16T00:00:00Z', ?, ?)",
+        )
+        .bind(id)
+        .bind(ORG_A)
+        .bind(status)
+        .bind(ended_at)
+        .bind(format!("branch-{id}"))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|error| panic!("seed back-dated SQLite session {id}: {error}"));
+    }
+    pool.close().await;
+    log.record("built the released SQLite history that renamed the branch column and skipped 20260903000001");
+
+    let upgraded = Database::open(&url, &PoolConfig::default())
+        .await
+        .expect("the back-dated supervision ledger must apply against a renamed SQLite schema");
+    assert_current_agentharborfs_sqlite_schema(upgraded.pool()).await;
+    assert_applied_with_current_checksum(
+        upgraded.pool(),
+        &SQLITE_MIGRATOR,
+        SUPERVISION_LEDGER_VERSION,
+        false,
+    )
+    .await;
+    assert_applied_with_current_checksum(
+        upgraded.pool(),
+        &SQLITE_MIGRATOR,
+        LEGACY_SESSION_BACKFILL_VERSION,
+        false,
+    )
+    .await;
+
+    let running = legacy_projection(upgraded.pool(), "sqlite-running-session", false).await;
+    assert_eq!(
+        running,
+        (
+            "legacy:sqlite-running-session".to_string(),
+            "legacy_unmanaged".to_string(),
+            "suspended".to_string(),
+            Some("branch-sqlite-running-session".to_string()),
+            1,
+        )
+    );
+    let completed = legacy_projection(upgraded.pool(), "sqlite-completed-session", false).await;
+    assert_eq!(
+        completed,
+        (
+            "legacy:sqlite-completed-session".to_string(),
+            "legacy_terminal".to_string(),
+            "terminal".to_string(),
+            Some("branch-sqlite-completed-session".to_string()),
+            1,
+        )
+    );
+    log.record("the relocated backfill classified both legacy SQLite sessions and preserved their branch identities");
+
+    let reopened = Database::open(&url, &PoolConfig::default())
+        .await
+        .expect("reopening the repaired SQLite database must stay idempotent");
+    let projections: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_obligations WHERE launch_surface_id = 'legacy_session_projection'",
+    )
+    .fetch_one(reopened.pool())
+    .await
+    .expect("count SQLite legacy projections after reopen");
+    assert_eq!(projections, 2, "reopening must not duplicate projections");
+    log.record("reopen was idempotent");
+}
+
+/// Population (B): a database created fresh from 2026-09-18 onward. It applied
+/// the back-dated version *in* version order, so the released backfill ran
+/// successfully against the pre-rename column and its released SHA-384 is
+/// recorded. Relocating the backfill changed the file, so this history must keep
+/// opening through the checksum rewrite rather than failing validation.
+#[tokio::test]
+async fn test_backdated_supervision_ledger_keeps_in_order_sqlite_databases_compatible() {
+    let mut log = TestLog::new("backdated-supervision-ledger-in-order-sqlite");
+    let temp = tempfile::tempdir().expect("create in-order SQLite tempdir");
+    let path = temp.path().join("in-order-ledger.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .expect("parse in-order SQLite URL")
+                .create_if_missing(true),
+        )
+        .await
+        .expect("open in-order SQLite fixture");
+    migrator_selecting(&SQLITE_MIGRATOR, |version| {
+        version < SUPERVISION_LEDGER_VERSION
+    })
+    .run(&pool)
+    .await
+    .expect("apply the released history below the back-dated version");
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)")
+        .bind(ORG_A)
+        .bind("In-order SQLite")
+        .bind("in-order-sqlite")
+        .execute(&pool)
+        .await
+        .expect("seed in-order SQLite org");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentfs_branch_id) \
+         VALUES (?, ?, 'running', '2026-09-18T00:00:00Z', ?)",
+    )
+    .bind("sqlite-preledger-session")
+    .bind(ORG_A)
+    .bind("preledger-branch")
+    .execute(&pool)
+    .await
+    .expect("seed a session the released backfill must classify");
+
+    apply_and_record_sqlite_migration(
+        &pool,
+        SUPERVISION_LEDGER_VERSION,
+        &current_up_migration(&SQLITE_MIGRATOR, SUPERVISION_LEDGER_VERSION).description,
+        RELEASED_SUPERVISION_LEDGER_SQLITE,
+        decode_checksum_hex(RELEASED_SUPERVISION_LEDGER_SQLITE_SHA384),
+    )
+    .await;
+    for version in [
+        PRE_AGENTHARBORFS_RENAME_MAX_VERSION,
+        AGENTHARBORFS_RENAME_VERSION,
+    ] {
+        let migration = current_up_migration(&SQLITE_MIGRATOR, version);
+        apply_and_record_sqlite_migration(
+            &pool,
+            version,
+            &migration.description,
+            &migration.sql,
+            migration.checksum.to_vec(),
+        )
+        .await;
+    }
+
+    let already_classified: (String, Option<String>) = sqlx::query_as(
+        "SELECT obligation_id, branch_id FROM session_obligations WHERE session_id = ?",
+    )
+    .bind("sqlite-preledger-session")
+    .fetch_one(&pool)
+    .await
+    .expect("the released SQLite backfill must have classified the pre-ledger session");
+    assert_eq!(
+        already_classified,
+        (
+            "legacy:sqlite-preledger-session".to_string(),
+            Some("preledger-branch".to_string()),
+        )
+    );
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentharborfs_branch_id) \
+         VALUES (?, ?, 'running', '2026-09-18T12:00:00Z', ?)",
+    )
+    .bind("sqlite-postledger-session")
+    .bind(ORG_A)
+    .bind("postledger-branch")
+    .execute(&pool)
+    .await
+    .expect("seed a session only the relocated backfill can classify");
+    pool.close().await;
+    log.record("built the in-order SQLite history that recorded the released ledger checksum");
+
+    let upgraded = Database::open(&url, &PoolConfig::default())
+        .await
+        .expect("an in-order SQLite database must keep opening after the ledger file changed");
+    assert_current_agentharborfs_sqlite_schema(upgraded.pool()).await;
+    assert_applied_with_current_checksum(
+        upgraded.pool(),
+        &SQLITE_MIGRATOR,
+        SUPERVISION_LEDGER_VERSION,
+        false,
+    )
+    .await;
+    assert_applied_with_current_checksum(
+        upgraded.pool(),
+        &SQLITE_MIGRATOR,
+        LEGACY_SESSION_BACKFILL_VERSION,
+        false,
+    )
+    .await;
+
+    let preserved = legacy_projection(upgraded.pool(), "sqlite-preledger-session", false).await;
+    assert_eq!(
+        preserved,
+        (
+            "legacy:sqlite-preledger-session".to_string(),
+            "legacy_unmanaged".to_string(),
+            "suspended".to_string(),
+            Some("preledger-branch".to_string()),
+            1,
+        ),
+        "the relocated backfill must not duplicate or rewrite an existing projection"
+    );
+    let added = legacy_projection(upgraded.pool(), "sqlite-postledger-session", false).await;
+    assert_eq!(
+        added,
+        (
+            "legacy:sqlite-postledger-session".to_string(),
+            "legacy_unmanaged".to_string(),
+            "suspended".to_string(),
+            Some("postledger-branch".to_string()),
+            1,
+        ),
+        "the relocated backfill must still classify sessions created after the ledger"
+    );
+    log.record("in-order SQLite database repaired its ledger checksum and backfilled only the missing projection");
+}
+
+/// PostgreSQL carries the identical back-dated defect — its
+/// `20260903000001` backfill also read `agentfs_branch_id`, and
+/// `session_branch_compatibility::contract_before_current` is a no-op for a
+/// schema that only has the canonical column, so nothing shielded it. Both
+/// populations are covered on one ephemeral server: `url` is population (A) and
+/// `rollback_url` is population (B).
+#[tokio::test]
+async fn test_backdated_supervision_ledger_upgrades_renamed_and_in_order_postgres_databases() {
+    let mut log = TestLog::new("backdated-supervision-ledger-postgres");
+    let postgres = EphemeralPostgres::start(&mut log);
+
+    let renamed = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.url)
+        .await
+        .expect("connect to back-dated PostgreSQL fixture");
+    migrator_selecting(&POSTGRES_MIGRATOR, |version| {
+        version <= AGENTHARBORFS_RENAME_VERSION && version != SUPERVISION_LEDGER_VERSION
+    })
+    .run(&renamed)
+    .await
+    .expect("apply the real released PostgreSQL history that skipped the back-dated version");
+    let branch_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'sessions' \
+           AND column_name IN ('agentfs_branch_id', 'agentharborfs_branch_id')",
+    )
+    .fetch_all(&renamed)
+    .await
+    .expect("inspect back-dated PostgreSQL session branch columns");
+    assert_eq!(branch_columns, vec!["agentharborfs_branch_id".to_string()]);
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1")
+            .bind(SUPERVISION_LEDGER_VERSION)
+            .fetch_one(&renamed)
+            .await
+            .expect("inspect back-dated PostgreSQL ledger metadata");
+    assert_eq!(pending, 0);
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_A)
+        .bind("Back-dated PostgreSQL")
+        .bind("back-dated-postgres")
+        .execute(&renamed)
+        .await
+        .expect("seed back-dated PostgreSQL org");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, ended_at, \
+         agentharborfs_branch_id) \
+         VALUES ($1, $2::uuid, 'completed', '2026-09-16T00:00:00Z', \
+                 '2026-09-16T01:00:00Z', $3)",
+    )
+    .bind("postgres-completed-session")
+    .bind(ORG_A)
+    .bind("branch-postgres-completed-session")
+    .execute(&renamed)
+    .await
+    .expect("seed back-dated PostgreSQL session");
+    renamed.close().await;
+    log.record("built the released PostgreSQL history that renamed the branch column and skipped 20260903000001");
+
+    let upgraded = Database::open_postgres(&postgres.url, &PostgresConfig::default())
+        .await
+        .expect("the back-dated supervision ledger must apply against a renamed PostgreSQL schema");
+    assert_current_agentharborfs_postgres_schema(upgraded.pool()).await;
+    assert_applied_with_current_checksum(
+        upgraded.pool(),
+        &POSTGRES_MIGRATOR,
+        SUPERVISION_LEDGER_VERSION,
+        true,
+    )
+    .await;
+    assert_applied_with_current_checksum(
+        upgraded.pool(),
+        &POSTGRES_MIGRATOR,
+        LEGACY_SESSION_BACKFILL_VERSION,
+        true,
+    )
+    .await;
+    assert_eq!(
+        legacy_projection(upgraded.pool(), "postgres-completed-session", true).await,
+        (
+            "legacy:postgres-completed-session".to_string(),
+            "legacy_terminal".to_string(),
+            "terminal".to_string(),
+            Some("branch-postgres-completed-session".to_string()),
+            1,
+        )
+    );
+    log.record("population (A) PostgreSQL upgraded and classified its legacy session");
+
+    let in_order = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.rollback_url)
+        .await
+        .expect("connect to in-order PostgreSQL fixture");
+    migrator_selecting(&POSTGRES_MIGRATOR, |version| {
+        version < SUPERVISION_LEDGER_VERSION
+    })
+    .run(&in_order)
+    .await
+    .expect("apply the released PostgreSQL history below the back-dated version");
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_B)
+        .bind("In-order PostgreSQL")
+        .bind("in-order-postgres")
+        .execute(&in_order)
+        .await
+        .expect("seed in-order PostgreSQL org");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentfs_branch_id) \
+         VALUES ($1, $2::uuid, 'running', '2026-09-18T00:00:00Z', $3)",
+    )
+    .bind("postgres-preledger-session")
+    .bind(ORG_B)
+    .bind("preledger-branch")
+    .execute(&in_order)
+    .await
+    .expect("seed a PostgreSQL session the released backfill must classify");
+    apply_and_record_postgres_migration(
+        &in_order,
+        SUPERVISION_LEDGER_VERSION,
+        &current_up_migration(&POSTGRES_MIGRATOR, SUPERVISION_LEDGER_VERSION).description,
+        RELEASED_SUPERVISION_LEDGER_POSTGRES,
+        decode_checksum_hex(RELEASED_SUPERVISION_LEDGER_POSTGRES_SHA384),
+    )
+    .await;
+    for version in [
+        PRE_AGENTHARBORFS_RENAME_MAX_VERSION,
+        AGENTHARBORFS_RENAME_VERSION,
+    ] {
+        let migration = current_up_migration(&POSTGRES_MIGRATOR, version);
+        apply_and_record_postgres_migration(
+            &in_order,
+            version,
+            &migration.description,
+            &migration.sql,
+            migration.checksum.to_vec(),
+        )
+        .await;
+    }
+    let already_classified: (String, Option<String>) = sqlx::query_as(
+        "SELECT obligation_id, branch_id FROM session_obligations WHERE session_id = $1",
+    )
+    .bind("postgres-preledger-session")
+    .fetch_one(&in_order)
+    .await
+    .expect("the released PostgreSQL backfill must have classified the pre-ledger session");
+    assert_eq!(
+        already_classified,
+        (
+            "legacy:postgres-preledger-session".to_string(),
+            Some("preledger-branch".to_string()),
+        )
+    );
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at, agentharborfs_branch_id) \
+         VALUES ($1, $2::uuid, 'running', '2026-09-18T12:00:00Z', $3)",
+    )
+    .bind("postgres-postledger-session")
+    .bind(ORG_B)
+    .bind("postledger-branch")
+    .execute(&in_order)
+    .await
+    .expect("seed a PostgreSQL session only the relocated backfill can classify");
+    in_order.close().await;
+    log.record("built the in-order PostgreSQL history that recorded the released ledger checksum");
+
+    let repaired = Database::open_postgres(&postgres.rollback_url, &PostgresConfig::default())
+        .await
+        .expect("an in-order PostgreSQL database must keep opening after the ledger file changed");
+    assert_current_agentharborfs_postgres_schema(repaired.pool()).await;
+    assert_applied_with_current_checksum(
+        repaired.pool(),
+        &POSTGRES_MIGRATOR,
+        SUPERVISION_LEDGER_VERSION,
+        true,
+    )
+    .await;
+    assert_applied_with_current_checksum(
+        repaired.pool(),
+        &POSTGRES_MIGRATOR,
+        LEGACY_SESSION_BACKFILL_VERSION,
+        true,
+    )
+    .await;
+    assert_eq!(
+        legacy_projection(repaired.pool(), "postgres-preledger-session", true).await,
+        (
+            "legacy:postgres-preledger-session".to_string(),
+            "legacy_unmanaged".to_string(),
+            "suspended".to_string(),
+            Some("preledger-branch".to_string()),
+            1,
+        ),
+        "the relocated PostgreSQL backfill must not duplicate an existing projection"
+    );
+    assert_eq!(
+        legacy_projection(repaired.pool(), "postgres-postledger-session", true).await,
+        (
+            "legacy:postgres-postledger-session".to_string(),
+            "legacy_unmanaged".to_string(),
+            "suspended".to_string(),
+            Some("postledger-branch".to_string()),
+            1,
+        ),
+        "the relocated PostgreSQL backfill must still classify sessions created after the ledger"
+    );
+    log.record("population (B) PostgreSQL repaired its ledger checksum and backfilled only the missing projection");
 }

@@ -114,10 +114,48 @@ const VAULT_OBJECTS_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite
     ),
 };
 
+/// `20260903000001_add_session_supervision_ledger` shipped with a BACK-DATED
+/// version: it entered the tree on 2026-09-18 (commit 2680732463) numbered
+/// below `20260914000001_rename_session_agentharborfs_branch`, which had
+/// entered it on 2026-09-14 (commit 942626f6c6). Its trailing legacy backfill
+/// read `sessions.agentfs_branch_id`, so on every installation that upgraded
+/// between those two dates — rename applied, supervision ledger still pending —
+/// the next upgrade ran the lower, still-pending version against the renamed
+/// schema and aborted with `no such column: agentfs_branch_id`. That failure is
+/// raised by `Database::open`, so the local state database could not be opened
+/// at all and the CLI was unusable.
+///
+/// The repair is structural rather than conditional, because SQLite migrations
+/// cannot branch on a column name: the backfill moved to
+/// `20260919000001_backfill_legacy_session_obligations`, which sorts strictly
+/// after the rename and therefore always sees `agentharborfs_branch_id`.
+///
+/// Relocating it changed this file's bytes, so databases that DID apply the
+/// original (anything created fresh from 2026-09-18 onward, where the two
+/// migrations ran in version order and the old backfill succeeded) hold its
+/// original SHA-384 in `_sqlx_migrations`. This entry rewrites exactly that one
+/// recorded checksum to the current one before the migrator validates it, which
+/// is the same mechanism the platform-schema and vault rewrites below use. Any
+/// other recorded checksum is left untouched and still fails closed.
+const SESSION_SUPERVISION_LEDGER_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
+    version: 20260903000001,
+    description: "add session supervision ledger",
+    label: "session-supervision-ledger",
+    legacy_sqlite_checksum_hex: "84680d2fc66d358ed7fbd99eda6acdcfa95ad559fd8356565e6d78c111e264d8e59837017043deee7b1022222f73486d",
+    legacy_postgres_checksum_hex: "ee945a63ebcf0e02260fd2de20ceb0cb1d671a7ac59225d33cad64356f2260bcaee910185c6e377b3a77f30919ff2ded",
+    current_sqlite_sql: include_bytes!(
+        "../migrations/20260903000001_add_session_supervision_ledger.up.sql"
+    ),
+    current_postgres_sql: include_bytes!(
+        "../migrations/postgres/20260903000001_add_session_supervision_ledger.up.sql"
+    ),
+};
+
 const KNOWN_MIGRATION_CHECKSUM_REWRITES: &[MigrationChecksumRewrite] = &[
     PLATFORM_SCHEMA_REWRITE,
     VAULT_DEVICES_REWRITE,
     VAULT_OBJECTS_REWRITE,
+    SESSION_SUPERVISION_LEDGER_REWRITE,
 ];
 
 const TENANT_TO_ORG_MIGRATION_VERSION: i64 = 20260721000001;

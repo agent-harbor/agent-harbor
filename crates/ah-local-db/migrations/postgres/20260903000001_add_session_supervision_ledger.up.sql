@@ -211,25 +211,30 @@ CREATE INDEX IF NOT EXISTS idx_executor_session_assignments_session
 CREATE INDEX IF NOT EXISTS idx_executor_session_assignments_operation
     ON executor_session_assignments(operation_id);
 
-INSERT INTO session_obligations (
-    obligation_id, org_id, session_id, task_id, branch_id, launch_surface_id,
-    management_mode, desired_progress, observed_execution,
-    terminal_evidence_kind, terminal_evidence_json, legacy_status,
-    profile_generation, execution_epoch, start_phase, admitted_at, updated_at
-)
-SELECT
-    'legacy:' || id, org_id, id, task_id, agentfs_branch_id,
-    'legacy_session_projection',
-    CASE WHEN status IN ('completed', 'failed', 'cancelled', 'stopped')
-         THEN 'legacy_terminal' ELSE 'legacy_unmanaged' END,
-    CASE WHEN status IN ('completed', 'failed', 'cancelled', 'stopped')
-         THEN 'terminal' ELSE 'suspended' END,
-    'absent',
-    CASE WHEN status IN ('completed', 'failed', 'cancelled', 'stopped')
-         THEN 'legacy_status' ELSE NULL END,
-    CASE WHEN status IN ('completed', 'failed', 'cancelled', 'stopped')
-         THEN '{"kind":"legacy_status"}' ELSE NULL END,
-    status, 0, 0, 'planned', started_at, COALESCE(ended_at, started_at)
-FROM sessions
-WHERE TRUE
-ON CONFLICT (session_id) DO NOTHING;
+-- The legacy-session backfill that used to live here has moved to
+-- 20260919000001_backfill_legacy_session_obligations.
+--
+-- WHY (migration history, do not "restore" this):
+-- This file carries a BACK-DATED version. It was added to the tree on
+-- 2026-09-18 (commit 2680732463) but numbered 20260903000001, which sorts
+-- BEFORE 20260914000001_rename_session_agentharborfs_branch (added 2026-09-14,
+-- commit 942626f6c6). The backfill read `sessions.agentfs_branch_id`, the
+-- pre-rebrand column name.
+--
+-- Any installation that upgraded between 2026-09-14 and 2026-09-18 had already
+-- applied the rename and had never applied this file. On the next upgrade SQLx
+-- applies this still-pending lower version against the renamed schema, and the
+-- backfill aborted with `no such column: agentfs_branch_id`, which left the
+-- local state database unopenable.
+--
+-- SQLite migrations cannot branch on a column name, so the fix is structural:
+-- this version now only creates the supervision ledger (nothing here reads a
+-- column that the rename touches), and the backfill runs from a version that
+-- sorts strictly AFTER the rename, where the column is unambiguously
+-- `agentharborfs_branch_id`. The backfill is `ON CONFLICT (session_id) DO
+-- NOTHING`, so databases that already ran the old in-file backfill are
+-- unaffected when the moved copy runs.
+--
+-- Databases that already recorded this file's original SHA-384 keep validating
+-- through the SESSION_SUPERVISION_LEDGER_REWRITE entry in
+-- `KNOWN_MIGRATION_CHECKSUM_REWRITES` (src/connection.rs).
