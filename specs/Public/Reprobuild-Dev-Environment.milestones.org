@@ -777,11 +777,27 @@
           That matters because =winCodeSign= bundles Microsoft's =signtool=,
           so publishing it to the SHARED cache raises the same
           redistribution question M6 raises for the vendor-binary agents.
-          Worth one more experiment before designing around it: delete just
-          that entry from a warm cache and rebuild. If the build succeeds
-          without re-fetching it, the download is a resolve the Windows path
-          never consumes, and the package can be scoped
-          fetch-on-user-behalf rather than published.
+          The experiment that would have let us design around it was run and
+          says no: deleting ONLY that entry from a warm cache and rebuilding
+          re-downloads it — it is the single download of that run — and
+          the build then succeeds. So it is consumed, not merely resolved,
+          and it has to be provisioned like the other three.
+
+          **Which makes this task BLOCKED on M6's enforcement deliverable,
+          not on packaging effort.** =publishToolPrefix= in
+          =repro_tool_profiles= publishes every freshly realized prefix to
+          the shared cache, and the only thing that stops it is the global
+          =REPRO_CACHE_DISABLE= env var or the absence of credentials. There
+          is no per-package flag. So packaging =winCodeSign= today would
+          publish Microsoft's =signtool= to the shared cache from any
+          developer machine that has publish credentials configured —
+          which is exactly what M6's "keep non-redistributable payloads
+          fetch-on-user-behalf and out of the shared cache, enforced by
+          policy rather than by documentation" exists to prevent, and which
+          M6 records as not yet enforced mechanically.
+
+          Order of work, therefore: M6's non-redistributable declaration
+          first, then the three packages and the materialisation step here.
 
           **The modelling objection recorded here earlier was also wrong.**
           =nsis-resources-3.4.1= carries no executable, and tarball
