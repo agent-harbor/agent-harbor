@@ -1618,11 +1618,22 @@
           lost 8 MB rather than 0.96 GB. Unit coverage is
           =reprobuild/tests/unit/t_sibling_prefix_clone.nim=.
 
-          Shape 2 below — one cache ENTRY serving four packages — remains
-          the version worth having and is unaffected by this: four entries
-          still exist, so a clean machine still substitutes four copies.
-          What this removes is the local duplication, which was the larger
-          and more immediate cost.
+          **And the clean machine benefits too**, which the first cut of
+          this did not deliver. The clone is tried BEFORE the shared cache,
+          because a local hardlink is cheaper than a substitution that
+          still transfers a whole prefix. With the cache first, each of the
+          four packages has its own entry, so a fresh host substitutes four
+          ~975 MB prefixes and the clone never fires — observed exactly
+          that before the reorder. With the clone first it fetches one and
+          hardlinks the rest. Verified with the cache ENABLED: the
+          re-realize no longer substitutes, and the volume moved 21 MB
+          instead of 0.96 GB.
+
+          Shape 2 below — one cache ENTRY serving four packages — is
+          therefore no longer about cost on the consumer, which this
+          removes. What it would still fix is what the cache STORES: four
+          entries exist server-side for one tree, and =repro store= reports
+          four. That is the remaining reason to want it.
 
     - [ ] The clean-machine rehearsal. It needs the same thing M2's
           =e2e_cargo_built_tool_tier_from_source= needs — a worker whose
