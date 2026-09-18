@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789770498283,
+  "lastUpdate": 1789773592620,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -4928,6 +4928,192 @@ window.BENCHMARK_DATA = {
             "value": 332.12,
             "unit": "ms",
             "extra": "332 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "f03b39b783f7c0333e55bc808e6a0e458da378c7",
+          "message": "fix(fleet): close the M1 and M3 residuals, and unstub what was left stubbed\n\nSix gaps that verifiers disclosed rather than hid, plus a seventh found while\nclosing them.\n\nOwner scoping was real in the matcher and unreachable from any live launch\npath. Executor-Enrollment.md §2.4.5 promises a self-enrolled machine is\nconsidered only for its enrolling user's sessions until widened, but\n`choose_executor` never passed a scope, so a personal laptop could receive\nanother member's work. The scope is now a REQUIRED parameter rather than an\noption: a caller that forgets owner-scoping is a compile error, not a silent\nhole, and `create_sub_session` derives it from `owner_principal` — the same\nrule the self-enroll mint binds owners with, so the two sides cannot disagree.\n\n§2.4.2 requires a withheld `executor.self_enroll` to fail closed naming the\npolicy. It did not: the daemon asked 76 times against a tenant that had\nrevoked the verb, on a per-user rate-limited endpoint. Terminal refusals\n(403 self_enroll_forbidden) now stop the episode and record the policy name;\ntransient ones (network, 5xx, 429) keep the backoff.\n\nTwo of those fixes had been left as deliberate stubs — an `if false` guard on\nthe policy-denied arm, and a bare `return None` in the production classifier,\neach with an `#[allow(...)]` suppressing the warning that would have revealed\nit. The second mattered more: it was the shipped daemon's half, so a real\n403 stayed transient and the retry loop survived in production while the test\nthat named the bug passed. The suppressed warnings were the tell.\n\nThe pause race was real and reproducible, not timing. `recover_refused_identity`\nunconditionally wrote `RuntimeState::Lost`, clobbering a `Paused` an operator\nhad just published, and the loop never re-read the state — so a pause landing\nmid-handshake was overwritten and the episode minted forever. Last-writer-wins\non a state field, confirmed by reverting only the guard and watching the test\nfail 1 run in 3, which matches the intermittency originally observed.\n\nAlso: the re-mint counters are populated rather than hardcoded to zero, so\n`remint_attempts`' doc claim about being observable is now true; M3's\nDeviations paragraph no longer describes a prior behaviour that never existed\n(`find_candidates` returns Err(NoMatchingExecutor), so the old code returned\nOk(Some(degraded_id)), never Ok(None)); and the flake.lock/gitlink desync from\nupstream's a89627c5f is repaired.\n\nah-rest-server 1958/1958. fleet_connect_m3 8/8 across six runs. lint clean with\nzero warnings — the absence of the two unused-variable warnings is what\ndistinguishes the real implementation from the stub.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-19T01:34:05+03:00",
+          "tree_id": "ee17a13446fe982e78a21ced21c3548c6bd94e41",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/f03b39b783f7c0333e55bc808e6a0e458da378c7"
+        },
+        "date": 1789773590862,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2120.12,
+            "unit": "ms",
+            "extra": "2120 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2120.12,
+            "unit": "ms",
+            "extra": "2120 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2150.56,
+            "unit": "ms",
+            "extra": "2151 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.9,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2125.39,
+            "unit": "ms",
+            "extra": "2125 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.32,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 414.49,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 414.49,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 521.96,
+            "unit": "ms",
+            "extra": "522 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 88.66,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 136.88,
+            "unit": "ms",
+            "extra": "137 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 290.75,
+            "unit": "ms",
+            "extra": "291 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 414.46,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 414.46,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 521.49,
+            "unit": "ms",
+            "extra": "521 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 86.82,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 143.79,
+            "unit": "ms",
+            "extra": "144 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 290.55,
+            "unit": "ms",
+            "extra": "291 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
