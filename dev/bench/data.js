@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789732301491,
+  "lastUpdate": 1789754577909,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -4370,6 +4370,192 @@ window.BENCHMARK_DATA = {
             "value": 289.17,
             "unit": "ms",
             "extra": "289 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "37db1e51a58e090bae7bb41332bbdb03eb2ca843",
+          "message": "feat(fleet): recover from a revoked SVID without a human, and treat a closed laptop as one\n\nFleet Connect M3. A laptop that sleeps, is reaped, and wakes a day later now\ncomes back as itself: the access point refuses its revoked identity with a\nmessage the executor can tell apart from a failed attempt, the per-user daemon\nre-runs the §2.4.2 self-enroll mint under a rate limit, and because the mint is\nkeyed by the stable device id the server binds the fresh SVID to the same\nexecutor row. Its history is continuous and no human is in the loop.\n\nThree things had to become true for that to work. The refusal had to become a\ncontract rather than a guess, so `HELLO_ACK_SVID_NOT_ACTIVE` and one classifier\nare what both sides go through; a refusal nobody reads is a transport error, so\nthe access point waits, bounded at two seconds, for the peer to acknowledge the\nrefusal stream instead of dropping the connection on the next line; and\nrevocation had to be enforced on every database backend rather than only on\nhosted PostgreSQL, which is what `ensure_presented_svid_is_active` does by\nsplitting the liveness question out of the tenant question.\n\nRecovery is a pool capability, injected, because the authority to re-mint is\nprovenance-scoped: the per-user daemon installs `SelfEnrollRecovery` for its own\n`auto` rows, `ah server enrollment-agent` installs none and therefore keeps\n§6.7.1's original behaviour verbatim — mark that one enrollment terminal, leave\nthe process and every sibling alone. The mint runs before the refused material\nis deleted, so a crash cannot leave the host worse off than it started.\n\nPresence alerting is now a function of enrollment provenance and state and\nnothing else, derived server-side from the issuance row behind the presented\nSVID, so an `auto` executor's `Degraded → Lost → Reaped` walk raises no operator\nalert while an `operator` host's does and `Unknown` fails toward telling\nsomebody. Placement is deliberately not a function of provenance: it reads\npresence alone and stops at `Degraded` for everyone, which is why a capability\nmatch whose every candidate is degraded is now a 503 naming §6.7.1 rather than a\nplacement onto the host the filter just excluded.\n\n`ah enroll install` over an `auto` row promotes it in place and keeps the\nidentity, carrying the daemon-written `bootstrap_source` and `fleet_url` forward\nwherever the operator did not state a replacement — the escape hatch is supposed\nto save the user the re-enrollment ceremony, not charge it.\n\nM2's knowingly-deferred SVID-expiry gap closes with it. Presence-only was right\nabout revocation, which this host cannot observe without asking, and wrong about\nexpiry, which is written on the certificate it is holding; a machine that slept\npast its SVID's lifetime would have skipped the mint because two files existed\nand backed off forever.\n\nTwo defects found in review are fixed here rather than carried:\n`ConnectionOutcome` now distinguishes a handshake that failed from an identity\nthat was accepted, because folding them together let one transport hiccup\nbetween two refusals reset the mint rate limit to zero and mint on every round\ntrip; and `RuntimeState::Available`'s doc comment no longer claims a `Hello` has\nbeen sent, which it has not when the state is published.\n\nVerified by mutation: seven of the nine mutants planted against this change were\nkilled by its tests, and the two that survived — the expiry check and the\nrefusal-delivery wait — are now covered and documented respectively.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-18T20:27:45+03:00",
+          "tree_id": "b3503c177170d4e71c4716fca8c5d4a5b4c64da9",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/37db1e51a58e090bae7bb41332bbdb03eb2ca843"
+        },
+        "date": 1789754575794,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2069.51,
+            "unit": "ms",
+            "extra": "2070 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2069.51,
+            "unit": "ms",
+            "extra": "2070 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2111.17,
+            "unit": "ms",
+            "extra": "2111 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 8.87,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2079.71,
+            "unit": "ms",
+            "extra": "2080 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 22.16,
+            "unit": "ms",
+            "extra": "22 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 314.3,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 314.3,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 504.48,
+            "unit": "ms",
+            "extra": "504 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 86.36,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 122.41,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 295.34,
+            "unit": "ms",
+            "extra": "295 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 364.37,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 364.37,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 567.34,
+            "unit": "ms",
+            "extra": "567 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 92.61,
+            "unit": "ms",
+            "extra": "93 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 155.82,
+            "unit": "ms",
+            "extra": "156 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 316.52,
+            "unit": "ms",
+            "extra": "317 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
