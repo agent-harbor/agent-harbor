@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The remaining work is four pieces of infrastructure, each blocking more than one milestone. A worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. An npm provisioning channel is the single blocker for four of the ten coding agents (M6). Sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8). And `ELECTRON_BUILDER_CACHE` pointed at materialised prefixes is what makes the MSI build need no network (M3) — four cache entries, one of which bundles Microsoft's signtool and so raises the same redistribution question as the vendor-binary agents.
+  :next_steps: The remaining work is four pieces of infrastructure, each blocking more than one milestone. A worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. An npm provisioning channel unblocks four of the ten coding agents (M6) -- and it is two tasks, not one: two of the four publish zero-dependency bundles and need only a command that runs a script through an interpreter, while the other two need a real closure resolver. Sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8). And `ELECTRON_BUILDER_CACHE` pointed at materialised prefixes is what makes the MSI build need no network (M3) — four cache entries, one of which bundles Microsoft's signtool and so raises the same redistribution question as the vendor-binary agents.
   :last_updated: 2026-09-18
   :current_milestone: M8
   :executive_summary: M0, M2, M4 and M9 are complete; M1, M3, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
@@ -1010,11 +1010,50 @@
     - repro.nim
 
 *** Outstanding Tasks
-    - [ ] An npm provisioning channel. It is the single blocker for four of
-          the ten agents, and it is one piece of work rather than four: an
-          npm package's closure is described by a lockfile with integrity
-          hashes, which is the same shape =cargo-vendor.manifest= solved for
-          crates.io in M2.
+    - [ ] An npm provisioning channel. It is the blocker for four of the ten
+          agents — but it is TWO pieces of work of very different size,
+          not one, and recording it as one hid the small half.
+
+          **The small half: a command that is a script run by an
+          interpreter.** =@google/gemini-cli@0.59.0= and
+          =@qwen-code/qwen-code@0.23.4= declare ZERO dependencies. Both
+          publish a self-contained esbuild bundle with no =node_modules= in
+          the tarball. Verified by fetching both and running
+          =node bundle/gemini.js --version= (0.59.0) and
+          =node cli-entry.js --version= (0.23.4) under the provisioned node.
+
+          So no closure resolver is needed for either. What is missing is
+          that a realized prefix goes on PATH as a DIRECTORY, so a command's
+          name there is a file's own name — and =bundle/gemini.js= is
+          not a program. npm generates a launcher pair for exactly this
+          (=gemini= plus =gemini.cmd=); reprobuild's =executableAlias= gives
+          one realized file a second NAME and has nothing that runs a file
+          through another program.
+
+          One design constraint found while scoping it, because it decides
+          the shape: the from-source resolver takes ONE FILE from
+          =.repro/output/<name>/<name>=, while =emitInstallTreeMirror= copies
+          the whole =usr/= tree to =.repro/output/install/usr/=. A launcher
+          that resolves its target relative to its own location works
+          through the mirror and breaks through the single-file copy, so the
+          two paths have to agree before this is built.
+
+          **The large half: a closure resolver.**
+          =@zed-industries/claude-code-acp= is 174 KB with five
+          dependencies, and =@sourcegraph/amp= is an 895-byte wrapper whose
+          bin points into =node_modules/@ampcode/cli/bin/amp.exe= — a
+          platform-specific native binary reached through npm's
+          optional-dependency mechanism, so resolving it means reading a
+          lockfile AND selecting per platform. This half is the one that
+          resembles what =cargo-vendor.manifest= solved for crates.io.
+
+          Note for whoever picks this up: Agent Harbor itself does not need
+          either half. It provisions =amp= and =claude-code-acp= through
+          =scripts/agent-tools/package-lock.json=, which pins them by
+          integrity hash — and a package beside a lockfile that already
+          pins the same tool is the second-pin mistake the shared-dev-env
+          policy warns about. This work is for the CATALOG, so that other
+          repositories do not each need an npm tree of their own.
 
 ** M7: Windows filesystem and sandbox dependencies
    :PROPERTIES:
