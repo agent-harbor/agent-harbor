@@ -1227,7 +1227,35 @@
 
 *** Outstanding Tasks
     - [ ] Share one realized Rust distribution between rustc, cargo, clippy
-          and rustfmt instead of merging four copies of the same archive.
+          and rustfmt instead of realizing four copies of the same archive.
+
+          The four declare IDENTICAL realize inputs — same url, same
+          sha256 (=7e536d87...=), =archiveType = "tar.xz"=,
+          =stripComponents = 1=, no prunes — and differ only in
+          =executablePath=, which is a VIEW into the prefix rather than
+          anything that affects what gets extracted. So the four trees are
+          byte-identical, at about 975 MB each.
+
+          Two shapes, with different reach:
+
+          1. Hardlink-clone. Extract once, then hardlink every file into the
+             other three prefixes. Paths, receipts, GC roots and cache keys
+             all stay exactly as they are, so the blast radius is one
+             function. It reclaims the DISK and nothing else: four cache
+             entries still exist and a clean machine still substitutes four
+             copies.
+          2. Content-address the prefix on the realize inputs and make each
+             package's path a junction onto it. That makes ONE cache entry
+             serve four packages, which is the version worth having —
+             and it touches the receipt, the GC root set and the cache key,
+             so it needs reprobuild's own suite behind it.
+
+          NOT a third option, though it looks like one: collapsing the four
+          into a single =rust= package with =executableAlias=. That field
+          gives one realized file a second name on PATH; it does not let one
+          package stand in for four public interfaces, and doing it would
+          take away a consumer's ability to depend on =cargo= without
+          depending on =clippy=.
     - [ ] The clean-machine rehearsal. It needs the same thing M2's
           =e2e_cargo_built_tool_tier_from_source= needs — a worker whose
           network can be denied — and the two should share it: one that

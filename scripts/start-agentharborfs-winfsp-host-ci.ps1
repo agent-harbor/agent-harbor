@@ -39,8 +39,8 @@ if (Test-Path "${DriveLetter}\") {
 # (or "Program Files\WinFsp\bin" on ARM64). The host binary load-times that
 # DLL via the normal Windows DLL search order, so $env:PATH MUST include the
 # WinFsp bin dir before the host is spawned. The Reprobuild dev env already
-# interactive shells, but this script may also be called directly from CI
-# does this (see repro.nim), but CI steps may run outside it, so be defensive.
+# does this (see repro.nim) for interactive shells, but this script may also
+# be called directly from a CI step that runs outside it, so be defensive.
 $winfspBinCandidates = @(
   (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "WinFsp\bin"),
   (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles))    "WinFsp\bin")
