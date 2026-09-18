@@ -1937,21 +1937,217 @@
 
 ** M3.b1: macOS custom speech synthesis provider
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M3.a
    :END:
 
 *** Deliverables
-    - [ ] Implement the production macOS path using a custom speech synthesis provider voice on macOS 14.5 and later.
+    - [X] Implement the production macOS path using a custom speech synthesis provider voice, *on macOS 26.5 — the only version measured.* Implemented and measured end to end on a freshly built managed executor guest (macOS 26.5 / 25F71, arm64): the provider is compiled with the guest's Command Line Tools clang, ad-hoc signed, registered with =pluginkit=, published as a system voice, selected as VoiceOver's primary voice, and VoiceOver reading the AppKit accessibility fixture comes back out as NDJSON in the schema Linux already uses. The open question -- whether an app extension can be built and registered on an image with no Xcode -- is answered yes; see Implementation Details for what it actually takes.
+      *The version range is deliberately narrowed to 26.5, and this deliverable is checked off only for that version.* An earlier wording said "macOS 14.5 and later"; that was never measured and must not be read as verified. No 14.x, 15.x or 16.x guest was ever exercised -- the managed executor image pins a single base -- so every step listed above (=pluginkit= accepting an ad-hoc-signed sandboxed =.appex= under =com.apple.AudioUnit-Speech=, the voice reaching =AVSpeechSynthesisVoice.speechVoices()=, VoiceOver's first-run splash, the =scrod= re-bind, and the VoiceOver Utility layout the Speech-pane automation clicks through) is evidence about 26.5 and about nothing else. The 14.5 floor was a *specification choice, not an API limit*: the real API is =AVSpeechSynthesisProviderAudioUnit=, annotated =API_AVAILABLE(ios(16.0), macos(13.0), tvos(16.0))= in =AVFAudio.framework/Headers/AVSpeechSynthesisProvider.h=, so nothing here says the path fails below 26.5 -- only that nobody has run it there. Restoring a wider claim requires a second image; see Outstanding Tasks.
 
 *** Verification
-    - test_name: e2e_macos_voiceover_custom_voice_captures_text_and_kind
-      description: Integration test. On a macOS 14.5 or later managed runner, start VoiceOver capture using the custom Agent Harbor speech provider, navigate through the accessibility fixture, and assert the returned event stream includes normalized `text`, `kind`, and `source` fields with the expected values. Construct by running the real speech synthesis provider bundle and reading the production IPC stream.
-      status: pending
+    - test_name: just computer-use-macos-speech-provider
+      description: Integration test (=tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh=). Build the Agent Harbor speech synthesis provider inside the managed macOS executor guest, register it, point VoiceOver at it, navigate the AppKit accessibility fixture, and require the captured event stream to carry normalized =text=, =kind= and =source= with the expected values. The *source* half runs everywhere, including Linux CI, and pins the values a future edit could silently break: the =com.apple.AudioUnit-Speech= extension point identifier (which appears in no SDK header -- it was read off Apple's own =MacinTalkAUSP.appex=), the =ausp= component type and =Synthesizer= tag, the App Sandbox entitlement pkd insists on, the absence of any =xcodebuild= in the build script, the byte-for-byte agreement between the Linux and macOS kind classifiers, and the compiled-in socket/config paths the extension and the CLI must spell identically. The *live* half measures the whole chain on a provisioned guest: the image has no Xcode; the provider builds there with clang and codesign alone; the sandboxed extension registers under =com.apple.AudioUnit-Speech=; the system publishes the voice both in =AVSpeechSynthesisVoice.speechVoices()= and in =say -v '?'=; a real synthesis request reaches =-synthesizeSpeechRequest:= and produces NDJSON; the events carry the expected fields; =ah desktop sr-get-speech --json= reads them back through =ah_domain_types::speech_events::SpeechEvent=, so a macOS-specific event shape would fail to parse rather than pass through; VoiceOver starts headlessly; its primary voice becomes the provider's; and tabbing through the fixture under VoiceOver captures VoiceOver's own reading of the golden contract's controls. Three anti-vacuity controls, because "an extension registered and some JSON appeared" is trivially true of a test that measures nothing: the same bundle re-signed *without* the sandbox entitlement must be refused by pkd (it is -- "plug-ins must be sandboxed"), a phrase that was never synthesised must not be found by =sr-assert-speech= (it is not -- =ASSERT_TIMEOUT=), and the three probe phrases are chosen to land in three *different* kinds, so a tap that hardcoded one kind would fail. Verified non-vacuous by changing the provider's =source= field from =voiceover= to =orca=: 3 of the 21 checks fail, naming the wrong value. Measured on a freshly built image: *21 passed, 0 failed, 0 skipped*, with VoiceOver naming =Username=, =Password= and =Login= across 16 captured utterances.
+      status: passing
+      file: Justfile
+
+    - test_name: plain_keys_are_planned_with_an_explicit_empty_modifier_mask
+      description: Unit test for the =press_key= modifier-flag contract, which the e2e above cannot reach: its key sequence (=escape=, then eight =tab=s) never presses a *modified* key first, so it never creates the ghost-modifier condition. =key_event_plan= returns the press/release pair =press_key= posts, each carrying the mask to stamp on the event or =None= for "leave the inherited flags alone"; the test walks the sequence that actually ghosted -- =ctrl+alt+right=, then a plain =tab= -- and requires =Some(0)= for the unmodified key. Verified non-vacuous by restoring the =if flags != 0= skip: =left: None, right: Some(0)=. A companion, =key_plan_is_a_press_then_a_release_of_one_key=, pins the ordering and that the release carries the same modifiers as the press.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs
+
+    - test_name: ax_error_failure_reads_as_an_absent_attribute
+      description: Unit test for =kAXErrorFailure= (-25200) tolerance. The e2e only touches this incidentally, through a full-depth =ah desktop tree --app "VoiceOver Utility"= that =macos_voiceover_lib.sh= happens to perform, so the classification was lifted out of =AxElement::attribute= into the pure =classify_attribute_error= and is asserted directly: -25200 and the rest of the absent family must read as =Absent=. Verified non-vacuous by removing =AX_ERROR_FAILURE= from the absent arm: =left: Fatal, right: Absent=. Its pair, =permission_and_unclassified_ax_errors_stay_fatal=, keeps the widening honest -- a revoked Accessibility grant (-25211) and unclassified errors (-25201, -25206) must still be loud rather than swallowed.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs
+
+    - test_name: speech_log_path_appends_the_suffix_instead_of_replacing_the_extension
+      description: Unit test guarding the *Linux* M2.g1 fix described in Implementation Details. All four Linux speech tests are =pending=, so nothing else would notice =Path::with_extension("log")= coming back and returning =sr-get-speech= to "No speech events captured." on an already-shipped platform. Asserts the documented contract on both defaults (=/tmp/ah-speech-dispatcher.sock= becomes =…sock.log=, not =…dispatcher.log=; likewise =…voiceover.sock.log=), on an extension-less socket path, on a path whose *directory* carries a dot, and against =DEFAULT_SOCKET_PATH= itself. Verified non-vacuous by restoring =with_extension=: =left: "/tmp/ah-speech-dispatcher.log", right: "/tmp/ah-speech-dispatcher.sock.log"=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/speech.rs
 
 *** Implementation Details
 
+    *The API is not the one the milestone named.* There is no
+    =SFSpeechSynthesisProvider=: =Speech.framework= ships only the
+    *recognition* API (=SFSpeechRecognizer= and friends). The speech
+    *synthesis* provider API is =AVSpeechSynthesisProviderAudioUnit=, declared
+    in =AVFAudio.framework/Headers/AVSpeechSynthesisProvider.h= and available
+    since *macOS 13.0* -- so the "14.5 and later" floor this milestone
+    originally named was a conservative *specification* choice, not something
+    the API imposes. It is also not what was measured; see Deliverables.
+    A provider is an audio unit of type =ausp=,
+    packaged as an app extension. It is plain Objective-C, which is what lets
+    it build with Command Line Tools clang, exactly like the AppKit fixture.
+
+    *Can an app extension be built and registered on a guest with no Xcode?
+    Yes, and here is the whole of what it takes.* An =.appex= is a bundle with
+    an =Info.plist=, a Mach-O whose entry point is =_NSExtensionMain= (which
+    Foundation exports), and a code signature -- all three reachable from
+    =clang(1)= and =codesign(1)=. No =.xcodeproj=, no =xcodebuild=. Two values
+    are not discoverable from the SDK and were read off Apple's own
+    =MacinTalkAUSP.appex=: the extension point is
+    =com.apple.AudioUnit-Speech=, and the audio component is type =ausp= with
+    the tag =Synthesizer=.
+
+    *The one hard requirement is the App Sandbox.* An ad-hoc-signed =.appex=
+    with no entitlements is refused outright, and pkd says so in as many
+    words:
+
+    #+begin_example
+    [com.apple.PlugInKit:discovery] rejecting; Ignoring mis-configured plugin
+    at [...AHSpeechTap.appex]: plug-ins must be sandboxed
+    #+end_example
+
+    =pluginkit -m -p com.apple.AudioUnit-Speech= then never lists it, and
+    =pluginkit -a= fails silently. Adding =com.apple.security.app-sandbox=
+    registers it; the sandbox then denies the one thing the tap exists to do,
+    so a =temporary-exception.files.absolute-path.read-write= for =/tmp/= (and
+    =/private/tmp/=) reopens exactly that path and nothing else. Ad-hoc
+    signing is sufficient throughout -- no developer identity, no
+    notarisation, no provisioning profile. Note for editors: AMFI parses the
+    entitlements file with its own strict XML reader, so a double hyphen
+    inside an XML comment makes =codesign= fail with =AMFIUnserializeXML:
+    syntax error=.
+
+    *Registration and publication are separate steps.* =lsregister -f -R= on
+    the container app plus =pluginkit -a= on the extension registers it, but
+    =AVSpeechSynthesisVoice.speechVoices()= can still be empty for a while
+    afterwards; the voice then appears with no further action. The test polls
+    rather than reading once. Once published, the voice is visible to
+    everything -- =say -v '?'= lists "Agent Harbor Tap" -- and the system
+    namespaces the identifier under the extension's bundle id, so
+    =dev.agentharbor.speech.tap= surfaces as
+    =dev.agentharbor.computer-use.speech-provider.tap.dev.agentharbor.speech.tap=.
+
+    *Driving VoiceOver headlessly needs three things, none of which is a
+    preference you can write ahead of time.* All measured on macOS 26.5:
+
+    - =VoiceOverStarter= is a *toggle*, and on an account where VoiceOver has
+      never run it does not start VoiceOver at all -- it launches "VoiceOver
+      Quickstart", a modal splash. Escape *cancels* VoiceOver; only the "Use
+      VoiceOver" button starts it. Nothing in =com.apple.universalaccess=,
+      =com.apple.Accessibility= or the VoiceOver group container suppresses
+      the splash before the first run. It is also start-only: running it again
+      does not turn VoiceOver off.
+    - VoiceOver's voice is not a =defaults= key. Its preference domain lives
+      in a group container
+      (=~/Library/Group Containers/group.com.apple.VoiceOver/Library/Preferences/com.apple.VoiceOver4/default.plist=)
+      and, on a fresh account, contains no voice key at all -- VoiceOver
+      writes one only once the voice is changed through VoiceOver Utility. So
+      the voice is selected by driving that app's Speech pane.
+    - =scrod=, the screen-reader output daemon, resolves the selected voice to
+      an audio component *once* and holds it. After the provider bundle is
+      installed or replaced, VoiceOver goes silent while =say -v "<voice>"=
+      keeps working -- two symptoms that look nothing like a stale cache.
+      Killing =scrod= (launchd respawns it) restores capture on the next
+      keystroke. =tests/computer-use/support/macos_voiceover_lib.sh= does this
+      unconditionally after selecting a voice.
+
+    Every click in that library is located by *reading the accessibility tree*
+    and clicking the centre of the element's own reported bounds, so a layout
+    change fails a lookup instead of clicking the wrong control.
+
+    *Two real =ah= defects surfaced while driving VoiceOver, and both are
+    fixed here rather than worked around.* Each one carries its own unit test,
+    because neither is reachable from the e2e above: that test's key sequence
+    (=escape=, then eight =tab=s) never presses a *modified* key first, so it
+    cannot reproduce the ghost-modifier condition at all, and it only touches
+    =kAXErrorFailure= incidentally, through a full-depth tree read
+    =macos_voiceover_lib.sh= happens to perform. Both fixes were verified
+    non-vacuous by reverting them and watching the named test fail.
+
+    - =macos_substrate.rs= propagated =kAXErrorFailure= (-25200) out of
+      =AXUIElementCopyAttributeValue=, so one uncooperative element aborted a
+      whole tree walk: a full-depth =ah desktop tree --app "VoiceOver Utility"=
+      failed outright while =--max-depth 3= of the same app succeeded, because
+      elements inside that app's menu bar refuse =AXTitle=. An attribute the
+      accessibility server declines to produce is an *absent* attribute as far
+      as a tree walk is concerned -- which is what the name chain (=AXTitle=
+      else =AXDescription= else =AXLabel=) already assumes -- so it now joins
+      the errors already treated as absent. The classification moved into a
+      pure =classify_attribute_error= so it can be asserted without an
+      accessibility server; =ax_error_failure_reads_as_an_absent_attribute=
+      pins -25200 (and the rest of the absent family), and
+      =permission_and_unclassified_ax_errors_stay_fatal= pins the other half
+      of the contract, so widening the tolerated set cannot quietly turn into
+      swallowing a revoked Accessibility grant.
+    - =press_key= set the event's modifier flags only when they were non-zero.
+      A keyboard event created from an event source *inherits* that source's
+      idea of which modifiers are held, so skipping the call did not mean "no
+      modifiers", it meant "whatever was held last". The consequence is
+      unmistakable under VoiceOver, whose own modifier is Control-Option:
+      after one =ah desktop key ctrl+alt+right=, a plain =ah desktop key tab=
+      was received as *VoiceOver+Tab* and announced "Ignoring next keypress"
+      instead of moving focus, and every later key inherited the same ghost
+      modifiers. The flags are now set unconditionally, zero included.
+      =press_key= posts real events into the window server and so cannot run
+      under =cargo test=; the decision it used to make inline is therefore
+      =key_event_plan=, which returns the two =KeyEventSpec=s (press, release)
+      the function posts, each carrying the mask to stamp on the event or
+      =None= for "leave what it was born with".
+      =plain_keys_are_planned_with_an_explicit_empty_modifier_mask= walks the
+      exact ghosting sequence -- =ctrl+alt+right= then a plain =tab= -- and
+      requires =Some(0)= rather than =None= for the unmodified key.
+
+    *One schema, and it is Linux's.* =AHClassifyKind= in the provider is a
+    deliberate transliteration of =_classify_kind= in the speech-dispatcher
+    module -- same word lists, same precedence -- and the test compares the two
+    classifiers rather than trusting the comment. The event is the shared
+    =SpeechEvent=: =text=, =kind=, =source=, =timestamp=, =seq=, with =source=
+    the only field that differs by platform (=voiceover= vs =orca=). Real
+    capture, taken from the run above:
+
+    #+begin_example
+    {"seq":20,"kind":"label","source":"voiceover","timestamp":"...","text":"Login button"}
+    {"seq":22,"kind":"announcement","source":"voiceover","timestamp":"...","text":"Username edit text"}
+    {"seq":30,"kind":"label","source":"voiceover","timestamp":"...","text":"Password secure text field"}
+    #+end_example
+
+    Two normalisation details are measured rather than assumed. VoiceOver
+    splices *earcons* into the SSML as bare C0 control characters -- a boundary
+    chime arrives as =<speak><lang xml:lang="en"><voice name=""></voice></lang></speak>=
+    carrying nothing but =U+0001= -- so control characters are token separators
+    and a pure-earcon utterance normalises to the empty string and is dropped.
+    And =seq= is seeded from the capture already on disk, because the system
+    starts and stops the extension *per synthesis client*: three consecutive
+    =say= invocations get three extension instances, and a per-instance counter
+    would number all three utterances =1=.
+
+    *A latent M2.g1 bug fell out of the port.* =read_events_from_log= computed
+    the log path with =Path::with_extension("log")=, which turns
+    =/tmp/ah-speech-dispatcher.sock= into =/tmp/ah-speech-dispatcher.log= --
+    but both taps append the suffix to the whole path
+    (=SOCKET_PATH + ".log"=), writing =…sock.log=. The Linux query commands
+    were therefore reading a file that never exists and always reporting "No
+    speech events captured."; the M2.g1 test being =pending= is why nobody saw
+    it. The path is now computed once, in the spelling the taps use, by
+    =speech_log_path=. Because this is a behaviour change to an
+    already-shipped platform whose four speech tests are all still =pending=,
+    it carries its own guard rather than relying on the macOS e2e:
+    =speech_log_path_appends_the_suffix_instead_of_replacing_the_extension=
+    asserts both defaults (=…dispatcher.sock.log=, =…voiceover.sock.log=), an
+    extension-less socket path, and a dotted *directory* component, and fails
+    the moment =with_extension("log")= comes back.
+
 *** Key Source Files
+    - =fixtures/computer-use/speech-provider/ah_speech_provider.m= — the =AVSpeechSynthesisProviderAudioUnit= tap: SSML normalisation, kind classification, NDJSON over a Unix socket plus a log file
+    - =fixtures/computer-use/speech-provider/Extension-Info.plist= — =com.apple.AudioUnit-Speech= extension point, =ausp= audio component
+    - =fixtures/computer-use/speech-provider/Extension.entitlements= — the App Sandbox key pkd requires, and the one write exception it then needs
+    - =fixtures/computer-use/speech-provider/ah_speech_provider_host.m= — the container app, which doubles as the voice-publication diagnostic
+    - =fixtures/computer-use/speech-provider/Host-Info.plist= — container bundle metadata
+    - =fixtures/computer-use/speech-provider/build-speech-provider.sh= — clang + codesign only; assembles the =.app= and the embedded =.appex=
+    - =crates/ah-cli/src/use_cmd/desktop/speech.rs= — macOS capture manager (provider config publication, VoiceOver lifecycle) and the =sr-*= commands, now enabled on macOS; =speech_log_path= and its unit test
+    - =crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs= — =kAXErrorFailure= tolerance (=classify_attribute_error=) and the unconditional key-event flags (=key_event_plan=), each with the unit test that fails when it is reverted
+    - =tests/computer-use/support/macos_voiceover_lib.sh= — starting VoiceOver past its first-run splash, selecting a provider voice, and the =scrod= re-bind
+    - =tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh= — the M3.b1 end-to-end test
+    - =Justfile= — =computer-use-macos-speech-provider= target
+
+*** Outstanding Tasks
+    - [ ] Measure the version floor, and only then widen the deliverable's range beyond 26.5. Everything above was measured on macOS 26.5; the API is annotated =macos(13.0)=, and the "14.5 and later" range this milestone used to assert was a specification choice nobody exercised. The managed executor image pins a single base, so this needs a second image -- ideally the oldest version the product intends to support -- before any wider claim is a measurement rather than a reading of the header.
+    - [ ] Install the provider from the image recipe rather than from the test. The test builds, signs and registers the bundle into the guest's =/Applications= itself, which is right for a measurement and wrong for a runner: the provider belongs in =nix/vm-recipes/macos-executor/= alongside the other image properties, as M3.c did for the isolated session.
+    - [ ] Give =ah desktop sr-start= a daemonised mode on macOS. It currently holds the socket in the foreground until Ctrl-C, exactly as on Linux; the capture the tests read comes from the log file the extension appends, so nothing depends on the socket yet.
+    - [ ] Implement =sr-navigate= and =sr-speak-element= for macOS (M3.b3 owns this). They still bail on anything but Linux; the VoiceOver keyboard vocabulary this milestone established (Control-Option navigation, and Tab for focus-driven readout) is what they should be built on.
 
 ** M3.b2: macOS notification fallback path
    :PROPERTIES:

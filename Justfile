@@ -6886,6 +6886,17 @@ computer-use-macos-isolated-session-control:
 computer-use-macos-isolated-session-rustdesk:
     tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh
 
+# E2E (M3.b1): the macOS custom speech synthesis provider — an
+# AVSpeechSynthesisProviderAudioUnit app extension built with the Command Line
+# Tools alone, registered under com.apple.AudioUnit-Speech, published as a
+# system voice, and driven by VoiceOver reading the AppKit accessibility
+# fixture. The source half runs everywhere, including Linux CI; the live half
+# runs against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>), installs
+# an app bundle into the guest's /Applications and turns VoiceOver on inside
+# it, so point it only at a disposable image — never at a workstation.
+computer-use-macos-speech-provider:
+    tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh

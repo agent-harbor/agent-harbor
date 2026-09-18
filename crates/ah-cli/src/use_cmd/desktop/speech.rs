@@ -2,21 +2,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ah desktop {sr-start,sr-stop,sr-get-speech,sr-last-utterance,
-//! sr-navigate,sr-speak-element,sr-assert-speech}` — Linux screen-reader
-//! speech capture and assertion commands.
+//! sr-navigate,sr-speak-element,sr-assert-speech}` — screen-reader speech
+//! capture and assertion commands.
 //!
 //! This module implements milestones M2.g1 (speech-dispatcher output module
-//! integration), M2.g2 (public `desktop_sr_*` CLI tools), and M2.g3
-//! (Appium + Orca concurrency contract).
+//! integration), M2.g2 (public `desktop_sr_*` CLI tools), M2.g3
+//! (Appium + Orca concurrency contract) and M3.b1 (the macOS custom speech
+//! synthesis provider).
 //!
 //! # Architecture
 //!
-//! A small Python speech-dispatcher output module
-//! (`fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py`) receives
-//! utterances from speech-dispatcher and writes them as NDJSON over a Unix
-//! domain socket.  The [`SpeechCaptureManager`] connects to that socket,
-//! reads events into a thread-safe buffer, and exposes query / assertion
-//! helpers consumed by the seven CLI commands below.
+//! Both platforms use the same shape: a *tap* installed where the speech
+//! would be synthesised, writing normalized [`SpeechEvent`]s as NDJSON to a
+//! Unix domain socket and appending the same lines to `<socket>.log` so that
+//! query commands can read a capture from a different process.
+//!
+//! * **Linux** — a speech-dispatcher output module,
+//!   `fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py`, fed by
+//!   Orca.
+//! * **macOS** — a custom speech *synthesis provider*,
+//!   `fixtures/computer-use/speech-provider/ah_speech_provider.m`: an
+//!   `AVSpeechSynthesisProviderAudioUnit` packaged as a
+//!   `com.apple.AudioUnit-Speech` app extension, which publishes a voice that
+//!   VoiceOver (or any `AVSpeechSynthesizer` client) can be pointed at.
+//!
+//! The wire schema is identical on both, deliberately: the same `text`,
+//! `kind`, `source`, `timestamp` and `seq` fields, differing only in the
+//! `source` value (`orca` vs `voiceover`). [`SpeechCaptureManager`] connects
+//! to the socket, reads events into a thread-safe buffer, and exposes query /
+//! assertion helpers consumed by the CLI commands below.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
@@ -103,15 +117,52 @@ impl SpeechEventBuffer {
 // Speech capture manager
 // ---------------------------------------------------------------------------
 
-/// Default Unix socket path used by the speech-dispatcher output module.
+/// Default Unix socket path used by the Linux speech-dispatcher output module.
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_SOCKET_PATH: &str = "/tmp/ah-speech-dispatcher.sock";
 
-/// Manages the lifecycle of Orca + speech-dispatcher capture.
+/// Default Unix socket path used by the macOS speech synthesis provider.
+///
+/// Must stay equal to `kAHDefaultSocketPath` in
+/// `fixtures/computer-use/speech-provider/ah_speech_provider.m`: an app
+/// extension inherits no environment from whoever started the capture, so a
+/// compiled-in default is the only thing that lets the tap write somewhere
+/// useful before `sr-start` has published a configuration.
+#[cfg(target_os = "macos")]
+const DEFAULT_SOCKET_PATH: &str = "/tmp/ah-speech-voiceover.sock";
+
+/// File the macOS speech provider extension reads its capture configuration
+/// from (`{"socket": "<path>"}`).
+///
+/// Must stay equal to `kAHConfigPath` in `ah_speech_provider.m`.
+#[cfg(target_os = "macos")]
+const MACOS_PROVIDER_CONFIG_PATH: &str = "/tmp/ah-speech-provider.json";
+
+/// The VoiceOver on/off toggle. It is a toggle, not a start, so
+/// [`voiceover_is_running`] gates every call to it.
+#[cfg(target_os = "macos")]
+const VOICEOVER_STARTER: &str =
+    "/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter";
+
+/// Whether VoiceOver is currently up.
+#[cfg(target_os = "macos")]
+fn voiceover_is_running() -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-f", "CoreServices/VoiceOver.app/Contents/MacOS/VoiceOver"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Manages the lifecycle of screen-reader speech capture.
 ///
 /// The manager:
-/// 1. Launches Orca with the custom speech-dispatcher output module.
-/// 2. Connects to the Unix socket and spawns a background reader task.
-/// 3. Buffers incoming [`SpeechEvent`]s for later query / assertion.
+/// 1. Binds the capture socket and makes the tap's configuration visible.
+/// 2. Starts the platform's screen reader (Orca on Linux, VoiceOver on macOS).
+/// 3. Spawns a background reader task that buffers incoming [`SpeechEvent`]s
+///    for later query / assertion.
 ///
 /// The background task is cancelled on [`SpeechCaptureManager::stop`].
 #[cfg(unix)]
@@ -120,8 +171,11 @@ pub struct SpeechCaptureManager {
     socket_path: PathBuf,
     /// Handle to the background reader task (if running).
     reader_handle: Option<tokio::task::JoinHandle<()>>,
-    /// Handle to the Orca child process (if we started it).
-    orca_process: Option<tokio::process::Child>,
+    /// Handle to the screen-reader child process, when the platform gives us
+    /// one to own. VoiceOver does not: `VoiceOverStarter` asks launchd to
+    /// bring it up and exits, so on macOS this stays `None` and
+    /// [`SpeechCaptureManager::stop`] toggles VoiceOver back off instead.
+    screen_reader_process: Option<tokio::process::Child>,
 }
 
 #[cfg(unix)]
@@ -131,11 +185,12 @@ impl SpeechCaptureManager {
             buffer: SpeechEventBuffer::new(),
             socket_path: socket_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH)),
             reader_handle: None,
-            orca_process: None,
+            screen_reader_process: None,
         }
     }
 
-    /// Start Orca with the custom output module and begin capture.
+    /// Start the platform screen reader against the Agent Harbor tap and
+    /// begin capture.
     pub async fn start(&mut self) -> Result<()> {
         // 1. Ensure the socket file does not already exist.
         if self.socket_path.exists() {
@@ -143,20 +198,13 @@ impl SpeechCaptureManager {
                 .context("failed to remove stale speech socket")?;
         }
 
-        // 2. Create the Unix listener *before* launching Orca so the
-        //    output module can connect immediately.
+        // 2. Create the Unix listener *before* starting the screen reader so
+        //    the tap can connect immediately.
         let listener = tokio::net::UnixListener::bind(&self.socket_path)
             .context("failed to bind speech capture socket")?;
 
-        // 3. Launch Orca with the AH output module.
-        //    speech-dispatcher must be configured to route to the
-        //    ah-agent-harbor module, which writes NDJSON to our socket.
-        let orca = tokio::process::Command::new("orca")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .context("failed to launch Orca screen reader — is it installed?")?;
-        self.orca_process = Some(orca);
+        // 3. Start the screen reader.
+        self.start_screen_reader().await?;
 
         // 4. Spawn the reader task.
         let buf = self.buffer.clone();
@@ -166,6 +214,69 @@ impl SpeechCaptureManager {
         self.reader_handle = Some(handle);
 
         Ok(())
+    }
+
+    /// Bring up Orca (Linux) or VoiceOver (macOS).
+    #[cfg(target_os = "linux")]
+    async fn start_screen_reader(&mut self) -> Result<()> {
+        // speech-dispatcher must be configured to route to the
+        // ah-agent-harbor module, which writes NDJSON to our socket.
+        let orca = tokio::process::Command::new("orca")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to launch Orca screen reader — is it installed?")?;
+        self.screen_reader_process = Some(orca);
+        Ok(())
+    }
+
+    /// Bring up VoiceOver against the speech provider extension.
+    ///
+    /// Two things have to be true before VoiceOver starts, and neither can be
+    /// passed to it as an argument:
+    ///
+    /// * the provider extension has to know where to write, which it learns
+    ///   from [`MACOS_PROVIDER_CONFIG_PATH`] because an app extension
+    ///   inherits no environment; and
+    /// * both the configuration and the socket have to be reachable by the
+    ///   extension, which runs as the *session* user under the App Sandbox
+    ///   while `ah` may be running as root.
+    #[cfg(target_os = "macos")]
+    async fn start_screen_reader(&mut self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = serde_json::json!({ "socket": self.socket_path.display().to_string() });
+        std::fs::write(
+            MACOS_PROVIDER_CONFIG_PATH,
+            serde_json::to_vec_pretty(&config)?,
+        )
+        .with_context(|| format!("failed to publish {MACOS_PROVIDER_CONFIG_PATH}"))?;
+        std::fs::set_permissions(
+            MACOS_PROVIDER_CONFIG_PATH,
+            std::fs::Permissions::from_mode(0o644),
+        )?;
+        std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o666))?;
+
+        // VoiceOverStarter *toggles*, so starting it while VoiceOver is up
+        // would silently turn capture off.
+        if !voiceover_is_running() {
+            let status = tokio::process::Command::new(VOICEOVER_STARTER)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .with_context(|| format!("failed to run {VOICEOVER_STARTER}"))?;
+            if !status.success() {
+                anyhow::bail!("{VOICEOVER_STARTER} exited with {status}");
+            }
+        }
+        Ok(())
+    }
+
+    /// No screen reader is wired up on this platform.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    async fn start_screen_reader(&mut self) -> Result<()> {
+        anyhow::bail!("speech capture is only implemented for Linux and macOS")
     }
 
     /// Background loop: accept a single client (the output module) and
@@ -202,15 +313,26 @@ impl SpeechCaptureManager {
         tracing::info!("speech capture reader: connection closed");
     }
 
-    /// Stop capture: kill the reader task and Orca process.
+    /// Stop capture: kill the reader task and the screen reader.
     pub async fn stop(&mut self) -> Result<()> {
         if let Some(handle) = self.reader_handle.take() {
             handle.abort();
             let _ = handle.await;
         }
 
-        if let Some(mut child) = self.orca_process.take() {
+        if let Some(mut child) = self.screen_reader_process.take() {
             let _ = child.kill().await;
+        }
+
+        // VoiceOver belongs to launchd rather than to us, so it is turned off
+        // with the same toggle that turned it on.
+        #[cfg(target_os = "macos")]
+        if voiceover_is_running() {
+            let _ = tokio::process::Command::new(VOICEOVER_STARTER)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
         }
 
         // Clean up socket.
@@ -403,13 +525,13 @@ pub struct SrAssertSpeechArgs {
 
 impl SrStartArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop sr-start is only supported on Linux");
+            anyhow::bail!("desktop sr-start is only supported on Linux and macOS");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut capture = ConcurrentSpeechCapture::new(Some(self.socket.clone()));
             capture.start().await?;
@@ -449,13 +571,13 @@ impl SrStartArgs {
 
 impl SrStopArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop sr-stop is only supported on Linux");
+            anyhow::bail!("desktop sr-stop is only supported on Linux and macOS");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let pid_path = self.socket.with_extension("pid");
             if pid_path.exists() {
@@ -497,13 +619,13 @@ impl SrStopArgs {
 
 impl SrGetSpeechArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop sr-get-speech is only supported on Linux");
+            anyhow::bail!("desktop sr-get-speech is only supported on Linux and macOS");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let events = read_events_from_log(&self.socket)?;
 
@@ -544,13 +666,13 @@ impl SrGetSpeechArgs {
 
 impl SrLastUtteranceArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop sr-last-utterance is only supported on Linux");
+            anyhow::bail!("desktop sr-last-utterance is only supported on Linux and macOS");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let events = read_events_from_log(&self.socket)?;
             let last = events.last().cloned();
@@ -784,13 +906,13 @@ impl SrSpeakElementArgs {
 
 impl SrAssertSpeechArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop sr-assert-speech is only supported on Linux");
+            anyhow::bail!("desktop sr-assert-speech is only supported on Linux and macOS");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let deadline =
                 tokio::time::Instant::now() + tokio::time::Duration::from_secs(self.timeout);
@@ -860,14 +982,29 @@ impl SrAssertSpeechArgs {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Read captured events from the NDJSON log file that the output module
-/// appends alongside the socket.
+/// The NDJSON log a tap appends alongside its socket.
 ///
-/// The output module writes to `<socket_path>.log` as a persistent log
-/// so that query commands can read events even across process boundaries.
-#[cfg(target_os = "linux")]
+/// The `.log` suffix is *appended* to the whole socket path rather than
+/// substituted for its extension: both taps spell it that way
+/// (`LOG_PATH = SOCKET_PATH + ".log"` in the speech-dispatcher module,
+/// `[_socketPath stringByAppendingString:@".log"]` in the macOS provider), so
+/// the default socket `…/ah-speech-voiceover.sock` is logged to
+/// `…/ah-speech-voiceover.sock.log`, not `…/ah-speech-voiceover.log`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn speech_log_path(socket_path: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.log", socket_path.display()))
+}
+
+/// Read captured events from the NDJSON log file that the tap appends
+/// alongside the socket.
+///
+/// The tap writes this log as well as the socket so that query commands can
+/// read a capture even across process boundaries — which is the normal case
+/// on both platforms, because the tap lives inside the screen reader's
+/// synthesis stack rather than inside `ah`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_events_from_log(socket_path: &std::path::Path) -> Result<Vec<SpeechEvent>> {
-    let log_path = socket_path.with_extension("log");
+    let log_path = speech_log_path(socket_path);
     if !log_path.exists() {
         return Ok(Vec::new());
     }
@@ -895,6 +1032,58 @@ fn read_events_from_log(socket_path: &std::path::Path) -> Result<Vec<SpeechEvent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The log suffix is appended to the whole socket path, never substituted
+    /// for its extension.
+    ///
+    /// Both taps spell it `<socket> + ".log"` — `LOG_PATH = SOCKET_PATH +
+    /// ".log"` in the speech-dispatcher output module, `[_socketPath
+    /// stringByAppendingString:@".log"]` in the macOS provider — so a
+    /// `Path::with_extension("log")` here looks for `…dispatcher.log` while
+    /// the tap is writing `…dispatcher.sock.log`. That is not a cosmetic
+    /// mismatch: it is why `ah desktop sr-get-speech` on **Linux** always
+    /// reported "No speech events captured.", reading a file that never
+    /// exists. The M2.g1 tests are `pending`, so this unit test is the only
+    /// thing standing between that regression and a shipped platform.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn speech_log_path_appends_the_suffix_instead_of_replacing_the_extension() {
+        // The Linux default socket. `with_extension("log")` yields
+        // `/tmp/ah-speech-dispatcher.log` here, which is the bug.
+        assert_eq!(
+            speech_log_path(std::path::Path::new("/tmp/ah-speech-dispatcher.sock")),
+            PathBuf::from("/tmp/ah-speech-dispatcher.sock.log"),
+        );
+        // The macOS default socket, same rule.
+        assert_eq!(
+            speech_log_path(std::path::Path::new("/tmp/ah-speech-voiceover.sock")),
+            PathBuf::from("/tmp/ah-speech-voiceover.sock.log"),
+        );
+        // A socket path with no extension at all: the suffix is still just
+        // appended, which happens to agree with `with_extension` — which is
+        // precisely why the extension-bearing cases above are the load-bearing
+        // ones.
+        assert_eq!(
+            speech_log_path(std::path::Path::new("/run/user/1000/ah-speech")),
+            PathBuf::from("/run/user/1000/ah-speech.log"),
+        );
+        // And a directory component carrying a dot must not be mistaken for
+        // the file's extension.
+        assert_eq!(
+            speech_log_path(std::path::Path::new("/tmp/ah.run/speech.sock")),
+            PathBuf::from("/tmp/ah.run/speech.sock.log"),
+        );
+
+        // The default the manager uses without an explicit `--socket` is
+        // covered by the constants above, so a change to either default keeps
+        // the same spelling.
+        assert_eq!(
+            speech_log_path(std::path::Path::new(DEFAULT_SOCKET_PATH))
+                .to_string_lossy()
+                .strip_suffix(".log"),
+            Some(DEFAULT_SOCKET_PATH),
+        );
+    }
 
     #[test]
     fn buffer_push_and_snapshot() {
