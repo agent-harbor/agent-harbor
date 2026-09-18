@@ -68,6 +68,10 @@ cache_key_inputs = [
   ".config/nextest.toml",
   ".pre-commit-config.yaml",
   ".yarnrc.yml",
+  # `.yarnrc.yml` sets `yarnPath` to the vendored release, so the bytes it
+  # points at are part of the dependency surface: without them yarn cannot
+  # start inside the image at all.
+  ".yarn/releases/*",
   "Cargo.lock",
   "Cargo.toml",
   "bins/**/Cargo.toml",

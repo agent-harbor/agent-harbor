@@ -1861,6 +1861,89 @@ fn production_recipe_dependency_inputs_match_tracked_files() {
     });
 }
 
+/// The materialized Layer-3 dependency context must carry the vendored yarn
+/// release that `.yarnrc.yml` points at.
+///
+/// `.yarnrc.yml` is itself a declared dependency input, but declaring it is
+/// not enough: it only names `yarnPath`, and the bytes it references are a
+/// separate tracked file. When the release is missing from the context, the
+/// dependency-warmup stage dies inside the image with
+/// `ENOENT ... .yarn/releases/yarn-<version>.cjs` and no starting point can be
+/// built, even though every declared glob matched a tracked file.
+///
+/// Deriving the expectation from `.yarnrc.yml` rather than hard-coding a
+/// version keeps this correct across yarn upgrades.
+#[test]
+fn dependency_context_carries_the_vendored_yarn_release() {
+    run_logged_dependency_recipe_test("dependency-context-vendored-yarn-release", |log| {
+        let repo = repo_root();
+        let yarnrc = fs::read_to_string(repo.join(".yarnrc.yml"))?;
+        let yarn_path = yarnrc
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("yarnPath:"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("`.yarnrc.yml` declares no yarnPath"))?;
+        anyhow::ensure!(
+            repo.join(yarn_path).is_file(),
+            "`.yarnrc.yml` yarnPath '{yarn_path}' is not a file in the repository"
+        );
+
+        let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        recipe_paths.sort();
+
+        let mut checked = BTreeSet::new();
+        for recipe_path in recipe_paths {
+            if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let recipe_text = fs::read_to_string(&recipe_path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            if recipe.layer3_source.is_none() {
+                continue;
+            }
+            // Only recipes whose warmup actually runs yarn need the release.
+            if !recipe.layer3_stages().iter().any(|stage| {
+                stage.script == "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+            }) {
+                continue;
+            }
+            let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+
+            let destination = tempfile::tempdir()?;
+            materialize_layer3_dependency_context(&recipe, &repo, destination.path())?;
+
+            let materialized = destination.path().join(yarn_path);
+            anyhow::ensure!(
+                materialized.is_file(),
+                "{} does not materialize the vendored yarn release '{yarn_path}'; \
+                 the dependency-warmup stage cannot start yarn inside the image",
+                relative_recipe.display()
+            );
+            let bytes = fs::metadata(&materialized)?.len();
+            anyhow::ensure!(
+                bytes > 0,
+                "materialized yarn release '{yarn_path}' is empty"
+            );
+
+            writeln!(
+                log,
+                "recipe={} yarn_path={yarn_path} bytes={bytes}",
+                relative_recipe.display()
+            )?;
+            checked.insert(relative_recipe);
+        }
+
+        anyhow::ensure!(
+            !checked.is_empty(),
+            "no yarn-warmup recipe was checked; the vendored yarn release would be unguarded"
+        );
+        Ok(())
+    });
+}
+
 #[test]
 fn dependency_warmup_recipes_materialize_executable_workspace_compiler_wrapper() {
     run_logged_dependency_recipe_test(
