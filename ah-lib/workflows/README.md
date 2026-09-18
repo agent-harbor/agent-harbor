@@ -34,7 +34,7 @@ rather than a silent behaviour change.
 ## Specification refinement (`ah spec refine` / `consolidate`)
 
 One round is bundle → review → triage → apply → consolidate; see
-[`specs/Public/Spec-Writing.md`](../../specs/Public/Spec-Writing.md).
+[`specs/Spec-Writing.md`](../../specs/Spec-Writing.md).
 
 | Template                                    | Variables                                                                      |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |

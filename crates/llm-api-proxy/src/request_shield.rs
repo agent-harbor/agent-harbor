@@ -4,14 +4,14 @@
 //! Outbound Secret Shielding — request-path tokenization (milestone M1).
 //!
 //! This module implements the **request path** of the tokenization engine
-//! described in `specs/Public/Outbound-Secret-Shielding.md`
+//! described in `specs/Outbound-Secret-Shielding.md`
 //! ("Tokenization engine → Request path"): exact occurrences of known secret
 //! values are replaced with their stable placeholder *before* the request is
 //! relayed upstream, so the provider never sees a real secret value.
 //!
 //! Matching is multi-pattern exact-match via [`aho_corasick`] over every string
 //! leaf of the already-parsed provider request body — the same parsed JSON the
-//! MITM uses for request capture (see `specs/Public/LLM-Request-Capture.md`).
+//! MITM uses for request capture (see `specs/LLM-Request-Capture.md`).
 //! Because Anthropic Messages, OpenAI Responses / Chat Completions, and Gemini
 //! all carry their prompt text, message content, tool-result content, and
 //! tool-call inputs as JSON string values, a recursive string-leaf walk shields
@@ -59,7 +59,7 @@ impl ShieldDirection {
 ///
 /// Carries the neutral placeholder (the secret's stable, non-sensitive name —
 /// **never** the real value) and the occurrence count, per
-/// `specs/Public/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
+/// `specs/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretShieldedEvent {
     /// Session identifier (the proxy uses the origin host as the session key).

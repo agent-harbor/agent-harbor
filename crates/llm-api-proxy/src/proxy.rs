@@ -3141,7 +3141,7 @@ pub struct RequestWaitTiming {
     /// throttles that were absorbed). Promoted from `warn!`-only logs to typed
     /// data the recorder turns into `SessionEvent`s the prevented-halts metric
     /// counts (Session-Analytics M1, see
-    /// `specs/Public/Prevented-Halts-Metric.md`).
+    /// `specs/Prevented-Halts-Metric.md`).
     pub prevented_halts: PreventedHaltEvidence,
 }
 
@@ -4575,7 +4575,7 @@ mod tests {
     /// logs) materializes into the recorded `SessionEvent`s the prevented-halts
     /// metric counts, with all absorbed-throttle attempts of one request folded
     /// into a single episode (Session-Analytics M1;
-    /// specs/Public/Prevented-Halts-Metric.md).
+    /// specs/Prevented-Halts-Metric.md).
     #[test]
     fn prevented_halt_evidence_materializes_objective_session_events() {
         use ah_rest_api_contract::SessionEvent;

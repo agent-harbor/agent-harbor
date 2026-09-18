@@ -8,7 +8,7 @@
  *
  *  - `deriveProjectName` — `ah spec`'s project-directory name.
  *  - `kebabStemFromGoal` / `inferOutputPath` — `ah plan`'s output filename,
- *    per `specs/Public/Iterative-Planning.md` §"Output path".
+ *    per `specs/Iterative-Planning.md` §"Output path".
  */
 
 /** Words dropped before taking a project name from a description. */

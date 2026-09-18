@@ -4,9 +4,9 @@
 //! Outbound Secret Shielding configuration types.
 //!
 //! These types describe the `[secret-shielding]` manifest declared in
-//! [Configuration](../../../specs/Public/Configuration.md) and consumed by the
+//! [Configuration](../../../specs/Configuration.md) and consumed by the
 //! LLM MITM proxy (see
-//! [Outbound-Secret-Shielding](../../../specs/Public/Outbound-Secret-Shielding.md)).
+//! [Outbound-Secret-Shielding](../../../specs/Outbound-Secret-Shielding.md)).
 //!
 //! The manifest declares which **local project secrets** the proxy must keep out
 //! of provider traffic. Known-value sources (files/globs, env vars, explicit

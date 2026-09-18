@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 //! @tag ah-remote-session-daemon ssh-remote-sessions m9 inplace layer1
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 //!
 //! Layer-1 unit tests for the **in-place** server backend (SSH-Remote-Sessions
 //! milestone M9, §1.1). These drive the handle-based `FsRequest::{Open,Create,

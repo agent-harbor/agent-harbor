@@ -4,7 +4,7 @@
 #
 # SC25 C4a — Claude Code `Thinking` hook.
 #
-# Per `specs/Public/AHR-Event-Fusion.md §Design` step 4: structured
+# Per `specs/AHR-Event-Fusion.md §Design` step 4: structured
 # agent-thought events feed the AHR's `agent_thinking` channel so
 # time-travel UI can highlight reasoning passes alongside tool
 # boundaries.  Claude Code emits this hook around each extended-

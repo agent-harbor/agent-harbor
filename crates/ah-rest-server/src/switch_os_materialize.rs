@@ -9,7 +9,7 @@
 //! the handle to continue on. **M2 continues from that seam**: it captures the
 //! leader's fenced filesystem state as a content-addressed snapshot, reconstructs
 //! the version-controlled working tree on the target, and resumes the session
-//! there. Per `specs/Public/Session-Leadership-Migration.md`, every step **reuses
+//! there. Per `specs/Session-Leadership-Migration.md`, every step **reuses
 //! an existing primitive** — no new digest, no second sync mechanism:
 //!
 //! 1. **Capture/publish the fenced snapshot** — the leader's VCS-tracked state is

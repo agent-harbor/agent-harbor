@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Session lifecycle primitives shared by `ah browser` and `ah desktop`: process-tree ancestor walk, on-disk entity registry, attach handoff, idle reaping. See specs/Public/Automation-Session-Lifecycle.md."
+description = "Session lifecycle primitives shared by `ah browser` and `ah desktop`: process-tree ancestor walk, on-disk entity registry, attach handoff, idle reaping. See specs/Automation-Session-Lifecycle.md."
 
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }

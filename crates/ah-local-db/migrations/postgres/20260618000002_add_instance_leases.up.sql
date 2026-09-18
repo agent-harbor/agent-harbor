@@ -1,7 +1,7 @@
 -- Durable-Execution-State-and-HA M1: instance-lease schema (PostgreSQL).
 --
 -- PostgreSQL equivalent of the SQLite `instance_leases` migration. See
--- specs/Public/Durable-Execution-State-and-HA.md §1/§2/§4 and the SQLite
+-- specs/Durable-Execution-State-and-HA.md §1/§2/§4 and the SQLite
 -- up-migration for the full design narrative (the I1/I2/I3 write-ahead
 -- invariants, the two lease kinds, and the splittable shard key).
 --

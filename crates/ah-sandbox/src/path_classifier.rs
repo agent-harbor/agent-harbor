@@ -4,7 +4,7 @@
 //! Cross-platform path classifier for the agent-harbor sandbox.
 //!
 //! Categorises a filesystem path into one of the six classes from
-//! [`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`] §5.2 (the
+//! [`specs/Sandboxing/Local-Sandboxing-on-Windows.md`] §5.2 (the
 //! semantics generalise unchanged to Linux and macOS):
 //!
 //! 1. **Workspace** — full overlay; writable; discarded at teardown.

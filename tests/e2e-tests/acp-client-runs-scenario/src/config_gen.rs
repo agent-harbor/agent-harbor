@@ -144,7 +144,7 @@ pub fn generate_opencode_config(
     let config_filename = format!("opencode-{}.jsonc", session_id);
     let config_path = working_dir.join(config_filename);
 
-    // See specs/Public/3rd-Party-Agents/OpenCode.md for configuration details.
+    // See specs/3rd-Party-Agents/OpenCode.md for configuration details.
     let config = json!({
         "$schema": "https://opencode.ai/config.json",
         "provider": {
@@ -350,7 +350,7 @@ pub fn generate_opencode_config_with_options(
     let config_path = working_dir.join(config_filename);
 
     // Determine npm package and baseURL based on API style
-    // See specs/Public/3rd-Party-Agents/OpenCode.md § API Style Configuration
+    // See specs/3rd-Party-Agents/OpenCode.md § API Style Configuration
     let (npm_package, base_url) = match options.api_style {
         ApiStyle::OpenAi => (
             "@ai-sdk/openai-compatible",

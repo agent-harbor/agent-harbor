@@ -3,7 +3,7 @@
 
 //! Rust data shapes for the Notification Routing subsystem.
 //!
-//! Mirrors the types described in `specs/Public/Notification-Routing.md`
+//! Mirrors the types described in `specs/Notification-Routing.md`
 //! sections "Notification Data Model", "Route Data Model", and
 //! "Sink Trait".  This module is purely declarative: it does NOT contain
 //! the `Sink` trait implementation (that lands in A.2) or the route

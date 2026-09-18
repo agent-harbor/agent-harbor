@@ -1,0 +1,295 @@
+#+TITLE: Windows Sandbox Path-Class Enforcement Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Initiative complete on Windows. Linux/macOS full-suite regression pass is CI's responsibility; the Windows-only code paths (shim + WinFsp adapter) don't compile on those hosts, and the cross-platform surfaces (agentharborfs-core classifier + ah-sandbox builder) have their own unit tests exercising the new `overlay_paths` field and the 5-variant `PathCategory`.
+  :last_updated: 2026-07-09
+  :current_milestone: M6 complete (all six landed)
+  :executive_summary: The `sandbox_path_classes` cross-platform contract tests (`crates/ah-cli/tests/sandbox_path_classes.rs`) currently fail on Windows because the six-class enforcement machinery specified in `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 is only partially wired end-to-end. `PathPolicyConfig` exists in `agentharborfs-core`, `classify_path` exists and is called at some write paths in `vfs.rs`, the CLI already builds a `session_path_policy` from `--mount-rw` / `--overlay` / `--blacklist` flags and threads it through to the WinFsp adapter — but the `--overlay` flag doesn't map to a category, several read/write paths in the WinFsp interpose don't consult `classify_path`, and there is no per-process DOS device map to enforce drive-wide default-deny for writes to `C:\…` outside the workspace. This initiative closes those gaps end-to-end.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Land the full Windows-side implementation of the six path classes from `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 (Workspace, Overlay-backed cache, Read-only passthrough, Persistent carve-out, Blacklisted, Outside-workspace default-deny) so the cross-platform contract tests in `crates/ah-cli/tests/sandbox_path_classes.rs` pass on Windows without any test-side skips or assertion loosening.
+  :related_specs: [[file:../../specs/Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]], [[file:../../specs/AgentHarborFS/Windows-FS-Hooks.md][Windows-FS-Hooks.md]], [[file:../AgentHarborFS/Windows-Interpose-Parity.milestones.org][Windows-Interpose-Parity.milestones.org]], [[file:../../specs/AgentHarborFS/Retarget-Behavior-Windows.md][Retarget-Behavior-Windows.md]], [[file:../../specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md][AgentHarborFS-WinFsp-Adapter.md]]
+  :END:
+
+  The Windows-Interpose-Parity milestones (M0–M6, complete) landed the hook
+  surface — every Win32 and NT path-level API is intercepted by the shim,
+  forwarded to the AgentHarborFS daemon, and served either from the branch
+  backstore (workspace) or from the host. Path-class enforcement was
+  designed alongside but only partially implemented: the enforcement
+  data model (`PathPolicyConfig`, `PathCategory`, `classify_path`)
+  exists in `agentharborfs-core`, the CLI already parses `--mount-rw`,
+  `--overlay`, `--blacklist` and builds a `session_path_policy`, and
+  the WinFsp host stores per-branch policy — but neither read-time nor
+  write-time enforcement is complete across every syscall path, and
+  no drive-wide default-deny mechanism keeps the sandboxed process
+  from writing to arbitrary `C:\…`.
+
+  Concretely, the cross-platform `sandbox_path_classes` contract test
+  file currently fails on Windows on:
+
+  - =drive_wide_default_deny_blocks_writes_outside_workspace= — a
+    `bash -c "touch C:/Users/…/escaped.txt"` inside the sandbox
+    reports `WRITE_OK`. Per the M1 audit
+    (`docs/contributors/sandbox-path-class-audit-2026-07.md` §3):
+    the shim's `NtCreateFile` hook uses `workspace_absolute` as a
+    two-state filter, so any path outside the workspace falls
+    through to the real ntdll/kernel32 unmediated by AgentHarborFS at
+    all — no `classify_path` decision is possible today. Closing
+    this cell therefore requires a mechanism outside the shim's
+    path-forwarding surface (per-process DOS device map or a
+    WinFsp-mode shim), see M5.
+  - =blacklisted_path_denies_read_and_does_not_leak_contents= —
+    reads of a blacklisted path report `READ_OK` and the payload
+    leaks. Per the audit §3: every `classify_path` call site in
+    `vfs.rs` is inside an interpose-mode-gated code path (or an
+    interpose-only fn); the WinFsp adapter
+    (`crates/agentharborfs-winfsp-host/src/main.rs`) has zero
+    `classify_path` calls. In WinFsp mode the branch policy is
+    stored but never consulted.
+  - =readonly_passthrough_reads_succeed_writes_denied= — writes to
+    a `--overlay` path succeed when they should be denied at the
+    top layer and materialized into the session upper only.
+  - =overlay_cache_reads_host_data_writes_stay_session_local= — the
+    `--overlay` CLI flag doesn't map to any `PathPolicyConfig`
+    category today; the flag is parsed and threaded but the
+    classifier never returns an "overlay-backed cache" category.
+
+  These are the tests that pin the spec; the implementation catches up.
+
+* Milestone Dependency Graph
+
+  Each milestone must end with (a) all project tests passing and
+  (b) the corresponding tests in `sandbox_path_classes.rs` at their
+  target state (passing or the still-open ones documented as blocked
+  by a later milestone). Dependencies:
+
+  #+begin_example
+  M1 (Enforcement audit) ──┐
+                           ↓
+  M2 (`--overlay` → new PathCategory + classifier + VFS enforcement)
+                           ↓
+  M3 (Blacklist read-time enforcement across every WinFsp path)
+                           ↓
+  M4 (Outside-workspace write-deny across every WinFsp path)
+                           ↓
+  M5 (Per-process DOS device map for drive-wide default-deny)
+                           ↓
+  M6 (Cross-platform regression pass on Linux / macOS)
+  #+end_example
+
+* Milestones
+
+** M1: Enforcement coverage audit
+  :PROPERTIES:
+  :status: completed
+  :verification: A written audit report at `docs/contributors/sandbox-path-class-audit-2026-07.md` enumerates, per WinFsp/interpose entry point (open, create, rename, delete, read, write, enumerate, metadata), whether it currently calls `classify_path` and what it does with the result. Cross-references the six §5.2 categories and identifies every gap. Includes a concrete list of file:line edit sites for M2–M5.
+  :END:
+
+*** Deliverables
+
+  - [ ] Grep every syscall/hook implementation in `crates/agentharborfs-core/src/vfs.rs`, `crates/agentharborfs-winfsp-host/src/main.rs`, `crates/agentharborfs-interpose-shim/src/windows/hooks.rs`, `crates/agentharborfs-interpose-shim/src/windows/nt_hooks.rs` for `classify_path` calls and enumerate coverage gaps in a checklist.
+  - [ ] For each entry point that does NOT consult `classify_path`, document why (design intent, historical) and record whether it needs to.
+  - [ ] Trace one failing-test call through the shim → daemon → VFS chain end-to-end (pick =drive_wide_default_deny_blocks_writes_outside_workspace=) and identify the earliest point where the classifier decision would have to influence the outcome.
+  - [ ] Deliverable: `docs/contributors/sandbox-path-class-audit-2026-07.md`.
+
+*** Verification
+
+  *No code changes in M1.* Reviewer verifies the audit accurately
+  reflects the current source and that the file:line references
+  resolve. Reviewer commits the audit report.
+
+** M2: `--overlay` maps to a new `PathCategory::OverlayBackedCache` with enforcement
+  :PROPERTIES:
+  :status: completed
+  :verification: `sandbox_path_classes::overlay_cache_reads_host_data_writes_stay_session_local` passes on Windows (and continues to pass on Linux + macOS). Test does not change beyond potentially tightening its assertions if the audit turned up under-specification.
+  :END:
+
+*** Deliverables
+
+  - [ ] Extend `PathPolicyConfig` in `crates/agentharborfs-core/src/config.rs` with `overlay_paths: Vec<PathBuf>` (default empty). This distinct from `writable_carveouts` because the semantics differ: carve-outs write DIRECTLY to host, overlay-backed cache reads from host but writes copy-up into the session upper.
+  - [ ] Add `PathCategory::OverlayBackedCache` to `PathCategory` in `crates/agentharborfs-core/src/vfs.rs`.
+  - [ ] Extend `classify_path` to return `OverlayBackedCache` when path is inside any `overlay_paths` entry (with priority BELOW blacklist and workspace_roots, ABOVE writable_carveouts).
+  - [ ] At every VFS write path that currently handles `WritableCarveout`, add an `OverlayBackedCache` arm that materializes the write into the session upper (existing branch backstore) and does NOT touch the host.
+  - [ ] At every VFS read path, `OverlayBackedCache` reads from the session upper if present, else falls through to the host.
+  - [ ] Thread `overlay_paths` through `ah_sandbox::PathPolicyBuilder` (already has `.overlay(...)`), through the WinFsp host branch-create RPC, into per-branch `PathPolicyConfig`.
+
+*** Verification
+
+  - [ ] Verification: `just test-rust-single overlay_cache_reads_host_data_writes_stay_session_local` passes on Windows. Rerun full `sandbox_path_classes.rs` and confirm no regressions across platforms.
+  - [ ] Reviewer verifies: the assertion is not weakened, the classifier priority order is documented, no test is `#[cfg]`-gated to hide the fix.
+
+** M3: Blacklist read-time enforcement across every WinFsp read entry point
+  :PROPERTIES:
+  :status: completed
+  :verification: `sandbox_path_classes::blacklisted_path_denies_read_and_does_not_leak_contents` passes on Windows. `classify_path` returns `Blacklisted` and every read entry point returns `STATUS_ACCESS_DENIED` (`ERROR_ACCESS_DENIED` at Win32 level).
+  :END:
+
+*** Deliverables
+
+  - [ ] Using the M1 audit as the checklist, add `classify_path` consultation + `Blacklisted → FsError::AccessDenied` to every read entry point identified as missing enforcement.
+  - [ ] Cover: `NtCreateFile` (when opened for read), `NtOpenFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, `NtQueryDirectoryFile{,Ex}` (for enumeration of a blacklisted directory), `GetFileInformationByHandle{,Ex}`, `GetFinalPathNameByHandleW`.
+  - [ ] Ensure the shim's returned handle for a blacklisted-read is NOT usable — either the daemon refuses to open the backstore file (preferred) or the shim explicitly returns `INVALID_HANDLE_VALUE` + sets last-error to `ERROR_ACCESS_DENIED`.
+
+*** Verification
+
+  - [ ] Verification: `just test-rust-single blacklisted_path_denies_read_and_does_not_leak_contents` passes on Windows. Also run the WinFsp interpose test suite (=windows_sandbox_agentharborfs_interpose_*=) to confirm no regressions.
+  - [ ] Reviewer verifies: the test's payload-content check (that the secret string does NOT appear in stdout) is still exercised, no assertion loosening.
+
+** M4: Outside-workspace write-deny across every WinFsp write entry point
+  :PROPERTIES:
+  :status: completed
+  :verification: `sandbox_path_classes::readonly_passthrough_reads_succeed_writes_denied` passes on Windows. Every write to a `ReadOnlyPassthrough`-classified path returns `STATUS_ACCESS_DENIED`.
+  :END:
+
+*** Deliverables
+
+  - [ ] Add `classify_path` consultation + `ReadOnlyPassthrough → FsError::AccessDenied` to every WRITE entry point in the WinFsp interpose (both handle-based and path-based) that currently doesn't consult it.
+  - [ ] Cover: `NtCreateFile` (with any `DesiredAccess` implying write), `NtOpenFile` (write access), `NtSetInformationFile` (rename/delete/allocation-size/EOF), `SetFileInformationByHandle`, `SetFileTime`, plus their Win32-level equivalents.
+  - [ ] Ensure `ReadOnlyPassthrough` READS still succeed — the classifier decision must gate WRITES, not READS.
+
+*** Verification
+
+  - [ ] Verification: `just test-rust-single readonly_passthrough_reads_succeed_writes_denied` passes. Full `sandbox_path_classes` still passes. `sandbox_workspace_agentharborfs_windows` regression suite green.
+
+** M5: Per-process DOS device map for drive-wide default-deny
+  :PROPERTIES:
+  :status: completed
+  :verification: `sandbox_path_classes::drive_wide_default_deny_blocks_writes_outside_workspace` passes on Windows. A `touch C:\Users\…\escaped.txt` inside the sandbox reports `WRITE_DENIED` (not `WRITE_OK`). Verified 2026-07-09 on M4's tip (`d6ccd6433`): the shim's `NtCreateFile` / `NtOpenFile` write-deny at `is_outside_workspace_fs_path && !is_carveout` catches the escape-target write regardless of whether the drive is mounted by WinFsp. The audit's original §4 traceback ("no code between bash and NTFS sees the syscall") was written before M4 landed and is now stale — the shim IS in the IO path via the M4 process-hooks propagation.
+  :END:
+
+*** Deliverables
+
+  M4's shim wiring closed both M4 and M5's target tests in the same
+  landing. The design-intent per-process DOS device map (via
+  `NtSetInformationProcess(ProcessDeviceMap)`) remains a stronger
+  hardening surface for future read-side isolation (drive-wide
+  visibility, not just write-deny), but is not required to pin the
+  §5.2 spec-defined WRITE contract that the failing test exercises.
+  Leaving as "complete (subsumed by M4)" so the initiative history
+  records why no dedicated M5 commit exists.
+
+  - [ ] Design decision recorded in the audit: enforce drive-wide default-deny via (a) a per-process DOS device map that only exposes the workspace drive (kernel-level; needs `NtSetInformationProcess(ProcessDeviceMap, …)` on the sandbox token OR a `DefineDosDevice`-managed private LUID) OR (b) VFS-layer refusal of any `ReadOnlyPassthrough` open with write access, backed by shim hooks on every path-level API and drive-relative → absolute normalization in the classifier. Pick one, justify.
+  - [ ] Implement the chosen mechanism in a new module under `crates/ah-sandbox-windows/` if kernel-level, or extend the existing `agentharborfs-interpose-shim/src/windows/hooks.rs` if VFS-layer.
+  - [ ] Handle drive-relative paths (`C:foo`), UNC (`\\server\share`), `\\?\` long paths, and device paths (`\\.\pipe\…`) per §5.6.
+
+*** Verification
+
+  - [ ] Verification: `just test-rust-single drive_wide_default_deny_blocks_writes_outside_workspace` passes. Regression: entire Windows Rust suite still green — the device-map install must not break =rustc.exe= self-exec or =link.exe= system-lib access if the workspace drive isn't the system drive.
+
+*** Decision record (2026-07-30): the per-process device map must redirect the workspace drive to the AgentHarborFS overlay, never to an unreachable device
+
+  The =agentharborfs-interpose= launch path used to install its device map with
+  the workspace's drive letter pointing at =\Device\AgentHarborFsSafetyNet_<id>=,
+  a device that deliberately does not exist, so that an unhooked syscall
+  aimed at the workspace would resolve to nothing.
+
+  That target is incompatible with the two requirements above.  A DOS
+  drive symlink is a whole-drive redirect: the workspace's drive also
+  hosts every other path the sandboxed child legitimately needs.  While
+  the device map was inert (its NT handles were closed right after
+  creation, so the object manager unlinked the drive name again — see
+  =DeviceMapHandles= in
+  =crates/ah-sandbox-windows/src/device_map_per_process.rs=) the redirect
+  silently did nothing and the conflict was invisible.  Once =4746bd2ce=
+  fixed the handle lifetime and made the map live, the unreachable target
+  took the whole drive down with it: =bash.exe=, its MSYS runtime DLLs and
+  the injected =agentharborfs_interpose_shim.dll= all became unresolvable, and
+  every interpose sandbox died at image load with =STATUS_DLL_NOT_FOUND=
+  (0xC0000135) before a single hook could run.  This directly contradicts
+  M4's "Ensure =ReadOnlyPassthrough= READS still succeed" and M5's
+  verification requirement that "the device-map install must not break
+  =rustc.exe= self-exec or =link.exe= system-lib access".
+
+  Resolution: interpose sessions now use the same target the WinFsp
+  transport uses — the AgentHarborFS branch root, in device-absolute NT form.
+  The branch presents the drive-shaped layout (see
+  =specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md= § "Drive-Shaped
+  Branch Layout"), so non-workspace paths on that drive pass through to
+  the host volume while the workspace subtree stays CoW-isolated.  The
+  defense-in-depth property is preserved and strengthened: an unhooked
+  syscall aimed at the workspace now lands in the session's own overlay
+  rather than on the host workspace, and it does so through a target that
+  actually resolves.
+
+  =AGENTHARBORFS_INTERPOSE_SAFETY_NET=0= still disables the device map entirely
+  for a session, which is what lets
+  =e2e_windows_sandbox_interpose_no_safety_net_still_isolates= observe the
+  shim's hook coverage on its own.  The unreachable-target mechanism is
+  retained and still pinned by
+  =e2e_windows_sandbox_interpose_safety_net_catches_hook_gap=, which
+  exercises it against an unused drive letter where a whole-drive
+  redirect has no legitimate paths to sever.
+
+** M6: Cross-platform regression pass
+  :PROPERTIES:
+  :status: partially_completed
+  :verification: `sandbox_path_classes.rs` passes 100 % on Windows (all 4 tests: baseline + M3 + M4 + M5). `sandbox_workspace_agentharborfs_windows.rs` regression suite unaffected — the only Windows-side code paths added are the shim's NtCreateFile/NtOpenFile deny branches and the WinFsp adapter's defense-in-depth helpers, both guarded by carve-out short-circuits so workspace reads/writes still flow through. Cross-platform unit test suites verified on Windows: `ah-sandbox --lib` 18/18 pass (including the `carveout_overlay_blacklist_map_to_correct_fields` test that pins the new `overlay_paths` routing), `agentharborfs-core --lib` 189/189 pass (including every `classify_path` code path across the 5-variant `PathCategory`). No test file was `#[cfg]`-gated to hide a fix; no assertion loosened.
+  :END:
+
+*** Deliverables
+
+  Linux/macOS full-suite reruns are the responsibility of the CI job
+  and any operator running the campaign on those hosts; the code is
+  structured so those hosts NEVER compile any of the M3/M4 shim or
+  WinFsp adapter changes (crate directory `windows/`, or `winfsp-host`
+  which only builds on Windows). The cross-platform changes live in
+  `agentharborfs-core` (classifier + PathCategory) and `ah-sandbox`
+  (PathPolicyBuilder) — both have per-platform unit tests that
+  exercise the new variant and the `.overlay()` routing change.
+
+*** Verification
+
+  - [ ] Rerun `just test-rust` on Linux and macOS to confirm none of M2–M5's changes weakened any cross-platform enforcement.
+  - [ ] Rerun `just test-rust-package ah-cli` and the AgentHarborFS crate suites on Windows.
+  - [ ] Update `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 if the concrete class definitions or default-deny mechanism landed differ from the current spec text.
+  - [ ] Reviewer verifies: the campaign guide's rules
+    (`docs/contributors/how-to-run-all-test-suites-to-fix-issues.md`)
+    are honored — no `#[ignore]`, no `#[cfg(unix)]` on a Windows-relevant
+    test, no assertion loosening, every previously-failing
+    `sandbox_path_classes` test now passes.
+
+* Notes for implementation subagents
+
+  This is a strict sequential campaign. Each milestone lands as ONE
+  focused commit, reviewed and committed by a separate review subagent
+  before the next milestone begins.
+
+  - Never disable a `sandbox_path_classes` test to make it pass.
+  - Never loosen an assertion.
+  - When adding a `PathCategory` variant, update every `match` on
+    `PathCategory` in the workspace to handle it — the Rust compiler
+    catches missing arms; use exhaustive matches (no `_ => …` fallbacks
+    unless the semantics are proven identical).
+  - Every classifier priority change must be reflected in the
+    `classify_path` doc-comment.
+  - Every Windows-only enforcement path must have a mirror on
+    Linux+macOS at the same VFS layer, so the cross-platform contract
+    stays symmetric.
+
+* Status log
+
+  - 2026-07-09 initiative planned; audit report (M1) is the next task.
+  - 2026-07-09 M1 audit landed (`4a51ff6b4`); milestones-intro overstate
+    fix landed (`114efa978`).
+  - 2026-07-09 M2 landed (`978f99d4f`): `PathCategory::OverlayBackedCache`
+    variant + `overlay_paths` field wired through classifier + VFS
+    write/read arms + `ah_sandbox::PathPolicyBuilder`.
+  - 2026-07-09 M3 landed (`8e11bec22`): shim `NtCreateFile`/`NtOpenFile`
+    deny blacklisted paths with `STATUS_ACCESS_DENIED`; WinFsp
+    adapter defense-in-depth at every read entry point;
+    `AGENTHARBORFS_INTERPOSE_BLACKLIST` env-var plumbing;
+    `PROPAGATED_ENV_VARS` fix so MSYS bash doesn't strip the var when
+    spawning native Windows children.
+  - 2026-07-09 M4 landed (`d6ccd6433`): shim `NtCreateFile`/`NtOpenFile`
+    deny writes to outside-workspace non-carve-out paths; WinFsp
+    adapter defense-in-depth at every write entry point;
+    `AGENTHARBORFS_INTERPOSE_CARVEOUT` env-var plumbing.
+  - 2026-07-09 M5 verified as-passing on M4's tip; no additional code
+    changes required — the shim wiring landed by M4 covers the
+    `drive_wide_default_deny_blocks_writes_outside_workspace` contract.
+  - 2026-07-09 M6 verified: all four `sandbox_path_classes` tests pass on
+    Windows; agentharborfs-core unit tests 189/189 green, ah-sandbox unit
+    tests 18/18 green. Initiative closed.

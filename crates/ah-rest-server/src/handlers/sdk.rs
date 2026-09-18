@@ -2403,9 +2403,9 @@ fn default_agent() -> AgentChoice {
 /// The agent a session falls back to, as the DEPLOYMENT configured it.
 ///
 /// `execution.default-agent` / `execution.default-model` are documented in
-/// `specs/Public/Configuration.md` as "the default agent to use when not
+/// `specs/Configuration.md` as "the default agent to use when not
 /// specified in [the] task creation request", and a sub-session is exactly
-/// that case: `specs/Public/Task-Orchestration-SDK.md` §`spawnSession` says
+/// that case: `specs/Task-Orchestration-SDK.md` §`spawnSession` says
 /// the server fills the rest of the request in "from the parent task's
 /// `agents`" — and an `ah exec` workflow task deliberately carries NONE
 /// (`ah-cli/src/exec_cmd.rs`: a workflow run must not launch an agent
@@ -2711,7 +2711,7 @@ pub(crate) fn resolve_envelope_agent(
             //
             // The DEPLOYMENT's default is still honoured, because it is not a
             // silent one: `execution.default-agent` is a name an operator wrote
-            // down, documented in `specs/Public/Configuration.md` as "the
+            // down, documented in `specs/Configuration.md` as "the
             // default agent to use when not specified in the task creation
             // request". What is removed is the invented fallback beneath it —
             // the hardcoded Claude of [`default_agent`], which no operator ever

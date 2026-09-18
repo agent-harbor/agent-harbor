@@ -4,7 +4,7 @@
 //! Adapter-level unit tests for GitHub-Channel M1.
 //!
 //! Four tests, mirroring the verification entries in
-//! `specs/Public/GitHub-Channel.milestones.org`:
+//! `milestones/GitHub-Channel.milestones.org`:
 //!
 //! - `github_app_jwt_signing` — sign a JWT with the test fixture PEM
 //!   and decode/verify with the public half; assert iat/exp claims

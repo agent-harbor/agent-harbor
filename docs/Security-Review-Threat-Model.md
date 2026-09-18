@@ -12,11 +12,11 @@ integrity, and the VM/devcontainer environments used to run reviewers.
 
 Related references:
 
-- [Platform Login and Credential Sync](../specs/Public/Platform-Login-and-Credential-Sync.md)
-- [Credentials Management](../specs/Public/Credentials-Management.md)
-- [Credentials Integration Audit](../specs/Public/Credentials-Integration-Audit.md)
-- [Project VM Recipes](../specs/Public/Project-VM-Recipes.md)
-- [Devcontainer Design](../specs/Public/Nix-Devcontainer/Devcontainer-Design.md)
+- [Platform Login and Credential Sync](../specs/Platform-Login-and-Credential-Sync.md)
+- [Credentials Management](../specs/Credentials-Management.md)
+- [Credentials Integration Audit](../specs/Credentials-Integration-Audit.md)
+- [Project VM Recipes](../specs/Project-VM-Recipes.md)
+- [Devcontainer Design](../specs/Nix-Devcontainer/Devcontainer-Design.md)
 - [How to Confirm and Fix Security Issues](contributors/how-to-confirm-and-fix-security-issues.md)
 
 ## Security Objectives

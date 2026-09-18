@@ -698,17 +698,17 @@ fn run_regression(log: &mut TestLog) -> Result<()> {
             "child populated the ambient suite socket directory"
         );
 
-        // `specs/Public/<Project>/`, the layout `specs/Public/CLI.md` and
+        // `specs/<Project>/`, the layout `specs/CLI.md` and
         // `ah-lib/specs/Feature-Catalog.md` describe and which `--output-dir`
         // defaults to since M31; it used to default to a bare `specs/`. The
         // prefix is incidental to what this test pins — that each namespace
         // wrote its OWN project and only its own — so both halves stay: the
         // positive proves the suite landed, the negative proves it did not
         // land in the other namespace's workspace.
-        anyhow::ensure!(first.exists("specs/Public/namespace-alpha/Spec.md"));
-        anyhow::ensure!(!first.exists("specs/Public/namespace-beta/Spec.md"));
-        anyhow::ensure!(second.exists("specs/Public/namespace-beta/Spec.md"));
-        anyhow::ensure!(!second.exists("specs/Public/namespace-alpha/Spec.md"));
+        anyhow::ensure!(first.exists("specs/namespace-alpha/Spec.md"));
+        anyhow::ensure!(!first.exists("specs/namespace-beta/Spec.md"));
+        anyhow::ensure!(second.exists("specs/namespace-beta/Spec.md"));
+        anyhow::ensure!(!second.exists("specs/namespace-alpha/Spec.md"));
         let first_trace = first.prompt_trace();
         let second_trace = second.prompt_trace();
         log.append(format!(

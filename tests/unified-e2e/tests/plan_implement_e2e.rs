@@ -139,7 +139,7 @@ const VALID_PLAN: &str = r#"#+TITLE: Valid Test Plan
 * Introduction
   :PROPERTIES:
   :initiative_goals: Validate the milestone checker against a known-good plan
-  :related_specs: specs/Public/Status-Files.md
+  :related_specs: specs/Status-Files.md
   :END:
 
 * Milestones
@@ -845,12 +845,12 @@ async fn plan_implement_rejects_an_unknown_selector_in_every_mode() {
 /// shipped, marked complete, unable to read any real campaign file:
 ///
 ///   $ ah implement --dry-run --agent claude \
-///       specs/Public/ah-workflow-commands.milestones.org M24
+///       milestones/ah-workflow-commands.milestones.org M24
 ///   Error in rigid implement loop: Maximum call stack size exceeded
 ///
 /// The overflow was in the TypeScript org parser the loop drivers load, which
 /// recursed once per token; the threshold sat near 95 KB, so nineteen of the
-/// eighty-four plans in `specs/Public/` were over it. The fixture here is a
+/// eighty-four plans in `specs/` were over it. The fixture here is a
 /// checked-in file rather than a generated one on purpose: a generated fixture
 /// is a size someone chose, and the size that broke this was the size the
 /// repository already had.
@@ -863,7 +863,7 @@ async fn plan_implement_dry_run_on_a_production_size_plan() {
         .and_then(|p| p.parent())
         .expect("tests/unified-e2e sits two levels below the workspace root")
         .to_path_buf();
-    let plan_path = repo_root.join("specs/Public/ah-workflow-commands.milestones.org");
+    let plan_path = repo_root.join("milestones/ah-workflow-commands.milestones.org");
     assert!(
         plan_path.exists(),
         "the campaign plan is missing at {}",

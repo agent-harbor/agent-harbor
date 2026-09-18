@@ -22,7 +22,7 @@
 //! - Before server ack: Action bar shows STOP button, hides GO/OPTIONS
 //! - After server ack: Spinner disappears from user card
 //!
-//! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for full specification.
+//! See `specs/Agent-Activity-TUI-Tests.status.org` for full specification.
 
 use agent_activity_integration::harness::ScreenshotTestHarness;
 use ah_core::SessionEvent;

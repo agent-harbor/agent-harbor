@@ -23,7 +23,7 @@ set shell := ["./scripts/nix-env.sh", "-c"]
 # `scripts/nix-env.sh` does for the POSIX shells above, so a recipe body is
 # the same shell language on every platform.
 #
-# This replaced `./env.ps1`. See specs/Public/Reprobuild-Dev-Environment.milestones.org.
+# This replaced `./env.ps1`. See milestones/Reprobuild-Dev-Environment.milestones.org.
 set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 
 # Define REPOMIX_OUT_DIR with a default value
@@ -607,7 +607,7 @@ user-setup:
 # AH_TELEGRAM_BOT_CHAT_ID / AH_TELEGRAM_BOT_AGENT / AH_TELEGRAM_BOT_WORKSPACE
 # are exported in this shell.
 #
-# See specs/Public/Telegram-Chat.milestones.org for the wider initiative.
+# See milestones/Telegram-Chat.milestones.org for the wider initiative.
 
 # Generate the 32-byte master encryption key (M1 TokenCipher).  Idempotent.
 [doc('Generate ~/.config/agent-harbor/token-key.bin (idempotent; --force to overwrite)')]
@@ -737,7 +737,7 @@ check-workspace-dep-alignment:
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
-# See specs/Public/Static-Binary-Command-Interception.md. x86_64-linux only.
+# See specs/Static-Binary-Command-Interception.md. x86_64-linux only.
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
 
@@ -1126,7 +1126,7 @@ test-in-vm-tart *args:
 # ============================================================================
 # M15 — Tart + Incus local substrate lane (macOS-runnable container harness)
 # ============================================================================
-# See `specs/Public/Task-Resource-Management.milestones.org §M15` and
+# See `milestones/Task-Resource-Management.milestones.org §M15` and
 # `tests/m15-tart-incus/README.md`.
 #
 # The `ah-m15-substrate` crate exposes ONE portable Incus-container API
@@ -1676,7 +1676,7 @@ test-cloud-automation-chat-mock:
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
 # Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
-# See specs/Public/Cloud-Automation.status.md for details.
+# See milestones/Cloud-Automation.status.md for details.
 test-live-framework:
     cd electron-app && yarn test --project=unit --grep "Live Test Framework"
 
@@ -2233,14 +2233,14 @@ lint-specs:
 
 # Lint all milestone files (with test-name verification enabled)
 lint-milestone-files:
-    cargo run -q -p ah-cli --bin ah -- lint --check-tests specs/Public
+    cargo run -q -p ah-cli --bin ah -- lint --check-tests milestones
 
 # Multi-Version-Agent-Compatibility M6 coverage gate: assert every
 # claude-code / codex version listed in DIY_{CLAUDE_CODE,CODEX}_VERSIONS
 # (scripts/windows-devenv/toolchain-versions.env) and in the
 # claude-code / codex attrs of nix/agent-versions.nix has a matching
 # agent-requests/<tool>/<version>/tools.json.  See the M6 section of
-# specs/Public/Multi-Version-Agent-Compatibility.milestones.org.
+# milestones/Multi-Version-Agent-Compatibility.milestones.org.
 #
 # Failing this gate means either:
 #   (a) run `just record-agent-archive <tool> <version>` for each missing
@@ -3243,13 +3243,13 @@ webui-test-storybook *args: webui-build-libs
 
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
-specs/Public/WebUI-PRD.md
-specs/Public/WebUI.status.md
-specs/Public/REST-Service.md
-specs/Public/REST-Service.status.md
-specs/Public/Configuration.md
-specs/Public/Agent-Workflow-GUI.md
-specs/Public/Schemas/session-events.schema.json
+specs/WebUI-PRD.md
+milestones/WebUI.status.md
+specs/REST-Service.md
+specs/REST-Service.status.md
+specs/Configuration.md
+specs/Agent-Workflow-GUI.md
+specs/Schemas/session-events.schema.json
 webui/**
 """, "\n", ",")
 
@@ -3273,7 +3273,7 @@ repomix-specs *args:
 repomix-agent-questions *args:
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
-        specs/Public/3rd-Party-Agents/ \
+        specs/3rd-Party-Agents/ \
         --output {{REPOMIX_OUT_DIR}}/Agent-Questions.md \
         --style markdown \
         --header-text "Third-Party Agent Integration Questions and Research" \
@@ -3281,20 +3281,20 @@ repomix-agent-questions *args:
 
 # Create repomix bundle of Multi-OS fleet specs and related status/plans
 REPOMIX_MULTI_OS_FLEET_PATTERNS := replace("""
-specs/Public/Multi-OS-Testing.md
-specs/Public/Multi-OS-Testing.status.md
-specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
-specs/Public/Agent-Time-Travel.md
-specs/Public/Lima-VM-Images.md
-specs/Public/Lima-VM-Images.status.md
-specs/Public/Executor-Enrollment.md
-specs/Public/CLI.md
-specs/Public/Repository-Layout.md
-specs/Public/Logging-Guidelines.md
-specs/Public/Configuration.md
-specs/Research/How-to-persistent-SSH-connections.md
-specs/Research/Intro-to-Mutagen-Projects.md
-specs/Research/Can-SSH-work-over-HTTPS.md
+specs/Multi-OS-Testing.md
+milestones/Multi-OS-Testing.status.md
+specs/FS-Snapshots/FS-Snapshots-Overview.md
+specs/Agent-Time-Travel.md
+specs/Lima-VM-Images.md
+specs/Lima-VM-Images.status.md
+specs/Executor-Enrollment.md
+specs/CLI.md
+specs/Repository-Layout.md
+specs/Logging-Guidelines.md
+specs/Configuration.md
+docs/research/How-to-persistent-SSH-connections.md
+docs/research/Intro-to-Mutagen-Projects.md
+docs/research/Can-SSH-work-over-HTTPS.md
 """, "\n", ",")
 
 repomix-multi-os-fleets *args:
@@ -4170,16 +4170,16 @@ test-fskit-basic-mount:
 
 # TUI include patterns as a multiline string
 REPOMIX_TUI_PATTERNS := replace("""
-specs/Public/AGENTS.md
-specs/Public/TUI-PRD.md
-specs/Public/TUI.status.md
-specs/Public/TUI-Testing-Architecture.md
-specs/Public/REST-Service.md
-specs/Public/REST-Service.status.md
-specs/Public/Terminal-Multiplexers/TUI-Multiplexers-Overview.md
-specs/Public/Terminal-Multiplexers/tmux.md
-specs/Public/Terminal-Multiplexers/Kitty.md
-specs/Public/Terminal-Multiplexers/Multiplexer-Description-Template.md
+specs/AGENTS.md
+specs/TUI-PRD.md
+milestones/TUI.status.md
+specs/TUI-Testing-Architecture.md
+specs/REST-Service.md
+specs/REST-Service.status.md
+specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md
+specs/Terminal-Multiplexers/tmux.md
+specs/Terminal-Multiplexers/Kitty.md
+specs/Terminal-Multiplexers/Multiplexer-Description-Template.md
 crates/ah-rest-api-contract/**
 crates/ah-rest-client/**
 crates/ah-tui/**
@@ -4208,7 +4208,7 @@ repomix-tui *args:
 
 # AgentHarborFS include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_PATTERNS := replace("""
-specs/Public/AgentHarborFS/**
+specs/AgentHarborFS/**
 resources/fskit/**
 crates/agentharborfs-*/**
 apps/macos/AgentHarbor/**
@@ -4220,8 +4220,8 @@ tests/tools/e2e_macos_fskit/**
 
 # FUSE adapter include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_FUSE_PATTERNS := replace("""
-specs/Public/AgentHarborFS/**
-specs/Research/Compiling-and-Testing-FUSE-File-Systems.md
+specs/AgentHarborFS/**
+docs/research/Compiling-and-Testing-FUSE-File-Systems.md
 crates/agentharborfs-core/**
 crates/agentharborfs-proto/**
 crates/agentharborfs-fuse-host/**
@@ -4235,10 +4235,10 @@ flake.nix
 
 # AgentHarborFS interpose-specific include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_INTERPOSE_PATTERNS := replace("""
-specs/Public/AgentHarborFS/AgentHarborFS.md
-specs/Public/AgentHarborFS/AgentHarborFS-Core.md
-specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
-specs/Public/AgentHarborFS/macOS-FS-Hooks.md
+specs/AgentHarborFS/AgentHarborFS.md
+specs/AgentHarborFS/AgentHarborFS-Core.md
+specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
+specs/AgentHarborFS/macOS-FS-Hooks.md
 crates/agentharborfs-core/**
 crates/agentharborfs-proto/**
 crates/agentharborfs-interpose-shim/**
@@ -4247,17 +4247,17 @@ crates/agentharborfs-e2e-tests/**
 
 # Cloud/Browser automation include patterns as a multiline string
 REPOMIX_CLOUD_AUTOMATION_PATTERNS := replace("""
-specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
-specs/Public/Browser-Automation/**
-specs/Public/Cloud-Automation.status.md
+specs/Agent-Browsers/Agent-Browser-Profiles.md
+specs/Browser-Automation/**
+milestones/Cloud-Automation.status.md
 """, "\n", ",")
 
 # AgentHarborFS specs-only include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_SPECS_PATTERNS := replace("""
-specs/Public/AgentHarborFS/**
-specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
-specs/Public/Schemas/agentharborfs-control.request.schema.json
-specs/Public/Schemas/agentharborfs-control.response.schema.json
+specs/AgentHarborFS/**
+specs/FS-Snapshots/FS-Snapshots-Overview.md
+specs/Schemas/agentharborfs-control.request.schema.json
+specs/Schemas/agentharborfs-control.response.schema.json
 """, "\n", ",")
 
 # Create repomix bundle of AgentHarborFS-related specs only (no implementation code)
@@ -4309,13 +4309,13 @@ repomix-cloud-automation *args:
 
 # Computer Use & Browser Automation include patterns
 REPOMIX_COMPUTER_USE_PATTERNS := replace("""
-specs/Public/Computer-Use/**
-specs/Public/Browser-Automation/**
-specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
-specs/Public/Cloud-Automation.status.md
-specs/Public/Milestone-Files.md
-specs/Public/Executor-Enrollment.md
-specs/Public/Multi-OS-Testing.md
+specs/Computer-Use/**
+specs/Browser-Automation/**
+specs/Agent-Browsers/Agent-Browser-Profiles.md
+milestones/Cloud-Automation.status.md
+specs/Milestone-Files.md
+specs/Executor-Enrollment.md
+specs/Multi-OS-Testing.md
 """, "\n", ",")
 
 # Create repomix bundle of Computer Use and Browser Automation specs for expert review
@@ -4332,7 +4332,7 @@ repomix-computer-use *args:
 
 # Record/Replay include patterns as a multiline string
 REPOMIX_RECORD_REPLAY_PATTERNS := replace("""
-specs/Public/ah-agent-record.md
+specs/ah-agent-record.md
 crates/ah-recorder/**
 crates/ah-cli/src/agent/record.rs
 crates/ah-cli/src/agent/replay.rs
@@ -4359,7 +4359,7 @@ repomix-llm-api-proxy *args:
         --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-LLM-API-Proxy.md \
         --style markdown \
         --header-text "LLM API Proxy - Complete Implementation and Specification" \
-        --include "crates/llm-api-proxy/**,specs/Public/Scenario-Format.md" \
+        --include "crates/llm-api-proxy/**,specs/Scenario-Format.md" \
         {{args}}
 
 # Create repomix bundle of all FUSE adapter-related files (specs + implementation)
@@ -4660,8 +4660,8 @@ launch-browser-profile profile *args:
 
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
-specs/Public/R9.status.md
-specs/Public/R9.md
+milestones/R9.status.md
+specs/R9.md
 crates/ah-command-trace-shim/**
 crates/ah-command-trace-client/**
 crates/ah-command-trace-proto/**
@@ -4684,32 +4684,32 @@ repomix-command-tracing *args:
 REPOMIX_LONG_HORIZON_PATTERNS := replace("""
 README.md
 specs/AGENTS.md
-specs/Public/Long-Horizon-Task-Execution.md
-specs/Public/Status-Files.md
-specs/Public/Agent-Time-Travel.md
-specs/Public/ah-agent-record.md
-specs/Public/Command-Execution-Tracing.md
-specs/Public/Browser-Automation/README.md
-specs/Public/REST-Service/API.md
-specs/Public/Code-Review-Agents/**
-specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
-specs/Public/Multi-OS-Testing.md
-specs/Public/Prompt-Engineering.md
-specs/Public/Stuck-Commands-Diagnostics.status.md
-specs/Public/Manager-Agent.md
-specs/Public/Semantic-Index.md
-specs/Public/Agent-Memory.md
-specs/Public/Communication-Channels.md
-specs/Public/Voice-Channel.md
-specs/Public/Agent-Anti-Halting.md
-specs/Public/Implementation-Agent.md
-specs/Public/Spec-Writing.md
-specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
-specs/Public/Glossary.md
-specs/Public/Long-Horizon-Loop-Driver.milestones.org
-specs/Public/ACP.md
-specs/Public/Cloud-Setup-Mixins.md
-specs/Public/Local-Mode.md
+specs/Long-Horizon-Task-Execution.md
+specs/Status-Files.md
+specs/Agent-Time-Travel.md
+specs/ah-agent-record.md
+specs/Command-Execution-Tracing.md
+specs/Browser-Automation/README.md
+specs/REST-Service/API.md
+specs/Code-Review-Agents/**
+specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+specs/Multi-OS-Testing.md
+specs/Prompt-Engineering.md
+specs/Stuck-Commands-Diagnostics.status.md
+specs/Manager-Agent.md
+specs/Semantic-Index.md
+specs/Agent-Memory.md
+specs/Communication-Channels.md
+specs/Voice-Channel.md
+specs/Agent-Anti-Halting.md
+specs/Implementation-Agent.md
+specs/Spec-Writing.md
+specs/Agent-Browsers/Agent-Browser-Profiles.md
+specs/Glossary.md
+specs/Long-Horizon-Loop-Driver.milestones.org
+specs/ACP.md
+specs/Cloud-Setup-Mixins.md
+specs/Local-Mode.md
 """, "\n", ",")
 
 # Create repomix bundle of long-horizon task execution specs
@@ -4726,13 +4726,13 @@ repomix-long-horizon *args:
 
 # Manager Agent include patterns
 REPOMIX_MANAGER_AGENT_PATTERNS := replace("""
-specs/Public/Manager-Agent.md
-specs/Public/Semantic-Index.md
-specs/Public/Agent-Memory.md
-specs/Public/Communication-Channels.md
-specs/Public/Voice-Channel.md
-specs/Public/Glossary.md
-specs/Public/Long-Horizon-Task-Execution.md
+specs/Manager-Agent.md
+specs/Semantic-Index.md
+specs/Agent-Memory.md
+specs/Communication-Channels.md
+specs/Voice-Channel.md
+specs/Glossary.md
+specs/Long-Horizon-Task-Execution.md
 """, "\n", ",")
 
 # Create repomix bundle of manager agent specs
@@ -4749,18 +4749,18 @@ repomix-manager-agent *args:
 
 # Sandbox specs include patterns (architecture docs for security review, no milestone files)
 REPOMIX_SANDBOX_PATTERNS := replace("""
-specs/Public/Sandbox-Profiles.md
-specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
-specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
-specs/Public/Sandboxing/Local-Sandboxing-on-macOS.md
-specs/Public/Sandboxing/Privileged-Daemon.md
-specs/Public/AgentHarborFS/AgentHarborFS.md
-specs/Public/AgentHarborFS/AgentHarborFS-Core.md
-specs/Public/AgentHarborFS/AgentHarborFS-Permissions.md
-specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
-specs/Public/AgentHarborFS/macOS-FS-Hooks.md
-specs/Public/AgentHarborFS/Windows-FS-Hooks.md
-specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
+specs/Sandbox-Profiles.md
+specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+specs/Sandboxing/Local-Sandboxing-on-Linux.md
+specs/Sandboxing/Local-Sandboxing-on-macOS.md
+specs/Sandboxing/Privileged-Daemon.md
+specs/AgentHarborFS/AgentHarborFS.md
+specs/AgentHarborFS/AgentHarborFS-Core.md
+specs/AgentHarborFS/AgentHarborFS-Permissions.md
+specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
+specs/AgentHarborFS/macOS-FS-Hooks.md
+specs/AgentHarborFS/Windows-FS-Hooks.md
+specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
 """, "\n", ",")
 
 # Create repomix bundle of sandbox-related specs
@@ -5324,7 +5324,7 @@ test-ah-lib:
 
 # Run the .milestones.org parser/writer tests.
 #
-# `tests/campaign-plans.test.ts` runs against every plan in `specs/Public/`
+# `tests/campaign-plans.test.ts` runs against every plan in `specs/`
 # rather than a fixture, which is the whole point: `ah implement` shipped unable
 # to read any plan past ~95 KB because every test of this parser used a fixture
 # a few kilobytes long. It is slow (about a minute) for the same reason — the
@@ -5375,7 +5375,7 @@ test-typescript: build-loop-driver
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help
-#        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.milestones.org
+#        just run-loop-driver parse specs/Long-Horizon-Loop-Driver.milestones.org
 run-loop-driver *args:
     cd packages/loop-driver && node dist/cli.js {{args}}
 
@@ -6463,7 +6463,7 @@ build-cli-linux-arm64:
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 # The interpose DLL is required for sandbox sessions per
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
 #
 # `ah.exe` is built with `--features voice` (ah-cli `voice` = local-whisper +
 # cloud-whisper + neural-vad-onnx) so the shipped CLI has offline + cloud STT
@@ -6545,7 +6545,7 @@ build-sandbox-tools-darwin:
 # a machine without Nix aborts at load. This stages a relocatable copy of that
 # whole closure (all install names @loader_path-relative) into nix-out/onnxruntime/lib,
 # which electron-builder embeds at Contents/Resources/cli/lib and afterPack.cjs
-# signs. See specs/Public/Packaging.md §Voice / §Binary Portability Requirements.
+# signs. See specs/Packaging.md §Voice / §Binary Portability Requirements.
 build-onnxruntime-portable-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-onnxruntime-portable-darwin requires macOS"; \
@@ -6668,7 +6668,7 @@ verify-electron-macos path="":
 # =============================================================================
 #
 # Commands for managing the Agent Harbor version across all components.
-# See specs/Public/Versioning-Strategy.md for the full versioning strategy.
+# See specs/Versioning-Strategy.md for the full versioning strategy.
 #
 # Version is maintained in:
 #   - Cargo.toml (workspace.package.version) - primary source of truth
@@ -7087,7 +7087,7 @@ bench-ah-self-host-all *args:
 # FsCore with no transport in the data path.  Its number is an input to
 # "is the WinFsp arm's overhead adapter or core?", not a recommendation.
 # It is also not a fallback for the other; see
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 # Caveat for Windows interpose cells specifically: with the default
 # per-process device map installed, everything the shim does not hook transits
 # the WinFsp host, so sandbox-agentharborfs-interpose prices FsCore PLUS the
@@ -7193,7 +7193,7 @@ bench-builtin: bench-nim bench-llvm-subset bench-chromium
 # Required once per Git Bash install (re-run after scoop/winget upgrades).
 # MUST be invoked from a fresh cmd.exe with no bash sessions alive;
 # the script will refuse otherwise. See
-# specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
+# specs/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
 [windows]
 winfsp-rebaseall:
     cmd /c scripts\winfsp-rebaseall.bat

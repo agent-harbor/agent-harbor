@@ -19,7 +19,7 @@ use tracing::{debug, info};
 ///
 /// `agy` shares Gemini's home: it stores nothing under `~/.antigravity`
 /// (that directory does not exist in any installation). See
-/// `specs/Research/AntiGravity-Session-File-Format.md`.
+/// `docs/research/AntiGravity-Session-File-Format.md`.
 pub const AGY_STATE_SUBDIR: &str = ".gemini/antigravity-cli";
 
 /// Credential paths relative to `AgentLaunchConfig::home_dir`.

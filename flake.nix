@@ -47,7 +47,7 @@
   # numbers that become stale during nixpkgs updates.
   #
   # For more details, see:
-  # - specs/Research/Using-Playwright-with-Nix.md
+  # - docs/research/Using-Playwright-with-Nix.md
   # - nix/devshell.nix (validation logic)
   # ============================================================================
 

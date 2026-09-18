@@ -16,7 +16,7 @@
 > The pattern itself is documented in
 > [`ah-lib/guides/Iterative-Planning-Pattern.md`](../guides/Iterative-Planning-Pattern.md);
 > the user-facing CLI/REST surface lives at
-> [`specs/Public/Iterative-Planning.md`](../../specs/Public/Iterative-Planning.md).
+> [`specs/Iterative-Planning.md`](../../specs/Iterative-Planning.md).
 
 You are an expert test engineer and engineering manager creating a milestone-based
 development plan. Your primary goal is to design **how to verify the software works

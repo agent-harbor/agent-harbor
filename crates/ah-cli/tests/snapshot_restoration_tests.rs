@@ -24,7 +24,7 @@
 //!
 //! @tag fs-snapshot
 //! @tag integration
-//! @spec specs/Public/Agent-Time-Travel.md
+//! @spec specs/Agent-Time-Travel.md
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -191,7 +191,7 @@ fn remove_worktree(repo_path: &Path, worktree_path: &Path) {
 /// @tag fs-snapshot
 /// @tag error-handling
 /// @tag integration
-/// @spec specs/Public/Agent-Time-Travel.md
+/// @spec specs/Agent-Time-Travel.md
 #[test]
 fn test_from_snapshot_invalid_id_produces_clear_error() {
     let temp_repo = create_temp_git_repo();
@@ -264,7 +264,7 @@ fn test_from_snapshot_invalid_id_produces_clear_error() {
 ///
 /// @tag fs-snapshot
 /// @tag integration
-/// @spec specs/Public/Agent-Time-Travel.md
+/// @spec specs/Agent-Time-Travel.md
 #[test]
 fn test_git_snapshot_restoration_preserves_file_state() {
     let temp_repo = create_temp_git_repo();
@@ -371,7 +371,7 @@ fn test_git_snapshot_restoration_preserves_file_state() {
 ///
 /// @tag fs-snapshot
 /// @tag integration
-/// @spec specs/Public/Agent-Time-Travel.md
+/// @spec specs/Agent-Time-Travel.md
 #[test]
 fn test_git_snapshot_restoration_isolates_new_changes() {
     let temp_repo = create_temp_git_repo();
@@ -447,7 +447,7 @@ fn test_git_snapshot_restoration_isolates_new_changes() {
 ///
 /// @tag fs-snapshot
 /// @tag integration
-/// @spec specs/Public/Agent-Time-Travel.md
+/// @spec specs/Agent-Time-Travel.md
 #[test]
 fn test_git_snapshot_restoration_multiple_timepoints() {
     let temp_repo = create_temp_git_repo();
@@ -542,7 +542,7 @@ fn test_git_snapshot_restoration_multiple_timepoints() {
 ///
 /// @tag fs-snapshot
 /// @tag integration
-/// @spec specs/Public/Agent-Time-Travel.md
+/// @spec specs/Agent-Time-Travel.md
 #[test]
 fn test_git_snapshot_restoration_recovers_deleted_files() {
     let temp_repo = create_temp_git_repo();
@@ -633,7 +633,7 @@ fn test_git_snapshot_restoration_recovers_deleted_files() {
 /// @tag fs-snapshot
 /// @tag integration
 /// @tag pending-implementation
-/// @spec specs/Public/Agent-Time-Travel.md
+/// @spec specs/Agent-Time-Travel.md
 #[test]
 fn test_from_snapshot_cli_integration_placeholder() {
     // This test documents the expected CLI behavior when --from-snapshot is

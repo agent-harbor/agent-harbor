@@ -3,7 +3,7 @@
 
 //! Tiny `only_if` DSL for per-stage gating.
 //!
-//! Grammar (per `specs/Public/Project-VM-Recipes.md §"[[stage]]"`):
+//! Grammar (per `specs/Project-VM-Recipes.md §"[[stage]]"`):
 //!
 //! ```text
 //! expr       := or

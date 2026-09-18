@@ -114,7 +114,7 @@ pub struct HealthArgs {
     /// List configured devcontainer cache mounts + sizes and exit.
     ///
     /// Implements the `ah health` cache observability hook required by
-    /// `specs/Public/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md`
+    /// `specs/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md`
     /// (§Observability). Discovers mounts from
     /// `~/.config/agent-harbor/cache-mounts.toml` (overrides) merged
     /// with the autodetect table of well-known package-manager caches.

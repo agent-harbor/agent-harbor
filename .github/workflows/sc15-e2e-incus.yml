@@ -7,7 +7,7 @@
 # with Incus installed. Gated behind a `run-sc15-e2e` label
 # (per-PR opt-in) AND a nightly cron — NOT on every PR.
 #
-# Per CV12 (`specs/Research/Cloud-VM-Incus-Test-Harness.md`), the
+# Per CV12 (`docs/research/Cloud-VM-Incus-Test-Harness.md`), the
 # preferred runner is `ubuntu-latest-nestedvirt` once it's GA.
 # Until then we use a self-hosted Linux runner labelled `incus`
 # that's pre-baked with `incus + zfs + nix`.

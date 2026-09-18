@@ -1,0 +1,1939 @@
+# AH Server Executor Enrollment
+
+## 0) Terminology / Glossary
+
+- **Client** — the user running the `ah task` command (and optionally opening an SSH session through the server).
+- **Server** — the central service running `ah server` (address supplied to clients/executors via the `remote-server` option).
+- **Executors** — machines running `ah server enrollment-agent` (the enrollment-daemon, configured via `ah enroll install` to point at one or more `remote-server`s).
+
+---
+
+## 1) Goals & Requirements
+
+We’re building a Nomad‑like system with a **single public server** that everything dials into. We need:
+
+1. **Executor connectivity (egress‑only):** Each executor connects _outbound_ to the server, stays connected, and exposes internal capabilities (SSH, task execution).
+2. **Client can SSH into workers via the server:** External users (the "client" running `ah task` or an ops shell) reach **executors' SSH** _through_ the server, ideally over **HTTPS :443** (HTTP CONNECT or WebSocket), so firewalls are simple.
+3. **Server‑initiated commands (RPC):** The server can issue RPC‑like commands to executors.
+4. **Sophisticated placement:** Server is scheduling‑aware (executor resources/labels/affinity); tasks are directed to specific executors.
+5. **Strong auth & encryption:** Mutual authentication for executors↔server; authenticated, authorized clients; defense‑in‑depth.
+6. **Rust‑first implementation**, with a browser terminal option.
+
+Out of scope here: observability/metrics. (We’ll add later.)
+
+---
+
+## 2) High‑Level Architecture
+
+### 2.1 Components
+
+All three roles ship in the **single `ah` binary**; there is no
+separate `aw-serve` / `aw-agent` executable. Roles are
+distinguished by subcommand.
+
+- **Server role** — `ah server start`
+  - Listens on **HTTPS :443**.
+  - Terminates user auth (OIDC/JWT and/or mTLS) and exposes two ingress paths:
+    - **HTTP CONNECT tunnel**: native SSH clients can tunnel to a specific executor's SSH.
+    - **WebTransport endpoint (with WebSocket fallback)**: browser terminal to an executor.
+
+  - Maintains a **long‑lived secure transport** to each executor.
+  - Runs the **scheduler/placement** and **RPC control plane**.
+
+- **Enrollment-daemon role** — `ah server enrollment-agent`
+  - **One** long-lived daemon process per executor host
+    (regardless of how many AH servers the executor is enrolled
+    with — see §2.2). On startup it reads its enrollment list from
+    a mutable on-disk config; for each entry it spins up an
+    independent internal connection. Add / remove / reconfigure
+    of enrollments at runtime is data-driven (§2.3) — no daemon
+    restart, no `nixos-rebuild switch`.
+  - On the first time each enrollment is encountered with no SVID
+    present, the daemon redeems the local bootstrap payload at
+    the server's enrollment endpoint per §3.7; thereafter holds
+    that enrollment's QUIC connection, rotates SVIDs, and mediates
+    between local agent processes targeting that enrollment and
+    its remote server (§3.9).
+  - Hosts an internal **SSH server** (system `sshd`) so the
+    server's HTTP-CONNECT tunnel can pipe SSH to the host.
+  - Conventionally wrapped by a _single_ OS-level service unit
+    installed by the OS package: `ah-enrollment-daemon.service`
+    (Linux) / `com.agent-harbor.enrollment-daemon.plist` (macOS) /
+    `AgentHarborEnrollmentDaemon` (Windows). The Nix package ships
+    this unit pre-installed but **dormant** (not enabled); the
+    operator activates it with `ah enroll daemon enable`, never
+    needs `nixos-rebuild switch` to add or change enrollments
+    after that.
+
+- **Client role** — `ah ...` (most other subcommands)
+  - For tasks: calls `ah server`'s [REST-Service/API.md](REST-Service/API.md) to submit work.
+  - For SSH: either uses **HTTP CONNECT** via standard `ssh` `ProxyCommand`, or uses the **web UI** with a terminal emulator.
+
+### 2.2 Multi-server enrollment per executor (multiplexed inside one daemon)
+
+A single executor host MAY enroll with multiple AH servers
+simultaneously — operator's primary cluster + staging cluster;
+developer's local workstation daemon + their employer's central
+server; cross-tenant hosts shared between projects.
+
+**An enrollment is multiplexed inside the one enrollment-daemon
+process that owns it**, and the row's **provenance** decides which
+process that is (§2.4.4): host-scoped (`source = "operator"`)
+enrollments belong to the per-host enrollment daemon an operator
+installed; user-scoped (`source = "auto"`) enrollments belong to the
+per-user daemon that owns the login session they were minted from.
+Exactly one process ever dials for a given `executor_id`. A daemon
+holds N parallel internal connections, one per enrollment it owns,
+but exposes a unified surface to both sides:
+
+- **One** systemd unit / launchd plist / Windows service per host
+  (`ah-enrollment-daemon`) for the host's operator-installed
+  enrollments. Adding a new enrollment does not add a new unit; the
+  same daemon picks it up after a hot reload.
+- **One** state directory (`$STATE/agent-harbor/enrollment-daemon/`)
+  that holds the enrollment registry (`enrollments.toml`),
+  per-enrollment subdirectories with X.509 identity material, and
+  per-enrollment uploader replay-buffers. It is **shared** across
+  owners: `enrollments.toml` is one file listing every enrollment on
+  the host whatever its provenance, and both daemons serialize their
+  read-modify-write cycles on the sibling `enrollments.lock`. An
+  operator who relocates the directory declares it with the
+  `enrollment.state-dir` configuration key rather than with a
+  per-invocation `--state-dir` flag, so that every process on the host
+  resolves the same file.
+- **One** set of local IPC sockets exposed to local agent processes
+  (`$RUNTIME/agent-harbor/task_manager.sock`,
+  `$RUNTIME/agent-harbor/notification.sock`); records carry an
+  `enrollment` selector that the daemon's router uses to pick the
+  outbound connection.
+- Per-enrollment internal state: one SVID, one IdentityProvider
+  context, one outbound QUIC connection, one set of session-state
+  rows. A compromised SVID for enrollment A still does not give
+  the attacker any reach into enrollment B's connection or state —
+  the daemon enforces strict per-enrollment isolation across its
+  internal connection pool.
+- One row in `ah enroll list` output per enrollment, keyed by the
+  operator-chosen `<name>` (defaults to the server URL's
+  hostname).
+
+A local agent process (`ah agent start`, `codex` CLI, etc.) targets
+a specific enrollment by either:
+
+- Passing `--enrollment <name>` explicitly, or
+- Setting the env var `AH_ENROLLMENT=<name>`, or
+- Falling back to the host-wide **default enrollment** declared in
+  `enrollments.toml` (set via `ah enroll set-default <name>`).
+
+Why one process and not N: the operational story is simpler
+(one unit to install, one process to monitor, one log to read),
+the resource footprint is bounded (one QUIC stack, one TLS arena,
+one tokio runtime), the multi-enrollment routing of records is
+trivially correct (records carry the enrollment selector; the
+daemon's router is a HashMap lookup), and — crucially for NixOS —
+the _configuration_ of enrollments is detached from the _Nix
+package_ of the daemon, so adding a server doesn't require
+recompiling a system generation. Every one of those reasons holds
+**per owner**, which is why the split above is by provenance and
+never by enrollment count.
+
+Why two owners and not one: the two provenances have different
+lifetimes and different authority. An operator row is a host-scoped
+assertion that survives every login and logout on the machine, so it
+belongs to the daemon an operator installs as a system service. An
+`auto` row exists only for as long as a particular user's platform
+session does (§2.4.2), and it is minted with that user's credentials
+— so it belongs to the per-user daemon that holds the session, comes
+up with it, and is the process a user's `ah` command already starts
+(Auto-Daemonization.md §_Automatic fleet enrollment_). Binding the
+`auto` rows to the operator's daemon instead would make automatic
+enrollment depend on an operator having installed a system service,
+which is precisely the case §2.4 exists to eliminate: on a personal
+workstation there is no enrollment daemon installed at all, and the
+per-user daemon is the only long-lived process there is. The cost of
+the split is one extra QUIC transport on a host that has both kinds
+of row; the invariant that makes that sound is that the two row sets
+are **disjoint** — an executor identity is dialled by exactly one
+process, so the server never arbitrates between two claimants of one
+identity, and `ah logout` can never disturb a row an operator
+asserted.
+
+The convergence target is a single per-host process that owns both
+row sets, brought up automatically the first time a user runs any
+`ah` command (REST-Service/API.md §_Single-topology architecture_).
+Reaching it requires the auto-daemonization machinery to start the
+enrollment daemon as reliably as it today starts the per-user
+daemon; until it does, the provenance split above is normative.
+
+### 2.3 Data-driven enrollment management — `ah enroll`
+
+`ah enroll` is the user-facing command tree for managing the
+enrollment-daemon's enrollment list and the OS service that runs
+the daemon. All add / remove / reconfigure operations update
+`$STATE/agent-harbor/enrollment-daemon/enrollments.toml` and signal
+the running daemon to hot-reload its connection pool. None of
+them require the operator to write a systemd unit, edit a Nix
+expression, or reboot.
+
+```
+# OS-service lifecycle (one-time, per host)
+ah enroll daemon enable                    # systemctl enable + start the host's one ah-enrollment-daemon unit
+ah enroll daemon disable                   # stop + disable
+ah enroll daemon status                    # is the daemon running? for how long? since when?
+ah enroll daemon restart                   # forced restart (rare; hot-reload covers most cases)
+
+# Enrollment management (any time, any frequency, data-driven)
+ah enroll install --remote-server <url>
+                  [--name <id>]
+                  [--identity-provider spiffe|files|vault|exec]
+                  [--identity-spiffe-socket <path>]
+                  [--identity-cert <path> --identity-key <path>]
+                  [--default]
+ah enroll list                       # all enrollments + per-enrollment status + last connect
+ah enroll status [<name>]            # detail for one or all
+ah enroll pause <name>               # tell the daemon to disconnect this one but keep the config
+ah enroll resume <name>              # reconnect
+ah enroll set-default <name>         # mark which enrollment local sessions use by default
+ah enroll uninstall <name>           # remove from enrollments.toml + wipe identity materials
+ah enroll reload                     # force daemon to re-read enrollments.toml right now
+```
+
+Behaviour notes:
+
+- `install` writes a new entry into
+  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` and
+  pokes the daemon's local control socket
+  (`$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`) with a
+  `reload` message. The daemon diffs the current connection pool
+  against the new config, spins up new connections, tears down
+  removed ones, leaves unchanged ones alone. No restart, no
+  dropped sessions for unaffected enrollments.
+- `install` is **idempotent** keyed by `<name>`. Re-installing
+  with different flags updates the entry and triggers a per-
+  enrollment reconnect on the daemon side.
+- **All `enrollments.toml` mutations are atomic and lock-guarded.**
+  Every writer — `ah enroll install/uninstall`, `ah enroll set-default`,
+  and the cloud-VM bootstrap seeding
+  ([Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+  Phase 1) — takes an exclusive lock on the state directory, reads the
+  current TOML, applies an **upsert keyed by the enrollment `<name>`**,
+  and installs the result by **temp-write + atomic rename**, never an
+  in-place append. This keeps a concurrent seed + `install` (common on a
+  cloud VM's first boot, where the bootstrap script and an operator's
+  `ah enroll` can race) safe and prevents a torn half-written entry from
+  being hot-reloaded. Because the key is the operator-chosen `<name>` —
+  and an auto-derived `<name>` hashes the **full** `remote-server` URL,
+  not just its hostname — two servers that share a hostname but differ by
+  path (`https://ap.example.com/prod` vs `…/staging`) never collide.
+- `uninstall` removes the entry, signals reload, and **wipes the
+  per-enrollment identity materials** under
+  `$STATE/agent-harbor/enrollment-daemon/<name>/`. Without the
+  identity wipe a leftover SVID could be picked up by a future
+  `install` with the same name and bind to the wrong cluster.
+- The OS service unit is installed by the OS package
+  (`pkgs.ah` on Nix; the platform-equivalent on Homebrew /
+  apt / dnf / Chocolatey). The unit is shipped in the **disabled**
+  state; `ah enroll daemon enable` is the activation point. This
+  is what makes the system NixOS-friendly: adding the package to
+  `environment.systemPackages` is a configuration change that
+  benignly does nothing until the operator runs `ah enroll daemon
+enable`, and afterwards all enrollment management happens
+  through `ah enroll {install,uninstall,…}` against the running
+  daemon's state directory — no further Nix generations.
+
+#### 2.3.1 Access control (Unix groups)
+
+The daemon's runtime sockets and on-disk state are group-owned:
+
+| Path                                                              | Owner       | Group              | Mode                 |
+| ----------------------------------------------------------------- | ----------- | ------------------ | -------------------- |
+| `$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`                | `ah-enroll` | `ah-enroll-admin`  | `srw-rw----`         |
+| `$RUNTIME/agent-harbor/task_manager.sock`                         | `ah-enroll` | `ah-enroll-client` | `srw-rw----`         |
+| `$RUNTIME/agent-harbor/notification.sock`                         | `ah-enroll` | `ah-enroll-client` | `srw-rw----`         |
+| `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`          | `ah-enroll` | `ah-enroll-admin`  | `0640`               |
+| `$STATE/agent-harbor/enrollment-daemon/<name>/identity.{crt,key}` | `ah-enroll` | `ah-enroll`        | `0600` (daemon-only) |
+
+- **`ah-enroll-admin` group** — users in this group can run the
+  `ah enroll {install, uninstall, pause, resume, set-default,
+reload, daemon}` commands. These commands write to
+  `enrollments.toml` and signal the control socket.
+- **`ah-enroll-client` group** — users (and per-session UID
+  contexts) in this group can connect to the local IPC sockets
+  and submit AHR records / read session-event streams. This is
+  the group that `ah agent start` sessions, `codex` CLI, etc.,
+  need to belong to in order to use the daemon as their
+  mediator.
+- **`ah-enroll` user** — the daemon's own service account; the
+  only principal that can read identity material.
+
+The Nix package creates both groups; on non-Nix systems the OS
+package's postinstall scripts do likewise. The operator adds
+themselves and/or service users to the appropriate group(s) with
+the platform's normal user-management tools. No group membership
+changes are required to _re-enroll_ — only the initial
+post-install setup needs it.
+
+**Per-session authentication over the shared sockets (no `session_id`
+spoofing).** OS-group membership on `ah-enroll-client` is a coarse
+_connect_ gate, not a per-session authorization: every process in the
+group can open `task_manager.sock` / `notification.sock`, and the daemon
+must **never** route or trust a message solely on the client-supplied
+`session_id`/enrollment selector in the payload. On a host shared by
+mutually-untrusted tenants (the M10 "relaxed sharing" deployment), a
+process in the group could otherwise craft a `SessionEvent` naming
+**another tenant's** `session_id` and the daemon would forward it under
+its single SVID — injecting forged terminal output, intercepting `pull`
+RPCs, or hijacking tool executions across the tenant boundary. Therefore
+every event or RPC for a `session_id` **MUST present that session's
+`stream_tokens`** — the per-channel bearer tokens minted by the server
+and injected into the agent's environment at `LaunchSession` (see §6,
+`stream_tokens`) — and the daemon rejects any message whose token does not
+match the claimed `session_id`. Equivalently (and required whenever
+untrusted tenants share the host), the daemon **binds an isolated
+per-session UNIX socket** owned by the session's own OS UID with `0600`
+permissions, so the kernel — not a payload field — proves which session a
+connection belongs to. `SO_PEERCRED` UID checks back the token check as
+defense in depth. A `session_id` alone is never an authorization.
+
+#### 2.3.2 NixOS-specific notes
+
+The Nix package ships:
+
+1. The `ah` binary in `pkgs.ah`.
+2. A systemd unit file pre-installed under the Nix store path the
+   package owns, wired via `services.agent-harbor.enrollment-daemon`
+   module attribute — but with `wantedBy = []` and an explicit
+   "dormant by default" comment.
+3. A NixOS module that creates the `ah-enroll`,
+   `ah-enroll-admin`, `ah-enroll-client` groups and the
+   `ah-enroll` user, all idempotent.
+
+Activation is a runtime concern, not a system-generation concern:
+
+```sh
+# After `nixos-rebuild switch` brings in the package:
+sudo ah enroll daemon enable
+ah enroll install --remote-server https://ap.example.com --name prod --default
+ah enroll install --remote-server https://ap-staging.example.com --name staging
+ah enroll list
+```
+
+A second AH server added six months later involves zero NixOS
+configuration churn:
+
+```sh
+ah enroll install --remote-server https://ap.new-cluster.example.com --name new
+# daemon hot-reloads; existing enrollments stay connected; new one comes up
+```
+
+The Cloud-VM-Bootstrap-Wire.md `ah-enrollment-daemon` unit
+described under
+[Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+is the same single-host daemon, started by `ah-bootstrap.service`
+on first boot after the bootstrap script seeds an initial entry
+into `enrollments.toml` from the cloud-init payload. Adding more
+enrollments to a live cloud VM later uses the same `ah enroll
+install` path as any other host.
+
+#### 2.3.3 The identity an agent session runs as
+
+The daemon's own service account (`ah-enroll` on Unix, **LocalSystem**
+on Windows once `ah enroll daemon enable` has registered the SCM
+service) is deliberately **not** the identity an agent session runs as.
+A LocalSystem child would have full machine privilege, and neither
+account is right for the workspace repositories the agent edits.
+
+The session identity is resolved from three sources in strict
+precedence — configuration, then the requesting user for a local
+request, then the workspace owner (a logged inference) for a remote one
+— and applied by `ah server drop-privs-exec` on Unix and
+`ah server run-as-user` on Windows. When it cannot be resolved, the
+session **fails closed**; a workspace the resolved user cannot read also
+fails closed, with a diagnostic naming the user and the path. The full
+rules, the `agent-session-user` key and its scoping are in
+[Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
+
+### 2.4 Automatic enrollment — the default path for a user's own machine
+
+§2.3 describes how an **operator** enrolls a host they administer. That is the
+right shape for a shared build machine, a cloud VM, or an air-gapped executor,
+and it stays exactly as specified. It is the **wrong** shape for the single most
+common case: a developer who installed Agent Harbor on their own laptop and
+wants the machine they are already sitting at to show up in their own fleet.
+
+For that case there is **no enrollment ceremony at all**.
+
+> **The rule.** Whenever the per-user daemon
+> ([Auto-Daemonization.md](Auto-Daemonization.md)) is running **and** the user
+> holds a platform session for a server (`ah login`, see
+> [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)),
+> the daemon enrolls this host with that server **automatically**, for as long
+> as the daemon runs. Nothing is typed, nothing is pasted, and no org
+> administrator is in the loop.
+
+#### 2.4.1 What "as long as the daemon is running" means
+
+The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.
+When the daemon idles out, is killed, or the machine sleeps or shuts down, the
+executor stops heartbeating and the server walks it through the normal presence
+state machine (§6.7.1) to `Lost` and then `Reaped`. Nothing is left behind
+claiming the machine is available. When the daemon comes back — because the
+user ran another `ah` command, opened the GUI, or the machine booted with
+the "start automatically" mode enabled — it re-enrolls and the executor
+reappears.
+
+This is a deliberate inversion of the §2.3 model's durability. An operator-
+enrolled executor is durable **because the operator asserted the host is part of
+the fleet**; a laptop is part of the fleet exactly while it is awake and the
+user's daemon is up, and pretending otherwise produces a fleet view full of
+machines that cannot accept work.
+
+Persistence is therefore **not** a property of the enrollment record. It falls
+out of two **resident modes** the user switches on this computer
+([Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_), presented
+during onboarding as two checkboxes, **both checked by default**:
+
+> ☑ **Start Agent Harbor automatically when this computer starts**
+> ☑ **Let me start tasks on this computer from anywhere**
+
+The first governs whether the daemon is resident, and therefore whether the
+enrollment comes back after a reboot; the second governs whether an automatic
+enrollment is kept at all. They are independent: a machine can be resident but
+decline remote work, or accept remote work only while the user is actively
+using Agent Harbor.
+
+Neither checkbox installs anything. The service artifacts are laid down once by
+the installer or the OS package with the privileges that step already has;
+"start at startup" activates a **per-user login registration** and "start tasks
+from anywhere" sets a **config key plus a data row** in `enrollments.toml`. That
+is why onboarding can offer both without an admin prompt. The CLI equivalents
+are `ah daemon autostart` and `ah daemon remote-tasks`
+([CLI.md](CLI.md#ah-daemon-autostart--ah-daemon-remote-tasks)).
+
+Both default to on for the same reason: a machine that silently drops out of
+the user's fleet every time they close a terminal is a worse default than one
+that stays reachable, and a fleet whose owner just signed in is not much of a
+fleet if the machine they are sitting at contributes nothing to it. Turning
+either off is fully supported and never degrades local work.
+
+What **is** durable is the **device identity** (§2.4.3), not the connection and
+not necessarily the SVID. Two cases:
+
+- **Short absence** (sleep, daemon restart, brief network loss): the SVID under
+  `$STATE/agent-harbor/enrollment-daemon/<name>/` is still valid, the daemon
+  reconnects with it, and §6.7.1's reattach window applies unchanged.
+- **Long absence** (the executor was `Reaped`, so its SVID was revoked per
+  §6.7.1): the daemon notices the revocation on reconnect, transparently
+  re-runs the §2.4.2 self-enroll mint, and gets a fresh SVID. Because the mint
+  is keyed by the stable `device_id`, the server binds the new SVID to the
+  **same executor row** — the machine reappears as itself, not as a second
+  fleet entry, and its history is continuous. No human is involved in either
+  case; that is the whole point of the token being daemon-minted.
+
+Only `ah logout`, an explicit `ah enroll uninstall <name>`, or a server-side
+revoke removes the device from the fleet for good.
+
+#### 2.4.2 How the daemon enrolls itself
+
+The auto-enrollment reuses the §3.7 `jwt_token` bootstrap path end to end; the
+only thing that changes is **who asks for the token**. Instead of a human
+copying a token out of a web UI, the daemon mints one for itself using the
+platform session it already holds:
+
+1. The daemon resolves the target server from the platform session store
+   (`ah login`'s `session.json`), preferring the server named by
+   `remote-server` when several sessions exist.
+2. It derives a **stable device id** for this host (see §2.4.3) and calls
+   `POST /api/v1/executors/self-enroll` with the user's bearer token. The
+   server mints a single-use, ≤15-minute bootstrap token scoped to that
+   `(user, device_id)` pair and returns it alongside the fleet QUIC URL —
+   the same `MintBootstrapTokenResponse` shape the operator flow returns.
+3. The daemon writes an enrollment row into `enrollments.toml` — the same
+   atomic, lock-guarded upsert keyed by the server's derived `<name>` that
+   §2.3 mandates — marked `source = "auto"` (§2.4.4), redeems the
+   token at `POST /api/v1/executors/enroll`, receives its SVID + trust bundle,
+   and brings up the connection loop — one more loop inside the **same**
+   single per-host daemon process of §2.2.
+4. On a later start with a still-valid SVID present, step 2 is skipped
+   entirely: the daemon reconnects with the stored identity. A mint happens on
+   first enrollment and after a revocation (§2.4.1), never on every daemon
+   start.
+
+Steps 2–3 run in the background and never block the `ah` command that spawned
+the daemon. A self-enrollment failure — offline, expired login, server
+unreachable, permission denied — is recorded on the enrollment row and surfaced
+by `ah enroll status`, but it **never** fails the user's actual command. Local
+work does not depend on the fleet being reachable.
+
+#### 2.4.3 Device identity
+
+`device_id` must be stable across reboots and daemon restarts, must not collide
+between two machines, and must not leak a user-identifying value to the server
+in the clear. It is derived as
+`blake3(host_machine_id ‖ os_user_id ‖ "agent-harbor/device/v1")`, truncated to
+128 bits and rendered as hex, where `host_machine_id` is
+`/etc/machine-id` (Linux), the `IOPlatformUUID` (macOS), or the
+`MachineGuid` (Windows). A host with no readable machine id falls back to a
+random id persisted under `$STATE/agent-harbor/device-id`, which is stable for
+as long as that state directory survives.
+
+The human-facing **device name** defaults to the hostname and is what
+`ah enroll list`, the WebUI fleet view, and the tray tooltip display; it is
+settable with `ah login --device-name` and is never used as an identity.
+
+#### 2.4.4 `source = "auto"` rows are daemon-owned
+
+An enrollment row carries a `source` field: `operator` (the §2.3 default, written
+by `ah enroll install`) or `auto` (written by the daemon). The distinction is
+load-bearing in exactly three places:
+
+- **Reconciliation.** On every start the daemon reconciles `auto` rows against
+  the current platform sessions: a session with no row gets one, and a row whose
+  session was removed by `ah logout` is disconnected and its identity wiped.
+  `operator` rows are never touched by reconciliation — the daemon has no
+  authority to un-enroll something a human asserted.
+- **Presence semantics.** An `auto` executor going `Lost` is the expected
+  outcome of closing a laptop and MUST NOT raise the operator alert an
+  `operator` executor's disappearance raises (§6.7.1).
+- **Display.** `ah enroll list` tags the row so it is obvious which enrollments
+  a user manages and which the daemon manages on their behalf.
+
+`ah enroll install --remote-server <url>` against a server that already has an
+`auto` row **promotes** that row to `operator` in place, keeping the existing
+SVID. This is the escape hatch for a user who wants their machine to stay
+enrolled on terms they control rather than the daemon's.
+
+#### 2.4.5 Authorization: self-enrolling your own machine is not an admin action
+
+The operator flow gates `POST /api/v1/executors/bootstrap-token` on
+`executor.admin` / `ManageExecutors` — correct, because it adds a machine to a
+**shared** fleet that other members' work may be scheduled onto.
+Self-enrollment is a different act with a different blast radius: the caller is
+adding **their own** device, for **their own** sessions.
+
+It is therefore gated on a distinct verb, `executor.self_enroll` (§3.4.1),
+granted to ordinary members by default, and the resulting executor is created
+**owner-scoped**: placement only considers it for sessions whose requesting
+principal is its enrolling user, unless the user (or an admin acting on the
+tenant's policy) explicitly widens it with `ah enroll share --team <id>`. A
+tenant that does not want personal laptops in its fleet at all revokes
+`executor.self_enroll` org-wide, and the daemon's self-enrollment then fails
+closed with a diagnostic naming the policy — it does not silently fall back to
+an unauthenticated local-only mode.
+
+### 2.5 Transports at a glance
+
+- **Executor ↔ Server:** QUIC (UDP/443) via `quinn`, with **mTLS** using SPIFFE SVIDs. Multiplex **many independent streams** (control/RPC/tunnels) over one connection.
+- **Client ↔ Server:** HTTPS (TCP/443). Two modes:
+  - **HTTP CONNECT** (H1/H2) → byte‑for‑byte SSH tunnel to an executor's local `sshd`.
+  - **WebTransport/WebSocket** → server‑side SSH client to the executor; browser gets a PTY stream.
+
+---
+
+## 3) Identity & Authentication (SPIFFE/SPIRE + OIDC)
+
+### 3.1 Identities
+
+- **aw‑agent (executor) identity:** `spiffe://<org>/ah/agent/<node-id>`
+- **aw‑serve identity:** `spiffe://<org>/ah/serve`
+- **Human clients (ah CLI / web):** OIDC (JWT) or enterprise mTLS. We _can_ also support SPIFFE for internal service users.
+
+### 3.2 SPIRE deployment (managed via NixOS modules)
+
+- **spire‑server** runs in our control environment; issues SVIDs under `spiffe://<org>/...`.
+- **spire‑agent** runs on every executor and on the server host; exposes the **Workload API** over a Unix socket.
+- **Node attestors:** pick per environment (e.g., `x509pop`, cloud IID, or k8s).
+- **Workload attestors:** match the aw‑agent and aw‑serve binaries/UIDs or cgroups.
+
+### 3.3 mTLS policy
+
+- **Executor→Server:** aw‑agent presents `spiffe://<org>/ah/agent/*`; aw‑serve verifies and authorizes. The **SPIFFE ID becomes the executor's canonical ID**.
+- **Server→Executor:** aw‑serve presents `spiffe://<org>/ah/serve`; aw‑agent validates to prevent MITM.
+
+### 3.5 Pluggable Identity Providers (SPIFFE‑first)
+
+While SPIFFE via the SPIRE Workload API is the production default, the agent supports a pluggable identity provider interface so operators can bring their own PKI without code changes. SPIFFE remains first‑class and easiest to use; alternatives must still enforce peer verification.
+
+Provider interface (conceptual):
+
+```rust
+struct TlsMaterials { client: rustls::ClientConfig, server_id_policy: PeerPolicy }
+
+#[async_trait]
+trait IdentityProvider {
+  async fn load(&self) -> TlsMaterials;                // initial creds
+  fn watch(&self) -> Pin<Box<dyn Stream<Item = TlsMaterials> + Send>>; // rotations
+}
+
+enum PeerPolicy {
+  SpiffeId { expected: String },
+  SanAllowlist { dns: Vec<String>, uri: Vec<String>, spki_pins: Vec<String> },
+}
+```
+
+Built‑in providers:
+
+- SPIFFE (default): Reads X.509 SVID + trust bundle from the SPIRE Workload API UDS, auto‑rotates, and enforces `PeerPolicy::SpiffeId` against the server. Implemented in `crates/ah-identity-provider/src/spiffe_provider.rs` (feature `spiffe`). Wired in the enrollment-daemon's production connector for the bootstrap-from-carrier path (it materializes files from the redeemed JWT and feeds them through `FilesIdentityProvider`); native SPIRE Workload API dispatch from `ProductionConnector::connect` is the documented next step.
+- Files: Reads PEM keypair and CA bundle from disk, watches for changes (inotify/kqueue) and hot‑reconnects; enforces `SanAllowlist` with DNS/URI and optional SPKI pins. Shipped end-to-end (`crates/ah-identity-provider/src/lib.rs::FilesIdentityProvider`); dispatched from `ProductionConnector::connect` at `crates/ah-cli/src/server/enrollment_pool.rs:1212`.
+- Vault: Fetches short‑lived certs from Vault PKI (AppRole/JWT/etc.), renews on TTL, and enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/vault_provider.rs` is feature-complete with HTTP-API integration and unit tests; the enrollment-daemon's production dispatch bails today (`enrollment_pool.rs:1310`), so operators using Vault PKI must use `ah enroll install --identity-provider files` after pre-rotating the certs out-of-band. See [Credentials-Integration-Audit.md §1.3](Credentials-Integration-Audit.md#13-production-dispatch-the-gap) and [Credentials-Integration-Guide.md §3.3](Credentials-Integration-Guide.md#33-executor-install-the-enrollment-daemon) for the workaround and the planned wiring.
+- Exec: Runs an external command that prints PEM materials; refreshes on a fixed interval; enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/exec_provider.rs` is feature-complete and wired into `ah-cli/src/agent/enroll.rs::load_identity`; the enrollment-daemon's production dispatch path (`enrollment_pool.rs:1310`) does not yet read `--exec-command` from the enrollment registry. Same audit reference as Vault.
+
+Runtime behavior:
+
+- On start, construct the provider from CLI/config, call `load()` to build `quinn/rustls` client, and connect.
+- Subscribe to `watch()`; on update, gracefully reconnect to apply new TLS materials.
+- Always enforce peer policy (SPIFFE ID in default mode; SAN allowlist in others).
+
+For operator-facing setup walkthroughs across deployment shapes (local
+workstation, single-cloud, enterprise mixed-cloud, K8s-native,
+Nomad-native, air-gapped) see [Credentials-Integration-Guide.md](Credentials-Integration-Guide.md).
+
+### 3.4 Token‑based user auth
+
+- **CLI/Web users** authenticate to aw‑serve using **OIDC JWT** (Auth0/Keycloak/…):
+  - Bearer token in HTTP `Authorization` for REST/RPC.
+  - For HTTP CONNECT, token in `Proxy-Authorization: Bearer …`.
+  - For WebSocket, token in `Authorization` header during upgrade.
+
+- **AuthZ**: RBAC mapping `user → allowed executors/projects` and named
+  per-verb permissions (§3.4.1). Tenant isolation is a necessary gate but
+  **not sufficient**: a user inside the correct tenant is still constrained to
+  the verbs their roles grant.
+
+Implementation status: `crates/ah-rest-server/src/auth.rs::AuthConfig`
+ships HS256 JWT validation (with optional `iss`/`aud`) and constant-
+time API-key comparison; OIDC issuer-URL discovery, asymmetric JWKS,
+and the generic per-route RBAC engine that resolves `Claims::roles` into the
+§3.4.1 permission set are tracked in
+[Credentials-Integration-Audit.md §§2-3](Credentials-Integration-Audit.md#2-authn-surfaces).
+Tenant isolation (`crates/ah-rest-server/src/middleware/tenant.rs`) is the
+per-tenant scoping gate; the named-verb matrix below layers on top of it.
+
+#### 3.4.1 Executor route-level RBAC (named per-verb matrix)
+
+`user → executor → verb` is normative, not advisory: every executor-facing
+route is gated by a **named permission** from a fixed verb set, and
+`Claims::roles` maps to those permissions through the tenant's role bindings.
+The canonical verbs:
+
+| Permission                  | Gates                                                                        |
+| --------------------------- | ---------------------------------------------------------------------------- |
+| `executor.ssh`              | HTTP CONNECT tunnel (§5.1) and browser SSH terminal (§5.2) to an executor    |
+| `executor.exec`             | ad-hoc command execution over the tunnel                                     |
+| `executor.launch_session`   | `LaunchSession` placement onto an executor (§6.3)                            |
+| `executor.dispatch_process` | `DispatchProcess` / `ah session run` against a live session (§6.3)           |
+| `executor.read_logs`        | reading session logs / live-tail / recordings                                |
+| `executor.attach_terminal`  | opening a read-write terminal attachment to a live session (§6.3.1)          |
+| `executor.stop`             | stop / cancel / terminate a session or executor (cost + safety path)         |
+| `executor.self_enroll`      | enrolling **the caller's own** device as an owner-scoped executor (§2.4.5)   |
+| `executor.admin`            | enroll / revoke / reconfigure an executor, feature reannounce, mutate labels |
+
+`executor.attach_terminal` is deliberately separate from `executor.read_logs`:
+reading a recording is an observation, while attaching a terminal **injects
+keystrokes into a live agent's PTY** and is an act of control. A reviewer role
+that may watch every session in the org must not thereby acquire the ability to
+type into them. It is equally separate from `executor.dispatch_process`, which
+starts a _new_ process rather than steering a running one.
+
+`executor.self_enroll` is separate from `executor.admin` for the reason given in
+§2.4.5: adding your own laptop is not the same act as adding a machine other
+people's work will be scheduled onto, and collapsing the two forces every
+personal install through an org administrator.
+
+**Enforcement points.** Every executor-facing entry point checks the matching
+permission **before** any side effect: the HTTP **CONNECT** handler, the
+**WebSocket** upgrade, every **REST** route under `/api/v1/executors/*` and the
+session-control routes, and every **server→executor RPC** (`LaunchSession`,
+`DispatchProcess`, `PauseSession`, `StopSession`, `CancelSession`). The check is
+evaluated on the receiving server against **current DB membership + roles**,
+never from a cached role or a forwarded claim — matching the owner-side
+re-check rule for destructive actions in
+[Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways).
+
+**Decision log.** Each decision — **allow and deny** — for a privileged verb
+appends a `policy_decision_log` row. This is the **same tamper-evident decision
+record** the hosted control plane owns (whose authoritative schema, append-only
+grants, and per-tenant hash chain are defined in the Enterprise Control Plane
+`policy_decision_log` §1.4); the executor plane is one writer of that contract and
+adds the executor-specific verb/executor columns. Every row therefore carries a
+**tenant-hashed actor** (never a raw principal id), a per-tenant monotonic `seq`
+anchoring the tamper chain, a `reason_code`, and a `trace_id`, and pins both
+`policy_version` and `access_epoch`:
+
+```sql
+CREATE TABLE policy_decision_log (
+  tenant_id      TEXT NOT NULL,
+  seq            BIGINT NOT NULL,      -- per-tenant monotonic; anchors the tamper-evident chain
+  decision_id    TEXT NOT NULL,        -- ULID/UUIDv7
+  request_id     TEXT NOT NULL,
+  actor_id_hash  TEXT NOT NULL,        -- tenant-scoped hash of the principal (SPIFFE/OIDC subject), NEVER raw
+  executor_id    TEXT,                 -- the resource the verb targeted
+  verb           TEXT NOT NULL,        -- executor.ssh|exec|launch_session|dispatch_process|read_logs|stop|admin
+  decision       TEXT NOT NULL,        -- allow|deny
+  reason_code    TEXT NOT NULL,
+  policy_version TEXT NOT NULL,
+  access_epoch   BIGINT NOT NULL,      -- tenant membership/permission revocation epoch
+  trace_id       TEXT NOT NULL,        -- W3C Trace Context, propagated end-to-end
+  decided_at     TIMESTAMPTZ NOT NULL,
+  prev_hash      BYTEA NOT NULL,       -- per-tenant tamper-evident chain
+  event_hash     BYTEA NOT NULL,
+  PRIMARY KEY (tenant_id, seq)
+);
+CREATE UNIQUE INDEX policy_decision_log_decision_id_uq
+  ON policy_decision_log(decision_id);
+```
+
+The table is **append-only** (INSERT-only grants plus a `BEFORE UPDATE OR DELETE`
+deny trigger) and **tamper-evident** (the per-tenant `prev_hash`/`event_hash`
+chain), matching the hosted control plane's decision-log contract so a recorded
+decision can never be silently rewritten and an actor id is never stored raw.
+`access_epoch` is the tenant's membership/permission generation, bumped when a
+user's roles change or they are removed from the org; it is the same epoch the
+emergency-stop degraded mint binds (see
+[Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)),
+so a stale grant is detectable and replayable.
+
+**Release gate.** The named matrix + `policy_decision_log` are a
+**hosted/commercial release gate**. The gate suite includes **same-tenant
+negative tests** — a user with `executor.read_logs` but not
+`executor.dispatch_process` is denied `DispatchProcess`; a user removed from the
+org at `access_epoch e` is denied at `e+1` even holding a still-cached token —
+alongside the cross-tenant negatives from the
+[Durable-Execution-State-and-HA.md §9](Durable-Execution-State-and-HA.md#9-how-the-gates-run-local-multi-node-cell-harness)
+cell harness.
+
+### 3.7 Ephemeral cloud-VM enrollment (one-shot bootstrap token)
+
+The §3.5 IdentityProvider model assumes the executor is a long-lived
+host that can run `spire-agent` and obtain SVIDs via a stable node
+attestor (cloud IID, `x509pop`, or k8s). **Ephemeral cloud VMs**
+spawned per session by a Cloud-VM-Adapter (AWS/GCP/Azure/Oracle/
+Hetzner/OVH/DigitalOcean, KubeVirt, Nomad, OpenStack) and **local
+Tart/Lima/QEMU/UTM VMs** spawned by a developer's `ah` daemon
+follow a slightly different path: the per-VM identity is bootstrapped
+**at first boot** from a payload injected via the cloud's first-boot
+configuration channel (cloud-init user-data, virtio-fs share,
+NoCloud ISO, KubeVirt secret, fw_cfg blob).
+
+The end state is the same — an X.509 SVID in the VM's local SPIRE
+Workload API socket (or file-IDP path on macOS) — but the path to
+that SVID has to be image-recipe-friendly: **no long-lived secret
+may exist in the image content**, since public cloud images are
+shared artifacts.
+
+Two enrollment methods are supported:
+
+1. **`jwt_token`** — universal fallback. The server mints a
+   single-use, narrow-expiry (≤ 15 min) JWT scoped to a specific VM
+   id, tenant, and project. The provisioner embeds the token in the
+   VM's first-boot configuration. At first boot the in-VM
+   `ah enroll install --remote-server <url> --bootstrap /var/lib/ah/bootstrap.json` (image-baked) or, equivalently, the enrollment-daemon's startup Phase-2 redemption (per Cloud-VM-Bootstrap-Wire.md §9)
+   redeems it at `POST {server_url}/api/v1/executors/enroll`. The
+   server returns an X.509 SVID + trust bundle (directly or via
+   SPIRE workload registration) and records the token's `jti` to
+   prevent replay.
+
+   Hosted operators revoke a connected BYO identity with
+   `POST /api/v1/executors/{executor_id}/revoke`. The route requires the
+   current tenant's `executor.admin`/`ManageExecutors` grant and atomically
+   marks every still-active SVID for that `(tenant, executor_id)` pair revoked.
+   Revoked identities are immediately excluded from placement and are rejected
+   by the authoritative PostgreSQL issuance check on their next QUIC connect.
+
+2. **`iid_*` / cloud-native node attestation** — preferred where
+   available. The in-VM enroller fetches the cloud's native
+   instance identity document (AWS IMDSv2, GCP metadata identity
+   token, Azure managed identity, OCI instance principal,
+   Kubernetes projected ServiceAccount token, Nomad workload
+   identity token) and posts it as the auth proof. The server
+   validates against the cloud's signing keys. Removes the JWT
+   from the trust path entirely.
+
+**Binding the IID to the AH-provisioned VM (not just the cloud
+account).** Validating an instance-identity document against the
+cloud's signing keys proves only that the caller is _some_ VM in the
+cloud account — every VM in that account (including one an attacker
+spun up) presents an equally-valid IID. Enrollment via any `iid_*`
+method (and the `k8s_projected_token` / `nomad_workload_identity`
+variants) MUST therefore additionally match the presented instance
+against the daemon's durable `vm_lifecycle` row
+([Cloud-VM-Adapter-Protocol.md §3.2.4](Cloud-VM-Adapter-Protocol.md#324-crash-safe-lifecycle-idempotency-canonical-tags-and-the-vm_lifecycle-state-machine))
+before issuing an SVID:
+
+1. The IID's cloud instance-id MUST equal the `vm_id` /
+   `cloud_resource_uri` recorded on an AH-provisioned row in state
+   `cloud_seen`/`enrolling`.
+2. The row's `ah_owner_nonce` MUST match the nonce AH stamped at
+   provision (proof AH created _this specific_ VM), and the row's
+   `tenant_id`/`session_id`/principal MUST match the enrollment's
+   expected `ExecutionPrincipalContext` (epoch-checked per
+   [Cloud-VM-Bootstrap-Wire.md §11](Cloud-VM-Bootstrap-Wire.md#11-execution-principal-context-and-epoch-threading)).
+3. The registration is **single-use**: the server consumes it
+   atomically (the row transitions `enrolling → ready`), so a second
+   VM replaying the same instance-id — or the same VM re-enrolling
+   after a clone — is rejected `enrollment_already_consumed`. The
+   `jwt_token` method's `jti` store gives the same single-use property;
+   the `iid_*` methods bind to the row + nonce instead of a token `jti`.
+
+An IID that validates against the cloud but matches no live
+`cloud_seen`/`enrolling` row (or matches a row whose nonce/principal
+differs) is refused — a foreign VM in the same account cannot enroll.
+
+Adapters declare which methods their images accept in
+`capabilities.bootstrap_enrollment_methods` (per
+[Cloud-VM-Adapter-Protocol.md §4.1](Cloud-VM-Adapter-Protocol.md#41-boolean--enum-capability-bits))
+and the daemon picks the most preferred method the adapter supports.
+
+The full payload shape, per-cloud wire mapping (which API field
+carries the bootstrap, what size limits apply, what canonical
+in-guest path the bootstrap script reads from), the
+payload-too-large fallback (second-stage pickup with a short-lived
+fetch token), and the IMDS-leak guards are all normative in
+[Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md).
+
+The bootstrap script and the long-lived enrollment-agent daemon have
+disjoint responsibilities and a single handoff point; see
+[Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+for the lifecycle table.
+
+### 3.8 Managed-agent-sandbox attach (third executor class)
+
+The §3.5 SPIFFE model and the §3.7 ephemeral-VM model both assume
+AH controls the executor's provisioning step — either via a
+long-lived enrollment ceremony (§3.5) or via a per-VM first-boot
+bootstrap (§3.7).
+
+**Managed agent sandboxes** (Codex Cloud, Google Jules, GitHub
+Coding Agent, Claude.ai Code's hosted sandbox, Cursor's hosted
+agents) do not give AH that control. The third-party provider owns
+the VM, owns its lifecycle, and runs the agent process inside it;
+AH can only persuade the agent (via the user's task prompt) to run
+an `ah agent inject-into-parent` command that hot-attaches instrumentation
+to the running agent process.
+
+The identity model is correspondingly different: a long-lived,
+per-user **attach token** stored in the sandbox's persistent cached
+environment plays the role the per-VM SVID plays for §3.7 executors.
+The `IdentityProvider` interface (§3.5) accepts this as a fifth
+built-in provider; the QUIC connection it authorizes uses bearer-
+token auth instead of mTLS-with-SVID, with the recording-coverage
+limitations the model implies.
+
+The full design — Stage-A persistent setup, Stage-B per-task
+injection mechanism, Stage-C teardown, server endpoints, per-provider
+templates, and recording-coverage caveats — lives in
+[Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md).
+
+### 3.9 Enrollment-agent daemon as per-host multiplexer
+
+The enrollment-agent daemon is **one process per executor host**, not
+one per session and not one per server. Per §2.2 it multiplexes **all**
+of the host's enrollments: the single process holds **N parallel
+per-enrollment connection loops** — one per `(this executor, remote-server)`
+enrollment — each with its own SVID, IdentityProvider context, and outbound
+QUIC connection, but sharing one systemd unit, one state directory, one set
+of local IPC sockets, and one router. Adding a server (`ah enroll install`)
+adds a connection loop inside the running daemon; it does **not** spawn a
+second daemon process. The daemon mediates between the local agent processes
+on the host and whichever enrollment each targets (via the record's
+`enrollment` selector, §2.2):
+
+```
+┌──────────────────────────── executor (host or VM) ──────────────────────────┐
+│                                                                             │
+│  ah agent start (session 1, --enrollment prod)    ─┐                        │
+│  ah agent start (session 2, --enrollment prod)    ─┼─→ UNIX socket           │
+│  codex CLI      (sess 3, AH_ENROLLMENT=staging)   ─┘   (task_manager_sock)   │
+│                                       │               + notification_socket  │
+│                                       ▼                                     │
+│                     ┌───────────────────────────────────┐                   │
+│                     │  enrollment-agent daemon (ONE per host)               │
+│                     │  router picks the connection loop by `enrollment`     │
+│                     │  ┌───────────── loop: prod ─────────────┐             │
+│                     │  │ SVID_prod · QUIC conn · AHR batcher  │───────┐     │
+│                     │  └───────────────────────────────────────┘       │     │
+│                     │  ┌──────────── loop: staging ───────────┐        │     │
+│                     │  │ SVID_stg · QUIC conn · AHR batcher   │──────┐ │     │
+│                     │  └───────────────────────────────────────┘     │ │     │
+│                     └─────────────────────────────────────────────────┼─┼───┘
+└───────────────────────────────────────────────────────────────────────┼─┼───┘
+                                                                        │ │
+                          one egress QUIC connection per enrollment,    │ │
+                          mTLS-authenticated, multiplexed per §4        ▼ ▼
+                                  ┌──────────────────┐   ┌───────────────────────┐
+                                  │ ah serve (prod)  │   │ ah serve (staging)    │
+                                  └──────────────────┘   └───────────────────────┘
+```
+
+The per-host multiplexer yields several properties the per-session (and the
+one-process-per-server) alternatives would not:
+
+- **One identity per enrollment, all in one process.** Each enrollment's SVID
+  and key material live in a single host daemon, not N daemons and not N
+  per-session copies; the daemon enforces strict per-enrollment isolation
+  (§2.2) so a compromised SVID for one enrollment cannot reach another's
+  connection or state. Compromise blast radius and SVID-rotation signaling
+  scale with enrollment count, not session count.
+- **One QUIC connection per enrollment.** Session multiplexing is at the
+  stream layer (per §4.1), not the connection layer; per-session setup latency
+  is zero after the first session on that enrollment lands.
+- **Cross-session batching of AHR records.** Each enrollment's outbound
+  batcher coalesces frames from multiple sessions, dedups repeated metadata,
+  and applies a single backpressure policy.
+- **Survives session crashes.** If a local `ah agent start` session
+  crashes, the daemon's on-disk buffer for that session's
+  unacknowledged AHR records remains; the next reconnect replays
+  from the last acknowledged offset (per
+  [Auto-Daemonization.md §AHR streaming upstream](Auto-Daemonization.md#ahr-streaming-upstream)).
+- **One presence-tracking subject per enrollment.** Each server tracks one
+  heartbeat stream for this executor over that enrollment's connection;
+  per-session liveness comes from each session's own status events on the same
+  connection. The presence state machine in §6.7.1 is per-executor (per
+  enrollment), not per-session.
+
+A legacy **one-process-per-server** layout is retained only as a
+compatibility mode for hosts that cannot run the multiplexing daemon; when
+used it MUST give each process a **distinct state directory and IPC socket
+set** and accepts the weaker failure semantics (N units to monitor, N logs,
+no cross-enrollment batching). It is not the default and new deployments use
+the single host daemon.
+
+The UNIX-socket protocol between local processes and the daemon is
+the same one Auto-Daemonization already specifies (`task_manager_sock`
+
+- `notification_socket`); no new local IPC is introduced for the
+  remote-server case. The daemon is the only component that knows about
+  QUIC, mTLS, SVIDs, or any of the
+  [REST-Service/API.md §"The enrollment channel"](REST-Service/API.md#the-enrollment-channel-server--executor)
+  machinery — local processes remain transport-naive.
+
+For **pull RPCs** (server-initiated reads of executor-resident data
+like `GetSessionDiff`, `ReadBranchFile`) the daemon dispatches the
+incoming RPC to the right local service: the AgentHarborFS branch service
+for branch ops, the recorder for live-tail streams, the running
+session process for live status. Local services expose narrow
+in-process handlers that the daemon's RPC dispatcher invokes; they
+never need to think about the QUIC wire.
+
+For an ephemeral managed VM/devcontainer, successful live routing is only the
+first half of the lifecycle. When its session reaches a terminal state, the
+server uses the same pull-RPC client to capture a bounded final session diff,
+changed-file metadata and bodies, and per-file diffs into tenant-scoped durable
+host storage before runtime teardown. It then removes both the canonical child
+route and only those parent recording aliases still bound to that exact
+executor child. REST and `ah session` inspection resolve those durable aliases
+after teardown and after server restart; a dead in-memory executor route is not
+a persistence mechanism. The same capture boundary applies when `stop` or
+`delete` initiates teardown. Rebinding a parent invalidates its previous durable
+alias, and an older completion cannot delete a newer binding. Capture errors
+fail closed and are observable, but cannot prevent VM/container teardown after
+the bounded executor-RPC attempt finishes. Once validated publication begins,
+the server awaits its bounded filesystem operation so cancellation cannot leave
+a writer publishing after route cleanup. A failed fresh capture leaves
+unreadable reservation markers; a failed retry for the same canonical child
+retains its last fully validated bundle. The bundle follows session retention
+and is reclaimed after its last canonical/parent alias is deleted; the next
+store mutation also sweeps temporary and unreferenced bundle files left by an
+interrupted publication.
+
+This durability boundary is intentionally per alias, not a transactional
+multi-alias commit: a crash can expose the completed canonical alias before its
+parent aliases are published. Fresh failed-capture reservation markers have no
+TTL, and temporary/unreferenced bundle reclamation runs on a later store
+mutation rather than at startup or in a background retention task. Operators
+that require bounded recovery without subsequent session mutations must add an
+external cleanup trigger or a future startup/background reconciler.
+
+### 3.6 Credential scope (executor enrollment only)
+
+All "credentials" in this spec refer to **executor enrollment mTLS identity
+materials** used between the enrollment-daemon (`ah server enrollment-agent`) and `ah server start` (SPIFFE X.509 SVIDs or
+equivalent PKI certs delivered by the IdentityProvider layer in §3.5). This
+work explicitly **does not** touch third-party agent credentials (Codex, Claude
+Code, or similar LLM service credentials). Those credentials are tracked in
+separate specs and handled by the `crates/ah-agents` stack, which is **out of
+scope** for executor enrollment work.
+
+References:
+
+- Enrollment identity spec: [Executor-Enrollment.md §3.5](Executor-Enrollment.md)
+- LLM agent credentials: [milestones/MVP.status.md](../milestones/MVP.status.md),
+  [specs/3rd-Party-Agents/Codex.md](3rd-Party-Agents/Codex.md),
+  [specs/3rd-Party-Agents/Claude-Code.md](3rd-Party-Agents/Claude-Code.md)
+- Key source files: `crates/ah-identity-provider/src/lib.rs`,
+  `crates/ah-cli/src/agent/enroll.rs`, `crates/ah-connectivity/src/lib.rs`
+
+---
+
+## 4) Transport Layer (Executor ↔ Server)
+
+### 4.1 QUIC session
+
+- The agent dials `quic://<server>:443` using **`quinn`**. The `quinn` endpoint is configured with **`rustls`** tied to SPIFFE‑delivered certs/roots.
+- One QUIC connection per executor; **streams** for:
+  1. **Control** (hello/heartbeat, resource reports, liveness)
+  2. **RPC** (bidirectional request/response, server‑initiated)
+  3. **TCP proxy streams** (for SSH and any future port proxy)
+
+### 4.2 Stream contracts
+
+- **Control:**
+  - `Hello{ executor_id, version, resources, labels }`
+  - Periodic `Heartbeat{ running, load, free_slots }`
+  - `Goodbye{ reason }`
+
+- **OpenTcp:**
+  - Server → Agent: `OpenTcp{ dst: 127.0.0.1:22, reason: "ssh" }`
+  - Agent connects to its local `sshd`, replies `OpenTcpOk{}` or `OpenTcpErr{ code }`, then both sides **pump bytes** until EOF.
+
+- **RPC:** custom framed messages (see §6).
+
+### 4.3 Fallback plan (future)
+
+If UDP/QUIC is blocked, provide an alternate TCP transport (e.g., TLS + HTTP/2 with a stream multiplexer). Same control/RPC semantics over a different carrier.
+
+---
+
+## 5) Edge Ingress on :443 (Client ↔ Server)
+
+### 5.1 HTTP CONNECT tunnel for native SSH
+
+- **Flow:**
+  1. Client issues `CONNECT w-123.internal:22` to `https://ap.example.com:443` with `Proxy-Authorization: Bearer <token>`.
+  2. aw‑serve authenticates+authorizes, resolves `w-123` → the live QUIC connection.
+  3. aw‑serve opens a **QUIC bidirectional stream** to the executor and sends `OpenTcp{127.0.0.1:22}`.
+  4. After `200 Connection Established`, aw‑serve **blindly pipes bytes** between client and executor's `sshd`.
+
+- **Client config examples** (no custom binaries required):
+  - _OpenBSD `nc`_
+
+    ```
+    Host w-*
+      HostName %h
+      Port 22
+      ProxyCommand nc -x ap.example.com:443 -X connect %h %p
+      HostKeyAlias %h
+    ```
+
+  - _socat_
+
+    ```
+    Host w-*
+      HostName %h
+      Port 22
+      ProxyCommand socat - "PROXY:ap.example.com:%h:%p,proxyport=443"
+      HostKeyAlias %h
+    ```
+
+- **Server implementation:** an `axum`/`hyper` handler for CONNECT that:
+  - validates the Bearer token and the `executor.ssh` permission (§3.4.1)
+    against current DB membership, logging the decision to `policy_decision_log`;
+  - opens a QUIC stream to the executor;
+  - `tokio::io::copy_bidirectional(client_tcp, quic_stream)`.
+
+- **Host keys:** Clients verify the **executors'** `sshd` host key. We set `HostKeyAlias %h` so known_hosts entries are per‑executor (stable).
+
+### 5.2 Browser terminal over WebSocket
+
+- **Why:** Browsers can’t open raw TCP, so we terminate SSH at the server and expose a PTY stream to the browser.
+- **Flow:**
+  - Browser connects `wss://ap.example.com/ssh/w-123` (JWT in header/cookie).
+  - aw‑serve creates an SSH **client session** to the executor (via QUIC `OpenTcp` to local `sshd`), requests a PTY + shell, then bridges WS ⇄ SSH channel.
+  - Frontend uses **xterm.js** for display and keyboard handling.
+
+- **Trade‑off:** SSH is **not end‑to‑end** to the executor from the browser (it terminates at aw‑serve). For human convenience this is standard practice.
+
+### 5.3 Browser terminal with WebTransport
+
+- Possible evolution using HTTP/3/WebTransport for better stream control. Still server‑terminated SSH unless we ship a browser‑side SSH implementation (out of scope).
+
+---
+
+## 6) Control Plane & RPC
+
+### 6.1 Framework choice
+
+Use quic-rpc as the primary RPC framework over our existing quinn connection. It maps cleanly to our transport model: one executor maintains a single QUIC connection to the server; each RPC is a separate QUIC stream. This gives us natural isolation and backpressure per call, avoids head‑of‑line blocking, and keeps cancellation semantics simple (drop the stream = cancel the call).
+
+### 6.2 QUIC ↔ RPC mapping
+
+- **Connection:** one QUIC connection per executor (mutually authenticated with SPIFFE SVIDs).
+- **Streams:**
+  - **Control:** long‑lived unidirectional stream (hello/heartbeat/config).
+  - **RPC:** **one bi‑stream per request** created by the server when it invokes a method on an executor (e.g., `LaunchSession`).
+  - **Tunnels:** separate bi‑streams for OpenTcp/SSH sessions.
+- **Flow control:** QUIC stream‑level flow control provides natural backpressure. If an executor is saturated, new RPC streams will queue at the server until the peer credits more window.
+- **Cancellation:** callers drop the stream handle; the callee observes EOF and aborts work if safe.
+
+### 6.3 Service definition pattern
+
+Expose a single `ExecutorControl` service over `quic-rpc`. All payloads derive `Serialize`/`Deserialize` and encode as CBOR by default (JSON available for debugging). Every request carries:
+
+- `request_id` (ULID, optional): lets the scheduler safely retry idempotent calls.
+- `trace` block: OpenTelemetry trace/span context propagated end-to-end.
+- `authz_context`: entitlements already validated by the server daemon (tenant, project, RBAC role) so the executor can perform fine-grained policy checks locally.
+
+#### LaunchSession (server → executor)
+
+Launch an agent coding session. This is the RPC behind `ah task …` and the REST `POST /api/v1/tasks` flow.
+
+| Field             | Type                      | Source               |
+| ----------------- | ------------------------- | -------------------- |
+| `session_id`      | ULID                      | ah-serve scheduler   |
+| `tenant_id`       | String                    | REST request         |
+| `project_id`      | Option<String>            | REST request         |
+| `controller_role` | `Leader \| Follower`      | Fleet planner        |
+| `submitted_at`    | RFC3339 timestamp         | Scheduler            |
+| `spec`            | `SessionSpec` (see below) | Aggregated           |
+| `io`              | `IoRouting`               | CLI defaults + flags |
+| `deadlines`       | `SessionDeadlines`        | Policy engine        |
+| `restart`         | `RestartPolicy`           | Policy engine        |
+| `stream_tokens`   | map<`channel`, `token`>   | Event service        |
+
+Notes:
+
+- `session_id`: Stable identifier reused across CLIs, REST, and telemetry.
+- `tenant_id`: Optional multi-tenant routing key.
+- `project_id`: Enables project-level quota and RBAC.
+- `controller_role`: Followers mirror the leader's workspace; leader receives orchestration duties.
+- `submitted_at`: For SLA/timeout accounting.
+- `spec`: Canonical description of prompt, runtime, workspace, agent, network, and task-scoped secrets.
+- `io`: Declares where stdout/stderr/events flow (logs, SSE, websocket, file sinks).
+- `deadlines`: Contains hard (`absolute_stop`) and soft (`checkpoint_after`) cut-offs.
+- `restart`: Governs auto-retry for transient executor failures.
+- `stream_tokens`: Bearer tokens the executor uses to publish timeline/log events back to ah-serve.
+
+`SessionSpec` consolidates everything the task spawner needs in one structure:
+
+Note: `SessionSpec` does **not** include executor enrollment mTLS materials or
+third-party agent credentials (Codex/Claude Code).
+
+| Field       | Type                | Description                                                                                                                                                                                                             |
+| ----------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`    | `PromptSpec`        | Final prompt text + attachments as resolved by the CLI (includes rendered templates and merge markers).                                                                                                                 |
+| `agent`     | `AgentSpec`         | Agent name/version plus settings schema reference (direct mirror of REST `agent` block).                                                                                                                                |
+| `runtime`   | `RuntimeSpec`       | Runtime kind (`devcontainer`, `vm`, `bare`), image/digest, entrypoint, working directory, shell, and runtime-specific options (devcontainer name, Nix profile, Lima VM ID, etc.).                                       |
+| `workspace` | `WorkspaceSpec`     | Snapshot identifier, mount path, writable overlay semantics, git metadata, and optional `followerSeeds` for multi-host sync.                                                                                            |
+| `resources` | `ResourceRequest`   | CPU (millicores), memory bytes, ephemeral-storage bytes, GPU requirements (count, vendor, min VRAM), and optional network bandwidth floor; matches the REST `runtime.resources` shape and Nomad/Kubernetes conventions. |
+| `env`       | map<String, String> | Merged environment variables (user-provided, policy defaults, secrets references). Secrets are wrapped in `SecretRef` to avoid cleartext exposure.                                                                      |
+| `mounts`    | `[MountSpec]`       | Additional bind mounts (host → container/session path) with read/write flags.                                                                                                                                           |
+| `net`       | `NetworkPolicy`     | Outbound allowlists, SOCKS/CONNECT relay settings, required inbound listeners.                                                                                                                                          |
+| `hooks`     | `LifecycleHooks`    | Commands the executor must run before/after launching the agent (provision devcontainer, seed datasets, etc.).                                                                                                          |
+| `recording` | `RecordingPolicy`   | Controls terminal/session capture (scope, retention, redaction configuration).                                                                                                                                          |
+| `artifacts` | `ArtifactPolicy`    | Directories to persist back to storage and retention rules.                                                                                                                                                             |
+
+Response:
+
+| Field                 | Type                  | Notes                                                                                                             |
+| --------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `accepted`            | bool                  | `false` means executor rejected the launch (no resources, policy violation). Scheduler will reschedule elsewhere. |
+| `executor_session_id` | Option<String>        | Executor-local handle used in subsequent RPCs/logging.                                                            |
+| `error`               | Option<`LaunchError`> | Populated when `accepted=false`; includes machine-readable `code` and human-readable `message`.                   |
+
+#### PauseSession / ResumeSession
+
+Back interactive pause/resume flows (`ah session pause|resume`, REST `/pause` `/resume`). Requests include:
+
+- `session_id`
+- `mode` (`checkpoint` vs `suspend`): `checkpoint` tells the executor to flush workspace/cache before pausing; `suspend` only freezes processes.
+- `deadline` (optional): guardrail for how long the operation may take.
+
+Responses acknowledge with `{ acknowledged: bool, error?: ControlError }`. Executors emit progress via timeline events so the UI can mirror status transitions.
+
+#### StopSession
+
+Gracefully wrap up (`ah session stop`, REST `/stop`). Request carries `session_id`, `reason`, `deadline`, and a `final_snapshot` directive (take/skip snapshot, artifact policy override). Response mirrors `PauseSession`.
+
+#### CancelSession
+
+Force termination (`ah session cancel`, REST `DELETE /sessions/{id}`). Includes `cancellation_mode` (`SIGTERM`, `SIGKILL`, `reboot`) so policies can escalate if soft termination fails.
+
+#### DispatchProcess
+
+Implements `ah session run <SESSION_ID> …`. Request contains command argv, environment delta, working directory, stdio routing, and execution policy (foreground, background, restart-on-exit). Response returns `pid`, `process_id` (stable handle), and a `log_token` for streaming output via the existing event transport.
+
+#### AttachSessionTerminal
+
+Implements `ah session attach <SESSION_ID>` (and the WebUI terminal panel) for a
+session running on **any** executor in the fleet. Unlike every other entry in
+this catalog it is not a request/response call: it opens a **long-lived
+bidirectional QUIC stream** that carries the session-socket follower protocol
+(`crates/ah-passthrough-protocol`) verbatim in both directions, the same frames a
+local follower exchanges over the recorder's UNIX session socket.
+
+Request (server → executor, opening the stream):
+
+| Field          | Type                    | Notes                                                                      |
+| -------------- | ----------------------- | -------------------------------------------------------------------------- |
+| `session_id`   | ULID                    | Session whose PTY is being attached.                                       |
+| `execution_id` | Option\<String\>        | Which execution within the session; defaults to the session's live leader. |
+| `mode`         | `ReadWrite \| ReadOnly` | Resolved server-side from `executor.attach_terminal` (§3.4.1).             |
+| `backlog`      | `BacklogRequest`        | How much scrollback to replay before live frames (see below).              |
+| `viewport`     | `{ cols, rows }`        | The attaching client's terminal size.                                      |
+
+The executor answers `AttachOk { execution_id, cols, rows }` or
+`AttachErr { code }` (`session_not_found`, `no_live_execution`,
+`already_terminal`), and thereafter the stream is a byte-pipe for
+`ServerToFollower` frames downstream and `FollowerToServer` frames upstream. A
+`ReadOnly` attachment is enforced **on the executor**, not only at the edge: the
+executor drops `Keystrokes` frames on a read-only stream rather than trusting
+the server to have filtered them.
+
+Semantics that make this behave like `tmux attach` rather than a log tail:
+
+- **Backlog then live.** On attach the executor replays its cached frames as
+  ordinary `PtyData`/`Resize` frames before subscribing the stream to the live
+  broadcast, so the attaching terminal paints the current screen instead of
+  starting blank. `BacklogRequest` selects `FromLastClear` (default — enough to
+  reconstruct the visible screen), `Bytes(n)`, or `None`.
+- **Detach is free.** Dropping the stream detaches; the agent keeps running and
+  the executor keeps recording. There is no "the session died because you closed
+  your laptop" failure mode, which is precisely the property that makes
+  cross-machine attach usable over a flaky link.
+- **Reattach is idempotent.** A later attach opens a fresh stream and replays
+  backlog again. The session has no notion of "the" attached client.
+- **Multiple concurrent attachments are allowed**, and each gets its own stream.
+  PTY output fans out to all of them. Keystrokes from any read-write attachment
+  are interleaved into the single PTY, exactly as tmux does with a shared
+  window — this is a collaboration feature, not a race to be prevented.
+- **Resize is negotiated, not commanded.** The PTY is sized to the
+  **smallest** `cols`×`rows` across live attachments (tmux's rule), so no
+  attached client sees a truncated screen. Each attachment is told the resulting
+  size via a `Resize` frame; a detach recomputes and may grow the PTY back.
+- **Idle attachments do not keep anything alive.** An attachment is not work:
+  it does not reset the executor's idle-shutdown timer beyond the normal
+  connection activity, and it never prevents a session from completing.
+
+`AttachSessionTerminal` is the executor-side half of the client-facing
+`WS /api/v1/sessions/{id}/terminal` endpoint
+([REST-Service/API.md](REST-Service/API.md)). The server is a byte-pump between
+the two after authorizing the verb; it does not parse or rewrite frames, which
+keeps the protocol single-sourced in `ah-passthrough-protocol` and means a
+future frame type needs no server change.
+
+This catalog intentionally excludes direct filesystem RPCs. Workspace access happens via the SSH tunnel (`OpenTcp`) for POSIX tooling or through the artifact subsystem. HashiCorp Nomad follows the same pattern—out-of-band HTTP endpoints for file streaming rather than primary RPC methods—so we keep the control surface minimal and auditable.
+
+Mapping summary:
+
+| CLI / REST action                                  | RPC method              |
+| -------------------------------------------------- | ----------------------- |
+| `ah task …` / `POST /api/v1/tasks`                 | `LaunchSession`         |
+| `ah session pause` / `POST /sessions/{id}/pause`   | `PauseSession`          |
+| `ah session resume` / `POST /sessions/{id}/resume` | `ResumeSession`         |
+| `ah session stop` / `POST /sessions/{id}/stop`     | `StopSession`           |
+| `ah session cancel` / `DELETE /sessions/{id}`      | `CancelSession`         |
+| `ah session run`                                   | `DispatchProcess`       |
+| `ah session attach` / `WS /sessions/{id}/terminal` | `AttachSessionTerminal` |
+
+### 6.4 Namespacing & lanes
+
+Keep **control** traffic on its own stream (or a tiny control service) and invoke **task RPCs** on short‑lived, per‑call streams. If we need priority, we can maintain separate logical “lanes” (e.g., `control`, `task`, `bulk`) by opening them from distinct tasks/services and limiting concurrency per lane at the caller.
+
+### 6.5 Idempotency, retries, and deadlines
+
+- **Idempotency keys:** include `rpc_id` and `task_id` so an executor can de‑duplicate repeats after network loss. `rpc_id` is **not** an independent identifier: it is the executor-hop form of the one canonical mutation identity defined in [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways) (`Idempotency-Key` → `control_command_id` → `command_id`/`operation_id` → `rpc_id`), derived deterministically from the client's root key so an end-to-end retry collapses to the same executor-side dedupe entry; `task_id` is the session/task scope.
+- **Retries:** server may retry non‑started operations; executors should implement at‑least‑once semantics guarded by idempotency.
+- **Deadlines:** include optional `deadline_ms` in request metadata; the callee should abort on expiry and close the stream.
+
+### 6.6 Example RPC flow (server → executor)
+
+1. Scheduler selects executor `R` based on the latest heartbeat inventory and opens a `LaunchSession` stream. `R` validates policy, provisions the workspace/runtime, and responds `{ accepted: true, executor_session_id: "session-123" }`.
+2. CLI requests `ah session run …` → ah-serve opens `DispatchProcess` on `R` with the session handle. The executor returns `process_id` and starts streaming stdout/stderr back via the log channel referenced in the request.
+3. User presses pause in the TUI → ah-serve issues `PauseSession { mode: checkpoint }`. Executor moves the agent into a quiescent state, emits `session.pausing`/`session.paused` timeline events, and acknowledges the RPC.
+4. When the SLA window expires, the policy engine sends `StopSession { final_snapshot: { mode: take, label: "auto" } }`. Executor flushes artifacts, captures the snapshot, and acknowledges.
+5. If the executor becomes unhealthy before the stop completes, ah-serve escalates with `CancelSession { cancellation_mode: SIGKILL }` and records the failure for rescheduling.
+
+### 6.7 Scheduling hook
+
+- Executor `Hello` includes rich static metadata:
+  - `executor_id`, semantic version of ah-agent, build hash.
+  - Host facts: OS name/version/build, kernel, architecture, virtualization hints, region/zone, tags/labels, supported runtimes, and SSH endpoint fingerprint.
+  - `ResourceCapacity` block summarizing total allocatable resources: logical CPU cores (and clock info), memory bytes, ephemeral storage, dedicated NVMe, GPU inventory (vendor, model, driver version, VRAM), and network characteristics (max egress throughput, latency tier). Align capacities with Kubernetes `capacity/allocatable` semantics so the scheduler can reason about overcommit in a familiar way.
+
+- Periodic `Heartbeat` (default every 5 seconds) reports dynamic state:
+  - `timestamp` and monotonic `uptime_ms`.
+  - `ResourceUsage`: 1-minute CPU load average per core, memory used/free (RSS + cache breakdown), ephemeral disk usage, GPU utilization per device (core % + memory %), and current network throughput. Nomad clients expose similar deltas; we mirror that model so scheduling heuristics like bin packing behave predictably.
+  - `Sessions`: list of active `executor_session_id`, their states (`running`, `pausing`, `stopped`), and cumulative resource reservations.
+  - `HealthChecks`: results of executor-local probes (SSH loopback, workspace mount availability, container runtime health). Each probe records `name`, `status`, `latency_ms`, and optional `details`.
+  - `alerts`: optional array of warning strings for transient conditions (disk pressure, GPU ECC errors, etc.).
+
+- Server consumes the heartbeat stream to keep its resource graph current, then invokes `LaunchSession` when placing new work.
+
+#### 6.7.1 Presence state machine and connection-interrupt handling
+
+The executor is a long-lived daemon (`ah-enrollment-daemon.service`
+on every host — one process per executor, regardless of how many
+servers it's enrolled with per §2.2), started
+once enrollment completes per
+[Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
+Phase 3). It owns the QUIC connection for the VM's full lifetime
+and is responsible for surviving transient network interruptions
+without re-running enrollment.
+
+State machine the server tracks per executor:
+
+```
+                     ┌────────────────┐
+   (Hello received)→ │   Available    │ ─── heartbeat 5s ──┐
+                     └────────────────┘                    │
+                            │                              │
+            ≥3 missed       │                              │
+            heartbeats      ▼                              │
+                     ┌────────────────┐                    │
+                     │   Degraded     │ ── heartbeat ─────┘
+                     │  (15s grace)   │   resumes
+                     └────────────────┘
+                            │
+            ≥6 missed       │
+            heartbeats      ▼
+                     ┌────────────────┐
+                     │      Lost      │ ── reattach within
+                     │  (30s default) │   reattach_window?
+                     └────────────────┘
+                       │             │
+                       │ yes         │ no
+                       ▼             ▼
+                 (Available)    ┌──────────┐
+                                │ Reaped   │ ── sessions failed
+                                │          │   per RestartPolicy
+                                └──────────┘
+```
+
+- **`Available`** — last Heartbeat within 5 s. Eligible for new
+  `LaunchSession` placement.
+- **`Degraded`** — between 3 and 6 missed heartbeats (15-30 s).
+  Existing sessions continue to be billed; no new placements; UI
+  surfaces "executor degraded". A heartbeat arriving in this
+  window restores `Available` without affecting running sessions.
+- **`Lost`** — 6+ missed heartbeats. Server stops trusting the
+  executor's "alive" claim but keeps the executor row and its
+  session graph in memory for the `reattach_window` (default
+  120 s). During this window the executor MAY reconnect (same QUIC
+  4-tuple, same SVID) and resume reporting; if it does, the server
+  re-emits any RPC-in-flight responses it buffered and resumes
+  Heartbeat counting.
+- **Auto-enrolled desktops are expected to disappear.** For an executor whose
+  enrollment row is `source = "auto"` (§2.4.4), the whole `Degraded → Lost →
+Reaped` walk is the **normal** consequence of a closed laptop lid or a daemon
+  idle-shutdown, and the server MUST NOT raise the operator alert it raises for
+  an `operator`-enrolled host vanishing. The transitions still happen — new
+  placements stop immediately, running sessions are handled per their
+  `RestartPolicy` — but the UI phrases it as "this machine is offline" rather
+  than as a fleet incident. Because the SVID survives on disk (§2.4.1), the same
+  device reconnecting later is recognized as the same executor and not as a new
+  fleet member.
+- **`Reaped`** — `reattach_window` expired. The server reschedules
+  the executor's running sessions per each session's
+  `RestartPolicy` (rerun-on-new-executor / hold-for-manual-recovery
+  / fail-task). The reaped executor's SVID is revoked so a stale
+  process resurfacing on the original host can't re-attach as the
+  same identity.
+
+**Duplicate-identity (incarnation) fencing.** The presence model above
+assumes one live executor per identity. A **cloned or snapshot-restored
+VM** that skipped the in-guest identity scrub
+([Cloud-VM-Bootstrap-Wire.md §4.1](Cloud-VM-Bootstrap-Wire.md#41-snapshot--restore--clone-identity-scrub))
+would present the **same** SVID/executor-id as its still-live source,
+producing two concurrent `Hello`s for one identity. The server records
+an **incarnation token** per executor (the `connection_epoch` of §6.7.2
+plus the SVID serial) and admits only the latest: a second live `Hello`
+for an identity that already has an active connection from a
+**different** transport/host is flagged `incarnation_conflict` — the
+server supersedes the older connection, refuses to let both run as the
+same executor, and raises an operator alert (a duplicate identity is
+either a mis-scrubbed clone or a stolen SVID). Combined with SVID
+revocation on `Reaped`, this guarantees an SVID authorizes at most one
+live executor at a time.
+
+Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
+
+- QUIC's built-in connection migration handles short blips
+  (sub-RTT) transparently.
+- Loss longer than the QUIC idle timeout (default 30 s) tears down
+  the connection; the daemon enters an exponential-backoff
+  reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
+- Each reconnect attempt uses the **current** SVID — the SPIRE
+  agent / file-IDP watcher rotates SVIDs in the background; the
+  daemon picks up new materials on the next reconnect without
+  re-running enrollment.
+- On reconnect the daemon sends `Hello` first to let the server
+  match it to its remembered executor row, then resumes Heartbeat.
+- If reconnect fails because the SVID was revoked (server reaped
+  the executor's identity) the daemon marks **that specific enrollment**
+  terminal and stops its reconnect loop — but the **parent daemon process
+  keeps running** to service every other multiplexed enrollment. Because
+  §2.2 puts every enrollment an owner holds in one process (one SVID/identity
+  per _(executor, server)_ pair, multiplexed), tearing down the whole
+  process on one server's revocation would sever the daemon's healthy,
+  active connections to _other_ servers and abort their running tasks — e.g.
+  a Staging cluster reaping a slept executor must not kill the same laptop's
+  live Prod connection. Revocation handling is therefore **scoped to the
+  affected connection loop**: mark that enrollment `Revoked`, surface it in
+  status, and leave the rest untouched. The process exits `0`
+  systemd-cleanly **only when its last remaining enrollment becomes
+  terminal**; the unit's `Restart=` policy then applies.
+
+Boundary with Phase 1-2 (bootstrap/enroll): once the in-VM
+enrollment-agent daemon has its SVID, presence is the daemon's
+problem;
+the bootstrap and enroll services don't re-run on transient
+disconnects. Re-running them is only correct on a fresh image boot
+where `/var/lib/ah/bootstrap.json` doesn't yet exist (handled by
+the bootstrap script's idempotency check).
+
+This gives the operator three independent failure-domain signals:
+the bootstrap log (Phase 1, did the carrier deliver?), the enroll
+log (Phase 2, did the server accept the proof?), and the daemon
+log (Phase 3, did the QUIC link drop?). Each lives in its own
+systemd unit so post-mortem reading is straightforward.
+
+#### 6.7.2 Connection-incarnation fencing (stale-reconnect rejection)
+
+The `access_epoch` in the `ExecutionPrincipalContext`
+([Cloud-VM-Bootstrap-Wire.md §11](Cloud-VM-Bootstrap-Wire.md#11-execution-principal-context-and-epoch-threading))
+fences a **deprovisioned** principal, but it does not fence a benign
+**reconnect/reschedule** race: an executor whose connection drops, is
+superseded by a fresh connection (a reattach, or a reschedule of the
+same VM), and then has its _old_ transport briefly recover could
+otherwise deliver stale Heartbeat/RPC frames the server still honours —
+`request_id` is optional (§6.3), so there is no per-frame identity to
+reject them by.
+
+The server therefore assigns a **monotonic `connection_epoch`** each
+time it accepts a `Hello` for an executor (persisted on the executor
+row alongside the SVID serial as the incarnation token of §6.7.1). It
+returns the epoch in its `Ack`, and the executor MUST echo it on
+**every** subsequent frame on that connection — Heartbeat, RPC
+requests/responses, AHR frames, and tunnel opens. The server **drops,
+without side effect, any frame whose `connection_epoch` is older than
+the current one** for that executor, and closes the superseded
+transport. A reconnecting executor (§6.7.1) always re-`Hello`s first
+and receives a **new** `connection_epoch`, so its own earlier in-flight
+frames are fenced; this composes with the duplicate-identity fencing of
+§6.7.1 (a cloned/restored VM reusing an SVID is a distinct incarnation
+and is likewise superseded).
+
+### 6.8 Capability advertisement
+
+`ResourceCapacity` answers _how much_ an executor can do; the
+**capability set** answers _what kinds_ of work it can do. The
+scheduler needs both: a session requiring `browser.automation@v1` must
+not land on a headless server even if it has spare CPU.
+
+#### `FeatureDescriptor`
+
+```rust
+pub struct FeatureDescriptor {
+    /// Namespaced canonical name, e.g. "browser.automation".
+    pub name: FeatureName,
+    /// Semver of the capability surface (separate from ah binary version).
+    pub version: String,
+    /// Optional attribute bag with kind-specific facts.
+    pub attributes: BTreeMap<String, serde_json::Value>,
+    /// Scope of usability.
+    pub scope: FeatureScope,
+    /// Current health.
+    pub health: FeatureHealth,
+}
+
+pub enum FeatureScope {
+    /// Usable by any session on this executor.
+    SystemWide,
+    /// Capped — N concurrent sessions can use it (e.g. one Wayland
+    /// compositor per nested session, N pre-provisioned login accounts).
+    PerSessionAccount { max_concurrent: u16 },
+    /// Single-instance lock (e.g. one X server, one phone-tethered iMessage).
+    Singleton,
+}
+
+pub enum FeatureHealth {
+    Available,
+    Degraded { reason: String },
+    Unavailable { reason: String },
+}
+```
+
+`FeatureName` is a canonical, namespaced string. Names live in
+`ah_domain_types::executor_features::CANONICAL` and follow
+`<group>.<name>` form (no version suffix in the name — the version
+field carries that).
+
+#### Canonical feature catalog (v1)
+
+The catalog below is the initial canonical set. New canonical names
+are added via a one-paragraph RFC in `specs/Executor-Features-RFCs/`
+that registers the name, version, and attribute schema. Executors may
+also advertise non-canonical names (see § Executor-side manifest); the
+scheduler accepts them but the WebUI shows a "non-canonical" tag.
+
+| Group       | Name                   | Attributes                                                                                                                                  | Notes                                                                            |
+| ----------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `browser`   | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                 | Backed by `ah browser`.                                                          |
+| `desktop`   | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>` | Backed by `ah desktop`.                                                          |
+| `desktop`   | `rustdesk`             | `version: <semver>`                                                                                                                         | RustDesk available for remote interactive viewport.                              |
+| `desktop`   | `vnc`                  | —                                                                                                                                           | Generic VNC server reachable.                                                    |
+| `vm`        | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                 | Linux VM via KVM/Lima/Colima.                                                    |
+| `vm`        | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                       | macOS Virtualization.framework.                                                  |
+| `vm`        | `hyperv`               | —                                                                                                                                           | Windows.                                                                         |
+| `vm`        | `wsl2`                 | `distro: <name>`                                                                                                                            | Windows Subsystem for Linux 2.                                                   |
+| `container` | `docker`               | `version: <semver>`                                                                                                                         | —                                                                                |
+| `container` | `podman`               | `version: <semver>`                                                                                                                         | —                                                                                |
+| `container` | `gvisor`               | —                                                                                                                                           | runtime sandbox available.                                                       |
+| `gpu`       | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                               | Mirrors `ResourceCapacity.gpu` but as a capability gate.                         |
+| `gpu`       | `rocm`                 | `version: <semver>`                                                                                                                         | AMD.                                                                             |
+| `gpu`       | `metal`                | `version: <semver>`                                                                                                                         | macOS Metal.                                                                     |
+| `messaging` | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                             | macOS executor with Messages.app + accessibility permission granted to AH agent. |
+| `messaging` | `signal_desktop`       | `version: <semver>`                                                                                                                         | Signal Desktop installed and logged in.                                          |
+| `messaging` | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                         | —                                                                                |
+| `messaging` | `wechat_desktop`       | `version: <semver>`                                                                                                                         | —                                                                                |
+| `network`   | `egress_public`        | `tier: low\|medium\|high`                                                                                                                   | Some executors are LAN-only and cannot reach the public internet.                |
+| `network`   | `port_forward`         | —                                                                                                                                           | Can publish a port reachable by clients via the access-point.                    |
+| `crypto`    | `tpm2`                 | —                                                                                                                                           | TPM2 sealing available.                                                          |
+| `crypto`    | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                         | —                                                                                |
+| `os`        | `*`                    | `family, version, kernel`                                                                                                                   | Always emitted (one per executor).                                               |
+
+Feature names are stable; attributes may extend by appending new
+optional keys. A new required attribute requires a major-version bump
+on the feature (e.g. `browser.automation@v2`).
+
+#### `Hello` extension
+
+```rust
+pub struct Hello {
+    // ...existing fields (executor_id, version, host_facts, ResourceCapacity)...
+    pub features: Vec<FeatureDescriptor>,
+    pub feature_set_hash: u64, // FxHash of the canonicalized features list
+}
+```
+
+The hash is computed over a canonical encoding (features sorted by
+name, attributes sorted by key, scope serialized in a deterministic
+form). The server stores both the full list and the hash.
+
+#### `Heartbeat` extension
+
+```rust
+pub struct Heartbeat {
+    // ...existing fields...
+    pub feature_set_hash: u64, // current hash
+}
+```
+
+If the heartbeat's hash diverges from the server's stored hash, the
+server immediately issues `FeaturesReannounce` (a server→executor RPC
+declared on `ExecutorControl`) and the executor replies with the full
+fresh `Vec<FeatureDescriptor>`. This minimizes per-heartbeat payload
+while preserving correctness on feature changes (driver install,
+RustDesk service crash, account login).
+
+#### Feature health updates
+
+Individual feature health can change without the feature set changing.
+Executors include a small `feature_health_diff` field on the heartbeat:
+
+```rust
+pub struct FeatureHealthDiff {
+    pub changes: Vec<(FeatureName, FeatureHealth)>,
+}
+```
+
+The server applies the diff in place and updates the hash deterministically.
+
+#### Executor-side manifest
+
+A YAML file at `/etc/agent-harbor/executor-features.yaml` (Linux/macOS)
+or `%ProgramData%\AgentHarbor\executor-features.yaml` (Windows) merges
+with probe-discovered features. The merge order is:
+
+1. Built-in probe library detects features (chromium binary, RustDesk
+   socket, KVM `/dev/kvm`, etc.).
+2. Manifest overrides for the canonical catalog (e.g. force-disable a
+   feature the probe found, or add an attribute).
+3. Manifest registers non-canonical features (custom internal tools).
+
+```yaml
+# Example executor-features.yaml
+features:
+  - name: browser.automation
+    version: '1.0'
+    attributes:
+      engines: [chromium]
+      headed: true
+      cdp_screencast: true
+    scope: SystemWide
+    health: Available
+
+  - name: messaging.imessage
+    version: '1.0'
+    attributes:
+      apple_id_account: 'ops-bot-mac-mini-3'
+    scope: { PerSessionAccount: { max_concurrent: 1 } }
+    health: Available
+
+  # Non-canonical: organization-specific tool
+  - name: example.internal_doc_signer
+    version: '1.0'
+    attributes:
+      ca: 'internal-pki-root'
+    scope: SystemWide
+    health: Available
+
+overrides:
+  # Force-disable a probe-discovered feature
+  - name: vm.kvm
+    health:
+      Unavailable: { reason: 'host policy disables nested virt' }
+```
+
+The manifest is hot-reloaded; on change, the executor recomputes the
+feature set, emits a new hash on the next heartbeat, and the server
+issues `FeaturesReannounce`.
+
+#### Placement matching
+
+`LaunchSession.spec` gains a `required_features` field:
+
+```rust
+pub struct SessionSpec {
+    // ...existing fields...
+    pub required_features: Vec<RequiredFeature>,
+}
+
+pub struct RequiredFeature {
+    pub name: FeatureName,
+    pub version_req: VersionReq, // semver requirement
+    pub attribute_constraints: Vec<AttributeConstraint>,
+    pub scope_required: Option<FeatureScope>,
+}
+
+pub enum AttributeConstraint {
+    Equals { key: String, value: serde_json::Value },
+    OneOf { key: String, values: Vec<serde_json::Value> },
+    Contains { key: String, value: serde_json::Value }, // array contains value
+}
+```
+
+The scheduler's placement function evaluates candidates as follows:
+
+```
+for executor in healthy_executors:
+    for required in spec.required_features:
+        match executor.features find by required.name:
+          case Some(f):
+            if !required.version_req.matches(f.version): reject
+            if f.health != Available: reject (unless degraded acceptable)
+            for c in required.attribute_constraints:
+                if !c.matches(f.attributes): reject
+            if let Some(scope) = required.scope_required:
+                if !scope_compatible(f.scope, executor.session_count(name)):
+                    reject
+          case None: reject
+    if not rejected: emit candidate (executor, score)
+
+# Score combines resource fit + feature locality + executor load.
+pick top candidate, fall back to next on RPC failure.
+```
+
+When no executor matches, the scheduler returns a structured error
+(`NoMatchingExecutor { unmet: Vec<UnmetFeatureReason> }`) that the
+caller surfaces:
+
+> No executor in this tenant advertises `messaging.imessage@>=1.0`.
+> Provision a macOS executor with Messages.app and accessibility
+> permissions, or remove `required_features` from the AMPA install.
+
+#### REST endpoints
+
+```
+GET    /api/v1/executors                                   ?features=<name>&healthy=true
+GET    /api/v1/executors/{id}                              — includes features
+GET    /api/v1/executors/{id}/features
+GET    /api/v1/executor-features/catalog                    — canonical names
+GET    /api/v1/executor-features/by-name/{name}             — which executors advertise
+POST   /api/v1/executors/{id}/features/reannounce           — admin RPC trigger
+```
+
+Authorization: tenant admins see executors in their tenant; the
+catalog is global.
+
+#### Manager-agent tool
+
+The manager agent gets a tool surface:
+
+- `executor_inventory(filter)` — returns executors and their features.
+- `executor_feature_lookup(name)` — returns executors advertising a
+  feature.
+- `executor_placement_dryrun(required_features)` — returns the
+  matching set without launching a session.
+
+These tools are read-only and tenant-scoped; the manager agent uses
+them to answer "do we have somewhere we can run an iMessage adapter?"
+and to author error messages when a delegated agent's configuration is
+unsatisfiable.
+
+#### Feature-set storage
+
+```sql
+CREATE TABLE executor_features (
+    executor_id     TEXT NOT NULL,
+    feature_name    TEXT NOT NULL,
+    feature_version TEXT NOT NULL,
+    attributes      BLOB NOT NULL,           -- canonical JSON
+    scope           TEXT NOT NULL,
+    health          TEXT NOT NULL,
+    health_detail   TEXT,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (executor_id, feature_name)
+);
+CREATE INDEX executor_features_name ON executor_features (feature_name, health);
+```
+
+The scheduler reads this table for placement; it is refreshed by the
+`Hello` and `FeaturesReannounce` handlers.
+
+#### Verification points
+
+1. An executor's `Hello` carries `features` and `feature_set_hash`;
+   the server persists both.
+2. Changing `executor-features.yaml` causes the next heartbeat hash
+   to diverge; the server issues `FeaturesReannounce` and the executor
+   replies with the fresh list.
+3. A `FeatureHealthDiff` on heartbeat updates individual feature
+   health without forcing a full re-announce.
+4. A `LaunchSession` with `required_features = [browser.automation@>=1.0]`
+   is placed on an executor that advertises it and rejected from one
+   that does not.
+5. A `required_features` constraint that no executor satisfies returns
+   `NoMatchingExecutor` with a structured `unmet` reason that names
+   the missing feature and version range.
+6. `PerSessionAccount { max_concurrent: N }` features bind only N
+   concurrent sessions; the (N+1)th placement attempt fails over to
+   another executor.
+7. Non-canonical features advertised by an executor are accepted,
+   stored, and selectable in placement constraints; the REST surface
+   tags them.
+
+---
+
+## 7) Security model
+
+- **mTLS** between aw‑agent and aw‑serve via SPIFFE SVIDs and trust bundles.
+- **Least‑privilege OpenTcp:** Agent only accepts **allow‑listed destinations** (default: `127.0.0.1:22`).
+- **Per‑request AuthZ:** aw‑serve enforces the §3.4.1 named per-verb permission
+  matrix (`executor.ssh`/`exec`/`launch_session`/`dispatch_process`/`read_logs`/
+  `stop`/`admin`) for CONNECT, WebSocket, REST, and server→executor RPC, checked
+  against current DB membership and recorded (allow and deny) in
+  `policy_decision_log` with `policy_version` + `access_epoch`. Tenant isolation
+  alone is not an authorization decision.
+- **Key management:**
+  - Executors use OS `sshd` host keys as usual (rotate per your policy).
+  - aw‑serve’s SSH client for web terminal uses short‑lived ephemeral keys or a managed keyring.
+
+- **Audit:** Server logs who opened which tunnel to which executor
+  (and why). Event types live in
+  `crates/ah-local-db/src/models.rs::AuditEventType`
+  (`AuthSuccess`, `AuthFailure`, `AuthzFailure`, `TenantSwitch`,
+  `RateLimitExceeded`, etc.) and are written to the tenant-scoped
+  `audit_events` SQLite table via
+  `crates/ah-rest-server/src/security_audit.rs::SecurityAuditLogger`.
+  Wiring at the auth-middleware layer is tracked in
+  [Credentials-Integration-Audit.md §7](Credentials-Integration-Audit.md#7-audit-log).
+
+---
+
+## 8) Concrete tech choices (Rust & Web)
+
+**Runner↔Server (transport):**
+
+- `quinn` (QUIC) for multiplexed, reliable streams over UDP/443.
+- `rustls` for TLS; certs/roots sourced from SPIFFE Workload API via the `spiffe` crate.
+
+**Edge HTTP server:**
+
+- `axum` (on `hyper`) for HTTPS endpoints, including a custom **CONNECT** handler and **WebSocket** upgrades.
+
+**SSH pieces:**
+
+- **Native clients:** no special client lib required; they use HTTP CONNECT.
+- **Server‑side SSH (for browser):** `russh` client to the executor; pty channel bridged to WebSocket.
+- **Terminal in browser:** `xterm.js`.
+
+**Message formats:** prost (Protobuf) or serde+CBOR for control/RPC; small and explicit.
+
+---
+
+## 9) NixOS modules (SPIFFE + services)
+
+The following sketches show how we’ll model this declaratively. (Names are illustrative.)
+
+### 9.1 Server host
+
+```nix
+{ config, pkgs, lib, ... }:
+let
+  domain = "ap.example.com";
+in {
+  services.spire-server.enable = true;            # or run spire-server elsewhere
+  services.spire-agent.enable = true;             # so ah-serve can fetch its SVID
+
+  # Expose the Workload API socket to ah-serve
+  systemd.services.ah-serve = {
+    wantedBy = [ "multi-user.target" ];
+    after    = [ "network-online.target" "spire-agent.service" ];
+    serviceConfig = {
+      Environment = [
+        "SPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock"
+        "AH_LISTEN_ADDR=0.0.0.0:443"
+      ];
+      ExecStart = "${pkgs.ah}/bin/ah server";    # our binary
+      DynamicUser = true;
+      AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+    };
+  };
+}
+```
+
+### 9.2 Executor hosts
+
+```nix
+{ config, pkgs, lib, ... }:
+{
+  services.openssh.enable = true;                 # executor's sshd (on 127.0.0.1:22 allowed)
+  services.spire-agent.enable = true;             # fetch SVID(s) for the enrollment-agent daemon
+
+  # ONE host-wide enrollment daemon (§2.2). It multiplexes every enrollment
+  # inside a single process — adding a server does NOT add a unit; it appends
+  # an entry to enrollments.toml and the daemon hot-reloads (§2.3). The module
+  # renders exactly one `ah-enrollment-daemon.service`.
+  services.agent-harbor.enrollment-daemon = {
+    enable = true;
+    spiffeSocket = "/run/spire/sockets/agent.sock";
+    enrollments = {
+      prod = {
+        remote-server     = "https://ap.example.com";
+        identity-provider = "spiffe";
+        expected-server-id = "spiffe://example.org/ah/serve";
+        default = true;
+      };
+      # A second enrollment is just another entry — NOT a second unit.
+      staging.remote-server = "https://ap-staging.example.com";
+    };
+  };
+}
+```
+
+> Equivalent imperative form (identical end state — one daemon, two
+> enrollments in `enrollments.toml`):
+>
+> ```sh
+> ah enroll daemon enable
+> ah enroll install --remote-server https://ap.example.com --name prod \
+>   --identity-provider spiffe --identity-spiffe-socket /run/spire/sockets/agent.sock --default
+> ah enroll install --remote-server https://ap-staging.example.com --name staging
+> ```
+>
+> Use the declarative `services.agent-harbor.enrollment-daemon` module on
+> Nix-managed hosts; use `ah enroll` on hosts where the operator manages
+> services imperatively. Both drive the same single host daemon (§2.2/§2.3.2);
+> neither declares a per-server unit.
+>
+> In SPIRE, define registration entries so that processes matching `ah server enrollment-agent` and `ah server start` receive the intended SPIFFE IDs. Choose appropriate node/workload attestors (e.g., `x509pop`, cloud IID, k8s) for your environment.
+
+---
+
+## 10) Protocol sketches
+
+### 10.1 Control
+
+```text
+stream: CONTROL (uni)
+Client (agent) → Server
+  Hello{executor_id, version, resources, labels}
+  ⟲ Heartbeat{running, load, free_slots}
+Server → Client
+  Ack{now, config_hash, connection_epoch}   # epoch echoed on every later frame (§6.7.2)
+```
+
+### 10.2 OpenTcp (SSH)
+
+```text
+stream: TUNNEL (bi)
+Server → Agent: OpenTcp{dst = 127.0.0.1:22}
+Agent  → Server: OpenTcpOk{}
+Then: raw TCP byte‑pump until EOF.
+```
+
+### 10.3 RPC (example)
+
+```protobuf
+service ExecutorControl {
+  rpc LaunchSession(LaunchSessionRequest) returns (LaunchSessionResponse);
+  rpc PauseSession(PauseSessionRequest)   returns (ControlAck);
+  rpc ResumeSession(ResumeSessionRequest) returns (ControlAck);
+  rpc StopSession(StopSessionRequest)     returns (ControlAck);
+  rpc CancelSession(CancelSessionRequest) returns (ControlAck);
+  rpc DispatchProcess(DispatchProcessRequest) returns (DispatchProcessResponse);
+  // Bidirectional; the stream body is the session-socket follower protocol.
+  rpc AttachSessionTerminal(stream FollowerFrame) returns (stream RecorderFrame);
+}
+```
+
+(Tied to a QUIC bi‑stream; either `tarpc` custom transport or length‑prefixed protobuf frames.)
+
+---
+
+## 11) Client ergonomics
+
+### 11.1 SSH via CONNECT (no custom binaries)
+
+`~/.ssh/config`:
+
+```sshconfig
+Host w-*
+  HostName %h
+  Port 22
+  ProxyCommand nc -x ap.example.com:443 -X connect %h %p
+  HostKeyAlias %h
+```
+
+Usage: `ssh ubuntu@w-123`.
+
+### 11.2 Browser terminal
+
+- Open `https://ap.example.com/ui/ssh/w-123` → JWT auth → xterm.js connects to `wss://…/ssh/w-123`.
+
+### 11.3 Task submission
+
+- `ah task run --remote-server https://ap.example.com --executor w-123 ./job.yaml`
+
+---
+
+## 12) Edge cases & notes
+
+- **Client IP visibility on executor:** executor's `sshd` sees `127.0.0.1` because the agent dials localhost. Log real client IP at the server.
+- **Rate limiting & DoS:** apply per‑user/rate policies at CONNECT/WebSocket handlers.
+- **Large file copy over RPC:** prefer SSH `scp`/`sftp` through the tunnel, or dedicated artifact storage.
+- **Firewalling on executors:** `sshd` can be bound to `127.0.0.1` only; agent is the only path in.
+
+---
+
+## 13) Milestones
+
+1. Minimal: agent QUIC connect; hello/heartbeat; CONNECT handler; SSH tunnel.
+2. RPC v0: `LaunchSession`/`StopSession`; placement by label.
+3. Web terminal (russh client + xterm.js).
+4. Policy engine & hardened allow‑lists; production SPIRE rollout.
+
+---
+
+## 14) Appendix: Crates & libs we’ll use
+
+- **QUIC:** `quinn`
+- **TLS:** `rustls`
+- **SPIFFE Workload API (Rust):** `spiffe` crate for fetching SVIDs/bundles.
+- **HTTP/HTTPS server:** `axum` on `hyper`
+- **WebSocket:** `axum::extract::ws` (or `axum-tungstenite`)
+- **SSH (server‑side client for web):** `russh`
+- **Framing/IDL:** `prost` (Protobuf) or `serde`+`cbor`
+- **Async runtime:** `tokio`
+
+That’s the blueprint. Next step: pick the framing (tarpc vs protobuf), then stub the QUIC control loop and a CONNECT handler, and wire a trivial `LaunchSession` RPC.

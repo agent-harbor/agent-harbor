@@ -21,7 +21,7 @@ use cgroup_enforcement_tests::{
     FORK_BOMB_CEILING_ENV, FORK_BOMB_CHILD_LIFETIME_ENV, FORK_BOMB_HARD_CEILING_CHILDREN,
     SAFETY_CEILING_EXIT_CODE, downward_only_ceiling,
 };
-// `eprintln!` is disallowed repo-wide (`specs/Public/Logging-Guidelines.md`),
+// `eprintln!` is disallowed repo-wide (`specs/Logging-Guidelines.md`),
 // and `tracing` is not initialised on the refusal path.
 #[cfg(not(unix))]
 use std::io::Write as _;

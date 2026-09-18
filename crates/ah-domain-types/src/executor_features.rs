@@ -14,7 +14,7 @@
 //! library, the manifest reader, the `Hello`/`Heartbeat` extensions,
 //! the placement matcher, and the REST surface.
 //!
-//! [Executor Enrollment §6.8 Capability Advertisement]: ../../../../specs/Public/Executor-Enrollment.md
+//! [Executor Enrollment §6.8 Capability Advertisement]: ../../../../specs/Executor-Enrollment.md
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -155,7 +155,7 @@ impl<'de> Deserialize<'de> for FeatureName {
 
 /// Where on this executor a feature can be used.
 ///
-/// See [Executor Enrollment §6.8 FeatureScope](../../../../specs/Public/Executor-Enrollment.md).
+/// See [Executor Enrollment §6.8 FeatureScope](../../../../specs/Executor-Enrollment.md).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureScope {
@@ -218,7 +218,7 @@ pub enum FeatureHealth {
 /// persistence layer (`ExecutorFeaturesStore::apply_health_diff`) can
 /// reference it without a dependency cycle.
 ///
-/// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Public/Executor-Enrollment.md
+/// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Executor-Enrollment.md
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct FeatureHealthDiff {
     /// Per-feature health updates. Order is preserved on the wire but
@@ -340,7 +340,7 @@ mod attribute_bag_serde {
 /// 64-bit FxHash digest of a canonicalized feature list, used as a
 /// cheap drift detector on heartbeat.
 ///
-/// See [Executor Enrollment §6.8 Hello extension](../../../../specs/Public/Executor-Enrollment.md).
+/// See [Executor Enrollment §6.8 Hello extension](../../../../specs/Executor-Enrollment.md).
 pub type FeatureSetHash = u64;
 
 /// Computes a [`FeatureSetHash`] over `features`.

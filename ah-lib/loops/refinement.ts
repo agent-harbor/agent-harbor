@@ -4,7 +4,7 @@
  *
  * The shared refinement-campaign machinery for `ah spec refine` and its
  * research/plan siblings, implementing the per-subsystem round from
- * `specs/Public/Spec-Writing.md` §"The refinement loop":
+ * `specs/Spec-Writing.md` §"The refinement loop":
  *
  *   1. Bundle      — `ah bundle <subsystem>` emits the review pack.
  *   2. Review      — ≥2 independent reviewers, distinct persona lenses, each in

@@ -4,7 +4,7 @@
 //! Recorder → analytics-store plumbing.
 //!
 //! Implements the M0 FOUNDATION (store) + (events) deliverables of
-//! `specs/Public/Session-Analytics.milestones.org`: the wiring that actually
+//! `milestones/Session-Analytics.milestones.org`: the wiring that actually
 //! feeds the [`crate::store::AnalyticsStore`] from the recorded event stream.
 //!
 //! The recorder / `TurnComplete` / `SessionEvent` pipeline persists events into

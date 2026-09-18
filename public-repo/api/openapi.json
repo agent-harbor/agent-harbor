@@ -1095,7 +1095,7 @@
       },
       "AutoAnswerCategory": {
         "type": "string",
-        "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Public/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set.\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
+        "description": "A category of interaction that Agent Harbor may **answer automatically**\n(via the Manager) instead of asking a human.\n\nThis is the value type of the single `--auto-answer` knob\n(`specs/Agent-Question-Automation.md` §\"Answering Policy: the\n`--auto-answer` Knob\"). The resolved set of categories is compiled into the\nManager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The\ntwo shortcuts `All` / `None` expand to the full / empty gated set.\n\nSurfaces (standard precedence chain): CLI `--auto-answer <comma-set>`, env\n`AH_AUTO_ANSWER`, TOML `[manager] auto-answer`, and REST\n`manager.autoAnswer` on `CreateTaskRequest`.",
         "enum": [
           "questions",
           "permissions",
@@ -2280,7 +2280,7 @@
               },
               {
                 "$ref": "#/components/schemas/SecretShieldingConfig",
-                "description": "Outbound Secret Shielding manifest for the session.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nand never returned to the caller. See `CreateTaskRequest.secret_shielding`\nand `specs/Public/Outbound-Secret-Shielding.md`."
+                "description": "Outbound Secret Shielding manifest for the session.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nand never returned to the caller. See `CreateTaskRequest.secret_shielding`\nand `specs/Outbound-Secret-Shielding.md`."
               }
             ]
           },
@@ -2441,7 +2441,7 @@
               },
               {
                 "$ref": "#/components/schemas/ExtrasRequest",
-                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extras] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Public/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
+                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extras] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
               }
             ]
           },
@@ -2540,7 +2540,7 @@
               },
               {
                 "$ref": "#/components/schemas/SandboxConfig",
-                "description": "Sandbox configuration for the task execution.\n\nControls the security sandbox environment in which the agent executes.\nThis includes network access, filesystem isolation, container/VM support,\nresource limits (PIDs, memory, CPU), and path restrictions.\n\nWhen provided with omitted fields, the daemon resolves production defaults\nat task creation time against executor host capacity:\n- Network: disabled (loopback only)\n- Mode: dynamic (interactive path approval)\n- Debugging: enabled for sandbox processes\n- Containers/VMs: enabled\n- Resource limits: pids=1024, memory-max=80% of host physical memory,\n  memory-high=50% of memory-max, cpu=80% of one core\n\n# Filesystem path classes\n\n`rw-paths`, `overlay-paths`, and `blacklist-paths` correspond\n1:1 to the CLI flags `--mount-rw`, `--overlay`, and\n`--blacklist` documented in\n[`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They\ncompile into a per-session AgentHarborFS `PathPolicyConfig` (per\n`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)\nclassifying every filesystem access as one of:\n\n| Field            | Class                  | Read | Write | Persists past teardown |\n| ---------------- | ---------------------- | ---- | ----- | ---------------------- |\n| `rw-paths`       | Persistent carve-out   | yes  | yes   | **yes**                |\n| `overlay-paths`  | Overlay-backed cache   | yes  | yes (session-local) | no                     |\n| `blacklist-paths`| Blacklisted            | no   | no    | n/a                    |\n\nThe workspace itself is always full-overlay CoW.  Paths not in\nany class fall under the platform's default-outside policy\n(typically `read-only`).\n\nExample:\n```json\n{\n  \"sandbox\": {\n    \"allow-network\": true,\n    \"mode\": \"static\",\n    \"containers\": true,\n    \"rw-paths\": [\"/var/agent-harbor/persistent-build-out\"],\n    \"overlay-paths\": [\"~/.cargo\", \"~/.npm\"],\n    \"blacklist-paths\": [\"~/.ssh\", \"~/.gnupg\", \"~/Documents/secrets\"],\n    \"limits\": {\n      \"pids-max\": 2048,\n      \"memory-max\": \"4G\"\n    }\n  }\n}\n```"
+                "description": "Sandbox configuration for the task execution.\n\nControls the security sandbox environment in which the agent executes.\nThis includes network access, filesystem isolation, container/VM support,\nresource limits (PIDs, memory, CPU), and path restrictions.\n\nWhen provided with omitted fields, the daemon resolves production defaults\nat task creation time against executor host capacity:\n- Network: disabled (loopback only)\n- Mode: dynamic (interactive path approval)\n- Debugging: enabled for sandbox processes\n- Containers/VMs: enabled\n- Resource limits: pids=1024, memory-max=80% of host physical memory,\n  memory-high=50% of memory-max, cpu=80% of one core\n\n# Filesystem path classes\n\n`rw-paths`, `overlay-paths`, and `blacklist-paths` correspond\n1:1 to the CLI flags `--mount-rw`, `--overlay`, and\n`--blacklist` documented in\n[`CLI.md`](specs/CLI.md#filesystem-path-classes).  They\ncompile into a per-session AgentHarborFS `PathPolicyConfig` (per\n`specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)\nclassifying every filesystem access as one of:\n\n| Field            | Class                  | Read | Write | Persists past teardown |\n| ---------------- | ---------------------- | ---- | ----- | ---------------------- |\n| `rw-paths`       | Persistent carve-out   | yes  | yes   | **yes**                |\n| `overlay-paths`  | Overlay-backed cache   | yes  | yes (session-local) | no                     |\n| `blacklist-paths`| Blacklisted            | no   | no    | n/a                    |\n\nThe workspace itself is always full-overlay CoW.  Paths not in\nany class fall under the platform's default-outside policy\n(typically `read-only`).\n\nExample:\n```json\n{\n  \"sandbox\": {\n    \"allow-network\": true,\n    \"mode\": \"static\",\n    \"containers\": true,\n    \"rw-paths\": [\"/var/agent-harbor/persistent-build-out\"],\n    \"overlay-paths\": [\"~/.cargo\", \"~/.npm\"],\n    \"blacklist-paths\": [\"~/.ssh\", \"~/.gnupg\", \"~/Documents/secrets\"],\n    \"limits\": {\n      \"pids-max\": 2048,\n      \"memory-max\": \"4G\"\n    }\n  }\n}\n```"
               }
             ]
           },
@@ -2551,7 +2551,7 @@
               },
               {
                 "$ref": "#/components/schemas/SecretShieldingConfig",
-                "description": "Outbound Secret Shielding manifest for the task.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nat session start and are never returned to the caller; this block carries\nonly the manifest (`mode`, `patterns`, and known-value source declarations).\n\nSee `specs/Public/Outbound-Secret-Shielding.md`."
+                "description": "Outbound Secret Shielding manifest for the task.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nat session start and are never returned to the caller; this block carries\nonly the manifest (`mode`, `patterns`, and known-value source declarations).\n\nSee `specs/Outbound-Secret-Shielding.md`."
               }
             ]
           },
@@ -2573,7 +2573,7 @@
               },
               {
                 "$ref": "#/components/schemas/SudoConfig",
-                "description": "Configurable sudo broker settings for the task's session(s).\n\nMirrors the CLI `--allowed-sudo-commands` / `--allow-dynamic-sudo` /\n`--sudo-run-as` / `--no-sudo-daemon` launch flags (and the `[sudo]`\nconfig section): when present and armed (either `allow-dynamic = true`\nor a non-empty `allowed-commands`), a per-session sudo broker is armed so\nprivileged `sudo` invocations are policy-checked and, when dynamic\nrequests are enabled, surfaced for human approval via the\n`GET/POST /api/v1/sessions/{id}/sudo-approvals` endpoints.\n\nAll fields are optional and default to \"sudo disabled\", so omitting this\nfield preserves the current behavior. When both this top-level `sudo`\nfield and `sandbox.sudo` are supplied, this top-level value wins.\n\nSee `specs/Public/Sandboxing/Sudo-Broker.md` \"REST integration\".\n\nExample:\n```json\n{\n  \"sudo\": {\n    \"allow-dynamic\": true,\n    \"allowed-commands\": \"apt-get *, npm i -g *\",\n    \"run-as\": \"root\"\n  }\n}\n```"
+                "description": "Configurable sudo broker settings for the task's session(s).\n\nMirrors the CLI `--allowed-sudo-commands` / `--allow-dynamic-sudo` /\n`--sudo-run-as` / `--no-sudo-daemon` launch flags (and the `[sudo]`\nconfig section): when present and armed (either `allow-dynamic = true`\nor a non-empty `allowed-commands`), a per-session sudo broker is armed so\nprivileged `sudo` invocations are policy-checked and, when dynamic\nrequests are enabled, surfaced for human approval via the\n`GET/POST /api/v1/sessions/{id}/sudo-approvals` endpoints.\n\nAll fields are optional and default to \"sudo disabled\", so omitting this\nfield preserves the current behavior. When both this top-level `sudo`\nfield and `sandbox.sudo` are supplied, this top-level value wins.\n\nSee `specs/Sandboxing/Sudo-Broker.md` \"REST integration\".\n\nExample:\n```json\n{\n  \"sudo\": {\n    \"allow-dynamic\": true,\n    \"allowed-commands\": \"apt-get *, npm i -g *\",\n    \"run-as\": \"root\"\n  }\n}\n```"
               }
             ]
           },
@@ -3797,7 +3797,7 @@
       },
       "ExtrasRequest": {
         "type": "object",
-        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Public/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extras] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
+        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extras] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
         "properties": {
           "roles": {
             "type": "object",
@@ -5527,7 +5527,7 @@
       },
       "LoopType": {
         "type": "string",
-        "description": "Loop execution type that determines the execution strategy.\n\nThe Start-Up Agent analyzes the task and selects one of these strategies\nbased on task complexity, repository state, and user prompt.\n\nSee: specs/Public/Long-Horizon-Task-Execution.md for detailed strategy descriptions.",
+        "description": "Loop execution type that determines the execution strategy.\n\nThe Start-Up Agent analyzes the task and selects one of these strategies\nbased on task complexity, repository state, and user prompt.\n\nSee: specs/Long-Horizon-Task-Execution.md for detailed strategy descriptions.",
         "enum": [
           "ONE_OFF",
           "PLANNING",
@@ -7166,7 +7166,7 @@
       },
       "ResolvePathRequest": {
         "type": "object",
-        "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor resolves it with the same index behind `list_session_files`\n(`specs/Public/Click-To-Open-File.md` §Transport).",
+        "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor resolves it with the same index behind `list_session_files`\n(`specs/Click-To-Open-File.md` §Transport).",
         "required": [
           "token"
         ],
@@ -7512,7 +7512,7 @@
       },
       "SandboxConfig": {
         "type": "object",
-        "description": "Complete sandbox configuration.\n\nThis struct defines all configurable options for the Linux local sandbox.\nIt integrates with the layered configuration system and supports precedence\nfrom system config through CLI flags.\n\nSee `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.",
+        "description": "Complete sandbox configuration.\n\nThis struct defines all configurable options for the Linux local sandbox.\nIt integrates with the layered configuration system and supports precedence\nfrom system config through CLI flags.\n\nSee `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.",
         "properties": {
           "allow-escape": {
             "type": [
@@ -7617,7 +7617,7 @@
               },
               {
                 "$ref": "#/components/schemas/SudoConfig",
-                "description": "Configurable sudo broker settings for this session.\n\nWhen present and armed (either `allow-dynamic = true` or a non-empty\n`allowed-commands`), a per-session sudo broker is armed for the agent so\nprivileged `sudo` invocations are policy-checked and (optionally)\nsurfaced for human approval. See\n`specs/Public/Sandboxing/Sudo-Broker.md`.\n\nAll fields are optional and default to \"sudo disabled\", preserving the\ncurrent behavior when the section is absent."
+                "description": "Configurable sudo broker settings for this session.\n\nWhen present and armed (either `allow-dynamic = true` or a non-empty\n`allowed-commands`), a per-session sudo broker is armed for the agent so\nprivileged `sudo` invocations are policy-checked and (optionally)\nsurfaced for human approval. See\n`specs/Sandboxing/Sudo-Broker.md`.\n\nAll fields are optional and default to \"sudo disabled\", preserving the\ncurrent behavior when the section is absent."
               }
             ]
           },
@@ -7655,7 +7655,7 @@
       },
       "SandboxLimits": {
         "type": "object",
-        "description": "Resource limits for sandbox cgroups v2 integration.\n\nThese limits protect the host from runaway processes within the sandbox.\nAll limits are applied via the cgroup v2 interface.\n\nSee `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.",
+        "description": "Resource limits for sandbox cgroups v2 integration.\n\nThese limits protect the host from runaway processes within the sandbox.\nAll limits are applied via the cgroup v2 interface.\n\nSee `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.",
         "properties": {
           "cpu-max": {
             "type": [
@@ -7891,7 +7891,7 @@
           "createdAt": {
             "type": "string",
             "format": "date-time",
-            "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/Public/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
+            "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
           },
           "ended_at": {
             "type": [
@@ -8006,7 +8006,7 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time",
-            "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/Public/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
+            "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
           },
           "vcs": {
             "$ref": "#/components/schemas/VcsInfo"
@@ -8018,7 +8018,7 @@
       },
       "SessionAgentQuestionEvent": {
         "type": "object",
-        "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Public/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
+        "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
         "required": [
           "request",
           "kind",
@@ -8068,7 +8068,7 @@
       },
       "SessionAgentQuestionKind": {
         "type": "string",
-        "description": "The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring\n`QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract\ntimeline event and the scenario-format event agree on the taxonomy:\n\n- `free_form` — a bare text prompt (no options);\n- `single_choice` — pick exactly one of `options`;\n- `multi_choice` — pick one or more of `options`;\n- `confirmation` — a yes/no approval.\n\nSee `specs/Public/Agent-Question-Automation.md` §\"Synchronous Blocking\nQuestions vs. Async Feedback Requests\".",
+        "description": "The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring\n`QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract\ntimeline event and the scenario-format event agree on the taxonomy:\n\n- `free_form` — a bare text prompt (no options);\n- `single_choice` — pick exactly one of `options`;\n- `multi_choice` — pick one or more of `options`;\n- `confirmation` — a yes/no approval.\n\nSee `specs/Agent-Question-Automation.md` §\"Synchronous Blocking\nQuestions vs. Async Feedback Requests\".",
         "enum": [
           "free_form",
           "single_choice",
@@ -8636,7 +8636,7 @@
       },
       "SessionDeliverer": {
         "type": "string",
-        "description": "Who delivered the message that resumed a dormant session.\n\nCarried by [`SessionEvent::SessionResumed`] so downstream consumers can\ndistinguish a human-resolved wait from a Manager-resolved or\nsystem-initiated one. The Prevented-Halts metric\n(`specs/Public/Prevented-Halts-Metric.md`) reads the `SessionResumed` event\nwith `deliverer = Manager` to count Manager-driven continuations.",
+        "description": "Who delivered the message that resumed a dormant session.\n\nCarried by [`SessionEvent::SessionResumed`] so downstream consumers can\ndistinguish a human-resolved wait from a Manager-resolved or\nsystem-initiated one. The Prevented-Halts metric\n(`specs/Prevented-Halts-Metric.md`) reads the `SessionResumed` event\nwith `deliverer = Manager` to count Manager-driven continuations.",
         "enum": [
           "human",
           "manager",
@@ -8879,7 +8879,7 @@
       },
       "SessionDispatcherRestartedEvent": {
         "type": "object",
-        "description": "Objective event: the long-horizon loop driver respawned a fresh dispatcher\nsession to continue a campaign that would otherwise have ended (the \"outer\nrestart loop\", see `specs/Public/Long-Horizon-Task-Execution.md`).\n\nThe metric counts it as a \"dispatcher restarted\" prevented halt, deduped by\n`(session_id, campaign_id, restart_seq)`. A controlled `# Stop` halt is\n**not** recorded as a restart (the loop driver stops instead of respawning),\nso it is never counted.",
+        "description": "Objective event: the long-horizon loop driver respawned a fresh dispatcher\nsession to continue a campaign that would otherwise have ended (the \"outer\nrestart loop\", see `specs/Long-Horizon-Task-Execution.md`).\n\nThe metric counts it as a \"dispatcher restarted\" prevented halt, deduped by\n`(session_id, campaign_id, restart_seq)`. A controlled `# Stop` halt is\n**not** recorded as a restart (the loop driver stops instead of respawning),\nso it is never counted.",
         "required": [
           "campaignId",
           "restartSeq",
@@ -9648,7 +9648,7 @@
             "allOf": [
               {
                 "$ref": "#/components/schemas/SessionAgentQuestionEvent",
-                "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
+                "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Agent-Question-Automation.md`."
               },
               {
                 "type": "object",
@@ -9665,13 +9665,13 @@
                 }
               }
             ],
-            "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
+            "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Agent-Question-Automation.md`."
           },
           {
             "allOf": [
               {
                 "$ref": "#/components/schemas/SessionParticipantEvent",
-                "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Public/Multi-Participant-Sessions.md`."
+                "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Multi-Participant-Sessions.md`."
               },
               {
                 "type": "object",
@@ -9688,13 +9688,13 @@
                 }
               }
             ],
-            "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Public/Multi-Participant-Sessions.md`."
+            "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Multi-Participant-Sessions.md`."
           },
           {
             "allOf": [
               {
                 "$ref": "#/components/schemas/SessionContextInjectionEvent",
-                "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Public/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
+                "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
               },
               {
                 "type": "object",
@@ -9711,13 +9711,13 @@
                 }
               }
             ],
-            "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Public/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
+            "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
           },
           {
             "allOf": [
               {
                 "$ref": "#/components/schemas/SessionLoginRequiredEvent",
-                "description": "Session-lifecycle: the session parked because it needs an **interactive\nprovider login** to continue, awaiting a synthetic \"authenticated\"\ndelivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `AgentQuestion`. See\n`specs/Public/Interactive-Login-Requests.md`."
+                "description": "Session-lifecycle: the session parked because it needs an **interactive\nprovider login** to continue, awaiting a synthetic \"authenticated\"\ndelivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `AgentQuestion`. See\n`specs/Interactive-Login-Requests.md`."
               },
               {
                 "type": "object",
@@ -9734,13 +9734,13 @@
                 }
               }
             ],
-            "description": "Session-lifecycle: the session parked because it needs an **interactive\nprovider login** to continue, awaiting a synthetic \"authenticated\"\ndelivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `AgentQuestion`. See\n`specs/Public/Interactive-Login-Requests.md`."
+            "description": "Session-lifecycle: the session parked because it needs an **interactive\nprovider login** to continue, awaiting a synthetic \"authenticated\"\ndelivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `AgentQuestion`. See\n`specs/Interactive-Login-Requests.md`."
           },
           {
             "allOf": [
               {
                 "$ref": "#/components/schemas/SessionLinkSpansEvent",
-                "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Public/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
+                "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
               },
               {
                 "type": "object",
@@ -9757,7 +9757,7 @@
                 }
               }
             ],
-            "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Public/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
+            "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
           }
         ]
       },
@@ -10411,7 +10411,7 @@
       },
       "SessionLeadershipMigratedEvent": {
         "type": "object",
-        "description": "Session-leadership-migration event: the session's authoritative (\"leader\")\nexecution was handed off from one executor to another (typically a different\nOS) via `ah agent command switch-os`.\n\nEmitted by the server after it has provisioned the target-OS executor and\nretired the source lease (see\n`specs/Public/Session-Leadership-Migration.md` step 7). It records the\nsource/target executors, the target OS, and the flushed-sequence\nhigh-water-mark the server held when it confirmed the switch — so the UI and\nanalytics can show the handoff and the session graph stays coherent across\nthe OS boundary.",
+        "description": "Session-leadership-migration event: the session's authoritative (\"leader\")\nexecution was handed off from one executor to another (typically a different\nOS) via `ah agent command switch-os`.\n\nEmitted by the server after it has provisioned the target-OS executor and\nretired the source lease (see\n`specs/Session-Leadership-Migration.md` step 7). It records the\nsource/target executors, the target OS, and the flushed-sequence\nhigh-water-mark the server held when it confirmed the switch — so the UI and\nanalytics can show the handoff and the session graph stays coherent across\nthe OS boundary.",
         "required": [
           "sourceExecutor",
           "targetExecutor",
@@ -10660,7 +10660,7 @@
       },
       "SessionLoginRequiredEvent": {
         "type": "object",
-        "description": "Session-lifecycle event: the session parked because it needs an\n**interactive provider login** to continue (Interactive-Login-Requests M1).\n\nThis is the first-class contract signal for a durable `LoginRequest`. Exactly\nlike [`SessionAgentQuestionEvent`] mirrors a blocking agent-question, this\nevent mirrors a login park: it is emitted **alongside**\n[`SessionEvent::SessionAwaitingInput`] when a session parks awaiting a login\n(see [`crate::SessionEvent::login_required`]) and is released **only** by\ndelivering a synthetic \"authenticated\" message through `Session::deliver`\n(which emits `SessionResumed{deliverer = system}`). The WebUI \"LOGIN REQUIRED\"\nblocked-bucket card keys off this event, correlated to the `LoginRequest` id.\n\nThe `surface` is an opaque, optional viewer-reachable handle for the login\nsurface. It is a placeholder in M1 (the request-owned surface registry is\nM2); when absent it round-trips as an empty byte string.\n\nSee `specs/Public/Interactive-Login-Requests.md` §\"Park / resume substrate\".",
+        "description": "Session-lifecycle event: the session parked because it needs an\n**interactive provider login** to continue (Interactive-Login-Requests M1).\n\nThis is the first-class contract signal for a durable `LoginRequest`. Exactly\nlike [`SessionAgentQuestionEvent`] mirrors a blocking agent-question, this\nevent mirrors a login park: it is emitted **alongside**\n[`SessionEvent::SessionAwaitingInput`] when a session parks awaiting a login\n(see [`crate::SessionEvent::login_required`]) and is released **only** by\ndelivering a synthetic \"authenticated\" message through `Session::deliver`\n(which emits `SessionResumed{deliverer = system}`). The WebUI \"LOGIN REQUIRED\"\nblocked-bucket card keys off this event, correlated to the `LoginRequest` id.\n\nThe `surface` is an opaque, optional viewer-reachable handle for the login\nsurface. It is a placeholder in M1 (the request-owned surface registry is\nM2); when absent it round-trips as an empty byte string.\n\nSee `specs/Interactive-Login-Requests.md` §\"Park / resume substrate\".",
         "required": [
           "request",
           "provider",
@@ -11146,7 +11146,7 @@
       },
       "SessionProxyCredentialRotatedEvent": {
         "type": "object",
-        "description": "Objective event: the LLM API proxy transparently rotated/refreshed\ncredentials and the retried upstream call succeeded **without** forwarding\nthe fault/429 to the agent.\n\nRecorded by the proxy for its own audit/credential analytics; the\nPrevented-Halts metric (see `specs/Public/Prevented-Halts-Metric.md`) counts\nit as a \"credential rotation succeeded\" prevented halt, deduped by\n`(session_id, upstream_request_id, account_rotated_to)`. It is **not** a\nbespoke halting event — it is the proxy's own `CredentialSwitchEvent` promoted\nfrom a `warn!` log to a typed, recorded event.",
+        "description": "Objective event: the LLM API proxy transparently rotated/refreshed\ncredentials and the retried upstream call succeeded **without** forwarding\nthe fault/429 to the agent.\n\nRecorded by the proxy for its own audit/credential analytics; the\nPrevented-Halts metric (see `specs/Prevented-Halts-Metric.md`) counts\nit as a \"credential rotation succeeded\" prevented halt, deduped by\n`(session_id, upstream_request_id, account_rotated_to)`. It is **not** a\nbespoke halting event — it is the proxy's own `CredentialSwitchEvent` promoted\nfrom a `warn!` log to a typed, recorded event.",
         "required": [
           "upstreamRequestId",
           "provider",
@@ -11498,7 +11498,7 @@
       },
       "SessionStartedEvent": {
         "type": "object",
-        "description": "Session-lifecycle event: the session's first live process started.\n\nPart of the canonical lifecycle transition events defined in\n`specs/Public/Session-Lifecycle.md`. Emitted by the `Session` abstraction\nwhen its first backing agent process starts.",
+        "description": "Session-lifecycle event: the session's first live process started.\n\nPart of the canonical lifecycle transition events defined in\n`specs/Session-Lifecycle.md`. Emitted by the `Session` abstraction\nwhen its first backing agent process starts.",
         "required": [
           "timestamp"
         ],

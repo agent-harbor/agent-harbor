@@ -73,7 +73,7 @@ timeline:
               I've analyzed the workspace and found the following:
 
               - Feature.milestones.org defines two milestones: M0 (Greeting Module) and M1 (Farewell Module)
-              - The spec at specs/Public/Feature-Spec.md describes both features
+              - The spec at specs/Feature-Spec.md describes both features
               - Memory files indicate a preference for test-driven development
               - The current milestone is M0 with status: planned
 

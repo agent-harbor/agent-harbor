@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `specs/Public/CLI.md` and the binary must agree about which flags exist.
+//! `specs/CLI.md` and the binary must agree about which flags exist.
 //!
 //! This campaign has found the same defect shape four times in `CLI.md` alone —
 //! a flag the document describes as usable that the binary answers with
@@ -253,8 +253,8 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
 #[test]
 fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented() {
     let root = repo_root();
-    let cli_md = std::fs::read_to_string(root.join("specs/Public/CLI.md"))
-        .expect("read specs/Public/CLI.md");
+    let cli_md = std::fs::read_to_string(root.join("specs/CLI.md"))
+        .expect("read specs/CLI.md");
     let bin = ah_binary();
     let globals = globally_documented(&cli_md);
 

@@ -33,7 +33,7 @@
 //! ACP option means "allow", so the bridge can map a delivered free-text answer
 //! onto the concrete permission option the real agent presented.
 //!
-//! See `specs/Public/Agent-Question-Automation.md` §"Layer 5" and
+//! See `specs/Agent-Question-Automation.md` §"Layer 5" and
 //! `Agent-Question-Automation.milestones.org` M8.
 
 use std::collections::HashMap;

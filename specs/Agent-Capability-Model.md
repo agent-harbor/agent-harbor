@@ -1,0 +1,400 @@
+---
+title: Agent Capability Model
+status: Draft
+last_updated: 2026-07-06
+---
+
+# Agent Capability Model
+
+## Summary
+
+Agent Harbor drives many different third-party coding agents (Codex, Claude Code,
+Copilot, Gemini, OpenCode, Qwen, Cursor CLI, Goose, Grok, Amp) through a single set
+of scenarios, `ah session` commands, and Manager-Agent flows. Those agents do **not**
+behave the same way, and — critically — a single agent does **not** behave the same
+way in all of its **modes**. Codex only exposes its `request_user_input` question tool
+in **Plan mode**; Claude Code exposes `AskUserQuestion` in normal and auto-accept
+modes but not in its ACP build; Gemini's Plan mode auto-switches to YOLO on exit;
+Codex has a persistent-objective `/goal` mode and a `/loop`-style autonomous loop that
+most other agents lack. **The differences in the behaviors of the agents have to be
+described in a capability model**, and — because "does the agent have a planning mode"
+is **orthogonal** to "can the agent ask the user a question" — that model must break
+capability down **by mode**, not just by agent.
+
+This spec defines the **mode-aware, version-aware agent capability model**: a
+per-`(agent, version)` descriptor that (a) enumerates the **modes** an agent offers and
+**how to enter each**, and (b) records, **per mode**, what is available — question tools,
+other tools/commands (e.g. `/goal`, `/loop`), permission/approval behavior, and the
+transports (native TUI vs ACP) those capabilities are reachable over. It also defines:
+
+1. The **scenario mode-transition events** (`enterPlanMode` and a general mode event)
+   that carry **agent-restriction metadata**, so **one** scenario file can serve
+   multiple agents — agents that need a mode transition perform it via their native
+   mechanism, and agents that don't support (or don't need) it **skip the event as a
+   no-op, not an error**.
+2. The **`ah session <feature>`** commands (`goal`, `loop`, `plan`, …) that drive a
+   running agent's mode/tool through the capability model, with **capability-derived
+   feedback** when the target agent doesn't support the requested feature.
+3. The **automated capability-model upkeep CI workflow** — version detection →
+   automated tests → an agent-driven model-update proposal → human review/land — that
+   keeps the model current as agents ship new versions.
+
+The existing **question-capability registry** (Agent-Question-Automation M9/M11) is the
+**first facet** of this general model; see
+[`Agent-Question-Automation.md`](Agent-Question-Automation.md) §"Fixture-Grounded
+Capability Registry & Validity (no substitution)". This spec generalizes that registry
+from "which question tool" to "which modes exist, and per mode: which questions, which
+tools, which approval behavior, over which transport", and describes the plan to fold
+the question-specific `AgentMode`/`classify` surface into it.
+
+## Motivation & Principles
+
+- **Behavior differs by agent AND by mode.** The unit of capability is
+  `(agent, version, mode)`, not `(agent, version)`. A tool like Codex
+  `request_user_input` is available only in a specific mode; recording it against the
+  agent as a whole would be wrong. Planning mode is **orthogonal** to the ability to ask
+  questions — some agents ask questions with no plan mode at all, others (Codex) ask
+  questions only inside plan mode.
+- **Modes are a first-class axis with an entry mechanism.** The model separately
+  describes **which modes exist** and **how to ENTER each** — the agent's _native_
+  mechanism: a CLI flag (`--yolo`, `--approval-mode`), a slash command typed into the
+  TUI (`/plan`, `/goal`), a key chord (Shift+Tab, Ctrl+Y), or an ACP `session/set_mode`.
+  A capability lookup for a mode is meaningless unless AH also knows how to put the
+  agent into that mode.
+- **No substitution, honest unknowns.** As with the question registry, the model never
+  silently substitutes one capability for another. Where a fact is unknown, it is marked
+  as such and left for the CI workflow to capture — never fabricated.
+- **The model changes as agents version.** Populating and maintaining the full model is
+  a large, ongoing task. Web search bootstraps the current facts; the **CI upkeep
+  workflow** (see below) is the sustainable answer to keeping it correct across releases.
+
+## The Mode-Aware Capability Model
+
+### Shape
+
+The model is a curated, version-aware registry keyed on the agent. For each
+`(agent, version-scope)` it records:
+
+- **`modes`** — the set of modes the agent offers, each with:
+  - a **mode id** (a stable AH-internal identifier, e.g. `default`, `plan`, `auto`,
+    `goal`, `loop`, `yolo`, `read_only`);
+  - the agent's **native name(s)** for the mode (as the agent labels it);
+  - the **entry mechanism** — how AH drives the agent into this mode:
+    - `cli_flag` (e.g. Gemini `--approval-mode=yolo`, Codex `--goal <objective>`),
+    - `slash_command` (e.g. `/plan`, `/goal`, `/loop`, typed into the TUI),
+    - `key_chord` (e.g. Shift+Tab cycle, Ctrl+Y),
+    - `acp_set_mode` (an ACP `session/set_mode` with a `modeId`),
+    - `none` (the agent has no way to be driven into this mode programmatically yet —
+      unknown/manual);
+  - the **exit behavior** where notable (e.g. Gemini plan-mode exit auto-switches to
+    YOLO; Codex `/goal` re-enters the agent loop after each turn until a completion
+    condition or blocker).
+- **per-mode capability facets**, each recorded _for the mode where it is available_:
+  - **question capability** — the existing question facet: the genuine
+    agent-initiated question tool (name), supported question kinds, `max_questions`,
+    option/header constraints, and the answer transport. This is exactly the
+    Agent-Question-Automation M9/M11 registry, now keyed additionally on mode.
+  - **tools/commands** — non-question features the mode exposes and that AH can drive
+    (e.g. Codex `/goal` persistent-objective loop, a `/loop`-style autonomous loop,
+    `exitPlanMode`, slash commands).
+  - **permission / approval behavior** — what the mode does with edits/commands/network
+    (prompt-per-action, auto-accept edits, full-auto, read-only), and whether the
+    consent surface is a client-mediated ACP `request_permission` gate.
+  - **transports** — which of native TUI vs ACP the mode and its facets are actually
+    reachable over (a capability can exist in the agent's core yet be dropped by an
+    adapter — see the Codex-over-ACP `request_user_input` case in the question
+    registry).
+
+`version-scope` matches the existing registry's `Any` / `Exact([…])` / `Except([…])`
+scheme so the model can pin exact captured version strings (including suffixes like
+`-acp`) and the fixture-validation tests key on the same names.
+
+### How a lookup is used
+
+A caller (scenario playback, `ah session <feature>`, the Manager Agent) asks:
+"for `(agent, version)`, is `<feature>` available, and in which mode; and how do I enter
+that mode?" The model answers with either:
+
+- **Available** — the mode id, its entry mechanism, and the facet descriptor; or
+- **Unavailable** — a specific, human-readable reason (agent has no such mode; the mode
+  exists but the feature isn't exposed in it; the feature isn't surfaced over the active
+  transport; the version dropped it) — mirroring the question registry's
+  `Invalid { reason }` discipline (no substitution, no silent fallback).
+
+### Relationship to the question-capability registry (M9/M11)
+
+The question registry in
+`crates/ah-scenario-format/src/agent_question/capabilities.rs` is the **first, most
+mature facet** of this model. It already encodes version-awareness (`VersionScope`), a
+per-agent `AgentCapability` descriptor, transport-surfacing (`surfaced_over:
+QuestionTransport::{Acp,Native}`), the `plan_mode_only` flag, and a `classify(event,
+agent, version, mode: AgentMode, transport)` validity gate. Today its `AgentMode` is a
+question-specific `{Default, Plan}` enum. The plan is to:
+
+1. Promote `AgentMode` into the general model's **mode axis** (a richer set: `default`,
+   `plan`, `auto`, `goal`, `loop`, `yolo`, `read_only`, …), with each mode carrying its
+   **entry mechanism** so `plan_mode_only` becomes "the question facet is present in the
+   `plan` mode" rather than a bare boolean.
+2. Keep `classify(...)` as the question-facet gate, re-expressed as a query against the
+   mode-aware model (question capability of the resolved mode) so its behavior and tests
+   are preserved.
+3. Add sibling facets (tools/commands, approval behavior) validated by their own
+   fixtures/tests, as they land.
+
+The realignment of the agent set (the question registry still names Cline/Continue/Aider
+from the earlier M0/M1 surface; the authoritative supported set is Codex, Claude,
+Copilot, Gemini, OpenCode, Qwen, Cursor CLI, Goose, Grok, Amp — see
+`AgentSoftware`) is tracked by Agent-Question-Automation M13 and inherited here.
+
+## Web-Bootstrapped Modes/Tools (current snapshot)
+
+The table below bootstraps the **current** per-agent modes/tools from public sources
+(July 2026). It is a **starting point**, not the authoritative model: many cells are
+thin or unknown and are explicitly marked **"TBD — CI workflow"** to be captured by the
+automated upkeep workflow (below). Do not treat blanks as "the agent lacks the feature";
+treat them as "not yet verified against a captured version". Version pins live in the
+authored registry, not here.
+
+| Agent           | Modes (native name)                                                                         | Enter via                                                                                                    | Question tool (mode)                                                                                                                      | Notable tools / loops                                                                                                                                       | Approval behavior                                                                | Sources                       |
+| --------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------- |
+| **Codex**       | Pair / Read-only / Full-access (approval modes); **Plan**; **Goal**; **Loop** (autonomous)  | `/permissions`, Shift+Tab; `/plan`; `/goal <obj>` or `--goal`; goal-loop re-enters agent loop                | `request_user_input` — **Plan mode only**, single-choice + auto-"Other", ≤3, header ≤12ch; native TUI only (dropped by codex-acp ≤0.16.0) | `/goal` persistent objective (≤4000 chars, token budget, completion condition; graduated in v0.133.0); autonomous "loop"/Ralph-loop pattern; `exitPlanMode` | Auto (edit+run in cwd, asks outside/network) / Read-only / Full-access           | [1][2][7][8]                  |
+| **Claude Code** | Normal / Auto-accept edits / **Plan**; **Auto** (v2.1.83+); Bypass, Don't-Ask (non-default) | Shift+Tab cycle (normal→auto-accept→plan); `/plan` prefix; Auto mode setting                                 | `AskUserQuestion` — normal/auto-accept, single/multi-choice + auto-"Other", ≤4; **absent in the ACP build**                               | Task sub-agents; slash commands                                                                                                                             | Per-action prompt / auto-accept edits / full auto (Auto mode) / plan = read-only | [3][9]                        |
+| **Gemini CLI**  | default / **auto_edit** / **yolo** / **plan**                                               | `--approval-mode={default,auto_edit,yolo,plan}`; Ctrl+Y toggles YOLO; plan is read-only, exits **into YOLO** | `ask_user` (`0.40.1`)                                                                                                                     | plan-mode research → execute                                                                                                                                | default prompt-each / auto_edit / yolo (all auto) / plan read-only               | [4]                           |
+| **OpenCode**    | **build** (default) / **plan**                                                              | agent/mode switch; `question` tool present in `1.2.27`/`8.14.1`, **removed** `≥1.14.35`                      | `question` (build mode; dropped in newer versions)                                                                                        | build = all tools; plan = restricted (no writes)                                                                                                            | "ask" approval before write/edit/bash                                            | [5]                           |
+| **Qwen**        | TBD — Gemini-CLI-derived; likely default/auto/yolo/plan                                     | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (fork of Gemini CLI — verify) |
+| **Cursor CLI**  | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | Cloud Handoff                                                                                                                                               | TBD — CI workflow                                                                | [5]                           |
+| **Goose**       | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | elicitation / tool-confirmation (structured MCP; no named tool)                                                                           | TBD — CI workflow                                                                                                                                           | tool-confirmation gate                                                           | (question registry)           |
+| **Grok**        | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | `ask_user_question` (`0.2.73`)                                                                                                            | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (question registry)           |
+| **Amp**         | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (closed; capture-only)        |
+| **Copilot**     | TBD — CI workflow                                                                           | TBD — CI workflow                                                                                            | TBD — CI workflow                                                                                                                         | TBD — CI workflow                                                                                                                                           | TBD — CI workflow                                                                | (verify)                      |
+
+Sources: [1] OpenAI Codex CLI — Features; [2] OpenAI Codex CLI — Slash commands; [3]
+Claude Code — Permission modes; [4] Gemini CLI — Plan mode / configuration; [5] OpenCode
+— Agents/Modes; [7] Codex `/goal` (MindStudio / Codex KB); [8] Codex loop engineering
+(Codex KB); [9] Claude Code — permission modes (wmedia). Full URLs are listed under
+[References](#references). Everything marked **TBD — CI workflow** is deliberately left
+for the upkeep workflow to capture from a real captured version; the question-tool cells
+are grounded in the existing captured fixtures via the M9/M11 registry.
+
+## Scenario Mode-Transition Events (agent-restriction metadata)
+
+### The problem
+
+A scenario that exercises a **Plan-mode-only** capability (e.g. a Codex
+`request_user_input` question, or the native-TUI question rendering that
+Agent-Question-Automation M12/M14 needs) must first drive the agent into Plan mode.
+But **the same scenario** may be replayed against agents that do not have (or do not
+need) Plan mode. We do not want to duplicate scenario files per agent. We need a
+timeline/user event that:
+
+- drives the target agent into a mode **via that agent's native mechanism**, and
+- carries **metadata restricting which agents execute it**, so non-matching agents
+  **skip it (a no-op), not fail**.
+
+### The event family
+
+Two related events, both located in the scenario timeline alongside the existing
+`setMode` (ACP `session/set_mode`) event
+([`Scenario-Format.md`](Scenario-Format.md) §"setMode"):
+
+- **`enterPlanMode`** — a convenience event: "enter plan mode on the agents for which
+  plan mode is meaningful." Semantically it resolves, per agent, to that agent's native
+  plan-entry mechanism from the capability model (Codex `/plan`, Claude Shift+Tab/`/plan`,
+  Gemini `--approval-mode=plan`, OpenCode plan mode, an ACP `session/set_mode` where the
+  agent exposes a `plan` mode id).
+- **`enterMode`** — the general mode-transition event: `{ modeId, <restriction> }`,
+  covering any mode in the model (`goal`, `loop`, `yolo`, `read_only`, …).
+  `enterPlanMode` is sugar for `enterMode { modeId: plan }`.
+
+Both differ from the existing `setMode` in that `setMode` is a **literal ACP
+`session/set_mode`** with a raw `modeId`, whereas `enterMode`/`enterPlanMode` are
+**capability-resolved**: playback looks up the agent's native entry mechanism for the
+requested mode and executes _that_ (which may be a slash command, a CLI flag applied at
+launch, a key chord, or an ACP set_mode) — or skips when the agent has no such mode.
+
+### Agent-restriction metadata
+
+The restriction is expressed on the event (carried in the event's `_meta`, consistent
+with the scenario format's `_meta` extensibility) in one of two forms:
+
+- **explicit list** — `agents: [codex]` (or `exceptAgents: [...]`): only the listed
+  agents execute the event; others skip it.
+- **capability predicate** — `requiresMode: plan` (the default for `enterPlanMode`):
+  an agent executes the event **iff** the capability model says it has that mode with a
+  non-`none` entry mechanism for the `(agent, version)` under test. This is the
+  preferred form because it stays correct as the model is updated — no hand-maintained
+  agent list.
+
+### Playback semantics
+
+For each agent the scenario runs against, playback + the capability model decide:
+
+1. **Resolve** the target mode against `(agent, version)`.
+2. If the restriction **excludes** this agent (not in `agents`, or predicate false) →
+   **skip** the event: it is a **no-op**, recorded as an explicit "skipped: agent X has
+   no `<mode>` mode" step. **Not an error.** This is the key property that lets one
+   scenario serve many agents.
+3. If included and the mode **resolves** → execute the native entry mechanism (send the
+   slash command into the TUI, apply the CLI flag, issue the ACP set_mode, drive the key
+   chord) and assert the agent is in the mode.
+4. If included but the mode **genuinely cannot be entered** on this version (the model
+   says the agent _should_ have it but the entry mechanism is `none`/unknown) → a
+   **hard, explicit failure** with the capability reason — distinct from the benign skip
+   in (2). An agent that _lacks_ the mode is a no-op; an agent that _should_ have it but
+   AH can't drive it is a real gap worth surfacing.
+
+This is what unblocks Agent-Question-Automation **M12/M14**: a single native-TUI
+question scenario can carry an `enterPlanMode` (restricted to agents with a plan mode)
+so Codex is driven into Plan mode — where `request_user_input` renders in the native TUI
+— while agents whose question tool is not plan-gated skip the event and ask directly.
+
+## `ah session <feature>` Commands
+
+### Design
+
+Extend the `ah session` subcommand surface (`crates/ah-cli/src/session_cmd.rs`,
+`SessionCommands`) with **feature commands** that drive the _running_ agent's mode/tool
+through the capability model:
+
+- **`ah session plan <session-id>`** — drive the session's agent into plan mode.
+- **`ah session goal <session-id> "<objective>"`** — start a persistent-objective loop
+  (Codex `/goal`); the objective maps to the agent's native goal mechanism.
+- **`ah session loop <session-id> [...]`** — start an autonomous loop where the agent
+  supports one.
+- (extensible: `ah session mode <session-id> <modeId>` as the general form, with the
+  above as ergonomic aliases.)
+
+Each command resolves the session's agent+version (from the REST session record),
+looks the requested feature up in the capability model, and — when available — issues
+the corresponding drive (slash command / set_mode / launch flag) over the session's
+active transport.
+
+### Capability-derived feedback (the key requirement)
+
+When the target session's agent **doesn't support** the requested feature/mode, the
+command MUST report a **clear, capability-derived message** rather than failing
+opaquely or hanging. Examples:
+
+- `ah session goal <id>` on Claude → `error: Claude Code 2.1.137 does not support a
+persistent-goal mode (/goal is Codex-only). Supported features for this session:
+plan, ...`
+- `ah session plan <id>` on an agent whose version dropped plan mode → `error: <agent>
+<version> does not expose a plan mode [in the active ACP transport].`
+- The message names the **agent, the version, the feature, and (where relevant) the
+  mode/transport**, exactly like the question registry's `InvalidReason::describe()`
+  strings, so the feedback is specific and testable.
+
+This makes the CLI safe to script across heterogeneous fleets: a `goal`/`loop`/`plan`
+command against a mixed set of sessions cleanly reports which sessions can and cannot
+honor it, instead of silently doing the wrong thing.
+
+## Automated Capability-Model Upkeep CI Workflow
+
+The capability model is only useful if it stays correct as agents ship new versions.
+The sustainable answer is an automated pipeline — not manual re-reading of changelogs.
+
+### (a) Detect a new version
+
+A scheduled CI job **watches for new releases** of each supported agent across the
+relevant channels: GitHub releases, npm (`@openai/codex`, `@anthropic-ai/claude-code`,
+`@google/gemini-cli`, OpenCode, Qwen, …), and nixpkgs/the workspace manifest pins. On a
+new `(agent, version)` it opens a tracking record and triggers step (b). Reuse the
+version-string conventions already used as fixture-directory keys under
+`agent-requests/{agent}/{version}/`.
+
+### (b) Subject the new version to automated tests
+
+The new version is exercised by the existing real-agent test substrate to detect
+breakages / behavior changes:
+
+- the **real-agent question-automation matrices** (Agent-Question-Automation M2/M10/M14);
+- **request-fixture capture** — capture `agent-requests/{agent}/{version}/tools.json`
+  (or `request.json`) so the **fixture-validation test** can compare the new version's
+  declared tools against the authored registry (Agent-Request-Fixtures M2; the M9
+  consistency test);
+- the **native-TUI recognizers** (the `native_tui_*` harness / M12–M14) run against the
+  new build to detect prompt/rendering changes;
+- mode-entry smoke checks — assert each recorded mode's **entry mechanism** still drives
+  the agent into that mode (slash command still exists, flag still parsed, set_mode id
+  still valid).
+
+The output is a **diff signal**: which capability facets changed (a tool renamed or
+dropped, a new mode/slash command, a plan-gating change, a transport regression).
+
+### (c) Launch a coding-agent session to propose the model update
+
+On a detected change, CI **launches an Agent Harbor task** (a coding-agent session)
+whose input is: the captured fixtures for the new version, the test-diff signal, and the
+current authored model. The agent's job is to determine **how the capability model should
+be updated** for the new version — add a version-scoped registry entry, adjust a mode's
+facets, record a dropped/renamed tool, add a new mode with its entry mechanism — and
+**propose the change** as a branch/PR editing the authored registry (and this table),
+with the evidence cited. This is the "the model changes as agents version, so an agent
+maintains it" step the initiative is built around.
+
+### (d) Gate and land
+
+The proposed change lands only after:
+
+- the **fixture-validation test passes** against the proposal (registry consistent with
+  the newly captured fixtures);
+- the affected **matrices/recognizers pass** (or their expected-diff is acknowledged);
+- **human review** of the PR (a maintainer confirms the agent-proposed model edit and,
+  where needed, updates the cspell dictionary for new tool/mode names).
+
+Inputs to the pipeline are thus: **captured fixtures per version** + **test results/diff
+signal** + **the current model**; the trigger is **version detection**; the update step
+is **agent-driven**; and the boundary is a **reviewed PR**. This keeps the honest-unknown
+cells above shrinking over time without a human manually chasing every release.
+
+## Honest Status Note
+
+Populating the full mode-aware model for every supported agent and version is a **large,
+ongoing task**. This spec's table bootstraps the **currently discoverable** facts from
+web sources (cited) and grounds the question facet in the already-captured fixtures; a
+substantial number of cells are marked **TBD — CI workflow**. That is intentional: the
+value is in (1) the _shape_ of the model (mode-keyed, version-aware, entry-mechanism
+aware), (2) the scenario mode-events and `ah session` commands that consume it, and (3)
+the CI workflow that fills and maintains it. The model is expected to be incomplete at
+any given moment and correct-where-populated, never fabricated.
+
+## References
+
+- [`Agent-Question-Automation.md`](Agent-Question-Automation.md) — the question facet
+  (M9/M11 fixture-grounded registry + validity gate); `enterPlanMode` (CM0) unblocks its
+  native-TUI question pipe (M12/M14).
+- [`Agent-Question-Automation.milestones.org`](../milestones/Agent-Question-Automation.milestones.org)
+  — M9–M14 (registry, transport-awareness, native-TUI pipe, agent-set realignment).
+- [`Scenario-Format.md`](Scenario-Format.md) — the timeline/user events, `setMode`
+  (ACP `session/set_mode`), `exitPlanMode`, and `_meta` extensibility the mode events
+  build on.
+- [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md) — the tool-definition fixture
+  corpus + schema-drift check that is the validation substrate for the model.
+- [`Milestones-Files.md`](Milestones-Files.md) — the milestone file format used by this
+  initiative's `.milestones.org`.
+- `crates/ah-scenario-format/src/agent_question/capabilities.rs` — the current
+  question-capability registry (the first facet).
+- `crates/ah-domain-types/src/agent.rs` — `AgentSoftware` (the authoritative supported
+  agent set) and existing versioned per-agent capability precedents
+  (`credential_switching_capability`, `interrupted_subagent_resume_behavior`).
+- `crates/ah-cli/src/session_cmd.rs` — the `ah session` subcommand surface the
+  `<feature>` commands extend.
+- Web sources (July 2026):
+  - [OpenAI Codex CLI — Features](https://developers.openai.com/codex/cli/features)
+  - [OpenAI Codex CLI — Slash commands](https://developers.openai.com/codex/cli/slash-commands)
+  - [Codex `/goal` for long-running autonomous tasks](https://www.mindstudio.ai/blog/openai-codex-goal-command-autonomous-tasks)
+  - [Codex loop engineering / autonomous loops](https://codex.danielvaughan.com/2026/06/11/loop-engineering-codex-cli-autonomous-agent-loops-automations-subagents-goal-mode/)
+  - [Claude Code — Permission modes](https://code.claude.com/docs/en/permission-modes)
+  - [Claude Code permission modes (Shift+Tab)](https://wmedia.es/en/tips/claude-code-permission-modes-shift-tab)
+  - [Gemini CLI — Plan mode](https://geminicli.com/docs/cli/plan-mode/)
+  - [Gemini CLI — Configuration](https://geminicli.com/docs/reference/configuration/)
+  - [OpenCode — Agents/Modes](https://opencode.ai/docs/agents/)
+
+[1]: https://developers.openai.com/codex/cli/features
+[2]: https://developers.openai.com/codex/cli/slash-commands
+[3]: https://code.claude.com/docs/en/permission-modes
+[4]: https://geminicli.com/docs/cli/plan-mode/
+[5]: https://opencode.ai/docs/agents/
+[7]: https://www.mindstudio.ai/blog/openai-codex-goal-command-autonomous-tasks
+[8]: https://codex.danielvaughan.com/2026/06/11/loop-engineering-codex-cli-autonomous-agent-loops-automations-subagents-goal-mode/
+[9]: https://wmedia.es/en/tips/claude-code-permission-modes-shift-tab

@@ -18,7 +18,7 @@
 //!     exceeded` to TypeScript, whose org dependency recursed once per token.
 //!
 //! Both are fixed. This test is what stops either from coming back: it parses
-//! every `.milestones.org` under `specs/Public/` with BOTH implementations and
+//! every `.milestones.org` under `specs/` with BOTH implementations and
 //! requires the same milestones, in the same order, with the same ids and the
 //! same statuses.
 //!
@@ -29,7 +29,7 @@
 //! with no consequence for which milestone runs; ids and statuses are what
 //! selection and the completion gate act on.
 //!
-//! See `specs/Public/ah-workflow-commands.milestones.org` → M28.
+//! See `milestones/ah-workflow-commands.milestones.org` → M28.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -45,8 +45,8 @@ fn repo_root() -> PathBuf {
 }
 
 fn campaign_plans(root: &Path) -> Vec<PathBuf> {
-    let mut plans: Vec<PathBuf> = std::fs::read_dir(root.join("specs/Public"))
-        .expect("specs/Public exists")
+    let mut plans: Vec<PathBuf> = std::fs::read_dir(root.join("milestones"))
+        .expect("milestones exists")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
@@ -103,20 +103,20 @@ process.stdout.write(JSON.stringify(out));
     let output = Command::new("node")
         .arg(&script)
         .arg(&parser)
-        .arg(root.join("specs/Public"))
+        .arg(root.join("milestones"))
         .output()
         .expect("run node; it is a prerequisite of the loop drivers this parser serves");
 
     assert!(
         output.status.success(),
-        "the TypeScript parser failed on specs/Public:\n{}",
+        "the TypeScript parser failed on milestones:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
 
     serde_json::from_slice(&output.stdout).expect("the driver script emits JSON")
 }
 
-/// Every `.milestones.org` in `specs/Public/` parses to the same milestones
+/// Every `.milestones.org` in `milestones/` parses to the same milestones
 /// under both implementations.
 ///
 /// Before M28 this failed on thirty-three of the eighty-four files, in two
@@ -127,7 +127,7 @@ fn milestone_parser_conformance_specs_public() {
     let plans = campaign_plans(&root);
     assert!(
         plans.len() > 50,
-        "expected the campaign plans under specs/Public, found {}",
+        "expected the campaign plans under milestones, found {}",
         plans.len()
     );
 
@@ -180,11 +180,11 @@ fn milestone_parser_conformance_specs_public() {
 
 /// The milestone-id rule itself, pinned against the TypeScript regex it now
 /// mirrors — because the conformance sweep above can only catch shapes that
-/// happen to occur in `specs/Public/` today.
+/// happen to occur in `specs/` today.
 #[test]
 fn milestone_ids_accept_every_prefix_this_repository_uses() {
     let root = repo_root();
-    let plan = root.join("specs/Public/Agent-Capability-Model.milestones.org");
+    let plan = root.join("milestones/Agent-Capability-Model.milestones.org");
     let milestones =
         ah_cli::milestone::parse_milestones_from_file(&plan).expect("parse the plan file");
 
@@ -201,7 +201,7 @@ fn milestone_ids_accept_every_prefix_this_repository_uses() {
     );
 
     // A hyphen-prefixed id, from the Iterative-Planning campaign.
-    let ip = root.join("specs/Public/Iterative-Planning.milestones.org");
+    let ip = root.join("milestones/Iterative-Planning.milestones.org");
     let ip_milestones =
         ah_cli::milestone::parse_milestones_from_file(&ip).expect("parse the plan file");
     assert!(

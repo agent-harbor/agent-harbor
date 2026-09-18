@@ -25,7 +25,7 @@ test.describe('API Contract Tests', () => {
         expect(typeof agent.type).toBe('string');
         expect(agent).toHaveProperty('versions');
         expect(Array.isArray(agent.versions)).toBe(true);
-        // Per specs/Public/REST-Service/API.md the agent capability entry is
+        // Per specs/REST-Service/API.md the agent capability entry is
         // exactly `{ type, versions }` (see the `GET /api/v1/agents` example),
         // and the contract type `AgentCapability` carries no other fields.
         expect(agent.versions.every((version: unknown) => typeof version === 'string')).toBe(true);
@@ -78,7 +78,7 @@ test.describe('API Contract Tests', () => {
       const data = await response.json();
       expect(data).toHaveProperty('items');
       expect(Array.isArray(data.items)).toBe(true);
-      // specs/Public/REST-Service/API.md: "Pagination: `page`, `perPage` query
+      // specs/REST-Service/API.md: "Pagination: `page`, `perPage` query
       // params; responses include `nextPage` and `total`." The contract type is
       // `SessionListResponse { items, nextPage?, total }` — there is no nested
       // `pagination` object (that was the retired pre-M11 mock's shape).
@@ -109,7 +109,7 @@ test.describe('API Contract Tests', () => {
         },
         // `CreateTaskRequest` takes `agents` as an array with a `count`, and
         // `output` is required — see the request example under
-        // `POST /api/v1/tasks` in specs/Public/REST-Service/API.md.
+        // `POST /api/v1/tasks` in specs/REST-Service/API.md.
         agents: [
           {
             type: 'claude-code',
@@ -159,7 +159,7 @@ test.describe('API Contract Tests', () => {
         },
         // `CreateTaskRequest` takes `agents` as an array with a `count`, and
         // `output` is required — see the request example under
-        // `POST /api/v1/tasks` in specs/Public/REST-Service/API.md.
+        // `POST /api/v1/tasks` in specs/REST-Service/API.md.
         agents: [
           {
             type: 'claude-code',
@@ -217,7 +217,7 @@ test.describe('API Contract Tests', () => {
         },
         // `CreateTaskRequest` takes `agents` as an array with a `count`, and
         // `output` is required — see the request example under
-        // `POST /api/v1/tasks` in specs/Public/REST-Service/API.md.
+        // `POST /api/v1/tasks` in specs/REST-Service/API.md.
         agents: [
           {
             type: 'claude-code',
@@ -265,7 +265,7 @@ test.describe('API Contract Tests', () => {
         },
         // `CreateTaskRequest` takes `agents` as an array with a `count`, and
         // `output` is required — see the request example under
-        // `POST /api/v1/tasks` in specs/Public/REST-Service/API.md.
+        // `POST /api/v1/tasks` in specs/REST-Service/API.md.
         agents: [
           {
             type: 'claude-code',
@@ -312,7 +312,7 @@ test.describe('API Contract Tests', () => {
         },
         // `CreateTaskRequest` takes `agents` as an array with a `count`, and
         // `output` is required — see the request example under
-        // `POST /api/v1/tasks` in specs/Public/REST-Service/API.md.
+        // `POST /api/v1/tasks` in specs/REST-Service/API.md.
         agents: [
           {
             type: 'claude-code',
@@ -369,7 +369,7 @@ test.describe('API Contract Tests', () => {
         },
         // `CreateTaskRequest` takes `agents` as an array with a `count`, and
         // `output` is required — see the request example under
-        // `POST /api/v1/tasks` in specs/Public/REST-Service/API.md.
+        // `POST /api/v1/tasks` in specs/REST-Service/API.md.
         agents: [
           {
             type: 'claude-code',

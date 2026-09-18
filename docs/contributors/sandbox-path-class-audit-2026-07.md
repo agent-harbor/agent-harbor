@@ -1,6 +1,6 @@
 # Sandbox Path-Class Enforcement Coverage Audit (2026-07)
 
-Milestone **M1** of `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`.
+Milestone **M1** of `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`.
 Scope: enumerate every VFS / WinFsp / interpose entry point that touches
 policy, decide whether it consults `classify_path`, cross-reference the
 §5.2 categories, and hand M2-M5 a concrete edit list.

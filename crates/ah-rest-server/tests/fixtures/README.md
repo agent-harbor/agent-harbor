@@ -22,7 +22,7 @@ Because this key is committed to the repo, it has zero confidentiality
 guarantees and MUST be treated as compromised. Production GitHub Apps
 use a separate, deployment-managed PEM written to
 `/run/agent-harbor/github-app.pem` via the AH infra repo's age-encrypted
-secrets pipeline (see `specs/Public/GitHub-Channel.milestones.org` §M3
+secrets pipeline (see `milestones/GitHub-Channel.milestones.org` §M3
 "Production Cutover Runbook").
 
 ## `github_app_test_pubkey.pem`

@@ -31,7 +31,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.status.md` (M13.3)
+//! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.3)
 
 use crate::event_collector::CollectedEvent;
 use anyhow::{Context, Result};

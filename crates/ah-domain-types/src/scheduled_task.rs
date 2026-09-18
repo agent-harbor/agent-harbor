@@ -3,7 +3,7 @@
 
 //! Scheduled Tasks configuration model (Phase S.1).
 //!
-//! See [`specs/Public/Scheduled-Tasks.md`] §"Configuration model" for
+//! See [`specs/Scheduled-Tasks.md`] §"Configuration model" for
 //! the canonical definition.
 //!
 //! A Scheduled Task is a regular Agent Harbor task whose trigger is a

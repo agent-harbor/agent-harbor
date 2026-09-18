@@ -4,7 +4,7 @@
 //! Zulip-Channel M3 integration tests.
 //!
 //! Three automated verification entries from
-//! `specs/Public/Zulip-Channel.milestones.org`:
+//! `milestones/Zulip-Channel.milestones.org`:
 //!
 //! 1. `zulip_event_queue_register_and_poll` — wiremock stubs
 //!    `/api/v1/register` and `/api/v1/events`; the supervisor's worker

@@ -1,0 +1,1145 @@
+#+TITLE: Testing Reforms Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Initiative complete - all milestones delivered
+  :last_updated: 2026-01-19
+  :current_milestone: M29
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build a comprehensive test catalog system that discovers all Rust tests via rustdoc JSON, supports external YAML-defined tests, integrates with nextest for execution and sharding, and enforces authoring standards through linting
+  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :END:
+
+  This initiative delivers three primary components:
+
+  1. *cargo test-catalog* - A Cargo subcommand that extracts test metadata from rustdoc
+     JSON output to build a unified catalog of all tests with descriptions and tags
+     parsed from doc comments.
+
+  2. *docs/testing/test_catalog.md* - Author requirements documentation specifying how
+     developers must write doc comments on tests, including the ~@tag~ directive for
+     classification and optional metadata like ~@owner~, ~@ticket~, ~@timeout~.
+
+  3. *cargo test-catalog lint* - A linter that enforces authoring rules across all tests
+     and produces CI-friendly diagnostics with file/line locations and rule identifiers.
+
+  Additionally, this initiative extends the catalog to support:
+
+  4. *External YAML tests* - Tests defined in YAML files that can execute arbitrary
+     commands, enabling integration of shell scripts, Python tests, and other external
+     test programs into the unified catalog.
+
+  5. *nextest integration* - An external test harness using ~libtest-mimic~ that allows
+     nextest to discover and run YAML-defined tests with proper sharding support.
+
+  6. *CI sharding configuration* - Configuration for nextest partitioning to distribute
+     tests across parallel CI jobs.
+
+** Design Decisions
+
+*** Tags-Only Classification (No Separate Category)
+
+   We use a single ~@tag~ directive for all test classification rather than distinguishing
+   between "categories" and "tags". This provides:
+
+   - *Simplicity*: One concept to learn and use
+   - *Flexibility*: Tests can have multiple tags without artificial "primary category" constraints
+   - *Conventions over enforcement*: Teams can adopt prefix conventions (e.g., ~area:crypto~,
+     ~type:smoke~) without tool-level enforcement
+   - *Optional taxonomy*: If desired, ~test_catalog.toml~ can define allowed tags for validation
+
+   Tags are free-form lowercase slugs matching ~^[a-z0-9][a-z0-9_-]{0,31}$~. Tests may have
+   zero or more tags. Requiring at least one tag is configurable via ~require_tags~ in config.
+
+*** Why libtest-mimic for External Tests
+
+   The standard Rust test harness has a fundamental architectural limitation: *tests are
+   defined at compile time*. Each ~#[test]~ function is baked into the binary during
+   compilation. This makes it impossible to:
+
+   - Dynamically discover tests from YAML files at runtime
+   - Add new external tests without recompiling
+   - Have test granularity (each YAML entry as a separate test case)
+
+   *Alternative approaches and why they don't work:*
+
+   1. *Build script generating Rust code from YAML*: Requires recompilation whenever YAML
+      changes. Defeats the "external" nature - might as well write Rust tests directly.
+
+   2. *Single ~#[test]~ function that loops over YAML*: Loses all granularity. You can't:
+      - Run individual YAML tests (~cargo test specific_yaml_test~)
+      - See per-test timing and output
+      - Have nextest shard them across CI jobs
+      - Get meaningful failure reports (just "the loop failed somewhere")
+
+   3. *Completely separate test runner*: Loses nextest integration entirely. No sharding,
+      no unified reporting, no ~cargo nextest run~ workflow.
+
+   *libtest-mimic solves this* by implementing the libtest protocol (the ~--list~, ~--exact~,
+   ~--nocapture~ etc. flags that ~cargo test~ and ~cargo nextest~ expect) while allowing
+   runtime test discovery:
+
+   #+BEGIN_SRC rust
+   fn main() {
+       let tests = discover_yaml_tests();  // Runtime discovery!
+       let args = libtest_mimic::Arguments::from_args();
+       libtest_mimic::run(&args, tests).exit();
+   }
+   #+END_SRC
+
+   This gives us:
+   - ~cargo nextest run~ sees each YAML test as a separate test case
+   - Individual tests can be selected: ~cargo nextest run -E 'test(ext::db_migration)'~
+   - Sharding works: nextest distributes YAML tests across parallel CI jobs
+   - Per-test timing, output capture, and failure reporting
+   - No recompilation when YAML files change (just re-run)
+
+   libtest-mimic is the standard solution in the Rust ecosystem for this problem. It's used
+   by criterion (benchmarks), datatest, and other frameworks needing runtime test discovery.
+
+** Key Constraints
+
+  *Rustdoc JSON*: The ~--output-format json~ flag requires nightly Rust and ~-Z unstable-options~.
+  The tool must pin a nightly toolchain and be resilient to minor format changes in rustdoc
+  JSON output. The ~rustdoc-types~ crate provides the official schema types.
+
+* Milestones
+
+** M0: Crate Scaffolding and CLI Structure
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create the ~cargo-test-catalog~ crate with basic CLI structure using clap. The binary
+   name ~cargo-test-catalog~ allows invocation as ~cargo test-catalog~.
+
+*** Deliverables
+    - [ ] Create ~crates/cargo-test-catalog/Cargo.toml~ with workspace dependencies
+    - [ ] Create ~crates/cargo-test-catalog/src/main.rs~ with clap CLI skeleton
+    - [ ] Implement subcommands: ~build~, ~list~, ~export~, ~lint~ (all stubs initially)
+    - [ ] Add ~--help~ text for all commands
+    - [ ] Add ~--version~ flag showing crate version
+    - [ ] Add to workspace members in root ~Cargo.toml~
+    - [ ] Document crate in ~specs/Repository-Layout.md~ under crate mapping
+
+*** Verification
+    - test_name: test_cli_help_exits_success
+      description: Verifies --help flag exits with code 0 and shows usage
+      status: pending
+
+    - test_name: test_cli_version_shows_crate_version
+      description: Verifies --version shows package version from Cargo.toml
+      status: pending
+
+    - test_name: test_cli_unknown_command_exits_error
+      description: Verifies unknown subcommand exits with error code
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M1: Nightly Toolchain Configuration and Rustdoc JSON Generation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement the ~build~ subcommand that invokes ~cargo +nightly rustdoc~ with appropriate
+   flags to generate JSON output for test targets.
+
+*** Deliverables
+    - [ ] Add ~rust-toolchain.toml~ override or detect/pin nightly in code
+    - [ ] Implement ~build~ command that runs ~cargo rustdoc --tests --output-format json~
+    - [ ] Pass ~-Z unstable-options~ and ~--document-private-items~ via RUSTDOCFLAGS
+    - [ ] Support ~--workspace~ flag (default) for full workspace coverage
+    - [ ] Print toolchain used and artifact output paths
+    - [ ] Handle ~cargo rustdoc~ failures with clear error messages
+
+*** Verification
+    - test_name: test_build_generates_json_for_simple_crate
+      description: Verifies JSON file is created in target/doc for a minimal test crate
+      status: pending
+
+    - test_name: test_build_reports_toolchain_version
+      description: Verifies build output includes nightly toolchain identifier
+      status: pending
+
+    - test_name: test_build_fails_gracefully_without_nightly
+      description: Verifies clear error when nightly toolchain is not available
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M2: Rustdoc JSON Parsing Infrastructure
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add ~rustdoc-types~ dependency and implement basic JSON parsing to extract the Crate
+   structure with all items.
+
+*** Deliverables
+    - [ ] Add ~rustdoc-types~ to dependencies (official rustdoc JSON schema types)
+    - [ ] Implement JSON file discovery in ~target/doc/*.json~
+    - [ ] Parse JSON into ~rustdoc_types::Crate~ structure
+    - [ ] Implement item iteration (walk all items in the index)
+    - [ ] Handle multiple JSON files (one per crate in workspace)
+    - [ ] Add error handling for malformed JSON / schema mismatches
+
+*** Verification
+    - test_name: test_parse_simple_crate_json
+      description: Verifies parsing of rustdoc JSON from a minimal crate
+      status: pending
+
+    - test_name: test_parse_workspace_multiple_json_files
+      description: Verifies all crate JSON files in workspace are discovered and parsed
+      status: pending
+
+    - test_name: test_parse_handles_schema_mismatch_gracefully
+      description: Verifies graceful handling when JSON format differs from rustdoc-types
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M3: Test Function Identification
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Filter parsed items to identify test functions by checking for ~#[test]~ attribute.
+
+*** Deliverables
+    - [ ] Implement ~is_test_function()~ predicate checking attributes
+    - [ ] Handle ~#[test]~ attribute in various string formats from rustdoc JSON
+    - [ ] Extract ~#[ignore]~ and ~#[should_panic]~ attributes
+    - [ ] Support ~#[tokio::test]~ and ~#[rstest]~ macros (configurable)
+    - [ ] Collect test items with their module path and source location
+
+*** Verification
+    - test_name: test_identifies_basic_test_attribute
+      description: Verifies functions with #[test] are identified
+      status: pending
+
+    - test_name: test_identifies_ignored_tests
+      description: Verifies #[ignore] attribute is extracted correctly
+      status: pending
+
+    - test_name: test_identifies_should_panic_tests
+      description: Verifies #[should_panic] attribute is extracted correctly
+      status: pending
+
+    - test_name: test_identifies_async_test_macros
+      description: Verifies #[tokio::test] and similar async macros are recognized
+      status: pending
+
+    - test_name: test_resilient_to_attribute_formatting
+      description: Verifies parsing handles whitespace/newline variations in attributes
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M4: Doc Comment Extraction
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Extract documentation strings from test items and parse into summary and details.
+
+*** Deliverables
+    - [ ] Extract ~docs~ field from rustdoc JSON items
+    - [ ] Parse first non-empty line as ~summary~
+    - [ ] Preserve remaining content as ~details_markdown~
+    - [ ] Handle empty/missing doc comments
+    - [ ] Strip leading/trailing whitespace appropriately
+
+*** Verification
+    - test_name: test_extract_single_line_summary
+      description: Verifies single-line doc comment becomes summary
+      status: pending
+
+    - test_name: test_extract_multiline_with_details
+      description: Verifies multi-paragraph docs split into summary + details
+      status: pending
+
+    - test_name: test_extract_empty_docs_returns_none
+      description: Verifies empty doc comments return None for summary
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M5: Directive Parsing (@tag, @owner, etc.)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Parse special directives from doc comment lines to extract metadata.
+
+*** Deliverables
+    - [ ] Implement directive line detection (~@directive value~)
+    - [ ] Parse ~@tag <slug>~ (zero or more, for classification)
+    - [ ] Parse optional directives: ~@owner~, ~@ticket~, ~@timeout~
+    - [ ] Validate slug format: ~^[a-z0-9][a-z0-9_-]{0,31}$~
+    - [ ] Remove directive lines from ~details_markdown~
+
+*** Verification
+    - test_name: test_parse_multiple_tags
+      description: Verifies multiple @tag directives are collected
+      status: pending
+
+    - test_name: test_parse_optional_directives
+      description: Verifies @owner, @ticket, @timeout are extracted
+      status: pending
+
+    - test_name: test_invalid_slug_format_detected
+      description: Verifies invalid slugs (uppercase, spaces) are flagged
+      status: pending
+
+    - test_name: test_directives_removed_from_details
+      description: Verifies directive lines don't appear in details_markdown
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M6: Catalog Data Model and Stable Identifiers
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Define the catalog entry data model with stable, unique identifiers.
+
+*** Deliverables
+    - [ ] Define ~CatalogEntry~ struct with all metadata fields
+    - [ ] Define ~Catalog~ struct with version and entries
+    - [ ] Implement stable ~id~ generation: ~{package}/{target_kind}:{target_name}::{path}~
+    - [ ] Add serde derives for JSON serialization
+    - [ ] Add ~Source~ struct for file/line information
+    - [ ] Add ~Attrs~ struct for test attributes (ignore, should_panic)
+
+*** Verification
+    - test_name: test_catalog_entry_serialization
+      description: Verifies CatalogEntry serializes to expected JSON schema
+      status: pending
+
+    - test_name: test_stable_id_generation
+      description: Verifies IDs are deterministic across runs
+      status: pending
+
+    - test_name: test_catalog_version_field
+      description: Verifies catalog JSON includes version: 1
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M7: JSON Export Command
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement ~cargo test-catalog export --format json~ to write full catalog.
+
+*** Deliverables
+    - [ ] Implement ~export~ subcommand with ~--out <path>~ argument
+    - [ ] Support ~--format json~ (default)
+    - [ ] Add ~generated_at~ timestamp to output
+    - [ ] Add ~toolchain~ metadata to output
+    - [ ] Write pretty-printed JSON to specified path
+    - [ ] Print summary of entries exported
+
+*** Verification
+    - test_name: test_export_produces_valid_json
+      description: Verifies export output is valid JSON matching schema
+      status: pending
+
+    - test_name: test_export_includes_all_tests
+      description: Verifies all discovered tests appear in export
+      status: pending
+
+    - test_name: test_export_includes_metadata
+      description: Verifies generated_at and toolchain fields are present
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M8: List Command with Table Output
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement ~cargo test-catalog list~ with human-readable table output.
+
+*** Deliverables
+    - [ ] Implement ~list~ subcommand
+    - [ ] Default ~--format table~ with columns: ID, Tags, Summary
+    - [ ] Support ~--format json~ for machine parsing
+    - [ ] Support ~--format md~ for markdown table
+    - [ ] Support ~--long~ to include full details_markdown
+    - [ ] Truncate long summaries with ellipsis in table format
+
+*** Verification
+    - test_name: test_list_table_format_columns
+      description: Verifies table output has expected columns
+      status: pending
+
+    - test_name: test_list_json_format
+      description: Verifies --format json produces valid JSON array
+      status: pending
+
+    - test_name: test_list_long_includes_details
+      description: Verifies --long flag includes details_markdown
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M9: Filter Support for List and Export
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add filtering options to ~list~ and ~export~ commands.
+
+*** Deliverables
+    - [ ] Add ~--tag <slug>~ filter (repeatable, AND semantics)
+    - [ ] Add ~--package <name>~ filter
+    - [ ] Add ~--target <kind[:name]>~ filter (e.g., ~test:crypto_vectors~)
+    - [ ] Add ~--origin <rustdoc|external_yaml>~ filter
+    - [ ] Filters apply to both ~list~ and ~export~ commands
+
+*** Verification
+    - test_name: test_filter_by_single_tag
+      description: Verifies --tag filter returns only tests with that tag
+      status: pending
+
+    - test_name: test_filter_by_multiple_tags
+      description: Verifies multiple --tag flags use AND semantics
+      status: pending
+
+    - test_name: test_filter_by_package
+      description: Verifies --package filter returns only tests from that package
+      status: pending
+
+    - test_name: test_filter_by_target_kind
+      description: Verifies --target kind filter works correctly
+      status: pending
+
+    - test_name: test_filters_combine_with_and
+      description: Verifies combining filters uses AND semantics
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M10: Linter Infrastructure
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create linter infrastructure with rule trait and diagnostic types.
+
+*** Deliverables
+    - [ ] Define ~LintRule~ trait with ~check()~ method
+    - [ ] Define ~LintDiagnostic~ struct with rule, message, file, line, id
+    - [ ] Define ~LintSeverity~ enum (Error, Warning)
+    - [ ] Define ~LintResult~ with diagnostics and exit code
+    - [ ] Implement ~Linter~ struct that runs all rules
+    - [ ] Define standard exit codes: 0 (success), 1 (violations), 2 (tool error)
+
+*** Verification
+    - test_name: test_lint_rule_trait_implementation
+      description: Verifies custom rules can implement LintRule trait
+      status: pending
+
+    - test_name: test_lint_diagnostic_formatting
+      description: Verifies diagnostics format as file:line: RULE message
+      status: pending
+
+    - test_name: test_lint_exit_codes
+      description: Verifies correct exit codes for various outcomes
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M11: Basic Lint Rules (R001-R002)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement core lint rules for missing documentation.
+
+*** Deliverables
+    - [ ] R001: Missing docs - test function has no doc comment
+    - [ ] R002: Missing summary - docs exist but first line is blank
+    - [ ] Each rule produces diagnostic with file/line when available
+
+*** Verification
+    - test_name: test_r001_missing_docs
+      description: Verifies R001 fires for test without doc comment
+      status: pending
+
+    - test_name: test_r002_missing_summary
+      description: Verifies R002 fires when docs have no summary line
+      status: pending
+
+    - test_name: test_rules_include_file_line
+      description: Verifies diagnostics include source location
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M12: Advanced Lint Rules (R003-R004)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement additional lint rules for tag validation.
+
+*** Deliverables
+    - [ ] R003: Invalid slug - tag slug violates regex or length constraint
+    - [ ] R004: Duplicate tags - same ~@tag~ appears multiple times
+
+*** Verification
+    - test_name: test_r003_invalid_slug_uppercase
+      description: Verifies R003 fires for uppercase slugs
+      status: pending
+
+    - test_name: test_r003_invalid_slug_spaces
+      description: Verifies R003 fires for slugs with spaces
+      status: pending
+
+    - test_name: test_r003_invalid_slug_too_long
+      description: Verifies R003 fires for slugs exceeding 32 chars
+      status: pending
+
+    - test_name: test_r004_duplicate_tags
+      description: Verifies R004 fires for repeated @tag values
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M13: Lint Output Formats and CI Integration
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement lint command output formats for human and CI consumption.
+
+*** Deliverables
+    - [ ] Implement ~lint~ subcommand
+    - [ ] Support ~--format human~ (default) with colored output
+    - [ ] Support ~--format json~ for CI parsing
+    - [ ] Summary line: ~N errors, M warnings~
+    - [ ] Exit code 0/1/2 based on results
+    - [ ] Support ~--check-tests~ for test existence validation only
+
+*** Verification
+    - test_name: test_lint_human_format_colored
+      description: Verifies human format uses colors when TTY available
+      status: pending
+
+    - test_name: test_lint_json_format_structure
+      description: Verifies JSON format has expected structure
+      status: pending
+
+    - test_name: test_lint_exit_code_on_violations
+      description: Verifies exit code 1 when violations exist
+      status: pending
+
+    - test_name: test_lint_exit_code_on_success
+      description: Verifies exit code 0 when no violations
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M14: Author Requirements Documentation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create comprehensive documentation for test authors.
+
+*** Deliverables
+    - [ ] Create ~docs/testing/test_catalog.md~
+    - [ ] Document required doc comment format (summary line)
+    - [ ] Document ~@tag~ directive with examples and conventions
+    - [ ] Document optional directives (~@owner~, ~@ticket~, ~@timeout~)
+    - [ ] Document common mistakes and how to fix them
+    - [ ] Document how to run ~cargo test-catalog list~ and ~lint~
+
+*** Verification
+    - test_name: test_docs_file_exists
+      description: Verifies docs/testing/test_catalog.md exists
+      status: pending
+
+    - test_name: test_docs_contains_required_sections
+      description: Verifies documentation has all required sections
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M15: Golden Test Fixtures
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create golden test fixtures to prevent regressions when nightly changes.
+
+*** Deliverables
+    - [ ] Create ~tests/fixtures/golden-test-crate/~ with annotated tests
+    - [ ] Create ~tests/fixtures/expected-catalog.json~ golden output
+    - [ ] Add integration test comparing actual vs expected catalog
+    - [ ] Document how to update golden files when format changes
+
+*** Verification
+    - test_name: test_golden_catalog_matches_expected
+      description: Verifies catalog output matches golden file
+      status: pending
+
+    - test_name: test_golden_lint_produces_expected_diagnostics
+      description: Verifies lint output matches expected diagnostics
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M16: YAML Test Schema Definition
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Define the versioned YAML schema for external test definitions.
+
+*** Deliverables
+    - [ ] Define YAML schema with ~schema_version: 1~
+    - [ ] Required fields: ~id~, ~description~, ~command~
+    - [ ] Optional fields: ~name~, ~args~, ~tags~, ~cwd~, ~env~, ~timeout~, ~expected_exit~
+    - [ ] Optional fields: ~owner~, ~ticket~, ~platform~, ~requires~
+    - [ ] Optional fields: ~serial_group~, ~exclusive~, ~max_parallel~ (for concurrency control)
+    - [ ] Create ~ExternalTestDefinition~ Rust struct with serde
+    - [ ] Create JSON Schema file for IDE validation (optional)
+
+*** Verification
+    - test_name: test_yaml_schema_parses_minimal
+      description: Verifies minimal YAML with only required fields parses
+      status: pending
+
+    - test_name: test_yaml_schema_parses_full
+      description: Verifies YAML with all fields parses correctly
+      status: pending
+
+    - test_name: test_yaml_schema_rejects_unknown_keys
+      description: Verifies unknown keys cause parse error by default
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M17: YAML Parsing and Validation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement YAML file parsing with validation against schema.
+
+*** Deliverables
+    - [ ] Implement ~parse_yaml_test_file()~ function
+    - [ ] Validate required fields are present (~id~, ~description~, ~command~)
+    - [ ] Validate ~id~ uniqueness within file
+    - [ ] Validate slug formats for tags
+    - [ ] Validate timeout format (~30s~, ~5m~, etc.)
+    - [ ] Return detailed parse errors with line numbers
+
+*** Verification
+    - test_name: test_parse_yaml_valid_file
+      description: Verifies valid YAML file parses successfully
+      status: pending
+
+    - test_name: test_parse_yaml_missing_required_field
+      description: Verifies missing required field produces error
+      status: pending
+
+    - test_name: test_parse_yaml_invalid_timeout_format
+      description: Verifies invalid timeout format is rejected
+      status: pending
+
+    - test_name: test_parse_yaml_duplicate_id_error
+      description: Verifies duplicate IDs within file cause error
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M18: YAML Test Discovery
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement discovery of YAML test files from configured paths.
+
+*** Deliverables
+    - [ ] Default discovery path: ~tests/catalog/**/*.yml~
+    - [ ] Support custom paths via ~test_catalog.toml~ or CLI
+    - [ ] Implement recursive glob matching
+    - [ ] Sort discovered tests by ID for deterministic ordering
+    - [ ] Report discovery statistics (files found, tests parsed)
+
+*** Verification
+    - test_name: test_discover_yaml_files_default_path
+      description: Verifies default path discovers YAML files
+      status: pending
+
+    - test_name: test_discover_yaml_files_custom_path
+      description: Verifies custom configured path is used
+      status: pending
+
+    - test_name: test_discover_sorts_by_id
+      description: Verifies tests are sorted deterministically by ID
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M19: Unified Catalog Model (Rust + YAML)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Merge Rust and YAML tests into unified catalog with origin tracking.
+
+*** Deliverables
+    - [ ] Add ~origin~ field to ~CatalogEntry~: ~"rustdoc"~ or ~"external_yaml"~
+    - [ ] Add ~origin_ref~ field with source-specific details
+    - [ ] Ensure ~id~ uniqueness across both origins
+    - [ ] Prefix YAML test IDs with ~ext/~ to avoid collisions
+    - [ ] Update ~list~ and ~export~ commands to include YAML tests
+
+*** Verification
+    - test_name: test_unified_catalog_includes_both_origins
+      description: Verifies catalog contains both rustdoc and yaml tests
+      status: pending
+
+    - test_name: test_unified_catalog_unique_ids
+      description: Verifies no ID collisions between origins
+      status: pending
+
+    - test_name: test_origin_field_correct
+      description: Verifies origin field is set correctly per entry
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M20: YAML Lint Rules
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement lint rules for YAML test definitions.
+
+*** Deliverables
+    - [ ] Y001: Missing description
+    - [ ] Y002: Invalid slug format for tags (reuse R003 logic)
+    - [ ] Y003: Duplicate tags (reuse R004 logic)
+    - [ ] Y004: Command not found (verify executable exists)
+    - [ ] Y005: Invalid timeout format
+    - [ ] Y006: Duplicate ID across YAML files
+
+*** Verification
+    - test_name: test_y001_missing_yaml_description
+      description: Verifies Y001 fires for missing description
+      status: pending
+
+    - test_name: test_y002_invalid_yaml_tag_slug
+      description: Verifies Y002 fires for invalid tag slugs
+      status: pending
+
+    - test_name: test_y004_command_not_found
+      description: Verifies Y004 fires when command doesn't exist
+      status: pending
+
+    - test_name: test_y006_duplicate_yaml_id
+      description: Verifies Y006 fires for duplicate IDs across files
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M21: External Test Harness Scaffold
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create external test harness using libtest-mimic for nextest integration.
+
+*** Deliverables
+    - [ ] Create ~tests/external_harness.rs~ with ~harness = false~
+    - [ ] Add ~libtest-mimic~ dependency
+    - [ ] Implement ~--list~ to print discovered YAML tests
+    - [ ] Implement ~--list --format terse~ for nextest discovery
+    - [ ] Register each YAML test as a libtest-mimic test case
+
+*** Verification
+    - test_name: e2e_harness_list_discovers_yaml_tests
+      description: Verifies harness --list shows YAML test names
+      status: pending
+
+    - test_name: e2e_nextest_discovers_external_tests
+      description: Verifies nextest --list sees external harness tests
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M22: External Test Execution
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement command execution for YAML-defined tests.
+
+*** Deliverables
+    - [ ] Spawn process with ~command~ and ~args~ from YAML
+    - [ ] Apply ~cwd~ working directory if specified
+    - [ ] Apply ~env~ environment variables if specified
+    - [ ] Apply ~timeout~ with process termination on expiry
+    - [ ] Map exit code to pass/fail (default: 0 = pass)
+    - [ ] Capture stdout/stderr for failure reporting
+
+*** Verification
+    - test_name: e2e_external_test_runs_command
+      description: Verifies YAML test executes specified command
+      status: pending
+
+    - test_name: e2e_external_test_applies_cwd
+      description: Verifies working directory is applied correctly
+      status: pending
+
+    - test_name: e2e_external_test_applies_env
+      description: Verifies environment variables are set
+      status: pending
+
+    - test_name: e2e_external_test_timeout_kills_process
+      description: Verifies timeout terminates long-running test
+      status: pending
+
+    - test_name: e2e_external_test_nonzero_exit_fails
+      description: Verifies non-zero exit code is reported as failure
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M23: Concurrency Controls for External Tests
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement concurrency constraints for external tests that need resource isolation.
+
+*** Deliverables
+    - [ ] Add ~serial_group: "<name>"~ field to YAML schema
+    - [ ] Add ~exclusive: true~ field to YAML schema
+    - [ ] Add ~max_parallel: N~ field for category/group limits
+    - [ ] Implement file lock-based serialization within harness
+    - [ ] Ensure constraints work even when nextest parallelizes
+
+*** Verification
+    - test_name: e2e_serial_group_runs_sequentially
+      description: Verifies tests in same serial_group run one at a time
+      status: pending
+
+    - test_name: e2e_exclusive_blocks_all_others
+      description: Verifies exclusive test runs alone
+      status: pending
+
+    - test_name: e2e_max_parallel_limits_concurrency
+      description: Verifies max_parallel limits concurrent executions
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M24: Nextest Naming Convention for Filtering
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement predictable test naming for nextest filter support.
+
+*** Deliverables
+    - [ ] Name external tests as ~ext::<id>~ in harness (e.g., ~ext::db_migration~)
+    - [ ] Implement ~cargo test-catalog nextest-filter --tag <slug>~ helper
+    - [ ] Helper queries catalog and generates nextest filter expression
+    - [ ] Document filtering workflow in author docs
+
+*** Verification
+    - test_name: e2e_nextest_filter_by_tag_works
+      description: Verifies nextest can filter external tests by tag via helper
+      status: pending
+
+    - test_name: test_nextest_filter_command_output
+      description: Verifies nextest-filter command produces correct regex
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M25: Configuration File Support
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement ~test_catalog.toml~ configuration file.
+
+*** Deliverables
+    - [ ] Define ~TestCatalogConfig~ struct with serde
+    - [ ] Support ~[toolchain]~ section with ~channel~ field
+    - [ ] Support ~[paths]~ section for YAML discovery paths
+    - [ ] Support ~[defaults]~ section for lint behavior
+    - [ ] Discover config in workspace root automatically
+    - [ ] Allow config path override via ~--config~ flag
+
+*** Verification
+    - test_name: test_config_parsing_minimal
+      description: Verifies minimal config file parses correctly
+      status: pending
+
+    - test_name: test_config_parsing_full
+      description: Verifies all config sections parse correctly
+      status: pending
+
+    - test_name: test_config_discovery
+      description: Verifies config is auto-discovered in workspace root
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M26: Taxonomy Validation from Config
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement optional lint rule for tag taxonomy enforcement from configuration.
+
+*** Deliverables
+    - [ ] Support ~[taxonomy]~ section in config with ~tags~ array
+    - [ ] Support ~require_known_tags~ boolean in ~[defaults]~ section
+    - [ ] Support ~require_tags~ boolean in ~[defaults]~ to mandate at least one tag
+    - [ ] R005: Unknown tag - tag not in allowed list (when taxonomy configured)
+    - [ ] R006: Missing tags - no tags present (when ~require_tags = true~)
+    - [ ] Skip taxonomy validation if not configured
+
+*** Verification
+    - test_name: test_r005_unknown_tag
+      description: Verifies R005 fires for tag not in taxonomy
+      status: pending
+
+    - test_name: test_r006_missing_tags_when_required
+      description: Verifies R006 fires when require_tags is true and no tags present
+      status: pending
+
+    - test_name: test_taxonomy_validation_skipped_when_unconfigured
+      description: Verifies no taxonomy errors when config not present
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M27: CI Sharding Setup with Nextest Partitioning
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Configure and document nextest partitioning for CI job distribution.
+
+*** Deliverables
+    - [ ] Document hash-based partitioning: ~--partition hash:m/n~
+    - [ ] Update CI workflow to use matrix with partition indices
+    - [ ] Add ~id_hash~ field to catalog export for stable sharding
+    - [ ] Document archive + partition workflow for build reuse
+    - [ ] Add example CI configuration to documentation
+
+*** Verification
+    - test_name: test_catalog_includes_id_hash
+      description: Verifies exported catalog includes id_hash for sharding
+      status: pending
+
+    - test_name: e2e_nextest_partition_distributes_tests
+      description: Verifies partition 1/3, 2/3, 3/3 cover all tests without overlap
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M28: Test Result Reporting
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement test result reporting with catalog metadata.
+
+*** Deliverables
+    - [ ] Export results to JSON with id, status, duration, stdout/stderr paths
+    - [ ] Include catalog metadata (tags, owner) in results
+    - [ ] Support JUnit XML output format for CI integration
+    - [ ] Track retry count for flaky test analysis
+
+*** Verification
+    - test_name: test_results_json_schema
+      description: Verifies results JSON matches expected schema
+      status: pending
+
+    - test_name: test_results_junit_xml_valid
+      description: Verifies JUnit XML is valid and parseable
+      status: pending
+
+    - test_name: test_results_include_metadata
+      description: Verifies results include tags/owner from catalog
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+** M29: Integration with Existing Test Infrastructure
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Integrate cargo-test-catalog with existing ~just~ targets and CI workflows.
+
+*** Deliverables
+    - [ ] Add ~just lint-test-catalog~ target
+    - [ ] Add ~just build-test-catalog~ target
+    - [ ] Update ~ci-lint~ to include test catalog linting
+    - [ ] Add ~cargo test-catalog lint~ to pre-commit hooks in flake configuration
+    - [ ] Document migration path for existing tests
+    - [ ] Propose initial tag conventions based on existing test patterns
+
+*** Verification
+    - test_name: e2e_just_lint_test_catalog_works
+      description: Verifies just lint-test-catalog target runs successfully
+      status: pending
+
+    - test_name: e2e_ci_lint_includes_test_catalog
+      description: Verifies CI lint workflow includes test catalog checks
+      status: pending
+
+*** Implementation Details
+    (To be populated when milestone work begins)
+
+*** Key Source Files
+    (To be populated when milestone work begins)
+
+*** Outstanding Tasks
+    - [ ] Survey existing tests to propose initial tag conventions
+    - [ ] Plan gradual rollout to avoid blocking existing CI
+
+* References
+  - [[https://rust-lang.github.io/rfcs/2963-rustdoc-json.html][RFC 2963: rustdoc JSON]]
+  - [[https://doc.rust-lang.org/cargo/commands/cargo-rustdoc.html][cargo rustdoc documentation]]
+  - [[https://docs.rs/rustdoc-types/latest/rustdoc_types/][rustdoc-types crate]]
+  - [[https://docs.rs/rustdoc-json/latest/rustdoc_json/][rustdoc_json crate (builder wrapper)]]
+  - [[https://nexte.st/docs/ci-features/partitioning/][nextest partitioning documentation]]
+  - [[https://nexte.st/docs/ci-features/archiving/][nextest archiving documentation]]
+  - [[https://docs.rs/libtest-mimic/latest/libtest_mimic/][libtest-mimic crate]]

@@ -11,7 +11,7 @@
  * Feedback is delivered to agents as system messages, enabling them to incorporate
  * human decisions into their work.
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M11 milestone
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M11 milestone
  */
 
 import { z } from 'zod';

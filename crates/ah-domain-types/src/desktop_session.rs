@@ -57,8 +57,8 @@ pub enum DesktopSessionState {
 /// the right session for a per-account workflow.
 ///
 /// Introduced by Computer-Use **M10**; see
-/// `specs/Public/Computer-Use/Computer-Use.milestones.org` § M10 and
-/// `specs/Public/Automation-Session-Lifecycle.md`.
+/// `milestones/Computer-Use/Computer-Use.milestones.org` § M10 and
+/// `specs/Automation-Session-Lifecycle.md`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopPlatformBinding {
@@ -109,7 +109,7 @@ pub struct DesktopFingerprint {
 /// `platform_bindings`, and `fingerprint` fields. They are backward
 /// compatible: pre-M10 metadata that omits them parses cleanly and
 /// the fields default to `None` / empty vec.  See
-/// `specs/Public/Computer-Use/Computer-Use.milestones.org` § M10.
+/// `milestones/Computer-Use/Computer-Use.milestones.org` § M10.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSession {

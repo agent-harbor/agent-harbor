@@ -127,7 +127,7 @@ pub struct Cli {
     /// Print the SHA-256 of the running `ah` binary and exit.
     ///
     /// Used by the recipe driver's cache-key composition (SC4, see
-    /// `specs/Public/Project-VM-Recipes.md §"Cache key composition"`
+    /// `specs/Project-VM-Recipes.md §"Cache key composition"`
     /// field 4). When the binary cannot be self-located, prints the
     /// literal `unknown` to stdout.
     #[arg(long = "self-digest", global = true)]
@@ -254,7 +254,7 @@ pub enum Commands {
     ///
     /// Bundles are declared in `[bundles.<name>]` config sections and are the
     /// config-driven successor to ad-hoc `repomix-*` Justfile targets. See
-    /// `ah bundle --help` and `specs/Public/Configuration.md §[bundles.*]`.
+    /// `ah bundle --help` and `specs/Configuration.md §[bundles.*]`.
     Bundle(bundle::BundleArgs),
     /// Ask AI a question (quick answer from chat services or local agents)
     Ask(ask::AskArgs),
@@ -517,13 +517,13 @@ CONFIGURATION:
     ///
     /// Grants (does not run) a privileged command: blocks until a human
     /// approves or denies. On approval, run `sudo <cmd>` normally afterward.
-    /// See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// See `specs/Sandboxing/Sudo-Broker.md`.
     RequestSudo(agent::request_sudo::RequestSudoArgs),
     /// Request runtime access to a network domain via the egress broker.
     ///
     /// Grants (does not perform) egress to a domain: blocks until a human
     /// approves or denies. On approval, retry the connection normally afterward.
-    /// See `specs/Public/Sandboxing/Egress-Broker.md`.
+    /// See `specs/Sandboxing/Egress-Broker.md`.
     ///
     /// Unix-only (the egress broker's transport / peer-cred capture is Unix-only
     /// for now; Windows support is a follow-up milestone).
@@ -538,7 +538,7 @@ CONFIGURATION:
     ///
     /// Groups commands that an agent invokes during its own session. Each
     /// resolves the active session/executor context from the environment.
-    /// See `specs/Public/Session-Leadership-Migration.md`.
+    /// See `specs/Session-Leadership-Migration.md`.
     Command {
         #[command(subcommand)]
         subcommand: agent::command::CommandCommands,

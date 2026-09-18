@@ -4,7 +4,7 @@
 //! On-disk persistence of the platform login session (M2).
 //!
 //! `ah login` obtains a JWT access + refresh token pair from the platform
-//! (`specs/Public/Platform-Login-and-Credential-Sync.md` §"`ah login`" step 1)
+//! (`specs/Platform-Login-and-Credential-Sync.md` §"`ah login`" step 1)
 //! and stores it via `ah-rest-client`'s `AuthMethod::Bearer`. This module owns
 //! the *at-rest* representation of that session so `ah login` / `ah logout` and
 //! later vault-sync code can share a single source of truth.

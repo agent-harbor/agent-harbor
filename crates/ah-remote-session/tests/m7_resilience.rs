@@ -9,7 +9,7 @@
 //! `ah_remote_exec::test_support::LocalSshd` fixture.
 //!
 //! @tag ah-remote-session ssh-remote-sessions m7 loopback layer2
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -139,7 +139,7 @@ async fn drop_control_master(control_path: &std::path::Path, conn: &str) {
 /// ControlMaster construction, scratch creation, deployment, or daemon launch.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m7 lifecycle idle-timeout
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn invalid_managed_idle_timeout_is_rejected_before_remote_side_effects() {
     let mut log =
@@ -204,7 +204,7 @@ async fn invalid_managed_idle_timeout_is_rejected_before_remote_side_effects() {
 /// dead daemon — not a hang and not a misleading `Ok`.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m7 loopback layer2 reconnect
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_session_survives_transient_disconnect() {
     use_short_socket_tmpdir();

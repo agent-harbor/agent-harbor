@@ -226,7 +226,7 @@ pub async fn spawn_and_initialize(
         // launched commands DO need to be rewritten (so they forward to the
         // remote command-exec service over SSH-Remote-Sessions). Strip it here so
         // the agent process starts with passthrough still armed.
-        // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        // @spec specs/SSH-Remote-Sessions.md §4.5
         .env_remove("AH_CMDTRACE_SKIP_REWRITE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -255,7 +255,7 @@ pub async fn spawn_and_initialize(
     // wins even when these vars come from `config.env_vars` (not just the inherited
     // process env). The acp-client (this process) keeps AH_REMOTE_COMMAND_EXEC_SOCKET
     // in its OWN env, so delegated commands still route to the remote.
-    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    // @spec specs/SSH-Remote-Sessions.md §4.5
     //
     // Three agent classes under remote routing:
     //   * SELF-EXEC, single clean tool command (codex): keep the rewrite-route
@@ -273,7 +273,7 @@ pub async fn spawn_and_initialize(
     // The env_remove happens AFTER `.envs(...)` above so it wins even when these
     // vars come from `config.env_vars`. Scoped to remote sessions; local
     // passthrough recording is unchanged.
-    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    // @spec specs/SSH-Remote-Sessions.md §4.5
     let remote_session = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some();
     let keep_routing =
         agent_self_execs_commands(&command.binary) || agent_uses_command_allowlist(&command.binary);
@@ -405,7 +405,7 @@ fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
 ///     [`crate::acp_session::AcpAgentSession::maybe_append_allowlisted_command`])
 ///     so only that command routes remote while cursor's helpers stay local.
 ///
-/// @spec specs/Public/SSH-Remote-Sessions.md §4.5
+/// @spec specs/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
     binary
         .file_name()
@@ -422,7 +422,7 @@ pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
 /// shim's exec/posix_spawn hooks catch via the allowlist — no Claude hook applies
 /// (qwen ignores the `_meta.claudeCode` field anyway). Kept separate from
 /// [`agent_uses_command_allowlist`] so we do not write an irrelevant Claude hook
-/// file for qwen. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+/// file for qwen. @spec specs/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_claude_bash_hook(binary: &std::path::Path) -> bool {
     binary
         .file_name()

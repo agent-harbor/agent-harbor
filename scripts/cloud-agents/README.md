@@ -320,7 +320,7 @@ export class MyAgentAdapter implements ICloudCodingAgent {
 
 - **Interface Definition**: `scripts/cloud-coding-interfaces.ts`
 - **Jules Documentation**: `docs/JULES_CLOUD_ADAPTER.md`
-- **Jules Spec**: `specs/Public/3rd-Party-Agents/Jules-Cloud.md`
+- **Jules Spec**: `specs/3rd-Party-Agents/Jules-Cloud.md`
 
 ## License
 

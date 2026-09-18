@@ -3,7 +3,7 @@
 
 //! Deploy step: upload the matching daemon binary and verify its checksum.
 //!
-//! The deploy step (`specs/Public/SSH-Remote-Sessions.md` §4.3):
+//! The deploy step (`specs/SSH-Remote-Sessions.md` §4.3):
 //!
 //! 1. computes the **local** SHA-256 of the daemon binary;
 //! 2. asks the remote for the SHA-256 of the destination path (if present);
@@ -554,7 +554,7 @@ mod tests {
     use super::*;
 
     /// @tag ah-remote-session ssh-remote-sessions m1 deploy
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn sha256_is_stable_lowercase_hex() {
         let h = sha256_bytes(b"hello");
@@ -568,7 +568,7 @@ mod tests {
     /// fails loudly when neither tool is present — with both URL and dest quoted.
     ///
     /// @tag ah-remote-session ssh-remote-sessions m11 provision download
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn download_command_prefers_curl_then_wget() {
         let cmd = download_command_to_var("http://h/x", "\"$cache\"");
@@ -583,7 +583,7 @@ mod tests {
     /// under the stable XDG cache dir so it survives across sessions.
     ///
     /// @tag ah-remote-session ssh-remote-sessions m11 provision cache
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn cache_path_keys_on_version_and_checksum() {
         let p = cache_remote_path("ah-remote-session-daemon", Some("1.2.3"), "abc123");
@@ -611,7 +611,7 @@ mod tests {
     /// `None` for upload sources.
     ///
     /// @tag ah-remote-session ssh-remote-sessions m11 provision
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn provisioned_sha256_reflects_source() {
         assert_eq!(provisioned_sha256(&ProvisionSource::LocalUpload), None);
@@ -639,7 +639,7 @@ mod tests {
     /// historical SCP-only behavior).
     ///
     /// @tag ah-remote-session ssh-remote-sessions m11 provision
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn default_provision_source_is_auto_no_fallback() {
         assert_eq!(

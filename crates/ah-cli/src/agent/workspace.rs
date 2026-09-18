@@ -764,11 +764,11 @@ impl WorkspacePrepareArgs {
             // regardless of how the CLI's tracing layer is configured. Some
             // command paths suppress warn-level output unless the user opts
             // in via `--log-level warn`, but the spec at
-            // `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md:123-131`
+            // `specs/FS-Snapshots/FS-Snapshots-Overview.md:123-131`
             // promises an unconditional diagnostic when the orchestrator
             // falls back to a non-CoW provider. This is the "CLI user
             // interface output" escape hatch in
-            // `specs/Public/Logging-Guidelines.md` § "Exceptions and Escape
+            // `specs/Logging-Guidelines.md` § "Exceptions and Escape
             // Hatches" — the diagnostic is the primary user-facing report
             // of the fallback, not internal log noise.
             #[allow(clippy::disallowed_methods)]
@@ -2161,7 +2161,7 @@ pub fn ensure_task_branch(
 mod tests {
     //! Unit tests for the `--working-copy`/`--fs-snapshots` resolver and CLI
     //! defaults. See Issue D and
-    //! `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
+    //! `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
     //! and §"Provider Selection (Auto)".
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;

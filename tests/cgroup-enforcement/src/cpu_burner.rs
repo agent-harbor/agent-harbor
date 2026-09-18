@@ -19,7 +19,7 @@ use cgroup_enforcement_tests::{
     CPU_BURNER_CEILING_ENV, CPU_BURNER_HARD_CEILING_MILLIS, SAFETY_CEILING_EXIT_CODE,
     downward_only_ceiling,
 };
-// `eprintln!` is disallowed repo-wide (`specs/Public/Logging-Guidelines.md`),
+// `eprintln!` is disallowed repo-wide (`specs/Logging-Guidelines.md`),
 // and `tracing` is not initialised on the refusal path.
 #[cfg(not(unix))]
 use std::io::Write as _;

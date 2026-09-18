@@ -1,0 +1,965 @@
+#+TITLE: Configurable Sudo Broker Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M7 complete (privileged-daemon backend + interception hardening): `ah-fs-snapshots-daemon` gains `RegisterDecisionToken`/`RunElevated` requests + `ElevatedResult` (appended SSZ-union variants, byte-stable) and a `handle_run_elevated` that mirrors the macOS launcher's three stdio modes + `Signal`/`PtyResize`/`ExitStatus` session-socket relay WITHOUT the privilege-drop (it `setuid`s to the requested identity only when it differs from the daemon's own euid). Open Question 2 is RESOLVED → an in-daemon single-use capability table (`DecisionTokenTable`): the broker mints a 32-byte token, `RegisterDecisionToken`s it bound to (canonical command, identity), and the daemon `validate_and_consume`s it on `RunElevated` (replay-proof; no shared secret). The broker routes through the daemon when reachable + `use_daemon` (else `sudo -n`), both funneling through the shared `pty_exec` (`ah-pty-exec`) helper so the terminal illusion is identical; the daemon backend passes the shim's stdio FDs (mode 1) and a broker-owned session socket for the relayed exit status. The `ah-command-trace-shim` `SudoInterceptConfig` rewrites an `exec*`/`posix_spawn*` of `sudo` at ANY absolute path to the broker client when armed, closing the PATH-shim bypass. A daemon `recvmsg` retry fix makes SCM_RIGHTS FD capture reliable under load. M8 (Windows support) PARTIALLY COMPLETE: the Windows building blocks landed as `cfg(windows)`-gated modules with `cfg(not(windows))` stubs (Linux stays green) — `win_transport` (named-pipe `\\.\pipe\ah-sudo-<session>` server + token-SID peer capture via `GetNamedPipeClientProcessId`→`OpenProcessToken`→`GetTokenInformation(TokenUser)`→`ConvertSidToStringSidW`), `win_shim` (`sudo.cmd`/`runas.cmd` PATH stand-ins forwarding to `ah-sudo-broker client`), `win_helper` (single-UAC `ShellExecuteEx("runas")` per-session elevated helper, `WTSQueryUserToken`+`CreateProcessAsUserW` session-0 break-in, terminate-on-drop disarm; ConPTY relay), and `win_hook` (Detours rewrite of `CreateProcess`/`ShellExecuteEx("runas")` to the broker client). The SECURITY-critical decision logic is CROSS-PLATFORM and host-tested on Linux: `win_peer` (SID parse + well-known-SID predicates + `verify_peer_sid` + `authorize_peer_for_elevation`) and the hook/launch-mode rewrite functions. `test_windows_token_sid_peer_verification` RUNS and PASSES on Linux; the two `cfg(windows)` e2e tests are `pending` (need a Windows runner; compile-checked only). HONEST gaps: a real Windows cross-compile could not run here (Nix `rust-minimal` has no windows-msvc std, no `rustup`), and the existing M1–M7 serve/client/arming/transport modules are still unconditionally POSIX, so a full Windows *binary* needs a follow-up that `cfg(unix)`-gates them and adds a `cfg(windows)` serve path on top of the M8 pieces. DONE (follow-up pass after M7): the M4 TUI auto-raise and M5 WebUI auto-mount end-to-end wiring — the TUI agent-session loop now ticker-polls `PendingRegistry::list_pending` and auto-opens the approval dialog (`maybe_open_pending_sudo`), and the WebUI `useSudoApprovals` host hook polls `listSudoApprovals` into `SudoApprovalVM` and mounts `SudoApprovalCard` under `<Show when={hasPending()}>`. Both surface a pending broker request automatically and dismiss it on resolve; each has a new verification test. RESTRUCTURED: M8 is now narrowed to the verified Windows BUILDING BLOCKS (cross-platform peer/SID/launch/hook decision logic host-tested + the `cfg(windows)` modules authored) and is `completed`; the genuinely-remaining per-OS work is split into explicit milestones — M9 (Windows broker binary: `cfg(unix)`-gate the POSIX core + a `cfg(windows)` serve/client/arming path, build for windows-msvc, run the two `cfg(windows)` e2e tests) and M10 (macOS runtime verification of the shared POSIX broker + daemon `RunElevated` on a macOS host). Both M9 and M10 require an OS-native build/test environment that the Linux dev sandbox lacks (no windows-msvc/mingw toolchain; no macOS host), so they are `planned`, not blocked by missing implementation effort. Next actionable: M9.
+  :last_updated: 2026-06-27
+  :current_milestone: M9
+  :executive_summary: M0 (policy engine), M1 (per-session PATH-shim broker), M2 (approval-bus integration), and M3 (CLI/config/prompt integration) complete and green. M2 adds an `ApprovalDecider` seam (the blocking request→decision contract M4-M6 implement) with a real in-broker `PendingRegistry` (id-keyed pending queue an out-of-process surface lists + resolves) and a programmable `MockDecider` for tests. When the policy engine escalates a non-allowlisted command (dynamic enabled), the broker raises a `SudoApprovalRequest` and BLOCKS the invocation until a `Decision` arrives; Allow/AllowPersist runs it via M1's `run_approved`, Deny refuses with 126, and any decider/transport error fails closed. Persistence: session/user-scoped stores short-circuit the prompt; every allow/deny/escalate is JSONL-audited. M3 surfaces all of this to users: the four launch flags arm a per-session broker on the agent-launch path (ArmedBroker creates the shim, prepends it to PATH, exports AH_SUDO_SOCKET/AH_SUDO_*, injects the privileged-commands prompt preamble, and disarms on session end); a `[sudo]` config section + `AH_SUDO_*` env vars resolve with CLI>env>config precedence; `ah agent request-sudo` GRANTS permission (grant-only request, records a session allow, does not run) so the agent's own `sudo <cmd>` then succeeds; and `ah agent audit --sudo` reads the M2 JSONL sink. Disarmed by default — no behavior change without a flag/config. M4 adds the TUI decider surface: a `SudoApprovalViewModel` + `render_sudo_approval` overlay (mirroring the existing per-session `OutputModal` pattern) shows the request framing, the three actions, and a masked password field when unarmed; the entered password rides out-of-band as the `ApprovalOutcome` credential (never persisted/logged). Keystrokes drive the view model to an outcome; the agent-session loop posts it through an in-process `PendingRegistry::resolve` bridge, unblocking the broker. The broker core is unchanged. M6 (REST, built before M5 since the WebUI consumes it) adds the optional `sudo` field on `SandboxConfig`/`CreateTaskRequest` (folded to `sandbox.sudo`; the launch path exports `AH_SUDO_CONFIG_JSON` to arm the per-session broker) and a process-local `SudoApprovalBridge` (`AppState.sudo_approvals`) mapping a session id to the broker's M2 `PendingRegistry`, surfaced by `GET /api/v1/sessions/{id}/sudo-approvals` (lists pending) + `POST .../{rid}/decision` (resolves via `PendingRegistry::resolve` with a `Decision` + optional out-of-band transient credential). Disarmed by default; the broker core stays unchanged. M5 adds the WebUI decider surface consuming the M6 endpoints: new `@agent-harbor/rest-client` `SudoApproval`/`SudoDecision`/`Resolve*` contract types + `listSudoApprovals`/`resolveSudoApproval` wrappers; a pure `SudoApprovalVM` (pending list, transient per-request password, submission state machine) that maps Approve/Approve-for-session/Deny to `allow`/`allow-persist{session}`/`deny` and carries the typed password as the decision's out-of-band transient `credential` only when unarmed (scrubbed after resolve, never persisted/logged); and a SolidJS `SudoApprovalCard` rendering the spec framing, the secure password field, and the three actions, bound to the VM — the two verification tests drive the real component + VM in jsdom and assert the exact decision POST + dismissal. M7 (privileged-daemon RunElevated backend + interception hardening) and the M4/M5 auto-raise wiring are complete. M8 landed the Windows building blocks (cross-platform peer/SID/launch/hook logic host-tested; `cfg(windows)` modules authored). Remaining per-OS work is tracked as M9 (Windows broker binary + runtime e2e — needs a Windows build/test env) and M10 (macOS runtime verification — needs a macOS host).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give agents scoped, auditable, on-the-fly access to privileged commands via a policy-checked broker that reuses Agent Harbor's existing dynamic-access approval plumbing and privileged-execution daemon, across Linux, macOS, and Windows.
+  :related_specs: [[file:../../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]], [[file:../../specs/Sandboxing/Privileged-Daemon.md][Privileged-Daemon.md]], [[file:../../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../../specs/Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]], [[file:../../specs/Configuration.md][Configuration.md]], [[file:../../specs/Prompt-Engineering.md][Prompt-Engineering.md]]
+  :END:
+
+  This initiative implements the design in [[file:../../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]].
+  Two launch flags (`--allowed-sudo-commands`, `--allow-dynamic-sudo`) arm a
+  per-session broker that intercepts every privileged invocation, checks it
+  against policy, and escalates non-allowlisted commands to a human approval
+  request that reuses the same UX as dynamic filesystem-access requests.
+  Approved commands run from a privileged context while preserving the illusion
+  that the user interacts with the process normally in the agent's terminal.
+
+* Milestones
+
+** M0: Policy Engine Foundation
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Scaffold `crates/ah-sudo-broker` crate (lib) in the workspace.
+    - [x] `SudoInvocation`, `ElevationKind`, `RunAsIdentity`, `PeerIdentity` types.
+    - [x] `SudoDecision` mapped onto shared `Decision`/`PolicyScope` vocabulary.
+    - [x] Front-end flag parser (strip `sudo`/`runas` flags; reject dangerous ones).
+    - [x] Program canonicalization (PATH lookup + symlink resolve in the broker).
+    - [x] Allowlist matcher (globset over canonical command; metacharacter guard).
+    - [x] Deny-by-default semantics; structured deny reasons.
+
+*** Verification
+    - test_name: test_allowlist_matches_simple_command
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `apt-get update` matches pattern `apt-get *` and is allowed
+      status: passing
+    - test_name: test_allowlist_denies_unlisted_command
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `rm -rf /` with allowlist `apt-get *` yields deny-by-default
+      status: passing
+    - test_name: test_shell_wrapper_injection_denied
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `sudo sh -c 'apt-get update; rm -rf /'` is denied despite apt-get in pattern
+      status: passing
+    - test_name: test_absolute_path_canonicalizes_to_program
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: A bare program name and its PATH-resolved absolute path canonicalize to the same program
+      status: passing
+    - test_name: test_bare_name_pattern_matches_canonicalized_program
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: Bare-name pattern `echo *` matches the canonicalized absolute program path via the basename form
+      status: passing
+    - test_name: test_absolute_path_pattern_matches_when_written_absolute
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: An absolute-path allowlist pattern matches the canonical (absolute) command form
+      status: passing
+    - test_name: test_bare_name_pattern_does_not_match_other_program
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `echo *` does not allow a different program (`cat`); dual match does not over-broaden
+      status: passing
+    - test_name: test_frontend_flag_parser_strips_run_as
+      file: crates/ah-sudo-broker/src/policy.rs
+      description: `sudo -u postgres psql` parses program=psql, run_as=postgres
+      status: passing
+
+*** Implementation Details
+    The policy engine is transport-agnostic: it operates on a normalized
+    `SudoInvocation` and returns a `PolicyOutcome` (Allow / Escalate / Deny)
+    with a structured `OutcomeReason`. Front-end flags are parsed by the broker
+    (`parse.rs`) rather than trusted from argv shape; env-preserving and
+    login-shell flags (`-E`, `-i`, `-s`, …) are rejected. The target program is
+    canonicalized via a broker-side `PATH` lookup + symlink resolution so an
+    allowlist entry written as a bare name also matches absolute-path
+    invocations. Allowlist matching uses `globset` over the shell-quoted
+    canonical command and is deny-by-default. A shell-injection guard refuses
+    `sh -c`/`cmd /c` wrappers and chaining metacharacters unless an allowlist
+    pattern literally contains them. `Decision`/`PolicyScope` mirror the
+    `ah-sandbox-supervisor-proto` vocabulary so the same approval UI renders
+    sudo decisions.
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/lib.rs - Core types and PolicyOutcome/OutcomeReason
+    - crates/ah-sudo-broker/src/parse.rs - Front-end (sudo/runas) flag parser
+    - crates/ah-sudo-broker/src/policy.rs - PolicyEngine: canonicalization, allowlist, injection guard
+    - crates/ah-sudo-broker/Cargo.toml - Crate manifest
+
+*** Outstanding Tasks
+    - [x] Decide AllowPersist{User} storage (open question 1) — RESOLVED in M2:
+      a dedicated, command-keyed `~/.config/agent-harbor/sudo-allowlist.json`
+      (honoring `$XDG_CONFIG_HOME`), NOT the sandbox `PolicyStore`. Rationale:
+      the sandbox `PolicyStore` lives in `ah-sandbox-windows`, is keyed by
+      filesystem *path patterns* with directory-prefix matching, and carries a
+      four-layer scope map; sudo approvals are keyed by exact *canonical command
+      strings* and only persist at User scope here. A dedicated file keeps the
+      same simple `{command: Decision}` JSON shape without coupling to a Windows
+      sandbox crate or shoehorning commands into a path map. See
+      `crates/ah-sudo-broker/src/store.rs`.
+
+** M1: Per-Session PATH-Shim Broker (POSIX)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Broker server over Unix domain socket with `SCM_RIGHTS` stdio FD passing (Rust port of the dotfiles prototype).
+    - [x] `SO_PEERCRED`/`getpeereid` peer verification on every request.
+    - [x] Private shim dir creation; `sudo` stand-in written and prepended to agent `PATH`.
+    - [x] Broker client path used by the shim (forward argv + cwd + FDs).
+    - [x] Arming via session `sudo -v` + 60s keepalive (`sudo -n -v`) + `sudo -k` on disarm.
+    - [x] Allowlist fast-path: allowlisted commands run with no prompt.
+    - [x] Terminal illusion via inherited FDs (M1 scope; client-owned PTY + shared `ah-pty-exec` helper deferred to M7).
+    - [x] Runtime dir + socket permissions (0700 dir, 0600 socket).
+
+*** Verification
+    - test_name: e2e_shim_runs_allowlisted_sudo
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: Agent invoking allowlisted `sudo` runs it through the broker and gets correct output/exit code
+      status: passing
+    - test_name: e2e_shim_denies_unlisted_without_dynamic
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: Non-allowlisted command exits 126 with policy message when dynamic is off
+      status: passing
+    - test_name: test_broker_rejects_unverified_peer
+      file: crates/ah-sudo-broker/src/server.rs
+      description: A request from a peer whose creds cannot be verified is denied
+      status: passing
+    - test_name: test_arming_keepalive_refreshes_timestamp
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: Keepalive task keeps the sudo timestamp valid across the session
+      status: passing
+
+*** Implementation Details
+    The crate is now lib + a binary `ah-sudo-broker` with `serve` and `client`
+    subcommands, a faithful Rust port of `~/dotfiles/bin/ai-sudo-broker`. The
+    `serve` path binds a Unix domain socket (0600) inside a private runtime dir
+    (0700) under `XDG_RUNTIME_DIR`/`TMPDIR`/`/tmp`, validates the session
+    credential with `sudo -v`, starts a keepalive task that runs `sudo -n -v`
+    every `keepalive_secs` (default 60), and runs `sudo -k` on drop (disarm).
+    Each shim connection is served on its own thread: the broker captures the
+    peer's verified credentials (`SO_PEERCRED` on Linux, `getpeereid(2)` on
+    macOS) *before* any read, receives a one-line JSON request (argv + cwd) plus
+    the client's stdin/stdout/stderr FDs via `SCM_RIGHTS`, runs the M0
+    `PolicyEngine`, and on Allow execs `sudo -n -- <program> <args>` with the
+    passed FDs wired to the child's stdio (the terminal illusion for M1 — full
+    PTY/signal relay is M7). An unverified peer, a rejected front-end flag, a
+    shell-injection guard hit, or a non-allowlisted command with dynamic
+    disabled all deny with exit `126` and the policy message; dynamic escalation
+    is deferred to M2. The `client` subcommand connects to `AH_SUDO_SOCKET`,
+    forwards argv+cwd, passes FDs 0/1/2, and propagates the broker's exit
+    status. The shim module writes the `sudo` stand-in (`exec ah-sudo-broker
+    client "$@"`) and exposes the `PATH` prefix + env vars (`AH_SUDO_SOCKET`,
+    `AH_SUDO_SESSION_ACTIVE`). The real `sudo` is injectable via
+    `AH_SUDO_REAL_SUDO` (mirroring the prototype's `AI_REAL_SUDO`), letting the
+    e2e tests drive the full shim → socket → policy → fake-sudo → command
+    round-trip — with real FD passing and real exit codes — under no privilege.
+    FD-passing reuses the `ah-fs-snapshots-daemon` `sendmsg`/`recvmsg` +
+    `ControlMessage::ScmRights` technique. Crate-level `forbid(unsafe_code)` was
+    relaxed to `deny(unsafe_code)` with narrowly-scoped `#[allow(unsafe_code)]`
+    blocks (each with a SAFETY comment) only for the FFI calls FD/socket work
+    requires (`getpeereid`, `dup`, `close`, `getrandom`, signal handler).
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/transport.rs - Unix-socket wire protocol, SCM_RIGHTS FD send/recv, SO_PEERCRED/getpeereid peer capture
+    - crates/ah-sudo-broker/src/server.rs - Broker accept loop, per-connection policy evaluation + execution, disarm-on-drop (inline test_broker_rejects_unverified_peer)
+    - crates/ah-sudo-broker/src/arming.rs - sudo -v / sudo -n -v keepalive / sudo -k, run_approved under `sudo -n`, real_sudo resolution (AH_SUDO_REAL_SUDO)
+    - crates/ah-sudo-broker/src/shim.rs - Private 0700 runtime dir, 0600 socket path, `sudo` stand-in script, PATH prefix + env vars
+    - crates/ah-sudo-broker/src/client.rs - Shim client: connect to AH_SUDO_SOCKET, forward argv+cwd+FDs, return exit status
+    - crates/ah-sudo-broker/src/bin/ah-sudo-broker.rs - `serve`/`client` CLI binary
+    - crates/ah-sudo-broker/tests/e2e.rs - End-to-end shim round-trip + keepalive tests with an injected fake sudo
+
+** M2: Approval-Bus Integration (Dynamic Requests)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] `SudoApprovalRequest` payload + `Decision` response wired onto the dynamic-access bus.
+    - [x] Broker blocks non-allowlisted commands and raises an approval request when dynamic is enabled.
+    - [x] Decision application: Allow / AllowPersist{Session|User} / Deny / DenyPersist{Session}.
+    - [x] Session + user scoped persistence of approvals.
+    - [x] Audit-log entries for allow/deny/escalate via `ah agent audit`.
+    - [x] Fail-closed on any bus/transport error.
+
+*** Verification
+    - test_name: e2e_dynamic_request_blocks_until_decision
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: A dynamic request blocks the caller until an approve/deny decision arrives (a gated MockDecider proves the command runs only after Allow)
+      status: passing
+    - test_name: test_allow_persist_session_skips_second_prompt
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: AllowPersist{Session} auto-approves an identical later invocation; the decider is consulted exactly once
+      status: passing
+    - test_name: test_audit_records_decision_and_identity
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: Each decision is recorded with verified requester identity and canonical command (allow + escalate + deny entries asserted)
+      status: passing
+
+*** Implementation Details
+    M2 introduces the approval seam M4-M6 plug a real cross-process surface
+    into without touching the broker core: the broker only ever holds an
+    `&dyn ApprovalDecider`. `ApprovalDecider::decide(&SudoApprovalRequest)`
+    BLOCKS and returns an `ApprovalOutcome` (a `Decision` plus optional
+    transient credential carried out-of-band so it is never persisted/audited).
+    Two implementations ship: `PendingRegistry` — a real in-broker
+    id-keyed pending-request queue (`Condvar` + map) an out-of-process decider
+    lists via `list_pending()` and resolves via `resolve(id, outcome)`, with an
+    optional fail-closed timeout — and `MockDecider`, a programmable test
+    decider that returns a preconfigured outcome, records every request, and can
+    gate its response on an external latch to prove ordering. The broker server
+    now carries a shared `BrokerContext` (engine + decider + session/user stores
+    + audit log + monotonic request-id source + session id). When the policy
+    engine returns `Escalate`, the broker first consults the session store then
+    the user store (a persisted decision short-circuits the prompt), else raises
+    a `SudoApprovalRequest`, audits the escalation, and blocks on the decider;
+    any `Err` from the decider (closed channel, transport error, timeout) denies
+    with 126. Applied decisions persist by scope: `AllowPersist{Session}` /
+    `DenyPersist{Session}` into an in-memory command-keyed `SessionStore`, and
+    `AllowPersist{User}` into a JSON `UserStore` at
+    `~/.config/agent-harbor/sudo-allowlist.json` (open question 1 resolved — a
+    dedicated command-keyed file, written atomically via temp+rename). Allow
+    runs the command through M1's `run_approved`; Deny refuses without running.
+    Every allow/deny/escalate is appended as one JSON line to
+    `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/sudo-audit/<session>.jsonl`
+    recording the verified requester identity, front-end, canonical command,
+    decision, persisted scope, reason, timestamp, and (for runs) actual exit
+    status — the well-defined sink M3 wires `ah agent audit --sudo` to. The
+    M1-compatible `Broker::bind` auto-wires a `PendingRegistry` decider + default
+    user store when dynamic is enabled; `Broker::bind_with(config, ctx)` accepts
+    a fully-built context (custom decider/stores/audit) for tests and for M4-M6.
+    `BrokerRequest` gained an optional `reason` field (defaulted, wire-compatible
+    with the M1 PATH shim) that M3's `request-sudo --reason` will populate and
+    that surfaces in the `SudoApprovalRequest`. All M2 code keeps
+    `deny(unsafe_code)` — no new `unsafe` was needed.
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/approval.rs - SudoApprovalRequest, ApprovalDecider trait, ApprovalOutcome, PendingRegistry (out-of-process seam), MockDecider + Gate (tests), RequestIdSource
+    - crates/ah-sudo-broker/src/store.rs - SessionStore (in-memory) + UserStore (JSON at ~/.config/agent-harbor/sudo-allowlist.json), open-question-1 rationale
+    - crates/ah-sudo-broker/src/audit.rs - AuditEntry/AuditDecision + AuditLog JSONL sink (default per-session state-dir path), read_all for the M3 CLI
+    - crates/ah-sudo-broker/src/server.rs - BrokerContext + escalate()/apply_decision()/run_and_audit(): blocking escalation, persistence application, fail-closed denials, audit emission (inline escalate/persist/fail-closed unit tests)
+    - crates/ah-sudo-broker/src/transport.rs - BrokerRequest.reason field added (optional, wire-compatible)
+    - crates/ah-sudo-broker/tests/e2e.rs - M2 e2e: blocks-until-decision (gated decider), allow-persist-session-skips-second-prompt, audit-records-decision-and-identity
+
+** M3: CLI, Config, and Prompt Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] `--allowed-sudo-commands`, `--allow-dynamic-sudo`, `--sudo-run-as`, `--no-sudo-daemon` on `AgentStartArgs`.
+    - [x] Same flags on `CommonAgentFlags` (direct launchers: `ah claude`, `ah codex`, …).
+    - [x] `AgentCommands::RequestSudo` subcommand (`ah agent request-sudo --command --reason`).
+    - [x] `[sudo]` config section + env mapping + JSON schema + configuration-keys-inventory entry.
+    - [x] Prompt preamble injection when armed (with allowlist summary).
+    - [x] `ah agent audit --sudo` filter.
+
+*** Verification
+    - test_name: test_flags_arm_broker_and_set_env
+      file: crates/ah-cli/tests/sudo_broker_arming.rs
+      description: Either sudo flag arms the broker and exports AH_SUDO_SOCKET (and the PATH shim) to the agent
+      status: passing
+    - test_name: e2e_request_sudo_grants_then_runs
+      file: crates/ah-sudo-broker/tests/e2e.rs
+      description: request-sudo approval grants permission (does not run); a subsequent `sudo <cmd>` via the shim then succeeds
+      status: passing
+    - test_name: test_config_precedence_for_sudo_keys
+      file: crates/ah-cli/src/agent/sudo.rs
+      description: CLI flag overrides env which overrides config file for sudo keys
+      status: passing
+    - test_name: test_prompt_preamble_emitted_when_armed
+      file: crates/ah-cli/src/agent/sudo.rs
+      description: The privileged-commands preamble is injected only when the broker is armed
+      status: passing
+
+*** Implementation Details
+    M3 wires the M0–M2 broker into the CLI, config, and prompt layers. The four
+    launch flags (`--allowed-sudo-commands`, `--allow-dynamic-sudo`,
+    `--sudo-run-as`, `--no-sudo-daemon`) are added to both `AgentStartArgs` and
+    `CommonAgentFlags` (so they work for `ah agent start` and the direct
+    launchers), with `CommonAgentFlags::into_agent_start_args` propagating them.
+    A new `[sudo]` config section is modeled by `ah_config_types::sudo::SudoConfig`
+    (kebab-case keys `allow-dynamic` / `allowed-commands` / `run-as` /
+    `use-daemon` / `keepalive-secs`, all `Option`, with a `merge` for layered
+    precedence and `effective_*`/`is_armed` accessors); the runtime
+    `SchemaRoot` in `config-core/src/schema.rs` gained a `sudo` field, the
+    user-facing `specs/Schemas/config.schema.json` and
+    `configuration-keys-inventory.md` were updated, and the section was added to
+    the ah-cli root `Config`. (`config-core/build.rs` carries its own divergent
+    inline `SchemaRoot` that omits several sections, so the build.rs-generated
+    `specs/config.schema.expected.json` was NOT regenerated with `sudo`.)
+    `SudoSettings::resolve` applies the standard
+    precedence CLI > env (`AH_SUDO_*`) > config-file by merging the config-file
+    layer, an env overlay, then the CLI flags. Either flag/config arms the
+    broker; the default stays disarmed (no env/PATH/prompt change).
+
+    Arming lives in `crate::agent::sudo::ArmedBroker`: when armed it resolves the
+    `ah-sudo-broker` binary (honoring `AH_SUDO_BROKER_BIN`), creates the M1
+    `Shim` (private 0700 dir + `sudo` stand-in), binds + serves a per-session
+    `Broker` on a background thread, and exposes the shim PATH prefix, the
+    `AH_SUDO_SOCKET`/`AH_SUDO_SESSION_ACTIVE`/`AH_SUDO_*` env vars, and the
+    "Privileged commands" prompt preamble. `AgentStartArgs::arm_sudo_broker`
+    applies these to the `AgentLaunchConfig` (PATH prepend, env injection, prompt
+    preamble prepend) and returns a guard kept alive for the session; dropping it
+    disarms the broker and removes the shim dir. The dispatcher passes the
+    resolved `[sudo]` config to the launch path via `AH_SUDO_CONFIG_JSON`.
+
+    `ah agent request-sudo --command --reason [--cwd] [--json]` is a new
+    `AgentCommands::RequestSudo` subcommand. It calls
+    `ah_sudo_broker::request_sudo`, which sends a *grant-only* `BrokerRequest`
+    (new `grant_only` wire field, defaulted for back-compat) carrying the reason
+    over `AH_SUDO_SOCKET`, BLOCKS on the broker's approval decider, and on an
+    Allow records a session-scoped grant (so the agent's follow-up `sudo <cmd>`
+    via the shim runs without re-prompting) WITHOUT running the command — exactly
+    the spec's "request grants permission" model. It exits 0 on grant (printing
+    the granted scope) / non-zero on denial (printing the reason); `--json`
+    emits a structured result. `ah agent audit list --sudo` reads the M2 JSONL
+    audit sink (`AuditLog::read_all`, via `default_audit_path`) for the session
+    (or all sessions) and prints allow/deny/escalate decisions, honoring
+    `--session`, `--denied-only`, `--limit`, and `--format`; existing FS-access
+    audit behavior is untouched.
+
+*** Key Source Files
+    - crates/ah-config-types/src/sudo.rs - SudoConfig (`[sudo]` section: kebab keys, merge, effective_*/is_armed)
+    - crates/config-core/src/schema.rs - SchemaRoot gains the `sudo` section (JSON schema validation)
+    - crates/ah-cli/src/config.rs - Root Config gains `sudo: Option<SudoConfig>` + `Config::sudo()`
+    - crates/ah-cli/src/agent/sudo.rs - SudoFlags/SudoSettings (precedence resolve), prompt preamble, ArmedBroker (broker+shim lifecycle); test_config_precedence_for_sudo_keys + test_prompt_preamble_emitted_when_armed
+    - crates/ah-cli/src/agent/start.rs - `--allowed-sudo-commands`/`--allow-dynamic-sudo`/`--sudo-run-as`/`--no-sudo-daemon` flags on AgentStartArgs; resolve_sudo_settings/arm_sudo_broker wire arming into the launch path
+    - crates/ah-cli/src/common_agent_flags.rs - same flags on CommonAgentFlags + propagation to AgentStartArgs
+    - crates/ah-cli/src/agent/request_sudo.rs - `ah agent request-sudo` subcommand (RequestSudoArgs)
+    - crates/ah-cli/src/agent/audit.rs - `--sudo` filter on `audit list` reading the M2 JSONL sink
+    - crates/ah-cli/src/lib.rs - AgentCommands::RequestSudo variant; crates/ah-cli/src/main.rs - dispatch (exit-code propagation) + AH_SUDO_CONFIG_JSON
+    - crates/ah-sudo-broker/src/transport.rs - BrokerRequest.grant_only field (grant-vs-run)
+    - crates/ah-sudo-broker/src/client.rs - request_sudo + GrantResult (grant-only client path)
+    - crates/ah-sudo-broker/src/server.rs - grant_only handling: grant_response, session-grant recording on approval without running
+    - crates/ah-cli/tests/sudo_broker_arming.rs - test_flags_arm_broker_and_set_env (real arming → env + PATH shim)
+    - crates/ah-sudo-broker/tests/e2e.rs - e2e_request_sudo_grants_then_runs (+ denied variant)
+
+** M4: TUI Approval Dialog
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] Render `SudoApprovalRequest` in the existing TUI approval modal.
+    - [x] Actions: Approve / Approve for session / Deny.
+    - [x] Password field shown when `armed == false`; entry arms the broker.
+    - [x] Decision sent back over the approval channel; modal dismisses.
+
+*** Verification
+    - test_name: test_tui_renders_sudo_request_with_reason
+      file: crates/ah-tui/src/view/sudo_approval_view.rs
+      description: TUI modal shows command, run-as identity, and reason text
+      status: passing
+    - test_name: test_tui_password_entry_arms_then_approves
+      file: crates/ah-tui/src/view/sudo_approval_view.rs
+      description: Entering a password in the unarmed dialog arms the broker and approves
+      status: passing
+    - test_name: auto_raises_dialog_for_pending_sudo_request
+      file: crates/ah-tui/src/agent_session_loop.rs
+      description: A request registered on the PendingRegistry (driving the real blocking decider) is detected by the loop poll and the approval dialog is auto-opened with the matching request; resolving via the same seam unblocks the decider
+      status: passing
+    - test_name: surfaces_multiple_pending_requests_one_at_a_time
+      file: crates/ah-tui/src/agent_session_loop.rs
+      description: With two pending requests the poll raises the oldest, is a no-op while it is shown, and raises the next after the first is resolved and dismissed
+      status: passing
+
+*** Implementation Details
+    M4 surfaces the M2 approval seam in the terminal UI, mirroring the existing
+    per-session `OutputModal` overlay pattern rather than inventing a parallel
+    modal stack. (Investigation found the TUI had no pre-existing dynamic
+    FS-access / ACP `requestPermission` *interactive* modal to reuse — the ACP
+    permission method is only observed, never rendered as a decider surface —
+    so the sudo dialog follows the closest established idiom: an optional view
+    model held on `AgentSessionViewModel` and rendered as a centered overlay.)
+
+    A new `SudoApprovalViewModel` (`view_model/sudo_approval_model.rs`) wraps a
+    `SudoApprovalRequest` and is the TUI's *decider surface*. It exposes a
+    `summary_line()` rendering the spec framing — "The agent requested to run
+    `<cmd>` as <run_as> in order to: '<reason>'" — and a self-contained
+    `handle_key(KeyEvent) -> Option<ApprovalOutcome>` that drives focus across
+    the password field (only present when `request.armed == false`) and the
+    three action buttons. Tab/Shift-Tab and Up/Down cycle focus, Left/Right move
+    between buttons, Enter activates the focused button (Enter on the password
+    field advances to Approve rather than submitting, so a stray Enter while
+    typing never auto-approves), and Esc is fail-safe (always denies). Actions
+    map to decisions: Approve→`Decision::Allow`, Approve for session→
+    `Decision::AllowPersist{ scope: Session }`, Deny→`Decision::Deny`. When the
+    broker is unarmed and an approve action is chosen, the entered password is
+    moved into `ApprovalOutcome.credential` (the transient, out-of-band slot M2
+    defined) — it is rendered masked (asterisks), never echoed, and never
+    placed in the `Decision` itself so it is never persisted or audited.
+
+    Rendering lives in `view/sudo_approval_view.rs::render_sudo_approval`, a
+    pure `Frame`-based function (so it renders headlessly under
+    `ratatui::backend::TestBackend`): a warning-bordered centered modal with the
+    wrapped request summary, the optional masked password field, and the
+    `[ Approve ] [ Approve for session ] [ Deny ]` button row. It is invoked as
+    the highest-priority overlay at the end of `render_agent_session`.
+
+    How a decision reaches the broker (the in-process bridge): the broker is
+    armed in the same process as the TUI by M3's `ArmedBroker`, which uses the
+    M2 `PendingRegistry` decider. When the broker escalates a command it calls
+    `PendingRegistry::decide`, which registers the request as pending and BLOCKS
+    on a condvar. The agent-session loop owns an optional
+    `sudo_registry: Option<PendingRegistry>` (new field on `AgentActivityParams`
+    / `run_agent_activity_loop_sync`, `None` when disarmed). The loop AUTO-RAISES
+    the dialog: when a registry is present a lightweight ticker thread feeds a
+    periodic wakeup into the blocking `chan::select_biased!`, and on each tick the
+    loop polls `PendingRegistry::list_pending` and, when a request is pending and
+    no dialog is currently shown, calls `AgentSessionViewModel::open_sudo_approval`
+    for the oldest pending request (`maybe_open_pending_sudo`). Only one dialog is
+    shown at a time; multiple pending requests are surfaced one after another (a
+    shown dialog short-circuits the poll until it is resolved and dismissed). The
+    ticker only runs when a broker is armed, so the disarmed default adds no work.
+    Keystrokes route into `handle_sudo_approval_key`, which on a final decision
+    dismisses the dialog and emits `AgentSessionMsg::SudoDecision { id, outcome }`.
+    The loop then calls `registry.resolve(id, outcome)` — exactly the M2
+    `list_pending`/`resolve` seam — unblocking the parked `decide` and returning
+    the `ApprovalOutcome` to the broker, which applies the decision (run /
+    persist / deny) and, when unarmed, arms the fallback backend with the
+    carried credential. The broker core is unchanged; only the TUI crate gained
+    an `ah-sudo-broker` dependency and the loop a thin `resolve` call.
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/sudo_approval_model.rs - SudoApprovalViewModel: request framing, focus/keyboard handling, decision+credential synthesis (inline view-model unit tests)
+    - crates/ah-tui/src/view/sudo_approval_view.rs - render_sudo_approval (TestBackend-renderable overlay) + the two M4 verification tests
+    - crates/ah-tui/src/view_model/agent_session_model.rs - sudo_approval field + open_sudo_approval/handle_sudo_approval_key, AgentSessionMsg::SudoDecision, key routing priority
+    - crates/ah-tui/src/view/agent_session_view.rs - sudo approval overlay rendered at end of render_agent_session
+    - crates/ah-tui/src/agent_session_loop.rs - sudo_registry bridge: ticker-driven poll of PendingRegistry::list_pending auto-raises the dialog (maybe_open_pending_sudo) + posts SudoDecision back via PendingRegistry::resolve; auto_raises_dialog_for_pending_sudo_request + surfaces_multiple_pending_requests_one_at_a_time tests
+    - crates/ah-tui/Cargo.toml - adds the ah-sudo-broker workspace dependency
+
+*** Outstanding Tasks
+    - [x] Wire the request-surfacing half end-to-end: the agent-session event
+      loop now polls `PendingRegistry::list_pending` to AUTO-RAISE the dialog when
+      the broker escalates a request. A ticker thread (only spawned when a broker
+      is armed) feeds a periodic wakeup into the blocking `chan::select_biased!`;
+      each tick runs `maybe_open_pending_sudo`, which opens the dialog for the
+      oldest pending request when none is shown (one dialog at a time, surfaced
+      sequentially). Verified by `auto_raises_dialog_for_pending_sudo_request`
+      and `surfaces_multiple_pending_requests_one_at_a_time`
+      (`crates/ah-tui/src/agent_session_loop.rs`). The decision-return half
+      (`resolve`) and the dialog render/actions/password remain as in M4.
+
+** M5: WebUI Approval Dialog
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] Approval viewmodel + component for sudo requests in the WebUI inbox.
+    - [x] Surfacing via the pending-request stream (SSE/long-poll).
+    - [x] Secure password field for arming; transient, never persisted.
+    - [x] Decision POST resolves the request.
+
+*** Verification
+    - test_name: e2e_webui_approve_sudo_request: approving posts an Allow decision (with the typed password as transient credential) and dismisses the request
+      file: webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx
+      description: Approving a sudo request in the WebUI unblocks the agent
+      status: passing
+    - test_name: e2e_webui_deny_sudo_request: denying posts a Deny decision (no credential) and dismisses the request
+      file: webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx
+      description: Denying in the WebUI returns a denial to the agent
+      status: passing
+    - test_name: e2e_webui_auto_mount_sudo_card: auto-mounts the card when a request is pending and removes it after resolve
+      file: webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx
+      description: The host (useSudoApprovals + SudoApprovalCard) auto-mounts the card when the pending-approval fetch returns a request, and removes it after the request is resolved
+      status: passing
+
+*** Implementation Details
+    M5 surfaces the M6 REST sudo-approval endpoints in the WebUI, mirroring the
+    M4 TUI decider surface and the established WebUI MVVM pattern rather than
+    inventing a parallel one. (Investigation found the WebUI's existing
+    interactive request surface is the human-feedback flow — `FeedbackPanelVM`
+    / `FeedbackInbox` / `FeedbackRequestCard` — whose ViewModels are pure,
+    framework-free classes the View binds to via a hook that syncs from the VM,
+    e.g. `useManagerFollowup`. The sudo dialog follows that exact idiom.)
+
+    REST client surface (`@agent-harbor/rest-client`, = `js-libs/rest-client`):
+    new contract types mirror `ah-rest-api-contract::sudo` — `SudoPolicyScope`,
+    `SudoDecision` (an `action`-tagged union: `{action:'allow'}` /
+    `{action:'allow-persist',scope}` / `{action:'deny'}` /
+    `{action:'deny-persist',scope}`), `SudoRequester`, `SudoApproval`,
+    `SudoApprovalListResponse`, `ResolveSudoApprovalRequest` (decision + OPTIONAL
+    transient `credential`), `ResolveSudoApprovalResponse` — plus two `ApiClient`
+    methods: `listSudoApprovals(sessionId)` → `GET /sessions/{id}/sudo-approvals`
+    and `resolveSudoApproval(sessionId, requestId, body)` →
+    `POST /sessions/{id}/sudo-approvals/{rid}/decision`. The shared
+    Effect-wrapped `ApiClient` service (`webui/shared/src/services/api-client.ts`)
+    gains the matching `listSudoApprovals` / `resolveSudoApproval` operations.
+
+    ViewModel (`webui/shared/src/viewmodel/sudo-approval-vm.ts`):
+    `SudoApprovalVM` is a pure, framework-free decider surface. It holds the
+    pending `SudoApproval[]` for a session (seeded from the M6 list endpoint and
+    refreshable via an injected `fetchApprovals` — the long-poll/SSE seam), a
+    transient per-request password map, and a per-request submission-state
+    machine (`idle`/`submitting`/`resolved`/`error`). Pure helpers
+    (`decisionForAction`, `actionIsApproval`, `buildResolveRequest`) map the
+    three UI actions to broker decisions — Approve→`allow`, Approve for
+    session→`allow-persist{session}`, Deny→`deny`. The password rides as the
+    decision's transient `credential` ONLY when the request is unarmed AND the
+    action is an approval AND a non-empty password was typed; it is never placed
+    in the `SudoDecision`, never logged, and is scrubbed from the VM after the
+    resolve call. `submit()` posts through the injected resolver
+    (`apiClient.resolveSudoApproval` in production), dismisses the request on
+    success, and preserves the password + surfaces an error on failure.
+
+    Component (`webui/shared/src/components/task-details/cards/SudoApprovalCard.tsx`):
+    a thin SolidJS View bound to the VM (re-reading VM getters on a render tick,
+    the established VM-binding idiom). It renders the spec framing — "The agent
+    requested to run `<cmd>` as <run_as> in order to: '<reason>'" — a secure
+    `type="password"` field shown only when `armed === false`, and the
+    `[ Approve ] [ Approve for session ] [ Deny ]` action row; Approve is
+    disabled on an unarmed request until a password is typed. The app re-exports
+    both via subpath shims (`webui/app/src/viewmodel/sudo-approval-vm.ts`,
+    `webui/app/src/components/task-details/cards/SudoApprovalCard.tsx`), matching
+    the `FeedbackRequestCard` convention.
+
+    Auto-mount host hook (`webui/app/src/hooks/useSudoApprovals.ts`):
+    `useSudoApprovals` is the live-card host that AUTO-MOUNTS the dialog,
+    mirroring `useManagerFollowup` (the established WebUI polling idiom — a pure
+    VM bound to reactive signals). It polls `apiClient.listSudoApprovals(sessionId)`
+    on a fixed cadence (2s by default; `pollMs:0` disables it for tests) for the
+    focused session, feeds the results into `SudoApprovalVM` through the
+    `fetchApprovals`/`refresh` seam, and exposes a reactive `hasPending` accessor.
+    The task-details route (`webui/app/src/routes/(app)/tasks/[id].tsx`) mounts
+    `<SudoApprovalCard vm={sudoApprovals.vm} />` inside a `<Show
+    when={sudoApprovals.hasPending()}>` above the InstructionsCard, so the card
+    appears whenever a privileged-command request is live and is removed once the
+    VM dismisses the request after a resolve. The hook's fetch and resolve seams
+    target the LIVE focused session (`opts.sessionId()` read at call time, like
+    `useManagerFollowup`'s submitter), and a focus change clears the previous
+    session's pending list so a stale card never lingers. A single VM is kept
+    across polls so transient per-request password/submission state survives.
+
+    Tests: the two M5 verification tests render the REAL component driving the
+    REAL VM in jsdom (`@solidjs/testing-library`) and assert the exact decision
+    POST (recorded through a resolver spy standing in for
+    `apiClient.resolveSudoApproval`) plus dismissal — approve posts
+    `{decision:{action:'allow'},credential:'hunter2'}`, deny posts
+    `{decision:{action:'deny'}}` with no credential. A shared VM unit suite and a
+    rest-client wrapper suite cover the pure logic and wire encoding.
+
+*** Key Source Files
+    - js-libs/rest-client/src/types.ts - SudoPolicyScope/SudoDecision/SudoRequester/SudoApproval/SudoApprovalListResponse/ResolveSudoApprovalRequest/ResolveSudoApprovalResponse contract types
+    - js-libs/rest-client/src/client.ts - ApiClient.listSudoApprovals + resolveSudoApproval (GET list / POST decision)
+    - js-libs/rest-client/src/index.ts - sudo type re-exports
+    - js-libs/rest-client/tests/sudo-approvals.test.ts - REST wrapper encoding tests (list + allow-with-credential + deny-without-credential)
+    - webui/shared/src/services/api-client.ts - Effect-wrapped listSudoApprovals/resolveSudoApproval service operations
+    - webui/shared/src/viewmodel/sudo-approval-vm.ts - SudoApprovalVM (pending list, transient password, decision synthesis, credential scrubbing) + pure helpers
+    - webui/shared/src/viewmodel/sudo-approval-vm.test.ts - VM unit tests (gating, resolve+dismiss+scrub, deny, error-preserves-input, refresh)
+    - webui/shared/src/components/task-details/cards/SudoApprovalCard.tsx - SolidJS approval dialog (spec framing, secure password field, three actions)
+    - webui/app/src/viewmodel/sudo-approval-vm.ts - app subpath re-export of the shared VM
+    - webui/app/src/components/task-details/cards/SudoApprovalCard.tsx - app subpath re-export of the shared component
+    - webui/app/src/components/task-details/cards/__tests__/SudoApprovalCard.test.tsx - e2e_webui_approve_sudo_request + e2e_webui_deny_sudo_request (real component + VM, jsdom)
+    - webui/app/src/hooks/useSudoApprovals.ts - host hook: polls listSudoApprovals into SudoApprovalVM, exposes reactive hasPending, binds resolveSudoApproval (auto-mount, mirrors useManagerFollowup)
+    - webui/app/src/routes/(app)/tasks/[id].tsx - mounts SudoApprovalCard under <Show when={sudoApprovals.hasPending()}> for the focused session
+    - webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx - e2e_webui_auto_mount_sudo_card (real hook + card auto-mounts on pending fetch, unmounts after resolve)
+
+*** Outstanding Tasks
+    - [x] Auto-raise the dialog from a live pending-request stream: the
+      `useSudoApprovals` host hook now polls `apiClient.listSudoApprovals` for the
+      focused session and feeds results into `SudoApprovalVM` via the
+      `fetchApprovals`/`refresh` seam; the task-details route mounts
+      `SudoApprovalCard` under `<Show when={sudoApprovals.hasPending()}>`, so the
+      card appears whenever a request is pending and is removed once the VM
+      dismisses it after a resolve. Mirrors `useManagerFollowup`'s polling idiom
+      (SSE can later replace the poll without changing the hook's shape). Verified
+      by `e2e_webui_auto_mount_sudo_card`
+      (`webui/app/src/hooks/__tests__/useSudoApprovals.test.tsx`). The
+      decision-return half (`resolveSudoApproval`) and the dialog
+      render/actions/password remain as in M5.
+
+** M6: REST Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] `SudoConfig` fields on `CreateTaskRequest`/`SandboxConfig` (allowed_commands, allow_dynamic, run_as, use_daemon).
+    - [x] Sudo requests appear as a typed variant in the pending-approvals stream.
+    - [x] Decision endpoint accepts `Decision` + optional transient credential.
+    - [x] All fields optional; default = sudo disabled (no behavior change).
+
+*** Verification
+    - test_name: e2e_rest_launch_task_with_sudo_armed
+      file: crates/ah-rest-server/tests/sudo_broker_rest.rs
+      description: A task created via REST with sudo config launches with the broker armed
+      status: passing
+    - test_name: e2e_rest_resolve_sudo_approval
+      file: crates/ah-rest-server/tests/sudo_broker_rest.rs
+      description: A pending sudo approval is resolvable via the REST decision endpoint
+      status: passing
+
+*** Implementation Details
+    M6 surfaces the M0–M3 broker to REST clients without touching the broker
+    core. (Investigation found the REST server had no pre-existing dynamic
+    FS-access / ACP `requestPermission` *interactive* pending-stream to reuse —
+    the only request/decision surface is the DB-backed human-feedback flow,
+    which is keyed by feedback rows, not the in-broker `PendingRegistry`. So the
+    sudo surface follows the server's session-scoped endpoint conventions and
+    bridges directly to the M2 `PendingRegistry` seam.)
+
+    Task-creation sudo config: `SandboxConfig` (`ah-config-types`) gains an
+    optional `sudo: Option<SudoConfig>` field (the M3 `[sudo]` section:
+    `allow-dynamic`, `allowed-commands`, `run-as`, `use-daemon`,
+    `keepalive-secs`), merged across config layers and round-tripping through
+    JSON/TOML with kebab-case keys; omitted = broker disabled (no behavior
+    change). `CreateTaskRequest` also gains a top-level `sudo` field for
+    parity with the CLI flags. `create_task` folds a top-level `sudo` into
+    `sandbox.sudo` (top-level wins), so a single source of truth flows to the
+    persisted session and the launch path. When the REST executor launches the
+    agent process for a session whose sandbox carries an armed sudo config, it
+    exports the effective config as `AH_SUDO_CONFIG_JSON` — the same env var
+    `AgentStartArgs::arm_sudo_broker` reads — so the per-session broker arms
+    exactly as the CLI flags would. `CreateTaskRequest::effective_sudo()` /
+    `sudo_armed()` and `SandboxConfig::sudo_armed()` are the accessors.
+
+    Pending surfacing + decision: a process-local `SudoApprovalBridge` (new
+    `AppState.sudo_approvals` field) maps a `session_id` to the broker's
+    `PendingRegistry`. `create_task` registers a per-session registry when the
+    task is created with an armed sudo config (the in-process bridge the broker
+    resolves through, mirroring how M4 wires the TUI). Two tenant-scoped
+    endpoints expose it:
+    - `GET  /api/v1/sessions/{id}/sudo-approvals` → `SudoApprovalListResponse`
+      (maps `PendingRegistry::list_pending()` into REST `SudoApproval` items).
+    - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` ← a
+      `ResolveSudoApprovalRequest` carrying a `SudoDecision`
+      (`allow`/`deny`/`allow-persist{scope}`/`deny-persist{scope}`, an
+      internally-`action`-tagged enum) plus an OPTIONAL transient `credential`
+      for the fallback backend. The handler calls `PendingRegistry::resolve`,
+      unblocking the parked broker invocation; the credential is moved
+      out-of-band straight into `ApprovalOutcome.credential` and is never
+      persisted, logged, or audited. A `404` is returned when no broker is armed
+      for the session or the request id is unknown / already resolved.
+
+    The REST contract types (`SudoPolicyScope`, `SudoDecision`, `SudoRequester`,
+    `SudoApproval`, `SudoApprovalListResponse`, `ResolveSudoApprovalRequest`,
+    `ResolveSudoApprovalResponse`) live in `ah-rest-api-contract::sudo`, mirror
+    the broker `Decision`/`PolicyScope`/`PeerIdentity` vocabulary, derive
+    `utoipa::ToSchema`, and are registered in the contract OpenAPI component
+    list. The broker↔REST conversions (`broker_request_to_contract`,
+    `contract_decision_to_broker`, `contract_scope_to_broker`) live in the
+    bridge module. The broker core (`approval.rs` et al.) is unchanged — only the
+    REST server gained an `ah-sudo-broker` dependency and the bridge a thin
+    `list_pending`/`resolve` call, preserving all M0–M2 security guarantees
+    (deny-by-default, peer verification, fail-closed, no-credential-persist).
+
+*** Implementation Notes
+    Build order: M6 (REST) was implemented before M5 (WebUI) because the WebUI
+    consumes these endpoints. The `:current_milestone:` is set to M5 (the
+    remaining UI milestone), which builds its approval viewmodel/component atop
+    the M6 `GET/POST /sessions/{id}/sudo-approvals` contract.
+
+*** Key Source Files
+    - crates/ah-config-types/src/sandbox.rs - SandboxConfig gains `sudo: Option<SudoConfig>` + merge + sudo_armed(); embed/merge/serialize tests
+    - crates/ah-rest-api-contract/src/sudo.rs - REST sudo contract types (SudoDecision/SudoApproval/Resolve* + conversions) and serde tests
+    - crates/ah-rest-api-contract/src/types.rs - CreateTaskRequest.sudo field + effective_sudo()/sudo_armed(); SudoConfig re-export
+    - crates/ah-rest-api-contract/src/lib.rs - module registration + OpenAPI schema components for the sudo types
+    - crates/ah-rest-server/src/sudo_approvals.rs - SudoApprovalBridge (session→PendingRegistry), broker↔REST conversions, bridge unit tests
+    - crates/ah-rest-server/src/handlers/sudo_approvals.rs - list_sudo_approvals + resolve_sudo_approval handlers (tenant-scoped)
+    - crates/ah-rest-server/src/handlers/tasks.rs - fold top-level sudo into sandbox.sudo; register per-session bridge when armed
+    - crates/ah-rest-server/src/executor.rs - export AH_SUDO_CONFIG_JSON for a session whose sandbox carries an armed sudo config
+    - crates/ah-rest-server/src/state.rs - AppState.sudo_approvals bridge field
+    - crates/ah-rest-server/src/server.rs - routes for GET/POST /sessions/:id/sudo-approvals[/:rid/decision]
+    - crates/ah-rest-server/tests/sudo_broker_rest.rs - e2e_rest_launch_task_with_sudo_armed + e2e_rest_resolve_sudo_approval (real HTTP handlers)
+
+** M7: Privileged-Daemon Backend + Interception Hardening
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] `RunElevated` request/response added to `ah-fs-snapshots-daemon` protocol.
+    - [x] Daemon runs approved command as root WITHOUT privilege-drop, reusing PTY modes + session-socket signal/resize/exit relay.
+    - [x] `decision_token` minting (broker) + validation (daemon) so the daemon honors broker policy, not raw peer uid.
+    - [x] Broker routes through the root daemon when available; falls back to `sudo -n` otherwise (shared `ah-pty-exec`).
+    - [x] `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` exec-rewrite of absolute-path `sudo` via `ah-command-trace-shim`.
+
+*** Verification
+    - test_name: e2e_daemon_runs_elevated_with_pty
+      file: crates/ah-fs-snapshots-daemon/tests/run_elevated.rs
+      description: An approved command runs via the daemon `RunElevated` path with a working interactive PTY (client-owned PTY, stdio_mode 3) and correct exit code; target identity = test uid (no privilege)
+      status: passing
+    - test_name: test_daemon_rejects_invalid_decision_token
+      file: crates/ah-fs-snapshots-daemon/tests/run_elevated.rs
+      description: A RunElevated request with an absent / empty / already-consumed decision_token is refused by the daemon
+      status: passing
+    - test_name: e2e_absolute_path_sudo_intercepted
+      file: crates/ah-command-trace-e2e-tests/tests/sudo_intercept.rs
+      description: An absolute-path `sudo <cmd>` exec (bypassing PATH) is rewritten by the interpose shim to the broker client and routed to the broker; the real sudo is never reached
+      status: passing
+
+*** Implementation Details
+    M7 adds the preferred privileged-execution backend (the already-root
+    `ah-fs-snapshots-daemon`) and the bypass-resistance hardening that catches an
+    agent reaching `sudo` by absolute path, while preserving every M0–M2 security
+    guarantee (the broker policy engine still decides BEFORE any elevated run).
+
+    Daemon protocol (`ah-fs-snapshots-daemon`): two new SSZ-union variants are
+    appended (byte-stable: existing selectors are unchanged) —
+    `Request::RegisterDecisionToken(DecisionTokenRegistration)` /
+    `Request::RunElevated(RunElevatedRequest)` and
+    `Response::ElevatedResult(ElevatedResult)`. `RunElevatedRequest` mirrors
+    `MacosLaunchRequest` minus the seatbelt/chroot fields (there is no
+    privilege-drop sandboxing — the command runs *elevated*): argv/env/workdir,
+    `run_as_uid`/`run_as_gid`, the opaque `decision_token`, the
+    `canonical_command` it is bound to, and the same `stdio_mode`
+    (1=SCM_RIGHTS FDs, 2=daemon PTY, 3=client PTY slave) + `session_socket`
+    control plane. `handle_run_elevated` (`cfg(unix)`, not macOS-only) reproduces
+    `handle_launch_agentharborfs_sandbox`'s three stdio modes and its
+    `Signal`/`PtyResize`/`InjectInput`/`ExitStatus` `TaskManagerMessage` relay,
+    but applies `setgid`/`setuid` ONLY when the target identity differs from the
+    daemon's own euid/egid — so a root daemon becomes the requested identity,
+    while the unprivileged test path (target == daemon euid) skips the transition
+    that would require root.
+
+    decision_token (Open Question 2, RESOLVED → in-daemon capability table, no
+    shared secret): the broker, after policy + approval, mints a 32-byte random
+    token and `RegisterDecisionToken`s it with the daemon, binding it to the
+    canonical command + target identity. `RunElevated` is authorized by
+    `DecisionTokenTable::validate_and_consume`, which removes the entry on ANY
+    lookup (single-use, replay-proof) and refuses a command/identity mismatch.
+    Registration is itself authorized (`authorize_token_registration`, mirroring
+    `authorize_sandbox_launch`: root/own-uid only), and a second
+    `authorize_elevated_identity` check ensures a non-root daemon never claims to
+    run as root just because a token validated. The daemon thus honors broker
+    policy, not raw peer uid.
+
+    Reliable FD passing: `handle_client`'s initial `recvmsg` (the only place
+    SCM_RIGHTS can be captured — a plain `read` drops ancillary data) was changed
+    from a single non-blocking attempt to a brief bounded retry on
+    `EAGAIN`/`EWOULDBLOCK`/`EINTR`, so FDs that land microseconds after the
+    daemon starts reading are reliably captured instead of being silently lost.
+    This fixed an intermittent zero-FD race the daemon-routing path exposed under
+    load; FD-less requests are unaffected.
+
+    Broker routing + shared `ah-pty-exec`: the new `pty_exec` module is the
+    single FD/PTY/signal-forwarding helper both backends funnel through, so the
+    terminal illusion is identical. `Backend::select(use_daemon, daemon_socket)`
+    routes to `Backend::Daemon` when `use_daemon` is set AND a daemon socket is
+    reachable (explicit override → `AH_FS_SNAPSHOTS_DAEMON_SOCKET` → default
+    resolution), else `Backend::Sudo` (the M1 `sudo -n` fallback). The daemon
+    backend mints+registers the token and sends `RunElevated` with the shim's
+    stdin/stdout/stderr FDs (mode 1) plus a broker-owned session socket that
+    captures the relayed `ExitStatus`, so the child shares the agent's terminal
+    exactly as `sudo -n` does and the exit code is faithful — without the broker
+    ever holding a password. `BrokerConfig`/`BrokerContext` gained `use_daemon`
+    (default true; `--no-sudo-daemon`/`AH_SUDO_USE_DAEMON=false` force the
+    fallback) and an optional `daemon_socket` override; `run_and_audit` selects
+    the backend and runs through `pty_exec::run`.
+
+    Interception hardening (`ah-command-trace-shim`): a new `SudoInterceptConfig`
+    in `passthrough.rs` reuses the existing preload/rewrite plumbing. When armed
+    (`AH_SUDO_INTERCEPT=1` + `AH_SUDO_SOCKET` set + `AH_SUDO_BROKER_CLIENT`
+    resolvable), an `exec*`/`posix_spawn*` of a known elevation binary
+    (`sudo`) at ANY absolute path or bare name is rewritten to
+    `<broker-client> client <args…>`, so an agent that bypasses the PATH shim by
+    calling `/usr/bin/sudo` (or `/run/wrappers/bin/sudo`) is still routed to the
+    broker and policy-checked. A skip guard (`AH_SUDO_INTERCEPT_SKIP`) prevents
+    the broker client (and the real sudo it ultimately execs) from being
+    re-intercepted. The sudo-intercept check runs ahead of the passthrough
+    recorder rewrite in every exec/spawn hook (`execve`, `execvp`, `execv`,
+    `execveat`, `execvpe`, `posix_spawn`, `posix_spawnp`).
+
+*** Key Source Files
+    - crates/ah-fs-snapshots-daemon/src/types.rs - RegisterDecisionToken/RunElevated requests + ElevatedResult response (appended SSZ-union variants); DecisionTokenRegistration/RunElevatedRequest/ElevatedResult structs
+    - crates/ah-fs-snapshots-daemon/src/server.rs - DecisionTokenTable (single-use capability table), authorize_token_registration/authorize_elevated_identity, handle_run_elevated (3 stdio modes + session-socket relay, no privilege-drop), recvmsg FD-capture retry fix; dispatch arms for the two new requests
+    - crates/ah-fs-snapshots-daemon/src/client.rs - register_decision_token + run_elevated_with_fds client methods
+    - crates/ah-fs-snapshots-daemon/tests/run_elevated.rs - e2e_daemon_runs_elevated_with_pty + test_daemon_rejects_invalid_decision_token (unprivileged: target == test uid)
+    - crates/ah-sudo-broker/src/pty_exec.rs - ah-pty-exec shared helper: Backend::{Sudo,Daemon}, Backend::select, run() (sudo-n vs daemon RunElevated), token mint, ExitStatusListener
+    - crates/ah-sudo-broker/src/server.rs - BrokerConfig/BrokerContext use_daemon + daemon_socket; run_and_audit routes through pty_exec::run
+    - crates/ah-sudo-broker/src/bin/ah-sudo-broker.rs - serve `--no-daemon` flag
+    - crates/ah-sudo-broker/tests/daemon_backend.rs - e2e_broker_routes_approved_command_through_daemon (full shim → broker → daemon RunElevated round-trip)
+    - crates/ah-command-trace-shim/src/passthrough.rs - SudoInterceptConfig (from_env + rewrite), is_elevation_binary, ELEVATION_BINARIES; unit tests for the rewrite
+    - crates/ah-command-trace-shim/src/posix.rs - sudo-interception wired ahead of passthrough in every exec/posix_spawn hook
+    - crates/ah-command-trace-e2e-tests/tests/sudo_intercept.rs - e2e_absolute_path_sudo_intercepted (real LD_PRELOAD shim rewrites an absolute-path sudo to the broker client)
+
+** M8: Windows Broker Building Blocks
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M7
+   :END:
+
+   Scope: the Windows-specific building blocks for the broker and the
+   cross-platform decision logic they rely on. Compiling the `cfg(windows)`
+   code, linking a Windows binary, and running the Windows-runtime e2e flows are
+   tracked separately in M9 (they require a Windows build/test environment).
+
+*** Deliverables
+    - [x] Cross-platform SID parse + well-known-SID predicates + `verify_peer_sid` + `authorize_peer_for_elevation` — the `SO_PEERCRED`/`getpeereid` analogue *decision logic*, host-testable on Linux.
+    - [x] Cross-platform launch-mode decision (`ShellExecute("runas")` single-UAC vs `CreateProcessAsUser` session break-in) and Detours hook *rewrite logic* (`CreateProcess`/`ShellExecuteEx("runas")` → broker client).
+    - [x] Authored `cfg(windows)` building-block modules mirroring `ah-sandbox-windows`: named-pipe transport + token-SID capture, `sudo.cmd`/`runas.cmd` PATH shims, per-session elevated helper + ConPTY relay, Detours install entry.
+    - [x] `windows-sys` under `[target.'cfg(windows)'.dependencies]` only; the Linux/macOS build stays green (`cfg(windows)` excluded, `cfg(not(windows))` stubs).
+
+*** Verification
+    - test_name: test_windows_token_sid_peer_verification
+      file: crates/ah-sudo-broker/tests/windows_support.rs
+      description: A pipe client's token SID is parsed + authorized before any elevated run; an unverifiable/empty/malformed SID is denied (fail-closed). HOST-RUNNABLE on Linux because it drives the cross-platform `win_peer` decision logic the `cfg(windows)` named-pipe transport feeds captured SIDs into.
+      status: passing
+
+*** Implementation Details
+    M8 adds the Windows building blocks for the broker, deliberately split so the
+    security-critical *decision logic* is cross-platform and HOST-TESTABLE on
+    Linux, while the OS-specific syscalls are confined to thin `cfg(windows)`
+    wrappers (each with `cfg(not(windows))` stubs so a Linux/macOS build stays
+    green). This mirrors the established `ah-sandbox-windows` pattern (a
+    `windows_impl` module + non-Windows stubs, e.g. `token.rs` / `conpty.rs`).
+
+    Cross-platform peer/SID logic (`win_peer.rs`, the Windows analogue of
+    `SO_PEERCRED`/`getpeereid`): a pure `Sid` parser for the textual SID form
+    (`S-R-IA-S0-…`, decimal or `0x` hex authority), well-known-SID predicates
+    (`is_administrators` = `S-1-5-32-544`, `is_local_system` = `S-1-5-18`),
+    `verify_peer_sid` (an absent/empty/malformed SID is a hard deny), and
+    `authorize_peer_for_elevation` — the "may this peer request this elevation"
+    rule: a verified elevated principal (Administrators/LocalSystem) may request
+    an Administrator/root run; a standard peer may not (the broker never grants
+    privilege the peer's own token lacks); a named-user (`runas /user:`) run is in
+    scope for any verified peer (policy + human approval still gate the command);
+    an unverifiable peer is always denied. NONE of this touches a Windows API, so
+    it runs in CI on Linux and is the body of `test_windows_token_sid_peer_verification`.
+
+    Named-pipe transport (`win_transport.rs`): `PIPE_PREFIX`
+    (`\\.\pipe\ah-sudo-`) + `pipe_path_for(session)` (cross-platform), and a
+    `cfg(windows)` `PipeServer` carrying the SAME `BrokerRequest`/`BrokerResponse`
+    JSON the POSIX socket uses (so policy/approval/audit/stores are 100% shared).
+    `PipeServer::peer_identity` is the token-SID capture: `GetNamedPipeClientProcessId`
+    → `OpenProcess` → `OpenProcessToken(TOKEN_QUERY)` → `GetTokenInformation(TokenUser)`
+    → `ConvertSidToStringSidW`, populating `PeerIdentity::sid` (never self-reported),
+    which the cross-platform `win_peer` logic then verifies. A non-Windows stub
+    returns an unverified identity (denied).
+
+    PATH shims (`win_shim.rs`, analogue of `shim.rs`): a private per-session dir
+    with `sudo.cmd` / `runas.cmd` stand-ins that forward `client <front-end> %*`
+    to `ah-sudo-broker.exe`, a `;`-separated `PATH` prepend, and the `AH_SUDO_*`
+    env vars (`AH_SUDO_PIPE` + the shared `AH_SUDO_SOCKET`/`AH_SUDO_SESSION_ACTIVE`).
+    The env-var names are asserted (on POSIX, `env_var_names_match_posix_shim`) to
+    stay in lock-step with the canonical POSIX `shim` consts.
+
+    Per-session elevated helper + launch-mode (`win_helper.rs`): `select_launch_mode`
+    is a pure, host-tested decision — an interactive desktop session (and not
+    session 0) uses `ShellExecuteExW(verb="runas")` for the single UAC consent;
+    a non-interactive service (or session 0) uses the `WTSQueryUserToken` +
+    `CreateProcessAsUserW` session break-in. The `cfg(windows)` `ElevatedHelper`
+    wires both call sequences and terminates the helper on drop (disarm = drop the
+    elevated token, the analogue of `sudo -k`). ConPTY relay reuses the
+    `ah-sandbox-windows::conpty` pattern (CreatePseudoConsole + pipe pairs) for the
+    terminal illusion; the helper attaches the approved command to the agent's
+    console so Win11 `sudo`'s own detaching modes are replaced.
+
+    Detours hardening hook (`win_hook.rs`, analogue of M7's LD_PRELOAD/DYLD
+    rewrite): `is_elevation_binary` (basename match at ANY path, `.exe`-insensitive)
+    + `ElevationHookConfig::{rewrite_create_process, rewrite_shell_execute}` — pure,
+    host-tested functions that rewrite an absolute-path `sudo.exe`/`runas.exe`
+    `CreateProcess`, or a direct `ShellExecuteEx(verb="runas")` UAC call, into a
+    `ah-sudo-broker client <front-end> …` launch. `from_env_with` arms on
+    `AH_SUDO_INTERCEPT=1` + `AH_SUDO_BROKER_CLIENT`, honoring the
+    `AH_SUDO_INTERCEPT_SKIP` guard (so the broker client and the real elevation
+    binary it ultimately runs are not re-intercepted). The `cfg(windows)`
+    `install_if_armed` is the trampoline-install entry point (delegating the attach
+    to the shared Detours machinery `ah-sandbox-interpose-shim` vendors).
+
+    Honest verification status: the Linux build of `ah-sudo-broker` stays GREEN
+    (the Windows code is excluded by `cfg`), ALL 89 package tests pass (M0–M7 plus
+    the new `test_windows_token_sid_peer_verification`), and clippy is clean
+    (`-D warnings`). A real Windows cross-compile could NOT be run on this host: the
+    Nix-managed `rust-minimal` toolchain has no `x86_64-pc-windows-msvc` std and no
+    `rustup` to add it (`cargo check --target x86_64-pc-windows-msvc` fails with
+    `can't find crate for std`). The `cfg(windows)` code is therefore
+    compile-STRUCTURED by careful mirroring of the already-compiling
+    `ah-sandbox-windows` / `ah-sandbox-supervisor-proto` / `ah-sandbox-interpose-shim`
+    patterns and the matching `windows-sys 0.60` feature set, but was NOT built here.
+    Additionally, the existing M1–M7 modules (`shim`/`transport`/`server`/`client`/
+    `arming`/`pty_exec`) are still unconditionally POSIX (`std::os::unix`), so a
+    full Windows *binary* needs a follow-up that `cfg(unix)`-gates those and adds a
+    `cfg(windows)` serve/client/arming path on top of the M8 pieces; M8 delivers the
+    Windows-specific transport/shim/helper/hook/peer building blocks they will use.
+    That follow-up — compiling the `cfg(windows)` code, the core `cfg`-split, the
+    Windows binary, and the two `cfg(windows)` runtime e2e tests — is tracked as
+    **M9**.
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/win_peer.rs - CROSS-PLATFORM (host-tested) SID parse + well-known-SID predicates + verify_peer_sid + authorize_peer_for_elevation (the SO_PEERCRED analogue decision logic)
+    - crates/ah-sudo-broker/src/win_transport.rs - PIPE_PREFIX/pipe_path_for (cross-platform) + cfg(windows) PipeServer: named-pipe server, token-SID capture (GetNamedPipeClientProcessId→OpenProcessToken→GetTokenInformation→ConvertSidToStringSidW), shared BrokerRequest/Response wire; non-Windows stub
+    - crates/ah-sudo-broker/src/win_shim.rs - sudo.cmd/runas.cmd PATH stand-ins forwarding to `ah-sudo-broker client`, `;`-PATH prepend, AH_SUDO_* env (PIPE_ENV + shared SOCKET/SESSION_ACTIVE), POSIX-name lock-step guard
+    - crates/ah-sudo-broker/src/win_helper.rs - select_launch_mode (pure, host-tested: ShellExecute(runas) vs CreateProcessAsUser session break-in) + cfg(windows) ElevatedHelper (single-UAC launch, WTSQueryUserToken break-in, terminate-on-drop disarm); ConPTY relay per ah-sandbox-windows::conpty
+    - crates/ah-sudo-broker/src/win_hook.rs - Detours hardening: is_elevation_binary + ElevationHookConfig rewrite of CreateProcess/ShellExecuteEx("runas") to the broker client (pure, host-tested) + cfg(windows) install_if_armed trampoline entry
+    - crates/ah-sudo-broker/src/lib.rs - module declarations + public re-exports for the win_* surface
+    - crates/ah-sudo-broker/Cargo.toml - windows-sys 0.60 under [target.'cfg(windows)'.dependencies] only (Linux/macOS builds pull no Windows deps), mirroring ah-sandbox-windows
+    - crates/ah-sudo-broker/tests/windows_support.rs - test_windows_token_sid_peer_verification (HOST-RUNNABLE on Linux) + the two cfg(windows) e2e tests (compile-checked here, run only on a Windows runner)
+
+** M9: Windows Broker Binary & Runtime Verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+*** Goal
+    Produce a working Windows `ah-sudo-broker` binary from the M8 building blocks
+    and verify the Windows elevation flows end-to-end. This requires a Windows
+    build/test environment (a windows-msvc or mingw toolchain to compile the
+    `cfg(windows)` code, plus a Windows host with UAC + named pipes to run the
+    e2e flows). The Linux dev sandbox where M0–M8 were built has neither, so the
+    `cfg(windows)` code authored in M8 is compile-STRUCTURED (mirrored from the
+    already-compiling `ah-sandbox-windows` crates) but has not been built or run.
+
+*** Deliverables
+    - [ ] `cfg(unix)`-gate the POSIX core modules (`shim`/`transport`/`server`/`client`/`arming`/`pty_exec`) and add a `cfg(windows)` serve/client/arming path on top of the M8 building blocks so the broker links on Windows.
+    - [ ] Build `ah-sudo-broker` for `x86_64-pc-windows-msvc` (the Justfile clang-cl cross-build or native Windows CI) and fix any `cfg(windows)` compile errors the Linux host could not surface.
+    - [ ] Runtime-wire the elevated helper (single UAC consent), the ConPTY relay, and the Detours `CreateProcess`/`ShellExecuteEx("runas")` hook; confirm the terminal illusion and disarm-on-drop.
+    - [ ] Validate token-SID peer capture against a real named-pipe client on Windows.
+
+*** Verification
+    - test_name: e2e_windows_sudo_intercepted_and_approved
+      file: crates/ah-sudo-broker/tests/windows_support.rs
+      description: Win11 `sudo <cmd>` is routed to the broker over the named pipe (with a verified client SID) and runs after approval. `cfg(windows)`; requires a Windows runner.
+      status: pending
+    - test_name: e2e_windows_runas_intercepted
+      file: crates/ah-sudo-broker/tests/windows_support.rs
+      description: A `runas` invocation (PATH shim or a Detours-hooked `CreateProcess`/`ShellExecuteEx("runas")`) is rewritten to the broker client and policy-checked. `cfg(windows)`; requires a Windows runner.
+      status: pending
+
+** M10: macOS Runtime Verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
+
+*** Goal
+    Verify the shared POSIX broker + privileged-daemon `RunElevated` path on a
+    native macOS host. The implementation is the shared POSIX code (M1–M7) reusing
+    the daemon's existing macOS LaunchDaemon/Seatbelt machinery, but its
+    macOS-specific branches (`getpeereid` peer credentials, the root LaunchDaemon
+    elevated path, `DYLD_INSERT_LIBRARIES` interception) were only built and tested
+    on Linux in the dev sandbox. This milestone runs them on macOS. Requires a
+    macOS host.
+
+*** Deliverables
+    - [ ] Run the `ah-sudo-broker` + `ah-fs-snapshots-daemon` suites on macOS; confirm the `getpeereid` peer-credential branch (`transport.rs`) verifies real peers.
+    - [ ] Verify the root LaunchDaemon `RunElevated` path with the terminal illusion (mode-3 client PTY + `Signal`/`PtyResize`/`ExitStatus` relay) on macOS.
+    - [ ] Verify `DYLD_INSERT_LIBRARIES` interception of an absolute-path `sudo` on macOS.
+    - [ ] Verify session arming against macOS sudoers (`timestamp_type=ppid`) and disarm (`sudo -k`).
+
+*** Verification
+    - test_name: e2e_macos_daemon_runs_elevated_with_pty
+      description: An approved command runs via the macOS root daemon `RunElevated` path with a working interactive PTY and the correct exit code. Requires a macOS host.
+      status: pending
+    - test_name: e2e_macos_absolute_path_sudo_intercepted
+      description: `/usr/bin/sudo <cmd>` (absolute path, bypassing the PATH shim) is rewritten to the broker client via `DYLD_INSERT_LIBRARIES` interception on macOS. Requires a macOS host.
+      status: pending

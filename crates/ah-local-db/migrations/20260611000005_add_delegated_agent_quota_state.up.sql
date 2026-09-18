@@ -7,7 +7,7 @@
 -- `paused_due_to_cost_budget` flag on the agent row so a cost-budget
 -- exhaustion is durable across restarts.
 --
--- See specs/Public/Delegated-Agent-Layer.md §"Layered security
+-- See specs/Delegated-Agent-Layer.md §"Layered security
 -- architecture" item 8 + §"Rate quotas + cost budget".
 --
 -- Two tables compose the layer:

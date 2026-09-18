@@ -18,7 +18,7 @@
  * - Clear error messages for selector failures
  *
  * References:
- * - Spec: specs/Public/3rd-Party-Agents/Cursor-Cloud.md
+ * - Spec: specs/3rd-Party-Agents/Cursor-Cloud.md
  * - Web UI: https://cursor.com/agents
  * - CLI handoff: cursor-agent "& <prompt>"
  */

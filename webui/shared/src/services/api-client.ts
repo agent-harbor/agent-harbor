@@ -146,7 +146,7 @@ export interface ApiClient {
    * Lists a repository's branches (`GET /api/v1/repositories/{id}/branches`).
    *
    * Backs the branch selector's "Live autocomplete from git repository"
-   * (`specs/Public/WebUI-PRD.md` §"Branch Selector Details").
+   * (`specs/WebUI-PRD.md` §"Branch Selector Details").
    *
    * @param repositoryId - Repository ID from {@link listRepositories}
    * @param params - Optional tenant/project scope

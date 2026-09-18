@@ -631,7 +631,7 @@ M-Gemini-0 (Login Verification)
 
 ## Maildir Export Advanced Features
 
-The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) for detailed specifications.
+The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) for detailed specifications.
 
 ### M-Gemini-Export-Incr: Incremental Updates
 
@@ -837,7 +837,7 @@ Extension usage stored as structured data in message metadata.
 **References**:
 
 - [AI-Chat-Services-Feature-Matrix.md](./AI-Chat-Services-Feature-Matrix.md) - Section 11
-- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md)
+- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md)
 
 **Note**: Implementation of this milestone should be deferred until Gemini Projects becomes generally available. Only third-party Chrome extensions currently provide project-like organization for Gemini chats.
 
@@ -846,6 +846,6 @@ Extension usage stored as structured data in message metadata.
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
-- [Gemini.status.md](../../../../../../specs/Public/Cloud-Providers/Gemini.status.md) - Status tracking
-- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) - Advanced export features
+- [Gemini.status.md](../../../../../../specs/Cloud-Providers/Gemini.status.md) - Status tracking
+- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Advanced export features
 - [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs

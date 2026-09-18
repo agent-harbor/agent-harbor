@@ -17,7 +17,7 @@
 //! no FS-shim injection on the command.
 //!
 //! @tag ah-remote-session ssh-remote-sessions m9 inplace loopback layer2
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 

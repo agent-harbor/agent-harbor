@@ -3,7 +3,7 @@
 
 //! Extras management REST endpoints (`/api/v1/extras`) — the list/info/add/
 //! remove/install/publish surface used by the CLI, GUI, and (later) the
-//! Marketplace. See `specs/Public/Extras.md` §"REST surface".
+//! Marketplace. See `specs/Extras.md` §"REST surface".
 //!
 //! The handlers delegate to the SHARED service ([`ah_extras::manage`]) that the
 //! `ah extras` CLI uses, so the REST surface and the CLI never diverge:

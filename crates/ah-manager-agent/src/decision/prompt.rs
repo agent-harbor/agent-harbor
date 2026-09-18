@@ -6,7 +6,7 @@
 //!
 //! # Cache-efficient layout
 //!
-//! Per `specs/Public/Manager-Agent-Invocations.md` §"Prompt Templates as
+//! Per `specs/Manager-Agent-Invocations.md` §"Prompt Templates as
 //! Textual Functions" and `Long-Horizon-Task-Execution.md` §Start-Up Agent
 //! Prompt, the assembled prompt puts **static instruction content first**
 //! (identical across invocations of a situation → prompt-cache hits) and the

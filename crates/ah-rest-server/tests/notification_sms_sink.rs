@@ -7,7 +7,7 @@
 //! with the sink backed by a [`TestSmsProvider`] test double so the
 //! tests can assert on the recorded send calls without depending on a
 //! real Twilio account.  Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` § A.7:
+//! `milestones/Notification-Routing.milestones.org` § A.7:
 //!
 //!   1. sms_sink_delivers_via_provider
 //!   2. sms_sink_body_truncation

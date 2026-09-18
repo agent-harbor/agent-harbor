@@ -15,7 +15,7 @@
 # - Provider-agnostic runtime EnvironmentFile secret boundaries
 # - Agent Client Protocol (ACP) gateway support
 #
-# See specs/Public/Multi-Tenant-Access-Point.status.org for design details.
+# See specs/Multi-Tenant-Access-Point.status.org for design details.
 
 {
   config,
@@ -248,7 +248,7 @@ in
             - Requires JWT secret configuration through the selected runtime
               EnvironmentFile
 
-          See specs/Public/Multi-Tenant-Access-Point.status.org for details.
+          See specs/Multi-Tenant-Access-Point.status.org for details.
         '';
       };
 

@@ -39,11 +39,11 @@ enumerates — not merely when the adapter compiles. At minimum:
   `AgentSoftware` schema, and architecture doc tables updated.
 - **Tests**: Unit tests pass; relevant matrix cells pass when binary is available;
   `just lint-rust` clean; `prek run` clean on touched files.
-- **Spec**: Document exists under `specs/Public/3rd-Party-Agents/` and a
+- **Spec**: Document exists under `specs/3rd-Party-Agents/` and a
   `.milestones.org` campaign file tracks progress (see [Appendix 3](#appendix-3-milestone-tracking-for-new-agent-integration)).
 
 > For a concrete full-parity checklist, see
-> [Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+> [Grok-Build-Integration.milestones.org](../../milestones/Grok-Build-Integration.milestones.org)
 > (Integration Surface Map table). Copy that pattern for new agents.
 
 ## 1) Research the new agent and write its spec
@@ -51,10 +51,10 @@ enumerates — not merely when the adapter compiles. At minimum:
 Create a new document in:
 
 ```
-specs/Public/3rd-Party-Agents/<Agent-Name>.md
+specs/3rd-Party-Agents/<Agent-Name>.md
 ```
 
-Use the template at: [3rd-Party-Agent-Description-Template.md](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
+Use the template at: [3rd-Party-Agent-Description-Template.md](../../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
 
 Populate the following sections (bulleted here for quick copy/paste):
 
@@ -298,7 +298,7 @@ and recording.
   `test_all_agent_launchers_exist` includes `ah <your-agent> --help`
 - Launcher scenario test (e.g. `launcher_<agent>_basic_scenario`) against LlmMockServer
 
-See [CLI-Direct-Launchers.milestones.org](../../specs/Public/CLI-Direct-Launchers.milestones.org).
+See [CLI-Direct-Launchers.milestones.org](../../milestones/CLI-Direct-Launchers.milestones.org).
 
 ---
 
@@ -435,10 +435,10 @@ goal, loop), you MUST register it in the capability model and the
 question-automation pipeline. This is what lets Agent Harbor detect the question,
 park the session, and answer it (human fallback or the Manager) so the SAME agent
 continues — plus drive `ah session plan/goal/loop/mode`. See
-[Agent-Question-Automation.md](../../specs/Public/Agent-Question-Automation.md),
-[Agent-Capability-Model.md](../../specs/Public/Agent-Capability-Model.md), and the
+[Agent-Question-Automation.md](../../specs/Agent-Question-Automation.md),
+[Agent-Capability-Model.md](../../specs/Agent-Capability-Model.md), and the
 obligations section of the
-[per-agent template](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
+[per-agent template](../../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
 
 Model HONESTLY: if the agent has **no** genuine structured question tool, record
 it as an approval gate (`request_permission_gate: true`) so `classify` returns
@@ -535,7 +535,7 @@ The session file watcher enables:
    - Run agent and search `~/.config/`, `~/.local/share/`, `~/.<agent>/`
    - Look for JSONL, JSON, or SQLite files created during sessions
 
-2. Document in your agent spec (`specs/Public/3rd-Party-Agents/YourAgent.md`):
+2. Document in your agent spec (`specs/3rd-Party-Agents/YourAgent.md`):
    - Session file path pattern (with placeholders like `<session-id>`)
    - File format (JSONL, JSON, etc.)
    - Entry structure (fields, types, message format)
@@ -694,11 +694,11 @@ messages, trim to offsets, and produce structurally valid session files.
   implement `AgentSessionWriter` for the agent's on-disk format
 - `crates/ah-core/src/session_forker.rs` consumers: register writer on production paths
   (`SessionForker::register_writer(AgentType::YourAgent, …)` in `ah-cli` / REST launch)
-- `specs/Research/<Agent>-Session-File-Format.md`: research doc mirroring Claude/Codex patterns
+- `docs/research/<Agent>-Session-File-Format.md`: research doc mirroring Claude/Codex patterns
 - `tests/e2e-tests/acp-client-runs-scenario/tests/your_agent_session_writer.rs`:
   round-trip and structural-match tests
 
-See [Session-Forking-Implementation-Details.md](../../specs/Public/3rd-Party-Agents/Session-Forking-Implementation-Details.md).
+See [Session-Forking-Implementation-Details.md](../../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md).
 
 ---
 
@@ -716,7 +716,7 @@ by default.
   trust policy (native binary vs Node shim)
 - `llm-api-proxy/src/mitm.rs`: inference path parsers and `TokenUsage` extraction
 - Session watcher: populate `tool_id` on `ToolUse`/`ToolResult` for `EventFusionBuffer`
-  correlation (see [AHR-Event-Fusion.md](../../specs/Public/AHR-Event-Fusion.md))
+  correlation (see [AHR-Event-Fusion.md](../../specs/AHR-Event-Fusion.md))
 - Matrix tests:
   - `crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs`
   - `crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs`
@@ -725,8 +725,8 @@ by default.
   `scripts/test_mitm_agent.py` `AGENT_SPECS` entry
 - Verify `--no-monitoring` records explicit degraded capability profile
 
-See [LLM-Request-Capture.md](../../specs/Public/LLM-Request-Capture.md) and
-[Monitoring-Transport-Trust-and-Proxy-Research.md](../../specs/Public/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
+See [LLM-Request-Capture.md](../../specs/LLM-Request-Capture.md) and
+[Monitoring-Transport-Trust-and-Proxy-Research.md](../../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
 
 ---
 
@@ -744,11 +744,11 @@ Tier-1 agents also integrate with the `ah credentials` subsystem.
   - `ah credentials import <agent> [name]` from native credential files
   - `ah credentials reauth <agent>-work --method web`
 - AH-managed home projection: stored account → synthetic `~/.<agent>/` before launch
-- Document reload behavior in [Fault-Injection-and-Credential-Switching.md](../../specs/Public/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)
+- Document reload behavior in [Fault-Injection-and-Credential-Switching.md](../../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)
 - Probe harness: `just probe-agent-credential-reload <agent>`
 
-See [Credentials-Management.md](../../specs/Public/Credentials-Management.md) and
-[Credentials-Integration-Guide.md](../../specs/Public/Credentials-Integration-Guide.md).
+See [Credentials-Management.md](../../specs/Credentials-Management.md) and
+[Credentials-Integration-Guide.md](../../specs/Credentials-Integration-Guide.md).
 
 ---
 
@@ -763,8 +763,8 @@ See [Credentials-Management.md](../../specs/Public/Credentials-Management.md) an
 - `crates/ah-core/src/agent_catalog.rs` + `agent_catalog_tests.rs`
 - `crates/ah-tui/src/view_model/agents_selector_model.rs`: PRIORITY list
 - `crates/ah-rest-server/src/models.rs`: OpenAPI `AgentSoftware` schema includes variant
-- [Configuration.md](../../specs/Public/Configuration.md): `agent-preference` examples
-- [CLI.md](../../specs/Public/CLI.md) and [AGENTS.md](../../AGENTS.md): command index entries
+- [Configuration.md](../../specs/Configuration.md): `agent-preference` examples
+- [CLI.md](../../specs/CLI.md) and [AGENTS.md](../../AGENTS.md): command index entries
 
 ### 14.2 Multi-version compatibility (rolling window)
 
@@ -772,7 +772,7 @@ Agents ship fast and their behavior drifts between builds — a native-TUI dialo
 a wire protocol, or an auth handshake can change from one release to the next. AH
 therefore keeps a **rolling window of recent versions** of each agent installed
 side-by-side (see
-[Multi-Version-Agent-Compatibility.milestones.org](../../specs/Public/Multi-Version-Agent-Compatibility.milestones.org)),
+[Multi-Version-Agent-Compatibility.milestones.org](../../milestones/Multi-Version-Agent-Compatibility.milestones.org)),
 so the E2E matrix runs against the versions users actually have and a stale pin
 can never silently rot. Skipping this is how an agent ends up pinned to a
 months-old broken build.
@@ -942,14 +942,14 @@ async fn test_your_agent_message_detection_via_scenario() {
 
 Condensed checklist for full-parity agent integration. See sections 1–17 for detail.
 For a worked example campaign file, copy
-[Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org).
+[Grok-Build-Integration.milestones.org](../../milestones/Grok-Build-Integration.milestones.org).
 
 ## Phase 1: Research & Specification (sections 1–3, M0–M2)
 
 ### Files to Create
 
-- [ ] `specs/Public/3rd-Party-Agents/YourAgent.md` (from template)
-- [ ] `specs/Public/<Agent>-Integration.milestones.org` (campaign tracker; Appendix 3)
+- [ ] `specs/3rd-Party-Agents/YourAgent.md` (from template)
+- [ ] `specs/<Agent>-Integration.milestones.org` (campaign tracker; Appendix 3)
 
 ### Research Tasks
 
@@ -996,7 +996,7 @@ For a worked example campaign file, copy
 - [ ] Output matcher + `message_detector.rs` wiring (Native TUI; skip if ACP-only with no PTY path)
 - [ ] Session file watcher with `tool_id` population for event fusion
 - [ ] Session writer + `SessionForker::register_writer` on production paths
-- [ ] `specs/Research/<Agent>-Session-File-Format.md`
+- [ ] `docs/research/<Agent>-Session-File-Format.md`
 - [ ] Question automation & capability model (section 9.5): `QuestionAgent` variant +
       `software_key`; honest `AgentCapability` + `AgentModeDescriptor` entries; native-TUI
       recognizer verdict; captured `agent-requests/` fixtures; `known_tool_names` +
@@ -1035,11 +1035,11 @@ cargo run --bin ah your-agent --help              # direct launcher
 ## References
 
 - **Architecture**: [Agent Integration Architecture](../architecture/agent-integration-architecture.md)
-- **Campaign template**: [Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+- **Campaign template**: [Grok-Build-Integration.milestones.org](../../milestones/Grok-Build-Integration.milestones.org)
 - **Milestones spec**: [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md)
 - **Code examples**: `crates/ah-agents/src/{opencode,goose,claude,codex}.rs`
-- **Direct launchers**: [CLI-Direct-Launchers.milestones.org](../../specs/Public/CLI-Direct-Launchers.milestones.org)
-- **Event fusion**: [AHR-Event-Fusion.md](../../specs/Public/AHR-Event-Fusion.md)
+- **Direct launchers**: [CLI-Direct-Launchers.milestones.org](../../milestones/CLI-Direct-Launchers.milestones.org)
+- **Event fusion**: [AHR-Event-Fusion.md](../../specs/AHR-Event-Fusion.md)
 
 ---
 
@@ -1080,19 +1080,19 @@ When integrating a new agent, create a **`.milestones.org` campaign file** to tr
 progress systematically (preferred over legacy `.status.org` files):
 
 ```
-specs/Public/<Agent-Name>-Integration.milestones.org
+specs/<Agent-Name>-Integration.milestones.org
 ```
 
 Follow [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) for structure and
 lint rules. The canonical full-parity reference campaign is
-[Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
+[Grok-Build-Integration.milestones.org](../../milestones/Grok-Build-Integration.milestones.org)
 — copy its Integration Surface Map table and milestone breakdown for new agents.
 
-Legacy `specs/Public/<Agent-Name>-Integration.status.org` files may still exist; new work
+Legacy `specs/<Agent-Name>-Integration.status.org` files may still exist; new work
 should use `.milestones.org`. The template below mirrors the milestone IDs used in this
 guide and the Grok campaign (M0–M20 + M16 sign-off). The primary deliverable of the
 research phase (M0–M1) is to fill out
-[3rd-Party-Agent-Description-Template.md](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
+[3rd-Party-Agent-Description-Template.md](../../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
 
 ```org
 #+TITLE: <Agent-Name> Integration Status
@@ -1223,7 +1223,7 @@ research phase (M0–M1) is to fill out
 
 *** Deliverables
     - [ ] Clone agent source repo (if open source) and note location in spec
-    - [ ] Create =specs/Public/3rd-Party-Agents/<Agent-Name>.md= from template
+    - [ ] Create =specs/3rd-Party-Agents/<Agent-Name>.md= from template
     - [ ] Answer template questions by studying source code (preferred) or web research
     - [ ] *Determine ACP support status* - this is critical for planning remaining milestones
     - [ ] Cite sources (file paths in cloned repo, or URLs) for each answer
@@ -1325,7 +1325,7 @@ research phase (M0–M1) is to fill out
 *** Files to Reference
     - =crates/ah-agents/src/claude.rs=: =credential_paths()=, =get_user_api_key()=
     - =crates/ah-agents/src/codex.rs=: Codex credential handling
-    - =specs/Public/Credentials-Management.md=: Overall credential architecture
+    - =specs/Credentials-Management.md=: Overall credential architecture
 
 *** Verification
     - Credential paths documented and verified on at least one OS
@@ -1351,7 +1351,7 @@ research phase (M0–M1) is to fill out
 *** Files to Reference
     - =crates/ah-agents/src/session_watchers/claude_code.rs=: Claude JSONL parsing
     - =crates/ah-agents/src/session_watchers/codex.rs=: Codex rollout.jsonl parsing
-    - =specs/Public/3rd-Party-Agents/Claude-Code.md=: Session file documentation
+    - =specs/3rd-Party-Agents/Claude-Code.md=: Session file documentation
 
 *** Verification
     - Session file format fully documented with examples
@@ -1516,7 +1516,7 @@ research phase (M0–M1) is to fill out
 *** Deliverables
     - [ ] =<agent>_session/= writer module
     - [ ] =SessionForker::register_writer(AgentType::<Agent>, …)= on REST/time-travel path
-    - [ ] =specs/Research/<Agent>-Session-File-Format.md=
+    - [ ] =docs/research/<Agent>-Session-File-Format.md=
 
 ** M11–M14: Matrix Expansion
    :PROPERTIES:
@@ -1604,8 +1604,8 @@ research phase (M0–M1) is to fill out
 
 ### For a New Agent
 
-1. **Copy** [Grok-Build-Integration.milestones.org](../../specs/Public/Grok-Build-Integration.milestones.org)
-   to `specs/Public/<Agent-Name>-Integration.milestones.org` (or use the org template above)
+1. **Copy** [Grok-Build-Integration.milestones.org](../../milestones/Grok-Build-Integration.milestones.org)
+   to `specs/<Agent-Name>-Integration.milestones.org` (or use the org template above)
 2. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars, parity table rows)
 3. **Begin with research** (M0): vendor source, ACP decision, template questions
 4. **Validate through PoC** (M1) against LLM API Proxy and MITM smoke
@@ -1619,7 +1619,7 @@ research phase (M0–M1) is to fill out
 When improving support for an agent that already has partial implementation:
 
 1. **Create campaign file if none exists** — copy Grok campaign or template to
-   `specs/Public/<Agent-Name>-Integration.milestones.org`
+   `specs/<Agent-Name>-Integration.milestones.org`
 2. **Audit current state** against the milestones:
    - Check `crates/ah-agents/src/<agent>.rs` — AgentExecutor? (M5)
    - Check `crates/ah-cli/src/agent_launchers.rs` — direct launcher? (M6)

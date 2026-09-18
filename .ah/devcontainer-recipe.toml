@@ -8,7 +8,7 @@
 # prefers the devcontainer recipe on Linux hosts and the VM recipe on
 # macOS).
 #
-# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Per `specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered
 # Images"` item 3 — this image extends agent-harbor-agents-base
 # (Layer-2.5) with agent-harbor-specific bits:
 #   * project devshell warmup

@@ -10,8 +10,8 @@
 //! That decision is made here, on the client, after decrypting both candidates,
 //! using the same freshness rules `ah-credentials` applies to AH-managed agent
 //! homes (see
-//! `specs/Public/Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh`
-//! and `specs/Public/Platform-Login-and-Credential-Sync.md` §"Sync Protocol"):
+//! `specs/Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh`
+//! and `specs/Platform-Login-and-Credential-Sync.md` §"Sync Protocol"):
 //! a token refreshed on one executor must propagate as the authoritative copy.
 //!
 //! ## Freshness signal precedence

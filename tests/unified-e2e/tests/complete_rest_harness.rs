@@ -75,9 +75,9 @@ fn verify_complete_rest_coverage_matrix_green() {
 fn verify_rest_api_planned_status_annotations() {
     let root = repo_root();
     check_rest_api_planned_status_annotations(
-        &root.join("specs/Public/REST-Service/API.md"),
+        &root.join("specs/REST-Service/API.md"),
         &root.join("crates/ah-rest-server/src/server.rs"),
-        &root.join("specs/Public/Complete-REST-API.milestones.org"),
+        &root.join("milestones/Complete-REST-API.milestones.org"),
     )
     .expect("API.md planned-status notes must remain accurate");
 }
@@ -85,7 +85,7 @@ fn verify_rest_api_planned_status_annotations() {
 #[test]
 fn verify_rest_api_no_todo_markers() {
     let root = repo_root();
-    check_rest_api_no_todo_markers(&root.join("specs/Public/REST-Service/API.md"))
+    check_rest_api_no_todo_markers(&root.join("specs/REST-Service/API.md"))
         .expect("API.md must not contain unresolved TODO markers");
 }
 

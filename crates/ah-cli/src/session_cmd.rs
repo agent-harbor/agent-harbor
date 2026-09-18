@@ -2584,7 +2584,7 @@ fn format_session_detail(session: &Session) -> String {
         out.push_str(&format!("Prompt:    {}\n", session.task.prompt));
     }
     // `createdAt`/`updatedAt` are part of the standard session object per the
-    // "Session Object Structure" section of `specs/Public/REST-Service/API.md`,
+    // "Session Object Structure" section of `specs/REST-Service/API.md`,
     // which lists them alongside `id`/`status`/`prompt`. Unlike `started_at`,
     // they are always present, so they render unconditionally.
     out.push_str(&format!(
@@ -2719,9 +2719,9 @@ mod tests {
     //!
     //! @tag cli
     //! @tag session
-    //! @spec specs/Public/CLI.md#ah-session-show
-    //! @spec specs/Public/CLI.md#ah-session-logs
-    //! @spec specs/Public/CLI.md#ah-session-timeline
+    //! @spec specs/CLI.md#ah-session-show
+    //! @spec specs/CLI.md#ah-session-logs
+    //! @spec specs/CLI.md#ah-session-timeline
     use super::*;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
     use ah_rest_api_contract::{

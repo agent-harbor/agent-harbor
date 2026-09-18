@@ -3,7 +3,7 @@
 
 //! Slack-Chat M2 integration tests.
 //!
-//! Four verification entries from `specs/Public/Slack-Chat.milestones.org`:
+//! Four verification entries from `milestones/Slack-Chat.milestones.org`:
 //!
 //! - `slack_oauth_install_roundtrip` — wiremock stubs `oauth.v2.access`;
 //!   the install flow exchanges a scripted code and writes a

@@ -4,7 +4,7 @@
 //! iTerm2 multiplexer implementation
 //!
 //! Implements the Multiplexer trait for iTerm2 using its AppleScript interface.
-//! Based on the iTerm2 integration guide in specs/Public/Terminal-Multiplexers/iTerm2.md
+//! Based on the iTerm2 integration guide in specs/Terminal-Multiplexers/iTerm2.md
 
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::*;

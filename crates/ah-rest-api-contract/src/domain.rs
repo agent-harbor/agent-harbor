@@ -11,7 +11,7 @@
 //! domain grant needs no OS credential (the broker widens the resolver allowlist
 //! over a capability channel the guest never holds).
 //!
-//! Endpoints (per `specs/Public/Sandboxing/Egress-Broker.md`):
+//! Endpoints (per `specs/Sandboxing/Egress-Broker.md`):
 //!
 //! - `GET  /api/v1/sessions/{id}/domain-approvals` → [`DomainApprovalListResponse`]
 //! - `POST /api/v1/sessions/{id}/domain-approvals/{rid}/decision`

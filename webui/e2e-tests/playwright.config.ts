@@ -44,7 +44,7 @@
 ║  Current Nix Playwright version: ${process.env.PLAYWRIGHT_NIX_VERSION || 'unknown'}
 ║  Browser revision: chromium-${process.env.PLAYWRIGHT_CHROMIUM_REVISION || 'unknown'}
 ║                                                                      ║
-║  For details: specs/Research/Using-Playwright-with-Nix.md            ║
+║  For details: docs/research/Using-Playwright-with-Nix.md            ║
 ╚══════════════════════════════════════════════════════════════════════╝
 `);
       process.exit(1);

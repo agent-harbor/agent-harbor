@@ -20,7 +20,7 @@
 #
 # See:
 #   - packaging/devcontainers/nixos-base/README.md (consumer docs).
-#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md
+#   - specs/Nix-Devcontainer/Devcontainer-Design.md
 #     §"Layered Images" (architecture).
 
 { lib, ... }:

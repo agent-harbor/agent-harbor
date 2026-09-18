@@ -75,7 +75,7 @@ pub struct UiRoot {
 }
 
 /// `[session-viewer]` configuration (Click-To-Open-File M5 / Session-Viewer-UI
-/// Extensions). See `specs/Public/Click-To-Open-File.md` §Configuration.
+/// Extensions). See `specs/Click-To-Open-File.md` §Configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct SessionViewer {

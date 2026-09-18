@@ -19,7 +19,7 @@
 //!
 //! # References
 //!
-//! - `specs/Public/Agent-Anti-Halting.md` — Integration requirements
+//! - `specs/Agent-Anti-Halting.md` — Integration requirements
 //! - `crates/ah-hang-diag/src/evidence/redaction.rs` — Secret redaction
 
 use anti_halting_v1_acceptance::criteria::{AcceptanceCriterion, AcceptanceResult};

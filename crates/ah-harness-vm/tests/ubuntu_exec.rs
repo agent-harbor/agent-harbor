@@ -22,7 +22,7 @@
 //!
 //! # References
 //!
-//! - Status file: specs/Public/VM-Recipes-for-Multi-OS-Testing.status.md
+//! - Status file: milestones/VM-Recipes-for-Multi-OS-Testing.status.md
 //! - M5 acceptance criteria: exec() method with timeout handling and error reporting
 
 #[cfg(target_os = "linux")]

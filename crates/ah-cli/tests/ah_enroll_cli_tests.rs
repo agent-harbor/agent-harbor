@@ -209,7 +209,7 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
 /// empty temp dir precisely so no socket can be found.
 ///
 /// @tag fleet-connect
-/// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+/// @spec specs/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
 #[test]
 fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
     let xdg_state = tempdir().expect("tempdir");

@@ -30,7 +30,7 @@ use crate::store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_ro
 use crate::{Extra, ExtraRef, load_extra};
 
 /// The grant that gates an outward Marketplace publish
-/// (`specs/Public/Organizational-Context.md`).
+/// (`specs/Organizational-Context.md`).
 pub const PUBLICATION_GRANT: &str = "publication.approve";
 
 /// The config scope an `add`/`remove` edits (`user` | `repo` | `repo-user`).

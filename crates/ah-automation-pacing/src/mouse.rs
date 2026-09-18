@@ -12,7 +12,7 @@
 //! for the JS API surface that wraps this sampler.
 //!
 //! [`README` § "Human-like Interaction Primitives"]:
-//!   ../../../specs/Public/Browser-Automation/README.md
+//!   ../../../specs/Browser-Automation/README.md
 //!
 //! ```rust
 //! use ah_automation_pacing::mouse::{MouseMotion, Preset};

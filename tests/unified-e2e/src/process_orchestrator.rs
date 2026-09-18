@@ -642,7 +642,7 @@ fn create_dump_dir() -> Result<PathBuf> {
 /// Build a semantic index for the workspace, indexing all fixture documents.
 ///
 /// Creates `.ah/semantic-index.db` and indexes:
-/// - `specs/Public/Feature-Spec.md` as `DocType::Spec`
+/// - `specs/Feature-Spec.md` as `DocType::Spec`
 /// - `.ah/memory/preferences.md` as `DocType::Memory`
 /// - `.ah/memory/decisions.md` as `DocType::Memory`
 /// - `Feature.milestones.org` as `DocType::Milestone`
@@ -653,7 +653,7 @@ async fn build_semantic_index(workspace_dir: &Path) -> Result<()> {
         .context("Failed to create semantic index")?;
 
     let files_to_index: &[(&str, DocType)] = &[
-        ("specs/Public/Feature-Spec.md", DocType::Spec),
+        ("specs/Feature-Spec.md", DocType::Spec),
         (".ah/memory/preferences.md", DocType::Memory),
         (".ah/memory/decisions.md", DocType::Memory),
         ("Feature.milestones.org", DocType::Milestone),

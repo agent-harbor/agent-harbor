@@ -264,7 +264,7 @@ impl EventFusionBuffer {
     /// consumed by a session-watcher / ACP tool event.
     ///
     /// This is the proxy → AHR tool-boundary bridge required by
-    /// `specs/Public/AHR-Event-Fusion.md`: for a non-ACP agent with no native
+    /// `specs/AHR-Event-Fusion.md`: for a non-ACP agent with no native
     /// session watcher (gemini/qwen/copilot), the LLM proxy is the only observer
     /// of the tool call, and its expected event must become an AHR tool-boundary
     /// event rather than being dropped. Entries are drained in `event_index`

@@ -21,7 +21,7 @@
 # `ah enroll {install,uninstall,pause,resume,…}` — operators never have
 # to `nixos-rebuild switch` to add or change enrollments.
 #
-# See specs/Public/Executor-Enrollment.md §2.3.2 for design details.
+# See specs/Executor-Enrollment.md §2.3.2 for design details.
 
 {
   config,

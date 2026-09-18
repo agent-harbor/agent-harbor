@@ -27,7 +27,7 @@
 //!
 //! Extracted into the library crate so both integration-test files share one
 //! copy — see the M7 milestone in
-//! `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`.
+//! `milestones/Multi-Version-Agent-Compatibility.milestones.org`.
 
 use std::collections::HashSet;
 use std::ffi::OsString;

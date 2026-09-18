@@ -1011,8 +1011,8 @@ struct ParityRow {
 #[test]
 fn verify_cli_rest_parity() -> Result<()> {
     let root = repo_root();
-    let cli_rows = parse_parity_rows(&root.join("specs/Public/CLI.md"))?;
-    let api_rows = parse_parity_rows(&root.join("specs/Public/REST-Service/API.md"))?;
+    let cli_rows = parse_parity_rows(&root.join("specs/CLI.md"))?;
+    let api_rows = parse_parity_rows(&root.join("specs/REST-Service/API.md"))?;
 
     let cli_set: BTreeSet<_> = cli_rows.iter().cloned().collect();
     let api_set: BTreeSet<_> = api_rows.iter().cloned().collect();

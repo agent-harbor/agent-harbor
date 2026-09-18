@@ -3,7 +3,7 @@
 
 //! The [`NotificationRouter`] trait + its A.6 implementation, [`BasicNotificationRouter`].
 //!
-//! See `specs/Public/Notification-Routing.md` § "Rust API for Sources"
+//! See `specs/Notification-Routing.md` § "Rust API for Sources"
 //! for the wire contract.
 //!
 //!   1. Persist the [`Notification`].
@@ -725,7 +725,7 @@ impl BasicNotificationRouter {
 
     /// Publish a **level-triggered** (condition-mirrored) notification.
     ///
-    /// See `specs/Public/Notification-Routing.md` § "Level-triggered
+    /// See `specs/Notification-Routing.md` § "Level-triggered
     /// (condition-mirrored) notifications".  Keyed by a stable
     /// `correlation_id`, a level-triggered source republishes on every
     /// evaluation pass:

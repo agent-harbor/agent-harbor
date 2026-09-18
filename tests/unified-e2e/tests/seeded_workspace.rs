@@ -26,7 +26,7 @@ fn test_seeded_workspace_structure() {
     let expected_files: Vec<&str> = vec![
         ".ah/memory/preferences.md",
         ".ah/memory/decisions.md",
-        "specs/Public/Feature-Spec.md",
+        "specs/Feature-Spec.md",
         "Feature.milestones.org",
         "src/.gitkeep",
         "tests/.gitkeep",
@@ -202,7 +202,7 @@ fn test_memory_files_have_content() {
 /// Verify the feature spec has correct front matter and content.
 #[test]
 fn test_feature_spec_content() {
-    let spec = std::fs::read_to_string(fixture_dir().join("specs/Public/Feature-Spec.md"))
+    let spec = std::fs::read_to_string(fixture_dir().join("specs/Feature-Spec.md"))
         .expect("Failed to read Feature-Spec.md");
 
     // YAML front matter
@@ -253,7 +253,7 @@ fn test_milestone_references_spec() {
     );
 
     // The referenced spec must actually exist
-    let spec_path = fixture_dir().join("specs/Public/Feature-Spec.md");
+    let spec_path = fixture_dir().join("specs/Feature-Spec.md");
     assert!(
         spec_path.exists(),
         "Referenced spec must exist at {}",

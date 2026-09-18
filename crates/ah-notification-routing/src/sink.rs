@@ -6,7 +6,7 @@
 //! publish time.
 //!
 //! Mirrors the spec's "Sink Trait" section (see
-//! `specs/Public/Notification-Routing.md`).  This is the A.2 deliverable
+//! `specs/Notification-Routing.md`).  This is the A.2 deliverable
 //! that establishes the trait shape; the only sink that ships at A.2 is
 //! [`WebUiInboxSink`](crate::sinks::WebUiInboxSink).  Subsequent
 //! milestones add `ChatSessionSink`, `EmailSink`, `WebhookSink`, etc.

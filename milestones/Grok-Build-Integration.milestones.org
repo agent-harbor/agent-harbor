@@ -1,0 +1,1105 @@
+#+TITLE: Grok Build CLI Integration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Campaign complete; final M16 sign-off evidence recorded
+  :last_updated: 2026-07-03
+  :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
+  :current_milestone: M16
+  :executive_summary: Full Grok Build CLI parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Achieve full Grok Build CLI (`grok`) support in every Agent Harbor integration surface at parity with tier-1 agents (Claude Code, Codex, Gemini, Cursor) and tier-2 agents (OpenCode, Goose): core adapter, credentials management (add/import/reauth/reload/fault switching), monitoring/MITM/AHR fusion, session forking/time-travel, all E2E matrices, REST/TUI/WebUI catalog, health/models CLI, Nix packaging, and documentation.
+  :related_specs: [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:LLM-API-Proxy-MITM.status.md][LLM API Proxy MITM Status]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/Credentials-Integration-Guide.md][Credentials Integration Guide]], [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:../specs/CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]], [[file:OpenCode-Integration.plan.org][OpenCode Integration (reference campaign)]], [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]], [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]], [[file:agent-harbor-public/ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
+  :END:
+
+  Grok Build CLI is xAI's terminal coding agent (`grok`, currently v0.2.x). It is
+  distinct from the browser Grok chat adapter already present in the Electron app.
+  The binary provides:
+
+  - *Interactive TUI* (default) and *headless* modes (`--single`, `--output-format json|streaming-json`)
+  - *ACP over stdio* via `grok agent stdio` (primary integration path)
+  - *Session persistence* under `~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/`
+    with `chat_history.jsonl`, `events.jsonl`, and `updates.jsonl`
+  - *Credentials* at `~/.grok/auth.json` and config at `~/.grok/config.toml`
+  - *API endpoint overrides* (`--xai-api-base-url`, `--cli-chat-proxy-base-url`) for LLM API Proxy routing
+  - *Resume/continue* (`--resume`, `--continue`, `--fork-session`)
+
+  This campaign is the authoritative checklist for *full* Grok Build support. No
+  integration surface may remain stubbed, undocumented, or silently degraded. The
+  browser Grok chat adapter (Electron =ask-expert= / =--service grok=) is out of
+  scope; this campaign covers only the Grok Build CLI binary (=grok=).
+
+  *Monitoring and AHR event fusion* are first-class requirements, not optional
+  add-ons. Per [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], a recorded session
+  fuses observations from five sources: PTY bytes, LLM API proxy/MITM
+  (=LlmRequest= + expected tool_use events), command-trace shim snapshot triggers,
+  session file watcher events, and snapshot provider output. Direct launchers
+  (=ah grok=) enable monitoring by default; =--no-monitoring= records an explicit
+  degraded capability profile (=event_fusion: session-files-only=). Production
+  monitoring uses =llm-api-proxy raw-tls-mitm-launch= with per-agent transport
+  policy (native connect redirection, Node shim, or explicit base-URL override) —
+  see [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]] and the existing
+  =just test-mitm-{claude,codex,cursor,gemini,opencode}= harness. Grok must join
+  the =transparent_capture_ahr= and =secret_shield_matrix= agent-shape vectors once
+  provider hosts, parsers, and trust injection are validated.
+
+** Integration Surface Map (parity checklist)
+
+   The table below is the authoritative *full-parity* scope checklist. Tier-1
+   reference agents are Claude Code, Codex, Gemini, and Cursor (credentials +
+   MITM + managed homes). Tier-2 references are OpenCode and Goose (ACP matrices,
+   API-key credential paths). Every row must be complete before M16 closes.
+
+   | Surface | Reference implementation | Grok target |
+   |---------|------------------------|-------------|
+   | Agent spec document | specs/3rd-Party-Agents/OpenCode.md | specs/3rd-Party-Agents/Grok-Build.md |
+   | AgentExecutor trait | crates/ah-agents/src/opencode.rs | crates/ah-agents/src/grok.rs |
+   | Feature flag + registry | ah-agents/Cargo.toml, lib.rs | `grok-build` feature |
+   | AgentSoftware enum | ah-domain-types/src/agent.rs | `AgentSoftware::Grok` |
+   | `ah agent start --agent grok` | ah-cli/src/agent/start.rs | 8 integration points |
+   | Direct launcher `ah grok` | ah-cli/src/agent_launchers.rs | `GrokArgs` + define_agent_launcher! |
+   | ACP binary launch | `opencode-local acp`, `goose acp` | `grok agent stdio` |
+   | Test AgentType | acp-client-runs-scenario/src/agent_types.rs | `AgentType::Grok` |
+   | Agent launcher spawn | acp-client-runs-scenario/src/agent_launcher.rs | proxy env + synthetic HOME |
+   | Output matcher | output_matchers/opencode.rs | output_matchers/grok.rs |
+   | Session watcher | session_watchers/opencode.rs | session_watchers/grok.rs |
+   | Session writer | opencode_session/ | grok_session/ (forking) |
+   | Observed-events AgentType | ah-core/src/observed_events.rs | `AgentType::Grok` |
+   | ACP matrix tests | matrix_simple.rs, matrix_tools.rs, … | add Grok to agent vectors |
+   | Native TUI harness matrix | native_tui_harness.rs, matrix_native_tui.rs | Grok session watcher path |
+   | Direct launcher tests | launcher_recording.rs | `test_all_agent_launchers_exist` |
+   | Anti-halting matrix | agent-matrix/stuck-commands/ | claude/codex pattern for grok |
+   | Resume / AHR matrix | resume_from_ahr_matrix.rs | Grok resume semantics |
+   | AgentSoftware helpers | has_direct_launcher, supports_acp, supports_resume, proxy_agent_type, from_str_flexible, display_name, acp_binary_name, acp_args | all match arms for Grok |
+   | Vendor submodule / Nix | vendor/opencode, flake overrides | vendor/grok or nixpkgs package + flake hook |
+   | Hooks / checkpoint / MCP research | agent spec template sections | documented in Grok-Build.md (feeds time-travel + MCP launch) |
+   | supports_credentials() | Codex/Claude/Cursor/Gemini | Grok in credential_capable_variants or documented deferral |
+   | ah credentials add | credentials/commands.rs + CredentialAcquirer | OAuth/device-auth/API-key acquisition flows |
+   | ah credentials import | per-agent import paths | import from ~/.grok/auth.json |
+   | ah credentials reauth --method web | web_reauth.rs | xAI OAuth via browser profile |
+   | AH-managed agent home projection | start.rs proxy-session prep | project stored account → synthetic ~/.grok |
+   | probe-agent-credential-reload | scripts/probe_agent_credential_reload.py | grok probe spec + reload behavior table |
+   | Credential fault switching | Fault-Injection doc agent matrix | auth_mode, reload static/dynamic, subscription vs API key |
+   | CredentialAcquirer trait | credential_acquisition.rs | interactive acquisition for ah credentials add |
+   | common_agent_flags | --grok-model, ACP mapping tests | mirror goose/opencode tests |
+   | ah session-file CLI | session_file_cmd.rs SessionFileAgent | Grok watcher + AHR export |
+   | ah agent models | agent/models.rs | grok model catalog or ACP probe |
+   | message_detector wiring | message_detector.rs | GrokOutputMatcher (not NullOutputMatcher) |
+   | Session forker production | session_forker register_writer | AgentType::Grok writer on REST/time-travel path |
+   | recording_env_vars_for_agent | agent_launchers.rs | Grok synthetic HOME / API env |
+   | Scenario tool profiles | llm-api-proxy tool_profiles.rs | map_grok_tool_call + valid_tools |
+   | Anti-halting shape | llm-api-proxy anti_halting.rs | Grok stall detection if non-standard |
+   | Health probe module | health/agents/grok.rs | version + auth.json probe |
+   | TUI agent picker priority | agents_selector_model.rs PRIORITY | include grok |
+   | REST/OpenAPI AgentSoftware | ah-rest-server models + handlers | schema includes grok; launch tests |
+   | WebUI catalog | REST-driven agent list | Grok appears from catalog API |
+   | Extended E2E matrices | agent_session_capture, harness_parity, session_format_*, sandboxed_matrix_*, acp_bridge_parity | Grok in all agent vectors |
+   | Sandbox modes matrix | agent-matrix/sandbox-modes/ | grok_sandbox_modes.rs |
+   | task-executor-integration | e2e task-executor ACP wrappers | grok path if REST executor uses agents |
+   | agent-requests fixtures | agent-requests/{codex,opencode}/ | agent-requests/grok/ versioned JSON |
+   | test_mitm_agent.py AGENT_SPECS | scripts/test_mitm_agent.py | grok entry paired with just test-mitm-grok |
+   | Nix devshell binary | nix/package-sets/tools.nix | grok on PATH (package or documented overlay) |
+   | Configuration examples | Configuration.md agent-preference | grok in examples |
+   | Research session format doc | docs/research/*-Session-File-Format.md | docs/research/Grok-Session-File-Format.md |
+   | Architecture tables | docs/architecture/agent-integration-architecture.md | Grok row in all tables |
+   | AGENTS.md + CLI.md | command index, session-file, health, implement | ah grok everywhere tier-1 agents appear |
+   | MITM default routes | request_capture_default_routes(Codex) | xAI/cli-chat-proxy hosts for AgentSoftware::Grok |
+   | Transparent MITM wrap | wrap_command_with_transparent_request_capture | Grok in raw-tls-mitm-launch path |
+   | LLM inference parser | llm-api-proxy/src/mitm.rs | xAI chat-completions/responses paths + TokenUsage |
+   | Event fusion correlation | chat_history.jsonl tool call IDs | tool_use_id for EventFusionBuffer |
+   | Transparent AHR matrix | transparent_capture_ahr.rs TRANSPARENT_AHR_CASES | sixth agent shape: grok |
+   | Secret-shield MITM matrix | secret_shield_matrix.rs | grok agent shape |
+   | Snapshot indicator MITM | snapshot_indicator_integration.rs | transparent capture variant for grok |
+   | Manual MITM smoke | just test-mitm-opencode | just test-mitm-grok [ah\|mitmproxy-local\|mitmproxy-connect] |
+   | Monitoring metadata | AHR monitoring.event_fusion | full under monitoring; session-files-only under --no-monitoring |
+   | AHR-Event-Fusion agent table | AHR-Event-Fusion.md §Agent-Specific | Grok session format + timing row |
+
+* Milestones
+
+** M0: Research and Agent Specification
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :END:
+
+   Conduct comprehensive research on Grok Build CLI and produce the agent spec
+   from [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][3rd-Party-Agent-Description-Template.md]].
+   Priority questions: ACP support (`grok agent stdio` protocol), session file
+   schema, credential storage, onboarding bypass, output-option mapping,
+   hook/checkpoint support for Agent Time Travel, and *monitoring transport policy*
+   for transparent MITM (provider hosts, TLS stack, per-process CA injection).
+
+*** Deliverables
+    - [X] Clone or vendor Grok Build source if available; otherwise document closed-source CLI-only research path
+    - [X] Add to =vendor/= submodule or document nixpkgs install if no source repo (see guide Appendix 3 M0)
+    - [X] Create =specs/3rd-Party-Agents/Grok-Build.md= from template with all sections addressed
+    - [X] *Integration path decision*: ACP-first via `grok agent stdio` (document rationale in spec)
+    - [X] Research template questions for custom hooks, checkpointing, and MCP server configuration
+    - [X] Document session directory pattern: =~/.grok/sessions/<encoded-cwd>/<session-uuid>/=
+    - [X] Document credential paths (=~/.grok/auth.json=, =~/.grok/config.toml=)
+    - [X] Complete Agent Harbor output-options mapping table (--output-format, --non-interactive)
+    - [X] Document API endpoint override flags for LLM API Proxy (=--xai-api-base-url=, =--cli-chat-proxy-base-url=, =GROK_CLI_CHAT_PROXY_BASE_URL=)
+    - [X] Document monitoring transport policy per [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]]: production inference hosts (e.g. cli-chat-proxy / api.x.ai), auth hosts to forward untouched (=auth.x.ai=), Rust/native TLS trust path, recommended mode (=ah= integrated MITM vs mitmproxy-local vs mitmproxy-connect)
+    - [X] Document =tool_use_id= / tool-call ID field in =chat_history.jsonl= for [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]] correlation
+    - [X] Note vendor/submodule location if source is vendored (or mark closed-source with CLI-only research)
+    - [X] Add Grok Build to template agent list in =3rd-Party-Agent-Description-Template.md=
+
+*** Verification
+    - test_name: verify_grok_build_spec_exists
+      description: Agent spec file exists with all mandatory template sections populated
+      status: done
+
+** M1: PoC Experimentation with LLM API Proxy
+   :PROPERTIES:
+   :status: done
+   :depends_on: M0
+   :END:
+
+   Validate research empirically by running `grok` against the LLM API Proxy in
+   test-server mode and through the transparent MITM prototype. Capture terminal
+   output (ANSI), headless JSON output, on-disk session artifacts, and plaintext
+   MITM captures. Fill gaps in the spec that CLI help alone cannot answer.
+
+*** Deliverables
+    - [X] Run `grok --single` and `grok -p` headless against proxy with =GROK_CLI_CHAT_PROXY_BASE_URL= (=`--xai-api-base-url=` not required for cli-chat-proxy path; env override confirmed)
+    - [X] Run `grok agent stdio` ACP session against proxy; capture JSON-RPC transcript (=initialize= response + unsolicited notifications; full =session/prompt= blocked on Responses SSE mismatch — documented)
+    - [X] Run manual MITM smoke per [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]]: ad-hoc =llm-api-proxy raw-tls-mitm-launch= (=`just test-mitm-grok= deferred to M17)
+    - [X] Record which MITM mode succeeds: **explicit base-URL override** yes; integrated MITM / mitmproxy modes **no plaintext capture in M1**
+    - [X] Capture plaintext inference request/response paths and provider usage JSON shape (=/v1/responses=, =/v1/chat/completions=, usage fields in PoC section)
+    - [X] Capture sample =chat_history.jsonl=, =events.jsonl=, =updates.jsonl= entries including tool call IDs (session =019f1370-…=, v0.2.73)
+    - [X] Document non-interactive launch recipe for synthetic HOME (no welcome screen with pre-seeded =auth.json=)
+    - [X] Update spec with real session-format examples and output-option fallbacks
+
+*** Verification
+    - test_name: verify_grok_proxy_poc_documented
+      description: Agent spec contains PoC commands, captured artifacts, and proxy env var mapping
+      status: done
+
+** M2: Onboarding Bypass and Minimal Synthetic HOME
+   :PROPERTIES:
+   :status: done
+   :depends_on: M1
+   :END:
+
+   Configure Grok for clean automated launch inside Agent Harbor's synthetic HOME
+   isolation. Document minimal =config.toml= and env vars to skip welcome/auth prompts.
+
+*** Deliverables
+    - [X] Identify all interactive prompts on first launch (=grok login=, welcome, OAuth)
+    - [X] Create minimal config template for synthetic HOME (=~/.grok/config.toml=)
+    - [X] Document env vars: =GROK_HOME= or HOME redirection, =--always-approve=, =--permission-mode=
+    - [X] Verify headless and ACP launches require no human input when credentials pre-seeded
+    - [X] Add "Skip Onboarding" section to agent spec
+
+*** Verification
+    - test_name: test_grok_prepare_launch_noninteractive
+      description: AgentExecutor prepare_launch builds a command that exits 0 with pre-seeded auth in synthetic HOME
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+** M3: Credential Discovery and Adapter Plumbing
+   :PROPERTIES:
+   :status: done
+   :depends_on: M2
+   :END:
+
+   Implement credential path discovery, extraction, and session export/import in
+   the =ah-agents= adapter. This milestone covers *adapter-layer* credential
+   plumbing only; full =ah credentials=* subsystem parity is **M18**.
+
+*** Deliverables
+    - [X] Document =auth.json= schema (OAuth OIDC scopes, API key, enterprise OIDC) and refresh/expiry in agent spec
+    - [X] Document auth modes: =grok login --oauth=, =--device-auth=, =XAI_API_KEY=, =GROK_OIDC_*=
+    - [X] Implement =credential_paths()= and =get_user_api_key()= in grok adapter
+    - [X] Implement =export_session()= / =import_session()= tar.gz round-trip for =~/.grok/=
+    - [X] Research credential reload behavior (static vs dynamic) for Fault-Injection table (feeds M18)
+    - [X] Cross-reference [[file:../specs/Credentials-Management.md][Credentials Management]] §AH-managed agent homes
+
+*** Verification
+    - test_name: test_grok_credential_paths
+      description: credential_paths lists auth.json and config.toml under synthetic HOME
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+    - test_name: test_grok_config_dir
+      description: config_dir returns ~/.grok relative to provided HOME
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+    - test_name: test_grok_get_user_api_key
+      description: get_user_api_key resolves XAI_API_KEY and auth.json token fields
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+** M4: Session File Format Documentation
+   :PROPERTIES:
+   :status: done
+   :depends_on: M1
+   :END:
+
+   Fully document Grok's on-disk session format. This unblocks session watcher,
+   session writer, and Native TUI harness work in M8–M10.
+
+*** Deliverables
+    - [X] Document per-session file roles: =chat_history.jsonl=, =events.jsonl=, =updates.jsonl=, =summary.json=
+    - [X] Capture 5+ example entries covering user/assistant messages, tool calls, tool results, reasoning
+    - [X] Document session ID format (UUID v7) and cwd-encoding scheme for session paths
+    - [X] Document resume/continue semantics (=--resume=, =--continue=, =--fork-session=)
+    - [X] Document =tool_use_id= extraction path from =chat_history.jsonl= tool_calls (fusion correlation key per [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]])
+    - [X] Document session-file update timing (sync vs post-tool) for fusion ordering expectations
+    - [X] Assess surgical trim feasibility for session forking (Agent Time Travel)
+    - [X] Add "Session File Format" section to agent spec with field-level schema
+    - [X] Add Grok row to agent-specific table in [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]]
+
+*** Verification
+    - test_name: verify_grok_session_format_documented
+      description: Agent spec documents all session files with annotated examples
+      status: done
+      file: crates/ah-cli/tests/milestone_lint_grok_session_format_docs.rs
+
+** M5: Core AgentExecutor Implementation
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-29
+   :depends_on: M2 M3
+   :END:
+
+   Implement the =AgentExecutor= trait for Grok Build CLI in =ah-agents=.
+
+*** Deliverables
+    - [X] Create =crates/ah-agents/src/grok.rs= with full =AgentExecutor= implementation
+    - [X] Implement =name()= → ="grok"=, =detect_version()=, =config_dir()= → =.grok=
+    - [X] Implement =prepare_launch()= mapping AH output options to headless =-p=, =--output-format=, model flags
+    - [X] Wire ACP mode launch args (=grok agent stdio=) when =acp_mode= requested
+    - [X] Set =HOME=, =current_dir=, API proxy env vars in launch config
+    - [X] Add =grok-build= feature flag to =crates/ah-agents/Cargo.toml=
+    - [X] Register in =crates/ah-agents/src/lib.rs= (=agent_by_name=, =available_agents=, constructor)
+    - [X] Add =AgentSoftware::Grok= to =crates/ah-domain-types/src/agent.rs= with *all* helper match arms: =has_direct_launcher()=, =supports_acp()=, =supports_resume()=, =proxy_agent_type()= → ="grok"=, =display_name()=, =from_str_flexible("grok"\|"grok-build")=, =acp_binary_name()= / =acp_args()= → =["agent","stdio"]=, =all()=
+    - [X] Wire =grok-build= default feature in =crates/ah-agents/Cargo.toml= default features
+    - [X] Implement =CredentialAcquirer= trait stub (import/extract only; interactive OAuth deferred to M18)
+
+*** Verification
+    - test_name: test_grok_parse_version
+      description: Version parsing handles `grok --version` output format
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+    - test_name: test_grok_agent_name
+      description: name() returns "grok"
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+    - test_name: test_grok_prepare_launch_headless
+      description: prepare_launch maps non-interactive mode to headless =-p= with correct output-format
+      status: done
+      file: crates/ah-agents/src/grok.rs
+
+** M6: CLI Integration and Direct Launcher
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-29
+   :depends_on: M5
+   :END:
+
+   Wire Grok into =ah agent start= and add the =ah grok= direct launcher with
+   sandbox, recording, MCP, and secret-shielding flag parity.
+
+*** Deliverables
+    - [X] Add =AgentSoftware::Grok= to =ah-cli/src/agent/start.rs= (8 integration points)
+    - [X] Add =--grok-model= flag and output-format mapping
+    - [X] Add =GrokArgs= and =define_agent_launcher!(GrokArgs, …)= in =agent_launchers.rs=
+    - [X] Add =ah grok= subcommand to =ah-cli/src/lib.rs= Clap command tree
+    - [X] Map =--acp= to spawn =grok agent stdio= with correct =acp_agent_cmd=
+    - [X] Ensure =build_home_dir()= uses grok-specific naming
+    - [X] Wire monitoring defaults: =ah grok= enables transparent request capture like other direct launchers; =--no-monitoring= disables MITM wrap
+    - [X] Extend =common_agent_flags.rs=: =--grok-model=, ACP =grok agent stdio= mapping, unit tests mirroring goose/opencode
+    - [X] Add =SessionFileAgent::Grok= to =session_file_cmd.rs= with watcher factory and AHR export path; production watcher/writer coverage completed in M8/M10
+    - [X] Implement =recording_env_vars_for_agent(AgentSoftware::Grok)= in =agent_launchers.rs=
+    - [X] Add =request_capture_default_routes(AgentSoftware::Grok)= for cli-chat-proxy.grok.com and api.x.ai
+    - [X] Update =AGENTS.md= and [[file:../specs/CLI.md][CLI.md]] command index with =ah grok=
+
+*** Verification
+    - test_name: test_all_agent_launchers_exist
+      description: ah grok --help succeeds alongside existing nine launchers
+      status: done
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+
+    - test_name: test_grok_wrappable_by_record
+      description: ah grok --help exposes --non-interactive, --no-sandbox, --cwd, --llm-api
+      status: done
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+
+** M7: ACP Mode Test Infrastructure
+   :PROPERTIES:
+   :status: done
+   :depends_on: M5 M6
+   :END:
+
+   Add Grok to the ACP test infrastructure: =AgentType::Grok=, launcher spawn
+   logic, proxy configuration, and dedicated ACP handshake E2E tests.
+
+*** Deliverables
+    - [X] Add =AgentType::Grok= to =tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs=
+    - [X] Implement =binary_names()= → =["grok"]=, =acp_args()= → =["agent", "stdio"]=
+    - [X] Define =GrokCapabilities= (API style, auth requirements, thinking support)
+    - [X] Add =GrokBehavior= with ACP spec compliance notes
+    - [X] Implement spawn logic in =agent_launcher.rs= (proxy URL, synthetic HOME, auth copy)
+    - [X] Add =From<AgentSoftware> for AgentType= mapping for =AgentSoftware::Grok=
+    - [X] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs= with handshake + simple prompt tests
+    - [X] Add Grok agent-requests directory under =agent-requests/grok/= if needed for proxy
+
+*** Verification
+    - test_name: e2e_grok_acp_handshake
+      description: ACP initialize/handshake completes with grok agent stdio
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs
+
+    - test_name: e2e_grok_simple_prompt_response
+      description: Basic prompt/response flow against LLM API Proxy scenario
+      status: done
+      notes: Strengthened 2026-06-30 to require EndTurn and exact assistant text from the Grok LLM API Proxy scenario; verified live with real grok binary/auth.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs
+
+    - test_name: test_agent_capabilities_grok
+      description: AgentCapabilities correctly reports Grok feature flags
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_integration.rs
+
+** M8: Session File Watcher
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-29
+   :depends_on: M4 M5
+   :END:
+
+   Implement =SessionFileWatcher= for Grok's JSONL session files.
+
+*** Deliverables
+    - [X] Create =crates/ah-agents/src/session_watchers/grok.rs=
+    - [X] Parse =chat_history.jsonl= entries (user, assistant, tool_calls, reasoning)
+    - [X] Parse =events.jsonl= / =updates.jsonl= for tool lifecycle if needed (deferred — =chat_history.jsonl= is fusion primary per M4)
+    - [X] Emit =SessionEntryType::AgentMessage=, =ToolUse=, =ToolResult= events
+    - [X] Populate =tool_id= on =ToolUse= / =ToolResult= from Grok tool call IDs for EventFusionBuffer correlation
+    - [X] Feed session watcher events into recorder fusion path (=register_session_event=) when monitoring enabled (watcher emits correlatable events; recorder wiring unchanged — same path as other agents)
+    - [X] Update =infer_agent_type_from_path()= for =/.grok/sessions/= paths
+    - [X] Register watcher factory in =session_watchers/mod.rs=
+    - [X] Wire =GrokOutputMatcher= in =message_detector.rs= and =get_matcher_for_agent()= (M8 stub; full TUI patterns in M9)
+
+*** Verification
+    - test_name: test_grok_parse_assistant_message
+      description: Parses assistant message entries from chat_history.jsonl
+      status: done
+      file: crates/ah-agents/src/session_watchers/grok.rs
+
+    - test_name: test_grok_parse_tool_use
+      description: Parses tool call entries with name, id, and args
+      status: done
+      file: crates/ah-agents/src/session_watchers/grok.rs
+
+    - test_name: test_grok_infer_agent_type_from_path
+      description: infer_agent_type_from_path recognizes Grok session directories
+      status: done
+      file: crates/ah-agents/src/session_watchers/grok.rs
+
+** M9: Output Matcher (Native TUI Mode)
+   :PROPERTIES:
+   :status: done
+   :depends_on: M1 M5
+   :END:
+
+   Implement =AgentOutputMatcher= for Grok's interactive TUI terminal output.
+   Required for Native TUI recording and message detection when not using ACP.
+
+*** Deliverables
+    - [X] Create =crates/ah-agents/src/output_matchers/grok.rs=
+    - [X] Define message indicator patterns from captured ANSI output (M1)
+    - [X] Implement =is_tool_start()=, =is_tool_end()=, =is_agent_message()=
+    - [X] Implement =extract_message_content()= with ANSI stripping
+    - [X] Implement =is_tool_output()= to distinguish tool results from agent text
+    - [X] Register matcher in =output_matchers/mod.rs=
+    - [X] Unit tests using real terminal capture samples from M1
+
+*** Verification
+    - test_name: test_grok_is_agent_message
+      description: Correctly identifies agent message lines vs shell/tool output
+      status: done
+      file: crates/ah-agents/src/output_matchers/grok.rs
+
+    - test_name: test_grok_extract_message_content
+      description: Strips prefixes and ANSI codes from message lines
+      status: done
+      file: crates/ah-agents/src/output_matchers/grok.rs
+
+** M10: Session Writer and Forking Support
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-29
+   :depends_on: M4 M8
+   :END:
+
+   Implement a Grok session writer for Agent Time Travel / session forking,
+   following the OpenCode and Claude Code writer patterns.
+
+*** Deliverables
+    - [X] Create =crates/ah-agents/src/grok_session/= module (or =grok_session_writer.rs=)
+    - [X] Implement =AgentSessionWriter= trait for Grok JSONL format
+    - [X] Support inject-user-message, trim-to-offset, and structural validation
+    - [X] Add =AgentType::Grok= to =crates/ah-core/src/observed_events.rs=
+    - [X] Wire writer into session forking workflow per [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]]
+    - [X] Register =SessionForker::register_writer(AgentType::Grok, …)= on production REST/time-travel launch path (ah-cli / ah-rest-server)
+    - [X] Create =docs/research/Grok-Session-File-Format.md= (mirror Claude/Codex/OpenCode research docs)
+    - [X] Create =tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs=
+
+*** Verification
+    - test_name: e2e_grok_session_writer_round_trip
+      description: Session writer output parses back through Grok session watcher
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs
+
+    - test_name: e2e_grok_real_agent_structural_match
+      description: Writer output structurally matches real grok session files
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/grok_session_writer.rs
+
+    - test_name: test_grok_fork_uses_uuid_resume_and_session_directory_layout
+      description: SessionForker writes Grok forks under .grok/sessions/<encoded-cwd>/<uuid>/, creates companion files, and resumes by UUID instead of chat_history path
+      status: done
+      file: crates/ah-core/src/session_forker.rs
+
+    - test_name: test_grok_launch_config_prefers_resume_identifier_over_path
+      description: Grok launch config passes --resume <session-uuid> and never passes chat_history.jsonl as the resume target
+      status: done
+      file: crates/ah-core/src/session_forker.rs
+
+    - test_name: test_grok_storage_pattern_respects_grok_home_as_base
+      description: GrokSessionWriter treats GROK_HOME as the Grok home itself and does not append an extra .grok directory
+      status: done
+      file: crates/ah-agents/src/grok_session/session_writer.rs
+
+    - test_name: production_session_forker_includes_grok
+      description: Production SessionForker constructor registers GrokSessionWriter with the rest of the production writers
+      status: done
+      file: crates/ah-agents/src/session_writer_registry.rs
+
+    - test_name: native_fork_agent_type_maps_grok_to_core_grok
+      description: REST session branch seeding maps AgentSoftware::Grok to the core Grok forking writer path
+      status: done
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: seed_native_session_for_branch_writes_grok_resume_layout
+      description: REST session branch seeding uses the production SessionForker and writes Grok chat_history plus companion files under the encoded-cwd UUID resume layout
+      status: done
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: test_prepare_grok_resume_home_uses_uuid_session_layout
+      description: ACP e2e launcher resume mode builds a synthetic GROK_HOME with encoded cwd, UUID session directory, chat_history.jsonl, summary.json, updates.jsonl, and rewind_points.jsonl
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
+
+    - test_name: test_grok_resume_session_id_rejects_non_uuid_path_resume
+      description: ACP e2e launcher refuses invalid non-UUID Grok resume identifiers instead of silently using a bad resume token
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
+
+    - test_name: test_grok_resume_session_id_prefers_uuid_parent_directory
+      description: ACP e2e launcher derives the UUID resume token from a Grok chat_history.jsonl parent session directory
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
+
+** M11: ACP Matrix Test Extension
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-30
+   :depends_on: M7
+   :END:
+
+   Extend all ACP matrix tests to include =AgentType::Grok=. This is the highest
+   leverage test expansion — one scenario file automatically covers Grok once the
+   agent vector is updated.
+
+*** Deliverables
+    - [X] Add =AgentType::Grok= to agent vectors in =matrix_simple.rs=
+    - [X] Add Grok to =matrix_tools.rs= (read, write, terminal scenarios)
+    - [X] Add Grok to =matrix_multi_turn.rs= and =matrix_advanced.rs=
+    - [X] Add Grok to =matrix_thinking.rs= (skip if Grok lacks thinking blocks)
+    - [X] Add Grok to =matrix_native_permissions.rs= if applicable (N/A — file not present; deferred)
+    - [X] Update =detect_available_agents()= in =agent_launcher.rs=
+    - [X] Update =host_incompatibility_env_var()= for Grok if needed
+    - [X] Document Grok-specific skip conditions in matrix_runner scenario compatibility
+    - [X] Fix =From<AgentSoftware> for AgentType= so =Grok= maps to =AgentType::Grok= (not OpenCode fallback)
+    - [X] Add =TryFrom<AgentType> for AgentSoftware= for =AgentType::Grok=
+    - [X] Add Grok to =agent_session_capture_matrix.rs=, =matrix_harness_parity.rs=, =api_styles.rs=, =expected_events.rs=
+    - [X] Add =map_grok_tool_call= and =valid_tools= entry in =llm-api-proxy/src/scenario/tool_profiles.rs=
+    - [X] Add =agent-requests/grok/= fixture directory for proxy request-shape tests
+
+*** Verification
+    - test_name: matrix_simple_text
+      description: simple_text scenario passes for Grok when binary available
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_simple_text= after Grok local-proxy dummy xAI API-key seeding; Grok passed with Passed: 6, Failed: 0, Skipped: 0 and no skipped-tests directory.
+
+    - test_name: matrix_tool_read_file
+      description: tool_read_file scenario passes for Grok
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_tool_read_file= after bounding ACP initialize/scenario runtime. Grok executed and passed with no skip or tolerated timeout. Matrix summary was Passed: 4, Failed: 0, Skipped: 0, with no skipped-tests directory.
+
+    - test_name: matrix_multi_turn
+      description: multi-turn scenario passes for Grok
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_multi_turn.rs
+      notes: Verified 2026-06-30 with =just test-rust-single matrix_multi_turn= after bounded runtime handling; =matrix_multi_turn_basic= and =matrix_multi_turn_context= both passed with Grok passing. Each matrix summary was Passed: 4, Failed: 0, Skipped: 0, with no skipped-tests directory.
+
+** M12: Native TUI Harness Matrix Extension
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-30
+   :independent_verification: passed
+   :depends_on: M8 M9 M10
+   :END:
+
+   Enable Grok in the Native TUI harness matrix so session-file-based event
+   capture is tested alongside ACP mode.
+
+*** Deliverables
+    - [X] Add Grok availability checks to =NativeTuiHarness= factory
+    - [X] Add Grok to =matrix_native_tui.rs= agent vectors
+    - [X] Verify session watcher + output matcher event parity for Grok scenarios
+    - [X] Add Grok-specific native TUI test file if matrix skips are too broad (not needed — explicit Grok matrix tests run directly and passed)
+    - [X] Add Grok to =native_tui_parity.rs=, =session_format_roundtrip.rs=, =session_format_scenarios.rs=
+    - [X] Update =harness_matrix.rs= platform/availability checks
+
+*** Verification
+    - test_name: matrix_native_tui_simple_text
+      description: Native TUI harness captures Grok session events for simple_text scenario
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+      notes: Independently re-verified 2026-08-19 against Grok 0.2.82. Grok's native single-turn command had correctly captured stdout, but an empty PTY projection erased it before the terminal-output assertion. =drain_pty_output= now preserves real piped command output when no PTY bytes exist, and initialization clears prior-run output. Deterministic regressions =grok_command_output_survives_empty_pty_projection= and =grok_capture_reset_discards_output_from_the_previous_run= passed. The live test requires non-empty terminal output and captures =The answer is 4.= independently from both the session watcher and output matcher; it passed twice consecutively in focused runs, then again in the full package and unqualified workspace runs without a selected-test skip or timeout.
+
+    - test_name: test_native_tui_harness_grok_creation
+      description: NativeTuiHarness instantiates for Grok when binary and watcher available
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_native_tui_harness_grok_creation=. The Grok NativeTuiHarness builder instantiated when the binary was available and =.grok/sessions/.../chat_history.jsonl= selected the Grok watcher; reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory. Supporting harness checks =test_grok_native_tui_command_writes_config_and_auth_env=, =test_grok_session_directory_uses_synthetic_grok_home=, and =test_grok_session_discovery_finds_nested_chat_history= also passed with no skipped-tests directory.
+
+** M13: Launcher, Recording, and Sandbox Matrix Extension
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-30
+   :depends_on: M6 M7
+   :END:
+
+   Extend direct-launcher integration tests and sandbox matrix to cover Grok.
+
+*** Deliverables
+    - [X] Add Grok to =launcher_codex_basic_scenario= pattern (=launcher_grok_basic_scenario=)
+    - [X] Add Grok recording parity test vs =ah agent start --agent grok=
+    - [X] Add Grok to =rest_api_sandbox_matrix.rs= agent selection
+    - [X] Add Grok to =sandboxed_matrix_{simple,fs_isolation,sandbox_properties}.rs=
+    - [X] Add Grok to =acp_bridge_parity.rs= and =rest_harness_real_agent.rs= where applicable
+    - [X] Verify =--llm-api= flag propagates through =ah grok= to the Grok local proxy env route (=GROK_CLI_CHAT_PROXY_BASE_URL=, =GROK_API_BASE_URL=, =GROK_MODELS_BASE_URL=)
+
+*** Verification
+    - test_name: launcher_grok_basic_scenario
+      description: ah grok executes scenario via LlmMockServer and writes expected files
+      status: done
+      file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
+      notes: Verified 2026-06-30 with =just test-rust-single launcher_grok_basic_scenario=. The Grok launcher executed the basic file-writing scenario through =llm-api-proxy=, created the expected artifact, and archived a Grok proxy request proving the =--llm-api= route was used; reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
+
+    - test_name: launcher_grok_sandbox_on_by_default
+      description: ah grok runs in sandbox by default
+      status: done
+      file: crates/ah-cli/src/common_agent_flags.rs
+      notes: Verified 2026-06-30 with =just test-rust-single launcher_grok_sandbox_on_by_default=. The launcher argument conversion for =ah grok= enables sandboxing by default and selects the local sandbox profile; reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
+
+    - test_name: grok_launcher_command_uses_direct_launcher_shape
+      description: task execution uses the direct =ah grok= launcher path instead of falling back to =ah agent start --agent grok=
+      status: done
+      file: crates/ah-core/src/agent_executor.rs
+      notes: Verified 2026-06-30 with =just test-rust-single grok_launcher_command_uses_direct_launcher_shape=. The command shape starts with the resolved =ah= binary, invokes =grok= directly, passes the selected model and session id, and does not contain =agent start --agent grok=.
+
+    - test_name: recording_command_disables_inner_recorder_for_grok_launcher
+      description: recording wrapper keeps Grok on the direct launcher path and disables nested recording
+      status: done
+      file: crates/ah-core/src/agent_executor.rs
+      notes: Verified 2026-06-30 with =just test-rust-single recording_command_disables_inner_recorder_for_grok_launcher=. The wrapper uses =ah agent record -- ... ah grok --no-record --no-sandbox=, forwards the task-manager socket once, and does not fall back to =ah agent start --agent grok=.
+
+    - test_name: m13_grok_rest_and_sandbox_matrix_cells
+      description: REST sandbox and sandboxed matrix coverage includes Grok simple, write-isolation, and sandbox-profile cells
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/sandboxed_matrix_simple.rs
+      notes: Verified 2026-06-30 with =just test-rust-package acp-client-runs-scenario -E '"test(/test_grok_simple_rest_api_matrix_cell|test_grok_write_isolation_via_rest_api|test_grok_sandbox_profile_matrix_cell/)"'=. All three Grok cells passed with no ignored tests; coverage spans =sandboxed_matrix_simple.rs=, =sandboxed_matrix_fs_isolation.rs=, and =sandboxed_matrix_sandbox_properties.rs=.
+
+    - test_name: m13_grok_acp_bridge_and_rest_harness
+      description: ACP bridge parity and REST real-agent harness include Grok command/model coverage
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/acp_bridge_parity.rs
+      notes: Verified 2026-06-30 with =just test-rust-package acp-client-runs-scenario -E '"test(/test_builder_bridge_mode_with_grok_agent_cmd|test_grok_acp_command_matches_current_cli|grok_real_agent_mode_uses_grok_model|test_rest_api_agent_type_discovery/)"'=. All four targeted Grok coverage tests passed.
+
+    - test_name: m13_grok_llm_api_proxy_route
+      description: Grok launcher and REST paths propagate local proxy model/base-url configuration without real xAI credentials
+      status: done
+      file: crates/ah-agents/src/grok.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_grok_prepare_launch_headless=, =just test-rust-package ah-rest-server -E '"test(grok_llm_provider_env_uses_grok_proxy_vars)"'=, and =just test-rust-package llm-api-proxy -E '"test(scenario_models_include_grok_models_for_grok_agent)"'=. The launcher writes proxy-backed Grok config, seeds dummy local API-key behavior, exposes =GROK_CLI_CHAT_PROXY_BASE_URL=, =GROK_API_BASE_URL=, and =GROK_MODELS_BASE_URL=, and the proxy advertises Grok models for ACP model selection.
+
+** M14: Resume, Anti-Halting, and Fault-Injection Matrix
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-06-30
+   :depends_on: M7 M10
+   :END:
+
+   Extend resume/AHR, anti-halting stuck-command, and credential fault-injection
+   matrices to include Grok.
+
+*** Deliverables
+    - [X] Add Grok to =resume_from_ahr_matrix.rs= (or document resume limitations)
+    - [X] Add =grok_stuck_commands.rs= in =tests/agent-matrix/stuck-commands/tests/=
+    - [X] Add Grok to =just probe-agent-fault-matrix= agent list
+    - [X] Add Grok to =session_file_ahr_agreement.rs= agent matrix
+    - [X] Add Grok to =cross_client_resume.rs= because ACP/session-file resume is supported
+    - [X] Add =grok= to =scripts/probe_agent_credential_reload.py= and =just probe-agent-credential-reload-all=
+    - [X] Add Grok inference paths to =scripts/probe_agent_fault_matrix.py=
+    - [X] Document Grok row in [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] (auth_mode, reload behavior, proxy switching, billing model)
+    - [X] Document Grok resume/fork semantics in agent spec
+
+*** Verification
+    - test_name: e2e_grok_resume_from_checkpoint
+      description: Grok resumes session from AHR checkpoint when supported
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs
+      notes: Verified 2026-06-30 with =just test-rust-single e2e_grok_resume_from_checkpoint=. The test migrated an AHR checkpoint into Grok's UUID-based =chat_history.jsonl= layout under synthetic =GROK_HOME=, resumed Grok through the local proxy with dummy xAI credentials, and reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
+
+    - test_name: grok_stuck_command_interactive_stdin
+      description: Anti-halting detects and recovers from interactive stdin hang
+      status: done
+      file: tests/agent-matrix/stuck-commands/tests/grok_stuck_commands.rs
+      notes: Verified 2026-06-30 with =just test-rust-single grok_stuck_command_interactive_stdin=. Grok executed the interactive-stdin stuck-command scenario through the local proxy, anti-halting detected and recovered from the hang, and the run reported 1 passed, 0 failed, 0 ignored, with no skipped-tests directory.
+
+    - test_name: session_file_agreement_grok
+      description: Grok native session file events and AHR events agree for the all-events scenario
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs
+      notes: Verified 2026-06-30 with =just test-rust-single session_file_agreement_grok=. The REST executor Grok watcher captured 9 tool-use events and 9 tool-result events from =chat_history.jsonl=, and AHR tool names exactly matched the native Grok session file.
+
+    - test_name: cross_client_resume_claude_to_grok
+      description: Claude-origin AHR history can be converted to a Grok resume session file
+      status: done
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/cross_client_resume.rs
+      notes: Verified 2026-06-30 with =just test-rust-single cross_client_resume_claude_to_grok=. The test reconstructed Claude-origin AHR history, converted it through the Grok session writer, and wrote a structurally valid Grok =chat_history.jsonl= resume file.
+
+** M15: Nix Packaging, Health, Catalog, and UI Surfaces
+   :PROPERTIES:
+   :status: done
+   :depends_on: M5 M6
+   :completed: 2026-06-30
+   :END:
+
+   Ensure `grok` is available in the Nix dev shell, discoverable by health probes,
+   listed in agent catalogs, and selectable in TUI/WebUI/REST surfaces.
+
+*** Deliverables
+    - [X] Add Grok Build CLI to =nix/package-sets/tools.nix= devshell (uses =pkgs.grok= when available; otherwise installs documented =grok-install-note= hook)
+    - [X] Create =crates/ah-cli/src/health/agents/grok.rs= and wire in =health/agents/mod.rs=
+    - [X] Implement =ah agent models --agent grok= in =agent/models.rs= through deterministic catalog fallback
+    - [X] Add Grok to agent catalog in =crates/ah-core/src/agent_catalog.rs= and =agent_catalog_tests.rs=
+    - [X] Add Grok to TUI =agents_selector_model.rs= PRIORITY list
+    - [X] Verify WebUI/REST catalog exposes Grok via OpenAPI =AgentSoftware= schema (=public-repo/api/openapi.json= generated from =ah-rest-api-contract=)
+    - [X] Add Grok to =Configuration.md= =agent-preference= examples and =supported_agents= docs
+    - [X] Verify =agent_by_name("grok")= and =available_agents()= include Grok
+    - [X] Add =grok_sandbox_modes.rs= in =tests/agent-matrix/sandbox-modes/tests/=
+
+*** Verification
+    - test_name: test_available_agents_includes_grok
+      description: available_agents() returns grok when feature enabled
+      status: done
+      file: crates/ah-agents/src/lib.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_available_agents_includes_grok=. The test asserts =available_agents()= contains =grok= and =agent_by_name("grok")= resolves the Grok executor; nextest reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: test_agent_catalog_lists_grok
+      description: Agent catalog includes Grok with correct display name
+      status: done
+      file: crates/ah-core/tests/agent_catalog_tests.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_agent_catalog_lists_grok=. The test asserts the default catalog contains =AgentSoftware::Grok=, display name =Grok Build=, default model =grok-build=, the fast composer model, and code/file/terminal capabilities; nextest reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: test_list_models_for_grok
+      description: =ah agent models --agent grok= returns catalog models without requiring live Grok
+      status: done
+      file: crates/ah-cli/src/agent/models.rs
+      notes: Verified 2026-06-30 with =just test-rust-single test_list_models_for_grok=. The test reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: test_openapi_agent_software_schema_includes_grok
+      description: Generated and checked-in OpenAPI =AgentSoftware= schema include Grok
+      status: done
+      file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
+      notes: Verified 2026-06-30 with =just test-rust-package ah-rest-api-contract test_openapi_agent_software_schema_includes_grok=. The test reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: catalog_load_auto_selects_grok_before_unprioritized_agents
+      description: TUI auto-selection priority includes Grok ahead of unprioritized agents
+      status: done
+      file: crates/ah-tui/tests/model_viewmodel_tests.rs
+      notes: Verified 2026-06-30 with =just test-rust-package ah-tui catalog_load_auto_selects_grok_before_unprioritized_agents=. The test reported 1 passed, 0 failed, 0 ignored.
+
+    - test_name: grok_sandbox_modes
+      description: Grok direct launcher runs under default, no-sandbox, and allow-network sandbox modes with a deterministic fake Grok binary
+      status: done
+      file: tests/agent-matrix/sandbox-modes/tests/grok_sandbox_modes.rs
+      notes: Verified 2026-06-30 with =just test-rust-package agent-matrix-sandbox-modes fake_grok_contract_self_check cell_grok_default_sandbox cell_grok_no_sandbox cell_grok_allow_network=. The run reported 4 passed, 0 failed, 0 ignored; the 5 skipped tests were non-selected tests filtered out by the command.
+
+** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M5 M6 M8
+   :END:
+
+   Wire Grok into the production monitoring path so recorded sessions achieve
+   =event_fusion: full= per [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]]. This
+   milestone covers transparent =raw-tls-mitm-launch= integration, xAI provider
+   parsing, automated no-provider AHR matrix tests, and manual smoke harness parity
+   with the five existing =just test-mitm-*= agents.
+
+*** Deliverables
+    - [X] Add =AgentSoftware::Grok= branch to =request_capture_default_routes()= in =crates/ah-cli/src/agent_launchers.rs= with xAI/cli-chat-proxy production hosts (and separate forward-only routes for =auth.x.ai= OAuth traffic)
+    - [X] Select per-agent CA/shim policy in =request_capture_ca_injection()= and =request_capture_node_connect_shim()= for Grok (Rust binary — validate native connect redirection + =SSL_CERT_FILE=/=CURL_CA_BUNDLE= vs Node shim)
+    - [X] Extend =is_known_llm_inference_endpoint()= and MITM usage parsers in =crates/llm-api-proxy/src/mitm.rs= for xAI/Grok inference paths (chat-completions, responses, or cli-chat-proxy RPC shapes observed in M1)
+    - [X] Emit semantic LLM proxy notifications (=ExpectedEvent= with =tool_use_id=) consumable by =EventFusionBuffer= in =crates/ah-recorder/src/event_fusion.rs=
+    - [X] Add Grok case to =TRANSPARENT_AHR_CASES= in =crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs= with provider-shaped local TLS upstream (no live xAI calls)
+    - [X] Add Grok agent shape to =crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs=
+    - [X] Add transparent-capture snapshot-indicator variant for Grok in =crates/ah-tui/tests/snapshot_indicator_integration.rs= (or sibling matrix) requiring =monitoring.event_fusion == "full"= and token-bearing =LlmRequest=
+    - [X] Add =just test-mitm-grok [mode]= to =Justfile= and =scripts/test_mitm_agent.py= =AGENT_SPECS["grok"]= entry
+    - [X] Document transport findings in [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]]
+    - [X] Verify =ah agent record -- ah grok ...= and =ah agent record -- ah agent start --agent grok ...= produce AHR with correlated =LlmRequest=, =RecSnapshot=, and session-file events where tool IDs align
+    - [X] Verify =ah grok --no-monitoring= records explicit degraded profile (=event_fusion: session-files-only=, =llm_request_capture: false=) per [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]] §Monitoring Modes
+    - [X] Update =request_capture_default_routes_cover_supported_agent_hosts= unit test for Grok routes
+
+*** Verification
+    - test_name: transparent_request_capture_ahr_matrix_records_llm_requests
+      description: Transparent-capture AHR matrix includes grok shape and persists LlmRequest with token usage
+      status: passed 2026-07-02 — =just test-rust-single transparent_request_capture_ahr_matrix_records_llm_requests= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
+
+    - test_name: e2e_secret_shield_matrix_agent_sees_real_value
+      description: Secret-shield MITM matrix includes grok shape; agent receives rehydrated secrets
+      status: passed 2026-07-02 — =just test-rust-single e2e_secret_shield_matrix_agent_sees_real_value= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-command-trace-e2e-tests/tests/secret_shield_matrix.rs
+
+    - test_name: request_capture_default_routes_cover_supported_agent_hosts
+      description: request_capture_default_routes returns xAI/cli-chat-proxy hosts for AgentSoftware::Grok
+      status: passed 2026-07-02 — =just test-rust-single request_capture_default_routes_cover_supported_agent_hosts= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-cli/src/agent_launchers.rs
+
+    - test_name: test_grok_monitoring_capability_full
+      description: ah agent record + ah grok records monitoring.event_fusion full when monitoring enabled
+      status: passed 2026-07-02 — =just test-rust-single test_grok_monitoring_capability_full= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
+
+    - test_name: test_grok_monitoring_capability_degraded
+      description: ah grok --no-monitoring records event_fusion session-files-only without claiming LlmRequest capture
+      status: passed 2026-07-02 — =just test-rust-single test_grok_monitoring_capability_degraded= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
+
+    - test_name: verify_just_test_mitm_grok_documented
+      description: just test-mitm-grok target exists and Monitoring Transport doc lists Grok findings
+      status: passed 2026-07-02 — =just test-rust-single verify_just_test_mitm_grok_documented= (1 passed, 0 failed, 0 ignored; no skipped-tests directory)
+      file: crates/ah-cli/tests/milestone_lint_grok_session_format_docs.rs
+
+** M18: Full Credentials Management Parity
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3 M5 M6 M17
+   :END:
+
+   Achieve tier-1 credential-management parity with Claude/Codex/Gemini/Cursor:
+   interactive acquisition, stored-credential import, web re-auth, AH-managed home
+   projection, refresh-usage, and documented fault-switching behavior.
+
+*** Deliverables
+    - [X] Add Grok to =AgentSoftware::supports_credentials()= and =credential_capable_variants()=.
+    - [X] Implement =ah credentials add grok [name]= with =CredentialAcquirer= in =grok.rs=: native =grok login= acquisition, deterministic =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= API-key import path, and browser environment override support for web re-auth. AH does not expose a Grok-specific =--device-auth= method flag; upstream =grok login --device-auth= exists, but the current AH credentials command surface has no safe per-agent device method, so this is documented instead of faked.
+    - [X] Implement =ah credentials import grok [name]= from =$GROK_HOME/auth.json= or =~/.grok/auth.json=, with =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= fallback when no auth file exists.
+    - [X] Implement =ah credentials reauth grok-work --method web --browser-profile …= via =web_reauth.rs= adapter for xAI/Grok login origins (=grok.com=, =auth.x.ai=, =x.ai=).
+    - [X] Wire AH-managed agent home projection: OAuth/session accounts project to synthetic =~/.grok/auth.json=; API-key accounts launch with =XAI_API_KEY= because flat API keys are not native Grok =auth.json= syntax.
+    - [X] Implement proxy-side stored-credential extraction for transparent MITM, preserving subscription OAuth bearer vs =XAI_API_KEY= / =GROK_CODE_XAI_API_KEY= API-key billing modes.
+    - [X] Document per-agent capability row in [[file:../specs/Credentials-Management.md][Credentials Management]] §agent matrix (reload behavior, subscription strategy, proxy switching).
+    - [X] Complete Grok row in [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] with empirical =just probe-agent-credential-reload grok 90= result: installed Grok =0.2.73= cached the xAI OAuth bearer across post-fault retries after =auth.json= rewrite, so active-run recovery must use proxy-side auth switching.
+    - [X] Do not add fake Grok =verify= or =refresh-usage= support: no stable xAI/Grok usage metadata surface is exposed for AH to consume. This limitation is documented in [[file:../specs/Credentials-Management.md][Credentials Management]].
+
+*** Verification
+    - test_name: test_grok_supports_credentials
+      description: AgentSoftware::supports_credentials includes Grok when acquisition is implemented
+      status: passed — =just test-rust-single test_grok_supports_credentials=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-domain-types/src/agent.rs
+
+    - test_name: test_credentials_add_grok_imports_auth_json
+      description: ah credentials import grok extracts tokens from synthetic auth.json fixture
+      status: passed — =just test-rust-single test_credentials_add_grok_imports_auth_json=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/tests/credentials_commands.rs
+
+    - test_name: test_grok_managed_home_projection
+      description: Stored credential account projects to synthetic ~/.grok/auth.json before agent launch
+      status: passed — =just test-rust-single test_grok_managed_home_projection=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: verify_probe_agent_credential_reload_grok
+      description: just probe-agent-credential-reload grok completes and documents reload behavior
+      status: passed — =just test-rust-single verify_probe_agent_credential_reload_grok=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory. Live command =just probe-agent-credential-reload grok 90= completed with classification =cached-in-memory=, 17 backend hits, and seven post-fault inference retries reusing the primary bearer.
+      file: crates/ah-cli/tests/milestone_lint_grok_session_format_docs.rs
+
+    - test_name: test_grok_api_key_managed_home_sets_xai_env
+      description: Stored Grok API-key account launches with XAI_API_KEY and does not write flat API keys as native auth.json
+      status: passed — =just test-rust-single test_grok_api_key_managed_home_sets_xai_env=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: remote_credentials_for_config_allows_grok_legacy_api_key_env
+      description: Remote credential serialization preserves the legacy GROK_CODE_XAI_API_KEY fallback path
+      status: passed — =just test-rust-single remote_credentials_for_config_allows_grok_legacy_api_key_env=; 1 passed, 0 failed, 0 ignored; nextest skipped 17716 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers
+      description: Proxy credential extraction preserves Grok API-key vs OAuth bearer auth modes
+      status: passed — =just test-rust-single proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers=; 1 passed, 0 failed, 0 ignored; nextest skipped 17715 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/agent/start.rs
+
+** M19: REST, Task Executor, and Production Wiring
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M6 M7 M10
+   :END:
+
+   Wire Grok through REST service launch paths, task executor integration, and
+   any remaining production code paths that enumerate agents for session lifecycle.
+
+*** Deliverables
+    - [X] Verify =ah-rest-server= task/session/vm_session handlers accept =agent: grok= via OpenAPI =AgentSoftware= schema (=test_openapi_agent_software_schema_includes_grok= already covers schema; =test_rest_launch_agent_grok= covers lower-case task launch; =native_fork_agent_type_maps_grok_to_core_grok= and =vm_session_agent_choice_accepts_grok= cover session/vm_session lifecycle mapping)
+    - [X] Add Grok to REST integration tests that launch real agents (existing Grok REST/sandbox matrix cells remain tracked by M13 =m13_grok_rest_and_sandbox_matrix_cells= and =m13_grok_acp_bridge_and_rest_harness=; M19 adds focused REST launch acceptance)
+    - [X] Wire Grok in =tests/e2e-tests/task-executor-integration/= ACP wrappers if task executor path is agent-enumerated
+    - [X] Verify ACP bridge (=acp_bridge.rs=, =acp/transport.rs=) accepts grok ACP launch commands via the shared =AcpLaunchCommand= contract and bridge-mode argv builder
+    - [X] Verify =ah implement --agent grok= and =ah task= agent selection accept grok
+    - [X] Verify =ah repo init/instructions link --supported-agents= includes grok symlink target if applicable (=ah repo instructions= remains spec-only per [[file:../specs/CLI.md][CLI.md]]; implemented =ah repo init --agent grok= forwarding is covered)
+    - [X] Add Grok-specific anti-halting assertions in =llm-api-proxy/tests/anti_halting_assertions.rs= because Grok Responses requests can carry feedback in =input[].output=
+
+*** Verification
+    - test_name: test_rest_launch_agent_grok
+      description: REST API accepts grok as agent software for task launch
+      status: passed — =just test-rust-single test_rest_launch_agent_grok=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: test_acp_bridge_grok_parity
+      description: ACP bridge launches grok agent stdio with same contract as other ACP agents
+      status: passed — =just test-rust-single test_acp_bridge_grok_parity=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/acp_bridge_parity.rs
+
+    - test_name: test_grok_wrapper_script_uses_grok_proxy_contract
+      description: task-executor integration wrapper installs Grok proxy env, synthetic GROK_HOME, and non-interactive config
+      status: passed — =just test-rust-single test_grok_wrapper_script_uses_grok_proxy_contract=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: tests/e2e-tests/task-executor-integration/src/wrapper.rs
+
+    - test_name: parse_task_agent_grok_selection
+      description: ah task create --agent grok maps to AgentSoftware::Grok and preserves Grok model override
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/task.rs
+
+    - test_name: test_build_loop_driver_args_accepts_grok_agent
+      description: ah implement --agent grok forwards Grok and model to the loop-driver argv
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/implement.rs
+
+    - test_name: repo_init_plan_forwards_grok_agent_to_task
+      description: implemented ah repo init --agent grok path preserves Grok in delegated task creation
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-cli/src/repo.rs
+
+    - test_name: vm_session_agent_choice_accepts_grok
+      description: vm_session REST launch parser maps agent "grok" to AgentSoftware::Grok with Grok model override
+      status: passed — =just test-rust-single -E '"test(/parse_task_agent_grok_selection|test_build_loop_driver_args_accepts_grok_agent|repo_init_plan_forwards_grok_agent_to_task|vm_session_agent_choice_accepts_grok/)"'=; 4 passed, 0 failed, 0 ignored; nextest skipped 17722 filtered tests; no skipped-tests directory.
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+
+    - test_name: test_grok_responses_function_call_output_feedback
+      description: Grok Responses API =function_call_output.output= anti-halting feedback is detected and parsed
+      status: passed — =just test-rust-single test_grok_responses_function_call_output_feedback=; 1 passed, 0 failed, 0 ignored; nextest skipped 17725 filtered tests; no skipped-tests directory.
+      file: crates/llm-api-proxy/tests/anti_halting_assertions.rs
+
+** M20: Extended E2E Matrix and Live-Test Policy
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M11 M12 M13 M14
+   :END:
+
+   Close remaining E2E matrix gaps and document live-provider test policy for Grok.
+
+*** Deliverables
+    - [X] Add Grok to all remaining agent-vector tests in =tests/e2e-tests/acp-client-runs-scenario/tests/= not covered in M11–M14 (audit grep for =AgentType::= vectors and =AgentSoftware::= match arms; remaining permission-question matrices document Grok as non-applicable because ACP automation uses =--always-approve= and suppresses =session/request_permission=)
+    - [X] Add optional =live_grok.rs= smoke tests (=#ignore=, manual CI) mirroring =live_codex.rs= pattern
+    - [X] Document Grok API style for scenario proxy (=OpenAI-compatible= vs xAI-native) in agent spec and =api_styles.rs=
+    - [X] Verify =ah review --agent grok= works if review command is agent-enumerated
+    - [X] Run =just test-rust-package= on all touched e2e crates with Grok matrix cells enabled
+
+*** Verification
+    - test_name: matrix_harness_parity
+      description: Harness parity matrix includes Grok across ACP and Native TUI harness types
+      status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/session_format_roundtrip_grok|matrix_harness_parity_grok_acp_and_native_tui|test_grok_openai_tool_call_format|test_timeline_construction_all_agent_types|test_agent_type_properties|test_agent_type_serialization|native_session_home_uses_isolated_ah_home_agent_dir|multi_role_agreement_scenarios_use_main_agent_api_key/)"'=; 9 passed, 0 failed, 0 ignored; selected Grok parity cell reported Passed: 2, Failed: 0, Skipped: 0 across AcpClient and NativeTui.
+
+    - test_name: session_format_roundtrip_grok
+      description: Session format roundtrip tests pass for Grok session files
+      status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/session_format_roundtrip_grok|matrix_harness_parity_grok_acp_and_native_tui|test_grok_openai_tool_call_format|test_timeline_construction_all_agent_types|test_agent_type_properties|test_agent_type_serialization|native_session_home_uses_isolated_ah_home_agent_dir|multi_role_agreement_scenarios_use_main_agent_api_key/)"'=; =session_format_roundtrip_grok= passed with Grok JSONL structure and tool-call/tool-result correlation assertions.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_format_roundtrip.rs
+
+    - test_name: review_agent_grok_cli_selection
+      description: ah review command parsing, launcher argv, and credential preservation support Grok
+      status: passed — =just test-rust-package ah-cli -E '"test(/review_changes_cli_accepts_grok_agent|launcher_args_use_direct_grok_for_review_agents|review_shell_env_prelude_preserves_grok_credentials/)"'=; 3 passed, 0 failed, 0 ignored.
+
+    - test_name: matrix_agents_are_the_documented_set
+      description: Permission-question matrices document Grok as non-applicable while keeping Codex/Claude/OpenCode set assertions strict
+      status: passed — =just test-rust-package acp-client-runs-scenario -E '"test(/matrix_agents_are_the_documented_set/)"'=; 2 passed, 0 failed, 0 ignored.
+
+** M16: Documentation, Architecture Tables, and Campaign Completion
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M11 M12 M13 M14 M15 M17 M18 M19 M20
+   :END:
+
+   Final documentation pass, architecture table updates, lint/test gates, and
+   campaign sign-off.
+
+*** Deliverables
+    - [X] Update [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] tables (execution modes, matchers, session paths)
+    - [X] Update agent integration architecture "Agents using Native TUI Mode" list
+    - [X] Finalize =specs/3rd-Party-Agents/Grok-Build.md= with implementation findings
+    - [X] Update [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]] agent-specific table with Grok session format and timing
+    - [X] Update [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]] and [[file:LLM-API-Proxy-MITM.status.md][MITM Status]] with Grok transport policy results
+    - [X] Update [[file:../specs/Credentials-Management.md][Credentials Management]] and [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] Grok rows (from M18)
+    - [X] Update [[file:../specs/CLI.md][CLI.md]] (=ah session-file=, =ah health=, =ah agent models=, =agent-preference=) with grok
+    - [X] Confirm parity checklist table: every row is backed by completed M0-M15/M17-M20 implementation evidence and this M16 documentation refresh
+    - [X] Run =just lint-rust= and =just test-rust-package ah-agents= clean
+    - [X] Run =ah lint milestones/Grok-Build-Integration.milestones.org= clean
+    - [X] Run =prek run= with no issues on touched files
+    - [X] Run =cargo fmt --check= and =git diff --check= clean
+
+*** Verification
+    - test_name: just lint-rust
+      description: Rust clippy passes for all Grok integration crates
+      status: passed 2026-07-03 — =just lint-rust= completed =cargo clippy --workspace --exclude agentharborfs-fuse-host= clean; only the pre-existing =sqlx-postgres v0.8.0= future-incompatibility warning was reported.
+      file: Justfile
+
+    - test_name: just test-rust-package ah-agents
+      description: ah-agents unit tests pass including all Grok adapter tests
+      status: passed 2026-07-03 — =just test-rust-package ah-agents= reported 905 passed, 0 failed, 1 skipped.
+      file: Justfile
+
+    - test_name: cargo fmt --check
+      description: Rust formatting check remains clean after the M16 documentation pass
+      status: passed 2026-07-03 — =cargo fmt --check= exited successfully.
+
+    - test_name: git diff --check
+      description: Working-tree diff has no whitespace errors
+      status: passed 2026-07-03 — =git diff --check= exited successfully.
+
+    - test_name: ah lint
+      description: Milestone syntax and status lint pass for the Grok integration milestone file
+      status: passed 2026-07-03 — =target/debug/ah lint milestones/Grok-Build-Integration.milestones.org= reported 1 file checked with no issues.
+      file: milestones/Grok-Build-Integration.milestones.org
+
+    - test_name: prek run
+      description: Repository hooks pass for the M16 documentation set
+      status: passed 2026-07-03 — Full =prek run= exited successfully but stashed unstaged documentation changes and skipped file-scoped hooks; =prek run --files= was run against the touched M16 documentation files and all applicable hooks passed.
+
+    - test_name: parity_checklist_signoff
+      description: The authoritative parity checklist has no unaddressed Grok row after M0-M15 and M17-M20 implementation evidence plus this M16 documentation pass
+      status: passed 2026-07-03 — The checklist rows map to completed milestone deliverables and the final architecture, CLI, MITM, event-fusion, credential, and Grok agent-spec documentation updates.
+
+** M21: Rolling-Window Release Tracking and Per-Version Matrix
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-07-18
+   :depends_on: M13 M14 M15
+   :END:
+
+   Bring Grok into the rolling 60-day-window per-version compatibility matrix
+   the other agents use (see [[file:Multi-Version-Agent-Compatibility.milestones.org][Multi-Version-Agent-Compatibility]] and
+   [[file:Agent-Test-Matrix-Completion.milestones.org][Agent-Test-Matrix-Completion]]). Before this milestone, =grok= was pinned to a
+   single "current" build (=grok-build= from numtide/llm-agents.nix on Linux; a
+   darwin install-note stub) and =session_file_agreement_grok= was a single
+   UNVERSIONED test resolving the binary via =which::which=.
+
+   Discovery model (vendor CDN, forward-capture):
+   Grok ships from the =x.ai/cli= vendor CDN (Cloudflare-fronted, GCS
+   fallback). It has NO public release feed AND — unlike even cursor — NO
+    per-version publish dates, so the rolling 60-day window cannot be computed
+    by date. xAI PURGES old MINORS (every =0.1.x= / =0.0.x= build 404s) while
+    the CURRENT minor keeps a dense sequential patch run (=0.2.0 .. 0.2.<latest>=;
+    at authoring time =0.2.0..0.2.104=, i.e. 105 live patches, with the
+    =x.ai/cli/stable= pointer at =0.2.103= and =0.2.104= already published ahead
+    of the stable promotion). The window is therefore modeled as a
+    FORWARD-CAPTURE slice of the current minor: discovery reads the stable
+    pointer and probes =grok-<minor>.<N>-<os>-<arch>= upward to find the newest
+    available patch; the tracked set is the newest =GROK_WINDOW_RECENT= (=3=)
+    patches of the live minor. CI adds new patches as they appear and the whole
+    set self-resets to the new minor on rollover (old-minor entries are pruned
+    because they 404). The =GROK_WINDOW_RECENT= cap keeps per-version archive
+    capture + build verification tractable given the ~100 near-identical dense
+    patches and the absence of dates. Platform tokens are xAI's own
+    =<os>-<arch>= download segments (=linux/macos × x86_64/aarch64=; windows is
+    published but the nix matrix never builds it).
+
+*** Deliverables
+    - [X] =scripts/agent_versions_common.py=: =GROK_*= forward-capture helpers
+      (stable pointer fetch, current-minor probe/enumerate, discover/prune),
+      mirroring the =CURSOR_*= block.
+    - [X] =scripts/discover-agent-versions.py= (=grok_diff=) and
+      =scripts/update-agent-versions.py= (=apply_grok_nix_updates= +
+      =_grok_platform_sha256=) wired into the read/write halves.
+    - [X] =nix/agent-versions.nix=: populated =grok= list (=0.2.102/103/104=),
+      =grok-default= (=0.2.103=), and per-version/per-platform =grok-sha256=.
+    - [X] =nix/package-sets/tools.nix=: =mkGrokVersionEntry= (per-version
+      =fetchurl= of =x.ai/cli/grok-<ver>-<os>-<arch>=; ELF-patched on Linux,
+      Mach-O runs as-is on macOS), =grok-versions=, =grok-default-package=,
+      exposed via =legacyPackages= + =agentVersionMatrix.grokVersions= passthru +
+      the =grok= symlink block.
+    - [X] =Justfile= =agent-matrix-env=: emits =AH_INSTALLED_GROK_VERSIONS=.
+    - [X] Record-arm matrix: =build.rs= grok entry +
+      =run_grok_agreement_for_install= / =run_grok_agreement_via_which= +
+      =mod session_file_agreement_grok= (NativeFile basis, =chat_history.jsonl=);
+      per-version binary pinned via =AH_GROK_BINARY= (grok.rs already resolves via
+      =resolve_preferred_binary("grok","AH_GROK_BINARY")=).
+    - [X] =scripts/capture-agent-archives.sh= grok case + grok row in
+      =scripts/check-agent-archive-coverage.py=.
+
+*** Verification
+    - test_name: test_grok_current_minor_patch_proposed_in_nix
+      description: Grok forward-capture discovery proposes the newest current-minor patch as an agent-versions.nix diff (hermetic, cached fixture)
+      status: passed 2026-07-18 — =python3 scripts/test_discover_agent_versions.py= reported =ok= (all discovery tests, including the new grok case). =scripts/test_update_agent_versions.py= also =ok=.
+      file: scripts/test_discover_agent_versions.py
+
+    - test_name: grok_nix_per_version_builds_and_runs
+      description: Every populated grok version builds via nix and reports its declared version
+      status: passed 2026-07-18 — on aarch64-darwin, =nix build .#legacyPackages.aarch64-darwin.grok-versions."0.2.103"= and ="0.2.104"= built and =grok --version= reported =grok 0.2.103 (89c3d36fb6f1)= / =grok 0.2.104 (c41333389cc8)=.
+      file: nix/package-sets/tools.nix
+
+    - test_name: cargo build --workspace --tests
+      description: The generated grok record-arm matrix compiles (fallback sub-test when AH_INSTALLED_GROK_VERSIONS is unset)
+      status: passed 2026-07-18 — =cargo build --tests -p acp-client-runs-scenario= finished clean inside =nix develop=.
+      file: tests/e2e-tests/acp-client-runs-scenario/build.rs
+
+    - test_name: session_file_agreement_grok per-version matrix
+      description: With AH_INSTALLED_GROK_VERSIONS set, session_file_agreement_grok::v<ver> drives each pinned per-version grok binary through the NativeFile agreement scenario and records agent-requests/grok/<ver>/tools.json
+      status: passed 2026-07-18 — on aarch64-darwin, with =AH_INSTALLED_GROK_VERSIONS= set to the three built store paths, =cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_grok)'= generated =v0_2_102 / v0_2_103 / v0_2_104= and reported =3 tests run: 3 passed, 1236 skipped= (=AH_TEST_RESOURCE_GUARD=1=). Archives recorded via =bash scripts/capture-agent-archives.sh grok 0.2.102 0.2.103 0.2.104= (=ALL DONE (fail=0)=, tools=1 each); =python3 scripts/check-agent-archive-coverage.py= exits 0.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs
+
+* References
+
+  - [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]] — contributor onboarding guide (sections 1–17 + Appendix 1 parity checklist); Appendix 3 milestone template aligns with this campaign's M0–M20 numbering
+  - [[file:OpenCode-Integration.plan.org][OpenCode Integration]] — closest completed reference campaign (ACP-first + Native TUI matrix)
+  - [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]] — matrix infrastructure Grok will plug into
+  - [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]] — =ah grok= launcher test patterns
+  - [[file:3rd-Party-Agent-Snapshots-Support.plan.org][Third-Party Agent Snapshots]] — snapshot indicator / session-forking context
+  - [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]] — five-source timeline fusion; Grok must supply tool_use_id-correlatable session events and MITM LlmRequest observations
+  - [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]] — transparent MITM transport design consumed by M17
+  - [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]] — per-agent trust injection and =just test-mitm-*= harness patterns
+  - [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]] — secret_shield_matrix extension for Grok
+  - [[file:../specs/Credentials-Management.md][Credentials Management]] — tier-1 credential acquisition target for M18
+  - [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection]] — credential reload and fault-switching research checklist
+  - [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login]] — orthogonal to agent credentials but referenced for OAuth patterns

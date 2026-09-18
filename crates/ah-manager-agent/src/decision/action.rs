@@ -4,7 +4,7 @@
 //! The typed Manager decision and the parser that extracts it from the
 //! Manager's LLM response.
 //!
-//! Per `specs/Public/Manager-Agent.md` §"The decision the Manager is asked to
+//! Per `specs/Manager-Agent.md` §"The decision the Manager is asked to
 //! make", on each invocation the Manager chooses exactly one of four actions.
 //! The prompt templates instruct the Manager to emit its choice as a single
 //! JSON object (optionally inside a ```` ```json ```` fence) so the framework
@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The kind of action the Manager chose. Mirrors the four options in
-/// `specs/Public/Manager-Agent.md`.
+/// `specs/Manager-Agent.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagerActionKind {
@@ -92,7 +92,7 @@ impl ManagerAction {
     /// `true` if this action keeps a session progressing when it would
     /// otherwise sit awaiting user action — i.e. every action except a pure
     /// deferral. All four action kinds are progress-keeping by construction
-    /// (see `specs/Public/Manager-Agent.md`: a continue/steer at turn-end is a
+    /// (see `specs/Manager-Agent.md`: a continue/steer at turn-end is a
     /// prevented halt just as much as answering a blocked question).
     pub fn keeps_progress(&self) -> bool {
         true

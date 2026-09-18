@@ -5,8 +5,8 @@
 ;
 ; Responsibilities:
 ;   1. Detect WinFsp at install time. AgentHarborFS on Windows is hosted by
-;      WinFsp (see specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
-;      specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3
+;      WinFsp (see specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
+;      specs/Sandboxing/Local-Sandboxing-on-Windows.md §3
 ;      "Windows prerequisites"). Without it, AgentHarborFS mounts and the
 ;      hidden fallback mounts used by the sandbox will not work.
 ;   2. If WinFsp is missing, show the user a clear message with the

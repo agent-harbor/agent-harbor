@@ -105,7 +105,7 @@ export function currentStatusFromRuns(runs, ref) {
 
 /**
  * Normalize a RECORDED GitHub Actions **webhook** payload (F3 Round 2) into frozen
- * `ci.provider@1` `CiEvent`s (see specs/Public/Forge-CI-Provider-Contracts.md
+ * `ci.provider@1` `CiEvent`s (see specs/Forge-CI-Provider-Contracts.md
  * §Events). Pure — no I/O, no token. Delivered by GitHub with
  * `X-GitHub-Event: workflow_run` / `workflow_job`. Returns the payload's `repo`
  * (from `repository`, for subscription matching) plus the emitted events:

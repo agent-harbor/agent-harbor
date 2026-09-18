@@ -3,7 +3,7 @@
 
 //! Shared TUI theme definition and loading helpers.
 //!
-//! The theme maps semantic color roles (see specs/Public/TUI-Color-Theme.md)
+//! The theme maps semantic color roles (see specs/TUI-Color-Theme.md)
 //! to concrete Ratatui colors. All view modules should receive a `Theme`
 //! instance that is resolved once from configuration to avoid ad-hoc defaults.
 
@@ -171,7 +171,7 @@ pub struct Theme {
 
     // Brand logo colors — the cyan-blue gradient used for the ASCII/image logo.
     // These are the 12 circle colors in the diamond pattern, numbered top-to-bottom,
-    // left-to-right. See specs/Public/Brand-Style-Guide.md for the full logo spec.
+    // left-to-right. See specs/Brand-Style-Guide.md for the full logo spec.
     pub logo_gradient: [Color; 12],
     /// Near-white color used for the "agent harbor" text next to the logo diamond.
     pub logo_text: Color,
@@ -264,7 +264,7 @@ impl Default for Theme {
             search_current_match_fg: Color::Rgb(19, 18, 27),
 
             // Brand logo gradient — cyan-blue diamond pattern
-            // See specs/Public/Brand-Style-Guide.md for position descriptions.
+            // See specs/Brand-Style-Guide.md for position descriptions.
             logo_gradient: [
                 Color::Rgb(118, 198, 250), // c1  - top
                 Color::Rgb(117, 251, 246), // c2  - row 2 left

@@ -4,7 +4,7 @@
 //! Shared, versioned Plugin Protocol contract for the experimental Agent Harbor
 //! Plugin Framework, plus the core-side helpers that consume it.
 //!
-//! See `specs/Public/Plugin-Framework.md`. This crate holds:
+//! See `specs/Plugin-Framework.md`. This crate holds:
 //!
 //! - [`messages`] — the typed JSON-RPC-style protocol messages, with
 //!   unknown-field preservation and version negotiation (AMPA discipline).

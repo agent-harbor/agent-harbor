@@ -21,7 +21,7 @@
 //!
 //! # References
 //!
-//! - `specs/Public/Agent-Anti-Halting.md` — Safety Invariants section
+//! - `specs/Agent-Anti-Halting.md` — Safety Invariants section
 //! - `crates/ah-hang-diag/src/budget.rs` — Time budget management
 
 use anti_halting_v1_acceptance::{

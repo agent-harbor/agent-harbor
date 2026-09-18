@@ -677,7 +677,7 @@ pub struct AcpAgentSession {
     /// not be started (routing then fails safe to Local, matching the shim's
     /// no-match-runs-local semantics). This is the SOLE allowlist transport (the
     /// legacy `AH_CMDTRACE_ALLOWLIST_FILE` file transport was retired in M20).
-    /// @spec specs/Public/Proxy-Driven-Command-Routing.md
+    /// @spec specs/Proxy-Driven-Command-Routing.md
     allowlist_service: Arc<Option<AllowlistService>>,
 }
 
@@ -992,7 +992,7 @@ impl AcpAgentSession {
             // `bash -c <cmd>` directly, which the command-trace shim's exec hooks
             // catch via the allowlist alone, so we do NOT write an irrelevant
             // Claude hook for them (qwen would ignore the `_meta.claudeCode`
-            // field regardless). @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            // field regardless). @spec specs/SSH-Remote-Sessions.md §4.5
             if crate::agent_init::agent_uses_claude_bash_hook(&self.config.agent_command.binary) {
                 match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id())
                 {
@@ -5315,7 +5315,7 @@ done
     // never hangs) and that the reply matches the ACP schema wire shape.
     //
     // @tag ah-agents ssh-remote-sessions m12 acp terminal
-    // @spec specs/Public/SSH-Remote-Sessions.md
+    // @spec specs/SSH-Remote-Sessions.md
     // ----------------------------------------------------------------------
 
     use tokio::io::AsyncReadExt;
@@ -5731,7 +5731,7 @@ done
     /// ah-agents dispatch layer.
     ///
     /// @tag ah-agents ssh-remote-sessions m12 acp terminal
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn terminal_create_output_wait_release_round_trips_without_hanging() {
         let session_id = "disp-roundtrip";

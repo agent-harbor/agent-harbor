@@ -19,8 +19,8 @@
 //!   executor of a target OS (see [`SwitchOsArgs`]).
 //!
 //! See the design spec for the full flow:
-//! `specs/Public/Session-Leadership-Migration.md`, and the CLI surface in
-//! `specs/Public/CLI.md`.
+//! `specs/Session-Leadership-Migration.md`, and the CLI surface in
+//! `specs/CLI.md`.
 //!
 //! ## Milestone scope (Session-Leadership-Migration M0)
 //!

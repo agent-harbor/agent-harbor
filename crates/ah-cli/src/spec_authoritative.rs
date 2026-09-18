@@ -6,14 +6,14 @@
 //!
 //! This module implements the *production population* side of the
 //! Authoritative-Requirements & Provenance initiative
-//! (`specs/Public/Authoritative-Requirements.milestones.org` M0). It is the
+//! (`milestones/Authoritative-Requirements.milestones.org` M0). It is the
 //! counterpart to the Manager-side reader
 //! (`ah_manager_agent::decision::AuthoritativeRequirements::read`) built in
 //! MDM M0: this module *emits* the files that reader consumes.
 //!
 //! Two mechanisms encode the distinction between what we are **certain the
 //! developer wants** and what the **agents decided or inferred** (see
-//! `specs/Public/Spec-Writing.md` §Provenance and
+//! `specs/Spec-Writing.md` §Provenance and
 //! `ah-lib/specs/Feature-Catalog.md` `:origin:`):
 //!
 //! 1. [`FeatureOrigin`] — per-feature provenance written as the `:origin:`

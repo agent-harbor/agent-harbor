@@ -1,0 +1,344 @@
+#+TITLE: Mastodon Channel Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: First UI-automation adapter shipped as a pilot. After M5 lands, the same pattern feeds Bluesky, Threads, Reddit, Twitter/X, and LinkedIn — each is a cheap adaptation of the Mastodon work.
+  :last_updated: 2026-06-07
+  :current_milestone: M1
+  :executive_summary: First UI-automation AMPA adapter (=adapter_class: ui_automation= per AMPA v1.1 §7). Mastodon is the friendliest platform for this pattern: open-source, ToS-tolerant of disclosed bots, no aggressive bot-detection, predictable web UI selectors. M1 ships the adapter scaffolding + manifest + interactive first-time login (human bootstrap via the =requestHumanAttention= bridge). M2 ships DOM-mutation-driven inbound observation for home and notifications timelines, emitting AMPA =inbound/message= and =inbound/thread_event= notifications. M3 ships outbound (post, reply, boost) via the =ah browser= human-cadence typing + bezier mouse motion primitives, with platform-side confirmation. M4 wires login-expired / CAPTCHA / 2FA / ToS-prompt handoff through Notification Routing. M5 ships the end-to-end vertical-slice integration with the Delegated Agent layer (marketing-mastodon preset) + cutover runbook. The fixture is a local Mastodon Docker instance (=ghcr.io/mastodon/mastodon:latest=) plus a second test account; the adapter binds to a real Chromium profile under =agent-browser-profiles=.
+  :related_specs: [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][AMPA v1.1]], [[file:../specs/UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]], [[file:../specs/Browser-Automation/README.md][Browser-Automation]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Ship the first AMPA UI-automation adapter — drives the Mastodon web client as a bot account, observes inbound via DOM mutations, sends outbound via human-cadence typing. Marketing agents can post, reply, boost, and engage in real Mastodon conversations under draft-for-approval or hybrid mode. The pattern validates the SDK and primitive enhancements (M7-M11 of AH-Browser) and becomes the template for the social-media adapter family.
+  :related_specs: [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][AMPA v1.1]], [[file:../specs/UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]], [[file:../specs/Browser-Automation/README.md][Browser-Automation]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]]
+  :END:
+
+  Mastodon is the **first UI-automation adapter** in AMPA's adapter
+  family. The pattern is the worked example in
+  [[file:../specs/UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]].
+
+  Why Mastodon first:
+
+  - **ToS-friendly** — Mastodon's AUP welcomes disclosed bots; many
+    instances explicitly support them.
+  - **Open-source** — fixtures via Docker are trivial.
+  - **Predictable web UI** — selectors stable across versions;
+    accessible HTML with =data-id= attributes on every status.
+  - **No aggressive bot-detection** — Mastodon instances don't run
+    Cloudflare bot management or DataDome by default.
+  - **Validates the primitive stack end-to-end** — exercises the
+    human-cadence typing primitive (M7), mouse motion primitive (M8),
+    idle pacing (M9), profile metadata v2 (M10), and
+    =requestHumanAttention= bridge (M11) all in one adapter.
+
+  The adapter is a small Rust binary plus a TypeScript script that
+  runs in the =ah browser= Electron host. Total ~600 lines of Rust +
+  ~800 lines of TypeScript in practice.
+
+* Milestones
+
+** M1: Adapter scaffolding + manifest + interactive first-time login
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AMPA v1.1 patch, AH-Browser M11, Executor capability advertisement, ah-ampa-ui-adapter-sdk (E.4)
+   :related_spec: [[file:../specs/UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]]
+   :END:
+
+   Ship the adapter binary scaffolding, the AMPA v1.1 manifest, and
+   the bootstrap action that walks an operator through the
+   first-time login via screencast handoff. No inbound observation
+   yet; no outbound yet. The deliverable is "the adapter installs,
+   the bot account is logged in, the profile contains valid
+   session cookies".
+
+*** Deliverables
+    - [ ] =crates/ah-adapter-mastodon-ui/= new crate
+      - [ ] AMPA manifest at =adapters/mastodon-ui.json= per AMPA v1.1
+        with =adapter_class: ui_automation=, =required_executor_features:
+        [browser.automation@>=1.0]=, =requires_browser_profile: true=,
+        =requires_human_bootstrap: true=, =may_request_human_attention:
+        true=, =terms_of_service_url: <Mastodon AUP>=
+      - [ ] Adapter binary that speaks AMPA over stdio via
+        =ah-ampa-sdk= and =ah-ampa-ui-adapter-sdk=
+      - [ ] =init/initialize= handshake declaring v1.1 capabilities
+      - [ ] Bootstrap action: =POST /api/v1/chat-installs/{id}/bootstrap=
+        endpoint exists; the adapter's bootstrap handler navigates to
+        =<instance_url>/auth/sign_in=, emits
+        =inbound/human_attention { kind: login_expired }= with the
+        CDP screencast URL, polls for the home-feed selector to
+        confirm login success
+      - [ ] Profile-metadata v2 update: writes =authenticatedOrigins=
+        and =platformBindings= entry on successful bootstrap
+    - [ ] Install form schema in WebUI rendered correctly: instance
+      URL, bot handle, browser-profile picker, ToS compliance prompt
+    - [ ] Unit tests: manifest parse, capability declaration,
+      bootstrap flow under a stub primitive
+    - [ ] Integration test against local Mastodon Docker fixture
+
+*** Verification
+    - test_name: test_mastodon_ui_manifest_validates
+      description: Manifest parses as AMPA v1.1, declares ui_automation class, references required_executor_features.
+      status: pending
+
+    - test_name: test_mastodon_ui_install_form_schema
+      description: WebUI install form renders all required fields and the ToS compliance prompt.
+      status: pending
+
+    - test_name: e2e_mastodon_ui_first_time_bootstrap
+      description: Against a local Mastodon Docker instance with a fresh bot account, run bootstrap; harness completes login via CDP screencast relay; adapter writes authenticatedOrigins; subsequent session starts confirm logged-in state.
+      status: pending
+
+    - test_name: e2e_mastodon_ui_executor_placement
+      description: Install bound to an adapter requiring browser.automation@>=1.0 places sessions only on executors advertising that feature; rejects placement on executors that don't.
+      status: pending
+
+** M2: Inbound observation — home + notifications timelines
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Implement DOM-mutation-driven inbound observation for the home
+   timeline (incoming statuses from followed accounts and hashtag
+   subscriptions) and notifications timeline (mentions, replies,
+   boosts of the bot's posts, new followers). Translate each into
+   AMPA =inbound/message= (statuses) or =inbound/thread_event=
+   (notifications about thread activity). De-duplicate via
+   =platform_message_id=.
+
+*** Deliverables
+    - [ ] TypeScript observer script using =ah.observeDom= against
+      =div[role="feed"][aria-label="Home"]= and
+      =div[role="feed"][aria-label="Notifications"]=
+    - [ ] Status-parser: extracts platform_message_id (=article.dataset.id=),
+      author (handle, display name), body (text content; HTML stripped
+      via DOMParser), posted_at (=time= element), reply_to,
+      conversation_id (from data attributes), URL
+    - [ ] Notification-parser: distinguishes mention / reply / boost /
+      favorite / follow; emits =inbound/thread_event=
+    - [ ] Rust adapter side: receives observer output, wraps in
+      =inbound/message= or =inbound/thread_event=, emits via AMPA
+      stream
+    - [ ] Per-message de-dup via in-memory LRU + AMPA
+      =idempotency/check_delivery= round-trip
+    - [ ] Pagination handling: on initial connect, fetch only
+      statuses newer than the last AMPA =state/save= marker
+    - [ ] State persistence: =state/save= the latest observed
+      platform_message_id per timeline
+    - [ ] Hashtag-feed subscriptions (per delegated-agent
+      =MonitorFeed { kind: Hashtag }=): the adapter navigates to
+      additional tag pages and observes them in parallel
+    - [ ] Unit tests for each parser with fixture DOM
+    - [ ] Integration test against local Mastodon fixture
+
+*** Verification
+    - test_name: test_mastodon_status_parser
+      description: Fixture DOM (a Mastodon article element) parses into the expected InboundMessage struct.
+      status: pending
+
+    - test_name: test_mastodon_notification_parser
+      description: Fixture notification DOM parses into the expected ThreadEvent with correct kind.
+      status: pending
+
+    - test_name: test_mastodon_inbound_deduplication
+      description: A status that appears twice (e.g., timeline + notification) emits only one inbound/message; idempotency/check_delivery is honored.
+      status: pending
+
+    - test_name: e2e_mastodon_inbound_from_second_account
+      description: A test client posts a status mentioning the bot's handle on the local Mastodon fixture; the adapter emits a matching inbound/message within 10s; payload includes correct author, body, mention metadata.
+      status: pending
+
+    - test_name: e2e_mastodon_hashtag_feed
+      description: Adapter configured with hashtag #test-tag observes statuses posted to that tag from a second account and emits them as inbound/message; statuses without the tag are not delivered.
+      status: pending
+
+    - test_name: test_mastodon_state_save_load
+      description: Adapter persists last_observed_id via state/save; restart resumes from that marker without re-emitting earlier statuses.
+      status: pending
+
+** M3: Outbound — post, reply, boost via human-cadence typing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, AH-Browser M7 + M8 + M9
+   :END:
+
+   Implement =outbound/send= for the three primary outbound kinds:
+   Post (new status), Reply (status in a thread), and Boost
+   (reblog). Each goes through the human-cadence typing primitive
+   and bezier mouse motion. Pacing (=ah.pacing.wait_for_natural_send_window=)
+   gates outbound to natural cadence. Confirmation is observed
+   from the timeline after submission.
+
+*** Deliverables
+    - [ ] =outbound/send= handler dispatching on =OutboundTarget=
+    - [ ] Post: navigate to home, open composer, type with cadence
+      preset =thoughtful=, click submit, observe new status on home
+    - [ ] Reply: navigate to status by ID, open reply composer, type
+      with cadence, click submit, observe new status under the parent
+    - [ ] Boost: click the boost button on the target status, observe
+      the reblog confirmation
+    - [ ] Idle-pacing gate: =wait_for_natural_send_window= before
+      each outbound
+    - [ ] Rate-limit consumption: receives =health/budget_update=
+      from host, returns =rate_limited= error when exhausted
+    - [ ] Attachment handling: image upload via composer's upload
+      button (clicks, then types path via file-upload dialog
+      automation)
+    - [ ] Content-warning support: if =OutboundMessage.rendering_hints=
+      includes a CW, click the CW toggle and type the warning before
+      the body
+    - [ ] Confirmation timeout handling: if submission doesn't
+      produce a new status within 30s, returns error with
+      diagnostic context
+    - [ ] Unit tests for the dispatch logic
+    - [ ] Integration test for each outbound kind
+
+*** Verification
+    - test_name: test_mastodon_outbound_dispatch
+      description: Unit test the outbound/send dispatcher routes Post / Reply / Boost to the correct primitive sequences.
+      status: pending
+
+    - test_name: e2e_mastodon_post_status
+      description: outbound/send Post on local fixture: status appears on home timeline; platform_message_id returned in receipt; cadence-typed text matches body.
+      status: pending
+
+    - test_name: e2e_mastodon_reply_in_thread
+      description: outbound/send Reply on existing thread: new status appears as reply to parent; thread_id correctly references parent.
+      status: pending
+
+    - test_name: e2e_mastodon_boost
+      description: outbound/send Boost on existing status: target shows boost count incremented; receipt returned.
+      status: pending
+
+    - test_name: e2e_mastodon_pacing_gate
+      description: With active_window = "08:00-22:00 Europe/Berlin" and current local time 02:00, outbound is held; advancing test clock past 08:00 releases it.
+      status: pending
+
+    - test_name: e2e_mastodon_rate_limit_respected
+      description: After consuming budget_update quota, outbound/send returns rate_limited error; quota replenishment allows next send.
+      status: pending
+
+    - test_name: e2e_mastodon_typed_text_realistic
+      description: Recorded CDP keyboard events for an outbound post show realistic inter-keystroke timing distribution; the text submitted matches the requested body exactly after typos-and-corrections.
+      status: pending
+
+** M4: Login-expired / CAPTCHA / 2FA / ToS-prompt handoff
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, Notification Routing A.5 (chat_session sink), AH-Browser M11
+   :related_spec: [[file:../specs/Notification-Routing.md][Notification-Routing.md]]
+   :END:
+
+   Handle the mid-session failure modes: session expired, CAPTCHA
+   surfaced, 2FA required (some instances require it for new
+   devices), ToS prompt rendered. Each emits an AMPA
+   =inbound/human_attention= notification with the CDP screencast
+   URL, blocks outbound, and resumes after the operator completes
+   the action.
+
+*** Deliverables
+    - [ ] Login-expired detection: navigate to a known authenticated
+      page; if redirected to login, emit human_attention; pause
+      outbound; await response; verify logged-in; resume
+    - [ ] CAPTCHA detection: after outbound submission, if a CAPTCHA
+      element appears, emit human_attention; wait for human to
+      solve; observe submission completes
+    - [ ] 2FA detection: same pattern, with =response_schema=
+      requesting the code; type the returned code into the form
+    - [ ] ToS prompt detection: navigate-time check for a modal;
+      emit =kind: tos_prompt=
+    - [ ] Account flagged detection: =kind: account_flagged= with
+      =urgency: critical=; pauses the install entirely
+    - [ ] Idle-TTL pause: while awaiting human_attention, the
+      automation session's TTL does not advance
+    - [ ] Unit tests for each detector
+    - [ ] Integration tests using fixture pages that simulate each
+      failure
+
+*** Verification
+    - test_name: test_mastodon_login_expired_detector
+      description: Fixture page redirecting to /auth/sign_in triggers human_attention with kind=login_expired and visual_handoff_url populated.
+      status: pending
+
+    - test_name: test_mastodon_captcha_detector
+      description: Fixture page with reCAPTCHA-like element triggers human_attention with kind=captcha.
+      status: pending
+
+    - test_name: test_mastodon_2fa_detector
+      description: Fixture page asking for 2FA code triggers human_attention with kind=two_factor and response_schema; adapter types returned code into form.
+      status: pending
+
+    - test_name: e2e_mastodon_login_expired_handoff
+      description: Clear cookies mid-session; outbound/send triggers login-expired; harness completes login via screencast relay; outbound retries successfully.
+      status: pending
+
+    - test_name: test_mastodon_human_attention_pauses_ttl
+      description: Idle reaper does not fire on the automation session while human_attention is pending, even if pause >= idle window.
+      status: pending
+
+** M5: End-to-end with Delegated Agent + cutover runbook
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4, Delegated Agent Layer F.10 (AMPA install wiring)
+   :related_spec: [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]]
+   :END:
+
+   Compose all the prior layers in a single vertical-slice
+   integration test: a marketing delegated agent monitors a hashtag
+   on Mastodon, drafts a reply, the approver approves via
+   Notification Routing, the adapter posts the reply. Plus the
+   manual cutover runbook documenting how to ship a real-Mastodon
+   install in production.
+
+*** Deliverables
+    - [ ] =marketing-mastodon= preset added to
+      =/api/v1/delegated-agents/presets= with starter
+      workspace_template (AGENTS.md, tone guide, docs/ placeholder)
+    - [ ] End-to-end test fixture spinning up local Mastodon + bot
+      account + second test account + adapter + delegated agent
+    - [ ] =docs/operations/mastodon-cutover.md= runbook covering:
+      registering the bot account, accepting platform ToS,
+      provisioning the agent_browser_profile, running bootstrap,
+      smoke-testing inbound, smoke-testing outbound under draft mode,
+      authorizing autonomous boosts, monitoring quota + cost
+    - [ ] Cross-network matrix harness: =MastodonMatrixAdapter=
+      implementing =ChatMatrixAdapter= per the existing pattern
+      (see Email-Channel matrix entries)
+    - [ ] Manager-agent tool surface: =marketing-mastodon= preset
+      reachable via =manager.delegated_agent.from_preset=
+    - [ ] Performance baseline: single-session memory + CPU under
+      typical load (1 message/min for an hour) documented
+
+*** Verification
+    - test_name: e2e_mastodon_marketing_agent_full_vertical_slice
+      description: Provision delegated agent from marketing-mastodon preset; second account mentions a hashtag the agent monitors; agent reads docs, produces draft; draft notification routes to test approver; approver approves; adapter posts reply; audit log captures full trail.
+      status: pending
+
+    - test_name: e2e_mastodon_marketing_agent_engagement_filter
+      description: Inbound from an account with 0 followers below the engagement filter threshold is rejected without spawning a session.
+      status: pending
+
+    - test_name: e2e_mastodon_marketing_agent_output_filter
+      description: Agent produces a draft containing an internal URL; output filter rejects; draft never reaches an approver.
+      status: pending
+
+    - test_name: e2e_mastodon_marketing_agent_session_continuity
+      description: Session expires; new mention on the same thread spawns a fresh session; agent calls delegated_agent_thread_history and references its prior reply in the new one.
+      status: pending
+
+    - test_name: chat_matrix_mastodon_addressed_only
+      description: MastodonMatrixAdapter joins the cross-network matrix; addressed-only contract verified.
+      status: pending
+
+* References
+
+- [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]] — AMPA v1.1
+- [[file:../specs/UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]] — the worked-example pattern
+- [[file:../specs/Browser-Automation/README.md][Browser-Automation]] — the primitive
+- [[file:Browser-Automation/AH-Browser.milestones.org][AH-Browser.milestones.org]] — M7-M11
+- [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — human_attention routing
+- [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]] — §6.8 Capability Advertisement
+- [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]] — the marketing-mastodon preset's home
+- [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] — cross-network matrix

@@ -10,7 +10,7 @@
 ◆ Thinking…
 # Tool invocation cards (◆ prefix):
 ◆ Run ls -la
-◆ Read specs/Public/Grok-Build.md
+◆ Read specs/Grok-Build.md
 ◆ Glob **/*Grok*
 ◆ Shell cat file.txt
 ◆ Grep pattern workspace

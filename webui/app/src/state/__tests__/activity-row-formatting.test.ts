@@ -83,7 +83,7 @@ describe('Activity Row Formatting', () => {
         type: 'context_files',
         kind: utf8Bytes('snapshot'),
         files: utf8Bytes(
-          '[{"path":"specs/Public/Packaging.md","contentHash":"abc","reason":"selected"}]',
+          '[{"path":"specs/Packaging.md","contentHash":"abc","reason":"selected"}]',
         ),
         totalCount: 1,
         timestamp: 1781906545,

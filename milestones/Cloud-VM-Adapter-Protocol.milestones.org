@@ -1,0 +1,549 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Cloud-VM Adapter Protocol Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land the crash-safe provision lifecycle (M0) — the vm_lifecycle row, idempotency contract, and canonical tags every later milestone builds on.
+  :last_updated: 2026-07-07
+  :current_milestone: M0
+  :executive_summary: Round-3 fleet review: crash-safe lifecycle, owner-nonce destroy guard, principal-epoch threading, canonical bootstrap, watch_events streaming, pinned adapter trust, snapshot consistency.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Reconcile the cloud-VM adapter wire protocol, bootstrap wire, and adapter catalog with the round-3 external-review findings: make provision crash-safe and idempotent, prove ownership before destroying groups, thread the enterprise access-epoch into the fleet, collapse the bootstrap payload to one canonical shape, formalize the watch_events streaming contract, pin/sign adapters in enterprise mode, and make snapshot consistency honest.
+  :related_specs: [[file:../specs/Cloud-VM-Adapter-Protocol.md][Cloud-VM-Adapter-Protocol.md]], [[file:../specs/Cloud-VM-Bootstrap-Wire.md][Cloud-VM-Bootstrap-Wire.md]], [[file:../specs/Cloud-VM-Adapters.md][Cloud-VM-Adapters.md]], [[file:../specs/Managed-Agent-Sandbox-Executor.md][Managed-Agent-Sandbox-Executor.md]]
+  :END:
+
+  Implementation plan for the round-3 changes to the cloud-VM adapter
+  protocol. A cloud VM costs money from the instant the provider accepts the
+  call, so provisioning must be crash-safe and idempotent, and teardown must
+  never delete a resource AH cannot prove it owns. The plan delivers the
+  durable ~vm_lifecycle~ row and its idempotency/canonical-tag contract first,
+  because the owner-nonce destroy guard, the ~ExecutionPrincipalContext~ epoch
+  thread, and the orphan sweeper all key off it. The remaining milestones
+  formalize the one canonical bootstrap/second-stage shape backed by the
+  ~crates/ah-cloud-adapter-proto~ type battery, the long-lived ~watch_events~
+  streaming invocation contract, the pinned/signed enterprise adapter-trust
+  mode, and honest snapshot-consistency levels.
+
+  Sequencing principle: each milestone is independently shippable and leaves
+  the tree green. The lifecycle foundation (M0) and the canonical bootstrap
+  shape (M1) precede the ownership guard (M2) and the principal-epoch thread
+  (M3); the streaming, trust, and snapshot milestones (M4–M6) are largely
+  orthogonal and build only on the lifecycle row where noted.
+
+* Milestones
+
+** M0: Crash-safe provision lifecycle — idempotency, canonical tags, vm_lifecycle state machine
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   The durable foundation the rest of the plan keys off. The daemon persists
+   one ~vm_lifecycle~ row per provisioning attempt, written ~planned~ before
+   any cloud call, and ~provision~ becomes idempotent under a stable
+   ~idempotency_key~ so a daemon that dies between "cloud accepted" and "row
+   updated" recovers the VM rather than leaking it.
+
+*** Deliverables
+    - [ ] Durable ~vm_lifecycle~ row: ~idempotency_key~ (PK),
+      ~tenant_id~/~session_id~/~attempt~, ~adapter~, ~cloud_account~,
+      ~owner_nonce~, literal ~created_by_ah: true~, ~state~ enum
+      (~planned→creating→cloud_seen→enrolling→ready→destroying→destroyed~ with
+      an ~orphaned~ sink), ~vm_id~/~cloud_resource_uri~,
+      ~deterministic_name~, ~updated_at~. Row committed ~planned~ **before**
+      the first cloud call, so a crash there leaks nothing.
+    - [ ] ~provision~ request carries ~idempotency_key~,
+      ~provider_client_token~, and ~owner_nonce~; the adapter makes
+      ~provision~ idempotent under the key — an already-created VM for that
+      key returns its identifiers instead of a second create.
+    - [ ] Native client-token pass-through: the adapter forwards
+      ~provider_client_token~ into EC2 ~ClientToken~ / GCP ~requestId~ / OCI
+      ~opc-retry-token~ so the provider deduplicates server-side even across
+      an adapter mid-call crash.
+    - [ ] Mandatory canonical tags ~{ah_tenant, ah_session, ah_attempt,
+      ah_owner_nonce}~ stamped on every provisioned resource; caller ~tags~
+      are merged but MUST NOT override them; ~_~/~:~ encoded per each cloud's
+      tag grammar while the logical keys stay fixed.
+    - [ ] Deterministic resource name derived from the canonical tags
+      (~ah-<tenant>-<session>-<attempt>~) so a recovery ~list~ finds a
+      half-created VM by name even before its tags are queryable.
+    - [ ] ~list~ orphan-recovery surface: filtering by ~ah_owner_nonce~ (or
+      ~{ah_tenant, ah_session}~) returns every stamped resource including
+      half-created ones; the daemon cross-references durable rows to classify
+      orphan-to-reap vs never-materialized. New ~idempotency_conflict~ error
+      code for a reused key with a different request body.
+
+*** Verification
+    - test_name: test_vm_lifecycle_row_persisted_before_cloud_call
+      description: The vm_lifecycle row is committed in state=planned before the first provider call is issued; injecting a crash before the call leaks no cloud resource.
+      status: pending
+    - test_name: test_provision_idempotent_under_key
+      description: Re-driving provision with the same idempotency_key returns the same VM identifiers and creates no second resource.
+      status: pending
+    - test_name: test_canonical_tags_stamped_and_not_overridable
+      description: All four canonical tags are stamped on the provisioned resource and caller-supplied tags cannot override any of them.
+      status: pending
+    - test_name: test_list_recovers_orphan_by_owner_nonce
+      description: list filtered by ah_owner_nonce returns a half-created resource whose vm_lifecycle row was never finalized, so the sweeper can reap it.
+      status: pending
+
+** M1: Canonical bootstrap payload + SecondStageDescriptor + proto schema battery
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   One canonical ~BootstrapPayload~ shape and one canonical
+   ~SecondStageDescriptor~, both defined once in the
+   ~crates/ah-cloud-adapter-proto~ type battery. The payload-too-large
+   fallback becomes a distinct top-level document rather than a member of the
+   ~enrollment.method~ union, and the illustrative op table in
+   Cloud-VM-Adapters.md is marked non-normative.
+
+*** Deliverables
+    - [ ] Single canonical ~BootstrapPayload~ in the
+      ~crates/ah-cloud-adapter-proto~ type battery (~schema_version~,
+      ~tenant_id~, ~project_id~, ~principal~, ~creator.ssh_authorized_key~/
+      ~creator.ssh_from_cidrs~, the identity-proof ~enrollment.method~ union,
+      ~telemetry~). Cloud-VM-Bootstrap-Wire.md §2 is the canonical home;
+      protocol §3.2 restates and defers, and where the two restate a field
+      Bootstrap-Wire wins.
+    - [ ] ~SecondStageDescriptor~ becomes a distinct **top-level** document
+      (~{schema_version, method: "second_stage", pickup_url, pickup_token,
+      pickup_token_expires_at, server_tls_pin_sha256}~); ~second_stage~ is
+      removed from the ~enrollment.method~ union.
+    - [ ] In-guest reader discriminates ~BootstrapPayload~ vs
+      ~SecondStageDescriptor~ by top-level shape and performs the §5 fetch on
+      a top-level ~method == "second_stage"~, then proceeds identically to an
+      in-band payload.
+    - [ ] Daemon switches to the ~SecondStageDescriptor~ before sending when
+      the rendered payload would exceed
+      ~capabilities.bootstrap_max_user_data_bytes~.
+    - [ ] Appendix A re-scoped to the op↔research-item mapping (not a schema);
+      the Cloud-VM-Adapters.md op table and its illustrative
+      ~provision.bootstrap~ sketch are marked **non-normative** and point at
+      the proto battery, with the SSH-tunnel transport flagged legacy/local-dev.
+
+*** Verification
+    - test_name: test_bootstrap_payload_matches_canonical_schema
+      description: A rendered BootstrapPayload validates against the ah-cloud-adapter-proto canonical type battery, including the principal context field.
+      status: pending
+    - test_name: test_second_stage_is_top_level_document
+      description: SecondStageDescriptor is discriminated at the top level and second_stage is absent from the enrollment.method union.
+      status: pending
+    - test_name: test_in_guest_reader_follows_second_stage
+      description: The in-guest reader handed a top-level SecondStageDescriptor fetches the full BootstrapPayload via the §5 pickup and continues identically.
+      status: pending
+    - test_name: test_payload_over_ceiling_switches_to_second_stage
+      description: A rendered payload exceeding bootstrap_max_user_data_bytes causes the daemon to emit a SecondStageDescriptor instead of an in-band payload.
+      status: pending
+
+** M2: Owner-nonce group-destroy guard + plan_destroy dry-run
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   A group ~destroy~ must prove AH ownership before deleting anything — an
+   editable cloud tag is never proof. The op gains a mandatory ~owner_nonce~,
+   a ~plan_destroy~ dry-run, and an always-returned ~DestroyPlan~ the caller
+   can inspect before any resource is deleted.
+
+*** Deliverables
+    - [ ] ~destroy~ request gains ~owner_nonce~ (REQUIRED whenever
+      ~session_group_id~ is set) and ~plan_destroy: boolean~; the response
+      **always** carries a ~DestroyPlan~, which is the only content when
+      ~plan_destroy~ is true (nothing is deleted).
+    - [ ] Two ownership modes: an **AH-created container** (durable
+      ~vm_lifecycle~ rows record ~created_by_ah~ with a matching
+      ~owner_nonce~) MAY be cascade-deleted whole; a **pre-existing operator
+      container** degrades to tag-scoped deletion of only the resources
+      carrying a matching ~ah_owner_nonce~, leaving the container and all
+      foreign resources untouched.
+    - [ ] ~DestroyPlan~ type ~{mode, container_deleted, resources[{id,
+      cloud_resource_uri, ah_owner_nonce_matched, action}], skipped_not_ah_owned}~;
+      the adapter deletes only entries whose ~action~ is ~delete~ and surfaces
+      every skipped foreign resource so the daemon can audit the blast radius.
+    - [ ] ~owner_nonce_mismatch~ permanent error for a group ~destroy~ with a
+      missing or mismatched ~owner_nonce~; nothing is deleted.
+    - [ ] §11 native-group mapping cross-referenced (Azure Resource Group /
+      OCI Compartment / GCP Project / KubeVirt-or-Nomad Namespace); the
+      editable cloud tag that names the group is documented as never accepted
+      as ownership proof.
+
+*** Verification
+    - test_name: test_group_destroy_requires_owner_nonce
+      description: A session_group_id destroy with a missing or mismatched owner_nonce is rejected owner_nonce_mismatch and deletes nothing.
+      status: pending
+    - test_name: test_plan_destroy_deletes_nothing
+      description: plan_destroy=true returns a DestroyPlan and performs no deletion.
+      status: pending
+    - test_name: test_preexisting_container_degrades_to_tag_scoped
+      description: A pre-existing operator container deletes only ah_owner_nonce-matching resources; the container and foreign resources are skipped and surfaced in the plan.
+      status: pending
+    - test_name: test_ah_created_container_cascade
+      description: An AH-created container with a matching owner_nonce cascade-deletes the whole native container.
+      status: pending
+
+** M3: ExecutionPrincipalContext epoch threading and exact-epoch ingress enforcement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M1
+   :END:
+
+   The enterprise ~access_epoch~ barrier must reach fleet VMs that run behind
+   the edge/origin ingresses. The ~ExecutionPrincipalContext~ is threaded
+   through the bootstrap payload, the ~provision~ request, and stream tokens,
+   and checked exactly at every ingress, with synchronous transport teardown
+   on an epoch bump.
+
+*** Deliverables
+    - [ ] ~ExecutionPrincipalContext {tenant_id, principal_id, access_epoch,
+      policy_version, session_id}~ type threaded through the bootstrap
+      payload (~principal~), the ~provision~ request, and the AHR/exec stream
+      tokens.
+    - [ ] Stamped at mint: the current
+      ~(tenant_id, principal_id, access_epoch, policy_version)~ is written
+      into the context and bound into the bootstrap ~enrollment.token~ so a
+      token minted for a superseded principal is rejected at redemption.
+    - [ ] Checked at every ingress: ~provision~, enrollment redemption, and
+      each stream open re-run the ~authorize_principal~ contract — an
+      **exact** ~access_epoch~ match plus an ~active~ entitlement — before
+      admitting the request; an older epoch or non-~active~ principal is
+      rejected fail-closed.
+    - [ ] Epoch bump ⇒ synchronous teardown: the server revokes the affected
+      attach/stream tokens and drops their live transports rather than waiting
+      for a token to expire or an SVID to rotate, so in-flight fleet work for
+      a superseded principal cannot run to completion.
+    - [ ] ~policy_version~ travels alongside ~access_epoch~ so a grant
+      authorized under a stale policy generation is refused at the same
+      ingress even when the epoch still matches.
+
+*** Verification
+    - test_name: test_provision_rejects_superseded_epoch
+      description: A provision request whose access_epoch is older than the live per-(tenant,principal) epoch is rejected fail-closed at ingress.
+      status: pending
+    - test_name: test_bootstrap_token_binds_principal_epoch
+      description: An enrollment token minted for a principal whose epoch is later superseded is rejected at redemption.
+      status: pending
+    - test_name: test_epoch_bump_drops_live_transports
+      description: Bumping access_epoch synchronously tears down the affected provision/stream tokens and drops their live transports without waiting for expiry.
+      status: pending
+    - test_name: test_stale_policy_version_refused
+      description: A grant whose access_epoch matches but whose policy_version is stale is refused at the ingress.
+      status: pending
+
+** M4: watch_events streaming invocation contract
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   ~watch_events~ is the one op that runs under a streaming invocation
+   contract rather than single-request/single-response: ~stdin~ stays open as
+   a control channel, the adapter emits a ~stream_ready~ frame before any
+   event, resume is cursor-based, and termination is on SIGTERM or an explicit
+   control frame — never on ~stdin~ EOF.
+
+*** Deliverables
+    - [ ] The daemon keeps the adapter's ~stdin~ open as a control channel for
+      ~watch_events~; the single-request/single-response rule of §1 does not
+      apply to this op.
+    - [ ] First frame ~{frame: "stream_ready", resumed_from_cursor: string |
+      null, protocol_version}~, emitted before any event; the daemon MUST wait
+      for it before treating the subscription as live, and retries a
+      subscription whose adapter exits before emitting it.
+    - [ ] ~event~ frames ~{frame: "event", cursor, sequence, provider_event_id?,
+      ts, vm_id, kind, details, warning_seconds?}~ with ~sequence~ counting
+      from 1; resume is **cursor-based** via ~since_cursor~ (the last durably
+      consumed ~cursor~), not timestamp-based, so events sharing a ~ts~ are
+      never lost or double-counted at a resume boundary.
+    - [ ] Termination on SIGTERM or a ~{frame: "stop"}~ control frame written
+      to ~stdin~: the adapter flushes buffered events, writes a single
+      ~{frame: "stream_end"}~, and exits 0; a bare ~stdin~ EOF is treated as a
+      transport fault (re-subscribe), not a clean close.
+    - [ ] Empty-capability adapters emit ~{frame: "stream_ready",
+      resumed_from_cursor: null}~ immediately followed by
+      ~{frame: "stream_end"}~ and exit 0; ~capabilities.watch_events_kinds: []~
+      tells the daemon not to subscribe at all. The daemon de-dups by
+      ~provider_event_id~ and detects gaps via ~sequence~ on resume.
+
+*** Verification
+    - test_name: test_watch_events_emits_stream_ready_first
+      description: The adapter emits a stream_ready frame echoing the resume cursor before any event frame, and the daemon waits for it before treating the subscription as live.
+      status: pending
+    - test_name: test_watch_events_resume_is_cursor_based
+      description: Resuming with since_cursor replays from just after the last cursor so events sharing a ts are neither lost nor double-counted.
+      status: pending
+    - test_name: test_watch_events_stop_control_frame_terminates
+      description: A stop control frame on stdin causes the adapter to flush, write stream_end, and exit 0.
+      status: pending
+    - test_name: test_watch_events_stdin_eof_is_transport_fault
+      description: A bare stdin EOF is treated as a transport fault the daemon re-subscribes from, not as a clean stream close.
+      status: pending
+
+** M5: Pinned/signed adapter-trust mode (enterprise / hosted)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   An adapter is handed real cloud credentials at ~provision~ time, so a
+   binary planted on ~PATH~ is a credential-exfiltration primitive. In
+   enterprise/hosted mode (~adapter_trust = "pinned"~, the default for
+   ~ah serve~) loose discovery is disabled and adapters resolve only through a
+   signed, pinned allowlist.
+
+*** Deliverables
+    - [ ] ~adapter_trust~ config mode ~{"pinned" | "path"}~, mutually
+      exclusive; ~"pinned"~ (default for ~ah serve~) disables ~PATH~ and
+      ~$AH_CLOUD_ADAPTER_DIR~ discovery, while ~"path"~ (loose discovery)
+      remains available for single-user local development only and MUST NOT
+      be selected by a multi-tenant ~ah serve~.
+    - [ ] Absolute pinned paths only; each entry pins the binary's SHA-256 and
+      requires a detached ~<binary>.manifest.sig~ over the manifest and the
+      digest by a key in the operator's adapter-signing trust root. The daemon
+      verifies the signature and recomputes the digest at config-load, pins
+      the resolved ~(path, digest)~, and refuses to spawn any adapter whose
+      on-disk digest later drifts from the pin.
+    - [ ] Operator approval for adding/changing a pinned adapter is an explicit
+      config action; there is no auto-adoption of a newly-appearing binary.
+    - [ ] Least-privilege credentials: only short-lived, session-scoped
+      credentials are passed in the ~auth~ block — never a long-lived cloud
+      key or the daemon's ambient identity — scoped to the single
+      ~provision~/~destroy~ the adapter is asked to perform.
+    - [ ] Sandboxed execution (no ambient host credentials, egress limited to
+      provider endpoints) plus a per-spawn audit record carrying the resolved
+      ~{path, digest, adapter_version}~ so the exact code that touched cloud
+      credentials is attributable.
+
+*** Verification
+    - test_name: test_pinned_mode_ignores_path_discovery
+      description: In pinned mode only absolute pinned entries resolve; a binary planted on PATH or in $AH_CLOUD_ADAPTER_DIR is never spawned.
+      status: pending
+    - test_name: test_adapter_digest_mismatch_refused
+      description: An adapter whose on-disk digest drifts from the pinned/signed value refuses to spawn.
+      status: pending
+    - test_name: test_adapter_manifest_signature_verified
+      description: An adapter with an absent or invalid .manifest.sig fails config-load verification against the operator trust root.
+      status: pending
+    - test_name: test_adapter_spawn_emits_digest_audit
+      description: Every adapter spawn emits an audit record carrying the resolved path, digest, and adapter_version.
+      status: pending
+
+** M6: Snapshot quiescence and honest consistency levels
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   A provider block snapshot with no in-VM coordination is crash-consistent at
+   best. Snapshot ops are bracketed by ~SnapshotPrepare~/~SnapshotCommit~
+   in-VM control operations, and the adapter reports a ~ConsistencyLevel~ that
+   is never stronger than the in-VM agent actually acknowledged.
+
+*** Deliverables
+    - [ ] ~ConsistencyLevel~ enum ~{application_consistent, fs_consistent,
+      crash_consistent, failed}~ threaded onto snapshot results.
+    - [ ] ~SnapshotPrepare~ / ~SnapshotCommit~ in-VM control ops over the
+      enrollment channel: Prepare asks the agent to quiesce and returns the
+      highest level actually achieved; the adapter's reported ~consistency~
+      MUST NOT be stronger than that, and an adapter with no enrollment-channel
+      path to an in-VM agent MUST report ~crash_consistent~.
+    - [ ] ~snapshot_volume~/~snapshot_vm~ responses carry ~consistency~;
+      ~SnapshotCommit~ (thaw/resume) always runs even if the provider snapshot
+      call fails, so a frozen filesystem is never left frozen.
+    - [ ] ~restore~ surfaces the source snapshot's level as
+      ~restored_consistency~ and never launders a crash-consistent snapshot
+      into a stronger claim on restore.
+    - [ ] A ~Prepare~ that returns ~failed~ against an
+      application/fs-consistent request causes the adapter to either fall back
+      to ~crash_consistent~ honestly or return ~not_supported~ — never a
+      silent overstatement.
+
+*** Verification
+    - test_name: test_snapshot_consistency_not_stronger_than_agent
+      description: The reported ConsistencyLevel never exceeds the level the in-VM agent acknowledged, and the no-agent path reports crash_consistent.
+      status: pending
+    - test_name: test_snapshot_commit_thaws_on_provider_failure
+      description: SnapshotCommit runs and thaws the filesystem even when the provider snapshot call fails, so a frozen filesystem is never left frozen.
+      status: pending
+    - test_name: test_restore_surfaces_source_consistency
+      description: restore returns restored_consistency equal to the source snapshot's recorded level, without upgrading a crash-consistent source.
+      status: pending
+    - test_name: test_prepare_failed_falls_back_or_not_supported
+      description: A failed SnapshotPrepare against a stronger request falls back to crash_consistent honestly or returns not_supported, never overstating.
+      status: pending
+
+** M7: Snapshot/restore/clone executor-identity scrub, re-enrollment and duplicate-SVID/incarnation fencing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M6
+   :END:
+
+   A snapshot, clone, or restore carries the source VM's executor identity —
+   its SVID, enrollment key material, and machine-id. Restoring or cloning
+   without scrubbing produces two live VMs presenting the same identity, an
+   identity collision the fleet must never admit. The identity is scrubbed at
+   snapshot/first-boot, the derived VM re-enrolls from scratch, and the server
+   fences any duplicate SVID/incarnation fail-closed.
+
+*** Deliverables
+    - [ ] Identity scrub at snapshot/first-boot: taking a snapshot (or the
+      first boot of a restored/cloned VM) wipes the executor identity material
+      — SVID + private key, enrollment token, ~machine-id~, and the incarnation
+      nonce — so no two VMs ever share one identity.
+    - [ ] First-boot re-enrollment: a restored/cloned VM detecting a
+      scrubbed/absent identity re-enrolls from scratch under a fresh
+      ~owner_nonce~ and a new incarnation, obtaining a new SVID rather than
+      reusing the source's.
+    - [ ] Server-side duplicate-SVID/incarnation fencing: the enrollment server
+      rejects a second live presentation of an already-bound SVID or
+      incarnation id, so a restore that failed to scrub cannot register a
+      colliding identity — fail-closed.
+    - [ ] Monotonic ~incarnation~ recorded on the ~vm_lifecycle~ row; the server
+      binds session/exec/stream tokens to the current incarnation so a stale
+      clone's tokens are refused after the live VM advances.
+    - [ ] ~restore~/~clone~ stamp fresh canonical tags and an ~owner_nonce~
+      distinct from the source so ownership and lifecycle tracking never alias
+      the parent VM.
+
+*** Verification
+    - test_name: test_snapshot_scrubs_executor_identity
+      description: Taking a snapshot or first-booting a restored VM wipes the SVID, key material, enrollment token, machine-id, and incarnation nonce so the derived VM shares no identity with the source.
+      status: pending
+    - test_name: test_restored_vm_reenrolls_with_fresh_svid
+      description: A restored/cloned VM with a scrubbed identity re-enrolls under a fresh owner_nonce and incarnation and obtains a new SVID rather than reusing the source's.
+      status: pending
+    - test_name: test_duplicate_svid_incarnation_fenced
+      description: A second live presentation of an already-bound SVID or incarnation id is rejected fail-closed, and a stale clone's incarnation-bound tokens are refused.
+      status: pending
+
+** M8: IID enrollment bound to the durable vm_lifecycle row with single-use consume
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Instance-Identity-Document enrollment must prove the enrolling VM is the one
+   AH provisioned. The provider-signed IID is bound to the durable
+   ~vm_lifecycle~ row by ~(instance_id, ah_owner_nonce)~ and consumed single-use
+   under a compare-and-set, so a leaked or replayed document cannot mint a
+   second identity against the same provisioning attempt.
+
+*** Deliverables
+    - [ ] IID enrollment binds the provider-signed instance-identity document to
+      the durable ~vm_lifecycle~ row by matching ~(instance_id,
+      ah_owner_nonce)~ against the row the daemon wrote at provision; an IID
+      whose ~instance_id~/~owner_nonce~ has no matching ~planned~/~creating~ row
+      is refused.
+    - [ ] Single-use consume: the row records ~enrollment_consumed_at~ under a
+      compare-and-set, so a replayed IID — or a second VM presenting the same
+      document — cannot enroll a second identity against the same row.
+    - [ ] The IID's provider-attested fields (~instance_id~, account/project,
+      region) are cross-checked against the row's ~cloud_account~/~adapter~
+      before an SVID is issued; any mismatch is fail-closed.
+    - [ ] Enrollment advances the ~vm_lifecycle~ state
+      (~enrolling→ready~) atomically with the consume, so a crash between
+      IID-verify and SVID-issue recovers idempotently instead of double-issuing.
+
+*** Verification
+    - test_name: test_iid_enrollment_binds_vm_lifecycle_row
+      description: An IID enrolls only when its (instance_id, ah_owner_nonce) matches a non-terminal vm_lifecycle row; an IID with no matching row is refused.
+      status: pending
+    - test_name: test_iid_single_use_consume_rejects_replay
+      description: A replayed IID against a row whose enrollment_consumed_at is already set is rejected by the compare-and-set, minting no second identity.
+      status: pending
+    - test_name: test_iid_field_mismatch_refused
+      description: An IID whose attested account/project or region does not match the vm_lifecycle row's cloud_account/adapter is refused before any SVID is issued.
+      status: pending
+
+** M9: Async-provision crash recovery and cloud-native TTL / independent reaper
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Some clouds provision asynchronously behind a long-running operation. The
+   operation handle is persisted before the provider call is acked so a daemon
+   crash mid-operation resumes rather than loses the in-flight VM, and paid
+   clouds gain a cloud-native self-destruct TTL plus an independent reaper so a
+   totally-lost resource cannot bill indefinitely.
+
+*** Deliverables
+    - [ ] Async provision persists ~{operation_handle, operation_kind,
+      operation_deadline, last_observed_status}~ into the ~vm_lifecycle~ row
+      **before** acking the provider call, so a crash mid-operation resumes by
+      polling the persisted handle instead of losing the VM.
+    - [ ] Recovery poll: on restart the daemon re-drives every non-terminal
+      ~operation_handle~ to a terminal outcome and reconciles the row,
+      classifying a handle past ~operation_deadline~ as failed and sweeping any
+      resource it created; ~last_observed_status~ transitions are idempotent so
+      a duplicate poll cannot double-count or re-create.
+    - [ ] Cloud-native TTL: where the provider supports it, every provisioned
+      resource is stamped with a native self-destruct TTL sized to outlive the
+      session, so a resource AH has entirely lost track of is still reaped by
+      the cloud.
+    - [ ] Independent reaper for paid clouds: a reaper separate from the
+      provision path lists by canonical tags and destroys any resource whose
+      ~vm_lifecycle~ row is terminal or absent past a grace window, so a leak on
+      a metered cloud cannot bill unbounded.
+
+*** Verification
+    - test_name: test_async_operation_handle_persisted_before_ack
+      description: The operation_handle/kind/deadline/last_observed_status are committed to the vm_lifecycle row before the async provider call is acked; a crash there resumes by polling the persisted handle.
+      status: pending
+    - test_name: test_recovery_polls_inflight_operation_to_terminal
+      description: On restart the daemon re-drives a non-terminal operation_handle to a terminal outcome idempotently and sweeps a resource whose handle is past its deadline.
+      status: pending
+    - test_name: test_independent_reaper_destroys_orphan_past_grace
+      description: The independent reaper destroys a tag-matched resource whose vm_lifecycle row is terminal/absent past the grace window, so a metered leak cannot bill indefinitely.
+      status: pending
+
+** M10: Per-carrier bootstrap array, durable bootstrap.done marker and existing-SVID-first read
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Bootstrap can arrive over several carriers that differ by cloud and can be
+   truncated. The in-guest reader tries an ordered carrier array, checks for an
+   existing SVID before reading any carrier, records a durable ~bootstrap.done~
+   marker, and scrubs the Azure ~customData~ carrier after read so a bootstrap
+   secret is not left on disk or captured into a later snapshot.
+
+*** Deliverables
+    - [ ] Per-carrier bootstrap **array**: the in-guest reader tries an ordered
+      list of carriers (user-data, instance metadata, tag/label, mounted
+      config) and uses the first that yields a valid ~BootstrapPayload~ or
+      ~SecondStageDescriptor~, so a cloud that truncates one carrier still
+      bootstraps.
+    - [ ] Existing-SVID-before-carrier-read: on boot the reader checks for an
+      already-enrolled SVID/identity first and skips all carrier reads when one
+      is present, so a reboot never re-enrolls or re-consumes a one-time
+      bootstrap token still sitting in a carrier.
+    - [ ] Durable ~bootstrap.done~ marker written after successful enrollment; a
+      later boot that sees the marker short-circuits bootstrap even if a carrier
+      still holds the payload.
+    - [ ] Azure ~customData~ scrub: after reading the Azure ~customData~ carrier
+      the reader wipes it (it persists on the OS disk and into any snapshot), so
+      a bootstrap secret is not left readable or captured downstream.
+    - [ ] Fail-closed carrier parsing: a truncated or oversized carrier is
+      skipped rather than half-parsed, and the reader falls through to the next
+      carrier or the §5 SecondStage pickup.
+
+*** Verification
+    - test_name: test_bootstrap_tries_carriers_in_order
+      description: The reader walks the carrier array in order and bootstraps from the first carrier yielding a valid payload, skipping a truncated earlier carrier.
+      status: pending
+    - test_name: test_existing_svid_skips_carrier_read
+      description: A boot with an already-enrolled SVID skips every carrier read and does not re-enroll or re-consume a one-time bootstrap token.
+      status: pending
+    - test_name: test_azure_customdata_scrubbed_after_read
+      description: After the Azure customData carrier is read the reader wipes it so the bootstrap secret is not left on the OS disk or captured into a later snapshot.
+      status: pending

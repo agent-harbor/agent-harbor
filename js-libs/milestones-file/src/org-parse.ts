@@ -13,11 +13,11 @@
  * not with its nesting, so a large enough file blows the stack no matter how
  * shallow its headline tree is:
  *
- *   $ ah implement --dry-run specs/Public/ah-workflow-commands.milestones.org
+ *   $ ah implement --dry-run milestones/ah-workflow-commands.milestones.org
  *   Error in rigid implement loop: Maximum call stack size exceeded
  *
  * The threshold sat near 95 KB, which put most real campaign files in
- * `specs/Public/` over it. `node --stack-size=4000` does not move it, because
+ * `specs/` over it. `node --stack-size=4000` does not move it, because
  * a limit that has to be raised per file size is not a bound at all.
  *
  * WHAT THIS FILE DOES
@@ -33,7 +33,7 @@
  * if `orga` is ever upgraded, diff its `parser()` against `advance()` below.
  *
  * @see js-libs/milestones-file/tests/org-parse.test.ts — pins the equivalence
- * @see specs/Public/ah-workflow-commands.milestones.org — M28
+ * @see milestones/ah-workflow-commands.milestones.org — M28
  */
 
 import { withDefault } from 'orga/dist/options.js';
@@ -231,7 +231,7 @@ function parseWhole(text: string, options: Record<string, unknown>): any {
 // rather than by the file, and — because the pieces are exactly the sections
 // orga would have produced anyway — byte-identical to orga's own AST. The test
 // suite pins that identity against orga itself on every `.milestones.org` in
-// `specs/Public/` that orga can still parse.
+// `specs/` that orga can still parse.
 
 /** A `^\*+[ \t]` headline line: where a chunk starts. */
 interface Boundary {

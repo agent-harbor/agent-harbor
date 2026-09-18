@@ -12,8 +12,8 @@
 //! TUI Agent Settings Tab default-set editor renders; it holds no ratatui state so
 //! it is unit-testable in isolation (see the tests at the bottom).
 //!
-//! See `specs/Public/TUI-PRD.md` §"Agent Settings Tab" and
-//! `specs/Public/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
+//! See `specs/TUI-PRD.md` §"Agent Settings Tab" and
+//! `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
 //! Default Editors".
 
 use ah_rest_api_contract::{

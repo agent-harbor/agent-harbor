@@ -6,7 +6,7 @@
 This is the **single canonical root** for agent-request fixtures. Each fixture
 records one third-party coding agent's **tool definitions** for a specific
 version, so we can watch how those definitions evolve. See
-[`specs/Public/Agent-Request-Fixtures.md`](../specs/Public/Agent-Request-Fixtures.md)
+[`specs/Agent-Request-Fixtures.md`](../specs/Agent-Request-Fixtures.md)
 for the full design.
 
 ## Layout
@@ -84,7 +84,7 @@ unexpected diff is itself a signal — never churn to ignore:
 - If the diff reflects a **genuine tool change** (a new/removed tool, or an
   altered name/description/schema), record it: commit the updated `tools.json`,
   and revisit the affected agent-agnostic mappings (for example the
-  [Agent Question Automation](../specs/Public/Agent-Question-Automation.md)
+  [Agent Question Automation](../specs/Agent-Question-Automation.md)
   translation table if a question tool changed).
 - If the diff appears for a version whose tools you did **not** expect to
   change, treat it as a **canonicalization bug** to fix — do not commit the
@@ -95,7 +95,7 @@ unexpected diff is itself a signal — never churn to ignore:
 A specific reason these fixtures exist is to track each supported agent's
 **question tool** — the structured mechanism it uses to ask the user a question
 — because a change to one of those schemas must prompt a revisit of the
-[Agent Question Automation](../specs/Public/Agent-Question-Automation.md)
+[Agent Question Automation](../specs/Agent-Question-Automation.md)
 translation/capability table. The `{agent → question-tool name}` mapping is:
 
 | Agent        | Fixture dir   | Question tool           |

@@ -4,7 +4,7 @@
 //! Typed analytics sample/counter store.
 //!
 //! This is the greenfield metric substrate called for by
-//! `specs/Public/Session-Analytics.md` §"Current Reality and Feasibility". It
+//! `specs/Session-Analytics.md` §"Current Reality and Feasibility". It
 //! mirrors the `delegated_agent_outbound_counters` precedent
 //! (`crates/ah-local-db/migrations/20260611000005_add_delegated_agent_quota_state.up.sql`):
 //! a **counter** table keyed by `(scope, metric, bucket_key)` and a **sample**

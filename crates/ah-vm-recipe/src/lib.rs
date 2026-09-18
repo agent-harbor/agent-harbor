@@ -4,7 +4,7 @@
 //! `ah-vm-recipe` — Project VM Recipes (Layer-3 build pipeline driver).
 //!
 //! Implements the spec at
-//! [`specs/Public/Project-VM-Recipes.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md):
+//! [`specs/Project-VM-Recipes.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md):
 //!
 //! - [`schema`] mirrors the recipe TOML format (`[recipe]`, `[base]`,
 //!   `[[stage]]`, `[output]`, `[shutdown]`).

@@ -99,7 +99,7 @@ ensure_tmpfiles_fragment() {
   if [ ! -f "$TMPFILES_FRAGMENT" ]; then
     cat >"$TMPFILES_FRAGMENT" <<EOF
 # Created by agent-harbor enrollment-daemon postinstall.
-# See specs/Public/Executor-Enrollment.md §2.3.1 for the rationale.
+# See specs/Executor-Enrollment.md §2.3.1 for the rationale.
 d $RUNTIME_DIR 0755 $USER_AH_ENROLL $GROUP_AH_ENROLL -
 EOF
   fi

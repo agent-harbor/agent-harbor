@@ -2065,7 +2065,7 @@ describe('Activity Card ViewModel Tests', () => {
   describe('Execution Kind (M0 Canonical Terminology)', () => {
     /**
      * These tests verify the M0 ViewModel Foundation requirement to use
-     * canonical terminology from specs/Public/Glossary.md for classifying
+     * canonical terminology from specs/Glossary.md for classifying
      * activity card executions.
      *
      * ExecutionKind mirrors ToolKind in state/activity-rows.ts for consistent

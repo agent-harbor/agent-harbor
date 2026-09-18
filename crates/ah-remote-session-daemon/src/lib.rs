@@ -4,7 +4,7 @@
 //! Agent Harbor remote-session daemon.
 //!
 //! This crate provides the binary that the *remote* host runs during an
-//! `ah task --remote` session (see `specs/Public/SSH-Remote-Sessions.md`). It
+//! `ah task --remote` session (see `specs/SSH-Remote-Sessions.md`). It
 //! bundles two services behind one process lifecycle:
 //!
 //! * the **FS service** — an embedded [`agentharborfs_daemon::AgentHarborFsDaemon`] that
@@ -899,7 +899,7 @@ mod tests {
     use super::*;
 
     /// @tag ah-remote-session-daemon ssh-remote-sessions m0
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn peer_uid_allowed_admits_same_uid_and_root_refuses_others() {
         let daemon_uid = 1000;
@@ -919,7 +919,7 @@ mod tests {
     }
 
     /// @tag ah-remote-session-daemon ssh-remote-sessions m0
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn ready_line_round_trips_both_paths() {
         let line = format_ready_line(Path::new("/tmp/fs.sock"), Path::new("/tmp/cmd.sock"));
@@ -929,7 +929,7 @@ mod tests {
     }
 
     /// @tag ah-remote-session-daemon ssh-remote-sessions m0
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn derive_command_exec_socket_sits_beside_fs_socket() {
         let derived = derive_command_exec_socket(Path::new("/run/session/fs.sock"));
@@ -937,7 +937,7 @@ mod tests {
     }
 
     /// @tag ah-remote-session-daemon ssh-remote-sessions m2
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[cfg(unix)]
     #[test]
     fn agentharborfs_remote_socket_accepts_stat_then_fsrequest() {

@@ -2,7 +2,7 @@
 
 ## Goals
 
-Track deliverables for FUSE F8 milestone (spec `specs/Public/AgentHarborFS/FUSE.status.md:260+`), covering:
+Track deliverables for FUSE F8 milestone (spec `milestones/AgentHarborFS/FUSE.status.md:260+`), covering:
 
 - T8.1 Extended attributes
 - T8.2 Special file creation via `mknod`
@@ -40,7 +40,7 @@ All scripts will:
 1. Implement `scripts/test-fuse-xattrs.sh` + supporting helpers.
 2. Extend fuse host/core if any operations are unimplemented; add regression tests in Rust crates.
 3. Land `scripts/test-fuse-mknod.sh`, `scripts/test-fuse-mount-options.sh`, `scripts/test-fuse-advanced-io.sh`.
-4. Add Justfile targets and update `specs/Public/AgentHarborFS/FUSE.status.md` once each phase is verified.
+4. Add Justfile targets and update `milestones/AgentHarborFS/FUSE.status.md` once each phase is verified.
 
 ## Verification Snapshot – 2025‑11‑19
 

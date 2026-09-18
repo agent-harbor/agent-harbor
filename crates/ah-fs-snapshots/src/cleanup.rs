@@ -4,9 +4,9 @@
 //! M5: cleanup candidates as **level-triggered inbox notifications** + a unified
 //! provider-aware cleanup surface.
 //!
-//! Implements `specs/Public/Task-Resource-Management.md` §6 and the
+//! Implements `specs/Task-Resource-Management.md` §6 and the
 //! "Level-triggered (condition-mirrored) notifications" section of
-//! `specs/Public/Notification-Routing.md`.
+//! `specs/Notification-Routing.md`.
 //!
 //! The reaper (§4, [`crate::reconciler`]) continuously produces the current set
 //! of **cleanup candidates** — abandoned branches, quarantined orphans past

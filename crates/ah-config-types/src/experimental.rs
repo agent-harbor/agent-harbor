@@ -8,7 +8,7 @@
 //! feature is inert so the default product is unaffected.
 //!
 //! The first flag is `experimental.plugins`, the master gate for the Plugin
-//! Framework (see `specs/Public/Plugin-Framework.md`). While it is off, the
+//! Framework (see `specs/Plugin-Framework.md`). While it is off, the
 //! Plugin Host is never started, no plugin package is discovered or loaded, and
 //! no plugin surface is exposed on the WebUI or TUI.
 //!

@@ -11,7 +11,7 @@ import { useDraftCardState } from '../../../contexts/DraftContext';
 /**
  * Arena modes appear at the top of the model picker, separated by a divider.
  * When selected, the server pairs two models of comparable ELO for blind comparison.
- * See specs/Public/ArenaMode.md for the full specification.
+ * See specs/ArenaMode.md for the full specification.
  */
 export const ARENA_MODEL_OPTIONS = [
   '⚔ Arena: High Effort',

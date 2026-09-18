@@ -391,7 +391,7 @@ impl ProcessTreeContainedProcess {
     /// SIGTERM the tree, wait, then SIGKILL whatever survived, then reap.
     ///
     /// This is the escalation the spec prescribes for macOS hang termination
-    /// (`specs/Public/Agent-Anti-Halting.md`, "macOS: Process-Tree Snapshot
+    /// (`specs/Agent-Anti-Halting.md`, "macOS: Process-Tree Snapshot
     /// Termination"). It is an inherent method rather than the trait's
     /// [`kill`](ContainedProcess::kill) because the trait documents `kill` as
     /// "sends SIGKILL", and a `kill` that quietly waited a second first would

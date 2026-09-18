@@ -13,7 +13,7 @@
 //  This enables users to run `ah` commands from any terminal after installing
 //  the app to /Applications.
 //
-//  See: specs/Public/Packaging.status.org (M7: macOS DMG Assembly)
+//  See: specs/Packaging.status.org (M7: macOS DMG Assembly)
 //
 
 import Cocoa

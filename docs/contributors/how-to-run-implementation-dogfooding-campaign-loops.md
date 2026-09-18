@@ -18,16 +18,16 @@ document as the operating procedure. Unless the user names a different plan, the
 campaign target is:
 
 ```
-specs/Public/Browser-Automation/Session-Acquisition.milestones.org
+milestones/Browser-Automation/Session-Acquisition.milestones.org
 ```
 
 whose first shippable slice is **Phase 1 (Linux), milestones M2–M7**.
 
 ## Ground Rules
 
-- Follow `specs/Public/Implementation-Agent.md` and
-  `specs/Public/Long-Horizon-Task-Execution.md`.
-- Follow `specs/Public/Milestones-Files.md` for the milestone-file format
+- Follow `specs/Implementation-Agent.md` and
+  `specs/Long-Horizon-Task-Execution.md`.
+- Follow `specs/Milestones-Files.md` for the milestone-file format
   (statuses, deliverable checkboxes, verification blocks).
 - Follow `docs/contributors/Designing-Automated-Tests.md` for every test the
   milestones require.
@@ -66,7 +66,7 @@ whose first shippable slice is **Phase 1 (Linux), milestones M2–M7**.
 - **The inner implementation agent receives _nothing but the milestones file_.**
   Its entire input is the Implementation-Agent prompt ("read the milestone file
   and implement the next incomplete milestone") — see
-  `specs/Public/Implementation-Agent.md`. It is deliberately not told about REST,
+  `specs/Implementation-Agent.md`. It is deliberately not told about REST,
   the WebUI, `ah browser`, or that a campaign is running. Everything the inner
   agent needs to know must live in the `.milestones.org` file itself.
 - **The outer supervising agent — the one reading this guide — owns all of the
@@ -100,7 +100,7 @@ these surfaces while the inner implementation agent drives the milestone work:
   `ah session diff`, and `ah session snapshots` can follow the campaign.
 - WebUI visibility: the Task Details page shows the expected session graph, live
   agents, activity timeline, header health chips, files/diff panel, feedback
-  surfaces, and live SSE updates described in `specs/Public/WebUI-PRD.md`.
+  surfaces, and live SSE updates described in `specs/WebUI-PRD.md`.
 - Browser automation: `ah browser` can inspect and capture the WebUI so the
   monitoring validation is automated, not visual hand-waving.
 
@@ -128,11 +128,11 @@ target/debug/ah browser --help
 The outer supervising agent must also read the relevant orchestration and UI
 specs before launch:
 
-- `specs/Public/Implementation-Agent.md`
-- `specs/Public/Long-Horizon-Task-Execution.md`
-- `specs/Public/Milestones-Files.md`
-- `specs/Public/WebUI-PRD.md`
-- `specs/Public/Browser-Automation/Browser-Command.md`
+- `specs/Implementation-Agent.md`
+- `specs/Long-Horizon-Task-Execution.md`
+- `specs/Milestones-Files.md`
+- `specs/WebUI-PRD.md`
+- `specs/Browser-Automation/Browser-Command.md`
 
 Establish a clean baseline so milestone verification is measured against a known
 state, not stale output:
@@ -151,7 +151,7 @@ not be able to attribute a milestone's verification result.
 Read the plan and confirm what is already done vs. pending:
 
 ```bash
-PLAN=specs/Public/Browser-Automation/Session-Acquisition.milestones.org
+PLAN=milestones/Browser-Automation/Session-Acquisition.milestones.org
 
 grep -nE "^\*\* M[0-9]+:|:status:|:depends_on:" "$PLAN"
 ```
@@ -170,7 +170,7 @@ mkdir -p .ah target/implementation-campaign
 cat > .ah/implementation-campaign-monitoring.md <<'MON'
 # Implementation Campaign Monitoring
 
-Plan: specs/Public/Browser-Automation/Session-Acquisition.milestones.org
+Plan: milestones/Browser-Automation/Session-Acquisition.milestones.org
 Target: Phase 1 (Linux) M2–M7
 
 ## Log
@@ -337,7 +337,7 @@ target/debug/ah browser eval \
   })'
 ```
 
-The WebUI must show the content required by `specs/Public/WebUI-PRD.md`:
+The WebUI must show the content required by `specs/WebUI-PRD.md`:
 
 - route-linked Task Details page
 - header with task status, session count, elapsed time, pending feedback
@@ -363,7 +363,7 @@ Append the screenshot path, DOM artifact path, eval JSON, and any defect to
 ## Inner Milestone Iteration Algorithm
 
 The inner implementation agent's per-milestone pass must do this, in order (this
-mirrors `specs/Public/Implementation-Agent.md`):
+mirrors `specs/Implementation-Agent.md`):
 
 1. Read the plan file; select the next incomplete milestone whose `:depends_on:`
    are all `completed`. Read its description, deliverables, and verification.

@@ -424,8 +424,8 @@ Complete testing guides in `../../docs/testing/`:
 
 ### Architecture Documentation
 
-- [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md)
-- [WebUI PRD](../../specs/Public/WebUI-PRD.md)
+- [WebUI Testing Architecture](../../specs/WebUI-Testing-Architecture.md)
+- [WebUI PRD](../../specs/WebUI-PRD.md)
 - [E2E Tests Design](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md)
 
 ## License

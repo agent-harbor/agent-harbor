@@ -13,10 +13,10 @@ pub mod validation;
 /// Wire errno that carries a **`FORWARDING_UNAVAILABLE`** decline from
 /// `fd_open` back to the interpose shim.
 ///
-/// Specified by `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+/// Specified by `specs/AgentHarborFS/AgentHarborFS-Core.md`
 /// § "Interpose / FD forwarding control-plane" as the last rung of the
 /// copy-up ladder (clone → bounded copy → decline) and by
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Control-Messages.md`:34 as
+/// `specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`:34 as
 /// the decline-and-fall-back-to-KBP handshake.
 ///
 /// It lives in the protocol crate because it is a **contract between two

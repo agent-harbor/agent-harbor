@@ -6,7 +6,7 @@
  *
  * Encapsulates the multi-select + delete/reclaim state of the AgentHarborFS Snapshot
  * Browser's recorded-changes management surface
- * (`specs/Public/WebUI-PRD.md` §AgentHarborFS Snapshot Browser). It operates on the
+ * (`specs/WebUI-PRD.md` §AgentHarborFS Snapshot Browser). It operates on the
  * SA M2 `SessionFsSnapshot` + `SessionSnapshotFootprint` shapes and drives the
  * reclaim through `POST /api/v1/sessions/:id/fs-snapshots/reclaim` (injected as
  * an async callback so the store stays framework/transport agnostic and
@@ -46,7 +46,7 @@ export function isSnapshotSelectable(snapshot: SessionFsSnapshot): boolean {
 /**
  * The bytes actually freed by deleting a snapshot: the reclaimable bytes where
  * the provider reports them, otherwise the nominal size. Mirrors the
- * per-snapshot reclaimable computation in `specs/Public/Session-Analytics.md`.
+ * per-snapshot reclaimable computation in `specs/Session-Analytics.md`.
  */
 export function snapshotFreeableBytes(snapshot: SessionFsSnapshot): number {
   if (typeof snapshot.reclaimableBytes === 'number') {

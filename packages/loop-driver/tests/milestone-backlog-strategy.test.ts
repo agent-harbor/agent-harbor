@@ -10,7 +10,7 @@
  *   2. A large-complexity milestone under `auto` selects backlog strategy.
  *   3. A small (or absent) complexity milestone under `auto` selects single.
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org (M3)
+ * @see milestones/Adaptive-Execution-Loops.milestones.org (M3)
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';

@@ -5,7 +5,7 @@
 //! multiplexer in `ah server enrollment-agent`.
 //!
 //! The four tests below cover the verification block in
-//! `specs/Public/Executor-Enrollment.plan.org §M10`:
+//! `milestones/Executor-Enrollment.plan.org §M10`:
 //!
 //! 1. `pool_spins_up_one_connection_per_enrollment`
 //! 2. `pool_isolates_disconnect_to_one_enrollment`

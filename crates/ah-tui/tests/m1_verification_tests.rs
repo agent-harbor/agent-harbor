@@ -8,7 +8,7 @@
 //! - ControlBox renders copy/expand/timestamp segments correctly
 //! - Theme includes dim_border, dim_text, dim_error for forking display
 //!
-//! See `specs/Public/UI-Enhancements.status.org` for milestone details.
+//! See `specs/UI-Enhancements.status.org` for milestone details.
 
 use ah_tui::theme::Theme;
 use ah_tui::view::agent_session_view::{

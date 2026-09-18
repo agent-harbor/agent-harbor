@@ -12,7 +12,7 @@
 //! - Backpressure tests: SSE client disconnect/reconnect resumes without losing subsequent events
 //!
 //! References:
-//! - specs/Public/Multi-OS-Testing.status.md (M9 section)
+//! - milestones/Multi-OS-Testing.status.md (M9 section)
 //! - REST-Service specification
 
 mod common;

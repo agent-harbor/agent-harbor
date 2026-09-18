@@ -174,7 +174,7 @@ impl FleetSettings {
 
 /// Role of a VM in the fleet under the M27 leader/followers model.
 ///
-/// Per `blocksense/agent-harbor/main/specs/Public/Multi-OS-Testing.md`:
+/// Per `blocksense/agent-harbor/main/specs/Multi-OS-Testing.md`:
 ///
 /// - The **leader** is the primary executor — it owns FsSnapshots and
 ///   initiates `sync-fence` / `run-everywhere`. Exactly one VM in a

@@ -8,7 +8,7 @@ Top-level `ah` subcommands relevant to agent-driven work:
   iterative discovery → draft → review → fix loop (`--iterations=auto`);
   pass `--iterations=1` for the legacy single-pass mode, or `--review`
   to run the standalone review pass over an existing milestone file.
-  See [specs/Public/Iterative-Planning.md](specs/Public/Iterative-Planning.md).
+  See [specs/Iterative-Planning.md](specs/Iterative-Planning.md).
 - `ah research` — feature-discovery research; produces feature catalog.
 - `ah spec` — spec generation from a description plus features.
 - `ah implement` — execute a `.milestones.org` file end-to-end.

@@ -5,7 +5,7 @@
 //!
 //! Verifies the deferred spec entry
 //! `chat_matrix_flow_b_includes_slack` from
-//! `specs/Public/Slack-Chat.milestones.org`.  The same scenario is run
+//! `milestones/Slack-Chat.milestones.org`.  The same scenario is run
 //! against Telegram and Slack, proving the Flow B contract is
 //! network-agnostic — a bare `/connect` opens a workspace picker
 //! carrying every workspace the user can reach, and selecting one

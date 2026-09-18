@@ -3,8 +3,8 @@
 
 //! Cloud-VM enrollment REST endpoints (Milestone M13).
 //!
-//! See `specs/Public/Executor-Enrollment.md §3.7` and
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §§2,5` for the wire
+//! See `specs/Executor-Enrollment.md §3.7` and
+//! `specs/Cloud-VM-Bootstrap-Wire.md §§2,5` for the wire
 //! contracts; see [`crate::enrollment`] for the in-process signing
 //! identity (token issuer + SVID CA) the handlers reach into.
 //!

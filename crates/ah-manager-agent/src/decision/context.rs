@@ -16,7 +16,7 @@ use crate::decision::situation::ManagerSituation;
 /// with a report** — the two decision points the Manager must be woken for
 /// (deliverable 3).
 ///
-/// Per `specs/Public/Manager-Agent.md`: in either case the session would
+/// Per `specs/Manager-Agent.md`: in either case the session would
 /// otherwise sit awaiting user action to continue, which is a halt by the
 /// Prevented-Halts metric's definition. So both are surfaced to the Manager as
 /// decision points; a continue/steer at turn-end is a prevented halt just as

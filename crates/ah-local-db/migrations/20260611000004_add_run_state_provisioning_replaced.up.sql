@@ -9,7 +9,7 @@
 -- alongside the existing free-text `error` column without overloading
 -- it.
 --
--- See specs/Public/Scheduled-Tasks.md §"Concurrency policy" and the
+-- See specs/Scheduled-Tasks.md §"Concurrency policy" and the
 -- S.5 milestone for context.
 
 ALTER TABLE scheduled_task_runs

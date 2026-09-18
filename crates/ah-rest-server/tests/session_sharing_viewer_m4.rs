@@ -15,8 +15,8 @@
 //!   them.
 //!
 //! References:
-//! - specs/Public/Session-Sharing.md §"Read-Only Viewer"
-//! - specs/Public/Session-Sharing.milestones.org M4
+//! - specs/Session-Sharing.md §"Read-Only Viewer"
+//! - milestones/Session-Sharing.milestones.org M4
 //!
 //! @tag session-sharing viewer
 

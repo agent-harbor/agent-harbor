@@ -3,7 +3,7 @@
 
 //! `ah-remote-exec` — ad-hoc CLI for the `ah-remote-exec` library.
 //!
-//! M22 deliverable per `specs/Public/Existing-VM-Fleet-Setup.md` §3
+//! M22 deliverable per `specs/Existing-VM-Fleet-Setup.md` §3
 //! and `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org`.
 //!
 //! # Usage

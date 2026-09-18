@@ -24,7 +24,7 @@
 //!
 //! - `tests/agent-matrix/stuck-commands/` — M34/M35 test infrastructure
 //! - `tests/scenarios/stuck-commands/` — M33 scenario files
-//! - `specs/Public/Agent-Anti-Halting.md` — Feedback format specification
+//! - `specs/Agent-Anti-Halting.md` — Feedback format specification
 
 use anti_halting_v1_acceptance::criteria::{AcceptanceCriterion, AcceptanceResult};
 use std::path::PathBuf;

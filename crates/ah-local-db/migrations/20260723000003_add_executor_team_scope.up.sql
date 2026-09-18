@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
 -- Org/Team separation OT5: org- and team-enrolled executors.
--- See specs/Public/Organizations-and-Teams.md (§Implementation Scope →
+-- See specs/Organizations-and-Teams.md (§Implementation Scope →
 -- Executors) and Org-Team.milestones.org (OT5).
 --
 -- Two enrollment subsystems carry an executor's team scope:

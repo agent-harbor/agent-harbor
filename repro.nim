@@ -1,7 +1,7 @@
 ## Agent Harbor project file — the Reprobuild dev environment.
 ##
 ## This file is the first landing of
-## ``specs/Public/Reprobuild-Dev-Environment.milestones.org`` M0. Its job is
+## ``milestones/Reprobuild-Dev-Environment.milestones.org`` M0. Its job is
 ## to replace two hand-maintained provisioning systems with one declaration:
 ##
 ##   * ``env.ps1`` + ``scripts/windows-devenv/toolchain-versions.env`` on

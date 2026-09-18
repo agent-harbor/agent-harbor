@@ -1273,7 +1273,7 @@ jobs:
   #     `--config.win.signtoolOptions.sign=build-resources/customSign.cjs`.
   #   - Otherwise the installers are built unsigned (dry-run / fork PRs).
   # The hook is never hard-wired into electron-builder.yml — see
-  # specs/Public/Packaging.md §Code Signing.
+  # specs/Packaging.md §Code Signing.
   # --------------------------------------------------------------------------
   build-windows:
     name: Build Windows installers

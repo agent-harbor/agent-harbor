@@ -4,7 +4,7 @@
  *
  * Agent prompt exports.
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M16 milestone
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M16 milestone
  */
 
 // Startup prompt

@@ -149,7 +149,7 @@ hostage.
 
 - The artifact (`.milestones.org` file) is the input to the
   long-horizon-task-execution loop documented at
-  `specs/Public/Long-Horizon-Task-Execution.md`. The Manager Agent reads
+  `specs/Long-Horizon-Task-Execution.md`. The Manager Agent reads
   the milestone file and dispatches implementation sub-agents per
   milestone.
 - The structural review uses the same format spec
@@ -208,9 +208,9 @@ overkill on small, well-scoped goals.
   sub-agent template
 - `ah-lib/workflows/iterative-planning/{structural,technical}-review.md`
   — the reviewer templates
-- `specs/Public/Iterative-Planning.md` — the `ah plan` CLI / REST API
+- `specs/Iterative-Planning.md` — the `ah plan` CLI / REST API
   surface
 - `ah-lib/specs/Milestones-Files.md` — the format spec the artifact
   conforms to
-- `specs/Public/Long-Horizon-Task-Execution.md` — the consumer of the
+- `specs/Long-Horizon-Task-Execution.md` — the consumer of the
   artifact this pipeline produces

@@ -69,7 +69,7 @@
 //!
 //! # References
 //!
-//! - Anti-halting feedback format: `specs/Public/Agent-Anti-Halting.md` (lines 1001-1050, 1229-1265)
+//! - Anti-halting feedback format: `specs/Agent-Anti-Halting.md` (lines 1001-1050, 1229-1265)
 //! - Test scenarios: `tests/scenarios/stuck-commands/`
 
 use regex::Regex;

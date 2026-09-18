@@ -209,8 +209,8 @@ describe('generateMasterFile', () => {
 
 describe('the editor hint', () => {
   it('fills the inferred path and iteration mode', () => {
-    const hint = formatPlanEditorHint('specs/Public/x.milestones.org', '3');
-    expect(hint).toContain('# Output goes to:   specs/Public/x.milestones.org');
+    const hint = formatPlanEditorHint('specs/x.milestones.org', '3');
+    expect(hint).toContain('# Output goes to:   specs/x.milestones.org');
     expect(hint).toContain('# Iterations:       3');
   });
 

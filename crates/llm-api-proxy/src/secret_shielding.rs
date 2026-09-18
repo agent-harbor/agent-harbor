@@ -16,7 +16,7 @@
 //!   start (wiring only in M0; the request/response transform consumes it in
 //!   M1/M2).
 //!
-//! See `specs/Public/Outbound-Secret-Shielding.md`.
+//! See `specs/Outbound-Secret-Shielding.md`.
 
 use std::collections::HashMap;
 

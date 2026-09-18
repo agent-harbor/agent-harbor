@@ -4,7 +4,7 @@
 //! Command-exec service for the remote-session daemon (SSH-Remote-Sessions M3).
 //!
 //! This is the *server* side of the command-execution channel described in
-//! `specs/Public/SSH-Remote-Sessions.md` §4.5. A local passthrough recorder
+//! `specs/SSH-Remote-Sessions.md` §4.5. A local passthrough recorder
 //! (`ah_recorder::passthrough_recorder::PtySource::Remote`) connects to the
 //! command-exec socket and sends a single
 //! [`ah_recorder::command_exec::SpawnRequest`]; this service:

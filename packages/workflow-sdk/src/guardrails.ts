@@ -12,7 +12,7 @@
  * same round (the git checkpoint, the durable ledger write) stay native and are
  * called as `ah` sub-tools; see `ah-lib/loops/refinement.ts`.
  *
- * The rules themselves come from `specs/Public/Spec-Writing.md`:
+ * The rules themselves come from `specs/Spec-Writing.md`:
  *
  * - **Design-as-planned voice** — a spec states what the system IS, never what
  *   changed. An apply that narrates its own edit is a lint failure.
@@ -507,7 +507,7 @@ export function reviewIsOnTopic(reviewOutput: string, topic: BundleTopic): boole
  * This is a VALUE SHAPE only. The TypeScript refinement loop obtains these
  * findings from `askStructured`, whose JSON Schema is the requested shape and
  * whose validator verdict is the readability decision — see
- * `specs/Public/Spec-Writing.md` §"Reading a triage answer". There is
+ * `specs/Spec-Writing.md` §"Reading a triage answer". There is
  * deliberately no TypeScript reader for the *textual* `- STATUS:` block form:
  * that form has exactly one reader, `parse_triaged_findings` in
  * `crates/ah-cli/src/spec.rs`, which returns the well-formed blocks alongside

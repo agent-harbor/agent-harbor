@@ -4,7 +4,7 @@
 //! `ah vm` recipe-driven subcommands (SC4).
 //!
 //! Implements the CLI surface defined by
-//! [`specs/Public/Project-VM-Recipes.md §"CLI surface"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md):
+//! [`specs/Project-VM-Recipes.md §"CLI surface"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md):
 //!
 //! - `ah vm build` — execute a recipe, producing a Layer-3 image.
 //! - `ah vm rebuild` — alias for `ah vm build --no-cache`.
@@ -403,7 +403,7 @@ pub struct VmListFamilyArgs {
 /// Arguments for `ah vm starting-point` (SC11 Layer-4).
 ///
 /// Materialises a per-commit image on top of a Layer-3 project image. See
-/// `specs/Public/Session-Starting-Points.md §"Starting Point
+/// `specs/Session-Starting-Points.md §"Starting Point
 /// Lifecycle"` for the model.
 ///
 /// Two modes:

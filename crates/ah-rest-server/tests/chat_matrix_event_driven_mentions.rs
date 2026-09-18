@@ -4,7 +4,7 @@
 //! Cross-network chat matrix — EventDriven mention model test.
 //!
 //! Verifies the deferred spec entry `chat_matrix_event_driven_mentions`
-//! from `specs/Public/Linear-Channel.milestones.org`.  The
+//! from `milestones/Linear-Channel.milestones.org`.  The
 //! `EventDriven` mention-resolution contract: for adapters that
 //! declare it (Linear today; MS Teams when its adapter lands), the
 //! webhook arrival itself is the address signal — the dispatcher

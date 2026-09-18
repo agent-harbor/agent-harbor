@@ -65,7 +65,7 @@
 //! its capabilities correctly: no atomic freeze, not escape-proof, requires PID
 //! enumeration. It is not a description of the mechanism the macOS kill path
 //! uses, which is strictly stronger than `killpg`. See the `macos` module for the full
-//! tier-vocabulary argument, and `specs/Public/Agent-Anti-Halting.md`,
+//! tier-vocabulary argument, and `specs/Agent-Anti-Halting.md`,
 //! "macOS: Process-Tree Snapshot Termination", for the normative description.
 //!
 //! # Usage

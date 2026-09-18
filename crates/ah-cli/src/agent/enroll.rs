@@ -41,7 +41,7 @@
 //! ```
 //!
 //! See the Multi-OS-Testing spec for full details:
-//! `specs/Public/Multi-OS-Testing.md`
+//! `specs/Multi-OS-Testing.md`
 
 use ah_config_types::fleetctl::{FleetCtlConfig, FleetFollowers, FollowerConfig};
 use ah_connectivity::control_messages::{

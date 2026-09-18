@@ -3,7 +3,7 @@
 The first-class, AH-provided **Extra** that bundles the Figma wireframing
 setup: the official Figma Dev Mode MCP server, a `figma-pat` credential,
 and the `figma-wireframing` skill. It is the motivating worked example of
-the [Extras](../../../specs/Public/Extras.md) initiative — the setup a
+the [Extras](../../../specs/Extras.md) initiative — the setup a
 user once wired by hand (an MCP entry, a token, a skill file, per agent
 and per machine) collapses into one declaration.
 
@@ -29,4 +29,4 @@ At launch `ah` translates the Extra into each agent's native format
 the sealed `figma-pat` as the `FIGMA_API_KEY` env var — replacing the
 plaintext `${FIGMA_API_KEY}` env reference the repo-root `.mcp.json` used
 to carry. See _Migrating the Figma setup_ in
-[specs/Public/Extras.md](../../../specs/Public/Extras.md).
+[specs/Extras.md](../../../specs/Extras.md).

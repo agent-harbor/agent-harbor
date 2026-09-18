@@ -4986,7 +4986,7 @@ struct SessionFileContext {
 /// session's workspace using the same eager filter the recorder uses, reusing
 /// the file-index machinery behind `list_session_files`. Returns ranked
 /// candidates + a `none | unique | ambiguous` resolution outcome. Off the hot
-/// path (see `specs/Public/Click-To-Open-File.md` §Transport).
+/// path (see `specs/Click-To-Open-File.md` §Transport).
 pub async fn resolve_session_path(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,

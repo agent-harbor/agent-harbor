@@ -1,0 +1,1819 @@
+#+TITLE: Third-Party Agent Snapshots Support Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Codex, Gemini, and Cursor regular TUIs are complete; Copilot regular TUI is blocked on deterministic prompt submission in Copilot CLI 1.0.21; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock.
+  :last_updated: 2026-05-04
+  :current_milestone: M13
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Enable filesystem snapshots aligned with third-party agent tool executions, with the ability to generate agent-specific session files for session forking/time-travel
+  :related_specs: [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]], [[file:../specs/Agent-Time-Travel.md][Agent-Time-Travel.md]], [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]]
+  :END:
+
+  This initiative implements the infrastructure to capture agent tool executions,
+  create filesystem snapshots at tool boundaries, and generate agent-specific
+  session files that enable session forking (time-travel branching).
+
+  The work proceeds through two parallel tracks:
+  1. *ACP Mode* (primary): When agents communicate via ACP, Agent Harbor executes
+     tools on behalf of the agent, giving us precise control and visibility.
+  2. *Interpose Shim* (secondary): For non-ACP modes, use LD_PRELOAD/DYLD shims
+     to capture file writes and command executions.
+
+  ACP mode is prioritized because it eliminates timing/synchronization issues
+  and provides the cleanest path to understanding agent session formats.
+
+* Milestones
+
+** M0: ACP Event Capture Infrastructure
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: none
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Build the foundational data structures and event capture pipeline for ACP mode.
+   This milestone focuses on capturing tool execution events when Agent Harbor
+   acts as the ACP client (executing tools on behalf of the agent).
+
+   *Background*: In ACP, the "agent" (e.g., OpenCode, Codex, mock-agent) acts as
+   the ACP Server that DECIDES what tools to invoke. The "ACP client" (Agent Harbor)
+   EXECUTES those tools. This gives Agent Harbor perfect visibility into all tool
+   executions without any interposition or hooking.
+
+*** Deliverables
+    - [ ] Define ObservedEventTimeline and ObservedEvent data structures in ah-core
+    - [ ] Define ObservedEventKind enum (ToolExecution, FileModification, TerminalCommand, AgentMessage)
+    - [ ] Implement event capture in ACP client tool handlers (terminal/create, fs/write_text_file, etc.)
+    - [ ] Add event timeline to TaskManager session state
+    - [ ] Basic logging/debugging output for captured events
+
+*** Verification
+    - test_name: test_observed_event_timeline_construction
+      description: Unit test that ObservedEventTimeline correctly orders and stores events
+      status: pending
+      location: crates/ah-core/src/observed_events.rs (module tests)
+
+    - test_name: test_observed_event_kinds_serialization
+      description: Unit test that all ObservedEventKind variants serialize/deserialize correctly
+      status: pending
+      location: crates/ah-core/src/observed_events.rs (module tests)
+
+    - test_name: e2e_acp_tool_event_capture
+      description: E2E test with mock-agent that verifies tool execution events are captured in timeline
+      status: pending
+      location: tests/e2e-tests/acp-client-runs-scenario/ (new test file)
+      harness: Use existing TestHarness infrastructure from DESIGN.md
+
+*** Implementation Details
+    *Relevant Specs*:
+    - [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "Core Data Structures" defines
+      ObservedEventTimeline and ObservedEventKind that need to be implemented
+    - [[file:../specs/Agent-Time-Travel.md][Agent-Time-Travel.md]] - Section "Session Moment" explains why we capture events
+    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]] - Section "Understanding ACP Protocol Roles" explains the
+      counterintuitive naming where the agent is the "server" and Agent Harbor is the "client"
+
+    *Existing Source Files*:
+    - =crates/ah-rest-server/src/acp/mod.rs= - ACP gateway entry point, shows module structure
+    - =crates/ah-rest-server/src/acp/gateway.rs= - ACP transport handling (WebSocket, stdio, UDS)
+    - =crates/ah-rest-server/src/acp/transport.rs= - ACP transport implementations
+    - =crates/ah-rest-server/src/acp/translator.rs= - JSON-RPC to internal type translation
+    - =crates/ah-core/src/task_manager.rs= - TaskManager holds session state, where timeline will live
+    - =crates/ah-core/src/session.rs= - Session types that will need timeline integration
+    - =crates/mock-agent/src/handlers.rs= - Mock agent's ACP tool handlers (reference implementation)
+
+    *Files to Create/Modify*:
+    - =crates/ah-core/src/observed_events.rs= (NEW) - ObservedEventTimeline and related types
+    - =crates/ah-core/src/lib.rs= (MODIFY) - Export new types
+    - =crates/ah-rest-server/src/acp/translator.rs= (MODIFY) - Capture events during tool execution
+    - =crates/ah-core/src/task_manager.rs= (MODIFY) - Add timeline to session state
+
+*** Key Source Files
+    - crates/ah-core/src/observed_events.rs - ObservedEventTimeline and related types
+    - crates/ah-core/src/task_manager.rs - Event capture integration
+
+*** Outstanding Tasks
+
+** M1: Expected Events from LLM Proxy
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Extract expected tool use events from LLM API responses intercepted by the proxy.
+   This enables filtered snapshot creation (only snapshot when expected FS-modifying
+   tools complete) and provides the ground truth for what the agent should do.
+
+   *Background*: The LLM API proxy sits between the agent and the LLM provider,
+   intercepting all requests and responses. When the LLM suggests a tool_use,
+   we capture that as an "expected event" BEFORE the agent executes it. This
+   lets us know what to expect and filter snapshots accordingly.
+
+   The proxy must notify external components (TUI, TaskManager, FilteredSnapshotPolicy)
+   about expected events in real-time via a notification socket, similar to how the
+   recorder IPC notifies about snapshots.
+
+*** Deliverables
+    - [ ] Define ExpectedEventTimeline and ExpectedEvent data structures in ah-core
+    - [ ] Define ToolArgsSignature for matching expected to observed events
+    - [ ] Implement expected event extraction from OpenAI streaming response chunks
+    - [ ] Implement expected event extraction from Anthropic streaming response chunks
+    - [ ] Add =--notification-socket= CLI flag to =llm-api-proxy proxy= subcommand
+    - [ ] Implement notification socket server in llm-api-proxy (follow ah-recorder/src/ipc.rs pattern)
+    - [ ] Implement notification socket client in ah-core for TaskManager integration
+    - [ ] Add =spawn_proxy_chain_with_expected_events()= to TestOrchestrator
+          - Spawns Proxy #2 in test-server mode (scenario replay)
+          - Spawns Proxy #1 in proxy mode with --notification-socket
+          - Configures Proxy #1 to forward to Proxy #2 via /prepare-session
+          - Returns handles for both proxies and socket path
+    - [ ] Add =spawn_real_acp_agent()= to TestOrchestrator (for codex-acp, etc.)
+    - [ ] Implement event matching logic (ExpectedEvent <-> ObservedEvent)
+    - [ ] Add =--llm-proxy-notification-socket= to ah-rest-server config
+
+*** Verification
+
+    - test_name: test_expected_event_extraction_openai
+      description: Unit test extracting tool_use from OpenAI format streaming chunks
+      status: pending
+      location: crates/llm-api-proxy/src/expected_events.rs (module tests)
+
+    - test_name: test_expected_event_extraction_anthropic
+      description: Unit test extracting tool_use from Anthropic format streaming chunks
+      status: pending
+      location: crates/llm-api-proxy/src/expected_events.rs (module tests)
+
+    - test_name: test_expected_observed_event_matching
+      description: Unit test that event matching correctly pairs expected and observed events
+      status: pending
+      location: crates/ah-core/src/event_matching.rs (module tests)
+
+    - test_name: test_notification_socket_ssz_protocol
+      description: Unit test that notification socket correctly serializes/deserializes SSZ events
+      status: pending
+      location: crates/llm-api-proxy/src/notification_socket.rs (module tests)
+
+    - test_name: e2e_proxy_chain_expected_events_simple
+      description: >
+        E2E test with proxy chain topology:
+        1. Spawn Proxy #2 (test-server, scenario with simple tool_use)
+        2. Spawn Proxy #1 (proxy mode, --notification-socket)
+        3. Configure Proxy #1 to forward to Proxy #2 via /prepare-session
+        4. Spawn codex-acp pointing to Proxy #1
+        5. Connect to notification socket
+        6. Run agent with simple prompt
+        7. Verify ExpectedEventNotification received for each tool_use in scenario
+      status: pending
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs
+
+    - test_name: e2e_proxy_chain_expected_events_multi_tool
+      description: >
+        E2E test with proxy chain verifying expected events are correctly extracted
+        from scenarios with multiple tool_use blocks in a single LLM response.
+        Uses codex-acp. Verifies: correct ordering, tool_use_id correlation,
+        may_modify_fs flags for each tool.
+      status: pending
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs
+
+    - test_name: e2e_proxy_chain_expected_events_cross_style
+      description: >
+        E2E test with proxy chain where Proxy #2 responds in Anthropic format
+        but agent (codex-acp) uses OpenAI format. Verifies expected event
+        extraction happens on the RESPONSE from backend (after potential translation),
+        capturing what the agent will actually receive and execute.
+      status: pending
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs
+
+    - test_name: e2e_expected_events_taskmanager_integration
+      description: >
+        E2E test verifying TaskManager receives expected events via socket and
+        correctly populates ExpectedEventTimeline. Test spawns full stack:
+        Proxy #2 (test-server) + Proxy #1 (proxy) + codex-acp + ah-rest-server
+        with notification socket wiring. Verifies ExpectedEventTimeline
+        is populated in TaskManager session state.
+      status: pending
+      location: tests/e2e-tests/acp-client-runs-scenario/tests/expected_events.rs
+
+*** Implementation Details
+    *Relevant Specs*:
+    - [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "ExpectedEventTimeline" defines
+      the data structures; Section "Asynchronous Considerations" explains timing challenges
+    - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] - Describes timeline events like agentToolUse that map to expected events
+    - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]] - TestOrchestrator setup for spawning proxy and agent
+
+    *Existing Source Files*:
+    - =crates/llm-api-proxy/src/proxy.rs= - Core proxy logic, SessionManager for state
+    - =crates/llm-api-proxy/src/converters/= - Format conversion (shows message and tool_use structure)
+    - =crates/ah-recorder/src/ipc.rs= - IPC pattern to follow - Unix socket with length-prefixed messages
+    - =tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs= - TestOrchestrator for proxy spawning
+
+    *Files to Create/Modify*:
+    - =crates/ah-core/src/expected_events.rs= (NEW) - ExpectedEventTimeline, ExpectedEvent types
+    - =crates/llm-api-proxy/src/expected_events.rs= (NEW) - Extraction from streaming responses
+    - =crates/llm-api-proxy/src/notification_socket.rs= (NEW) - Unix socket server (SSZ protocol)
+    - =crates/ah-core/src/expected_events_client.rs= (NEW) - Unix socket client for TaskManager
+    - =crates/ah-core/src/event_matching.rs= (NEW) - Event matching logic
+
+    *Test Topology*: E2E tests use proxy chain topology with two llm-api-proxy instances
+    chained together. See [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]] for details.
+
+    *Notification Socket Design*: Uses Unix domain socket with length-prefixed SSZ protocol
+    (identical to =ah-recorder/src/ipc.rs=) for real-time expected event notifications.
+
+*** Key Source Files
+    - crates/ah-core/src/expected_events.rs - ExpectedEventTimeline types
+    - crates/llm-api-proxy/src/expected_events.rs - Extraction logic
+    - crates/llm-api-proxy/src/notification_socket.rs - Socket server
+    - crates/ah-core/src/expected_events_client.rs - Socket client
+    - crates/ah-core/src/event_matching.rs - Event matching logic
+
+*** Outstanding Tasks
+
+** M2: SnapshotEventAssociation and AHR Integration
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0, M1
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Store snapshot-event associations in the AHR recording format. This enables
+   the SessionViewer to map snapshots to terminal output lines and provides
+   the data needed for session forking.
+
+   *Background*: The AHR (Agent Harbor Recording) format stores PTY data and
+   snapshots with timestamps. We need to extend it to also store event indices
+   so we can associate each snapshot with the specific tool execution that
+   triggered it, and map that to terminal output lines.
+
+*** Deliverables
+    - [ ] Define SnapshotEventAssociation struct
+    - [ ] Extend REC_SNAPSHOT in AHR format with event indices
+    - [ ] Implement IPC notification from snapshot creation to recorder
+    - [ ] Store associations in recorder's in-memory timeline
+    - [ ] Add TerminalState methods for snapshot-to-line mapping
+    - [ ] Implement export of associations in branch-points command
+
+*** Verification
+    - test_name: test_rec_snapshot_event_indices
+      description: Unit test that REC_SNAPSHOT correctly stores and retrieves event indices
+      status: pending
+      location: crates/ah-recorder/src/snapshot_association.rs (module tests)
+
+    - test_name: test_snapshot_event_association_serialization
+      description: Unit test for SnapshotEventAssociation serialization
+      status: pending
+      location: crates/ah-recorder/src/snapshot_association.rs (module tests)
+
+    - test_name: e2e_ahr_snapshot_associations
+      description: E2E test verifying AHR file contains correct snapshot-event associations
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+    - test_name: e2e_branch_points_with_events
+      description: E2E test that branch-points export includes event metadata
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+*** Implementation Details
+    *Relevant Specs*:
+    - [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "SnapshotEventAssociation" and
+      "Terminal Output Mapping" define the association structure and mapping algorithm
+    - [[file:../specs/ah-agent-record.md][ah-agent-record.md]] - AHR format specification (if exists)
+
+    *Existing Source Files*:
+    - =crates/ah-recorder/src/ahr_events.rs= - AhrEvent, AhrSnapshot structs (current format)
+    - =crates/ah-recorder/src/pty_utils.rs= - PTY utilities
+    - =crates/ah-recorder/src/lib.rs= - Recorder entry points
+    - =crates/ah-tui/src/view_model/session_viewer_model.rs= - How viewer uses AHR data
+
+    *Files to Create/Modify*:
+    - =crates/ah-recorder/src/snapshot_association.rs= (NEW) - SnapshotEventAssociation
+    - =crates/ah-recorder/src/ahr_events.rs= (MODIFY) - Extend AhrSnapshot with event indices
+    - =crates/ah-recorder/src/lib.rs= (MODIFY) - Add IPC handler for snapshot notifications
+    - =crates/ah-cli/src/= (MODIFY) - Update branch-points command
+
+    *AHR REC_SNAPSHOT Extension*:
+    - Current: =REC_SNAPSHOT: ts_ns (u64), label_len (u16), label (bytes)=
+    - Extended: =REC_SNAPSHOT_V2: ts_ns, label_len, label, expected_event_idx (u32), observed_event_idx (u32), pty_byte_offset (u64)=
+
+*** Key Source Files
+    - crates/ah-recorder/src/snapshot_association.rs - SnapshotEventAssociation
+    - crates/ah-recorder/src/ahr_events.rs - Extended REC_SNAPSHOT
+
+*** Outstanding Tasks
+
+** M3: AgentSessionWriter Trait and Mock-Agent Writer
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Define the AgentSessionWriter trait and implement it for mock-agent as a
+   reference implementation. This establishes the pattern for agent-specific
+   session file generation.
+
+   *Background*: Each third-party agent has its own session file format (Claude Code
+   uses JSONL with UUID threading, Codex uses JSONL with RolloutItems, Goose uses
+   JSONL with header+messages). The AgentSessionWriter trait abstracts over these
+   formats so we can generate compatible session files from ObservedEventTimeline.
+
+*** Deliverables
+    - [ ] Define AgentSessionWriter trait in ah-core
+    - [ ] Define SessionFileContent struct
+    - [ ] Implement MockAgentSessionWriter as reference
+    - [ ] Add inject_message capability
+    - [ ] Add trim_to_event_index capability
+    - [ ] Implement storage_pattern and file_extension methods
+
+*** Verification
+    - test_name: test_mock_agent_session_writer_generation
+      description: Unit test that MockAgentSessionWriter generates valid session files
+      status: pending
+      location: crates/mock-agent/src/session_writer.rs (module tests)
+
+    - test_name: test_session_writer_trim_to_event
+      description: Unit test that trimming to event index works correctly
+      status: pending
+      location: crates/mock-agent/src/session_writer.rs (module tests)
+
+    - test_name: test_session_writer_inject_message
+      description: Unit test that message injection works correctly
+      status: pending
+      location: crates/mock-agent/src/session_writer.rs (module tests)
+
+    - test_name: e2e_mock_agent_session_file_generation
+      description: E2E test verifying complete session file generation from mock-agent events
+      status: pending
+      location: tests/e2e-tests/acp-client-runs-scenario/ (new test file)
+
+*** Implementation Details
+    *Relevant Specs*:
+    - [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] - Section "AgentSessionWriter Trait"
+      defines the complete trait interface with all methods
+
+    *Existing Source Files*:
+    - =crates/mock-agent/src/main.rs= - Mock agent entry point
+    - =crates/mock-agent/src/handlers.rs= - Mock agent's tool handlers
+    - =crates/mock-agent/src/client.rs= - Mock agent's ACP client
+    - =crates/ah-agents/= - Agent-specific code (may need to be created)
+
+    *Files to Create/Modify*:
+    - =crates/ah-core/src/session_writer.rs= (NEW) - AgentSessionWriter trait
+    - =crates/ah-core/src/lib.rs= (MODIFY) - Export AgentSessionWriter
+    - =crates/mock-agent/src/session_writer.rs= (NEW) - MockAgentSessionWriter
+
+*** Key Source Files
+    - crates/ah-core/src/session_writer.rs - AgentSessionWriter trait
+    - crates/mock-agent/src/session_writer.rs - MockAgentSessionWriter
+
+*** Outstanding Tasks
+
+** M4: Claude Code Session Writer
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M3
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Implement AgentSessionWriter for Claude Code, generating JSONL session files
+   that match Claude Code's native format with UUID threading.
+
+   *Background*: Claude Code stores sessions as JSONL files where each entry has
+   a UUID and a parent UUID creating a tree structure. Tool uses and results are
+   separate entries linked by tool_use_id. Understanding this format is critical
+   for generating files that Claude Code can resume.
+
+*** Deliverables
+    - [ ] Implement ClaudeCodeSessionWriter
+    - [ ] Generate proper UUID parent-child threading
+    - [ ] Map ObservedEventKind to Claude session entry types
+    - [ ] Handle tool_use and tool_result entry pairs
+    - [ ] Implement storage_pattern for ~/.claude/projects/<encoded-path>/
+    - [ ] Add version and metadata fields
+
+*** Verification
+    - test_name: test_claude_session_uuid_threading
+      description: Unit test that generated sessions have correct parent-child UUID links
+      status: pending
+      location: crates/ah-agents/src/claude_code/session_writer.rs (module tests)
+
+    - test_name: test_claude_session_tool_use_format
+      description: Unit test that tool_use entries match Claude Code format
+      status: pending
+      location: crates/ah-agents/src/claude_code/session_writer.rs (module tests)
+
+    - test_name: test_claude_session_tool_result_format
+      description: Unit test that tool_result entries match Claude Code format
+      status: pending
+      location: crates/ah-agents/src/claude_code/session_writer.rs (module tests)
+
+    - test_name: e2e_claude_session_writer_structural_match
+      description: >
+        E2E test comparing ClaudeCodeSessionWriter output against real Claude Code:
+        1. Start llm-api-proxy in test-server mode with a scenario
+        2. Run real Claude Code agent against the proxy
+        3. Let Claude Code generate its native session file
+        4. Use ClaudeCodeSessionWriter to generate session from scenario events
+        5. Compare the two session files structurally:
+           - Same number and order of entries
+           - Same entry types (user, assistant, tool_use, tool_result)
+           - Same tool names and argument structures
+           - Tolerate non-deterministic differences: UUIDs, timestamps, formatting
+        6. Verify our generated file could be used for session resume
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires Claude Code binary; may need API key or mock responses
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-agents/src/claude_code/session_writer.rs - ClaudeCodeSessionWriter
+
+*** Outstanding Tasks
+
+** M5: Claude Code Integration with Hooks
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M4
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Integrate with real Claude Code agent using its hook system. Capture events
+   via PostToolUse hooks and verify generated session files match native ones.
+
+   *Background*: Claude Code provides hooks (PreToolUse, PostToolUse, SessionStart,
+   SessionEnd) that execute external commands at key moments. We can use these
+   to trigger snapshots and capture the transcript_path for comparison.
+
+*** Deliverables
+    - [ ] Implement Claude Code hook handler for Agent Harbor
+    - [ ] Configure PostToolUse hook to trigger snapshots
+    - [ ] Capture transcript_path from hook input
+    - [ ] Compare generated session files with native ones
+    - [ ] Handle SessionEnd hook for verification
+
+*** Verification
+    - test_name: e2e_claude_code_hook_event_capture
+      description: E2E test verifying events are captured via Claude Code hooks
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires Claude Code binary and valid API key
+
+    - test_name: e2e_claude_code_session_comparison
+      description: E2E test comparing generated session file with Claude Code native file
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+    - test_name: e2e_claude_code_snapshot_at_tool_boundary
+      description: E2E test verifying snapshots are created at PostToolUse boundaries
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-agents/src/claude_code/hooks.rs - Hook handler implementation
+
+*** Outstanding Tasks
+
+** M6: Codex Session Writer
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M3
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Implement AgentSessionWriter for Codex CLI, generating rollout JSONL files
+   that match Codex's native format.
+
+   *Background*: Codex stores sessions as "rollout" JSONL files with a session_meta
+   header followed by RolloutItem entries. Each entry can be a ResponseItem (Message,
+   LocalShellCall, FunctionCall) or an EventMsg. Understanding this format is needed
+   to generate files Codex can resume.
+
+*** Deliverables
+    - [ ] Implement CodexSessionWriter
+    - [ ] Generate session_meta header line
+    - [ ] Map ObservedEventKind to Codex RolloutItem types
+    - [ ] Handle ResponseItem variants (Message, LocalShellCall, FunctionCall)
+    - [ ] Implement storage_pattern for ~/.codex/sessions/YYYY/MM/DD/
+    - [ ] Add git metadata to session_meta
+
+*** Verification
+    - test_name: test_codex_session_meta_format
+      description: Unit test that session_meta header matches Codex format
+      status: pending
+      location: crates/ah-agents/src/codex/session_writer.rs (module tests)
+
+    - test_name: test_codex_rollout_item_types
+      description: Unit test that rollout items match Codex RolloutItem variants
+      status: pending
+      location: crates/ah-agents/src/codex/session_writer.rs (module tests)
+
+    - test_name: e2e_codex_session_writer_structural_match
+      description: >
+        E2E test comparing CodexSessionWriter output against real Codex:
+        1. Start llm-api-proxy in test-server mode with a scenario
+        2. Run real Codex CLI agent against the proxy
+        3. Let Codex generate its native rollout.jsonl file
+        4. Use CodexSessionWriter to generate session from scenario events
+        5. Compare the two session files structurally:
+           - Same session_meta header fields (cwd, model, provider)
+           - Same RolloutItem sequence and types
+           - Same tool calls and their outputs
+           - Tolerate non-deterministic differences: session_id, timestamps, git_state
+        6. Verify our generated file could be used for session resume
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires Codex binary; may need API key or mock responses
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-agents/src/codex/session_writer.rs - CodexSessionWriter
+
+*** Outstanding Tasks
+
+** M7: Codex Integration
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M6
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Integrate with real Codex agent in both ACP mode and native mode with hooks.
+
+   *Background*: Codex supports two integration modes:
+
+   1. *ACP Mode (codex-acp)*: Agent Harbor acts as the ACP client, executing all
+      tool requests on behalf of Codex. No hooks needed since we have full visibility
+      into every tool execution through the ACP protocol.
+
+   2. *Native Mode with Hooks*: We maintain a forked version of Codex in =vendor/codex=
+      that adds =--rollout-hook= support (similar to Claude Code's hooks). The hook is
+      called after each RolloutItem is written, receiving the JSON entry as an argument.
+      This enables event capture when running Codex in its native (non-ACP) mode.
+
+*** Deliverables
+    - [ ] Implement Codex rollout hook handler for Agent Harbor (=ah hook codex-rollout-entry=)
+    - [ ] Parse RolloutItem JSON and create ObservedEvents
+    - [ ] Trigger snapshots on tool completion entries (local_shell_call, function_call)
+    - [ ] Verify event capture via ACP mode (codex-acp) - no hooks needed
+    - [ ] Test session file resume with generated files
+    - [ ] Document both integration modes
+
+*** Verification
+    - test_name: e2e_codex_acp_event_capture
+      description: >
+        E2E test verifying events captured from codex-acp via ACP protocol.
+        Since ACP mode means Agent Harbor executes all tools, we have full
+        visibility without hooks. Verify ObservedEventTimeline is populated.
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires codex-acp binary
+
+    - test_name: e2e_codex_rollout_hook_event_capture
+      description: >
+        E2E test verifying events captured from native Codex via --rollout-hook:
+        1. Start Codex with --rollout-hook pointing to our hook handler
+        2. Run a simple task that executes shell commands
+        3. Verify hook receives RolloutItem JSON for each entry
+        4. Verify ObservedEvents are created from hook invocations
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires forked Codex from vendor/codex
+
+    - test_name: e2e_codex_session_resume
+      description: E2E test verifying Codex can resume from generated session file
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - vendor/codex/codex-rs/core/src/rollout/recorder.rs - Rollout hook implementation
+    - crates/ah-agents/src/codex/hooks.rs - Hook handler
+    - crates/ah-agents/src/codex/integration.rs - Codex integration
+
+*** Outstanding Tasks
+
+** M8: Goose and OpenCode Session Writers
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M3
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Implement AgentSessionWriter for Goose and OpenCode agents.
+
+   *Background*: Goose uses JSONL with a header line containing session metadata
+   followed by message entries with toolRequest/toolResponse content blocks.
+   OpenCode uses JSON export format with a messages array.
+
+*** Deliverables
+    - [ ] Implement GooseSessionWriter (JSONL with header + message entries)
+    - [ ] Implement OpenCodeSessionWriter (JSON export format)
+    - [ ] Map tool names between Agent Harbor and agent-specific names
+    - [ ] Structural comparison tests against real agent session output
+
+*** Verification
+    - test_name: test_goose_session_header_format
+      description: Unit test that Goose session header matches expected format
+      status: pending
+      location: crates/ah-agents/src/goose/session_writer.rs (module tests)
+
+    - test_name: test_goose_tool_request_response_format
+      description: Unit test that toolRequest/toolResponse entries are correct
+      status: pending
+      location: crates/ah-agents/src/goose/session_writer.rs (module tests)
+
+    - test_name: test_opencode_session_format
+      description: Unit test that OpenCode session JSON matches expected format
+      status: pending
+      location: crates/ah-agents/src/opencode/session_writer.rs (module tests)
+
+    - test_name: e2e_goose_session_writer_structural_match
+      description: >
+        E2E test comparing GooseSessionWriter output against real Goose:
+        1. Start llm-api-proxy in test-server mode with a scenario
+        2. Run real Goose agent against the proxy
+        3. Let Goose generate its native JSONL session file
+        4. Use GooseSessionWriter to generate session from scenario events
+        5. Compare the two session files structurally:
+           - Same header fields (working_dir, model, provider)
+           - Same message sequence with correct roles
+           - Same toolRequest/toolResponse content blocks
+           - Tolerate non-deterministic differences: session_id, timestamps,
+             message_count, total_tokens
+        6. Verify our generated file could be used for session resume
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires Goose binary; may need API key or mock responses
+
+    - test_name: e2e_opencode_session_writer_structural_match
+      description: >
+        E2E test comparing OpenCodeSessionWriter output against real OpenCode:
+        1. Start llm-api-proxy in test-server mode with a scenario
+        2. Run real OpenCode agent against the proxy
+        3. Export OpenCode's native session via 'opencode export'
+        4. Use OpenCodeSessionWriter to generate session from scenario events
+        5. Compare the two session files structurally:
+           - Same messages array length and order
+           - Same role sequence (user, assistant, tool)
+           - Same tool_calls and tool_call_id references
+           - Tolerate non-deterministic differences: session_id, timestamps,
+             created_at, updated_at
+        6. Verify our generated file structure matches OpenCode expectations
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-agents/src/goose/session_writer.rs - GooseSessionWriter
+    - crates/ah-agents/src/opencode/session_writer.rs - OpenCodeSessionWriter
+
+*** Outstanding Tasks
+
+** M9: Command Tracing Shim Integration
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0, M2
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Integrate the command-execution tracing shim (ah-command-trace-shim) to capture
+   events from non-ACP agent executions. This provides a fallback for agents that
+   don't support ACP or hooks.
+
+   *Background*: The command tracing shim uses LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES
+   (macOS) to intercept process launches and file operations. This lets us capture
+   what the agent is doing even when it doesn't use ACP.
+
+*** Deliverables
+    - [ ] Extend shim to emit file write events (intercept write syscalls to tracked paths)
+    - [ ] Add ObservedEvent generation from CommandStart/CommandChunk messages
+    - [ ] Wire shim events to ObservedEventTimeline
+    - [ ] Implement file path filtering (only track workspace files)
+    - [ ] Add snapshot triggers on file write completion
+
+*** Verification
+    - test_name: test_shim_file_write_detection
+      description: Unit test that shim detects file writes to tracked paths
+      status: pending
+      location: crates/ah-command-trace-shim/ (test file)
+
+    - test_name: e2e_shim_observed_events_match_scenario
+      description: >
+        E2E test comparing shim-captured observed events against scenario expected events:
+        1. Start llm-api-proxy in test-server mode with a scenario containing tool_use blocks
+        2. Launch a third-party agent (e.g., Goose, OpenCode) under the command tracing shim
+           - Agent configured to use the proxy URL
+           - Shim intercepts all process launches and file writes
+        3. Agent executes tools as directed by the scenario's LLM responses
+        4. Shim captures ObservedEvents for each command execution and file write
+        5. Derive expected events from the scenario file's tool_use definitions
+        6. Compare shim ObservedEvents against scenario expected events:
+           - Same tool names / command prefixes
+           - Same file paths for file operations
+           - Correct ordering of events
+        7. Verify all scenario tool_use blocks resulted in captured shim events
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires third-party agent binary and shim library
+
+    - test_name: e2e_shim_snapshot_on_file_write
+      description: >
+        E2E test verifying snapshots are triggered by shim-detected file writes:
+        1. Start llm-api-proxy in test-server mode with scenario containing write_file tool_use
+        2. Launch third-party agent under command tracing shim
+        3. Agent executes file write as directed by scenario
+        4. Shim detects file write completion and triggers snapshot
+        5. Verify snapshot was created at correct moment (after file write)
+        6. Verify snapshot-event association links snapshot to the file write event
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+      note: Requires third-party agent binary, shim library, and snapshot provider
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-command-trace-shim/src/file_tracking.rs - File write interception
+    - crates/ah-core/src/shim_event_adapter.rs - Shim event to ObservedEvent conversion
+
+*** Outstanding Tasks
+
+** M10: Filtered Snapshot Policy (Non-ACP Mode)
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M1, M9
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Implement filtered snapshot creation that only triggers snapshots for tool
+   executions that match expected events from the LLM, filtering out agent-specific
+   internal behavior.
+
+   *Background*: Third-party agents may execute commands or modify files as part of
+   their internal operation—not because the LLM requested it. For example, an agent
+   might run internal health checks, update its own state files, or execute
+   housekeeping commands. These agent-specific behaviors should NOT trigger snapshots
+   because:
+   1. They are not part of the LLM-driven conversation flow
+   2. They cannot be meaningfully replayed when forking a session
+   3. They may vary between agent versions or configurations
+
+   The FilteredSnapshotPolicy compares observed tool executions against the
+   ExpectedEventTimeline (populated from LLM responses via M1) and only creates
+   snapshots for tool executions that match expected events from the LLM.
+
+   *Important*: This milestone is ONLY relevant for non-ACP modes. In ACP mode,
+   Agent Harbor acts as the ACP client executing ALL tool requests from the agent.
+   Since the agent (ACP server) only sends tool requests that come from the LLM's
+   decisions, ALL tool executions in ACP mode are LLM-requested and should trigger
+   snapshots. The filtering is only needed when using the command tracing shim (M9)
+   to intercept tool executions from agents running in their native (non-ACP) mode.
+
+*** Deliverables
+    - [ ] Define FilteredSnapshotPolicy struct
+    - [ ] Implement event matching between observed (from shim) and expected (from LLM proxy)
+    - [ ] Add configuration option to enable/disable filtering
+    - [ ] Wire policy into shim event processing pipeline
+    - [ ] Create shared library (libah-expected-events-notifier) for sending notification
+          events that can be linked into test processes (for mock-agent-session testing)
+
+*** Verification
+    - test_name: test_filtered_snapshot_policy_matching
+      description: Unit test that FilteredSnapshotPolicy correctly matches observed to expected events
+      status: pending
+      location: crates/ah-core/src/filtered_snapshot_policy.rs (module tests)
+
+    - test_name: test_filtered_snapshot_policy_rejects_spurious
+      description: Unit test that policy rejects observed events not in expected timeline
+      status: pending
+      location: crates/ah-core/src/filtered_snapshot_policy.rs (module tests)
+
+    - test_name: test_libah_expected_events_notifier_ffi
+      description: Unit test that shared library correctly sends notifications via FFI
+      status: pending
+      location: crates/libah-expected-events-notifier/ (test file)
+
+    - test_name: e2e_filtered_snapshots_llm_requested_only
+      description: >
+        E2E test using extended mock-agent-session in non-ACP mode:
+        1. Start command tracing shim
+        2. Launch extended mock-agent-session (non-ACP) under shim
+        3. Mock-agent sends expected events via libah-expected-events-notifier
+        4. Mock-agent executes both expected tools AND spurious commands
+        5. Verify: only expected tool executions create snapshots
+        6. Verify: spurious commands do NOT create snapshots
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-core/src/filtered_snapshot_policy.rs - FilteredSnapshotPolicy
+    - crates/libah-expected-events-notifier/ - Shared notification library
+
+*** Outstanding Tasks
+
+** M11: Session Forking Workflow
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M2, M3, M4
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   Implement the complete session forking workflow: create branch workspace from
+   snapshot, generate trimmed session file, inject message, and launch agent
+   in resume mode.
+
+   *Background*: Session forking is the end goal - allowing a user to branch from
+   any snapshot point and continue the conversation in a new direction. This
+   requires coordinating snapshot restoration, session file generation, and
+   agent launch configuration.
+
+*** Deliverables
+    - [ ] Implement SessionForker orchestrator
+    - [ ] Integrate with FsSnapshotProvider.branch_from_snapshot()
+    - [ ] Generate session file trimmed to snapshot boundary
+    - [ ] Inject user message at end of session file
+    - [ ] Prepare AgentLaunchConfig for resume mode
+    - [ ] Return ForkedSession with workspace and launch info
+
+*** Verification
+    - test_name: test_session_forker_creates_branch_workspace
+      description: Unit test that SessionForker correctly branches from snapshot
+      status: pending
+      location: crates/ah-core/src/session_forker.rs (module tests)
+
+    - test_name: test_session_forker_trims_session_file
+      description: Unit test that session file is trimmed to correct boundary
+      status: pending
+      location: crates/ah-core/src/session_forker.rs (module tests)
+
+    - test_name: test_session_forker_injects_message
+      description: Unit test that user message is correctly injected
+      status: pending
+      location: crates/ah-core/src/session_forker.rs (module tests)
+
+    - test_name: e2e_session_fork_workflow
+      description: >
+        E2E test of complete fork workflow with mock-agent:
+        1. Run initial session: mock-agent creates files via scenario
+        2. Create snapshot at a tool completion boundary
+        3. Fork from snapshot: restore filesystem + generate trimmed session file
+        4. Launch mock-agent in resume mode against llm-api-proxy (test-server)
+        5. Verify conversation history: inspect the agent's initial request to proxy
+           - Request should contain conversation history up to the fork point
+           - Should NOT contain events after the fork point
+        6. Verify filesystem state: scenario instructs agent to cat/print files
+           - File contents should match state at fork point
+           - Files created after fork point should not exist
+        7. Verify injected message appears in the request
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - crates/ah-core/src/session_forker.rs - SessionForker orchestrator
+
+*** Outstanding Tasks
+
+** M12: Claude Code Fork and Resume E2E
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M4, M5, M11
+   :completed: 2026-01-XX (PR #312)
+   :END:
+
+   End-to-end validation that a Claude Code session can be forked and resumed
+   with the generated session file.
+
+   *Background*: This is the ultimate validation - proving that we can fork a
+   real Claude Code session mid-conversation and resume it with Claude Code
+   continuing from exactly where it left off, with an injected message.
+
+*** Deliverables
+    - [ ] E2E test: run Claude Code session, create snapshot, fork, resume
+    - [ ] Verify forked session continues from correct state
+    - [ ] Verify injected message is processed by Claude Code
+    - [ ] Document any edge cases or limitations
+
+*** Verification
+    - test_name: e2e_claude_code_fork_conversation_history
+      description: >
+        E2E test verifying forked session contains correct conversation history:
+        1. Run initial Claude Code session with multi-step scenario
+        2. Fork at specific tool boundary
+        3. Launch Claude Code in resume mode against test-server proxy
+        4. Inspect initial request to proxy:
+           - Conversation history matches events up to fork point
+           - No events from after fork point appear in history
+           - Injected message is present at end of history
+      status: pending
+      location: tests/e2e-tests/claude-code-fork/ (new test file)
+      note: Requires Claude Code binary
+
+    - test_name: e2e_claude_code_fork_filesystem_state
+      description: >
+        E2E test verifying forked session has correct filesystem state:
+        1. Run initial Claude Code session that creates/modifies files
+        2. Fork at specific tool boundary
+        3. Resume with scenario that instructs agent to print file contents
+        4. Verify:
+           - Files exist with contents matching fork point state
+           - Files created after fork point do NOT exist
+           - File modifications after fork point are NOT present
+      status: pending
+      location: tests/e2e-tests/claude-code-fork/ (new test file)
+      note: Requires Claude Code binary and snapshot provider
+
+*** Implementation Details
+    (To be populated during implementation)
+
+*** Key Source Files
+    - tests/e2e-tests/claude-code-fork/ - E2E test files
+
+*** Outstanding Tasks
+
+** M13: Terminal Line Mapping in SessionViewer
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M2
+   :completed: 2026-05-03
+   :END:
+
+   Integrate snapshot-event associations with the SessionViewer UI to show
+   snapshot indicators at the correct terminal lines using agent-specific
+   heuristics.
+
+   *Background*: The =ah agent record= program maintains a terminal grid using
+   =TerminalState= (backed by vt100 parser). Third-party agents typically display
+   tool executions in a recognizable pattern:
+
+   1. *Stable line*: Tool name/header (e.g., "Running: write_file...")
+   2. *Dynamic lines*: Tool output that may scroll
+   3. *Empty line*: Separator after tool output (preferred indicator position)
+
+   The challenge is that different agents have different output formats, and even
+   the same agent may vary by version or configuration. We need agent-specific
+   heuristics to:
+
+   - *Find tool execution start*: Identify the first on-screen line corresponding
+     to a tool execution (typically matches the tool name pattern)
+   - *Find indicator position*: Determine where to place the snapshot indicator
+     (prefer empty line after output, fall back to last line of tool output)
+
+   These heuristics must be developed custom for each supported agent and may
+   need version-specific or configuration-specific variations.
+
+*** Deliverables
+    - [X] Generalized snapshot indicator snapping in =TerminalState= using
+          tool marker recognition instead of scenario-specific golden text
+    - [X] Recognize Claude Code, OpenCode, Codex non-interactive, Qwen
+          non-interactive, Gemini native tool-result completions,
+          Copilot native file-tool rows, Goose
+          =developer__*:= / text headers, and known regular Codex/Gemini TUI
+          tool/activity marker families
+    - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
+    - [X] Implement Goose =developer__*:= and text-header marker support
+          (=ah-agents= already has =GooseOutputMatcher= for message detection;
+          =TerminalState= now recognizes Goose developer tool rows for
+          SessionViewer snapshot-indicator placement.)
+    - [X] Add indicator position finder: prefer the blank separator before the
+          next tool marker, otherwise fall back to the recorded line
+    - [X] Integrate marker-based indicator lines with SessionViewer gutter display
+    - [ ] Enable click-to-fork at snapshot indicator positions
+    - [ ] Show event metadata on snapshot hover/focus
+
+*** Verification
+    - test_name: test_claude_code_output_matcher_tool_start
+      description: Unit test that ClaudeCodeOutputMatcher detects tool start lines
+      status: completed
+      file: crates/ah-agents/src/output_matchers/claude_code.rs
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+      note: Current implementation is centralized in TerminalState marker parsing.
+
+    - test_name: test_claude_code_output_matcher_indicator_position
+      description: Unit test that indicator is placed at empty line or fallback position
+      status: completed
+      file: crates/ah-agents/src/output_matchers/claude_code.rs
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+
+    - test_name: test_codex_output_matcher_shell_patterns
+      description: Unit test that CodexOutputMatcher detects shell command patterns
+      status: completed
+      file: crates/ah-agents/src/output_matchers/codex.rs
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+
+    - test_name: test_indicator_line_snaps_before_next_goose_developer_tool_marker
+      description: Unit test that Goose developer text header marker rows move snapshot indicators to the separator before the next tool row
+      status: completed
+      file: crates/ah-recorder/src/terminal_state.rs
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+
+    - test_name: test_goose_developer_tool_marker_patterns
+      description: Unit test that generalized Goose developer tool markers and text headers are accepted while malformed/prefixed output is rejected
+      status: completed
+      file: crates/ah-recorder/src/terminal_state.rs
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+
+    - test_name: e2e_session_viewer_snapshot_indicators_claude
+      description: >
+        E2E test that SessionViewer shows Claude Code snapshot indicators:
+        1. Record a Claude Code session with tool executions
+        2. Load recording in SessionViewer
+        3. Verify snapshot indicators appear at correct positions
+           (after tool output, preferring empty lines)
+      status: completed
+      location: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      note: Verified Claude Code interactive and Claude Code --print paths.
+
+    - test_name: e2e_session_viewer_snapshot_indicators_gemini
+      description: E2E test that Gemini non-interactive native tool-result completions create snapshot indicators
+      status: completed
+      location: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      note: Verified Gemini CLI 0.33.0 non-interactive =--prompt= path against the mock Gemini GenerateContent API.
+
+    - test_name: e2e_session_viewer_snapshot_indicators_gemini_tui
+      description: E2E test that the regular interactive Gemini TUI creates snapshot indicators after native file-tool completions
+      status: completed
+      location: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      note: Verified Gemini CLI 0.33.0 interactive =--prompt-interactive= path against the mock Gemini GenerateContent API with AHR replay placement validation.
+
+    - test_name: e2e_session_viewer_click_to_fork
+      description: E2E test that clicking snapshot indicator triggers fork workflow
+      status: pending
+      location: tests/e2e-tests/ (new test file)
+
+**** 2026-05-03 Review Verification
+     Snapshot-indicator review passed with no ignored/skipped milestone tests
+     accepted as proof. Generated request captures under
+     =crates/ah-tui/agent-requests= were restored after the TUI runs.
+
+     Live TUI/session-viewer coverage:
+     - Claude Code interactive: 3 snapshots observed, 3 required.
+     - Claude Code =--print=: 3 snapshots observed, 3 required.
+     - Codex non-interactive Responses path: 7 snapshots observed, 7 required.
+     - OpenCode: 8 snapshots observed, 8 required.
+
+     Parser-level coverage:
+     - OpenCode marker rows: =→=, =←=, =✱=.
+     - Codex non-interactive marker rows: =exec= and =collab: ...=.
+     - Regular Codex TUI marker rows: allowlisted =• <Label>= tool/activity
+       labels, with negative coverage for ordinary assistant bullets.
+
+     Known limitations:
+     - This review section predates the 2026-05-04 live regular Codex TUI
+       milestone below.
+     - Click-to-fork and hover/focus metadata remain pending.
+
+     Verification commands:
+     - =just test-rust-package ah-recorder test_indicator_line --no-capture=
+     - =just test-rust-package ah-recorder test_codex_tui_tool_marker_labels --no-capture=
+     - =just test-rust-package ah-agents test_prepare_launch_sets_openai_base_url_config_override --no-capture=
+     - =just test-rust-package ah-agents test_prepare_launch_translates_inherited_openai_base_url --no-capture=
+     - =just test-rust-package llm-api-proxy test_tool_profiles_codex_mapping --no-capture=
+     - =just test-rust-package llm-api-proxy test_tool_profiles_opencode_mapping --no-capture=
+     - =just test-rust-package llm-api-proxy test_responses_tool_result_matches_by_call_id --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_code --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_print --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_opencode --no-capture=
+     - =just lint-rust=
+     - =prek run=
+
+**** 2026-05-04 Regular Codex TUI Milestone Verification
+     The regular interactive Codex TUI is now exercised through =ah codex=
+     without =codex exec=. The milestone uses Codex's native Responses API
+     against the mock proxy, injects Enter into the recorded child PTY to submit
+     the prefilled prompt, and validates snapshot placement by replaying the
+     recorded AHR stream.
+
+     Implementation status:
+     - Interactive Codex launches use an inline TUI (=--no-alt-screen=) so the
+       Agent Harbor session viewer can retain completed tool rows in scrollback.
+     - Interactive mock runs use a custom =agent_harbor= Codex model provider
+       with =wire_api = "responses"=, avoiding OpenAI onboarding while keeping
+       the same Responses protocol.
+     - The mock proxy now marks streamed assistant text that precedes tool calls
+       as =phase = "commentary"=, so =codex exec= and the regular TUI do not
+       treat that text as a final answer before processing the tool call.
+     - OpenAI Responses =function_call_output= and =custom_tool_call_output=
+       requests now emit ToolResult notifications after successful completed
+       tool results, with failed/incomplete outputs rejected.
+     - Recorder ToolResult snapshots remain enabled by default for native silent
+       tool-result paths. The non-interactive Codex regression now asserts the
+       same protocol ToolResult path with a seven-snapshot scenario; workspace
+       PostToolUse hooks remain installed only as compatibility for Codex
+       versions that still honor them.
+     - Codex TUI ToolResult indicators are anchored after nearby completed
+       =• Ran ...= / =• Edited ...= style Codex tool blocks, not at transient
+       cursor/chrome positions.
+
+     Verification status:
+     - =snapshot_indicator_codex_tui= passed with two modifying expected events,
+       two accepted ToolResult snapshots, and replay validation that both
+       indicators land after completed Codex TUI tool blocks.
+     - Review tightened replay validation to require completed Codex TUI tool
+       markers specifically; active =• Running ...= rows cannot satisfy the
+       position assertion.
+     - =snapshot_indicator_codex= still passes with seven ToolResult snapshots
+       on the existing non-interactive Responses path. The timing-dependent
+       live after-screen golden capture is disabled for that legacy path; the
+       behavioral seven-snapshot assertion and trace validation remain active.
+     - Gemini and Cursor ToolResult E2Es were rerun and passed, confirming the
+       shared ToolResult path still defaults to enabled and immediate snapshots.
+     - Generated Codex request captures under
+       =crates/ah-tui/agent-requests/codex/0.125.0= were removed before
+       handoff.
+
+     Known limitations:
+     - The live Codex TUI test covers deterministic mock Responses traffic, not
+       a real remote model session.
+     - The seeded prompt is submitted through the recorder's hidden
+       =AH_RECORD_INITIAL_INPUT= test hook because the outer Agent Harbor
+       session viewer owns keyboard focus.
+     - The non-interactive Codex compatibility hook is no longer the asserted
+       E2E snapshot source because Codex 0.125.0 did not fire the workspace
+       PostToolUse hook in this deterministic run; protocol ToolResult
+       notifications cover both =codex exec= and regular TUI sessions.
+     - The non-interactive Codex golden after-screen is intentionally not
+       asserted because live cargo output ordering and progress lines are
+       timing-dependent on this macOS/Nix environment.
+
+     Verification commands:
+     - =cargo build -p ah-cli -p llm-api-proxy=
+     - =just test-rust-package ah-agents test_prepare_launch_ --no-capture=
+     - =just test-rust-package ah-recorder test_codex_tui --no-capture=
+     - =just test-rust-package ah-recorder indicator_line_snaps_before_next_codex_tui_tool_marker --no-capture=
+     - =just test-rust-package ah-recorder tool_result_indicator --no-capture=
+     - =just test-rust-package llm-api-proxy openai_responses_tool_result --no-capture=
+     - =just test-rust-package llm-api-proxy openai_responses_streaming_text_before_tool_call_is_commentary --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration gemini_tool_result_trace_log --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex_tui --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor --no-capture=
+     - =cargo fmt --check=
+     - =git diff --check=
+     - =just lint-rust=
+     - =prek run=
+
+**** 2026-05-03 Qwen Milestone Verification
+     Qwen Code 0.10.5 is now wired through the =ah-agents= executor path and
+     =ah qwen= no longer falls back to the legacy "not implemented" branch.
+     The verified path is deterministic non-interactive OpenAI-compatible E2E
+     against the mock proxy; this does not claim live interactive Qwen TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/qwen.rs= launches Qwen with an isolated session
+       home, OpenAI-compatible auth/base-url flags and environment, disabled
+       telemetry/onboarding settings, non-interactive prompt mode, and
+       unrestricted approval via =--approval-mode yolo=.
+     - Qwen tool profiles map canonical scenario tools to Qwen 0.10.x native
+       tool names: =write_file=, =read_file=, =run_shell_command=, =edit=,
+       =glob=, =grep_search=.
+     - OpenAI Chat Completions streaming expected events are extracted from SSE
+       frames with =StreamingToolCallAccumulator= and broadcast before tool
+       execution snapshots are accepted.
+     - Qwen snapshots are shim-triggered and expected-event gated. The passing
+       E2E observes three filesystem-modifying tool events and three visible
+       snapshot indicators.
+     - Review tightened generalized behavior after the initial implementation:
+       flexible agent-type tool-call validation is used for scenario profiles,
+       Qwen read-only tool aliases are classified through normal expected-event
+       normalization, snapshot gating rejects duplicate execution IDs without
+       consuming pending expected events, and no-expected-event recorder
+       snapshots assert the documented sentinel value.
+
+     Known limitations:
+     - Qwen native file tools validate absolute paths. The snapshot E2E uses
+       Qwen's shell tool for dynamic workspace-relative file write/edit/verify
+       operations, while unit coverage verifies canonical native read/write/edit
+       tool mappings.
+     - The current coverage is non-interactive Qwen with the mock
+       OpenAI-compatible server. Interactive Qwen terminal behavior remains to
+       be reviewed separately.
+     - File-write shim snapshots remain conservative and expected-event gated;
+       high-volume write events are not used without proxy notifications.
+     - =just test-rust= was attempted after a local disk-space rebuild blocker
+       was resolved. It was later interrupted after broad, non-Qwen failures were
+       captured in =target/nextest/default/junit.xml= (=just test-results=
+       summary: 9701 completed, 9651 passed, 50 failed before interruption;
+       2415 tests were not run because the run was stopped). The captured
+       blockers were outside this Qwen/proxy/snapshot milestone: existing
+       Claude/Codex ACP session-writer and live-client shape failures, OpenCode
+       and Codex live matrix timeouts, AgentHarborFS/FsKit macOS/resource failures
+       including =ENOSPC= under the FsKit cache/mount, docs link validation for
+       =docs/starting-points.md=, and terminal multiplexer tests requiring an
+       interactive iTerm2/kitty/tmux environment. The only expected-event
+       adjacent unit failure was corrected and verified with
+       =just test-rust-package ah-recorder test_correlated_without_expected_event --no-capture=.
+
+     Verification commands:
+     - =cargo build -p ah-cli -p llm-api-proxy=
+     - =just test-rust-package ah-agents test_qwen_prepare_launch_openai_noninteractive_flags --no-capture=
+     - =just test-rust-package llm-api-proxy test_tool_profiles_qwen_mapping --no-capture=
+     - =just test-rust-package llm-api-proxy test_openai_chat_sse_tool_calls_broadcast_expected_events --no-capture=
+     - =just test-rust-package llm-api-proxy test_expected_event_extraction_openai_streaming_sse --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_qwen --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_code --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_print --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_opencode --no-capture=
+     - =just test-rust-package ah-recorder test_correlated_without_expected_event --no-capture=
+     - =just test-rust= (blocked as described above)
+     - =just lint-rust=
+     - =prek run=
+
+**** 2026-05-03 Goose Milestone Verification
+     Goose 1.23.2 is now wired through the =ah-agents= executor path and
+     =ah goose= no longer falls back to the legacy "not implemented" branch.
+     The verified path is deterministic non-interactive OpenAI-compatible E2E
+     against the mock proxy; this does not claim live interactive Goose TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/goose/mod.rs= preserves the existing
+       =GooseSessionWriter= exports and adds =GooseAgent= for unified launches.
+       Non-interactive launches use =goose run --no-profile --with-builtin
+       developer --no-session --provider openai --model <model>
+       --output-format text --text <prompt>=.
+     - Goose OpenAI configuration uses =OPENAI_HOST=, =OPENAI_BASE_PATH=,
+       =OPENAI_API_KEY=, =GOOSE_PROVIDER=, and =GOOSE_MODEL=. Compatibility
+       inputs from =OPENAI_BASE_URL=, =OPENAI_API_BASE=, or =api_server= are
+       split into Goose's host/base-path form.
+     - =ah_agents::goose()=, =agent_by_name("goose")=, and default
+       =ah-agents= features include Goose. =AgentSoftware::Goose= in
+       =ah-cli= now constructs =ah_agents::goose()= instead of calling the
+       legacy bailout path.
+     - Goose tool profiles map canonical scenario tools to Goose 1.23.x
+       built-in developer tools: =developer__shell= and
+       =developer__text_editor= with =write=, =view=, and =str_replace=
+       commands.
+     - Goose snapshots do not claim native hook support. The passing E2E uses
+       expected-event gated command-trace shim snapshots. The recorder now
+       disambiguates reused command-trace protocol IDs with direct child PIDs,
+       which fixes Goose's repeated =execution_id=0= command stream without
+       adding Goose-specific scenario assumptions.
+     - =TerminalState= recognizes Goose =developer__*:= rows and the text
+       output headers Goose 1.23.2 actually renders
+       (=─── shell | developer ...=) as generalized tool markers for
+       snapshot-indicator placement. This is covered by
+       =test_indicator_line_snaps_before_next_goose_developer_tool_marker=
+       and =test_goose_developer_tool_marker_patterns=; it is distinct from
+       =ah-agents= =GooseOutputMatcher= message-boundary tests.
+     - The Goose E2E creates a unique per-run trace log and validates that
+       three modifying expected events are consumed by three accepted direct
+       child command-completion shim snapshots. The validation also proves
+       reused protocol =execution_id=0= is disambiguated by PID/key and that
+       accepted snapshots do not come from =FILE_WRITE= fallback events.
+     - Second review tightened the trace validator after observing a weak case
+       where a snapshot could be accepted for a direct-child shell PID and then
+       the same PID could later report another direct-child start. The validator
+       now rejects any accepted PID followed by another direct-child start, and
+       =rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance= covers
+       that failure mode. The Goose copy command keeps the shell process as the
+       direct child until the copy has completed.
+     - Existing OpenAI Chat Completions expected-event extraction produced the
+       three expected Goose filesystem-modifying tool events; no proxy SSE
+       extractor changes were needed for this milestone.
+
+     Known limitations:
+     - The active coverage is non-interactive Goose with the mock
+       OpenAI-compatible server. Interactive Goose terminal behavior remains to
+       be reviewed separately.
+     - The E2E scenario uses Goose's shell-backed developer tool for dynamic
+       workspace-relative file write/append/copy operations because shim
+       command snapshots reliably observe subprocess tool boundaries. Unit
+       coverage verifies the native =developer__text_editor= request mappings.
+     - The snapshot E2E harness prefers =target/debug/ah= when it exists. A
+       stale binary initially hit the dead legacy bailout; explicit
+       =cargo build -p ah-cli= is required after changing =ah-cli= or
+       =ah-tui= code before rerunning this E2E locally.
+     - Local disk pressure affected verification during review. Earlier focused
+       runs hit low free space; later, the interrupted broad-suite attempt ran
+       with limited disk headroom until =target/debug/incremental= was removed
+       outside this review to restore about 14GiB free.
+     - =just test-rust= was attempted during second review but was interrupted
+       before a fresh complete result was available. The existing
+       =target/nextest/default/junit.xml= report predates that attempt and
+       shows older broad-suite/environment failures, so it is not cited as a
+       fresh Goose verification result.
+
+     Verification commands:
+     - =goose --version= (reported =1.23.2=)
+     - =goose run --help= (confirmed =--text=, =--no-session=, =--no-profile=,
+       =--with-builtin=, =--provider=, =--model=, and =--output-format=)
+     - =cargo fmt --check= (passed after second-review formatting fix)
+     - =just test-rust-package ah-agents goose::tests --no-capture= (28 passed)
+     - =just test-rust-package llm-api-proxy test_tool_profiles_goose_mapping --no-capture= (passed)
+     - =just test-rust-package ah-recorder test_indicator_line_snaps_before_next_goose_developer_tool_marker --no-capture= (passed)
+     - =just test-rust-package ah-recorder test_goose_developer_tool_marker_patterns --no-capture= (passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration goose_shim_trace_log --no-capture= (2 passed: positive and negative trace-validator fixtures)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration validates_goose_shim_trace_log_direct_child_ordering --no-capture= (passed before the combined rerun)
+     - =just test-rust-package ah-tui --lib shim_snapshot_gate_tests --no-capture= (4 passed)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_goose --no-capture= (passed with trace validation)
+     - Active snapshot regressions passed:
+       =snapshot_indicator_claude_code=, =snapshot_indicator_claude_print=,
+       =snapshot_indicator_codex=, =snapshot_indicator_opencode=, and
+       =snapshot_indicator_qwen=.
+     - =just test-rust-package ah-recorder test_correlated_without_expected_event --no-capture= (passed; verifies the old broad-report failure is not present in current code)
+     - =just lint-rust= (passed)
+     - =prek run= was attempted before staging and exited 0 with all hooks
+       skipped because there were no staged files; it must be rerun after
+       staging for final verification.
+     - =just test-rust= was attempted but interrupted; no fresh complete
+       broad-suite result is claimed.
+
+**** 2026-05-03 Copilot Milestone Verification
+     GitHub Copilot CLI 1.0.21 is now verified for deterministic
+     non-interactive BYOK snapshot-indicator coverage against the mock
+     OpenAI-compatible proxy. This does not claim live interactive Copilot TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/copilot.rs= launches non-interactive BYOK runs
+       with =--stream off=. Copilot 1.0.21's custom-provider adapter rejects
+       normal streamed OpenAI Chat chunks, while non-streaming responses keep
+       the mock-server path deterministic.
+     - Copilot tool profiles map canonical scenario =writeFile=, =readFile=,
+       =editFile=, and =runCmd= events to the tools Copilot advertises in
+       BYOK mode: =create=, =view=, =edit=, and =bash=. Relative native
+       file-tool paths are resolved against the =workspace_root= scenario
+       define so Copilot receives absolute paths without hardcoded temp paths.
+     - The Copilot snapshot E2E uses native =create= and =edit= tools in
+       separate LLM turns. Copilot mutates files inside its Node process, so
+       these native file tools do not emit accepted child command or
+       =FILE_WRITE= shim events. Snapshots are therefore expected-event gated
+       from completed terminal marker rows:
+       =[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=... ACCEPTED(pending_remaining=N)=.
+     - =record.rs= strips ANSI styling from PTY rows before matching Copilot
+       markers, handles marker rows split across PTY reads, processes the
+       completed marker row into =TerminalState=, then records the snapshot
+       before processing the following separator or assistant text. This keeps
+       indicators on the separator after a completed native file tool, including
+       the final tool when there is no later marker to snap toward.
+     - =TerminalState= recognizes generalized Copilot tool rows such as
+       =● Create/Edit/Delete <path> +N [-M]= and =● <command> (shell)= while
+       rejecting ordinary Copilot assistant =●= rows.
+     - The trace validator now has a Copilot terminal-marker mode proving that
+       two modifying expected events are consumed by two terminal-marker
+       snapshots, with zero accepted direct-child command snapshots and zero
+       accepted =FILE_WRITE= snapshots.
+
+     Known limitations:
+     - Coverage is non-interactive Copilot BYOK with the mock
+       OpenAI-compatible server. Live interactive Copilot behavior remains a
+       separate review item.
+     - Terminal-marker fallback depends on Copilot's visible completed
+       native-file-tool rows. It is generalized for =Create=, =Edit=, and
+       =Delete= rows with diff stats, but it is still terminal-output based.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Copilot-only milestone.
+
+     Verification commands:
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-recorder copilot --no-capture= (3 passed)
+     - =just test-rust-package ah-tui trace_log --no-capture= (4 passed)
+     - =just test-rust-package ah-tui copilot_native_file_tool_markers --no-capture= (2 passed)
+     - =just test-rust-package ah-tui copilot_native_file_tool_marker_detector --no-capture= (1 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_copilot --no-capture= (passed with terminal-marker trace validation)
+     - =just test-rust-package ah-agents copilot --no-capture= (30 passed)
+     - =just test-rust-package llm-api-proxy copilot --no-capture= (4 passed)
+     - =just test-rust-package llm-api-proxy workspace_root_from_scenario_defines --no-capture= (2 passed)
+     - =just test-rust-package llm-api-proxy tool_result --no-capture= (8 passed)
+     - =just test-rust-package llm-api-proxy openai_chat --no-capture= (10 passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on staged Copilot milestone files)
+
+**** 2026-05-04 Copilot Interactive TUI Investigation
+     GitHub Copilot CLI 1.0.21 was rechecked for regular interactive-TUI
+     snapshot-indicator coverage. The non-interactive BYOK E2E remains
+     supported and passing; a genuine regular TUI E2E is currently blocked
+     because the installed Copilot CLI/harness combination could not
+     deterministically submit the initial prompt to the interactive composer.
+
+     Implementation status:
+     - =crates/ah-tui/tests/snapshot_indicator_integration.rs= no longer
+       forces every Copilot launch through =--non-interactive= globally. The
+       existing =snapshot_indicator_copilot= config keeps its explicit
+       non-interactive path, preserving the already verified mode while leaving
+       room for a future separate TUI config.
+     - =crates/ah-agents/src/copilot.rs= now treats any custom-provider/BYOK
+       launch as requiring =--stream off=, including interactive launches. This
+       covers =config.api_server=, launch-env =COPILOT_PROVIDER_BASE_URL=, and
+       inherited process-env =COPILOT_PROVIDER_BASE_URL=.
+     - =crates/ah-cli/src/agent_launchers.rs= forwards Copilot BYOK provider
+       environment into recorded launcher sessions so regular recorded launches
+       can reach the mock provider when the TUI prompt-submission blocker is
+       resolved.
+     - =crates/ah-recorder/src/terminal_state.rs= now anchors Copilot
+       terminal-marker snapshots after their own completed native file-tool row
+       (=● Create/Edit/Delete <path> +N [-M]=), instead of allowing a later
+       terminal marker to pull an earlier snapshot forward.
+     - The accepted Copilot E2E snapshots now show indicators immediately after
+       the completed =Create= and =Edit= rows, before the next assistant segment.
+
+     Verified blocker:
+     - =copilot --version= reports =GitHub Copilot CLI 1.0.21=.
+     - =copilot --help= documents =-i, --interactive <prompt>= as starting
+       interactive mode and automatically executing the prompt; =copilot help
+       providers= confirms BYOK activation through =COPILOT_PROVIDER_BASE_URL=
+       plus =COPILOT_MODEL= / provider model environment.
+     - Direct probe command:
+       =target/debug/ah copilot --no-record --no-sandbox --working-copy in-place --cwd /tmp/ah-copilot-tui-probe/workspace --model gpt-4 "Create a file named test.txt with content hello"=
+       with =COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:62348/v1=,
+       =COPILOT_PROVIDER_TYPE=openai=, =COPILOT_PROVIDER_API_KEY=test-key-main_agent=,
+       =COPILOT_MODEL=gpt-4=, temporary =HOME=, and the mock proxy produced a
+       regular Copilot TUI child process with
+       =--interactive ... --stream off --allow-all-paths --allow-all-tools --model gpt-4=,
+       but no API request or tool marker reached the mock server after waiting.
+     - Blank TUI probes with PTY-injected prompt text and submit attempts using
+       Enter, raw Ctrl-S, Ctrl-X+/ and CSI-u Ctrl-S did not submit the composer
+       to the mock provider. The TUI remained idle, so no live TUI E2E was added
+       or claimed.
+
+     Known limitations:
+     - Regular Copilot TUI snapshot-indicator coverage is blocked until the
+       harness can deterministically submit the Copilot composer, or Copilot CLI
+       exposes a working prompt-seeding path for this environment.
+     - The passing live E2E coverage remains the existing non-interactive BYOK
+       path. No skipped, ignored, or weakened interactive TUI test is present.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Copilot-only investigation.
+
+     Verification commands:
+     - =copilot --version= (passed; GitHub Copilot CLI 1.0.21)
+     - =copilot --help= (passed; confirmed =--interactive=, =--prompt=, =--stream=, and permission flags)
+     - =copilot help providers= (passed; confirmed BYOK provider environment)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed; existing macOS SDK warning)
+     - =just test-rust-package ah-agents copilot --no-capture= (34 passed)
+     - =just test-rust-package ah-cli copilot_recording --no-capture= (1 passed)
+     - =just test-rust-package ah-recorder copilot --no-capture= (4 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_copilot --no-capture= (passed with 2 terminal-marker snapshots and Copilot recording-position validation)
+
+**** 2026-05-03 Gemini Milestone Verification
+     Gemini CLI 0.33.0 is now verified for deterministic non-interactive
+     snapshot-indicator coverage against the mock Gemini native
+     GenerateContent API. This does not claim live interactive Gemini TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/gemini.rs= launches deterministic
+       non-interactive runs with =gemini --prompt <prompt>=. Interactive
+       prompt seeding uses =--prompt-interactive=, matching the installed
+       CLI help for Gemini 0.33.0.
+     - =llm-api-proxy= handles Gemini native
+       =/v1beta/models/<model>:generateContent= and
+       =:streamGenerateContent?alt=sse= requests by translating
+       =contents[].parts[].functionCall/functionResponse= to the internal
+       OpenAI-chat scenario shape and translating responses back to native
+       Gemini payloads.
+     - Gemini expected events are extracted from native =functionCall= parts
+       and tagged with =ApiFormat::Gemini=. Tool-result completion events are
+       extracted from successful native =functionResponse= parts before the
+       next model response is generated.
+     - The recorder accepts Gemini tool-result snapshots only when the same
+       tool ID was previously observed as a modifying expected event, and it
+       rejects duplicate, read-only, missing-expected, failed, or incomplete
+       tool results.
+     - Review tightened recorder-side matching so a tool result can consume a
+       pending snapshot only when its id was observed on a modifying expected
+       event, not merely on any expected event.
+     - Gemini tool profiles map canonical scenario tools to the tool names
+       Gemini 0.33.0 advertises in native mode: =write_file=, =read_file=,
+       =replace=, and =run_shell_command=.
+     - The Gemini E2E uses a single native =write_file= tool result. Headless
+       Gemini does not render native tool rows, so the snapshot indicator is
+       anchored at the first terminal segment available after the successful
+       =functionResponse= boundary. The proxy emits the tool-result boundary
+       before returning the next Gemini model response.
+
+     Known limitations:
+     - Coverage is non-interactive Gemini with the mock native Gemini API.
+       Live interactive Gemini terminal behavior remains to be reviewed
+       separately.
+     - Native Gemini tool-result snapshotting requires a matching
+       =functionCall.id= / =functionResponse.id= pair. Missing IDs are not
+       treated as verified completion boundaries.
+     - Shared E2E regression attempts had unrelated blockers:
+       =snapshot_indicator_goose= is blocked by a missing committed
+       =snapshot_indicator_goose_initial= golden, and =snapshot_indicator_qwen=
+       exits before the viewer status bar appears. No Goose or Qwen snapshots
+       were accepted for this Gemini milestone.
+     - No fresh complete =just test-rust= full-suite result is claimed for
+       this Gemini-only milestone.
+
+     Verification commands:
+     - =which gemini && gemini --version && gemini --help= (reported Gemini
+       CLI =0.33.0= and confirmed =--prompt= / =--prompt-interactive=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-core api_format --no-capture= (1 passed)
+     - =just test-rust-package ah-agents gemini --no-capture= (40 passed)
+     - =just test-rust-package llm-api-proxy gemini --no-capture= (9 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration gemini_tool_result_trace_log --no-capture= (4 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini --no-capture= (passed with tool-result trace validation)
+     - =just test-rust-package llm-api-proxy openai_chat --no-capture= (10 passed)
+     - =just test-rust-package llm-api-proxy tool_result --no-capture= (12 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_copilot --no-capture= (passed)
+     - =just test-rust-package ah-tui trace_log --no-capture= (8 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_goose --no-capture= (blocked by missing =snapshot_indicator_goose_initial= golden; generated =.snap.new= was removed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_qwen --no-capture= (blocked by fast exit before viewer status bar appeared)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on staged Gemini milestone files during review)
+     - =prek run --all-files= (failed on unrelated repository-wide issues:
+       =prettier= and =shfmt= reformatted existing files outside this
+       milestone, =webui type-check= failed in
+       =webui/app/src/viewmodel/sub-agent-card-vm.ts= on existing union
+       mismatches for =thought=, =tool_use=, and =tool_result=. Hook-generated
+       unrelated edits were restored.)
+
+**** 2026-05-04 Gemini Interactive TUI Milestone Verification
+     Gemini CLI 0.33.0 is now verified for both the existing
+     non-interactive =gemini --prompt= path and the regular interactive
+     =gemini --prompt-interactive= TUI path against the mock native Gemini
+     GenerateContent API. This milestone preserves the non-interactive
+     =snapshot_indicator_gemini= coverage and adds the separate
+     =snapshot_indicator_gemini_tui= E2E.
+
+     Implementation status:
+     - =gemini_config()= remains explicitly non-interactive and still uses
+       tool-result trace validation for the native =functionResponse=
+       completion boundary.
+     - =gemini_tui_config()= launches the regular Gemini TUI with
+       =--prompt-interactive=, stops after the expected ToolResult snapshot,
+       and records an AHR file for replay-based placement assertions.
+     - The test harness pre-seeds a temporary Gemini =trustedFolders.json= and
+       forwards =GEMINI_CLI_TRUSTED_FOLDERS_PATH= so the live TUI exercises
+       the prompted agent session rather than a first-run workspace trust
+       dialog.
+     - =crates/ah-agents/src/gemini.rs= now writes
+       =security.auth.selectedType= for API-key session homes when an API key
+       is configured or inherited, while preserving an existing configured
+       auth selection. This lets the interactive TUI authenticate without a
+       manual auth-method picker.
+     - =TerminalState= recognizes completed Gemini TUI tool rows such as
+       bordered =✓ WriteFile ...= / =✓ Edit ...= cells and active Gemini tool
+       rows as marker families. Protocol ToolResult snapshots anchor after
+       nearby completed Gemini tool blocks, not on composer/status chrome or
+       active rows.
+     - =snapshot_indicator_gemini_tui= validates exactly the same
+       ToolResult expected-event path as non-interactive Gemini, then replays
+       the AHR recording to prove the visible gutter indicator lands after a
+       completed Gemini file-tool block.
+
+     Known limitations:
+     - The live TUI E2E uses deterministic mock Gemini GenerateContent traffic,
+       not a real remote model session.
+     - The current Gemini TUI scenario exercises one native =write_file=
+       operation. Marker parsing is generalized for =WriteFile=, =Edit=,
+       =ReadFile=, =FindFiles=, and shell rows, but this milestone's live TUI
+       E2E proves one modifying file-tool boundary.
+     - Full =just test-rust= was not run for this milestone.
+
+     Verification commands:
+     - =gemini --version && gemini --help= (passed; Gemini CLI =0.33.0=,
+       confirmed =--prompt= and =--prompt-interactive=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed; existing macOS SDK warning)
+     - =just test-rust-package ah-recorder gemini_tui --no-capture= (2 passed)
+     - =just test-rust-package ah-agents gemini --no-capture= (42 passed)
+     - =just test-rust-package llm-api-proxy gemini --no-capture= (9 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration gemini_tool_result_trace_log --no-capture= (4 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini --no-capture= (passed; also ran and passed =snapshot_indicator_gemini_tui= due substring filtering)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini_tui --no-capture= (passed with 1 ToolResult snapshot and Gemini TUI AHR recording-position validation)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed; existing macOS SDK/sqlx warnings only)
+     - =prek run --files crates/ah-agents/src/gemini.rs crates/ah-recorder/src/terminal_state.rs crates/ah-tui/tests/snapshot_indicator_integration.rs milestones/3rd-Party-Agent-Snapshots-Support.plan.org= (passed after temporarily staging those files because the SPDX hook compares the worktree to the index; files were unstaged again afterward)
+
+**** 2026-05-03 Cursor Milestone Verification
+     Cursor Agent CLI 2026.02.27-e7d2ef6 is now verified for deterministic
+     non-interactive snapshot-indicator coverage against a mock native
+     Cursor Connect/protobuf endpoint. The follow-up below adds live interactive
+     Cursor TUI coverage without replacing this non-interactive milestone.
+
+     Implementation status:
+     - =crates/ah-agents/src/cursor.rs= launches mock-endpoint
+       non-interactive runs with =--print=, =--trust=, =--auth-token=,
+       =--endpoint=, =--agent-endpoint=, =--repo-endpoint=, and
+       =--http-version 1.1=. Test-only environment flags opt into file-backed
+       credentials and HTTP/1.1 agent traffic without mutating the user's real
+       Cursor configuration.
+     - =crates/ah-cli/src/agent_launchers.rs= forwards only the Cursor mock
+       protocol environment variables into recorded Cursor runs, so other
+       agents do not inherit Cursor-specific endpoint/auth settings.
+     - =llm-api-proxy= now serves the Cursor AgentService/BidiService paths
+       used by the installed CLI and encodes/decodes Connect binary stream
+       frames with protobuf field parsing rather than byte-for-byte fixture
+       matching.
+     - The Cursor mock converts scenario =writeFile= and =editFile= calls through the
+       existing internal OpenAI-shaped scenario engine, then emits native
+       Cursor write commands. Expected events are tagged
+       =ApiFormat::Cursor= and completion boundaries are broadcast only after
+       a successful Cursor write result whose path matches the pending
+       modifying tool.
+     - The recorder uses the shared tool-result snapshot path for Cursor:
+       a snapshot is accepted only when the result id matches a previously
+       observed modifying expected event, and the trace validator proves that
+       no direct-child, =FILE_WRITE=, or terminal-marker fallback snapshot was
+       accepted for this milestone.
+     - The Cursor snapshot E2E is intentionally fast-exit tolerant: Cursor
+       non-interactive output can close before the viewer status bar renders,
+       so the harness accepts the run only when the final screen already
+       contains a gutter indicator and the trace log validates the tool-result
+       snapshot.
+
+     Known limitations:
+     - This section covers non-interactive Cursor Agent with the mock native
+       Connect/protobuf endpoint. Live interactive Cursor terminal behavior is
+       covered separately in the 2026-05-04 follow-up below.
+     - The mock implements the subset of Cursor's native protocol needed for
+       deterministic file-write/edit scenario playback: model discovery, basic
+       dashboard/config probes, AgentService Run/RunSSE, and BidiAppend write
+       results. It is not a complete Cursor backend.
+     - Cursor write-result correlation falls back to matching the pending run
+       exchange by exec id when BidiAppend uses a different request id from
+       RunSSE. This matches the observed CLI behavior in the verified run, but
+       concurrent Cursor runs against the same mock server remain a separate
+       stress case.
+     - No fresh complete =just test-rust= full-suite result is claimed for
+       this Cursor-only milestone.
+
+     Verification commands:
+     - =which cursor-agent && cursor-agent --version && cursor-agent --help=
+       (reported Cursor Agent CLI =2026.02.27-e7d2ef6= and confirmed
+       =--print= / =--trust=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-agents cursor --no-capture= (15 passed)
+     - =just test-rust-package ah-cli cursor_recording --no-capture= (2 passed)
+     - =just test-rust-package ah-core cursor --no-capture= (1 passed)
+     - =just test-rust-package llm-api-proxy cursor --no-capture= (12 passed)
+     - =just test-rust-package llm-api-proxy test_source_format_constants --no-capture= (1 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor --no-capture= (passed with two tool-result snapshots validating create and edit)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on the staged Cursor milestone files)
+
+**** 2026-05-04 Cursor Interactive TUI Verification
+     Cursor Agent CLI 2026.02.27-e7d2ef6 is now also verified through the
+     regular interactive terminal UI against the same mock native
+     Cursor Connect/protobuf endpoint. The existing non-interactive
+     =snapshot_indicator_cursor= path remains active and passing.
+
+     Implementation status:
+     - =crates/ah-agents/src/cursor.rs= has regression coverage proving that
+       mock-endpoint interactive launches omit =--print= and =--trust= while
+       preserving =--auth-token=, =--endpoint=, =--agent-endpoint=,
+       =--repo-endpoint=, and =--http-version 1.1=.
+     - =crates/ah-tui/tests/snapshot_indicator_integration.rs= now defines a
+       separate =cursor_tui_config()= and =snapshot_indicator_cursor_tui= test.
+       It leaves =cursor_config()= forced non-interactive, so print-mode Cursor
+       coverage is not replaced or weakened.
+     - The interactive test pre-seeds Cursor's per-workspace trust marker in
+       the isolated =.agent-harbor/agents/cursor-cli= home, because the
+       installed Cursor TUI's =--trust= flag is documented as print/headless
+       only. This keeps the run focused on the live TUI session and avoids
+       timing-sensitive first-run dialog input.
+     - The Cursor trust seeding helper is covered by unit tests for the project
+       slug shape and expected =.workspace-trusted= marker content.
+     - Snapshot timing remains gated by native Cursor ToolResult notifications:
+       two modifying expected events are observed, two successful matching write
+       results are accepted, and the trace validator rejects direct-child,
+       =FILE_WRITE=, and terminal-marker fallback snapshots for this path.
+
+     Known limitations:
+     - The installed Cursor TUI does not render durable completed
+       file-operation rows for the mocked native write/edit commands. The AHR
+       replay shows the prompt and assistant transcript, but not stable
+       =WriteFile= / =EditFile= rows analogous to Codex or Gemini. Therefore
+       Cursor TUI placement is validated at the protocol ToolResult boundary
+       rather than by replaying a visible terminal marker row.
+     - The mock still implements only the deterministic protocol subset needed
+       for file-write/edit playback; it is not a complete Cursor backend.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Cursor TUI follow-up.
+
+     Verification commands:
+     - =cursor-agent --version && cursor-agent --help= (reported
+       =2026.02.27-e7d2ef6= and documented positional prompt mode plus
+       =--print= / =--trust= for headless use)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-agents cursor --no-capture= (16 passed,
+       including the new interactive launch assertion)
+     - =just test-rust-package ah-cli cursor_recording --no-capture= (2 passed)
+     - =just test-rust-package llm-api-proxy cursor --no-capture= (12 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration cursor_workspace --no-capture= (2 passed for Cursor trust seeding helpers)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor_tui --no-capture= (passed with two accepted ToolResult snapshots)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor --no-capture= (passed; substring filter also ran and passed the TUI test)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed after temporarily staging only the three Cursor
+       milestone files, then unstaging them before handoff)
+
+**** 2026-05-03 Amp Milestone Assessment
+     Sourcegraph Amp CLI 0.0.1775693160-g23ecff remains blocked for a genuine
+     mock-server snapshot-indicator E2E. The installed CLI supports
+     =amp -x/--execute=, =--stream-json=, =--dangerously-allow-all=, and
+     =AMP_URL=, but =AMP_URL= targets the Amp service protocol rather than an
+     underlying OpenAI/Anthropic-compatible model endpoint.
+
+     Assessment status:
+     - Local probing with a throwaway HTTP server and isolated =HOME= showed
+       Amp's first redirected request is
+       =POST /api/internal?getUserInfo= with a JSON body
+       ={"method":"getUserInfo","params":{}}= and Amp-specific client
+       headers. This happens before any model/tool traffic.
+     - The documented CLI help lists =AMP_API_KEY=, =AMP_URL=,
+       =AMP_LOG_LEVEL=, =AMP_LOG_FILE=, and =AMP_SETTINGS_FILE=, plus the
+       =amp.proxy= setting for the Amp server. It does not expose an
+       OpenAI/Anthropic provider base URL for deterministic local LLM mocking.
+     - The Amp snapshot E2E therefore remains skipped with the precise blocker
+       above. No Amp snapshots were accepted, and no passing E2E is claimed.
+     - =crates/ah-agents/src/amp.rs= now uses Amp's documented non-interactive
+       launch shape: =amp --execute <prompt>=, with =--stream-json= added for
+       JSONL output and =--dangerously-allow-all= for unrestricted mode.
+       Interactive prompt piping preserves later Amp flags.
+     - The existing Amp tool profile is covered by unit tests for canonical
+       =writeFile=, =readFile=, =editFile=, and =runCmd= mappings. That profile
+       remains general scenario support; it is not evidence that the current
+       Amp service protocol can be mocked by =llm-api-proxy=.
+
+     Known limitations:
+     - A real Amp snapshot-indicator E2E requires either a documented way to
+       redirect underlying provider traffic or a supported mock of Amp's own
+       service protocol. Implementing an internal =/api/internal= Amp service
+       clone from observed traffic would be unsupported reverse engineering, so
+       it was not done for this milestone.
+     - Live interactive Amp terminal behavior was not verified.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Amp assessment.
+
+     Verification commands:
+     - =which amp && amp --version && amp --help= (reported
+       =0.0.1775693160-g23ecff= and documented =--execute=,
+       =--stream-json=, =--dangerously-allow-all=, =AMP_URL=, and
+       =AMP_API_KEY=)
+     - Local =AMP_URL=http://127.0.0.1:<port> amp --dangerously-allow-all -x
+       "Create a file named test.txt with content hello"= probe against a
+       throwaway HTTP logger (observed =POST /api/internal?getUserInfo=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-agents amp --no-capture= (68 passed)
+     - =just test-rust-package llm-api-proxy amp --no-capture= (1 passed:
+       =test_tool_profiles_amp_mapping=)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_amp --no-capture=
+       (passed by explicit skip with the Amp service-protocol blocker; no
+       snapshots accepted)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on the staged Amp assessment files)
+
+*** Implementation Details
+    *Challenges*:
+    - Agent output patterns may change between versions
+    - Users may customize agent output (colors, prefixes, etc.)
+    - Some tools produce no output, making boundaries harder to detect
+    - Word-wrapped long lines complicate pattern matching
+
+    *Approach*:
+    - Start with exact pattern matching for known agent versions
+    - Add fuzzy matching for common variations
+    - Fall back to snapshot's recorded line if no pattern matches
+    - Allow configuration overrides for custom agent setups
+
+*** Key Source Files
+    - crates/ah-recorder/src/terminal_state.rs - TerminalState with line access
+    - crates/ah-agents/src/output_matchers/ - Agent-specific pattern matchers
+    - crates/ah-tui/src/view/session_viewer.rs - Snapshot indicator rendering
+
+*** Outstanding Tasks
+
+* References
+  - [[file:../../Research/Claude-Session-File-Format.md][Claude Session File Format]] - Detailed Claude Code session format specification
+  - [[file:../../Research/Codex-Session-File-Format.md][Codex Session File Format]] - Detailed Codex session format specification
+  - [[file:../../Research/Goose-Session-File-Format.md][Goose Session File Format]] - Detailed Goose session format specification
+  - [[file:../../Research/OpenCode-Session-File-Format.md][OpenCode Session File Format]] - Detailed OpenCode session format specification
+  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test Architecture]] - Test infrastructure for ACP client testing

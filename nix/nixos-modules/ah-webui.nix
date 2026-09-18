@@ -26,7 +26,7 @@
 # - Security headers
 # - Request logging
 #
-# See specs/Public/Multi-Tenant-Access-Point.status.org M15-M16 for design details.
+# See specs/Multi-Tenant-Access-Point.status.org M15-M16 for design details.
 
 {
   config,

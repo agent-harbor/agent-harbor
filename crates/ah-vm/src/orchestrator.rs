@@ -468,7 +468,7 @@ pub enum BootstrapCarrierPolicy {
 /// - **libvirt/QEMU 9p**: `mount tag <name> with readonly=true|false`.
 /// - **Hyper-V SMB**: SMB share with the right ACL set.
 ///
-/// The third deliverable of M5 of `specs/Public/Dev-VM-Sessions.md` requires
+/// The third deliverable of M5 of `specs/Dev-VM-Sessions.md` requires
 /// this distinction so credential mounts (which need to flow OAuth token
 /// refreshes back to the host) can be writable while strictly-read-only
 /// mounts (e.g. `~/.config/github-copilot/hosts.json`) stay read-only.
@@ -711,7 +711,7 @@ impl VmError {
 ///
 /// # References
 ///
-/// - [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md)
+/// - [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/VM-Orchestration/VM-Orchestration-Overview.md)
 pub trait VmOrchestrator: Send + Sync {
     /// Return a short, machine-friendly identifier for this orchestrator.
     ///
@@ -1124,7 +1124,7 @@ pub trait VmOrchestrator: Send + Sync {
     // implement them keep working for non-recipe paths. The
     // `ah-vm-recipe::RecipeDriver` invokes them as part of the build-step
     // sequence defined by
-    // `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`.
+    // `specs/Project-VM-Recipes.md §"Interaction with backends"`.
     // -----------------------------------------------------------------------
 
     /// Finalize a stopped VM as a named, content-addressed image.

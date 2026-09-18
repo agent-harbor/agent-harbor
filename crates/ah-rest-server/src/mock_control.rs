@@ -264,7 +264,7 @@ pub struct TenantMockState {
     /// are seeded concurrently by several specs, because WebUI routes such as
     /// `/tasks/:id` never propagate a tenant. Teardown must therefore be
     /// per-owner: a spec may only drop what it registered, or it silently wipes a
-    /// peer's fixtures mid-run. See `specs/Public/Mock-Server-Design.md` design
+    /// peer's fixtures mid-run. See `specs/Mock-Server-Design.md` design
     /// principle 5 ("Parallel Safety").
     pub owners: HashSet<String>,
     /// For each seeded session id, every owner that registered it. Two specs can
@@ -1236,7 +1236,7 @@ async fn terminal_input(
 /// fallback are seeded concurrently by several specs (the WebUI `/tasks/:id`
 /// route carries no `?org_id=`, so those specs have nowhere else to put their
 /// fixtures); removing the whole tenant on the first cleanup wiped a peer's
-/// fixtures mid-run, violating `specs/Public/Mock-Server-Design.md` principle 5
+/// fixtures mid-run, violating `specs/Mock-Server-Design.md` principle 5
 /// ("Parallel Safety"). Without `owner` the legacy whole-tenant wipe is kept for
 /// callers that own their tenant exclusively.
 async fn reset_tenant(
@@ -1394,7 +1394,7 @@ mod tests {
     /// the first spec to finish deleted a concurrently-running peer's
     /// starting-points expectation, the route rendered not-found, and the peer's
     /// 60s wait for `[data-testid="task-details"]` timed out with
-    /// SELECTOR_NOT_FOUND. Spec: `specs/Public/Mock-Server-Design.md`
+    /// SELECTOR_NOT_FOUND. Spec: `specs/Mock-Server-Design.md`
     /// principle 5 ("Parallel Safety").
     #[tokio::test]
     async fn owner_scoped_reset_leaves_a_peers_fixtures_in_a_shared_tenant() {

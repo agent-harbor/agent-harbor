@@ -159,7 +159,7 @@ impl AuthConfig {
                 component = "ah-rest-server",
                 "authentication NOT configured: REST endpoints accept unauthenticated requests. \
                  Set --api-key or --jwt-secret to require authentication. \
-                 See specs/Public/Credentials-Integration-Audit.md §2.1."
+                 See specs/Credentials-Integration-Audit.md §2.1."
             );
         }
     }

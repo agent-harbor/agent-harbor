@@ -5,7 +5,7 @@
  * Repository / branch catalog — the "Connected" data layer behind the draft
  * card's repository and branch selectors.
  *
- * `specs/Public/WebUI-PRD.md` §"Branch Selector Details" requires:
+ * `specs/WebUI-PRD.md` §"Branch Selector Details" requires:
  *
  * > - **Dropdown with fuzzy search** using TOM Select (when rendered)
  * > - **Live autocomplete** from git repository
@@ -103,7 +103,7 @@ export interface RepositoryCatalogOptions {
   /**
    * Debounce applied to branch (re)fetches, in milliseconds.
    *
-   * `specs/Public/WebUI-PRD.md` mandates "debounce refresh" for the
+   * `specs/WebUI-PRD.md` mandates "debounce refresh" for the
    * per-repository branch cache but does not name an interval for it. 500ms is
    * the WebUI's house debounce, used by every other debounced interaction the
    * PRD DOES quantify — "Auto-save drafts … (debounced, 500ms delay)" and the

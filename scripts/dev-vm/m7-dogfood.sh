@@ -5,7 +5,7 @@
 # M7 dogfood: Interpose mode_t fix.
 #
 # This script is the operator-facing entry point for milestone M7 of
-# specs/Public/Dev-VM-Sessions.md ("Path forward" step 7). It runs
+# specs/Dev-VM-Sessions.md ("Path forward" step 7). It runs
 # Claude Code inside the dev VM, tasking it with diagnosing and fixing
 # the Interpose mode_t reading bug that CV1-AWS research identified as
 # the largest single failure cluster (52 tests) in the Mac AgentHarborFS
@@ -14,7 +14,7 @@
 #
 # IMPORTANT — what this script is NOT:
 #   * It is NOT autonomous. The M6 smoke procedure
-#     (specs/Public/Dev-VM-Sessions.smoke-procedure.md) MUST have been
+#     (specs/Dev-VM-Sessions.smoke-procedure.md) MUST have been
 #     completed manually first. That procedure requires:
 #       - macOS FSKit dev-mode-on (csrutil + reboot)
 #       - The `ah-test-runner-macos` Tart VM provisioned via
@@ -102,7 +102,7 @@ tests).
 
 Required reading before you touch any code:
 
-1. specs/Public/Dev-VM-Sessions.md — explains the host-daemon-driven
+1. specs/Dev-VM-Sessions.md — explains the host-daemon-driven
    session you are running inside.
 2. crates/agentharborfs-interpose-shim/src/unix/mod.rs — the shim that
    defines the variadic open/openat/openat64/creat hooks.
@@ -193,7 +193,7 @@ fi
 #     the in-VM AgentHarborFSKit extension will refuse to load and the
 #     agentharborfs tests will all fail with "fsmodule not registered".
 if ! systemextensionsctl developer 2>&1 | grep -qi "developer mode is on"; then
-  die "FSKit dev-mode is OFF on the host. The Tart guest inherits this; the agentharborfs tests will not run. Enable per specs/Public/Dev-VM-Sessions.smoke-procedure.md §Prerequisites (requires csrutil + reboot)."
+  die "FSKit dev-mode is OFF on the host. The Tart guest inherits this; the agentharborfs tests will not run. Enable per specs/Dev-VM-Sessions.smoke-procedure.md §Prerequisites (requires csrutil + reboot)."
 fi
 
 # 1e. Claude Code OAuth credentials present at the standard

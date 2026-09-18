@@ -309,8 +309,8 @@
 //!
 //! # References
 //!
-//! - ACP spec: specs/Public/ACP.md (Session Management section)
-//! - Command execution: specs/Public/Command-Execution-Tracing.md
+//! - ACP spec: specs/ACP.md (Session Management section)
+//! - Command execution: specs/Command-Execution-Tracing.md
 //! - Passthrough recorder tests: crates/ah-cli/tests/passthrough_recorder_multi_follower.rs
 //! - Full relay test: crates/ah-cli/tests/acp_full_relay.rs
 

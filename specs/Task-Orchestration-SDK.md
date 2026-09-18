@@ -1,0 +1,1501 @@
+---
+title: Task Orchestration SDK
+status: Draft
+last_updated: 2026-08-18
+---
+
+# Task Orchestration SDK
+
+Agent Harbor ships **two** SDKs, both exposing the same REST surface
+through ergonomic language wrappers but with different scopes:
+
+| SDK                      | Scope                                                                                                 | Audience                                                                                           |
+| ------------------------ | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| **AgentHarborSDK**       | The full REST API surface in [REST-Service/API.md](REST-Service/API.md).                              | External integrators, the WebUI, the CLI, third-party tools, custom agents that need full control. |
+| **TaskOrchestrationSDK** | A subset of AgentHarborSDK — only operations needed to orchestrate a _partially pre-configured task_. | The Manager Agent. Wired automatically when the server bootstraps a manager session.               |
+
+This document specifies the **TaskOrchestrationSDK**. The
+AgentHarborSDK is documented implicitly by API.md — anything an
+external caller can do, the AgentHarborSDK can do, and the language
+wrappers (TypeScript at `js-libs/rest-client/`, Python at
+`bench/agent_harbor/`) mirror the REST contract one-to-one.
+
+## What the TaskOrchestrationSDK is
+
+The TaskOrchestrationSDK is the surface a **Manager Agent** sees once
+it has been spawned. Infrastructure decisions — sandbox profile, which
+executors exist, which agents and models are available, runtime type,
+output format, LLM provider, delivery strategy — were all made by the
+user when they created the task. The Manager Agent does not re-make
+those decisions; the server fills them in on every SDK call from the
+parent task's configuration.
+
+What the Manager _does_ decide is which of those provisioned resources
+a given piece of work needs — a Windows build needs a Windows
+executor, a large milestone needs the heavy tier. It expresses that as
+a **requirement** and the server places accordingly. See
+[Requirements, not resources](#requirements-not-resources); the
+distinction between selecting among what exists and reaching for what
+does not is what keeps the envelope intact.
+
+What the Manager _does_ need is a focused set of orchestration
+primitives: spawn a sub-session of a given role with a prompt, ask for
+human feedback, read or write task state, query Agent Memory, run a
+semantic search, send a notification through the user's active
+channel. The TaskOrchestrationSDK is exactly that set.
+
+The purpose of the narrower surface is the same as the purpose of a
+good Unix command: focus and ergonomics. A Manager Agent that has to
+remember a sandbox profile, a fleet selector, a runtime version, an
+output flavor, _and_ a prompt is a Manager Agent that occasionally
+gets one of them wrong. The SDK takes those decisions off the table so
+the agent's tool budget is spent on the work that actually depends on
+its reasoning: which strategy, which role, what prompt, when to stop.
+
+> **Why two SDKs and not one with a permission flag?** Because the
+> wrappers are different. AgentHarborSDK has a `createTask` method
+> that takes the full task configuration. TaskOrchestrationSDK has a
+> `spawnSession(role, prompt)` method that takes the _role and prompt
+> only_. Same underlying HTTP, but the surface a Manager Agent reasons
+> about is fundamentally simpler. Mixing them would re-introduce the
+> tool-budget problem.
+
+## Where the SDK fits in the system
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                       User (human / WebUI / CLI)                   │
+│                                                                    │
+│ POST /api/v1/tasks {                                               │
+│   prompt, agents[], sandbox, fleet, runtime, output, delivery,     │
+│   taskExecutor: "agent-harbor", workspace, llmProvider, …          │
+│ }                                                                  │
+└────────────────────────────────┬───────────────────────────────────┘
+                                 │
+                                 ▼
+                  ┌──────────────────────────┐
+                  │  ah-rest-server +        │
+                  │  loop driver bootstrap   │ ◀── reads the task context once
+                  └────────────┬─────────────┘     and caches it
+                               │
+                               ▼
+                  ┌──────────────────────────┐
+                  │     Manager Agent        │
+                  │     (the actual LLM)     │
+                  │                          │
+                  │  Has access ONLY to the  │
+                  │  TaskOrchestrationSDK endpoints     │
+                  │  below.                  │
+                  └────────────┬─────────────┘
+                               │
+                               ▼
+       ┌──────────────────────────────────────────────────┐
+       │              TaskOrchestrationSDK endpoints                 │
+       │                                                  │
+       │  spawnSession(role, prompt)                      │
+       │  pauseSession / resumeSession / stopSession      │
+       │  branchSession(moment, prompt)                   │
+       │  feedback.ask / queue feedback                   │
+       │  readMilestoneFile / appendMilestoneEntry        │
+       │  writeLoopState / readLoopState                  │
+       │  contextFiles.{list,get,put,append,delete}       │
+       │  memory.{search,read,write}                      │
+       │  channels.notify(category, body)                 │
+       │  ask(prompt, providers, modality)                │
+       │  sse.subscribe(sessionId)                        │
+       └──────────────────────────────────────────────────┘
+                               │
+                               ▼ (each call resolves to)
+       ┌──────────────────────────────────────────────────┐
+       │       Full REST API + filled-in task context     │
+       │                                                  │
+       │  POST /api/v1/sessions  with agent, sandbox,     │
+       │  runtime, output, delivery, llmProvider all      │
+       │  copied from the parent task.                    │
+       └──────────────────────────────────────────────────┘
+```
+
+The Manager Agent never sees `sandbox`, `fleet`, `runtime`, `output`,
+`agents[]`, or `delivery`. The server does.
+
+## What the SDK is — and is not
+
+| Concern                                 | Set by        | Visible to Manager?                             |
+| --------------------------------------- | ------------- | ----------------------------------------------- |
+| Repository / workspace                  | Task creation | Yes (read-only)                                 |
+| Agents/models **available** (the set)   | Task creation | No                                              |
+| Sandbox profile + limits                | Task creation | No                                              |
+| Fleet shape (the executors provisioned) | Task creation | No                                              |
+| Runtime type (devcontainer / local)     | Task creation | No                                              |
+| Output format / flavor                  | Task creation | No                                              |
+| LLM provider URL + API key              | Task creation | No                                              |
+| Delivery mode (PR / branch / archive)   | Task creation | No                                              |
+| Spend ceiling                           | Task creation | Yes (read-only)                                 |
+| Execution **strategy** (planning, …)    | Manager       | Yes                                             |
+| Node **requirements** (os, gpu, …)      | Manager       | Yes — selects among the fleet, cannot extend it |
+| Node **tier** (cheap / heavy)           | Manager       | Yes — resolves through the task's `agents[]`    |
+| Task **graph** (nodes, edges, …)        | Manager       | Yes (read+write)                                |
+| Sub-session **role**                    | Manager       | Yes                                             |
+| Sub-session **prompt**                  | Manager       | Yes                                             |
+| Sub-session **parent / branch point**   | Manager       | Yes                                             |
+| Feedback content + question             | Manager       | Yes                                             |
+| Milestone file content                  | Manager       | Yes (read+write)                                |
+| Agent Memory                            | Manager       | Yes (read+write)                                |
+
+The SDK is intentionally **not** a way for the Manager to escape the
+task's infrastructure envelope — but "escape the envelope" means
+_reach something the user did not provision_, not _choose among what
+they did_. The distinction is load-bearing and easy to get wrong in
+the restrictive direction.
+
+A Manager **can** say "this milestone builds an MSI, so it needs a
+Windows executor" or "this one is large, so use the heavy tier". If
+the task's fleet has a Windows executor, the work lands there; if it
+does not, placement fails with the unmet requirement named. If the
+task declared one agent, the heavy tier resolves to that agent. Either
+way the Manager learns nothing about which hosts or models exist and
+cannot add one. See
+[Requirements, not resources](#requirements-not-resources).
+
+A Manager **cannot** provision a Windows follower that the task's
+fleet does not contain, name a model outside the task's `agents[]`, or
+weaken its sandbox. Those decisions belong to the user and live in the
+task spec.
+
+A Manager that wants to ask the user "should we add a GPU executor, or
+switch to a more expensive model for the next iteration?" _can_ — it
+issues a feedback request. If the user agrees, the user (or the
+platform) issues a follow-up task with the new config. The Manager
+doesn't reconfigure itself.
+
+## Capability surface
+
+Every TaskOrchestrationSDK capability resolves to one or more endpoints on the
+full REST API. The SDK either calls those endpoints with a smaller
+request body (most fields auto-filled from task context) or wraps
+several calls into a single ergonomic operation.
+
+### Session lifecycle
+
+#### `spawnSession`
+
+```
+POST /api/v1/tasks/{taskId}/sub-sessions
+Body:
+  {
+    "role": "implementation" | "coordinator" | "reviewer" | "supervisor"
+            | "research" | "planning",
+    "prompt": "Markdown text",
+    "parentSessionIds": [string]?,    // for branching / merging
+    "continuesFrom":    string?,       // for context-window compaction
+    "compactionPrompt": string?,       // injected at the start of a continuation
+    "labels":           Record<string,string>?,
+    "metadata":         object?,       // free-form, surfaced on the session record
+    "timeoutMinutes":   number?,
+    "outputSchema":     JSONSchema?,   // see Structured results
+    "outputRepairAttempts": number?,   // default 2
+    "requires":         RequiredFeature[]?,  // see Requirements, not resources
+    "tier":             string?              // resolved through the task's agents[]
+  }
+```
+
+The server constructs the full `CreateSessionRequest` by merging this
+body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
+`output`, `llmProvider`, and `delivery` fields. Returns the
+`SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
+
+`role` is required and is the _one_ discriminator the Manager cares
+about — it picks the prompt template, the timeout class, and the
+post-completion handler on the server side.
+
+### Structured results
+
+A sub-session's useful output is rarely its transcript. A reviewer
+produces a verdict, a triage pass produces a list of findings, a
+research session produces a set of claims with sources. Without a
+declared shape the Manager has to parse that back out of free text —
+and a Manager that parses free text is a Manager that eventually
+mis-parses it, silently, in the direction that lets the loop proceed.
+
+Two capabilities close that. They are deliberately the _same_
+mechanism seen from the two ends of a session.
+
+#### `submitResult`
+
+```
+POST /api/v1/sessions/{id}/result
+Body: any JSON
+→ 200 { accepted: true }
+→ 422 { accepted: false, errors: [{ path, message }], attemptsRemaining: number }
+```
+
+The **callee's** end. A session declares what it produced. If the
+session was spawned with an `outputSchema`, the server validates the
+body against it **synchronously** and a failure comes back to the
+still-running session as a `422` carrying the concrete validation
+errors. The agent gets to fix its own output in the context that
+produced it, which is both cheaper and more likely to work than
+spawning a repair session that has to reconstruct why the shape was
+wrong in the first place.
+
+Retries are bounded by `outputRepairAttempts` (default 2). When they
+are exhausted the session terminates with status `failed` and reason
+`output_schema_unsatisfied` — **not** `succeeded` with a missing
+result. This distinction is load-bearing: see
+[Failure semantics](#failure-semantics).
+
+`submitResult` is **not** role-gated. It writes only the calling
+session's own record, so a prompt-injected implementer can lie about
+its own result — which it could already do in prose — but cannot
+touch another session's.
+
+#### Reading a result
+
+`SessionInfo` gains a `result` field: the validated value, or `null`
+if the session has not submitted one or did not succeed. The Manager
+reads it through `readTaskSessions` or the value returned by
+`awaitSession`. There is no separate endpoint.
+
+#### `ask` with a schema
+
+The same idea one level down, where it is cheapest to enforce:
+
+```typescript
+const triage = await sdk.ask('Classify this failure.', {
+  service: 'claude',
+  schema: {
+    type: 'object',
+    required: ['category', 'confidence'],
+    properties: {
+      category: { enum: ['flake', 'regression', 'infra'] },
+      confidence: { type: 'number', minimum: 0, maximum: 1 },
+    },
+  },
+});
+triage.results[0].value.category; // typed, validated
+```
+
+When `schema` is present the server states the shape to the provider,
+**validates the answer server-side**, and on a mismatch re-asks once
+with the validator's own errors quoted back, within a bounded budget.
+A provider that still cannot comply comes back as a result carrying
+`error`, consistent with the existing fan-out contract: three of four
+providers answering in-shape is still a success, and the caller can
+see which one could not.
+
+> **Why not a native structured-output mode** — a forced tool call, a
+> `response_format` constraint, a grammar? Because that presupposes the
+> server holds a provider **API client** where such a thing is a request
+> field, and `ask` deliberately holds none. It fans out through browser
+> chat sessions and agent CLIs, which is what lets an ask spend a
+> browser subscription instead of a metered key, and is the same
+> property that keeps every credential invisible to loop code
+> ([Asking a model](#asking-a-model)). Asking a chat window for a
+> grammar is asking the seam for something it structurally cannot have.
+>
+> What this costs is a higher failure rate, not a weaker contract: the
+> caller still either gets a value that validated against its schema or
+> an `error` saying which provider could not produce one. Nothing
+> unvalidated is ever returned. Should `ask` one day grow a direct-API
+> transport, that transport should use the native mechanism — the
+> validation stays either way, because a provider's own conformance
+> guarantee is not a reason to skip checking.
+
+The schema **never** widens what `ask` can reach. It constrains the
+answer's shape and nothing else — no provider selection, no
+credential, no endpoint. It is a parsing contract, not a capability.
+
+#### `pauseSession` / `resumeSession` / `stopSession` / `cancelSession`
+
+Thin wrappers over the existing per-session lifecycle endpoints. Same
+shape as the REST endpoints. Listed here so the SDK is complete; no
+parameter reduction needed because the per-session calls don't take
+infrastructure knobs.
+
+#### `branchSession`
+
+```
+POST /api/v1/sessions/{id}/branch
+Body:
+  {
+    "moment_id": string,    // a moment id from the session timeline
+    "prompt":    string,
+    "role":      string?    // defaults to the source session's role
+  }
+```
+
+Creates a new branch from a specific moment in an existing session.
+Snapshot, fleet, sandbox etc. are inherited from the source session.
+Backs the WebUI's click-to-branch and edit-to-branch features but
+also lets the Manager fork its own execution (e.g. "try two
+implementation strategies in parallel from the same review point").
+
+#### `subscribeEvents`
+
+The Manager subscribes to the SSE stream for any of its sub-sessions
+to drive iteration. Same endpoint as the full API
+(`GET /api/v1/sessions/{id}/events`); the SDK provides an iterator
+abstraction in the language wrappers.
+
+#### `readSession`
+
+Reads the durable session resource after an event stream closes. A final
+turn notification is not sufficient evidence that the session's recorder and
+lifecycle status have been persisted; this call returns the authoritative
+`status` from `GET /api/v1/sessions/{id}`. The session must belong to the task
+scoped by the SDK token. The task binding is established before a spawned
+sub-session becomes executable and is immutable through ordinary lifecycle
+updates; status, recorder, or executor updates must not detach the session from
+that task. The server may use its own pre-persistence admission record to
+preserve the binding during cache-before-database creation, but client-provided
+lineage is never authorization evidence. A token for another task remains
+forbidden even when sessions share a workspace or parent relationship.
+
+### Task state
+
+#### `readTask` / `readTaskSessions` / `readMilestones`
+
+Three read-only convenience calls over the existing endpoints. They
+give the Manager its situational awareness on every wake-up.
+
+#### `readLoopState` / `writeLoopState`
+
+Loop state is the Manager's own scratchpad — the iteration counter,
+the chosen execution strategy, the last reviewer set, anything else
+the Manager wants to remember across its (stateless) sessions. It is
+persisted to `.ah/loop-state/loop-state.json` in the workspace.
+
+```
+GET /api/v1/tasks/{taskId}/loop-state
+→ 200 { stateJson: any, etag: string }
+
+PUT /api/v1/tasks/{taskId}/loop-state
+Headers: If-Match: "<etag>"
+Body: any JSON
+→ 200 { etag: string }
+```
+
+Optimistic concurrency via `If-Match` keeps two concurrently-firing
+Manager invocations from clobbering each other.
+
+#### `appendMilestoneEntry`
+
+```
+POST /api/v1/tasks/{taskId}/milestones/append
+Body:
+  {
+    "type": "deliverable_marked_done" | "milestone_started" | "milestone_completed"
+          | "manager_note" | "supervisor_decision",
+    "milestoneId": string,
+    "payload":     object
+  }
+```
+
+A typed append-only operation on the `.milestones.org` file (parsed
+and re-emitted by the server, preserving formatting). Cheaper and
+safer than fetching the whole file, mutating it in the Manager's
+context window, and writing it back.
+
+**Privileged entry types are role-gated.** Entries of type
+`supervisor_decision`, `milestone_completed`, `milestone_started`, and
+`manager_note` are authoritative loop-driver signals and may be appended
+**only** by a `manager`/`supervisor` role (enforced at both the supervisor
+and API layers — see [Authentication and scope](#authentication-and-scope));
+implementation/reviewer sub-sessions may append only
+`deliverable_marked_done` and localized notes. This prevents a
+prompt-injected implementer from forging a human/supervisor approval.
+
+### Context files
+
+The Manager has full access to the [Context Files API](REST-Service/API.md#task-context-files).
+This is where the user-instruction inbox lives, and where loop drivers
+write their curated backlog, dispatcher prompt template, learned
+context cache, and process observations. Spelled out here for
+completeness; the calls are identical to the full REST API because the
+context-files surface is already auth-scoped and free of
+infrastructure knobs:
+
+- `contextFiles.list(taskId)`
+- `contextFiles.get(taskId, name)`
+- `contextFiles.put(taskId, name, content, etag?)`
+- `contextFiles.append(taskId, name, text)`
+- `contextFiles.delete(taskId, name)`
+
+### Feedback
+
+The Manager uses the [Agent Feedback Subsystem](Agent-Feedback.md) to
+solicit human input. The SDK exposes:
+
+- `feedback.ask(request)` — blocking; returns the user's response.
+- `feedback.queue(request)` — non-blocking; returns a request id the
+  Manager can check later.
+- `feedback.get(feedbackId)` — read current state.
+- `feedback.withdraw(feedbackId)` — cancel a still-pending request.
+
+The request body is unchanged from the REST contract (`type`,
+`question`, `attachments`, `options`, `contentDir`, `timeout`); the
+SDK wrappers handle content uploads automatically when `contentDir`
+points at a local directory the agent has prepared.
+
+### Agent Memory
+
+Per [Manager-Agent.md §Session Lifecycle](Manager-Agent.md#session-lifecycle),
+the Manager loads memory files in its CONTEXT RECONSTRUCTION phase and
+appends new entries in its PERSIST phase. The SDK gives it:
+
+- `memory.search(query, limit?)` — semantic-index-backed search across
+  the workspace's `.ah/memory/` tree. Returns ranked matches with
+  filename, snippet, score.
+- `memory.read(filename)` — full file contents.
+- `memory.write(filename, content)` — atomic write. Filenames must
+  match `^[a-z0-9][a-z0-9\-]{0,62}\.md$`.
+- `memory.append(filename, entry)` — append a new section to an
+  existing memory file.
+
+The server enforces a per-file size cap (1 MiB) and a per-workspace
+cap (50 MiB) — Manager Agents that try to use memory as a paste-bin
+trip a `413` and have to summarize.
+
+### Semantic search
+
+Already exposed on the full API at `POST /api/v1/semantic-search`.
+M19 does not expose it through the TaskOrchestrationSDK because the
+full endpoint accepts a caller-provided workspace path. The manager
+SDK's implemented search surface is `memory.search`, which inherits
+the task workspace and cannot be pointed at another task.
+
+### Communication channels
+
+```
+POST /api/v1/manager/notifications
+Body:
+  {
+    "category": "status" | "completion" | "blocker" | "info",
+    "urgency":  "low" | "medium" | "high",
+    "title":    string,
+    "body":     string,
+    "links":    Array<{ label: string, href: string }>?
+  }
+```
+
+Sends a notification through the user's currently-active communication
+channel (Slack, Telegram, voice, …) per their notification preferences
+(see [Communication-Channels.md](Communication-Channels.md)). The
+Manager does not pick a channel — the server does, based on user
+presence at send time.
+
+### Asking a model
+
+```
+POST /api/v1/ask
+Body:
+  {
+    "prompt":      string,
+    "service":     string?,   // one chat service
+    "all":         boolean?,  // every online service with a profile
+    "withAgents":  boolean?,
+    "onlyAgents":  boolean?,
+    "include":     string[]?,
+    "exclude":     string[]?,
+    "allowLogin":  boolean?,
+    "model":       string?,
+    "browserProfile": string?,
+    "timeoutSeconds": number?,
+    "stream":      boolean?,
+    "modality":    "instant" | "deep-think" | "deep-research"?,
+    "incognito":   boolean?,
+    "schema":      JSONSchema?   // see Structured results
+  }
+Returns:
+  { "results": AskProviderResult[], "asksSpent": number, "askLimit": number }
+```
+
+Fans out to the selected providers and returns one record per provider,
+in the shape `ah ask --json` prints. A provider that failed comes back
+as a result carrying `error`; a fan-out where three of four answered is
+a success, so callers can report _which_ provider went down rather than
+just "no answer". A non-2xx means the ask could not be attempted at all.
+
+This is the primitive the [spec](Spec-Writing.md), plan and research
+loops in `ah-lib/` are built on, and the reason they can be overridden
+safely: the caller names providers and a modality, and **nothing else**.
+Provider discovery, browser profiles, login acquisition and the LLM
+endpoint a local agent CLI is pinned at are resolved server-side, so no
+provider credential is ever visible to loop code. The server maps its
+configured `execution.default_llm_provider_url` onto each agent's own
+base-URL environment variable, exactly as it does for a spawned session.
+
+**Not task-scoped**, unlike most of this SDK. An ask belongs to no
+task's workspace, reads no task state and writes none, so it sits at the
+top level beside `GET /sdk` and `POST /manager/notifications` rather
+than under `/tasks/{tid}`. There is consequently no path id to check the
+token against: the endpoint authorizes on the token's validity alone —
+signature, `sdk` scope, tenant, and a non-terminal task. That is stated
+explicitly because `ask` is the one capability that spends real money on
+the caller's behalf.
+
+**Not role-gated**, also unlike `spawnSession` / `channels.notify` /
+`writeLoopState`. Those are gated because a prompt-injected implementer
+could fan out work or spoof the user's channel; `ask` can do neither,
+and reviewers, triage passes and consolidation sub-agents all
+legitimately need it — gating it would only push loop authors into
+laundering asks through a manager session. The spend exposure a role
+gate would have covered is bounded per task instead: every ask is
+counted against its task, `429` once the ceiling is reached, and
+`asksSpent` / `askLimit` come back on every response so a long campaign
+sees the ceiling approaching rather than hitting it mid-round. One
+task's runaway loop never silences another's.
+
+This is the _outbound_ counterpart to a feedback request. Use a
+notification when no response is needed; use feedback when one is.
+
+### Spend budget
+
+`askLimit` / `asksSpent` above are the first instance of a more general
+need. A long-horizon campaign spends on two things — asks and
+sub-session tokens — and a Manager that cannot see the ceiling has
+exactly two behaviors available to it: stop far too early, or run
+into a `429` in the middle of a review round and lose the round.
+
+```
+GET /api/v1/tasks/{taskId}/budget
+→ 200 {
+    "unit":       "usd" | "tokens",
+    "total":      number | null,     // null = uncapped
+    "spent":      number,
+    "remaining":  number | null,     // null = uncapped (see below)
+    "reserved":   number,            // admitted-but-unfinished work
+    "breakdown":  { "asks": number, "sessions": number }
+  }
+```
+
+`remaining` is `null` when `total` is — the uncapped case is spelled the
+same way in both fields, so a client tests one encoding rather than two.
+(JSON has no `Infinity` literal; a serializer handed `+∞` emits `null`
+anyway, so writing it as `null` is describing what actually goes on the
+wire rather than choosing a different representation.)
+
+A refusal carries `reserved` and `available` (`remaining - reserved`)
+beside the `{ remaining, required }` the rule above names: a Manager
+told only "you have 60k remaining" cannot work out why 40k of work was
+refused. It also carries `"error": "budget_exhausted"`, which is the
+only safe way to tell a spend refusal from the ask-COUNT ceiling — both
+are `429`, and they call for different responses ("ask the user to raise
+the ceiling" versus "this loop is looping").
+
+Exposed as `sdk.budget()`. Two rules make it useful rather than
+decorative:
+
+**The ceiling is set at task creation and the Manager cannot raise
+it.** This follows directly from
+[What the SDK is — and is not](#what-the-sdk-is--and-is-not): spend is
+an infrastructure decision, like the fleet or the model. A Manager
+that wants more asks the user for it through `feedback.ask`, and the
+user issues the increase. There is no SDK call that writes the budget.
+
+It is declared as a typed field on the create-task body, not as a label:
+
+```
+POST /api/v1/tasks
+{ ..., "budget": { "total": 250000, "unit": "tokens" } }
+```
+
+`unit` defaults to `tokens` and `total` is required — the ceiling is the
+number, not the unit. Both the object and the daemon's own `agentHarbor.*`
+label namespace refuse a key they do not recognise, and so does a
+top-level field name that was aiming at `budget` and missed. That
+strictness is the point rather than pedantry: a label map has no schema,
+so a caller who misspelled the key used to receive a `201` and an
+**uncapped** task, and nothing downstream could tell — from admission's
+point of view an uncapped task is simply a task with no ceiling. A
+ceiling that cannot be read refuses the task; it never silently removes
+it.
+
+"There is no such call" is not enforcement on its own — an absent route
+is a thing a later author adds without noticing what it means — so the
+rule is stated three times where work is created: the SDK allowlist
+admits `GET /budget` and refuses every write verb; `spawnSession`
+refuses a sub-session that carries a budget label; and `budget` sits
+beside `agent`, `model` and `executor` in the graph's forbidden node
+fields. The second matters as much as the first, because the daemon
+stamps the validated ceiling onto the task's own session labels — that
+is how it survives a restart without a second store, and it is why a
+spawn label that escaped refusal would genuinely raise the budget
+rather than merely being ignored.
+
+**Admission is checked before work starts, not after.** `spawnSession`
+and `ask` both consult `remaining - reserved` and return `429` with
+`{ remaining, required }` when the work would not fit. A session that
+is admitted is admitted for its whole reservation, so the failure mode
+is "the next thing did not start" rather than "the thing that was
+running got killed halfway" — a half-finished implementation session
+is worse than no session, because someone has to work out which half.
+
+`reserved` exists because sub-session spend is only known when the
+session ends. The scheduler reserves a per-role estimate on admission
+and settles the difference on completion.
+
+Admission is serialized per task, so two concurrent `spawnSession` calls
+against a ceiling with room for one admit exactly one and the other takes
+the `429`. The lock is in-process: two daemons serving the same task can
+each admit against the same snapshot, over-admitting by at most one
+reservation per racing process. Nothing in flight is ever killed to make
+room in either case.
+
+### Context budget hints
+
+Two helpers that have no REST analogue — they live entirely in the
+language wrappers but are documented here because the Manager treats
+them as part of its tool surface:
+
+- `sdk.contextBudget()` — returns
+  `{ totalTokens, usedTokens, remainingTokens }` for the current
+  Manager session. Used by the Manager to decide whether it has room
+  to read another memory file or whether it should compact.
+- `sdk.requestCompaction(reason)` — flags the current session for
+  compaction at the next natural break. The loop driver picks it up,
+  spawns a continuation session with a `compactionPrompt`, and
+  terminates the current one.
+
+## Authentication and scope
+
+When the server launches a Manager Agent it issues a **task-scoped
+credential** that:
+
+- Carries the `taskId` as a claim.
+- **Carries the owning `org_id` (tenant) as a claim** (see the multi-tenant note
+  below) — the API middleware `SET LOCAL ah.org_id` to this claim before any query.
+- Is accepted only on the SDK endpoints listed above.
+- Expires when the task reaches a terminal status.
+- Cannot be used to read other tasks or to call any endpoint outside
+  the SDK list (sandbox/fleet/runtime endpoints, admin endpoints,
+  onboarding endpoints, user preferences, billing).
+
+The credential is exposed to the agent process **without placing a usable
+bearer token in the agent's own readable environment** — a plaintext
+`AH_SDK_TOKEN` env var would be **ambient authority** an LLM-driven agent
+could be prompt-injected into reading (`env`) and exfiltrating, and because
+a plain bearer has **no sender constraint** a thief could replay it from the
+public internet to spawn sub-sessions, spoof `channels.notify`, or drive
+`feedback.ask`. Instead, for any agent that is prompt-injectable (all
+third-party-BYOS sessions, and by default all sessions), the SDK is reached
+through **one of**:
+
+- **A local domain socket brokered by a non-LLM supervisor** (the
+  `ah` enrollment/executor daemon): the agent connects to a UNIX socket
+  (`AH_SDK_SOCK`); the daemon authenticates the peer via OS **`SO_PEERCRED`**
+  (uid/pid), attaches the task/tenant identity server-side, and proxies to
+  the platform. No token lives in agent-readable memory or env; stealing the
+  socket path grants nothing off-host.
+- **Or a sender-constrained (DPoP/mTLS) SDK token whose private key is held
+  by that out-of-process supervisor**, which signs each SDK request on the
+  agent's behalf. The agent never holds a replayable bearer.
+
+Language wrappers pick up `AH_SDK_SOCK` (or the supervisor endpoint)
+automatically. A raw bearer in `AH_SDK_TOKEN` is permitted **only** for a
+fully-trusted, non-third-party local context and is never used for a
+third-party-reachable agent.
+
+A Manager Agent cannot mint additional tokens. M19 mints only the
+manager's task-scoped token. **But the sub-sessions it spawns inherit
+the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
+capability check, a **prompt-injected implementer/reviewer session could
+call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
+the whole task (spawn fan-out, spoof user notifications, corrupt the
+loop-driver state) even though only the Manager is meant to orchestrate.
+Deferring narrower per-sub-session tokens to "future work" is therefore
+**not acceptable**: the privilege split is enforced **now**, at the
+supervisor/API layer, independent of token minting.
+
+**Role-gated capabilities (enforced now, not future work).** Every SDK
+call carries the caller session's **role** (attached server-side by the
+supervisor from the session identity — `SO_PEERCRED`-authenticated peer
+or the DPoP/mTLS-signed request — **never** a client-supplied value). The
+supervisor **and** the API authorization middleware **reject** the
+following orchestration capabilities unless the caller's role ∈
+`{manager, supervisor}`:
+
+- `spawnSession` — only a manager/supervisor may spawn sub-sessions;
+- `putGraph` — a graph is a spawn fan-out with a scheduler attached, so
+  it is gated exactly as `spawnSession` is (`readGraph` remains
+  available to sub-sessions, which need to see the plan they are in);
+- `channels.notify` — only a manager/supervisor may emit user
+  notifications (an implementer must not spoof the user's channel);
+- `writeLoopState` — only a manager/supervisor may mutate loop-driver
+  state (`readLoopState` remains available to sub-sessions);
+- `appendMilestoneEntry` **for privileged entry types** — only a
+  manager/supervisor may append entries of type `supervisor_decision`,
+  `milestone_completed`, `milestone_started`, or `manager_note`. These
+  entry types are consumed by the loop driver as authoritative signals
+  (e.g. a human/supervisor approval, a completed milestone), so a
+  prompt-injected implementer/reviewer session that inherited
+  `AH_SDK_SOCK` could otherwise append
+  `type: "supervisor_decision", userApproved: true` and **forge a
+  human/supervisor approval**, driving the loop to merge malicious code
+  or mark the task done, bypassing the human-in-the-loop and the
+  supervisor agent entirely. Implementation/reviewer sub-sessions may
+  append **only** `deliverable_marked_done` and localized notes; any
+  attempt to append a privileged type gets `role_forbidden` at both the
+  supervisor and the API layer.
+
+**`ask` is deliberately NOT on that list.** The gate above exists to stop
+a prompt-injected session from acting with the Manager's authority —
+spawning work, spoofing the user's channel, forging loop state or a
+supervisor approval. An ask does none of those: it returns text to its
+caller and mutates nothing. Reviewers, triage passes and consolidation
+sub-agents all legitimately need it, and gating it would only push loop
+authors into laundering asks through a manager session, which is
+strictly worse. What `ask` _can_ do is spend money, so that exposure is
+bounded directly, per task, by the ask ceiling described above rather
+than by role. Adding `ask` to this list later would be a regression, not
+a hardening.
+
+An implementer/reviewer/coordinator/research session calling any of the
+gated capabilities gets a terminal `role_forbidden` error at **both** layers (the supervisor
+drops it before it reaches the API, and the API re-checks so a direct
+call cannot bypass the supervisor). The check is **role-based and
+in-force in M19**, regardless of whether per-sub-session tokens exist yet;
+narrower per-sub-session **tokens** remain a later refinement, but the
+**capability gate does not wait for them**. Conformance: a prompt-injected
+`implementation` session that inherited `AH_SDK_SOCK` and calls
+`spawnSession` / `channels.notify` / `writeLoopState` — or
+`appendMilestoneEntry` with a privileged type
+(`supervisor_decision` / `milestone_completed` / `milestone_started` /
+`manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
+and again at the API; the same implementer appending
+`deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
+
+**What the gate is today: defense in depth, not a live boundary.** The
+rule above is implemented and asserted at both layers, and it is
+currently unreachable in production, because **no production path mints
+a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
+`manager`; `mint_token_for_role` — the function that would mint anything
+else — has test call sites only. So every 403 the gate returns is
+asserted against a token no real caller can hold.
+
+This is stated here rather than left to be rediscovered, because the two
+readings of "the gate is enforced" differ sharply in what they promise. A
+reader planning around it should take exactly this: **the gate will hold
+the moment sub-sessions are issued role-scoped credentials, and it holds
+nothing before that** — until then a prompt-injected sub-session that
+inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
+passes it. The gate is real code with real tests and it is the right
+shape; what it is not, yet, is the thing standing between an injected
+implementer and `spawnSession`.
+
+The order is deliberate and should not be inverted. Building the gate
+first means role-scoped minting can be turned on as a configuration
+change rather than as a security redesign, and it means the allowlist is
+already pinned by tests (five non-privileged roles get 403 and
+`supervisor` gets 200) so it cannot later be narrowed to `manager` alone
+without a test going red. Minting first, with no gate, would have been
+the unsafe order.
+
+Multi-tenant isolation is mandatory:
+`AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
+time, and the API authorization middleware MUST `SET LOCAL ah.org_id`
+to **that** claim before executing any TaskOrchestrationSDK query. The
+"default tenant context" fallback MUST NOT be used for SDK tokens: for a
+task in a non-default organization it evaluates PostgreSQL RLS under the
+wrong tenant, which either 404s reads (RLS hides the real org's rows) or
+— worse — **writes the task's sub-sessions, milestones, and loop state
+into an unrelated tenant's partition**, silently leaking and corrupting
+cross-tenant data. RLS mandated by `Platform-Threat-Model.md` only holds
+if the SDK token's tenant claim is the one bound into the transaction.
+
+Tenant isolation is **not** task isolation: org-scoped RLS still exposes
+**every task in the org**, so an `AhSdkToken` alone must not be able to
+read or mutate a _different_ task's session/milestones/memory/loop-state.
+The SDK endpoints operate on path ids (`/sessions/{id}/branch`,
+`/tasks/{tid}/loop-state`, `memory.*`), so a prompt-injected Manager Agent
+could otherwise perform an **IDOR** against a sibling task in the same
+tenant. Therefore every SDK handler MUST **explicitly authorize the target
+against the token's `taskId` claim** — verifying `path.tid == token.taskId`
+(and, for session ids, that `session.task_id == token.taskId`) before
+processing — **and** the middleware MUST additionally `SET LOCAL
+ah.task_id` to the token's claim, with the SDK-accessible tables' RLS
+policies keyed on `ah.task_id` so the database itself drops any
+cross-task row. Task-scoping is enforced at both the handler and the RLS
+layer, not left to org-level RLS.
+
+## Loop driver patterns the SDK supports
+
+Every long-horizon strategy from [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
+composes from the SDK primitives above:
+
+- **ONE-OFF.** `spawnSession(role: "implementation", prompt)`. Wait.
+  Done.
+- **PLANNING.** Read the milestone file, then, for each milestone:
+  `spawnSession(role: "implementation", …)` → `spawnSession(role:
+"coordinator", …)` → `spawnSession(role: "reviewer", …)` × N in
+  parallel → `spawnSession(role: "supervisor", parentSessionIds: [all
+reviewers])`. The supervisor decides CONTINUE / NEW_REVIEW_ROUND /
+  COMPLETE and the loop continues.
+- **RESEARCH-then-PLANNING.** `spawnSession(role: "research", …)`
+  first; thread its summary into the implementation prompt.
+- **CUSTOM LOOP / Curated Backlog.** Mostly context-file driven; the
+  Manager picks an item from `.ah/backlog.md`, spawns one impl session
+  per iteration, appends a `1.X` entry to the backlog when done, and
+  decides continue/stop. `appendMilestoneEntry` and `contextFiles.append`
+  are the workhorse calls.
+- **SPEC_WRITING.** Heavier use of `memory.write` (decisions, design
+  notes) and `feedback.ask` (user reviews the spec drafts) than the
+  other strategies.
+
+None of these need an endpoint not listed above.
+
+## Task graphs
+
+Every pattern in the list above has the same skeleton: some units of
+work, some ordering constraints between them, and a rule for what to
+do when one of them fails. Written out by hand in a loop driver, that
+skeleton is `await` statements and `Promise.all` — and it lives in the
+loop driver's process, which means a driver restart loses it.
+
+That is the wrong place for it, for a reason specific to this system:
+**the Manager is stateless across invocations by design.** It
+reconstructs its situation on every wake-up from `readLoopState` and
+`readTaskSessions` ([Manager-Agent.md §Session
+Lifecycle](Manager-Agent.md#session-lifecycle)). A plan expressed as
+JavaScript control flow cannot survive that; a plan expressed as data
+can.
+
+So the SDK takes the graph as a **document the server schedules**,
+rather than as a call pattern the client drives.
+
+```
+PUT  /api/v1/tasks/{taskId}/graph
+Headers: If-Match: "<etag>"          // same optimistic concurrency as loop-state
+Body: TaskGraph
+→ 200 { etag, nodes: NodeState[] }
+→ 400 { error: "graph_cycle", cycle: [nodeId, ...] }
+
+GET  /api/v1/tasks/{taskId}/graph
+→ 200 { graph: TaskGraph, etag, nodes: NodeState[] }
+```
+
+A `TaskGraph` is a set of nodes and their dependencies:
+
+```jsonc
+{
+  "nodes": [
+    {
+      "id": "impl-M2",
+      "role": "implementation",
+      "prompt": "Complete milestone M2: OAuth2 refresh-token rotation.",
+      "dependsOn": [],
+      "outputSchema": { "$ref": "#/schemas/ImplReport" },
+      "onFailure": "retry",
+      "maxAttempts": 2,
+      "onExhausted": "fail",
+    },
+    {
+      "id": "review-correctness",
+      "role": "reviewer",
+      "prompt": "Review {{ inputs.impl.summary }} for correctness.",
+      "dependsOn": ["impl-M2"],
+      "outputSchema": { "$ref": "#/schemas/Findings" },
+      "onFailure": "skip",
+    },
+    {
+      "id": "review-security",
+      "role": "reviewer",
+      "prompt": "Review {{ inputs.impl.summary }} for security.",
+      "dependsOn": ["impl-M2"],
+      "outputSchema": { "$ref": "#/schemas/Findings" },
+      "onFailure": "skip",
+    },
+    {
+      "id": "supervise",
+      "role": "supervisor",
+      "prompt": "Decide CONTINUE / NEW_REVIEW_ROUND / COMPLETE.",
+      "dependsOn": ["review-correctness", "review-security"],
+      "outputSchema": { "$ref": "#/schemas/Verdict" },
+    },
+  ],
+  "schemas": { "ImplReport": {}, "Findings": {}, "Verdict": {} },
+}
+```
+
+`dependsOn` is both the ordering constraint **and** the data binding: a
+node's prompt template sees `inputs.<depId>` bound to that dependency's
+validated `result`. This is why [Structured results](#structured-results)
+comes first — without a declared shape, an edge can only carry prose,
+and the graph degenerates into "run these in an order" with the
+Manager still doing the parsing.
+
+The graph is **acyclic**, validated on submission; a cycle is a `400`
+naming the cycle rather than a scheduler that spins. Iteration — which
+is genuinely cyclic — is expressed by the Manager submitting a _new_
+graph for the next round, which is also what makes each round's plan
+individually inspectable.
+
+### Requirements, not resources
+
+A node may declare **what it needs**. It may not name **what to use**.
+
+That distinction is the whole rule, and it is not the same as "the
+Manager cannot influence placement" — which would be wrong, because
+some work genuinely cannot run anywhere. A Windows installer must be
+built on Windows; a Metal shader test needs `gpu.metal`; a
+desktop-automation check needs a session with a display. A Manager
+that cannot express those requirements does not thereby become safe;
+it becomes a Manager that dispatches the Windows build to a Linux
+executor and reports the failure as a code defect.
+
+So a node carries `requires`, in the vocabulary the executor fleet
+already advertises
+([Executor-Enrollment.md §Capability advertisement](Executor-Enrollment.md)):
+
+```jsonc
+{
+  "id": "build-installer",
+  "role": "implementation",
+  "prompt": "Build and sign the MSI.",
+  "requires": [
+    { "feature": "os.windows" },
+    { "feature": "desktop.automation", "attributes": { "os": "windows" } },
+  ],
+  "tier": "heavy",
+}
+```
+
+`requires` entries are `RequiredFeature` values — the same shape
+`SessionSpec.required_features` already takes, with `version_req` and
+`attribute_constraints`. The short spelling above (`feature` plus an
+optional `attributes` map) normalizes into that one type; there is no
+second requirement type, because a second type acquires a second
+matcher, and a second matcher that disagreed with the first about
+`version_req` or `attribute_constraints` would disagree in the
+direction that PLACES work rather than refusing it.
+
+The server runs the existing placement match
+against the fleet **the user provisioned for this task**. A node whose
+requirements no fleet member satisfies fails placement with
+`NoMatchingExecutor { unmet }` and the Manager is told which feature
+was missing — which is a far better outcome than silently landing on
+the wrong host, and is exactly why the requirement has to be
+expressible. The Manager reads it as data, on the node's own state:
+
+```jsonc
+{
+  "id": "build-installer",
+  "status": "failed",
+  "reason": "no executor in this task's fleet satisfies its requirements: os.windows (...)",
+  "unmet": [{ "name": "os.windows", "reason": "no advertised feature with this name" }],
+}
+```
+
+`unmet` names the FEATURE and never the executor. Knowing that no host
+advertises `os.windows` is actionable; knowing which hosts were
+considered is the fleet enumeration the SDK does not grant.
+
+#### Where the user declares the envelope
+
+The outer bound is set at task creation, beside `fleet` rather than
+inside it:
+
+```jsonc
+POST /api/v1/tasks
+{
+  "prompt": "...",
+  "agents": [
+    { "type": "claude-code", "settings": { "model": "haiku" }, "tier": "cheap" },
+    { "type": "codex", "settings": { "model": "gpt-5" }, "tier": "heavy" },
+  ],
+  "requires": [{ "feature": "os.linux" }],
+}
+```
+
+Until this field existed the only placement vocabulary a USER had was
+`fleet`: `shape` says "give me a macOS host" and `requiredHosts` says
+"give me host X". Neither can say "this task needs a CUDA executor" —
+`SessionSpec.required_features` existed only internally, populated by
+the provisioning host. It sits **alongside** `fleet` rather than inside
+it because setting `fleet` selects multi-host fleet execution and runs
+host assignment: a task that merely needs a GPU must not become a fleet
+task because it said so.
+
+A node's `requires` is matched **together with** the task's, as a
+conjunction. That is what makes the envelope hold by construction: adding
+a requirement can only narrow a candidate set, never widen one.
+
+`agents[]` carries the tier mapping. A task that declares no tiers
+resolves every tier to its own agent, so nothing written before this
+existed changes behaviour; a task that declares some **refuses** a tier
+it does not declare rather than falling back to its most capable agent,
+which would be a privilege escalation with a friendly name. Nothing the
+SDK returns says which agent or model a tier resolved to — `requires`
+and `tier` are write-only inputs to placement.
+
+`tier` is the same idea for agent and model selection. The task's
+`agents[]` maps tiers to concrete agents and models; the Manager names
+a tier and the server resolves it. A `large` milestone can be given
+the heavy tier and a doc fix the cheap one — the decision the Manager
+is actually well-placed to make — without the Manager ever learning
+which model backs either, or being able to invent a third.
+
+**The envelope is preserved by construction, not by prohibition.**
+Requirements select _among_ what the user provisioned; they cannot add
+to it. A Manager asking for `gpu.cuda` on a task whose fleet has no
+CUDA executor gets a placement failure, not a GPU. A Manager asking
+for tier `heavy` on a task that declared only one agent gets that
+agent. The property that matters — a prompt-injected sub-session
+cannot escalate to hardware or a model the user did not authorize and
+pay for — holds because the set of reachable resources is fixed at
+task creation, which is a different and much weaker claim than "the
+Manager cannot express a requirement".
+
+The remaining fields — `sandbox`, `runtime`, `output`, `llmProvider`,
+`delivery` — are still filled from the parent task and not
+node-selectable. Those are policy rather than capability: a node that
+"needs" a weaker sandbox is describing a permission it wants, not a
+property of the work.
+
+### Failure semantics
+
+Each node declares what its own failure means. This is the part that
+has to be got right, because the permissive option is also the one a
+stuck loop will reach for.
+
+| `onFailure` | Effect                                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `fail`      | **Default.** The graph halts. Running nodes are left to finish; nothing new is admitted. The Manager is woken with the failing node. |
+| `retry`     | Re-run up to `maxAttempts`, then apply `onExhausted` (default `fail`).                                                               |
+| `skip`      | Mark the node `skipped` and continue. Every node transitively depending on it is also `skipped`.                                     |
+
+A `skipped` node's `result` is **absent**, not empty or `null`-shaped.
+A dependent that could tolerate the absence would have had to say so;
+since it cannot, propagating the skip is the only safe reading.
+
+Nodes reach terminal status `succeeded`, `failed`, `skipped`, or
+`deferred` (admitted-but-unfunded, see [Spend budget](#spend-budget)).
+
+#### Two things that are true of task graphs elsewhere and false here
+
+This graph looks enough like Airflow's, Temporal's, or a CI job graph
+that a reader — human or Manager — will import their assumptions. Two
+of those assumptions do not hold, and both fail silently.
+
+**A node is not a pure function of its inputs.** Nodes are agent
+sessions that mutate a shared workspace. Two nodes with no edge between
+them are therefore not necessarily safe to run concurrently, even
+though the graph says nothing forbids it: they may edit the same files.
+Independence in the graph means _no data dependency_, not _no
+interference_. Nodes that must not overlap need an edge even when
+neither reads the other's `result` — the edge is the only ordering
+primitive there is. (Where the runtime gives each session its own
+snapshot the interference disappears, which is exactly why the
+`runtime` the task was created with changes what is safe to fan out.)
+
+**A retry is not free.** `onFailure: "retry"` re-runs a session that
+may already have pushed a commit, opened a PR, or sent a notification —
+side effects that live outside the graph and are not undone by the
+retry. `retry` is correct for a node whose only output is its `result`
+(review, triage, research) and wrong for one that acts on the world.
+The default is `fail` rather than `retry` for this reason, and a node
+that acts outward should keep the default and let the Manager decide,
+which is a decision with context the scheduler does not have.
+
+**The convergence gate counts `succeeded` nodes only.** From
+[Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md), a
+round is clean when ≥2 _distinct_ reviewers report no findings. Under a
+graph that rule needs one addition, stated here because it is a safety
+property and not an implementation detail:
+
+> A `skipped`, `failed`, or `deferred` reviewer node counts as
+> **neither a clean review nor a dirty one**. It does not contribute to
+> the ≥2-distinct-reviewers requirement, and it does not satisfy it.
+
+Without that, `onFailure: "skip"` becomes a way to manufacture
+convergence: a campaign whose reviewers keep timing out would skip its
+way to two "clean" rounds and declare the work done. With it, skipping
+reviewers can only ever _fail to advance_ the gate — the campaign
+stalls and the Manager is told why, which is the correct outcome.
+`deferred` is called out separately from `skipped` because budget
+exhaustion arrives late in a long campaign, precisely when the
+temptation to accept a thinner review is highest.
+
+### `pipeline` and `parallel`
+
+These are **client-side graph constructors**. They add no server
+surface — they emit a `TaskGraph` and hand it to `putGraph`. They exist
+because the two shapes are common enough that writing their node lists
+by hand is where the mistakes go.
+
+```typescript
+// Each item runs through every stage independently. No barrier between
+// stages: item A can be in review while item B is still implementing.
+const graph = sdk.pipeline(
+  milestones,
+  m => ({ id: `impl-${m.id}`, role: 'implementation', prompt: implPrompt(m) }),
+  (prev, m) => ({ id: `review-${m.id}`, role: 'reviewer', prompt: reviewPrompt(prev, m) }),
+);
+
+// A barrier: `decide` depends on all of them.
+const graph2 = sdk.parallel(reviewers, { then: supervisorNode });
+```
+
+`pipeline` is the default and `parallel` is the exception, and the
+reason is wall-clock rather than taste. Sub-session durations vary by
+an order of magnitude — a trivial milestone and a hard one are not the
+same job — so a barrier between stages costs the difference between
+the fastest and slowest item in the round, repeated per stage, for
+every item. A barrier earns that cost only when a stage genuinely needs
+_all_ of the previous stage at once: deduplicating findings across
+reviewers before verification, or an early exit when the total count is
+zero. "I need to flatten the results first" is not such a case, and it
+is the most common reason a barrier gets written.
+
+### What this replaces, and what it does not
+
+The `.milestones.org` `:depends_on:` property is **already a durable
+task graph** — an acyclic dependency set over units of work, persisted
+in the repository, that `ah implement` walks. The graph endpoint does
+not replace it and must not: the milestone file is the campaign's
+human-readable, reviewable, git-tracked plan of record, and turning it
+into an API-only structure would lose the property that makes it worth
+having.
+
+The relationship is one level down. A milestone is a unit of the
+campaign; a graph is the plan for executing _one_ milestone. The
+scheduler that `ah implement` hardcodes — pick a ready milestone, run
+implement, run review, decide — becomes one graph among several the
+Manager can choose or author, which is the point of
+[program mode](#program-mode-and-the-graph).
+
+### Program mode and the graph
+
+In `program` mode (see
+[ah-workflow-commands.md](ah-workflow-commands.md)) the Manager does
+not merely _use_ a graph; it **authors** the loop that produces one,
+having been given a workspace containing the SDK and the shipped loop
+implementations in `ah-lib/loops/` as worked examples.
+
+That workspace pairing is deliberate and it is not merely pedagogical.
+`ah-lib`'s loops are themselves SDK consumers — `ask.ts` calls
+`sdk.ask`, the rigid loop's phases are `spawnSession` calls — so the
+examples cannot drift from the API surface they demonstrate: they are
+the shipped, matrix-tested loops, not a documentation sample that
+compiles once and rots. A Manager reading them sees which shapes
+actually survive contact with this system's agents, roles, and
+convergence gate, which is the part no amount of API reference
+conveys.
+
+The Manager gets the **typed SDK packages** — `@agent-harbor/sdk` and
+`@agent-harbor/workflow-sdk` — not raw HTTP. A Manager asked to author
+an orchestration program while holding only a URL and a bearer token
+will spend its budget rediscovering request shapes rather than
+designing a loop.
+
+## Language wrappers
+
+Two thin wrappers ship with the platform. They are the same idea as
+the [feedback language wrappers](Agent-Feedback.md#language-wrappers-for-the-feedback-endpoints)
+— a small TypeScript surface and a small Python surface, both
+mechanically derived from the wire contract.
+
+### TypeScript
+
+```typescript
+import { sdk } from '@agent-harbor/sdk';
+
+// Spawn an implementation session and wait.
+const impl = await sdk.spawnSession({
+  role: 'implementation',
+  prompt: 'Complete milestone M2: implement OAuth2 refresh-token rotation.',
+});
+for await (const event of sdk.subscribeEvents(impl.id)) {
+  if (event.type === 'turn_complete' && event.final) break;
+}
+
+// Ask the user before merging.
+const { confirmed } = await sdk.feedback.ask({
+  type: 'confirmation',
+  question: 'Merge M2? Diff attached.',
+  attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
+});
+
+// Persist the decision.
+await sdk.appendMilestoneEntry({
+  type: 'milestone_completed',
+  milestoneId: 'M2',
+  payload: { mergedBy: 'manager', userApproved: confirmed },
+});
+
+// Record a memory entry for the next manager session.
+await sdk.memory.append(
+  'decisions.md',
+  '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n',
+);
+```
+
+The same round expressed as a graph, so it survives a Manager restart
+and the reviewers do not wait on each other:
+
+```typescript
+import { sdk } from '@agent-harbor/sdk';
+
+const Findings = {
+  type: 'object',
+  required: ['findings'],
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['file', 'summary', 'severity'],
+        properties: {
+          file: { type: 'string' },
+          summary: { type: 'string' },
+          severity: { enum: ['low', 'medium', 'high'] },
+        },
+      },
+    },
+  },
+} as const;
+
+const { remaining } = await sdk.budget();
+if (remaining < estimateFor(milestones)) {
+  await sdk.feedback.ask({
+    type: 'confirmation',
+    question: `Budget left is ${remaining}; this round needs more. Raise it?`,
+  });
+}
+
+// Each milestone implements, then reviews, on its own schedule.
+const graph = sdk.pipeline(
+  milestones,
+  m => ({
+    id: `impl-${m.id}`,
+    role: 'implementation',
+    prompt: `Complete milestone ${m.id}: ${m.title}`,
+    onFailure: 'retry',
+    maxAttempts: 2,
+  }),
+  (prev, m) => ({
+    id: `review-${m.id}`,
+    role: 'reviewer',
+    prompt: `Review ${prev.id}'s changes for correctness.`,
+    outputSchema: Findings,
+  }),
+);
+
+const { etag } = await sdk.putGraph(graph);
+
+// The Manager may now end its session. On its next wake-up it reads the
+// graph rather than reconstructing a call stack it no longer has.
+const { nodes } = await sdk.readGraph();
+const clean = nodes.filter(
+  n => n.role === 'reviewer' && n.status === 'succeeded' && n.result.findings.length === 0,
+);
+// `skipped` / `failed` / `deferred` reviewers are absent from `clean` by
+// construction — they are neither clean rounds nor dirty ones.
+```
+
+And the callee's end of the same contract, inside a reviewer session:
+
+```typescript
+await sdk.submitResult({
+  findings: [
+    { file: 'src/auth.rs', summary: 'Refresh token is not rotated on reuse.', severity: 'high' },
+  ],
+});
+```
+
+### Python
+
+```python
+from agent_harbor import sdk
+
+impl = await sdk.spawn_session(
+    role='implementation',
+    prompt='Complete milestone M2: implement OAuth2 refresh-token rotation.',
+)
+
+async for event in sdk.subscribe_events(impl['id']):
+    if event['type'] == 'turn_complete' and event.get('final'):
+        break
+
+confirmation = await sdk.feedback.ask(
+    type='confirmation',
+    question='Merge M2? Diff attached.',
+    attachments=[{'type': 'url', 'src': f"/sessions/{impl['id']}/diff"}],
+)
+
+await sdk.append_milestone_entry(
+    type='milestone_completed',
+    milestone_id='M2',
+    payload={'mergedBy': 'manager', 'userApproved': confirmation['confirmed']},
+)
+
+await sdk.memory.append('decisions.md',
+    '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
+```
+
+Both wrappers:
+
+- Auto-load `AH_SDK_TOKEN` and the SDK base URL from env vars set by
+  the server.
+- Default `timeout` parameters per strategy from the user's
+  configuration (e.g. `manager.heartbeat.feedback_timeout`).
+- Convert the `SessionInfo` / `MilestoneEntry` / `FeedbackResponse`
+  shapes into native types.
+- Raise typed exceptions for the SDK-specific error responses
+  (`SdkScopeViolation` if the Manager somehow ends up holding a token
+  on a non-SDK endpoint; `LoopStateConflict` if `writeLoopState` 412s).
+
+The M19 implementation provides the TypeScript wrapper as the
+`@agent-harbor/sdk` workspace package (`js-libs/sdk`) and the Python wrapper as
+the small `agent_harbor` package under `python-libs/agent-harbor-sdk`.
+
+## Mapping to the full REST API
+
+Every SDK call lands on exactly one full-REST endpoint. The mapping
+is intentionally transparent — debugging the Manager is the same as
+debugging any REST client.
+
+| SDK call                           | Full REST endpoint                                           | Hidden knobs filled by server                                                                               |
+| ---------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `spawnSession`                     | `POST /api/v1/tasks/{tid}/sub-sessions`                      | `sandbox`, `runtime`, `output`, `llmProvider`, `delivery`; `agents`/`fleet` RESOLVED from `tier`/`requires` |
+| `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                                                           |
+| `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                                                             |
+| `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                                                           |
+| `readSession`                      | `GET  /api/v1/sessions/{id}`                                 | —                                                                                                           |
+| `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                                                           |
+| `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                                                           |
+| `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                                                           |
+| `appendMilestoneEntry`             | `POST /api/v1/tasks/{tid}/milestones/append`                 | —                                                                                                           |
+| `readLoopState` / `writeLoopState` | `GET/PUT /api/v1/tasks/{tid}/loop-state`                     | —                                                                                                           |
+| `contextFiles.*`                   | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                                                           |
+| `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                                                           |
+| `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                                                           |
+| `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                                                                       |
+| `ask`                              | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint                                             |
+| `submitResult`                     | `POST /api/v1/sessions/{id}/result`                          | —                                                                                                           |
+| `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                            |
+| `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                                                           |
+| `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                                                           |
+
+## Capability discovery
+
+`GET /api/v1/sdk` (only callable with an SDK token) returns the SDK
+version and the list of capabilities the holder is permitted to call.
+This lets the language wrappers fail fast on calls that aren't
+supported by the deployment (e.g. a self-hosted server without
+managed channels disables `channels.notify`). **The returned list is
+also role-filtered** (per the role-gated capabilities above): for a
+caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
+`channels.notify`, and `writeLoopState` are **omitted** from
+`capabilities`, so a well-behaved wrapper never offers them — but the
+server still enforces the gate on the wire (the discovery list is a
+convenience, not the boundary).
+
+`placement.requirements` is the one entry that is not a route. `requires`
+and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server
+that predates them ignores unknown request fields rather than refusing
+them — so a Manager that sent `requires` to one would have its
+requirement silently dropped and its Windows build would land on Linux.
+Checking for this string is the only way a client can tell the
+difference.
+
+```json
+{
+  "version": "1.0",
+  "capabilities": [
+    "spawnSession",
+    "pauseSession",
+    "resumeSession",
+    "stopSession",
+    "cancelSession",
+    "branchSession",
+    "subscribeEvents",
+    "readTask",
+    "readTaskSessions",
+    "readMilestones",
+    "appendMilestoneEntry",
+    "readLoopState",
+    "writeLoopState",
+    "contextFiles",
+    "feedback",
+    "memory",
+    "channels.notify",
+    "ask",
+    "submitResult",
+    "readGraph",
+    "putGraph",
+    "budget",
+    "placement.requirements"
+  ],
+  "limits": {
+    "memoryPerFileBytes": 1048576,
+    "memoryTotalBytes": 52428800,
+    "feedbackTotalContentBytes": 524288000,
+    "graphNodes": 512,
+    "graphDepth": 32
+  }
+}
+```
+
+`putGraph` is **role-gated** to `{manager, supervisor}` for the same
+reason `spawnSession` is — a graph is a spawn fan-out with a scheduler
+attached, so gating one and not the other would leave the gate open.
+`readGraph`, `budget`, and `submitResult` are available to every
+session: a sub-session legitimately needs to see the plan it is part
+of, the ceiling it is spending against, and a way to return its own
+answer.
+
+## Out of scope (and where to find it)
+
+- **Naming a specific agent or model for a sub-session.** The _set_ is
+  set by the user at task creation. The Manager picks a `role` and a
+  `tier`; the server consults the task's `agents[]` to resolve both.
+  Choosing the heavy tier for a `large` milestone is in scope;
+  requesting `o3` by name is not.
+  See [REST-Service/API.md §Create Task / Session](REST-Service/API.md#create-task--session)
+  and [Requirements, not resources](#requirements-not-resources).
+- **Provisioning executors or changing fleet shape.** The fleet is
+  static for the duration of the task. A Manager may _require_
+  capabilities of it (`os.windows`, `gpu.cuda`) and the server places
+  accordingly or reports the unmet requirement; it may not add an
+  executor. A Manager that needs hardware the fleet lacks asks the
+  user via feedback for a new task.
+- **Reading other tasks' data.** Tokens are task-scoped. The
+  workspace-scoped Manager state visible across tasks (e.g. shared
+  memory) lives in workspace-scoped paths and is read through
+  `memory.*` which the server scopes correctly.
+- **CLI ergonomics.** The CLI surface for humans is documented in
+  [CLI.md](CLI.md). The TaskOrchestrationSDK does not need a separate CLI —
+  Manager Agents call HTTP directly via the language wrappers.
+- **Editor / IDE integration.** VS Code, Emacs, and Vim/Neovim extensions
+  are daemon REST/SSE clients, not SDK consumers. They use the full
+  AgentHarborSDK (or raw REST) — the TaskOrchestrationSDK is for the
+  Manager Agent only. See [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
+  for the editor extension PRDs and
+  [Editor-Support/Editor-Support.milestones.org](../milestones/Editor-Support/Editor-Support.milestones.org)
+  for the parallel implementation plan.
+- **Cross-machine branch sync.** The `/api/v1/agentharborfs/*` endpoint family
+  (CAS blobs, branch manifests, prefetch, import lifecycle, share URLs)
+  is _not_ exposed through the TaskOrchestrationSDK — managers don't
+  share branches across machines; users do, via the editor extensions
+  and the WebUI. See [AgentHarborFS/Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md).
+
+## Cross-references
+
+- [REST-Service/API.md](REST-Service/API.md) — the full REST API the
+  SDK is a subset of.
+- [Manager-Agent.md](Manager-Agent.md) — the Manager Agent itself,
+  its lifecycle, its prompt design, its heartbeat policy.
+- [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) —
+  the loop-driver strategies the SDK supports.
+- [Agent-Feedback.md](Agent-Feedback.md) — the feedback capability
+  in depth (the SDK exposes it as `feedback.*`).
+- [Communication-Channels.md](Communication-Channels.md) — channel
+  routing for the `channels.notify` capability.
+- [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
+  — sibling extension surface (daemon REST/SSE clients, not SDK consumers).
+- [AgentHarborFS/Cross-Machine-Branch-Sharing.md](AgentHarborFS/Cross-Machine-Branch-Sharing.md)
+  — content-addressed identifier scheme that flows into responses from
+  this SDK's snapshot/branch capabilities.
+- [Complete-REST-API.milestones.org](../milestones/Complete-REST-API.milestones.org)
+  §M19 — the implementation milestone for the SDK surface.

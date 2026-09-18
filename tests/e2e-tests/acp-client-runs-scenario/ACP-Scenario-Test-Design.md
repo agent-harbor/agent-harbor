@@ -20,7 +20,7 @@ for validating AI coding agent integration. The tests cover multiple concerns:
 > - **Session Watchers**: `crates/ah-agents/src/session_watchers/`
 > - **Task Execution**: `crates/ah-core/src/task_executor.rs`
 > - **Sandbox/FS Isolation**: `crates/ah-sandbox/`, `crates/ah-fs-snapshots/`
-> - **Test Filesystem Setup**: `specs/Public/Test-Filesystem.md`
+> - **Test Filesystem Setup**: `specs/Test-Filesystem.md`
 > - **E2E Test Harnesses**: `tests/e2e-tests/acp-client-runs-scenario/src/`
 
 ## Table of Contents
@@ -331,7 +331,7 @@ compliance, it doesn't exercise the Agent Harbor stack.
 - **LocalSet constraints**: Builder has issues with `block_in_place` inside LocalSet
 
 **Future Direction**: A more useful test would exercise `ah acp` - Agent Harbor's ACP
-bridge mode (see `specs/Public/CLI.md`). In this configuration:
+bridge mode (see `specs/CLI.md`). In this configuration:
 
 ```
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
@@ -682,7 +682,7 @@ coverage.
 **Future Direction - Using `ah agent record`:**
 
 The current NativeTuiHarness spawns agents directly, bypassing Agent Harbor's recording
-infrastructure. A more comprehensive test would use `ah agent record` (see `specs/Public/CLI.md`)
+infrastructure. A more comprehensive test would use `ah agent record` (see `specs/CLI.md`)
 to wrap agent execution:
 
 ```

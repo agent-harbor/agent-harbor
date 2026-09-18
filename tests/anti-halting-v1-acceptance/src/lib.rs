@@ -67,7 +67,7 @@
 //!
 //! # References
 //!
-//! - `specs/Public/Agent-Anti-Halting.md` — Full specification
+//! - `specs/Agent-Anti-Halting.md` — Full specification
 //! - `crates/ah-hang-diag-fixtures/` — Test fixtures from M31
 //! - `tests/agent-matrix/stuck-commands/` — M34/M35 agent matrix tests
 

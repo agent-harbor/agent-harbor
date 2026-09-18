@@ -3,7 +3,7 @@
 
 //! BI1 — adapter capability conformance test.
 //!
-//! Per `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org §BI1`, every
+//! Per `milestones/Cloud-VM-Bootstrap-Wire.plan.org §BI1`, every
 //! adapter (or, when no adapter binary exists yet, the BI1 renderer
 //! itself) MUST surface all six new `bootstrap_*` capability bits with
 //! legal values per `Cloud-VM-Adapter-Protocol.md §4.1`.

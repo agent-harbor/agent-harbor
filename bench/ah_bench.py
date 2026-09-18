@@ -9,7 +9,7 @@ adds on top of vanilla agent execution by driving ``ah agent sandbox`` with
 various filesystem providers and comparing against a plain git-worktree
 baseline.
 
-See ``specs/Public/Agent-Harbor-Benchmarks.md`` for the full specification.
+See ``specs/Agent-Harbor-Benchmarks.md`` for the full specification.
 
 Usage::
 
@@ -106,7 +106,7 @@ class BenchConfig:
     in_place: bool = False
     # Backstore mode override for AgentHarborFS cells.  `None` means "use
     # whatever the AgentHarborFS host's default is" (currently HostFs per
-    # `FsConfig::for_workspace` — see specs/Public/Configuration.md
+    # `FsConfig::for_workspace` — see specs/Configuration.md
     # § "[agentharborfs]").  Set to `"in-memory"` to compare against the
     # historical pre-`for_workspace` behavior.  Set to `"hostfs"` to
     # be explicit about the new default.  Forwarded to the AgentHarborFS
@@ -1643,7 +1643,7 @@ def run_custom_script(
     # `warm-overlay` cells hand the pre-populated host cache to the sandbox as
     # an Overlay-backed cache: reads fall through to the real directory, writes
     # copy up into the session upper and are discarded at teardown
-    # (specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2). That is
+    # (specs/Sandboxing/Local-Sandboxing-on-Windows.md §5.2). That is
     # what lets a benchmark measure a WARM build without the sandboxed run ever
     # mutating the operator's cache — the reason this is `--overlay` and not
     # `--mount-rw`.
@@ -2856,7 +2856,7 @@ def _agentharborfs_fuse_available() -> tuple[bool, str]:
     Despite the historical ``-fuse`` suffix the provider is **not**
     FUSE-specific — it is the "kernel-level overlay" variant of AgentHarborFS,
     backed by a different driver on each OS. See
-    ``specs/Public/AgentHarborFS/AgentHarborFS.md`` § "Conceptual Model" for the
+    ``specs/AgentHarborFS/AgentHarborFS.md`` § "Conceptual Model" for the
     cross-platform table that pairs each kernel overlay with its
     worldview-swap mechanism.
 
@@ -3590,7 +3590,7 @@ def _fs_key_for_config(config: BenchConfig) -> str | None:
     On Windows the same provider name uses ``subst`` / ``DefineDosDevice``
     instead — the source repo stays at its normal drive letter and the
     launcher swaps the drive at process-start time
-    (see ``specs/Public/AgentHarborFS/AgentHarborFS.md`` § "Conceptual Model" and the
+    (see ``specs/AgentHarborFS/AgentHarborFS.md`` § "Conceptual Model" and the
     Windows branch of ``prepare_writable_workspace`` in
     ``crates/ah-fs-snapshots/src/agentharborfs.rs``). The Windows provider also
     lazy-spawns ``agentharborfs-winfsp-host.exe`` via ``ensure_process_winfsp_host``
@@ -3819,8 +3819,8 @@ def _find_daemon_socket(ah_binary: Path) -> str | None:
     # `agentharborfs-daemon` on a *named pipe*, which is a different process,
     # a different protocol and not discoverable through this path. That
     # over-generalization used to be quoted here as spec authority; see
-    # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1 and
-    # specs/Public/FS-Snapshots/FS-Snapshots-Overview.md, both corrected
+    # specs/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1 and
+    # specs/FS-Snapshots/FS-Snapshots-Overview.md, both corrected
     # 2026-09-16. If a future caller needs the interpose daemon, it must look
     # for the pipe, not for this socket.
     if not IS_WINDOWS:
@@ -3873,7 +3873,7 @@ class WarmupVariant:
 # no transport in the data path) and is explicitly not recommended for
 # production.  A report that presents them as two equivalent options invites
 # the wrong conclusion.  See
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 #
 # Note also that `_FS_PROVIDER_ALIASES` below normalizes the WinFsp spelling to
 # the FUSE one for `BenchConfig.name`, so the *identity* a cell carries through
@@ -4396,7 +4396,7 @@ def main() -> None:
             "the sandbox receives it as '--overlay <dir>' so reads fall "
             "through to it while writes copy up into the session upper and "
             "are discarded at teardown, per the Overlay-backed cache class in "
-            "specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2). "
+            "specs/Sandboxing/Local-Sandboxing-on-Windows.md §5.2). "
             "Pre-population time is EXCLUDED from the measurement — the "
             "script brackets it with ah_prepopulate_begin/ah_prepopulate_end "
             "and the harness subtracts it. Example: '--cache-modes "
@@ -4686,7 +4686,7 @@ def main() -> None:
         #   warm-overlay  The script PRE-POPULATES a host-side cache directory
         #                 before any measured phase, and the sandbox receives it
         #                 as `--overlay <dir>`.  Per
-        #                 specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md
+        #                 specs/Sandboxing/Local-Sandboxing-on-Windows.md
         #                 §5.2 the "Overlay-backed cache" class reads existing
         #                 host data at the same path while writes copy up into
         #                 the session upper and are discarded at teardown — so a

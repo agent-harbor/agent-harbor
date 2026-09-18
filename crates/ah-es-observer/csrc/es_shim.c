@@ -3,7 +3,7 @@
 
 // Tier-3 EndpointSecurity AUTH_EXEC observer — thin C shim (see es_shim.h).
 //
-// This is the ES client layer for `specs/Public/Static-Binary-Command-
+// This is the ES client layer for `specs/Static-Binary-Command-
 // Interception.macOS.md` Tier 3. It creates an ES client, subscribes to
 // ES_EVENT_TYPE_AUTH_EXEC, and for every attempted exec asks the Rust policy
 // (`ah_es_authorize_ffi`, which drives `ah_cmdtrace_allowlist`'s

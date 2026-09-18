@@ -4,7 +4,7 @@
 #
 # SC25 C4a — Codex `post_tool_use` hook.
 #
-# Per `specs/Public/AHR-Event-Fusion.md §Design` step 4, the
+# Per `specs/AHR-Event-Fusion.md §Design` step 4, the
 # asynchronous SessionFileEvent watcher path needs structured
 # tool-call signals from the agent.  Codex invokes hook scripts
 # referenced from `~/.config/codex/config.yaml` after each tool

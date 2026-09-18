@@ -25,8 +25,8 @@
 //! code drive every backend, and lets the same server endpoint dispatch
 //! to either an in-process handle or a remote one.
 //!
-//! See `specs/Public/RunningAgent.md` for the design rationale and SC32 in
-//! `specs/Public/AH-Server-Consolidation.plan.org` for the rollout plan.
+//! See `specs/RunningAgent.md` for the design rationale and SC32 in
+//! `milestones/AH-Server-Consolidation.plan.org` for the rollout plan.
 
 pub mod cross_agent;
 pub mod mock;
@@ -310,7 +310,7 @@ pub type RunningAgentResult<T> = Result<T, RunningAgentError>;
 /// Unified handle to a running agent.
 ///
 /// See the crate-level docs for the three concrete impls and SC32 in
-/// `specs/Public/AH-Server-Consolidation.plan.org` for the rollout plan.
+/// `milestones/AH-Server-Consolidation.plan.org` for the rollout plan.
 #[async_trait]
 pub trait RunningAgent: Send + Sync {
     /// Stable session identifier. Used as a key in registries and as a

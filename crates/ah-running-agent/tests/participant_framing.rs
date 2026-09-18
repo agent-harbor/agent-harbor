@@ -13,8 +13,8 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag e2e
-//! @spec specs/Public/Multi-Participant-Sessions.md
-//! @spec specs/Public/Prompt-Engineering.md
+//! @spec specs/Multi-Participant-Sessions.md
+//! @spec specs/Prompt-Engineering.md
 
 use std::sync::{Arc, Mutex};
 

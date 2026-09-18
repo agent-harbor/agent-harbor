@@ -1027,7 +1027,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // Transparent capture needs two things from the host: a way to redirect the
     // agent's outbound connects at the MITM listener, and a PROCESS-SCOPED way to
     // make the agent trust the per-session MITM CA (the spec forbids installing a
-    // global root — see specs/Public/LLM-Request-Capture.md "Process-Scoped Trust
+    // global root — see specs/LLM-Request-Capture.md "Process-Scoped Trust
     // Injection").
     //
     // Both exist on macOS, Linux AND Windows for the environment-based redirect
@@ -1136,7 +1136,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // `--agent`, no tee. The slug is the proxy's canonical agent identifier; the
     // corpus dir is chosen by the operator at `from-log` time, so this stamp is
     // provenance metadata that keeps the live and mock stacks convergent.
-    // @spec specs/Public/Agent-Request-Fixtures.md
+    // @spec specs/Agent-Request-Fixtures.md
     wrapper_args.push("--agent".to_string());
     wrapper_args.push(agent.proxy_agent_type().to_string());
     if let Some(version) = agent_version.map(str::trim).filter(|v| !v.is_empty()) {
@@ -1153,7 +1153,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // connect-redirect). For the ACP two-hop chain (`--agent acp`) the guard must
     // SURVIVE to the acp-client and `spawn_and_initialize` strips it at the final
     // hop, so this is NOT emitted for Acp.
-    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    // @spec specs/SSH-Remote-Sessions.md §4.5
     if !matches!(agent, AgentSoftware::Acp) {
         wrapper_args.push("--strip-cmdtrace-skip-guard".to_string());
     }
@@ -1192,7 +1192,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     //     only the declared tool command routes remote.
     // ACP agents own their own allowlist in the ACP client (populated from
     // `session/update` frames), so the native gate does not fire for `Acp`.
-    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    // @spec specs/Proxy-Driven-Command-Routing.md
     if matches!(
         agent,
         AgentSoftware::Gemini

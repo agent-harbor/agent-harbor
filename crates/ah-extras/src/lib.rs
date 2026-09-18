@@ -11,7 +11,7 @@
 //! translation) and EX3 (layered config) build on:
 //!
 //! - [`schema`] mirrors the `extra.toml` manifest format defined in
-//!   [`specs/Public/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Extras.md)
+//!   [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md)
 //!   (`name`, `version`, `description`, `[[skills]]`, `[[mcp_servers]]`,
 //!   `[[credentials]]`, `[[plugins]]`, `[requires]`). All structs use
 //!   `#[serde(deny_unknown_fields)]` so typos surface as errors, and the

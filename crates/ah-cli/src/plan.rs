@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
     ah plan new --milestones 8 "Build a task app"
 
     # Drive an existing milestone plan to its coherence gate
-    ah plan refine --output specs/Public/my.milestones.org
+    ah plan refine --output specs/my.milestones.org
 
 BARE FORM:
     `ah plan <description>` remains a shortcut for `ah plan new <description>`.
@@ -254,7 +254,7 @@ pub struct PlanNewArgs {
 
     /// Directory the inferred output path falls under when `--output` is
     /// not given.
-    #[arg(long, value_name = "DIR", default_value = "specs/Public")]
+    #[arg(long, value_name = "DIR", default_value = "milestones")]
     pub directory: PathBuf,
 
     /// When the output path already exists, move it to `<output>.bak`
@@ -312,7 +312,7 @@ impl PlanNewArgs {
 
 /// Editor template shown when `ah plan` is invoked without a goal
 /// argument. The literal copy mirrors the "Editor template" section in
-/// `specs/Public/Iterative-Planning.md`. Comment-line stripping uses the
+/// `specs/Iterative-Planning.md`. Comment-line stripping uses the
 /// same approach as `ah-core::editor::process_template`: the full hint
 /// block (with placeholders substituted) is removed verbatim from the
 /// saved file before the goal is processed.
@@ -374,7 +374,7 @@ pub fn process_plan_template(mut content: String, hint: &str) -> String {
 /// Verb-phrase prefixes stripped from the start of a goal when inferring
 /// the output filename. Case-insensitive; matched as the leading
 /// whitespace-delimited token. See "Output path" in
-/// `specs/Public/Iterative-Planning.md`.
+/// `specs/Iterative-Planning.md`.
 const INFER_VERB_PREFIXES: &[&str] = &["add", "implement", "introduce", "build", "plan", "design"];
 
 /// Stopwords dropped before counting "substantive" words for the
@@ -400,7 +400,7 @@ pub const MILESTONES_SUFFIX: &str = ".milestones.org";
 
 /// Infer the output milestone-file path from `goal` under `directory`.
 ///
-/// Implements the rule from `specs/Public/Iterative-Planning.md`
+/// Implements the rule from `specs/Iterative-Planning.md`
 /// ("Output path"):
 ///
 /// 1. Strip a leading verb phrase (case-insensitive match against
@@ -583,7 +583,7 @@ fn append_extension(path: &Path, ext: &str) -> PathBuf {
 
 /// Parsed form of the `--iterations` flag.
 ///
-/// See `specs/Public/Iterative-Planning.md` and `Iterative-Planning-
+/// See `specs/Iterative-Planning.md` and `Iterative-Planning-
 /// Decisions.md` D5: `--iterations=1` is the single-pass surface;
 /// omitting the flag entirely defaults to `Auto`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -823,10 +823,10 @@ pub enum PlanRefineLoopMode {
     about = "Start or resume an agentic plan-refinement campaign (coherence gate)",
     after_help = r#"EXAMPLES:
     # Drive an existing milestone plan to its coherence gate (agentic default)
-    ah plan refine --output specs/Public/my.milestones.org
+    ah plan refine --output specs/my.milestones.org
 
     # Inspect the rendered driver prompt without launching a supervisor
-    ah plan refine --output specs/Public/my.milestones.org --dry-run
+    ah plan refine --output specs/my.milestones.org --dry-run
 "#
 )]
 pub struct PlanRefineArgs {
@@ -1851,7 +1851,7 @@ mod tests {
             no_final_review: false,
             dry_run: false,
             related_spec: Vec::new(),
-            directory: PathBuf::from("specs/Public"),
+            directory: PathBuf::from("milestones"),
             force: false,
             auto_answer: None,
             skip_gate: false,
@@ -1912,7 +1912,7 @@ mod tests {
             no_final_review: false,
             dry_run: false,
             related_spec: Vec::new(),
-            directory: PathBuf::from("specs/Public"),
+            directory: PathBuf::from("milestones"),
             force: false,
             auto_answer: None,
             skip_gate: false,
@@ -1953,7 +1953,7 @@ mod tests {
             ("IMPLEMENT the billing rewrite", "billing"),
         ];
         for (goal, expected_first_segment) in cases {
-            let path = infer_output_path(goal, Path::new("specs/Public"));
+            let path = infer_output_path(goal, Path::new("milestones"));
             let name = path.file_name().and_then(|s| s.to_str()).expect("filename is utf-8");
             assert!(
                 name.ends_with(MILESTONES_SUFFIX),
@@ -1980,7 +1980,7 @@ mod tests {
             }
             assert_eq!(
                 path.parent(),
-                Some(Path::new("specs/Public")),
+                Some(Path::new("milestones")),
                 "inferred path must sit under the supplied directory",
             );
         }
@@ -1994,7 +1994,7 @@ mod tests {
         let goal = "Implement the multi-tenant zero-downtime cross-region \
                     replication subsystem with conflict resolution and \
                     automatic failover orchestration";
-        let path = infer_output_path(goal, Path::new("specs/Public"));
+        let path = infer_output_path(goal, Path::new("milestones"));
         let name = path.file_name().and_then(|s| s.to_str()).expect("filename is utf-8");
         let stem = name.trim_end_matches(MILESTONES_SUFFIX);
         assert!(

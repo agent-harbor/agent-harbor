@@ -8,7 +8,7 @@
 //! endpoint, with the sink backed by a [`TestChatSessionDispatch`] so
 //! the test can assert on the recorded inject calls without depending on
 //! a real manager-agent session resolver.  Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` § A.4:
+//! `milestones/Notification-Routing.milestones.org` § A.4:
 //!
 //!   1. chat_session_sink_injects_message
 //!   2. chat_session_sink_fallback_when_no_active_session

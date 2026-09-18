@@ -7,7 +7,7 @@
 //! This module is the **platform-specific** half of the worked example — the code
 //! that turns a *recorded* GitHub / GitLab / ci-x API response into the common
 //! normalized model defined in
-//! [`Forge & CI Provider Contracts`](../../../specs/Public/Forge-CI-Provider-Contracts.md).
+//! [`Forge & CI Provider Contracts`](../../../specs/Forge-CI-Provider-Contracts.md).
 //! It lives here, next to the framework, so the aggregator ([`crate::repo_stats`])
 //! can stay strictly platform-agnostic: the aggregator never sees a raw GitHub
 //! payload, only the normalized [`PullRequest`] / [`Commit`] / [`Review`] /

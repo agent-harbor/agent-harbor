@@ -4,7 +4,7 @@
 //! Linear-Channel M2 integration tests.
 //!
 //! Six verification entries from
-//! `specs/Public/Linear-Channel.milestones.org`:
+//! `milestones/Linear-Channel.milestones.org`:
 //!
 //! - `linear_oauth_install_with_actor_app` — install flow exchanges a
 //!   scripted code; the returned `scope` includes `actor=app`; a

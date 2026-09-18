@@ -194,7 +194,7 @@ impl Default for TenantContext {
 ///
 /// A team is an **intra-org access refinement**, never an isolation boundary:
 /// the org (carried by [`TenantContext`]) remains the row-level-security key.
-/// See `specs/Public/Organizations-and-Teams.md` and the Org-Team OT2 milestone.
+/// See `specs/Organizations-and-Teams.md` and the Org-Team OT2 milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TeamId(String);
 
@@ -247,7 +247,7 @@ impl From<TeamId> for String {
 /// optional active team (`None` ⇒ org-level, i.e. no team refinement).
 ///
 /// This is the "TeamContext wrapper" resolved decision from
-/// `specs/Public/Organizations-and-Teams.md`: the org stays the isolation
+/// `specs/Organizations-and-Teams.md`: the org stays the isolation
 /// boundary (`TenantContext` is unchanged), and the team is a nullable
 /// intra-org refinement layered on top. Handlers continue to extract
 /// [`TenantContext`] for isolation; [`TeamContext`] is an *additional* extension

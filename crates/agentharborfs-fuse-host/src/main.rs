@@ -63,7 +63,7 @@ struct Args {
     overlay_materialization: agentharborfs_core::MaterializationMode,
 
     /// Workspace root used to derive defaults when `--config` is not
-    /// supplied.  See `specs/Public/Glossary.md` § "Workspace".
+    /// supplied.  See `specs/Glossary.md` § "Workspace".
     /// Only meaningful in the no-`--config` path.
     #[arg(long)]
     workspace_root: Option<PathBuf>,
@@ -125,7 +125,7 @@ fn load_config_from_path(config_path: Option<PathBuf>) -> Result<FsConfig> {
 /// Load config: either deserialize from the supplied JSON file
 /// (caller fully owns the shape) or derive from the workspace +
 /// per-flag overrides via `FsConfig::for_workspace` (the new
-/// user-facing default — see `specs/Public/Configuration.md`
+/// user-facing default — see `specs/Configuration.md`
 /// § "[agentharborfs]" and `agentharborfs_core::config::FsConfig::for_workspace`).
 fn load_config(args: &Args) -> Result<FsConfig> {
     if let Some(ref path) = args.config {

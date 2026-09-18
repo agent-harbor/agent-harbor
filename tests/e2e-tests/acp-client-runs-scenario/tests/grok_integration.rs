@@ -20,7 +20,7 @@
 //!
 //! # References
 //!
-//! - Grok Build spec: specs/Public/3rd-Party-Agents/Grok-Build.md
+//! - Grok Build spec: specs/3rd-Party-Agents/Grok-Build.md
 //! - Agent launcher: tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs
 //! - Orchestrator: tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs
 

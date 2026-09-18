@@ -4,7 +4,7 @@
 #
 # SC11 — `.devcontainer/ah-healthcheck` for the agent-harbor project.
 #
-# Per `specs/Public/Nix-Devcontainer/Devcontainer-User-Setup.md
+# Per `specs/Nix-Devcontainer/Devcontainer-User-Setup.md
 # §"Health Check Entrypoint (Contract)"`:
 #   * Accept --json for stable, parseable JSON on stdout.
 #   * Human-readable output when --json omitted.

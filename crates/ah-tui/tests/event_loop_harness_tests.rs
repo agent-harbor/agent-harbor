@@ -8,7 +8,7 @@
 //! lifecycle in a deterministic, single-threaded context.
 //!
 //! Each test covers one or more scenarios from the master test scenarios list
-//! (`specs/Public/TUI-Dashboard-Test-Scenarios.md`).
+//! (`specs/TUI-Dashboard-Test-Scenarios.md`).
 
 mod common;
 mod support;

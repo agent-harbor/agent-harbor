@@ -29,7 +29,7 @@ export type DraftTaskCardProps = {
   /**
    * The selected repository's default branch, once known.
    *
-   * `specs/Public/WebUI-PRD.md` §"Branch Selector Details" specifies
+   * `specs/WebUI-PRD.md` §"Branch Selector Details" specifies
    * "**Default**: Current branch or main/master — applies once a repository is
    * selected, not to the repository-free default." A draft that already carries
    * a branch keeps it (that IS its current branch); this value only fills the

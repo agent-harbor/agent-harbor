@@ -173,7 +173,7 @@ pub trait SessionNotificationHandler: Send + Sync {
 /// resolves the `Session` and calls `Session::await_question` (which reuses the
 /// existing park machinery). Tests supply a recording double.
 ///
-/// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+/// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 /// Questions vs. Async Feedback Requests".
 pub trait BlockingQuestionPark: Send + Sync {
     /// Park `session_id` on the blocking `question`, correlated by `request_id`.

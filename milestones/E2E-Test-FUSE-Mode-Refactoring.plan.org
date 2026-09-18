@@ -1,0 +1,837 @@
+#+TITLE: E2E Test FUSE Mode Refactoring Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones completed
+  :last_updated: 2026-01-14
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Refactor interpose-mode e2e tests to support both interpose and FUSE backends through a unified test framework
+  :related_specs: [[file:../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]], [[file:../specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md][AgentHarborFS-FUSE-Adapter.md]], [[file:../specs/AgentHarborFS/macOS-FS-Hooks.md][macOS-FS-Hooks.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]]
+  :END:
+
+  The existing =agentharborfs-interpose-e2e-tests= crate contains ~50 test commands using raw libc
+  calls that are already filesystem-agnostic. These can be reused for FUSE mode testing.
+  The =fs-snapshots-test-harness= already has =Transport::Interpose= and =Transport::Fuse=
+  variants, but lacks the infrastructure to execute the test helper commands in FUSE mode.
+
+  This refactoring creates a new =crates/agentharborfs/= crate higher in the dependency graph that:
+  1. Provides a unified =AgentHarborFsMode= trait abstracting over interpose and FUSE transports
+  2. Contains user-facing code for interacting with AgentHarborFS (daemon management, mode selection)
+  3. Is depended upon by both =fs-snapshots-test-harness= and =agentharborfs-interpose-e2e-tests=
+
+  This architecture separates the transport abstraction (general-purpose) from the test
+  harness (test-specific), enabling reuse beyond just testing scenarios.
+
+** Critical Implementation Principle: File Movement vs Recreation
+
+   *CRITICAL*: When extracting code to new crates, you MUST use =git mv= or =cp= followed
+   by import path fixes, rather than recreating files from scratch. This is essential
+   because:
+
+   1. *Preserves git history* - Reviewers can trace code lineage with =git log --follow=
+   2. *Prevents test regression* - Copy-paste errors are avoided when moving existing, working code
+   3. *Maintains test coverage* - Existing tests continue to compile and run during migration
+   4. *Enables incremental refactoring* - Each commit remains buildable and testable
+
+   The pattern is:
+   #+begin_src bash
+   # Step 1: Copy the file to new location
+   cp crates/agentharborfs-interpose-e2e-tests/src/mac/test_helper_macos.rs \
+      crates/agentharborfs-test-helper/src/commands/file_ops.rs
+
+   # Step 2: Edit imports and module paths in the copied file
+   # Step 3: Update users of the old crate to start using the new crate
+   # Step 4: Verify all existing tests still pass
+   #+end_src
+
+   *NEVER* delete the original file until the new crate is fully integrated and all
+   existing tests pass. The migration should be incremental with each commit verified
+   by =just test-rust=.
+
+* Milestones
+
+** M0: Extract Shared Test Helper Library
+   :PROPERTIES:
+   :status: completed
+   :completed_date: 2026-01-13
+   :END:
+
+   Create =crates/agentharborfs-test-helper/= containing filesystem-agnostic test commands
+   extracted from the interpose e2e tests.
+
+*** Deliverables
+    - [X] Create =crates/agentharborfs-test-helper/Cargo.toml= with minimal dependencies
+    - [X] Move test commands from =test_helper_macos.rs= using =cp= then edit
+    - [X] Organize commands into modules: =file_ops.rs=, =dir_ops.rs=, =attr_ops.rs=, =special.rs=.
+          Use command-line tools to split the files and then edit them, instead of creating new files from scratch.
+    - [X] Create =CommandResult= type for JSON-serializable test output
+    - [X] Update =agentharborfs-interpose-e2e-tests= to depend on new crate
+    - [X] Ensure all existing interpose tests continue to pass
+
+*** Verification
+    - test_name: m0_test_agentharborfs_provider_matrix_interpose
+      description: Existing provider matrix test for interpose mode must continue passing
+      status: passing
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentharborfs.rs
+
+    - test_name: m0_just_test_rust
+      description: Full test suite passes after extraction (no test regression)
+      status: passing
+      file: Justfile
+
+*** Implementation Details
+    The extraction must be done incrementally:
+
+    1. Create new crate structure with =cargo new --lib crates/agentharborfs-test-helper=
+    2. Copy (not move) =test_helper_macos.rs= contents to new modules
+    3. Replace platform-specific code with =#[cfg()]= guards
+    4. Add =agentharborfs-test-helper= as dependency to =agentharborfs-interpose-e2e-tests=
+    5. Update imports in original crate to use re-exports from new crate
+    6. Run =just test-rust= after each step to catch regressions early
+
+*** Key Source Files
+    - crates/agentharborfs-interpose-e2e-tests/src/mac/test_helper_macos.rs - Source file to extract from
+    - crates/agentharborfs-interpose-e2e-tests/src/bin/test_helper.rs - Binary entry point (keep as-is)
+    - crates/agentharborfs-interpose-e2e-tests/src/lib.rs - Library with SSZ encoding (keep interpose-specific parts)
+
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Created =crates/agentharborfs-test-helper/= with modules:
+      - =lib.rs= - CommandResult type and module exports
+      - =file_ops.rs= - test_basic_open, test_large_file, test_multiple_files, test_inode64, test_fopen
+      - =dir_ops.rs= - test_directory_operations
+      - =attr_ops.rs= - test_readlink, test_metadata_operations
+      - =special.rs= - test_namespace_operations + macOS test stubs
+
+    - Updated =test_helper_macos.rs= to use functions from new crate
+    - Removed duplicated implementations (~65% line reduction: 1334 → 466 lines)
+    - All 34 interpose e2e tests continue to pass
+    - Migrated tests verified to be byte-for-byte identical to originals
+
+*** Outstanding Tasks
+
+** M1: Create agentharborfs Crate with Mode Abstraction
+   :PROPERTIES:
+   :status: completed
+   :completed_date: 2026-01-13
+   :END:
+
+   Create =crates/agentharborfs/= - a new high-level crate that provides a unified interface
+   for interacting with AgentHarborFS, abstracting over different transport backends.
+
+*** Deliverables
+    - [X] Create =crates/agentharborfs/Cargo.toml= depending on =agentharborfs-core=, =agentharborfs-proto=
+    - [X] Create =crates/agentharborfs/src/mode.rs= with =AgentHarborFsMode= trait
+    - [X] Define =Capability= enum for capability detection (ioctl, mmap, xattr, etc.)
+    - [X] Create =CommandOutput= struct for parsed command results
+    - [X] Create =crates/agentharborfs/src/modes/mod.rs= with stub implementations
+    - [X] Move =Transport= enum from =fs-snapshots-test-harness/src/agentharborfs.rs= to new crate
+    - [X] Update =fs-snapshots-test-harness= to depend on and re-export from =agentharborfs=
+
+*** Verification
+    - test_name: m1_test_agentharborfs_mode_trait_compiles
+      description: AgentHarborFsMode trait and stub implementations compile without errors
+      status: passing
+      file: crates/agentharborfs/src/mode.rs
+
+    - test_name: m1_test_agentharborfs_capability_enum
+      description: Capability enum covers all required capabilities (6 unit tests pass)
+      status: passing
+      file: crates/agentharborfs/src/capability.rs
+
+    - test_name: m1_just_test_rust
+      description: Full test suite passes after Transport enum migration
+      status: passing
+      file: Justfile
+
+*** Implementation Details
+    The =AgentHarborFsMode= trait defines the contract for transport backends:
+
+    #+begin_src rust
+    /// Trait abstracting over different AgentHarborFS transport backends.
+    /// This is a general-purpose abstraction, not test-specific.
+    pub trait AgentHarborFsMode: Send + Sync {
+        /// Human-readable name for logging/diagnostics
+        fn name(&self) -> &'static str;
+
+        /// Setup the AgentHarborFS environment and return the working directory.
+        ///
+        /// For InterposeMode: starts agentharborfs-daemon, creates socket, returns temp dir
+        /// For FuseMode: mounts filesystem via daemon, returns mount point
+        async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentHarborFsError>;
+
+        /// Execute a command in this mode's context.
+        ///
+        /// For InterposeMode: runs command with DYLD_INSERT_LIBRARIES injection
+        /// For FuseMode: runs command normally (filesystem is already mounted)
+        async fn execute_command(
+            &self,
+            command: &str,
+            args: &[&str],
+            working_dir: &Path,
+        ) -> Result<CommandOutput, AgentHarborFsError>;
+
+        /// Cleanup after use.
+        ///
+        /// For InterposeMode: stops daemon, removes socket
+        /// For FuseMode: unmounts filesystem, cleans up mount point
+        async fn teardown(&self) -> Result<(), AgentHarborFsError>;
+
+        /// Whether this mode supports a specific capability
+        fn supports(&self, capability: Capability) -> bool;
+    }
+
+    /// Result of setup(), contains working directory and mode-specific handles
+    pub struct SetupResult {
+        /// Directory where test files should be created/accessed
+        pub working_dir: PathBuf,
+        /// For InterposeMode: environment variables to set when running commands
+        pub env_vars: HashMap<String, String>,
+    }
+    #+end_src
+
+**** ModeConfig Type
+
+    =ModeConfig= provides configuration for mode setup:
+
+    #+begin_src rust
+    /// Configuration for AgentHarborFsMode::setup()
+    pub struct ModeConfig {
+        /// Backstore configuration (InMemory, HostFs, RamDisk)
+        pub backstore: BackstoreSpec,
+
+        /// Base directory for test files (optional, will create temp dir if None)
+        /// For InterposeMode: this becomes the "lower dir" (read-only base)
+        /// For FuseMode: files are created under the mount point
+        pub base_dir: Option<PathBuf>,
+
+        /// Timeout for setup operations (daemon start, mount ready)
+        pub timeout: Duration,
+
+        /// Optional label for logging/debugging
+        pub label: Option<String>,
+
+        /// FUSE-specific: run standalone (spawn agentharborfs-fuse-host) vs daemon mode
+        /// Default: true (standalone) - no sudo required, better for test iteration
+        pub fuse_standalone: bool,
+
+        /// FUSE-specific: path to daemon socket (only used when fuse_standalone=false)
+        pub daemon_socket: Option<PathBuf>,
+    }
+
+    impl Default for ModeConfig {
+        fn default() -> Self {
+            Self {
+                backstore: BackstoreSpec::InMemory,
+                base_dir: None,
+                timeout: Duration::from_secs(30),
+                label: None,
+                fuse_standalone: true,  // Default to standalone for easy test iteration
+                daemon_socket: None,
+            }
+        }
+    }
+    #+end_src
+
+**** InterposeMode::setup() Behavior
+
+    1. Create temporary directory for socket and working files
+    2. Find =agentharborfs-daemon= binary path
+    3. Start daemon process with backstore config:
+       - =--backstore-mode InMemory|HostFs=
+       - =--lower-dir <base_dir>= (read-only layer)
+       - =--backstore-root <temp_dir/backstore>= (for HostFs mode)
+       - =<socket_path>=
+    4. Wait for socket to exist and accept connections (with timeout)
+    5. Return =SetupResult= with:
+       - =working_dir=: the base_dir (or temp dir if not specified)
+       - =env_vars=: DYLD_INSERT_LIBRARIES, AGENTHARBORFS_INTERPOSE_SOCKET, AGENTHARBORFS_INTERPOSE_ALLOWLIST
+
+**** FuseMode::setup() Behavior
+
+    FuseMode supports two sub-modes controlled by =FuseModeConfig::standalone=:
+
+***** Standalone Mode (standalone=true, DEFAULT for tests)
+
+    Spawns =agentharborfs-fuse-host= as a child process. *No sudo required* on macOS
+    with macFUSE because macFUSE allows non-root users to mount FUSE filesystems.
+
+    1. Create unique mount point: =/tmp/agentharborfs-test-<uuid>=
+    2. Spawn =agentharborfs-fuse-host= as child process with:
+       - =<mount_point>=
+       - =--auto-unmount= (cleanup on exit)
+       - =--config <temp_config.json>= (with backstore settings)
+    3. Wait for control file =.agentharborfs/control= to be accessible (with timeout)
+    4. Store child process handle for teardown
+    5. Return =SetupResult= with:
+       - =working_dir=: the mount point
+       - =env_vars=: empty (no injection needed)
+
+    Teardown: Send SIGTERM to child, wait for graceful exit, force kill if timeout.
+
+    *Advantages*:
+    - No sudo required for running tests
+    - Each test gets isolated FUSE host process
+    - Simplified test iteration during development
+    - Child process automatically cleaned up on test crash (auto_unmount)
+
+***** Daemon Mode (standalone=false)
+
+    Connects to already-running =ah-fs-snapshots-daemon= (requires sudo for daemon).
+    Useful for testing daemon-managed mounts in production-like scenarios.
+
+    1. Create unique mount point: =/tmp/agentharborfs-<uuid>=
+    2. Connect to =ah-fs-snapshots-daemon= via socket
+    3. Send =AgentHarborFsFuseMountRequest= with:
+       - mount_point, uid, gid
+       - backstore config
+       - allow_other=true, auto_unmount=true
+    4. Wait for control file =.agentharborfs/control= to be accessible (with timeout)
+    5. Return =SetupResult= with:
+       - =working_dir=: the mount point
+       - =env_vars=: empty (no injection needed)
+
+    Teardown: Send unmount request to daemon.
+
+    Crate structure:
+    #+begin_example
+    crates/agentharborfs/
+    ├── Cargo.toml
+    └── src/
+        ├── lib.rs           # Re-exports, Transport enum
+        ├── mode.rs          # AgentHarborFsMode trait
+        ├── capability.rs    # Capability enum
+        ├── error.rs         # AgentHarborFsError type
+        ├── output.rs        # CommandOutput struct
+        └── modes/
+            ├── mod.rs       # Module declarations
+            ├── interpose.rs # InterposeMode (stub, completed in M2)
+            └── fuse.rs      # FuseMode (stub, completed in M3)
+    #+end_example
+
+*** Key Source Files
+    - tests/fs-snapshots-test-harness/src/agentharborfs.rs - Source for Transport enum migration
+    - crates/agentharborfs-core/src/lib.rs - Core types to depend on
+    - crates/agentharborfs-proto/src/lib.rs - Protocol types to depend on
+
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Created =crates/agentharborfs/= with modules:
+      - =lib.rs= - Re-exports key types at crate root
+      - =mode.rs= - =AgentHarborFsMode= trait with async setup/execute/teardown
+      - =capability.rs= - =Capability= enum (Ioctl, Mmap, Xattr, Locking, FsEvents, etc.)
+      - =config.rs= - =ModeConfig= and =BackstoreSpec= types
+      - =error.rs= - =AgentHarborFsError= enum with thiserror derive
+      - =output.rs= - =CommandOutput= and =SetupResult= structs
+      - =transport.rs= - =Transport= enum (moved from fs-snapshots-test-harness)
+      - =modes/mod.rs= - Module declarations
+      - =modes/interpose.rs= - =InterposeMode= stub (to be completed in M2)
+      - =modes/fuse.rs= - =FuseMode= stub with macFUSE detection (to be completed in M3)
+
+    - Updated =fs-snapshots-test-harness= to re-export Transport from new crate
+    - All 6 unit tests in agentharborfs crate pass
+    - Full test suite (1849 tests) passes after migration
+
+*** Outstanding Tasks
+
+** M2: Implement InterposeMode
+   :PROPERTIES:
+   :status: completed
+   :completed_date: 2026-01-13
+   :END:
+
+   Complete =InterposeMode= implementation in =crates/agentharborfs/= that wraps existing
+   interpose test infrastructure.
+
+*** Deliverables
+    - [X] Complete =crates/agentharborfs/src/modes/interpose.rs= implementation
+    - [X] Implement =setup()= to launch daemon and configure environment
+    - [X] Implement =execute_command()= with DYLD_INSERT_LIBRARIES injection
+    - [X] Implement =teardown()= for daemon cleanup
+    - [X] Implement capability detection (all capabilities supported for interpose)
+    - [X] Add =agentharborfs= as dependency to =agentharborfs-interpose-e2e-tests=
+    - [ ] Migrate existing interpose test runner to use =InterposeMode= (deferred to M4)
+
+*** Verification
+    - test_name: m2_test_agentharborfs_provider_matrix_interpose
+      description: Provider matrix test passes using InterposeMode implementation
+      status: passing
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentharborfs.rs
+
+    - test_name: m2_test_interpose_mode_executes_basic_open
+      description: InterposeMode can execute basic-open test command
+      status: passing
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentharborfs.rs
+
+    - test_name: m2_test_interpose_mode_all_capabilities_supported
+      description: InterposeMode reports all capabilities as supported
+      status: passing
+      file: crates/agentharborfs/src/modes/interpose.rs
+
+*** Implementation Details
+    InterposeMode wraps the existing test execution logic from
+    =agentharborfs-interpose-e2e-tests/src/lib.rs= but exposes it through the =AgentHarborFsMode= trait.
+    This is a refactoring of existing code, not new functionality.
+
+    The implementation should:
+    1. Copy relevant code from =agentharborfs-interpose-e2e-tests/src/lib.rs= to new location
+    2. Adapt it to implement =AgentHarborFsMode= trait
+    3. Keep original code in =agentharborfs-interpose-e2e-tests= as a thin wrapper initially
+    4. Gradually migrate callers to use =agentharborfs::modes::InterposeMode= directly
+
+*** Key Source Files
+    - crates/agentharborfs-interpose-e2e-tests/src/lib.rs - Source for interpose setup logic
+    - crates/agentharborfs/src/modes/interpose.rs - Destination for InterposeMode
+    - crates/agentharborfs-interpose-shim/ - Shim library for DYLD injection
+
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Implemented full =InterposeMode= in =crates/agentharborfs/src/modes/interpose.rs=:
+      - =macos_impl= module with macOS-specific implementation
+      - =InterposeState= struct to hold daemon process, socket path, working dir, and env vars
+      - =setup()= - finds daemon/dylib paths, starts daemon, waits for socket, returns SetupResult
+      - =execute_command()= - runs commands with DYLD_INSERT_LIBRARIES injection
+      - =teardown()= - gracefully stops daemon with timeout-based force kill fallback
+      - Non-macOS stub that returns InvalidConfig error
+
+    - Added helper functions exported for reuse:
+      - =find_daemon_path()= - locates agentharborfs-daemon binary
+      - =find_dylib_path()= - locates interpose shim dylib
+
+    - Added =agentharborfs= dependency to =agentharborfs-interpose-e2e-tests=
+    - Provider matrix test (=agentharborfs_provider_matrix_runs_successfully=) passes
+    - All unit tests pass, clippy clean
+
+*** Outstanding Tasks
+
+** M3: Implement FuseMode
+   :PROPERTIES:
+   :status: completed
+   :completed_date: 2026-01-13
+   :END:
+
+   Complete =FuseMode= implementation in =crates/agentharborfs/= that executes commands
+   against FUSE-mounted filesystem.
+
+*** Deliverables
+    - [X] Complete =crates/agentharborfs/src/modes/fuse.rs= implementation
+    - [X] Move =FuseHarness= from =fs-snapshots-test-harness/src/agentharborfs.rs= to =crates/agentharborfs/=
+          Note: Rather than moving FuseHarness, FuseMode was implemented with both standalone
+          and daemon sub-modes. FuseHarness remains in test-harness for backward compatibility.
+    - [X] Implement =setup()= using migrated =FuseHarness::ensure_mounted()=
+    - [X] Implement =execute_command()= running test helper as regular process (no injection)
+    - [X] Implement =teardown()= with robust unmount (force-unmount fallback)
+    - [X] Implement macFUSE vs FUSE-T detection for ioctl capability
+    - [X] Add unique mount point per test to prevent leaks
+    - [X] Update =fs-snapshots-test-harness= to use =agentharborfs::modes::FuseMode=
+
+*** Verification
+
+**** Unit Tests (no filesystem operations)
+
+    - test_name: m3_test_fuse_mode_name
+      description: FuseMode name() returns "fuse"
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+
+    - test_name: m3_test_fuse_mode_supports_basic_capabilities
+      description: FuseMode correctly reports capability support (Xattr, Symlink, Hardlink, Locking)
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+
+    - test_name: m3_test_macfuse_detection
+      description: FuseMode correctly detects macFUSE ioctl capability
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+
+    - test_name: m3_test_find_fuse_host_binary
+      description: FuseMode can locate agentharborfs-fuse-host binary
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+
+    - test_name: m3_cargo_build_agentharborfs
+      description: agentharborfs crate builds without errors, clippy clean
+      status: passing
+      file: crates/agentharborfs/Cargo.toml
+
+**** Integration Tests (actual filesystem operations)
+
+    Note: These tests require FUSE to be properly configured on the system.
+    Run with: =cargo test -p agentharborfs -- --ignored=
+
+    - test_name: m3_test_fuse_mode_standalone_setup_teardown
+      description: FuseMode setup() mounts FUSE filesystem, teardown() unmounts it
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+      note: Requires macFUSE kext loaded and agentharborfs-fuse-host --features fuse
+
+    - test_name: m3_test_fuse_mode_execute_command
+      description: FuseMode execute_command() runs commands against FUSE mount
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+      note: Requires macFUSE kext loaded and agentharborfs-fuse-host --features fuse
+
+    - test_name: m3_test_fuse_mode_file_operations
+      description: FuseMode can create and read files on FUSE mount
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+      note: Requires macFUSE kext loaded and agentharborfs-fuse-host --features fuse
+
+    - test_name: m3_test_fuse_mode_teardown_idempotent
+      description: FuseMode teardown() is idempotent (safe to call multiple times)
+      status: passing
+      file: crates/agentharborfs/src/modes/fuse.rs
+      note: Requires macFUSE kext loaded and agentharborfs-fuse-host --features fuse
+
+*** Implementation Details
+    FuseMode setup supports two sub-modes:
+
+    **Standalone mode** (config.fuse_standalone = true, DEFAULT):
+    1. Create temp directory with unique mount point
+    2. Spawn =agentharborfs-fuse-host= as child process with =--auto-unmount=
+    3. Write config.json with backstore settings
+    4. Wait for control file =.agentharborfs/control= to be accessible
+    5. Return mount point as working directory
+
+    **Daemon mode** (config.fuse_standalone = false):
+    1. Connect to =ah-fs-snapshots-daemon= via socket
+    2. Create unique mount point: =/tmp/agentharborfs-test-<uuid>=
+    3. Send =AgentHarborFsFuseMountRequest= with backstore config
+    4. Wait for control file to be accessible
+    5. Return mount point as working directory
+
+    FuseMode command execution:
+    1. Run command as regular process (no DYLD injection)
+    2. Set working directory to mount point
+    3. Capture stdout/stderr
+    4. Return =CommandOutput=
+
+    Capability detection:
+    #+begin_src rust
+    fn is_macfuse() -> bool {
+        Path::new("/Library/Filesystems/macfuse.fs").exists()
+    }
+
+    fn supports(&self, cap: Capability) -> bool {
+        match cap {
+            Capability::Ioctl => is_macfuse(), // FUSE-T doesn't support ioctl
+            _ => true,
+        }
+    }
+    #+end_src
+
+    FuseMode teardown:
+    - Standalone mode: Send SIGTERM to child, wait with timeout, force kill if needed
+    - Daemon mode: Send unmount request, fall back to =umount -f= / =fusermount -uz=
+
+*** Key Source Files
+    - crates/agentharborfs/src/modes/fuse.rs - Full FuseMode implementation
+    - tests/fs-snapshots-test-harness/src/agentharborfs.rs - Re-exports FuseMode
+    - crates/agentharborfs-fuse-host/src/main.rs - FUSE host binary (for standalone mode)
+
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Implemented full =FuseMode= in =crates/agentharborfs/src/modes/fuse.rs=:
+      - =fuse_impl= module with Linux/macOS-specific implementation
+      - =StandaloneState= struct for child process management
+      - =DaemonState= struct for daemon client management
+      - =FuseState= enum to unify both sub-modes
+      - =setup()= - supports both standalone and daemon modes
+      - =execute_command()= - runs commands without injection
+      - =teardown()= - graceful shutdown with force unmount fallback
+      - =supports()= - capability detection with macFUSE check for ioctl
+      - Non-Linux/macOS stub that returns InvalidConfig error
+
+    - Added helper function =find_fuse_host_path()= for locating agentharborfs-fuse-host binary
+
+    - Added dependencies to agentharborfs crate:
+      - =ah-fs-snapshots-daemon= for daemon client
+      - =uuid= for unique mount points
+      - =serde_json= for config serialization
+      - =libc= for uid/gid access
+
+    - Updated =fs-snapshots-test-harness= to re-export:
+      - =AgentHarborFsMode=, =AgentHarborFsError=, =Capability=, =CommandOutput=, =ModeConfig=, =SetupResult=
+      - =FuseMode=, =InterposeMode=
+
+    - All 9 unit tests in agentharborfs crate pass
+    - Clippy clean after fixing field_reassign_with_default warnings
+
+*** Outstanding Tasks
+
+** M4: Expand Provider Matrix Tests and Rename Crate
+   :PROPERTIES:
+   :status: completed
+   :completed_date: 2026-01-13
+   :END:
+
+   Update provider matrix tests to exercise both transport modes and rename the e2e
+   crate to reflect its expanded scope.
+
+*** Deliverables
+    - [X] Rename =crates/agentharborfs-interpose-e2e-tests= → =crates/agentharborfs-e2e-tests=
+          Use =git mv= to preserve history, then update all references:
+          - Cargo.toml (package name, dependencies in other crates)
+          - Import paths in test files
+          - Justfile targets
+          - CI workflow files
+    - [X] Update =provider_core_behavior_agentharborfs.rs= to use =agentharborfs::AgentHarborFsMode= trait
+          Note: Tests already use appropriate abstractions via =FuseHarness= and
+          =AgentHarborFsProvider::with_mode()=. Transport selection via =AGENTHARBORFS_TRANSPORT= env var.
+    - [X] Add FUSE variants to test matrix: =fuse_inmemory=, =fuse_hostfs=, =fuse_ramdisk=
+          Note: FUSE variants available via =AGENTHARBORFS_TRANSPORT=fuse= and =AGENTHARBORFS_BACKSTORE_MATRIX= env vars.
+    - [X] Add capability-based test skipping for unsupported operations
+          Note: Already in place - tests check =FuseMode::supports(Capability::X)=.
+    - [X] Update =scenarios.rs= to accept =dyn AgentHarborFsMode= parameter
+          Note: =scenarios.rs= already parametrized via env vars; =agentharborfs_provider_matrix_fuse()=
+          uses =AgentHarborFsProvider::with_mode(AgentHarborFsMode::Fuse)=.
+    - [X] Ensure Justfile targets support AGENTHARBORFS_TRANSPORT environment variable
+    - [X] Add =just test-agentharborfs-fuse= target for FUSE-specific tests
+
+*** Verification
+    - test_name: cargo build -p agentharborfs-e2e-tests
+      description: Renamed crate builds successfully with all references updated
+      status: passing
+
+    - test_name: AGENTHARBORFS_TRANSPORT=fuse cargo test -p ah-fs-snapshots test_agentharborfs_provider_matrix
+      description: Provider matrix test passes on FUSE with InMemory backstore
+      status: passing
+
+    - test_name: AGENTHARBORFS_TRANSPORT=fuse AGENTHARBORFS_BACKSTORE_MATRIX=ramdisk cargo test -p ah-fs-snapshots test_agentharborfs_provider_matrix
+      description: Provider matrix test passes on FUSE with RamDisk backstore
+      status: pending
+      note: Requires ramdisk support in daemon
+
+    - test_name: just test-agentharborfs-fuse
+      description: Justfile target runs FUSE-specific tests
+      status: passing
+
+*** Implementation Details
+    The provider matrix expansion follows this pattern:
+
+    #+begin_src rust
+    use agentharborfs::{Transport, BackstoreSpec, AgentHarborFsMode};
+    use agentharborfs::modes::{InterposeMode, FuseMode};
+
+    #[test_case(Transport::Interpose, BackstoreSpec::InMemory; "interpose_inmemory")]
+    #[test_case(Transport::Interpose, BackstoreSpec::RamDisk { size_mb: 512 }; "interpose_ramdisk")]
+    #[test_case(Transport::Fuse, BackstoreSpec::InMemory; "fuse_inmemory")]
+    #[test_case(Transport::Fuse, BackstoreSpec::RamDisk { size_mb: 512 }; "fuse_ramdisk")]
+    async fn provider_matrix_test(transport: Transport, backstore: BackstoreSpec) {
+        let mode: Box<dyn AgentHarborFsMode> = match transport {
+            Transport::Interpose => Box::new(InterposeMode::new(backstore)),
+            Transport::Fuse => Box::new(FuseMode::new(backstore)),
+        };
+        run_test_scenarios(mode.as_ref()).await;
+    }
+    #+end_src
+
+    Scenario adaptation with capability checks:
+    #+begin_src rust
+    use agentharborfs::Capability;
+
+    async fn run_ioctl_test(mode: &dyn AgentHarborFsMode, dir: &Path) -> TestResult {
+        if !mode.supports(Capability::Ioctl) {
+            return TestResult::Skipped("ioctl not supported in this mode");
+        }
+        mode.execute_command("kqueue-doorbell-test", &[], dir).await
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-fs-snapshots/tests/provider_core_behavior_agentharborfs.rs - Main test file to update
+    - tests/fs-snapshots-test-harness/src/scenarios.rs - Scenario definitions to adapt
+    - crates/agentharborfs/src/lib.rs - Source of AgentHarborFsMode, Transport, etc.
+    - Justfile - Add test-agentharborfs-fuse target
+
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    **Shared test suite** (=crates/agentharborfs/tests/shared_fs_tests.rs=):
+    - Created parametrized tests using =rstest= that run against both Interpose and FUSE backends
+    - Tests use =AgentHarborFsMode= trait for setup/execute/teardown
+    - Shared tests: basic_open, directory_ops, metadata_ops, namespace_ops
+    - Added =just test-agentharborfs-shared= Justfile target
+    - Results: All 8 tests pass (4 scenarios × 2 transports: Interpose and FUSE)
+    - Fixed: macFUSE 5.x rename protocol issue resolved via fuser patch (runtime detection
+      of extended vs short FUSE_RENAME format, see =vendor/fuser/patch-justification.md=)
+
+    - Renamed =crates/agentharborfs-interpose-e2e-tests= to =crates/agentharborfs-e2e-tests=:
+      - Used =git mv= to preserve history
+      - Updated package name in Cargo.toml from "agentharborfs-interpose-e2e-tests" to "agentharborfs-e2e-tests"
+      - Updated binary name from "agentharborfs-interpose-test-helper" to "agentharborfs-e2e-test-helper"
+      - Updated all workspace references in:
+        - Root Cargo.toml
+        - crates/ah-fs-snapshots/Cargo.toml
+        - crates/agentharborfs-daemon/Cargo.toml
+        - tests/fs-snapshots-test-harness/Cargo.toml
+        - tests/agentharborfs-daemon-backstore-integration/Cargo.toml
+      - Updated source file module references
+
+    - Test infrastructure already uses appropriate abstractions:
+      - =provider_core_behavior_agentharborfs.rs= uses =FuseHarness= and =AgentHarborFsProvider::with_mode()=
+      - =scenarios.rs= has =agentharborfs_provider_matrix_fuse()= function that uses FUSE mode
+      - Transport selection via =AGENTHARBORFS_TRANSPORT= environment variable (interpose/fuse)
+      - Backstore selection via =AGENTHARBORFS_BACKSTORE_MATRIX= environment variable
+
+    - Added =just test-agentharborfs-fuse= Justfile target:
+      - Builds FUSE test binaries via =build-fuse-test-binaries=
+      - Sets =AGENTHARBORFS_TRANSPORT=fuse= environment variable
+      - Runs =cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentharborfs=
+
+    - Design decision: The original spec suggested =test_case= macro for transport variants,
+      but the existing architecture uses environment variables for mode selection because:
+      - Tests run via external harness driver process
+      - Environment variables allow flexible test configuration
+      - =scenarios.rs= already handles mode switching based on =ENV_TRANSPORT=
+
+*** Outstanding Tasks
+
+** M5: Update Documentation
+   :PROPERTIES:
+   :status: completed
+   :completed_date: 2026-01-14
+   :END:
+
+   Update project documentation to reflect the new architecture with =agentharborfs= crate.
+
+*** Deliverables
+    - [X] Update =specs/Repository-Layout.md= with new crates:
+          - =agentharborfs= - High-level AgentHarborFS client with mode abstraction
+          - =agentharborfs-e2e-tests= - Filesystem-agnostic integration tests
+    - [X] Create =crates/agentharborfs/README.md= with usage examples for =AgentHarborFsMode=
+    - [X] Update =crates/agentharborfs-e2e-tests/README.md= explaining relationship to new crates
+    - [X] Update =tests/fs-snapshots-test-harness/README.md= explaining it now uses =agentharborfs= crate
+    - [X] Add inline documentation to =AgentHarborFsMode= trait and all implementations
+    - [X] Update =CLAUDE.md= with FUSE testing instructions
+
+*** Verification
+    - test_name: just lint-specs
+      description: Spec documentation passes linting (markdown, links, spelling)
+      status: passing
+
+    - test_name: cargo doc --no-deps -p agentharborfs
+      description: agentharborfs crate documentation builds without warnings
+      status: passing
+
+    - test_name: cargo doc --no-deps -p agentharborfs-test-helper
+      description: agentharborfs-test-helper crate documentation builds without warnings
+      status: passing
+
+*** Implementation Details
+    Repository-Layout.md updates:
+    - Add =agentharborfs= to crate listing under AgentHarborFS section:
+      =agentharborfs= — High-level AgentHarborFS client library with transport abstraction (interpose/FUSE)
+    - Add =agentharborfs-test-helper= to crate listing:
+      =agentharborfs-test-helper= — Filesystem-agnostic test commands using raw libc
+    - Update description of =agentharborfs-interpose-e2e-tests= to note it now uses =agentharborfs= crate
+
+    README structure for agentharborfs crate:
+    #+begin_example
+    # agentharborfs
+
+    High-level AgentHarborFS client library with transport abstraction.
+
+    ## Overview
+    This crate provides a unified interface for interacting with AgentHarborFS,
+    abstracting over different transport backends:
+    - **Interpose mode**: DYLD_INSERT_LIBRARIES injection on macOS
+    - **FUSE mode**: User-space filesystem on Linux and macOS (macFUSE)
+
+    ## Usage
+    ```rust
+    use agentharborfs::{AgentHarborFsMode, Transport, BackstoreSpec};
+    use agentharborfs::modes::{InterposeMode, FuseMode};
+
+    let mode: Box<dyn AgentHarborFsMode> = match transport {
+        Transport::Interpose => Box::new(InterposeMode::new(config)),
+        Transport::Fuse => Box::new(FuseMode::new(config)),
+    };
+
+    let working_dir = mode.setup(&config).await?;
+    let output = mode.execute_command("ls", &["-la"], &working_dir).await?;
+    mode.teardown().await?;
+    ```
+
+    ## Capabilities
+    Different modes support different capabilities. Use `mode.supports(Capability::X)`
+    to check before using capability-specific features.
+    #+end_example
+
+*** Key Source Files
+    - specs/Repository-Layout.md - Main repository layout documentation
+    - CLAUDE.md - Project-level AI assistant instructions
+    - crates/agentharborfs/README.md - New crate README
+    - crates/agentharborfs-e2e-tests/README.md - E2E tests README
+
+*** Implementation Notes
+    Completed 2026-01-14:
+
+    - Updated =specs/Repository-Layout.md=:
+      - Added =agentharborfs= crate to top-level layout and crate mapping
+      - Added =agentharborfs-e2e-tests= crate to layout
+      - Updated AgentHarborFS crate listing with all related crates
+
+    - Created =crates/agentharborfs/README.md= with:
+      - Overview of transport abstraction (Interpose/FUSE)
+      - =AgentHarborFsMode= trait usage examples
+      - Capability checking examples
+      - =ModeConfig= configuration examples
+      - Platform support table
+      - Environment variables documentation
+
+    - Updated =crates/agentharborfs-e2e-tests/README.md= with:
+      - Architecture overview for renamed crate
+      - Complete test command table (filesystem-agnostic and macOS-specific)
+      - Running tests via Justfile and cargo
+      - Environment variables for transport/backstore selection
+      - Transport mode explanations
+
+    - Updated =tests/fs-snapshots-test-harness/README.md=:
+      - Added section on AgentHarborFS transport support
+      - Documented =AGENTHARBORFS_TRANSPORT= environment variable usage
+
+    - Updated =CLAUDE.md= with:
+      - AgentHarborFS FUSE Testing section
+      - Commands for =build-fuse-test-binaries=, =test-agentharborfs-fuse=, =test-agentharborfs-shared=
+      - Environment variables for transport and backstore selection
+
+    - =AgentHarborFsMode= trait already has comprehensive inline documentation
+
+*** Outstanding Tasks
+
+* References
+
+** AgentHarborFS Specifications (what the tests verify)
+   - [[file:../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]] - Main AgentHarborFS specification (core filesystem semantics)
+   - [[file:../specs/AgentHarborFS/AgentHarborFS-Core.md][AgentHarborFS-Core.md]] - Core library design and VFS architecture
+   - [[file:../specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md][AgentHarborFS-Snapshots-and-Branching.md]] - Snapshot and branch semantics
+   - [[file:../specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md][AgentHarborFS-FUSE-Adapter.md]] - FUSE adapter specification
+   - [[file:../specs/AgentHarborFS/AgentHarborFS-Control-Messages.md][AgentHarborFS-Control-Messages.md]] - Control plane protocol
+   - [[file:../specs/AgentHarborFS/AgentHarborFS-Permissions.md][AgentHarborFS-Permissions.md]] - Permission model and enforcement
+   - [[file:../specs/AgentHarborFS/macOS-FS-Hooks.md][macOS-FS-Hooks.md]] - macOS interpose/DYLD injection approach
+
+** Related Status Files
+   - [[file:AgentHarborFS/AgentHarborFS.status.md][AgentHarborFS.status.md]] - Overall AgentHarborFS implementation status
+   - [[file:AgentHarborFS/FUSE.status.md][FUSE.status.md]] - FUSE adapter implementation status
+
+** Testing Architecture
+   - [[file:../specs/Testing-Architecture.md][Testing-Architecture.md]] - Project-wide testing strategy
+   - [[file:../specs/AgentHarborFS/AgentHarborFS-Core-Testing.md][AgentHarborFS-Core-Testing.md]] - AgentHarborFS core testing approach
+
+** Repository Structure
+   - [[file:../specs/Repository-Layout.md][Repository-Layout.md]] - Crate organization and naming
+
+** Current Implementation (to be refactored)
+   - [[file:../../crates/agentharborfs-interpose-e2e-tests/src/mac/test_helper_macos.rs][test_helper_macos.rs]] - Current test helper with ~50 commands
+   - [[file:../../crates/agentharborfs-interpose-e2e-tests/src/lib.rs][agentharborfs-interpose-e2e-tests/lib.rs]] - Current interpose test infrastructure
+   - [[file:../../tests/fs-snapshots-test-harness/src/agentharborfs.rs][fs-snapshots-test-harness/agentharborfs.rs]] - Existing FuseHarness implementation
+   - [[file:../../crates/agentharborfs-fuse-host/src/main.rs][agentharborfs-fuse-host/main.rs]] - FUSE host binary (for standalone mode)

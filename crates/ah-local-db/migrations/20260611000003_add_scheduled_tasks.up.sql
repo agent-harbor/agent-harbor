@@ -1,6 +1,6 @@
 -- Scheduled Tasks S.1: persistence schema.
 --
--- See specs/Public/Scheduled-Tasks.md §"Database schema".
+-- See specs/Scheduled-Tasks.md §"Database schema".
 --
 -- A Scheduled Task is a regular Agent Harbor task whose trigger is a
 -- time-based schedule (cron, interval, or RRULE subset) rather than a

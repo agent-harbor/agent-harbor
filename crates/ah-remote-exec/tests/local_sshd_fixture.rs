@@ -9,7 +9,7 @@
 //! executor. It is the foundation every loopback remote-session test builds on.
 //!
 //! @tag ah-remote-exec ssh-remote-sessions m1 fixture layer2
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(all(unix, feature = "test-support"))]
 
@@ -21,7 +21,7 @@ use std::time::Duration;
 /// authenticated with the generated ephemeral key.
 ///
 /// @tag ah-remote-exec ssh-remote-sessions m1 fixture layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn local_sshd_fixture_accepts_key_auth() {
     let sshd = match LocalSshd::start() {

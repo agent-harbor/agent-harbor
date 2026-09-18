@@ -853,7 +853,7 @@ impl AgentSoftware {
     /// It records, per Extra *piece* (skill file, MCP server, plugin), whether
     /// Agent Harbor's Extras translator has a **verified native
     /// materialization surface** for this agent, following the honest-unknown
-    /// discipline of the [Agent-Capability-Model](../../../specs/Public/Agent-Capability-Model.md):
+    /// discipline of the [Agent-Capability-Model](../../../specs/Agent-Capability-Model.md):
     ///
     /// - [`ExtraPieceSupport::Supported`] names the concrete surface the piece
     ///   materializes to (e.g. `.claude/skills/<name>/SKILL.md`, `.mcp.json`,

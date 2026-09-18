@@ -9,7 +9,7 @@
 //! which lets that executor serve SEVERAL teams within its org: one row grants
 //! the executor to one additional team.
 //!
-//! See specs/Public/Organizations-and-Teams.md (§Implementation Scope →
+//! See specs/Organizations-and-Teams.md (§Implementation Scope →
 //! Executors) and Org-Team.milestones.org (OT5).
 //!
 //! ## Isolation

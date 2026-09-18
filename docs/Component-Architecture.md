@@ -23,13 +23,13 @@ The system is shaped around one architectural rule:
 
 The cross-cutting spec for this rule is
 [`REST-Service/API.md` §"Single-topology architecture: persistent
-executor + server"](../specs/Public/REST-Service/API.md#single-topology-architecture-persistent-executor--server).
+executor + server"](../specs/REST-Service/API.md#single-topology-architecture-persistent-executor--server).
 The SC tracking plan is
-[`AH-Server-Consolidation.plan.org`](../specs/Public/AH-Server-Consolidation.plan.org).
+[`AH-Server-Consolidation.plan.org`](../milestones/AH-Server-Consolidation.plan.org).
 Two consolidated indices catalogue the deferred work:
-[`Linux-Build-Host-Required-Work.md`](../specs/Public/Linux-Build-Host-Required-Work.md)
+[`Linux-Build-Host-Required-Work.md`](../specs/Linux-Build-Host-Required-Work.md)
 (needs a Linux build host) and
-[`Accumulated-Followups.md`](../specs/Public/Accumulated-Followups.md)
+[`Accumulated-Followups.md`](../specs/Accumulated-Followups.md)
 (host-portable follow-ups).
 
 ## Overview
@@ -41,13 +41,13 @@ Kubernetes pod — runs **at most two** long-lived AH processes:
 
 | Process                      | Role     | Binary subcommand            | Spec                                                                                       |
 | ---------------------------- | -------- | ---------------------------- | ------------------------------------------------------------------------------------------ |
-| `ah server start`            | server   | `ah server start`            | [`AH-Server-Consolidation.plan.org`](../specs/Public/AH-Server-Consolidation.plan.org) SC2 |
-| `ah server enrollment-agent` | executor | `ah server enrollment-agent` | [`Executor-Enrollment.md`](../specs/Public/Executor-Enrollment.md) §2                      |
+| `ah server start`            | server   | `ah server start`            | [`AH-Server-Consolidation.plan.org`](../milestones/AH-Server-Consolidation.plan.org) SC2 |
+| `ah server enrollment-agent` | executor | `ah server enrollment-agent` | [`Executor-Enrollment.md`](../specs/Executor-Enrollment.md) §2                      |
 
 Both are the same `ah` binary launched with different subcommands. On
 a workstation they are both auto-spawned on demand the first time any
 `ah <anything>` invocation needs them (see
-[`Auto-Daemonization.md`](../specs/Public/Auto-Daemonization.md)). On
+[`Auto-Daemonization.md`](../specs/Auto-Daemonization.md)). On
 a shared host an operator installs supervised units (systemd /
 launchd / Windows SCM) that own the lifecycle.
 
@@ -74,7 +74,7 @@ loopback REST port + control-socket path into the PID file, and
 idles out after a configurable inactivity window (default 24 h).
 
 PID-file paths (the file format is the JSON schema in
-[`Auto-Daemonization.md` §_PID file schema_](../specs/Public/Auto-Daemonization.md#pid-file-schema)):
+[`Auto-Daemonization.md` §_PID file schema_](../specs/Auto-Daemonization.md#pid-file-schema)):
 
 - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid`
 - macOS: `~/Library/Application Support/agent-harbor/server.pid`
@@ -116,9 +116,9 @@ ships in **two parallel flavours per OS family**:
 
 Recipes pick a flavour with `[base].flavor = "nixos" | "ubuntu"`.
 The governing specs are
-[`Cloud-VM-Base-Images.md` §3.1](../specs/Public/Cloud-VM-Base-Images.md#31-linux-image-flavors-sc27)
+[`Cloud-VM-Base-Images.md` §3.1](../specs/Cloud-VM-Base-Images.md#31-linux-image-flavors-sc27)
 (VMs) and
-[`Nix-Devcontainer/Devcontainer-Design.md` §"Layered Images"](../specs/Public/Nix-Devcontainer/Devcontainer-Design.md)
+[`Nix-Devcontainer/Devcontainer-Design.md` §"Layered Images"](../specs/Nix-Devcontainer/Devcontainer-Design.md)
 (devcontainers).
 
 ---
@@ -352,7 +352,7 @@ running tests or harness scripts. They are not part of a release.
 The Layer-2 base images and the macOS `.app` bundle ship third-party
 agent binaries alongside `ah` so that the direct launchers in §1.1
 work without an extra install step. The set is documented in
-[`3rd-Party-Agents/`](../specs/Public/3rd-Party-Agents/) and in the
+[`3rd-Party-Agents/`](../specs/3rd-Party-Agents/) and in the
 per-agent `AgentExecutor` impls under `crates/ah-agents/src/`. The
 binaries are:
 
@@ -408,8 +408,8 @@ produces a tarball with no system-wide install.
 `packaging/docker/` + `packaging/devcontainers/` produce the OCI
 images published to `ghcr.io/agent-harbor/...`. The full inventory
 (VM bases, devcontainer bases, KubeVirt container-disk images) is
-documented in [`Cloud-VM-Base-Images.md`](../specs/Public/Cloud-VM-Base-Images.md)
-and [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Public/Nix-Devcontainer/Devcontainer-Design.md).
+documented in [`Cloud-VM-Base-Images.md`](../specs/Cloud-VM-Base-Images.md)
+and [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Nix-Devcontainer/Devcontainer-Design.md).
 
 ### 1.4.4 Windows — MSI installer
 
@@ -430,7 +430,7 @@ the shared `webui/shared/` ViewModels into editor-native UI
 plugins.
 
 The umbrella spec is
-[`specs/Public/Editor-Support/Editor-Support.md`](../specs/Public/Editor-Support/Editor-Support.md);
+[`specs/Editor-Support/Editor-Support.md`](../specs/Editor-Support/Editor-Support.md);
 each editor has its own PRD listed below.
 
 ### 1.5.1 `ide-plugins/vscode/` — VS Code / Cursor / Windsurf / VSCodium extension
@@ -502,7 +502,7 @@ can drive VS Code's nested webview iframes); see
 `package.json::scripts` (`test:wdio:*`).
 
 Spec.
-[`specs/Public/Editor-Support/VS-Code-Extension-PRD.md`](../specs/Public/Editor-Support/VS-Code-Extension-PRD.md).
+[`specs/Editor-Support/VS-Code-Extension-PRD.md`](../specs/Editor-Support/VS-Code-Extension-PRD.md).
 
 ### 1.5.2 `ide-plugins/emacs/` — GNU Emacs 29+ package
 
@@ -551,7 +551,7 @@ line connection indicator, `C-c h` prefix keymap, Magit-aware
 SCM integration, sandbox indicator on workspace buffers.
 
 Spec.
-[`specs/Public/Editor-Support/Emacs-Extension-PRD.md`](../specs/Public/Editor-Support/Emacs-Extension-PRD.md).
+[`specs/Editor-Support/Emacs-Extension-PRD.md`](../specs/Editor-Support/Emacs-Extension-PRD.md).
 
 ### 1.5.3 `ide-plugins/nvim/` — Neovim 0.10+ plugin (+ Vim 9 shim)
 
@@ -603,7 +603,7 @@ the Vim 9 fallback host at
 `tests/ide-e2e/vim/tests/support/vim9_host.rs`, §4.35).
 
 Spec.
-[`specs/Public/Editor-Support/Vim-Extension-PRD.md`](../specs/Public/Editor-Support/Vim-Extension-PRD.md).
+[`specs/Editor-Support/Vim-Extension-PRD.md`](../specs/Editor-Support/Vim-Extension-PRD.md).
 
 ---
 
@@ -620,7 +620,7 @@ Source-of-truth inventory:
 | Crate                            | Output                                                                                              | Crate-type                  | Loaded into                                                                                                                                                                                                                                                                                                                                                                                                              |
 | -------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `ah-command-trace-shim`          | `libah_command_trace_shim.{so,dylib}` / `.dll`                                                      | `cdylib`                    | Every recorded agent process (and its descendants).                                                                                                                                                                                                                                                                                                                                                                      |
-| `agentharborfs-interpose-shim`   | `libagentharborfs_interpose_shim.dylib` (macOS/Linux), `agentharborfs_interpose_shim.dll` (Windows) | `cdylib`                    | Every process that opts into the AgentHarborFS **interpose filesystem transport** (`--fs-snapshots agentharborfs-interpose`). Not macOS-only: the Windows build is the subject of `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`. Distinct from `ah-sandbox-interpose-shim` on the row below, which is the _sandbox-isolation_ shim — see `Local-Sandboxing-on-Windows.md` § 1.1 for the two axes. |
+| `agentharborfs-interpose-shim`   | `libagentharborfs_interpose_shim.dylib` (macOS/Linux), `agentharborfs_interpose_shim.dll` (Windows) | `cdylib`                    | Every process that opts into the AgentHarborFS **interpose filesystem transport** (`--fs-snapshots agentharborfs-interpose`). Not macOS-only: the Windows build is the subject of `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`. Distinct from `ah-sandbox-interpose-shim` on the row below, which is the _sandbox-isolation_ shim — see `Local-Sandboxing-on-Windows.md` § 1.1 for the two axes. |
 | `ah-sandbox-interpose-shim`      | `ah_sandbox_interpose_shim.dll` (Windows-only)                                                      | `cdylib`                    | Sandboxed processes on Windows; intercepts filesystem, network, and process-creation calls.                                                                                                                                                                                                                                                                                                                              |
 | `agentharborfs-ffi`              | `libagentharborfs_ffi.{a,dylib,dll}`                                                                | `cdylib`+`staticlib`+`rlib` | Linked into the FSKit extension bundle (statically) and into language bindings (dynamically).                                                                                                                                                                                                                                                                                                                            |
 | `agentharborfs-fskit-sys`        | `libagentharborfs_fskit_sys.{a,dylib}`                                                              | `staticlib`+`cdylib`+`rlib` | The C ABI surface the macOS FSKit extension consumes from Swift.                                                                                                                                                                                                                                                                                                                                                         |
@@ -653,7 +653,7 @@ triggering shipped in SC31 (see §3.3, §6.3).
 > `--fs-snapshots agentharborfs-interpose`. § 2.3's
 > `ah-sandbox-interpose-shim` implements the **sandbox isolation mode**
 > selected by `--sandbox-mode interpose`. They are orthogonal and both can
-> be loaded at once; see `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+> be loaded at once; see `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
 > § 1.1. On Windows the shipping filesystem transport is WinFsp, so this
 > crate is a measurement instrument and parity vehicle there, not the
 > product path.
@@ -753,10 +753,10 @@ This is the consolidation of what used to be two processes
 (`ah daemon serve` + `ah server start` access-point), per SC2.
 
 **Spec.**
-[`AH-Server-Consolidation.plan.org`](../specs/Public/AH-Server-Consolidation.plan.org)
+[`AH-Server-Consolidation.plan.org`](../milestones/AH-Server-Consolidation.plan.org)
 SC2 (consolidation contract);
-[`Auto-Daemonization.md`](../specs/Public/Auto-Daemonization.md)
-(lifecycle); [`REST-Service/API.md`](../specs/Public/REST-Service/API.md)
+[`Auto-Daemonization.md`](../specs/Auto-Daemonization.md)
+(lifecycle); [`REST-Service/API.md`](../specs/REST-Service/API.md)
 (REST contract).
 
 **Key source files.**
@@ -895,7 +895,7 @@ execution: spawning agent processes, recording PTY + LLM-API + command
 traces, materializing workspaces, streaming AHR records and pull-RPC
 responses back to whichever server owns the session. One daemon per
 host, multiplexing N enrolled servers per
-[`Executor-Enrollment.md` §2.2](../specs/Public/Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
+[`Executor-Enrollment.md` §2.2](../specs/Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
 
 This is the M1-LR1 enrollment-agent, untouched by the SC2 server
 consolidation. On a workstation it auto-spawns and enrolls with the
@@ -907,16 +907,16 @@ inside every VM/container the host launches — this is the SC8 / SC10
 
 **SC32 — Unified RunningAgent surface.** Each spawned agent process
 is addressed through the `RunningAgent` trait
-([`RunningAgent.md`](../specs/Public/RunningAgent.md)). The daemon
+([`RunningAgent.md`](../specs/RunningAgent.md)). The daemon
 holds `AcpRunningAgent` for ACP agents, `PtyRunningAgent` for TUI
 agents, and exposes both behind the same REST endpoints
 (`POST /sessions/{id}/input | /model | /permissions/{req_id}`) so
 the local server's in-process clients and remote `RemoteRunningAgent`
 callers share one wire protocol.
 
-**Spec.** [`Executor-Enrollment.md`](../specs/Public/Executor-Enrollment.md);
-[`Cloud-VM-Bootstrap-Wire.md`](../specs/Public/Cloud-VM-Bootstrap-Wire.md)
-for the bootstrap handoff; [`RunningAgent.md`](../specs/Public/RunningAgent.md)
+**Spec.** [`Executor-Enrollment.md`](../specs/Executor-Enrollment.md);
+[`Cloud-VM-Bootstrap-Wire.md`](../specs/Cloud-VM-Bootstrap-Wire.md)
+for the bootstrap handoff; [`RunningAgent.md`](../specs/RunningAgent.md)
 for the SC32 trait.
 
 **Key source files.**
@@ -1044,7 +1044,7 @@ branch's `/branches/<id>/...` exec path, and threads an
 `AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim handler so
 each `FileWrite` event captures a CoW snapshot — completing the
 `AHR-Event-Fusion.md` §Design primary trigger contract and closing
-[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
+[`Accumulated-Followups.md` §1.2](../specs/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
 
 ## 3.4 Per-session passthrough recorder
 
@@ -1056,7 +1056,7 @@ observer interface the command-trace shim, the LLM proxy, and the
 session-file watcher push records into.
 
 In SC32 the recorder is surfaced through `PtyRunningAgent`
-([`RunningAgent.md`](../specs/Public/RunningAgent.md)) so the same
+([`RunningAgent.md`](../specs/RunningAgent.md)) so the same
 REST endpoints that drive ACP agents also drive PTY-recorded ones.
 
 ## 3.5 Per-session TLS MITM proxy
@@ -1103,7 +1103,7 @@ to a tmux session (Part 3.8). Holds:
 **Multiplexer detection.** `ah health`. Operation: exercised in
 `just manual-test-tui` and the `manual-test-tui-remote` harness.
 
-**Spec.** [`TUI-PRD.md`](../specs/Public/TUI-PRD.md).
+**Spec.** [`TUI-PRD.md`](../specs/TUI-PRD.md).
 
 ## 3.8 Multiplexer server
 
@@ -1142,7 +1142,7 @@ the SwiftUI host app at `apps/macos/AgentHarbor/`.
 | `electron-test-integration`       | Minimal mock server (`webui/mock-server/`)            | Fast CI; HTML + `/health` endpoint only      |
 | `electron-dev`                    | External server                                       | Development with hot-reload WebUI            |
 
-**Spec.** [`Agent-Harbor-GUI.md`](../specs/Public/Agent-Harbor-GUI.md).
+**Spec.** [`Agent-Harbor-GUI.md`](../specs/Agent-Harbor-GUI.md).
 
 ## 3.10 `ah webui` standalone server mode
 
@@ -1275,10 +1275,10 @@ the SC4 recipe-driver tests).
 All eleven cloud impls additionally implement `CloudOrchestrator`
 (see §4.1.1).
 
-**Specs.** [`Project-VM-Recipes.md`](../specs/Public/Project-VM-Recipes.md);
-[`Cloud-VM-Adapters.md`](../specs/Public/Cloud-VM-Adapters.md) +
-[`Cloud-VM-Adapters.status.md`](../specs/Public/Cloud-VM-Adapters.status.md);
-[`Cloud-VM-Bootstrap-Wire.md`](../specs/Public/Cloud-VM-Bootstrap-Wire.md).
+**Specs.** [`Project-VM-Recipes.md`](../specs/Project-VM-Recipes.md);
+[`Cloud-VM-Adapters.md`](../specs/Cloud-VM-Adapters.md) +
+[`Cloud-VM-Adapters.status.md`](../milestones/Cloud-VM-Adapters.status.md);
+[`Cloud-VM-Bootstrap-Wire.md`](../specs/Cloud-VM-Bootstrap-Wire.md).
 
 ### 4.1.1 `CloudOrchestrator` extension trait
 
@@ -1312,7 +1312,7 @@ closing the loop for callers that arrive over the ACP UDS.
 The transport for `RemoteRunningAgent` is abstracted by
 `crates/ah-running-agent/src/remote.rs::RemoteAgentTransport`.
 
-**Spec.** [`RunningAgent.md`](../specs/Public/RunningAgent.md).
+**Spec.** [`RunningAgent.md`](../specs/RunningAgent.md).
 
 ## 4.3 `IdentityProvider` (PKI plug-in point)
 
@@ -1342,8 +1342,8 @@ backoff.
 `crates/ah-enroll-config/src/lib.rs::IdentityProviderKind` is the
 on-disk discriminator written into `enrollments.toml`.
 
-**Spec.** [`Executor-Enrollment.md`](../specs/Public/Executor-Enrollment.md) §§3.3-3.7;
-[`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md).
+**Spec.** [`Executor-Enrollment.md`](../specs/Executor-Enrollment.md) §§3.3-3.7;
+[`Credentials-Integration-Audit.md`](../specs/Credentials-Integration-Audit.md).
 
 ## 4.4 `FsSnapshotProvider` (snapshot/branch plug-in point)
 
@@ -1370,7 +1370,7 @@ Test impls:
   (not directly an `FsSnapshotProvider` but used in tests of the
   trait's consumers).
 
-**Spec.** [`AgentHarborFS/AgentHarborFS.md`](../specs/Public/AgentHarborFS/AgentHarborFS.md).
+**Spec.** [`AgentHarborFS/AgentHarborFS.md`](../specs/AgentHarborFS/AgentHarborFS.md).
 
 ### 4.4.1 `AgentHarborFsMode` (AgentHarborFS transport sub-trait)
 
@@ -1415,7 +1415,7 @@ And the native one:
   multiplexer for users without an external one (tabs, splits, full
   vt100 emulation).
 
-**Spec.** [`Terminal-Multiplexers/TUI-Multiplexers-Overview.md`](../specs/Public/Terminal-Multiplexers/TUI-Multiplexers-Overview.md).
+**Spec.** [`Terminal-Multiplexers/TUI-Multiplexers-Overview.md`](../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md).
 
 ## 4.6 `LocalServices` (in-VM service plug-in point)
 
@@ -1512,7 +1512,7 @@ the runtime resolver (`ah_full_path`, agent enumeration) consumed by
 the direct launchers.
 
 **Specs.** Per-agent docs under
-[`specs/Public/3rd-Party-Agents/`](../specs/Public/3rd-Party-Agents/).
+[`specs/3rd-Party-Agents/`](../specs/3rd-Party-Agents/).
 
 ## 4.10 `VmSessionLauncher` (sandbox-launch plug-in point)
 
@@ -1567,10 +1567,10 @@ implementation in its respective `src/<cloud>.rs` covers the three
 sources. Additional sources discussed in the SC20 spec —
 `ImpersonateServiceAccount`, `Vault`, `OidcWorkloadIdentity` — are
 follow-up items tracked in
-[`Credentials-Integration-Audit.md` §§2-3](../specs/Public/Credentials-Integration-Audit.md#2-authn-surfaces).
+[`Credentials-Integration-Audit.md` §§2-3](../specs/Credentials-Integration-Audit.md#2-authn-surfaces).
 
-**Spec.** [`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md);
-[`Credentials-Integration-Guide.md`](../specs/Public/Credentials-Integration-Guide.md).
+**Spec.** [`Credentials-Integration-Audit.md`](../specs/Credentials-Integration-Audit.md);
+[`Credentials-Integration-Guide.md`](../specs/Credentials-Integration-Guide.md).
 
 ## 4.13 `AhrUploader` (upstream AHR push)
 
@@ -1814,8 +1814,8 @@ Inbound dispatchers in `crates/ah-rest-server/src/<chat>_inbound.rs`
 `github_inbound`, `linear_inbound`, `channel_inbound`).
 
 Per-adapter docs under
-[`Agent-Messaging-and-Presence-Adapters.md`](../specs/Public/Agent-Messaging-and-Presence-Adapters.md)
-and [`Bluesky-Channel.milestones.org`](../specs/Public/Bluesky-Channel.milestones.org).
+[`Agent-Messaging-and-Presence-Adapters.md`](../specs/Agent-Messaging-and-Presence-Adapters.md)
+and [`Bluesky-Channel.milestones.org`](../milestones/Bluesky-Channel.milestones.org).
 
 ## 4.30 Voice / ASR / TTS / VAD
 
@@ -1868,9 +1868,9 @@ pipeline.
 single production impl that wires capture → VAD → ASR → response
 handling → TTS together).
 
-**Specs.** [`Voice-Backend-System.md`](../specs/Public/Voice-Backend-System.md);
-[`Voice-Channel.md`](../specs/Public/Voice-Channel.md);
-[`Voice-Local-Backends.status.md`](../specs/Public/Voice-Local-Backends.status.md).
+**Specs.** [`Voice-Backend-System.md`](../specs/Voice-Backend-System.md);
+[`Voice-Channel.md`](../specs/Voice-Channel.md);
+[`Voice-Local-Backends.status.md`](../milestones/Voice-Local-Backends.status.md).
 
 ## 4.31 Hang-diagnostics classifiers
 
@@ -1922,9 +1922,9 @@ and `get(id)` looks up by stable id. Each adapter also maps
 browser-driver `DriverEvent`s into `ProviderEvent { Stage |
 Stream | Result }` via `decode_provider_event`. Per-cloud status
 docs at
-[`specs/Public/Cloud-Providers/`](../specs/Public/Cloud-Providers/)
+[`specs/Cloud-Providers/`](../specs/Cloud-Providers/)
 (one `.status.md` per adapter); the broader story is
-[`Cloud-Automation.status.md`](../specs/Public/Cloud-Automation.status.md).
+[`Cloud-Automation.status.md`](../milestones/Cloud-Automation.status.md).
 
 ## 4.35 `EditorHost` (IDE E2E harness plug-in)
 
@@ -1957,7 +1957,7 @@ VS Code is not driven via `EditorHost` — the VS Code WDIO
 harness lives separately under `ide-plugins/vscode/test/wdio/`
 because only WDIO + `wdio-vscode-service` can step into VS
 Code's deeply nested webview iframes (see §1.5.1 and
-[`Repository-Layout.md` §IDE plugins structure](../specs/Public/Repository-Layout.md)).
+[`Repository-Layout.md` §IDE plugins structure](../specs/Repository-Layout.md)).
 
 Page-object helpers consuming `&mut dyn EditorHost` live in
 `tests/ide-e2e/harness/src/page_objects/mod.rs` (sidebar,
@@ -1965,7 +1965,7 @@ activity-card timeline, task-entry view, reply overlay,
 notifications, etc.).
 
 Spec.
-[`specs/Public/Editor-Support/Editor-Support.md`](../specs/Public/Editor-Support/Editor-Support.md).
+[`specs/Editor-Support/Editor-Support.md`](../specs/Editor-Support/Editor-Support.md).
 
 ## 4.36 `Convertible` (LLM-API proxy request/response translation)
 
@@ -1974,7 +1974,7 @@ responses between provider wire formats. The proxy can present a
 single canonical client-facing format while routing to providers
 that expect a different one — the heart of the cross-provider
 substitution story in
-[`LLM-API-Proxy-MITM.status.md`](../specs/Public/LLM-API-Proxy-MITM.status.md).
+[`LLM-API-Proxy-MITM.status.md`](../milestones/LLM-API-Proxy-MITM.status.md).
 
 **Trait.** `crates/llm-api-proxy/src/converters/mod.rs::Convertible`
 
@@ -2091,7 +2091,7 @@ know where one tool call ends and the next begins.
 Both traits are extension-shaped: adding a new third-party agent
 (§4.9) typically requires adding a matching `AgentOutputMatcher`
 and `SessionFileWatcher`. Per-agent docs under
-[`specs/Public/3rd-Party-Agents/`](../specs/Public/3rd-Party-Agents/).
+[`specs/3rd-Party-Agents/`](../specs/3rd-Party-Agents/).
 
 ## 4.39 `CredentialAcquirer` (per-agent login flow)
 
@@ -2117,7 +2117,7 @@ captured here flow through the shared credential store consumed
 by §4.12 `CloudCredentials` and the SC20 enrollment chain.
 
 Spec.
-[`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md).
+[`Credentials-Integration-Audit.md`](../specs/Credentials-Integration-Audit.md).
 
 ## 4.40 `ProvisionStep` (executor provisioning pipeline plug-in)
 
@@ -2193,7 +2193,7 @@ Supporting traits: `request_attention.rs::DesktopHandoffUrlResolver`,
 `SessionTtlGuard`.
 
 Spec.
-[`Notification-Routing.md`](../specs/Public/Notification-Routing.md).
+[`Notification-Routing.md`](../specs/Notification-Routing.md).
 
 ## 4.42 `ConversationalChannel` + `BotWorkerFactory` (chat adapter runtime)
 
@@ -2224,9 +2224,9 @@ GitLab. Each `Real*Client` is also the corresponding §4.29
 `crates/ah-bot-manager/src/supervisor.rs`.
 
 Spec.
-[`Agent-Messaging-and-Presence-Adapters.md`](../specs/Public/Agent-Messaging-and-Presence-Adapters.md);
+[`Agent-Messaging-and-Presence-Adapters.md`](../specs/Agent-Messaging-and-Presence-Adapters.md);
 the per-platform `*-Chat.milestones.org` files under
-`specs/Public/`.
+`specs/`.
 
 ## 4.43 `SystemTaskHandler` + `FireDispatcher` (scheduled tasks runtime)
 
@@ -2405,7 +2405,7 @@ core; SC11 added Docker dispatch; SC22 added the operator polish
 (`promote`, `shell`, `import`, `gc` with `--older-than`); SC27 + SC28
 landed the two-flavour split for Layer 2.
 
-**Spec.** [`Project-VM-Recipes.md`](../specs/Public/Project-VM-Recipes.md).
+**Spec.** [`Project-VM-Recipes.md`](../specs/Project-VM-Recipes.md).
 
 ## 5.1 The layered model
 
@@ -2418,7 +2418,7 @@ landed the two-flavour split for Layer 2.
 
 Layer 3 is the focus of SC4-SC11-SC22; the cache key composition is
 the deterministic-rebuild contract per
-[`Project-VM-Recipes.md` §_Cache key composition_](../specs/Public/Project-VM-Recipes.md#cache-key-composition).
+[`Project-VM-Recipes.md` §_Cache key composition_](../specs/Project-VM-Recipes.md#cache-key-composition).
 The key combines: base image content digest, recipe TOML hash, every
 stage's input glob blob-sha256, every secret/host*file's
 \_non-secret* metadata, and `ah --self-digest` (the SHA-256 of the
@@ -2440,7 +2440,7 @@ flavour-specific variants (`Dockerfile.nixos`, `Dockerfile.ubuntu`,
 `Dockerfile.legacy-hybrid`) dispatched by the recipe driver.
 
 Build commands and the GHCR publish pipeline are documented in
-[`Linux-Build-Host-Required-Work.md` §§3-5](../specs/Public/Linux-Build-Host-Required-Work.md);
+[`Linux-Build-Host-Required-Work.md` §§3-5](../specs/Linux-Build-Host-Required-Work.md);
 they require a Linux build host with substantial disk.
 
 ## 5.3 Recipe format + `ah vm build`
@@ -2474,7 +2474,7 @@ the top-level `ah --self-digest`.
 `ah vm starting-point` produces a Layer 4 artifact from a Layer 3
 image — a session's workspace + branch state. The
 session-starting-points contract lives in
-[`Session-Starting-Points.md`](../specs/Public/Session-Starting-Points.md);
+[`Session-Starting-Points.md`](../specs/Session-Starting-Points.md);
 the implementation entry point is `crates/ah-starting-point/` (the
 `StartingPointProvider` trait + impls, §4.22).
 
@@ -2486,9 +2486,9 @@ The Agent Harbor Recording (AHR) format is a compressed binary log
 of all events produced during a session. One AHR file per session;
 the ground truth for replay and review.
 
-**Spec.** [`AHR-Event-Fusion.md`](../specs/Public/AHR-Event-Fusion.md)
+**Spec.** [`AHR-Event-Fusion.md`](../specs/AHR-Event-Fusion.md)
 (observer fusion model);
-[`ah-agent-record.md`](../specs/Public/ah-agent-record.md)
+[`ah-agent-record.md`](../specs/ah-agent-record.md)
 (`ah agent record` CLI).
 
 **Key source files.**
@@ -2499,7 +2499,7 @@ the ground truth for replay and review.
   multi-observer PTY wrapper consumed by both the host's `ah agent
 record` and the in-VM `InVmLocalServices::execute_agent`. In SC32
   the recorder is surfaced through `PtyRunningAgent`
-  ([`RunningAgent.md`](../specs/Public/RunningAgent.md)) so the same
+  ([`RunningAgent.md`](../specs/RunningAgent.md)) so the same
   REST endpoints that drive ACP agents also drive PTY-recorded ones.
 - `crates/ah-daemon/src/uploader.rs::AhrUploader` — the streaming
   uploader (§4.13).
@@ -2588,11 +2588,11 @@ SC20 finalized the SC20 charter's "drop into an existing company
 cluster" goal: identity sources, human-user authn, route authz, and
 the audit trail are now all pluggable rather than SPIFFE-only.
 
-**Spec.** [`Executor-Enrollment.md`](../specs/Public/Executor-Enrollment.md)
+**Spec.** [`Executor-Enrollment.md`](../specs/Executor-Enrollment.md)
 §§3.3-3.7;
-[`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md)
+[`Credentials-Integration-Audit.md`](../specs/Credentials-Integration-Audit.md)
 (what's wired vs stubbed today);
-[`Credentials-Integration-Guide.md`](../specs/Public/Credentials-Integration-Guide.md)
+[`Credentials-Integration-Guide.md`](../specs/Credentials-Integration-Guide.md)
 (operator setup walkthroughs).
 
 ## 7.1 `IdentityProvider` implementations
@@ -2610,7 +2610,7 @@ is the only authz gate enforced today.
 
 OIDC issuer-URL discovery, asymmetric JWKS, and a generic per-route
 RBAC engine are tracked in
-[`Credentials-Integration-Audit.md` §§2-3](../specs/Public/Credentials-Integration-Audit.md#2-authn-surfaces);
+[`Credentials-Integration-Audit.md` §§2-3](../specs/Credentials-Integration-Audit.md#2-authn-surfaces);
 they are the SC20 follow-up items.
 
 ## 7.3 RBAC
@@ -2635,7 +2635,7 @@ a follow-up tracked alongside the RBAC engine.
 The §7.1 IdentityProvider model assumes a long-lived host that can
 run `spire-agent`. Ephemeral cloud VMs spawned per session take a
 different path defined by
-[`Cloud-VM-Bootstrap-Wire.md`](../specs/Public/Cloud-VM-Bootstrap-Wire.md)
+[`Cloud-VM-Bootstrap-Wire.md`](../specs/Cloud-VM-Bootstrap-Wire.md)
 (the BI1-BI5 + LR\* tracks):
 
 1. Host server mints a short-lived (≤ 15 min, single-use) JWT scoped
@@ -2652,7 +2652,7 @@ different path defined by
    path.
 3. At first boot the in-VM `ah server bootstrap-from-carrier`
    (oneshot `ah-bootstrap.service`) reads the carrier, scrubs it
-   per [§6 IMDS-leak guards](../specs/Public/Cloud-VM-Bootstrap-Wire.md#6-imds-leak-guards-in-image),
+   per [§6 IMDS-leak guards](../specs/Cloud-VM-Bootstrap-Wire.md#6-imds-leak-guards-in-image),
    seeds one row into
    `/var/lib/ah/enrollment-daemon/enrollments.toml`, and signals
    the long-lived `ah-enrollment-daemon.service` to redeem.
@@ -2668,7 +2668,7 @@ available — the in-VM agent fetches the cloud's signed identity
 instead of the JWT, removing the token from the trust path.
 Implemented today: AWS / GCP / Azure verifiers (SC13). OCI / K8s
 projected ServiceAccount / Nomad workload identity verifiers are
-tracked as [`Accumulated-Followups.md` §4.1](../specs/Public/Accumulated-Followups.md#41-iid_oci-k8s_projected_token-nomad_workload_identity-enrollment-handlers).
+tracked as [`Accumulated-Followups.md` §4.1](../specs/Accumulated-Followups.md#41-iid_oci-k8s_projected_token-nomad_workload_identity-enrollment-handlers).
 
 ---
 
@@ -2684,7 +2684,7 @@ integrated with terminal multiplexers (see §4.5). Provides a
 task-centric interface with real-time activity streaming and
 keyboard-driven navigation.
 
-**Spec.** [`TUI-PRD.md`](../specs/Public/TUI-PRD.md).
+**Spec.** [`TUI-PRD.md`](../specs/TUI-PRD.md).
 
 **Key source files.**
 
@@ -2712,7 +2712,7 @@ mode (spawns a real ACP agent and renders activity) and in two
 testing modes (scenario playback and full-stack via `just
 manual-test-agent-start`).
 
-**Spec.** [`ACP.md`](../specs/Public/ACP.md).
+**Spec.** [`ACP.md`](../specs/ACP.md).
 
 **Key source files.**
 
@@ -2745,7 +2745,7 @@ Browser-based interface for task creation, monitoring, and
 management. SolidJS-based; real-time activity streaming via SSE;
 IDE integration launchers (VS Code, Cursor, Windsurf).
 
-**Spec.** [`WebUI-PRD.md`](../specs/Public/WebUI-PRD.md).
+**Spec.** [`WebUI-PRD.md`](../specs/WebUI-PRD.md).
 
 **Key source files.**
 
@@ -2764,7 +2764,7 @@ running and prints its REST URL.
 
 Process layout in Part 3.9.
 
-**Spec.** [`Agent-Harbor-GUI.md`](../specs/Public/Agent-Harbor-GUI.md).
+**Spec.** [`Agent-Harbor-GUI.md`](../specs/Agent-Harbor-GUI.md).
 
 **Key source files.**
 
@@ -2798,8 +2798,8 @@ are deployed together (`ah server start` hosts both the open-source
 REST surface and the platform-bot surfaces) but architecturally
 separate.
 
-**Spec.** [`Platform-Commercial.md`](../specs/Public/Platform-Commercial.md);
-[`Platform-Login-and-Credential-Sync.md`](../specs/Public/Platform-Login-and-Credential-Sync.md).
+**Spec.** [`Platform-Commercial.md`](../specs/Platform-Commercial.md);
+[`Platform-Login-and-Credential-Sync.md`](../specs/Platform-Login-and-Credential-Sync.md).
 
 **Crates** (under `platform/crates/`):
 
@@ -2819,7 +2819,7 @@ separate.
 
 ## 9.1 Credentials management + sync
 
-Per [`Credentials-Management.md`](../specs/Public/Credentials-Management.md)
+Per [`Credentials-Management.md`](../specs/Credentials-Management.md)
 the open-source `ah credentials` command manages third-party agent
 tokens (Codex / Claude / Cursor / Gemini). The platform layer adds
 multi-tenant sync — a developer logs into the platform once and
@@ -2827,8 +2827,8 @@ their local `ah credentials store` is synced to other workstations
 through the commercial cloud.
 
 The integration audit + guide
-([`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md),
-[`Credentials-Integration-Guide.md`](../specs/Public/Credentials-Integration-Guide.md))
+([`Credentials-Integration-Audit.md`](../specs/Credentials-Integration-Audit.md),
+[`Credentials-Integration-Guide.md`](../specs/Credentials-Integration-Guide.md))
 are the SC20 deliverables that document what's wired today and how
 an operator drops AH into an existing IdP/PKI/RBAC stack.
 
@@ -2858,8 +2858,8 @@ from snapshots, and process-scoped filesystem views. On macOS,
 integrates with the AgentHarborFS interpose shim for zero-overhead data
 I/O while maintaining overlay semantics through API interposition.
 
-**Spec.** [`AgentHarborFS/AgentHarborFS.md`](../specs/Public/AgentHarborFS/AgentHarborFS.md);
-[`AgentHarborFS/macOS-FS-Hooks.md`](../specs/Public/AgentHarborFS/macOS-FS-Hooks.md).
+**Spec.** [`AgentHarborFS/AgentHarborFS.md`](../specs/AgentHarborFS/AgentHarborFS.md);
+[`AgentHarborFS/macOS-FS-Hooks.md`](../specs/AgentHarborFS/macOS-FS-Hooks.md).
 
 **Key source files.**
 
@@ -2918,7 +2918,7 @@ branch's `/branches/<id>/...` exec path, and threads an
 `AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim handler so
 each `FileWrite` event captures a CoW snapshot — completing the
 `AHR-Event-Fusion.md` §Design primary trigger contract and closing
-[`Accumulated-Followups.md` §1.2](../specs/Public/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
+[`Accumulated-Followups.md` §1.2](../specs/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
 The dispatcher's `LocalServices` methods (`read_branch_file`,
 `branch_diff`, `branch_status`, …) now consult `agentharborfs_sessions`
 first so they operate on the live CoW overlay; sessions without an
@@ -2949,7 +2949,7 @@ is the public proof of the end-to-end loop.
 
 **What the TUI sees.** Once SC32 lands fully, the TUI's session view
 holds a `RemoteRunningAgent`
-([`RunningAgent.md`](../specs/Public/RunningAgent.md)) against the
+([`RunningAgent.md`](../specs/RunningAgent.md)) against the
 local daemon's REST API. Whether the agent is running in-process,
 in a devcontainer, or in an LR3 VM is invisible to the TUI: the same
 `send_input` / `subscribe_events` / `stop` calls work end-to-end.
@@ -2966,7 +2966,7 @@ schema/contract.
 
 The single REST surface is hosted by `ah server start`. 63 handler
 modules under `crates/ah-rest-server/src/handlers/`. Contract:
-[`REST-Service/API.md`](../specs/Public/REST-Service/API.md). OpenAPI
+[`REST-Service/API.md`](../specs/REST-Service/API.md). OpenAPI
 assembly at `crates/ah-rest-server/src/handlers/openapi.rs`. Typed
 clients: `crates/ah-rest-client/`, `crates/ah-rest-client-mock/`,
 `crates/ah-rest-mock-client/`.
@@ -3225,60 +3225,60 @@ canonical replacement.
 
 ## B.1 SC plan + status indices
 
-- [`AH-Server-Consolidation.plan.org`](../specs/Public/AH-Server-Consolidation.plan.org) —
+- [`AH-Server-Consolidation.plan.org`](../milestones/AH-Server-Consolidation.plan.org) —
   the master SC1-SC32 tracking plan and per-milestone test matrix.
-- [`Linux-Build-Host-Required-Work.md`](../specs/Public/Linux-Build-Host-Required-Work.md) —
+- [`Linux-Build-Host-Required-Work.md`](../specs/Linux-Build-Host-Required-Work.md) —
   SC29 consolidated index of deferrals that need a Linux build host.
-- [`Accumulated-Followups.md`](../specs/Public/Accumulated-Followups.md) —
+- [`Accumulated-Followups.md`](../specs/Accumulated-Followups.md) —
   SC29 catalogue of host-portable follow-ups.
-- [`SC16-Stabilization-Report.md`](../specs/Public/SC16-Stabilization-Report.md) —
+- [`SC16-Stabilization-Report.md`](../specs/SC16-Stabilization-Report.md) —
   SC17-SC26 reconciliation closeout.
 
 ## B.2 Architectural specs
 
-- [`REST-Service/API.md`](../specs/Public/REST-Service/API.md) —
+- [`REST-Service/API.md`](../specs/REST-Service/API.md) —
   REST + single-topology contract.
-- [`Auto-Daemonization.md`](../specs/Public/Auto-Daemonization.md) —
+- [`Auto-Daemonization.md`](../specs/Auto-Daemonization.md) —
   on-demand spawn + idle shutdown + PID-file schema.
-- [`Executor-Enrollment.md`](../specs/Public/Executor-Enrollment.md) —
+- [`Executor-Enrollment.md`](../specs/Executor-Enrollment.md) —
   multi-server enrollment + IdentityProvider model.
-- [`RunningAgent.md`](../specs/Public/RunningAgent.md) —
+- [`RunningAgent.md`](../specs/RunningAgent.md) —
   SC32 unified agent surface.
-- [`Cloud-VM-Bootstrap-Wire.md`](../specs/Public/Cloud-VM-Bootstrap-Wire.md) —
+- [`Cloud-VM-Bootstrap-Wire.md`](../specs/Cloud-VM-Bootstrap-Wire.md) —
   BootstrapPayload + per-cloud carrier mapping.
-- [`Cloud-VM-Adapters.md`](../specs/Public/Cloud-VM-Adapters.md) +
-  [`Cloud-VM-Adapters.status.md`](../specs/Public/Cloud-VM-Adapters.status.md) —
+- [`Cloud-VM-Adapters.md`](../specs/Cloud-VM-Adapters.md) +
+  [`Cloud-VM-Adapters.status.md`](../milestones/Cloud-VM-Adapters.status.md) —
   the 11 cloud adapters + Kubernetes / KubeVirt / Nomad.
-- [`Cloud-VM-Base-Images.md`](../specs/Public/Cloud-VM-Base-Images.md) —
+- [`Cloud-VM-Base-Images.md`](../specs/Cloud-VM-Base-Images.md) —
   Layer-2 image lifecycle + two-flavour split.
-- [`Project-VM-Recipes.md`](../specs/Public/Project-VM-Recipes.md) —
+- [`Project-VM-Recipes.md`](../specs/Project-VM-Recipes.md) —
   recipe TOML + `ah vm build` driver.
-- [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Public/Nix-Devcontainer/Devcontainer-Design.md) —
+- [`Nix-Devcontainer/Devcontainer-Design.md`](../specs/Nix-Devcontainer/Devcontainer-Design.md) —
   devcontainer layered model.
-- [`Session-Starting-Points.md`](../specs/Public/Session-Starting-Points.md) —
+- [`Session-Starting-Points.md`](../specs/Session-Starting-Points.md) —
   Layer-4 starting-point contract.
-- [`SC8-In-VM-Recording.md`](../specs/Public/SC8-In-VM-Recording.md) —
+- [`SC8-In-VM-Recording.md`](../specs/SC8-In-VM-Recording.md) —
   in-VM recording stack.
-- [`AHR-Event-Fusion.md`](../specs/Public/AHR-Event-Fusion.md) —
+- [`AHR-Event-Fusion.md`](../specs/AHR-Event-Fusion.md) —
   multi-observer fusion model.
-- [`AgentHarborFS/AgentHarborFS.md`](../specs/Public/AgentHarborFS/AgentHarborFS.md),
-  [`AgentHarborFS/macOS-FS-Hooks.md`](../specs/Public/AgentHarborFS/macOS-FS-Hooks.md) —
+- [`AgentHarborFS/AgentHarborFS.md`](../specs/AgentHarborFS/AgentHarborFS.md),
+  [`AgentHarborFS/macOS-FS-Hooks.md`](../specs/AgentHarborFS/macOS-FS-Hooks.md) —
   AgentHarborFS architecture.
-- [`Credentials-Management.md`](../specs/Public/Credentials-Management.md) +
-  [`Credentials-Integration-Audit.md`](../specs/Public/Credentials-Integration-Audit.md) +
-  [`Credentials-Integration-Guide.md`](../specs/Public/Credentials-Integration-Guide.md) —
+- [`Credentials-Management.md`](../specs/Credentials-Management.md) +
+  [`Credentials-Integration-Audit.md`](../specs/Credentials-Integration-Audit.md) +
+  [`Credentials-Integration-Guide.md`](../specs/Credentials-Integration-Guide.md) —
   the SC20 credentials surface.
-- [`TUI-PRD.md`](../specs/Public/TUI-PRD.md),
-  [`WebUI-PRD.md`](../specs/Public/WebUI-PRD.md),
-  [`Agent-Harbor-GUI.md`](../specs/Public/Agent-Harbor-GUI.md) —
+- [`TUI-PRD.md`](../specs/TUI-PRD.md),
+  [`WebUI-PRD.md`](../specs/WebUI-PRD.md),
+  [`Agent-Harbor-GUI.md`](../specs/Agent-Harbor-GUI.md) —
   client surfaces.
-- [`Terminal-Multiplexers/TUI-Multiplexers-Overview.md`](../specs/Public/Terminal-Multiplexers/TUI-Multiplexers-Overview.md) —
+- [`Terminal-Multiplexers/TUI-Multiplexers-Overview.md`](../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md) —
   multiplexer plug-in point.
-- [`ACP.md`](../specs/Public/ACP.md) — Agent Client Protocol.
-- [`Platform-Commercial.md`](../specs/Public/Platform-Commercial.md),
-  [`Platform-Login-and-Credential-Sync.md`](../specs/Public/Platform-Login-and-Credential-Sync.md) —
+- [`ACP.md`](../specs/ACP.md) — Agent Client Protocol.
+- [`Platform-Commercial.md`](../specs/Platform-Commercial.md),
+  [`Platform-Login-and-Credential-Sync.md`](../specs/Platform-Login-and-Credential-Sync.md) —
   commercial platform layer.
-- [`3rd-Party-Agents/`](../specs/Public/3rd-Party-Agents/) —
+- [`3rd-Party-Agents/`](../specs/3rd-Party-Agents/) —
   per-agent integration docs.
-- [`Agent-Messaging-and-Presence-Adapters.md`](../specs/Public/Agent-Messaging-and-Presence-Adapters.md) —
+- [`Agent-Messaging-and-Presence-Adapters.md`](../specs/Agent-Messaging-and-Presence-Adapters.md) —
   chat adapter family.

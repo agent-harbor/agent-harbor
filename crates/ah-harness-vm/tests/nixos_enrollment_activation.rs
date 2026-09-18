@@ -31,7 +31,7 @@
 //! [`MANUAL_VALIDATION_PROCEDURE`] below; running it locally is what
 //! a reviewer should do to gate this milestone. The same procedure is
 //! mirrored under "Outstanding Tasks" in
-//! `specs/Public/Executor-Enrollment.plan.org` so it does not get
+//! `milestones/Executor-Enrollment.plan.org` so it does not get
 //! lost.
 //!
 //! Once the workspace grows a `nixos-vm` recipe under

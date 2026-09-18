@@ -18,7 +18,7 @@
  * The Synthesizer is responsible for rolling entries from Recent to Archive
  * and pruning Archive when the file approaches its token cap.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md (Learned-Context Supplement)
+ * @see specs/Long-Horizon-Task-Execution.md (Learned-Context Supplement)
  */
 
 import * as fs from 'node:fs/promises';

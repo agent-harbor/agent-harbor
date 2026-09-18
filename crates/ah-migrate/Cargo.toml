@@ -30,7 +30,7 @@ tokio = { workspace = true }
 # `MigrationError` is deliberately cause-free so process-level reporting cannot
 # print a credential-bearing DSN. Causes are therefore recoverable only from the
 # log, which makes `tracing` part of this crate's diagnostic contract rather
-# than an optional convenience. See specs/Public/Logging-Guidelines.md.
+# than an optional convenience. See specs/Logging-Guidelines.md.
 tracing = { workspace = true }
 url = { workspace = true }
 

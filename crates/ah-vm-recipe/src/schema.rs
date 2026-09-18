@@ -3,7 +3,7 @@
 
 //! Recipe schema — serde-derived Rust types mirroring the
 //! `.ah/vm-recipe.toml` format defined in
-//! [`specs/Public/Project-VM-Recipes.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
+//! [`specs/Project-VM-Recipes.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md).
 //!
 //! All structs use `#[serde(deny_unknown_fields)]` so typos in user
 //! recipes surface as errors rather than being silently ignored.
@@ -225,14 +225,14 @@ pub enum BaseKind {
     #[default]
     Vm,
     /// Docker / Podman container. See
-    /// `specs/Public/Project-VM-Recipes.md §"In-container bootstrap"`.
+    /// `specs/Project-VM-Recipes.md §"In-container bootstrap"`.
     Devcontainer,
 }
 
 /// `[base].flavor` — the AH Layer-2 base-image flavor a Linux project
 /// image is derived from (SC27 for VM bases, SC28 for devcontainer
 /// bases). macOS bases ignore the field. See
-/// `specs/Public/Project-VM-Recipes.md §"[base] block"`.
+/// `specs/Project-VM-Recipes.md §"[base] block"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BaseFlavor {
@@ -1544,7 +1544,7 @@ mod tests {
     }
 
     /// The full agent-harbor example from
-    /// `specs/Public/Project-VM-Recipes.md §"Complete example: agent-harbor"`.
+    /// `specs/Project-VM-Recipes.md §"Complete example: agent-harbor"`.
     /// Used to anchor the schema against the canonical worked example.
     const AGENT_HARBOR_RECIPE: &str = r#"
 [recipe]

@@ -3,7 +3,7 @@
 
 //! The Extras Marketplace registry: signed, versioned, content-addressed
 //! publishing and the fetch→verify half of install
-//! (`specs/Public/Extras.md` §"Extras Marketplace").
+//! (`specs/Extras.md` §"Extras Marketplace").
 //!
 //! A *registry* is a filesystem root (an outward Marketplace mirror, or a
 //! workspace's org-internal `.ah/org/extras/` set) laid out as:

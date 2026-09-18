@@ -163,5 +163,5 @@ npm run build
 
 ## Related Specifications
 
-- [User-Onboarding.md](../../../specs/Public/User-Onboarding.md) - Complete specification
-- [Packaging.status.org](../../../specs/Public/Packaging.status.org) - M30 milestone
+- [User-Onboarding.md](../../../specs/User-Onboarding.md) - Complete specification
+- [Packaging.status.org](../../../specs/Packaging.status.org) - M30 milestone

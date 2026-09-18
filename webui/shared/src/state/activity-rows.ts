@@ -12,7 +12,7 @@ import type { SessionEvent } from '../api.js';
 /**
  * Distinguishes between different types of tool/command executions.
  *
- * This type aligns with the canonical terminology defined in specs/Public/Glossary.md:
+ * This type aligns with the canonical terminology defined in specs/Glossary.md:
  *
  * - **ToolInvocation**: An LLM-initiated tool call (e.g., `fs/read`, `fs/write`, `web.run`).
  *   Code: `SessionEvent::ToolUse` / `SessionEvent::ToolResult` (core).
@@ -26,7 +26,7 @@ import type { SessionEvent } from '../api.js';
  *   Code: `SessionEvent::{CommandStart, CommandChunk, CommandEnd}` (core).
  *   UI: Typically does not create its own card; it augments the parent Shell Execution.
  *
- * @see specs/Public/Glossary.md for canonical definitions
+ * @see specs/Glossary.md for canonical definitions
  */
 export type ToolKind = 'ToolInvocation' | 'ShellExecution' | 'ProcessExecution';
 
@@ -65,7 +65,7 @@ const SHELL_EXECUTION_TOOL_NAMES = new Set([
  * @param event - The session event to classify
  * @returns The ToolKind classification, or undefined if not applicable
  *
- * @see specs/Public/Glossary.md for canonical terminology
+ * @see specs/Glossary.md for canonical terminology
  */
 export function deriveToolKind(event: SessionEvent): ToolKind | undefined {
   switch (event.type) {
@@ -114,12 +114,12 @@ export function deriveToolKind(event: SessionEvent): ToolKind | undefined {
  * This is **not** a full Activity Card; it is a summary line only.
  *
  * The optional `toolKind` field classifies the row according to canonical
- * terminology (see specs/Public/Glossary.md):
+ * terminology (see specs/Glossary.md):
  * - `ToolInvocation`: LLM-initiated tool calls
  * - `ShellExecution`: Shell commands via terminal/create
  * - `ProcessExecution`: Command-trace shim processes (future)
  *
- * @see specs/Public/Glossary.md for Activity Row definition
+ * @see specs/Glossary.md for Activity Row definition
  */
 export type ActivityRow =
   | { kind: 'thinking'; text: string; toolKind?: ToolKind }
@@ -136,7 +136,7 @@ export type ActivityRow =
  * - `ToolInvocation`: LLM-initiated tool calls (thinking, file_edit, non-shell tool_execution)
  * - `ShellExecution`: Shell commands (bash, shell, terminal tool_execution)
  *
- * @see specs/Public/Glossary.md for canonical definitions
+ * @see specs/Glossary.md for canonical definitions
  */
 /**
  * Helper to conditionally include toolKind in object spread.

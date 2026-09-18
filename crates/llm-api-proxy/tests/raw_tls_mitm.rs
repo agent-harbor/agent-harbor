@@ -158,7 +158,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
 /// than only on a hand-built `RequestTiming`.
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[tokio::test]
 async fn raw_tls_mitm_emits_live_request_timing() {
     let temp = tempdir().expect("tempdir");
@@ -1190,7 +1190,7 @@ async fn test_ahr_persists_shielded_form_only() {
 /// is byte-identical to the committed fixture. Proves the transparent stack and
 /// the mock stack converge on one mechanism with no divergence.
 ///
-/// @spec specs/Public/Agent-Request-Fixtures.md
+/// @spec specs/Agent-Request-Fixtures.md
 #[tokio::test]
 async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() {
     const AGENT: &str = "codex";

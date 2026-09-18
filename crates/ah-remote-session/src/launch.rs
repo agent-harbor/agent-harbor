@@ -243,7 +243,7 @@ mod tests {
     use ah_remote_exec::mock::MockRemoteExecutor;
 
     /// @tag ah-remote-session ssh-remote-sessions m1 launch
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn parses_ready_line_paths() {
         let line = "ah-remote-session-daemon ready fs=/run/s/fs.sock command-exec=/run/s/cmd.sock";
@@ -253,7 +253,7 @@ mod tests {
     }
 
     /// @tag ah-remote-session ssh-remote-sessions m1 launch
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn rejects_non_ready_line() {
         assert!(parse_ready_line("some other log line").is_none());
@@ -263,7 +263,7 @@ mod tests {
     /// observed under load.
     ///
     /// @tag ah-remote-session ssh-remote-sessions launch timeout
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn default_ready_timeout_allows_full_suite_startup_slack() {
         assert!(
@@ -292,7 +292,7 @@ mod tests {
     /// children (loopback FS interpose, §4.6).
     ///
     /// @tag ah-remote-session ssh-remote-sessions m8 launch fs-shim
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn daemon_command_includes_fs_shim_path_when_set() {
         let cmd = build_daemon_command(
@@ -312,7 +312,7 @@ mod tests {
     /// daemon then runs command-exec children without FS interpose).
     ///
     /// @tag ah-remote-session ssh-remote-sessions m8 launch fs-shim
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn daemon_command_omits_fs_shim_path_when_unset() {
         let cmd = build_daemon_command(
@@ -329,7 +329,7 @@ mod tests {
     /// and omitted otherwise (production leaves it unset).
     ///
     /// @tag ah-remote-session ssh-remote-sessions launch command-exec-nonce
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn daemon_command_wires_command_exec_nonce_when_set() {
         let opts = LaunchOptions {
@@ -356,7 +356,7 @@ mod tests {
     /// shim deployed (the in-place default), omits `--fs-shim-path`.
     ///
     /// @tag ah-remote-session ssh-remote-sessions m9 launch inplace
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn daemon_command_wires_inplace_mode_and_workdir() {
         let opts = LaunchOptions {
@@ -383,7 +383,7 @@ mod tests {
     /// Remote launches must not require Linux-only `setsid` on macOS remotes.
     ///
     /// @tag ah-remote-session ssh-remote-sessions launch portable-detach
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn launch_command_falls_back_when_setsid_is_missing() {
         let launch = build_launch_command(
@@ -413,7 +413,7 @@ mod tests {
     /// before executing even the initial detached-launch command.
     ///
     /// @tag ah-remote-session ssh-remote-sessions lifecycle idle-timeout
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[tokio::test]
     async fn invalid_launch_timeout_is_rejected_before_remote_execution() {
         let mut log = TestLog::new("invalid_launch_timeout_is_rejected_before_remote_execution");

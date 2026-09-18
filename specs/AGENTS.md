@@ -57,7 +57,7 @@ These reports will be forwarded to senior developers and management who may adju
 
 ### Integration with Long-Horizon Task Execution
 
-Status files are the primary coordination mechanism for the [Long-Horizon Task Execution](Public/Long-Horizon-Task-Execution.md) supervisor agent. The supervisor:
+Status files are the primary coordination mechanism for the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor agent. The supervisor:
 
 1. Reads the status file to understand current state
 2. Launches implementation agents to work on the next milestone

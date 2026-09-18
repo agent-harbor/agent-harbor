@@ -7,7 +7,7 @@
  * Renders the Analytics screen for one aggregation tier (session / project /
  * global): prevented halts, agent wait time, CPU/IO ratio, context-size heatmap
  * bucketed by agent role, models used, tokens, session activity, human response
- * time, and snapshots + disk footprint. Per `specs/Public/Session-Analytics.md`
+ * time, and snapshots + disk footprint. Per `specs/Session-Analytics.md`
  * §"Analytics Screen" and the entry points in `TUI-PRD.md` / `WebUI-PRD.md`.
  *
  * Pure view: all series/heatmap buckets come from the `analytics-view-vm`

@@ -4,7 +4,7 @@
 //! Server-side executor presence state machine (Milestone M14).
 //!
 //! Implements the per-executor presence FSM from
-//! `specs/Public/Executor-Enrollment.md §6.7.1`:
+//! `specs/Executor-Enrollment.md §6.7.1`:
 //!
 //! ```text
 //!   Available ─┬─(3 missed heartbeats)─→ Degraded

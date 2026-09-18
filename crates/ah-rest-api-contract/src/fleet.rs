@@ -22,7 +22,7 @@
 //! After fleet selection, a `FleetAssignment` describes which hosts were chosen
 //! and why (required by name, matched by shape, or optional).
 //!
-//! See: `specs/Public/Multi-OS-Testing.md` for detailed fleet orchestration behavior.
+//! See: `specs/Multi-OS-Testing.md` for detailed fleet orchestration behavior.
 
 use ah_domain_types::OperatingSystem;
 use schemars::JsonSchema;

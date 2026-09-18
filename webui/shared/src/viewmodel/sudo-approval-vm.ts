@@ -14,7 +14,7 @@
  * surfaced via getters, async ops driven through injected service callbacks so
  * the VM is deterministically testable.
  *
- * **Security guarantees** (per `specs/Public/Sandboxing/Sudo-Broker.md`):
+ * **Security guarantees** (per `specs/Sandboxing/Sudo-Broker.md`):
  * - When a request is unarmed (`armed === false`) and the user approves, the
  *   typed password rides out-of-band as the decision's transient `credential`.
  *   It is NEVER placed into the `SudoDecision` itself, NEVER stored beyond the

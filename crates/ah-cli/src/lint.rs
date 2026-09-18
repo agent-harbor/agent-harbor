@@ -6,7 +6,7 @@
 //! `ah lint` — Unified linting for AH-specific file formats.
 //!
 //! The milestone-file linter runs in-process here. It validates milestone
-//! files according to the specification in `specs/Public/Milestones-Files.md`
+//! files according to the specification in `specs/Milestones-Files.md`
 //! (also applied to legacy `.status.org` and `.plan.org` files). It checks:
 //!
 //! - Property syntax (must use :PROPERTIES: blocks, not #+PROPERTY:)
@@ -99,7 +99,7 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     }
 
     // Test-existence and path checking are both opt-in, per
-    // `specs/Public/Milestones-Files.md` §"Test Name Validation" /
+    // `specs/Milestones-Files.md` §"Test Name Validation" /
     // §"Path Validation": plain `ah lint` (what the pre-commit hook runs)
     // validates structure and vocabulary only. `check_paths` used to be
     // hard-wired to `false`, which made `check_file_paths` unreachable from

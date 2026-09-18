@@ -4,7 +4,7 @@
  *
  * Feedback module exports.
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M11, M16 milestones
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M11, M16 milestones
  */
 
 // Types

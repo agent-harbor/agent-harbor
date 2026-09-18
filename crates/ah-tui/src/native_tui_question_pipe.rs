@@ -33,7 +33,7 @@
 //!    the **proxy's upfront tool-call signal** when available
 //!    ([`RecorderQuestionPipe::set_proxy_question`]) — the proxy sees the exact
 //!    `request_user_input` / `AskUserQuestion` tool call at t0, BEFORE the agent
-//!    renders it (see `specs/Public/AHR-Event-Fusion.md`) — and is therefore the
+//!    renders it (see `specs/AHR-Event-Fusion.md`) — and is therefore the
 //!    authoritative source. When no proxy signal is present (e.g. a real agent
 //!    not behind our proxy) the pipe FALLS BACK to the screen-recognized content
 //!    ([`recognized_to_contract`]).
@@ -88,7 +88,7 @@ const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The authoritative question content the LLM API proxy extracted from the
 /// tool call BEFORE the agent rendered it (the "earliest signal" in
-/// `specs/Public/AHR-Event-Fusion.md`).
+/// `specs/AHR-Event-Fusion.md`).
 ///
 /// The proxy sees the exact `request_user_input` / `AskUserQuestion` / … tool
 /// use (prompt, options, kind, `tool_use_id`) at t0 — so this, not the

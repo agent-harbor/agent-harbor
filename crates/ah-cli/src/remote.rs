@@ -22,7 +22,7 @@
 //! flows through unchanged — only the *source* of the files and the PTY moves to
 //! the remote host.
 //!
-//! @spec specs/Public/SSH-Remote-Sessions.md §3, §4.1, §4.5, §4.6
+//! @spec specs/SSH-Remote-Sessions.md §3, §4.1, §4.5, §4.6
 
 use std::path::PathBuf;
 
@@ -799,7 +799,7 @@ mod tests {
     /// launcher takes the unchanged local path (no remote env, no session).
     ///
     /// @tag ah-cli ssh-remote-sessions m4
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn resolve_returns_none_without_remote() {
         let args = RemoteTaskArgs::default();
@@ -911,7 +911,7 @@ mod tests {
     /// provision source; their absence yields upload-only `Auto`.
     ///
     /// @tag ah-cli ssh-remote-sessions m11 provision
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn resolve_provision_source_from_flags() {
         use ah_remote_session::deploy::ProvisionSource;
@@ -970,7 +970,7 @@ mod tests {
     /// FD-less AgentHarborFS FS mode + the M3 command-exec selection hook.
     ///
     /// @tag ah-cli ssh-remote-sessions m4
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn remote_agent_env_wires_both_shims() {
         let fs = PathBuf::from("/tmp/fs.sock");

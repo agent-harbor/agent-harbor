@@ -1,0 +1,283 @@
+#+TITLE: AH-Lib Standard Library Modernization, Prompt Delivery, and Program Scaffold Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin AHLIB-M0
+  :last_updated: 2026-09-17
+  :current_milestone: AHLIB-M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Fully modernize ah-lib utilization: establish the canonical ah-lib-overview.md specification, implement two-tier system prompt delivery (CLI flags with assembly fallback), build the Program Mode ready-to-run scaffold project embodying the AI Development Guide, retire legacy --mode=transparent, enable zero-copy sandbox remounting, and verify end-to-end through real agent sessions using the LLM API Proxy.
+  :related_specs: [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib-overview.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Extras.md][Extras.md]], [[file:../specs/Workflows.md][Workflows.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :related_milestones: [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]] (M0 ah-lib layout, M1 packaging consolidation) ; [[file:Adaptive-Execution-Loops.milestones.org][Adaptive-Execution-Loops.milestones.org]] (M1 agentic, M4 smart, M5 program) ; [[file:Extras.milestones.org][Extras.milestones.org]] (EX4 launch injection, EX4b flagship e2e, EX14 per-role extras) ; [[file:Phase-Command-Consistency.milestones.org][Phase-Command-Consistency.milestones.org]] (M18 workflow engine sync)
+  :executive_summary: Bridges the architectural gap between high-level prompt assets in ah-lib and third-party agent execution. Resolves KV cache inefficiency by delivering static system prompts via agent CLI flags (--append-system-prompt / --system-prompt) with graceful fallback to prompt assembly. Turns Program Mode into an inspectable, ready-to-run modular project. Retires legacy transparent mode in favor of the Generalized Workflow Engine.
+  :END:
+
+* Context & Evolution from Prior Initiatives
+
+This campaign builds directly on four foundational milestone campaigns in Agent Harbor:
+
+1. **[[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]] (M0/M1)**: Established ~ah-lib/~ as a consolidated directory of runtime assets and built the initial ~crates/ah-lib-loader~ crate for embedded and filesystem resolution. This campaign extends that foundation by introducing the canonical overview specification, role-based prompts (~roles/~), engineering guides (~guides/~), and zero-copy sandbox remounting.
+2. **[[file:Adaptive-Execution-Loops.milestones.org][Adaptive-Execution-Loops.milestones.org]] (M1/M4/M5)**: Established the four Axis-A outer loop modes (=rigid=, =smart=, =agentic=, =program=). This campaign completes the Program Mode (=--loop=program=) contract by providing a ready-to-run scaffold project manifesting the AI Development Guide as runnable code, and retires the obsolete =--mode=transparent= legacy path.
+3. **[[file:Extras.milestones.org][Extras.milestones.org]] (EX4/EX4b/EX14)**: Built the agent capability matrix, vault credential injection, and the flagship real-session integration test (~e2e_extra_live_in_real_session_via_llm_proxy~) matrixed across Claude Code, Codex, and OpenCode. This campaign reuses the same LLM API Proxy harness to verify system prompt CLI delivery and benchmark prompt-as-index vs. native skill materialization.
+4. **[[file:Phase-Command-Consistency.milestones.org][Phase-Command-Consistency.milestones.org]] (M18)**: Unified command dispatch onto the Generalized Workflow Engine (~ah exec~). This campaign eliminates the residual dual-path routing in ~implement.rs~ so all milestone campaigns run strictly through the engine.
+
+* Milestones
+
+** AHLIB-M0: Canonical ah-lib-overview.md Spec & Removal of Legacy --mode=transparent
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: none
+   :prior_milestones: [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]] (M0), [[file:Adaptive-Execution-Loops.milestones.org][Adaptive-Execution-Loops.milestones.org]] (M5)
+   :verification_kind: command
+   :END:
+
+   Author the canonical ~specs/ah-lib/ah-lib-overview.md~ specification and eliminate the legacy ~--mode=transparent~ execution path in ~crates/ah-cli/src/implement.rs~, unifying all loop execution onto the Generalized Workflow Engine (~ah exec implement~).
+
+*** Modules to Study & Entry Points
+    - ~crates/ah-cli/src/implement.rs~:
+      - Lines 320–356: ~stays_on_the_native_driver()~ and the legacy branch check.
+      - Lines 535–565: ~run_native_loop_driver()~ and mode dispatch.
+      - Lines 748–840: ~setup_transparent_workspace()~ and source directory resolution.
+      - Lines 395–468: ~run_via_engine()~ — the modern path that all invocations must now take.
+    - ~crates/ah-cli/src/exec_cmd.rs~:
+      - Lines 30–80: ~ExecArgs::for_workflow()~ showing how ~ah exec~ routes to ~ah-lib/dist/workflows/<name>.js~.
+    - ~ah-lib/workflows/~:
+      - ~manager-transparent-mode.md~ and ~manager-opaque-mode.md~: legacy prompt sketches to be deleted.
+    - ~ah-lib/agents/~:
+      - ~Implementation-Agent.md~ and ~Manager-Agent.md~: legacy monolithic prompts to be refactored to point to ~roles/~.
+    - ~specs/Packaging.md~:
+      - Section "ah-lib Standard Library" (lines 393–450) to be updated with a link to ~ah-lib-overview.md~.
+
+*** Deliverables
+    - [ ] Create and commit ~specs/ah-lib/ah-lib-overview.md~ establishing the authoritative taxonomy, materialization contract, prompt-as-index model, and cross-references.
+    - [ ] Update ~specs/Packaging.md~ (§"ah-lib Standard Library"), ~specs/Workflows.md~, and ~specs/Long-Horizon-Task-Execution.md~ to cite the canonical overview.
+    - [ ] Remove ~--mode~ flag, ~setup_transparent_workspace~, ~stays_on_the_native_driver~, and ~run_native_loop_driver~ from ~crates/ah-cli/src/implement.rs~, routing all campaigns strictly through ~run_via_engine~.
+    - [ ] Remove obsolete workflow sketches ~ah-lib/workflows/manager-transparent-mode.md~ and ~ah-lib/workflows/manager-opaque-mode.md~.
+    - [ ] Refactor legacy monolithic prompts in ~ah-lib/agents/Implementation-Agent.md~ and ~ah-lib/agents/Manager-Agent.md~ to reference ~ah-lib/roles/~.
+
+*** Verification
+    - test_name: cargo test -p ah-cli --test implement
+      status: pending
+      description: Assert that ah-cli implementation tests compile and pass without referencing --mode transparent or stays_on_the_native_driver.
+    - test_name: git grep "stays_on_the_native_driver" crates/ah-cli/src/
+      status: pending
+      vacuity_guard: false
+      negative_control: true
+      description: Negative check asserting that stays_on_the_native_driver has been completely removed from ah-cli.
+
+** AHLIB-M1: TypeScript Loop Drivers: Role Prompt Resolution & Dispatch
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: AHLIB-M0
+   :prior_milestones: [[file:Adaptive-Execution-Loops.milestones.org][Adaptive-Execution-Loops.milestones.org]] (M1, M4)
+   :verification_kind: command
+   :END:
+
+   Implement role system prompt resolution and overlay evaluation in ~ah-lib/loops/utils.ts~, and wire role prompts into ~runSession~ calls across ~milestone-execution.ts~, ~smart~, and ~agentic~ loops.
+
+*** Modules to Study & Entry Points
+    - ~ah-lib/loops/milestone-execution.ts~:
+      - Line 600: ~role: 'reviewer'~ session dispatch.
+      - Line 672: ~role: 'implementation'~ session dispatch.
+      - Line 690: ~role: 'coordinator'~ session dispatch.
+      - Line 728: ~role: 'supervisor'~ session dispatch.
+      - Line 677: ~renderWorkflowTemplate('milestone-execution/implementation.md', ...)~.
+    - ~ah-lib/loops/utils.ts~:
+      - Lines 30–90: ~ahLibPath()~, ~ahLibCandidates()~ (resolving overlays such as ~.ah/ah-lib-overlay~).
+      - Lines 140–180: ~renderWorkflowTemplate()~ and template variable interpolation.
+    - ~ah-lib/loops/smart/implement.ts~ and ~ah-lib/loops/agentic/implement.ts~:
+      - Manager and supervisor prompt dispatch sites.
+    - ~specs/Configuration.md~:
+      - Section "[prompts]" specifying ~system-prompt-mode~ and per-role overrides (~prompts.roles.<role>~).
+
+*** Deliverables
+    - [ ] Implement ~resolveRolePrompt(role, config)~ in ~ah-lib/loops/utils.ts~ resolving ~prompts.roles.<role>~ from config, falling back to ~ah-lib/roles/<role>/lite-prompt.md~ (or ~full-prompt.md~), then root ~AH-lite-system-prompt.md~ across the overlay chain (~.ah/ah-lib-overlay~ -> workspace -> base).
+    - [ ] Update ~runSession()~ calls in ~ah-lib/loops/milestone-execution.ts~ (~implementation~, ~coordinator~, ~supervisor~, ~reviewer~) to attach ~systemPrompt~ and ~systemPromptMode~ alongside the task turn prompt.
+    - [ ] Update ~ah-lib/loops/smart/~ and ~ah-lib/loops/agentic/~ to resolve and dispatch role prompts.
+    - [ ] Add unit tests in ~ah-lib/tests/role-prompt-resolution.test.ts~ validating resolution precedence, overlay overrides, and fallback behavior.
+
+*** Verification
+    - test_name: node node_modules/typescript/bin/tsc -p ah-lib && vitest run --root ah-lib tests/role-prompt-resolution.test.ts
+      status: pending
+      description: Compile TypeScript in ah-lib and run Vitest suite asserting role prompt resolution across base and overlay paths.
+
+** AHLIB-M2: Program Mode Ready-to-Run Project Scaffold
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :requires: AHLIB-M1
+   :prior_milestones: [[file:Adaptive-Execution-Loops.milestones.org][Adaptive-Execution-Loops.milestones.org]] (M5), [[file:Phase-Command-Consistency.milestones.org][Phase-Command-Consistency.milestones.org]] (M18)
+   :verification_kind: command
+   :END:
+
+   Transform the Program Mode authoring workspace (~.ah/program-authoring/~) into a ready-to-run, richly commented Node project with modular entry points manifesting the AI Development Guide.
+
+*** Modules to Study & Entry Points
+    - ~ah-lib/loops/program/workspace.ts~:
+      - Lines 345–404: ~prepareAuthoringWorkspace()~ and ~package.json~ generation.
+      - Lines 206–215: ~ASSET_DIRECTORIES~ synced into authoring root.
+      - Lines 40–55: ~AUTHORING_PACKAGES~ (@agent-harbor/sdk, @agent-harbor/workflow-sdk).
+    - ~ah-lib/loops/program/implement.ts~:
+      - Lines 80–180: Program artifact execution, provenance verification (~task-loop.provenance.json~), and ~echoProgram()~.
+    - ~ah-lib/workflows/milestone-execution/program-authoring.md~:
+      - Prompt sent to the Manager agent directing loop authoring.
+    - ~ah-lib/guides/AI-Development-Guide.md~:
+      - The 4-phase lifecycle to model as concrete code modules: Research, Specification, Planning, Implementation/Review.
+
+*** Deliverables
+    - [ ] Create template project under ~ah-lib/templates/program-workspace/~:
+          ~package.json~ — runnable scripts (~start~, ~research~, ~spec~, ~plan~, ~implement~, ~review~)
+          ~README.md~ — architectural guide explaining entry points and SDK patterns to the Manager
+          ~src/index.mjs~ — default orchestrator connecting the lifecycle
+          ~src/research.mjs~ — multi-facet feature discovery and catalog mapping
+          ~src/spec.mjs~ — specification drafting and soundness refinement
+          ~src/plan.mjs~ — milestone decomposition and topological dependency sequencing
+          ~src/implement.mjs~ — milestone loop (implementer turn, coordinator audit, reviewer round, supervisor gate)
+          ~src/review.mjs~ — multi-lens adversarial review harness
+          ~src/common.mjs~ — shared SDK helpers and role prompt resolution
+    - [ ] Add exhaustive explanatory comments in every module explaining invariant rules (no frivolous mocks, vacuity guards, gate-enforced closure via ~ah milestone complete~).
+    - [ ] Update ~prepareAuthoringWorkspace()~ in ~ah-lib/loops/program/workspace.ts~ to seed the template project into ~.ah/program-authoring/~.
+    - [ ] Update ~ah-lib/workflows/milestone-execution/program-authoring.md~ instructing the Manager to read, understand, adapt if necessary, and run ~npm start~.
+    - [ ] Add integration test in ~ah-lib/tests/program-scaffold.test.ts~ proving the seeded workspace runs out-of-the-box.
+
+*** Verification
+    - test_name: vitest run --root ah-lib tests/program-scaffold.test.ts
+      status: pending
+      description: Verify that prepareAuthoringWorkspace creates all project modules and that npm start executes the default campaign cleanly.
+
+** AHLIB-M3: ah-lib-loader Rust Modernization (Roles & Guides Accessors)
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: AHLIB-M0
+   :prior_milestones: [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]] (M0)
+   :verification_kind: command
+   :END:
+
+   Extend ~crates/ah-lib-loader~ with typed accessors for role system prompts and engineering guides, respecting the overlay -> base -> embedded resolution chain.
+
+*** Modules to Study & Entry Points
+    - ~crates/ah-lib-loader/src/lib.rs~:
+      - Lines 115–189: ~AhLib~ struct, ~AhLib::new()~, and path resolution precedence.
+      - Lines 50–87: ~discover_packaged_ah_lib()~ and ~packaged_ah_lib_from_environment()~.
+      - Lines 190–254: Existing typed accessors (~review_agent~, ~skill~, ~agent_prompt~, ~workflow~, ~manager_template~).
+      - Lines 255–290: ~load_category_asset()~ internal dispatcher.
+    - ~crates/ah-cli/src/config.rs~:
+      - Loading of ~ah-lib.path~ and ~ah-lib.overlay-path~ configuration keys.
+
+*** Deliverables
+    - [ ] Add ~role_prompt(&self, role: &str, mode: &str) -> Result<String, AhLibError>~ to ~AhLib~ loading ~roles/<role>/<mode>-prompt.md~.
+    - [ ] Add ~root_prompt(&self, mode: &str) -> Result<String, AhLibError>~ to ~AhLib~ loading ~AH-<mode>-system-prompt.md~.
+    - [ ] Add ~guide(&self, name: &str) -> Result<String, AhLibError>~ to ~AhLib~ loading ~guides/<name>.md~.
+    - [ ] Support overlay patching for ~roles/~ and ~guides/~ via ~--ah-lib-overlay~ and ~.ah/ah-lib-overlay/~.
+    - [ ] Add unit tests in ~crates/ah-lib-loader/tests/roles_and_guides.rs~ verifying loading across embedded, filesystem base, and overlay directories.
+
+*** Verification
+    - test_name: cargo test -p ah-lib-loader --test roles_and_guides
+      status: pending
+      description: Run unit test suite in ah-lib-loader confirming typed loading of role prompts, root prompts, and guides.
+
+** AHLIB-M4: Rust Agent Adapters: CLI System Prompt Delivery & Fallback Assembly
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :requires: AHLIB-M3
+   :prior_milestones: [[file:Extras.milestones.org][Extras.milestones.org]] (EX2a, EX4a), [[file:Agent-Request-Fixtures.milestones.org][Agent-Request-Fixtures.milestones.org]] (ARF-M0..M4)
+   :verification_kind: command
+   :END:
+
+   Equip agent adapters in ~crates/ah-agents~ with system prompt capabilities, emitting agent-specific CLI flags or falling back to prompt assembly when unsupported.
+
+*** Modules to Study & Entry Points
+    - ~crates/ah-agents/src/traits.rs~:
+      - Lines 30–90: ~AgentCapabilities~ struct, capability predicates, and ~RunningAgent~ lifecycle.
+    - ~crates/ah-agents/src/claude.rs~:
+      - Lines 1470–1545: ~ClaudeCodeAgent::build_command()~, especially lines 1528–1529 where positional ~-- <prompt>~ is currently emitted.
+    - ~crates/ah-agents/src/codex.rs~:
+      - Lines 1200–1300: ~CodexAgent::build_command()~ and instruction delivery flags.
+    - ~crates/ah-agents/src/prompt_stdin.rs~:
+      - Fallback assembly logic and stdin formatting.
+    - ~crates/ah-rest-api/src/handlers/sessions.rs~ & ~crates/ah-session-manager/src/lib.rs~:
+      - ~SessionCreateRequest~ struct and handler.
+
+*** Deliverables
+    - [ ] Add ~append_system_prompt: bool~ and ~replace_system_prompt: bool~ to ~AgentCapabilities~ in ~crates/ah-agents/src/traits.rs~.
+    - [ ] Update ~ClaudeCodeAgent~ in ~crates/ah-agents/src/claude.rs~:
+          Declare ~append_system_prompt: true~, ~replace_system_prompt: true~
+          In ~build_command~, emit ~--append-system-prompt <file>~ for ~Lite~ mode and ~--system-prompt <file>~ for ~Full~ mode.
+    - [ ] Update ~CodexAgent~ in ~crates/ah-agents/src/codex.rs~:
+          Declare ~replace_system_prompt: true~ (emit ~--instruction <file>~).
+    - [ ] Implement automatic fallback in ~crates/ah-agents/src/prompt_stdin.rs~: when an adapter lacks the requested capability or mode is ~Assembly~, synthesize ~<system_instructions>...</system_instructions>~ at the top of the user prompt.
+    - [ ] Extend ~crates/ah-rest-api~ and ~ah-session-manager~ with ~system_prompt~ and ~system_prompt_mode~ fields on ~SessionCreateRequest~.
+    - [ ] Add unit tests in ~crates/ah-agents/tests/system_prompt_argv.rs~ asserting exact argv construction per agent.
+
+*** Verification
+    - test_name: cargo test -p ah-agents --test system_prompt_argv
+      status: pending
+      description: Verify exact CLI argument generation (--append-system-prompt, --system-prompt, --instruction) and assembly fallback across agent adapters.
+
+** AHLIB-M5: Sandbox Zero-Copy Remounting & Extras Skill Interop
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :requires: AHLIB-M4
+   :prior_milestones: [[file:Extras.milestones.org][Extras.milestones.org]] (EX4, EX7), [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]]
+   :verification_kind: command
+   :END:
+
+   Implement zero-copy read-only remounting of ~.ah/ah-lib~ into sandboxed sessions and connect ~ah-lib/skills/~ into the Extras skill-materialization pipeline.
+
+*** Modules to Study & Entry Points
+    - ~crates/agentharborfs/~ and ~crates/ah-core/src/sandboxing/~:
+      - Local sandbox mount setup across Linux mount namespaces, macOS FSKit, and WinFsp.
+    - ~crates/ah-agents/src/extras_install.rs~:
+      - Lines 40–120: Where skills are materialized for Codex (~CODEX_HOME/skills/~) and Claude Code (~.claude/skills/~).
+    - ~specs/Extras.md~:
+      - Section "Materialization and Confinement" (lines 580–650) detailing per-agent native skill layouts.
+
+*** Deliverables
+    - [ ] Configure sandbox managers (AgentHarborFS, FSKit, Linux mount namespaces, WinFsp) to bind-mount the active ~ah-lib~ directory read-only into ~.ah/ah-lib~ within the session sandbox root.
+    - [ ] Connect ~ah-lib/skills/~ into ~crates/ah-extras~ so standard library skills can optionally be materialized as vendor-native skills (e.g. ~.claude/skills/~, ~CODEX_HOME/skills/~).
+    - [ ] Add integration test in ~tests/sandboxing-tests/ah_lib_mount.rs~ asserting that child agent processes in isolated sandboxes can read ~.ah/ah-lib/guides/AI-Development-Guide.md~.
+
+*** Verification
+    - test_name: cargo test -p ah-core --test ah_lib_mount
+      status: pending
+      description: Verify that isolated sandboxes mount .ah/ah-lib read-only with correct file permissions and zero-copy performance.
+
+** AHLIB-M6: Flagship E2E Integration via LLM API Proxy & Agentic Performance Evaluation
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :requires: AHLIB-M2, AHLIB-M4, AHLIB-M5
+   :prior_milestones: [[file:Extras.milestones.org][Extras.milestones.org]] (EX4b flagship harness), [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+   :verification_kind: command
+   :END:
+
+   Validate the end-to-end prompt delivery and materialization pipeline using real agent binaries (Claude Code, Codex, OpenCode) through the LLM API Proxy with zero mocking outside the LLM server. Run a comparative performance evaluation between prompt-as-index and native skill materialization.
+
+*** Modules to Study & Entry Points
+    - ~tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs~:
+      - Lines 885–924: ~e2e_extra_live_in_real_session_via_llm_proxy()~, ~run_matrix_test()~, ~run_cell()~, ~CellSurface~.
+    - ~crates/llm-api-proxy/~:
+      - HTTP request interception and scripted completion proxy.
+    - ~docs/contributors/Designing-Automated-Tests.md~:
+      - Section "Decision Tree" (lines 13–36) and Section "Shared Infrastructure" (lines 38–100).
+
+*** Deliverables
+    - [ ] Implement flagship E2E test ~e2e_prompts_and_ah_lib_live_via_proxy~ in ~tests/e2e-tests/acp-client-runs-scenario/tests/prompts_live_launch.rs~ modeled after ~extras_live_launch.rs~.
+    - [ ] Assert that real ~ah claude~ and ~ah codex~ invocations pass system prompts via CLI flags, and that the proxy-captured LLM requests contain the expected system prompt blocks.
+    - [ ] Assert that unsupporting agents fall back to ~<system_instructions>~ in the first turn.
+    - [ ] Assert that the agent uses file-reading tools to read ~.ah/ah-lib/guides/AI-Development-Guide.md~ from the workspace.
+    - [ ] Conduct comparative evaluation: benchmark agent task success and token consumption between Prompt-as-Index vs. Native Skill Materialization.
+
+*** Verification
+    - test_name: cargo test -p acp-client-runs-scenario --test prompts_live_launch -- --nocapture
+      status: pending
+      description: Execute the flagship E2E integration test across the agent matrix through the LLM API Proxy.

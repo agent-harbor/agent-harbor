@@ -350,8 +350,8 @@ proof that it blocks the original attack.
 ## Review System References
 
 The reusable review prompts live in `ah-lib/review-agents/`. The CLI contract is
-documented in `specs/Public/CLI.md`. Research that informed the reviewer design
-belongs in `specs/Research/Agentic-Security-Review-Prompting.md`, not in this
+documented in `specs/CLI.md`. Research that informed the reviewer design
+belongs in `docs/research/Agentic-Security-Review-Prompting.md`, not in this
 operator guide.
 
 ## Test Standards

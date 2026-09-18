@@ -1,0 +1,1192 @@
+#+TITLE: Organization/Team Separation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: OT1–OT7 are complete. OT8's product-owned migrator, hosted parity catalog, current reviewed platform security layer, and explicit signed transaction propagation for the exact audited 23 request / 19 cross-org worker / three direct worker product relations are integrated. The added request-only =repos= relation is wired through the genuine project/repository, semantic-search, and snapshot authorization paths; every PostgreSQL RepoStore operation uses one typed signed transaction under the restricted request login, while the explicit local constructor remains SQLite-only. The separate =RepositoryCatalogStore=/=repository_catalog=/=repository_metadata= subsystem is not used by those endpoints and remains open. The newer product-owned =session_delivery_operations= relation remains separately converged onto its dedicated delivery role rather than being added to the pinned platform registries. Tenant-bound Admin/WebUI authority parity now covers tenant detail/update/delete, quota read/update, usage, API-key lifecycle, portal tenant/quota/usage/support, organization-filtered audit history/events, and hosted pre-org API-key authentication through the validated production constructor and real routers. API-key authentication rejects anything other than the exact =ah_= plus 64-hex wire shape before resolver/database/Argon2 work, then uses a distinct typed maintenance/JIT resolver for only the read-only candidate SELECT, full Argon2 verification, and an exact key/org/hash/lifecycle re-read plus =last_used_at= stamp in one locked signed request-role tenant transaction. The constructors validate the exact request and maintenance principals, safe distinct JIT login, complete hosted security catalog, signer, and catalog identity before retaining either pool; rejected construction/attachment and shutdown close both owned pools. Test cleanup requires server-observed zero backends through a bounded catalog poll, including the SQLx =after_connect=/PostgreSQL retirement race, without a fixed-delay acceptance path. The distinct fallible local constructor accepts only SQLite. Support-ticket collision retry and its audit append remain in the same signed transaction. The canonical final-source Admin API package passes 62/62 with zero skipped (wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=); the mandatory resolver selector passes its selected test 1/1 with zero ignored and 61 selector-excluded (wrapper run =7cdb7ca146c08b8d1fcfbee9dbdfd135=; nextest run =822613c7-9e2b-4296-950a-a9bcc18d5568=). Hosted global tenant list/create and unfiltered audit history remain fail-closed pending separately typed global-read/write authorities; possessing the credential resolver does not enable them. Initial default-org enrollment/session/WebUI operation can use either an org-bound portal session or a verified API key, but secure multi-org WebUI provisioning is still a critical blocker. Delegated-agent/chat-install relations and global supervisors remain unported. The immediate source gate is fresh hosted Access Point VM and relevant CI evidence for the independently reviewed reconciliation between reviewed PR head =fb6eeb91388156a80871ef2fd85ebeaf1983c23f= and exact current =dev= =47f7a9df37eb159bf2432c8b039080876372d9db=. AHPR-M01 exact-legacy artifact publication, private-infrastructure deployment, independently authorized four-process observation, production cutover/expansion/current rollout, executor/WebUI smoke evidence, and the irreversible lifecycle launch remain separate open gates; this implementation/test evidence is not a deploy-ready claim.
+  :last_updated: 2026-09-16
+  :current_milestone: OT8 (in progress)
+  :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. OT1–OT7 required no data migration; OT8 adds deployed-schema compatibility for the earlier tenant-to-org rename.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Execute the organization/team separation designed in Organizations-and-Teams.md: the organization (the `orgs` entity, formerly `tenants`) stays the billing + row-level-security isolation boundary; a team is a first-class sub-unit that owns workspaces, dashboards, the repository catalog, and sessions via a nullable `team_id` sub-scope. Global users may belong to multiple teams across multiple orgs; an active (org, team) selection scopes the dashboards. Executors are org-enrolled (all teams) or team-enrolled. Team membership composes with org-context authority (AND-gate), never widening it. Billing stays at the org; usage rolls up from teams. OT1–OT7 authored the team schema in its target shape without a team-data backfill. OT8 safely crosses the earlier tenant-to-org rename in deployed PostgreSQL. Wire the config org/team tier split onto the Configuration-System Reform, and add commercial-WebUI team management.
+  :related_specs: [[file:../specs/Organizations-and-Teams.md][Organizations and Teams — Design]], [[file:../specs/Configuration.md][Configuration]], [[file:Configuration-System-Reform.milestones.org][Configuration-System-Reform.milestones.org]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Organizational-Context.md][Organizational Context]], [[file:../specs/Session-Sharing.md][Session Sharing]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :END:
+
+  This is the execution plan for the model in
+  [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]] (§Implementation
+  Scope + §Resolved decisions). The `tenants`→`orgs` / `tenant_id`→`org_id` entity
+  rename was originally completed separately (the isolation primitive
+  `TenantContext`/`TenantId` is retained); OT1–OT7 build on the `orgs` entity and
+  add the `team` sub-scope. OT8 now owns the additive compatibility needed to
+  cross that earlier rename in a deployed PostgreSQL database. Team is never an
+  isolation boundary — the org (`org_id`, scoped by the `TenantContext`
+  isolation primitive) remains the RLS key.
+
+* Milestones
+
+** OT1: Org/team schema (teams, team_members, team_id sub-scope)
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Add a `teams` table (dual-authored SQLite + Postgres twin + platform
+      schema) `(id, org_id → orgs(id), name, slug, status, created_at, …)`,
+      `UNIQUE(org_id, slug)`; a team belongs to exactly one org (no re-parenting).
+      (Migration `20260723000002_add_teams_and_team_id` (SQLite + postgres twin) +
+      the platform `schema/sqlite.sql` + `schema/postgres.sql` authoritative twins,
+      placed after `org_members`.)
+    - [X] Add a general `team_members` relation `(id, team_id → teams(id), org_id
+      denormalized, user_id → users(id), role, status, …)`, partial-unique
+      `(team_id, user_id) WHERE status='active'` — modeled on `org_members`,
+      distinct from the crypto-only `vault_team_members`.
+      (NOTE: the `vault_team_members.team_id → teams(id)` FK is DEFERRED to OT3 —
+      the credential-vault store currently inserts free-form `team_id` values
+      (its tests use the literal "team"), a hard FK would break those existing
+      inserts, and on Postgres `vault_team_members` is created ~100 migrations
+      before `teams` so an in-place FK add is impossible. OT3 disambiguates the
+      three "team" concepts and can migrate the vault store to real team ids.)
+    - [X] Add a nullable `team_id` sub-scope column (NULL ⇒ org-level) to the
+      team-owned tables: `workspaces`, `repos`, `repository_catalog`, `sessions`,
+      `tasks`, `drafts`, `starting_points`, session/task satellites, the
+      scheduling/delegated tables, and the executor tables. Org/billing/isolation
+      tables stay org-only.
+      (Added to 20 SQLite tables / 13 Postgres tables (the strict-subset PG set):
+      the core 7 + session/task satellites (task_launch_params, events,
+      fs_snapshots, feedback_requests, session_suggestions) + scheduling
+      (scheduled_tasks(+_runs/_run_extras/_wakeup_signals)) + delegated
+      (delegated_agents, delegated_agent_workspace_templates) + executor gateways
+      (executor_gateways, hosted_executor_assignments). DEFERRED to OT5: the
+      executor tables that carry NO org_id today (managed_executors,
+      executor_features, issued_svids) and `instance_leases.team_id` FK repoint —
+      OT5 adds their team scope with executor_team_authorizations. Excluded (not
+      team-owned): agents/runtimes registries, chat/external-routing tables
+      (later resolved-decision), per-agent usage/quota counters.)
+    - [X] RLS stays org-keyed: add `teams`/`team_members` to the `tenant_tables[]`
+      array (they carry the denormalized `org_id`); add NO `team_id` RLS predicate
+      and NO `current_team_id()` GUC. Team filtering is `WHERE team_id = …` in
+      application queries only.
+      (Appended `'teams'`/`'team_members'` to `tenant_tables[]` in platform
+      `schema/rls.sql`, mirroring the config_fragments/config_files precedent;
+      no GUC, no team predicate. The `schema/mod.rs` `TENANT_SCOPED_TABLES` const
+      was intentionally NOT changed — same array-only pattern as config_fragments;
+      RLS is applied via the catalog-guarded loop, not boot-asserted.)
+    - [X] No data migration: schema is authored in target shape (no default-team
+      backfill, no reconciliation) — there are no deployments.
+
+*** Verification
+    - test_name: test_teams_and_team_members_schema_roundtrip
+      description: The teams and team_members tables exist per backend with the modeled columns/indexes; a team references exactly one org and cannot be re-parented.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_schema_ot1.rs
+    - test_name: test_org_stays_rls_boundary_team_is_subscope
+      description: RLS keys on org_id (teams/team_members inherit the org policy via denormalized org_id); team_id is a nullable app-layer sub-scope that cannot cross orgs.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_schema_ot1.rs
+    - test_name: test_team_owned_tables_have_nullable_team_id
+      description: The team-owned tables carry a nullable team_id (NULL = org-level) while org/billing/isolation tables do not.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_schema_ot1.rs
+
+** OT2: TeamContext plumbing + active-team resolution
+   :PROPERTIES:
+   :status: completed
+   :depends_on: OT1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Add `TeamId` and `TeamContext { tenant: TenantContext, team: Option<TeamId> }`
+      wrapping the unchanged `TenantContext` isolation primitive
+      (`crates/ah-local-db/src/tenant.rs`); re-export from `lib.rs`.
+      (TeamContext composes the byte-for-byte-unchanged TenantContext; team is a
+      nullable intra-org refinement, `None` ⇒ org-level.)
+    - [X] Add `active_team_id` to `Claims` (`crates/ah-rest-server/src/auth.rs`) and
+      the SDK token claims (`SdkTokenClaims.active_team_id`/`teamId`); a signed team
+      claim is re-verified against live membership.
+      (The signed/hinted team is NEVER trusted raw — `active_team::resolve_active_team`
+      re-checks it against a live `team_members` active row in the resolved org
+      before scoping; a forged/stale/cross-org value is dropped.)
+    - [X] Resolve + inject the `TeamContext` in `middleware/tenant.rs`: widen
+      `resolve_tenant_request` to return the resolved team; mirror the org pattern
+      with an `acting_team_id` UI hint on `auth_sessions` and a
+      `user_team_memberships($user)` SQL function; inject the extension on all
+      paths (defaults included).
+      (The `acting_team_id` column + the `user_team_memberships` SECURITY DEFINER
+      function are dual-authored in the PLATFORM schema — `schema/sqlite.sql`,
+      `schema/postgres.sql`, `schema/rls.sql` — the same place the org
+      `acting_org_id`/`user_memberships` twins live; they are NOT in
+      `crates/ah-local-db/migrations/`, which carries no `auth_sessions`.)
+    - [X] Client active-team selection: an `X-AH-Team` header / `?team=` param
+      mirroring `X-AH-Tenant`, sent by `crates/ah-rest-client`; CLI/config default.
+      (`AuthConfig::with_team_id` emits `X-AH-Team`; `ah` CLI `--team` flag /
+      `AH_TEAM` env default.)
+
+*** Verification
+    - test_name: test_teamcontext_wraps_tenantcontext
+      description: TeamContext carries the org isolation context plus an optional active team; the TenantContext isolation primitive is unchanged.
+      status: passing
+      file: crates/ah-local-db/src/tenant.rs
+    - test_name: test_active_team_resolved_from_membership_with_hint
+      description: The middleware resolves the active team from the acting_team_id hint validated against live team_members, falling back to the user's first team within the resolved org.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_active_team_ot2.rs
+    - test_name: test_signed_team_claim_reverified_against_membership
+      description: A signed team claim is not trusted on its own — it is re-checked against live team membership before scoping.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_active_team_ot2.rs
+
+** OT3: Team membership, roles, and authority composition
+   :PROPERTIES:
+   :status: completed
+   :depends_on: OT2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] A first-class team-membership store over `team_members` (distinct from
+      the crypto `vault_team_members`); a global user may belong to multiple teams
+      across multiple orgs.
+      (`crates/ah-local-db/src/team_members.rs` `TeamMemberStore`
+      add/change/remove/list, `member_role`, `is_member`, `memberships_for_user`,
+      `resolve_permission`; reuses OT2's `verify_team_membership`.)
+    - [X] Team roles `team_admin | member | viewer`, resolved independently of org
+      roles, via a `TeamPermission` matrix + resolver mirroring the org
+      `role_grants`.
+      (`TeamRole` + `TeamPermission` + the `team_role_grants` strict-containment
+      matrix (team_admin ⊃ member ⊃ viewer). Lives in `ah-local-db` — co-located
+      with the OT2 membership reads — because the AND-gate seam is in the
+      superproject `ah-rest-server`, which cannot depend on `platform/`; mirrors
+      the org role_grants style. Team role is resolved independently of org role.)
+    - [X] Compose authority: insert a team-membership AND-gate at the
+      resource-access seam (`crates/ah-rest-server/src/grantee_resolver.rs`) so
+      access = team_member ∧ org-context authority ∧ share/RBAC. Do NOT fold team
+      membership into `OrgContextAuthority2` (that would widen authority).
+      (`apply_team_membership_gate` is a SEPARATE restrict-only conjunct applied
+      after `GranteeResolver::resolve`, wired into `handlers/sharing.rs`
+      resolve_grantee: org-level (`team_id IS NULL`) passes through unchanged;
+      team-owned returns the org authority only for a live member, else caps to a
+      fail-closed viewer — membership can only restrict, never widen. Owning team
+      resolved from `sessions.team_id` (OT1) via `SessionStore::team_id_for_session`,
+      membership re-checked live + org-scoped + fail-closed. No-op today since all
+      sessions are `team_id IS NULL` until OT4 stamps the active team — existing
+      sharing tests unchanged (20 sharing RBAC/moderated tests green).)
+    - [X] Disambiguate the three "team" concepts: the org-member manager currently
+      mislabeled "team" (`platform/…/team_handlers.rs`, `platform/src/team/*`), the
+      crypto `vault_team_members`, and the new real team.
+      (Disambiguation docs in `team_membership.rs` (crypto vault directory),
+      `team_members.rs`/`lib.rs` (real team), and platform `team_handlers.rs` (org
+      members). vault_team_members.team_id → teams(id) FK: KEPT SEPARATE — a hard
+      FK is impossible on Postgres (vault table created ~100 migrations before
+      teams) and the vault store inserts free-form logical labels (tests use
+      literal "team"), not teams(id) UUIDs; conflating a crypto key-distribution
+      directory with the org-ownership team entity would break existing inserts/
+      tests. Documented rather than force-migrated.)
+
+*** Verification
+    - test_name: test_team_membership_multi_team_multi_org
+      description: A user belongs to zero-or-more teams across multiple orgs, with team roles resolved independently of org roles.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_membership_ot3.rs
+    - test_name: test_team_membership_and_gate_composes_with_authority
+      description: Access to a team-owned resource requires team membership in addition to the org-context grant; team membership never widens org-context authority.
+      status: passing
+      file: crates/ah-rest-server/src/grantee_resolver.rs
+
+** OT4: Resource scoping and team-scoped dashboards
+   :PROPERTIES:
+   :status: completed
+   :depends_on: OT3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Make workspace, repository-catalog, and session/task list/create
+      team-aware: an `AND (team_id = ? OR team_id IS NULL)` filter (NULL = org-level,
+      visible to org operators) and stamping the active team on create — at the
+      REST handlers (`handlers/sessions.rs`, `handlers/tasks.rs`,
+      `handlers/projects.rs`, workspaces) and the backing `Store::list` SQL in
+      `crates/ah-local-db/src/models.rs`.
+      (Added a `team: Option<TeamId>` sub-scope + `with_team(..)` builder to
+      `TaskStore`, `SessionStore`, `RepoStore`, `RepositoryCatalogStore`, and a
+      new team-aware `WorkspaceStore` (the workspaces table had a team_id from OT1
+      but no store) — `list` narrows to `(team_id = ? OR team_id IS NULL)` and
+      `create`/`insert` stamps the active team when set, else leaves NULL
+      (org-level, no behavior change). Handlers thread the injected `TeamContext`
+      (OT2): `list_tasks`/`create_task`, `list_repositories`, `create_session`
+      via `.with_team(team_ctx.team().cloned())`; the session dashboard list flows
+      through a new `SessionStore::list_sessions_for_team(filters, org, team,
+      allow_unscoped)` seam (the org-level `list_sessions_for_tenant` delegates
+      with team=None, so the mock control store's custom scope logic is
+      unchanged). No migration needed — OT1 already added the team_id columns +
+      `(org_id, team_id)` indexes.)
+    - [X] Team-scoped dashboards fetch by the active team: the TUI
+      (`crates/ah-core/src/rest_task_manager.rs`) and WebUI
+      (`webui/app/src/lib/server-data.ts` + `index.ssr.tsx`), with a team switcher
+      across the user's teams/orgs; extend the `crates/ah-rest-client` `list_*`
+      methods to carry the active team.
+      (`ah-rest-client` already carries the active team on every request via the
+      OT2 `X-AH-Team` header (`AuthConfig::team_id`) — added `RestClient::
+      set_active_team` to re-scope it live. The TUI `GenericRestTaskManager`
+      gained `active_team`/`available_teams`/`switch_team`/`set_available_teams`
+      + `RestApiClient::{active_team,set_active_team}` (default no-ops; RestClient
+      overrides them) so the dashboard fetches by the selected team and the
+      switcher spans the user's teams/orgs. WebUI: SSR `getSessions`/`getTasks`
+      now send `X-AH-Team` for the active team (read from the `?team=` query
+      param), a `getUserTeams` server fn reads the switcher list from the extended
+      `/api/v1/user/me` (OT7 populates it; empty-safe until then), and the
+      dashboard renders a team switcher that re-scopes the fetch. Production
+      readiness follow-up replaced the server-only dependency with the live
+      PlatformContext current-user shape in the CSR, sends the selected
+      X-AH-Team on ordinary and direct/raw requests, and uses the reserved
+      `__ah_selected_team` query hint for browser-native transports that cannot
+      set headers. The strict server parser rejects malformed, duplicate, or
+      conflicting hints before tenant resolution while accepting identical
+      header/query values. Real PostgreSQL + production-CSR Chromium evidence
+      covers three teams, native EventSource delivery of a durable cross-org
+      event, and raw HTML; the same PostgreSQL production-path gate exercises
+      the terminal WebSocket authorization/upgrade boundary outside Chromium.
+      The final ownership hardening records an explicit nullable team side index
+      before publishing cache-first sessions, retains their task derivation, and
+      filters both bounded and unbounded lists before and after the durable row
+      appears. A single pre-handler boundary now requires the selected team to
+      match every genuine session-owned `/sessions/:id/...` resource, including
+      raw, SSE and WebSocket transports. The two active editor routes whose
+      capture is contractually a task-or-session identifier, =sandbox-diff= and
+      =stash=, retain =resolve_editor_scope= plus their tenant and AgentHarborFS owner
+      checks. The third editor-route exclusion, =sandbox-retarget=, is instead a
+      retired constant =410 Gone= route: its handler ignores the id, state and
+      request and performs no resource action. It remains outside the ordinary
+      session boundary so a resource lookup cannot replace that retirement
+      response. The session boundary consumes Axum's canonical, once-decoded
+      route capture rather than reparsing the raw URI, so
+      percent-encoded aliases authorize exactly the identifier received by the
+      handler. Real same-org
+      `%2D` fixtures prove Alpha cannot reach Beta detail/raw/SSE/WebSocket
+      resources while Beta can; encoded slash, dot and unreserved characters,
+      double encoding, malformed percent text, invalid UTF-8, query strings and
+      trailing-slash controls cover the remaining route semantics. Real same-org
+      nonmember fixtures prove those
+      resources remain hidden, selecting the foreign team is forbidden, and an
+      explicitly org-level (`team_id IS NULL`) session is available to an org
+      owner/operator but not an ordinary viewer. Child-session creation also
+      preserves the authoritative nullable scope: SDK sub-sessions inherit the
+      task team and require same-scope parents, AgentHarborFS branches inherit the
+      parent session team, and VM-created sessions stamp the selected team only
+      after same-scope task/parent validation.)
+
+*** Verification
+    - test_name: test_resource_lists_scoped_to_active_team
+      description: Workspace/repo/session/task list and create operations scope to the active team, with org-level (team_id NULL) rows visible to org operators.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_resource_scoping_ot4.rs
+    - test_name: test_dashboard_fetches_by_selected_team
+      description: The TUI and WebUI dashboards fetch by the currently-selected team and offer a switcher across the user's teams and orgs.
+      status: passing (TUI unit coverage plus production-CSR Chromium observation against live /user/me, three-team switching, selected-team task/session/summary requests, exact visible executor counts, native SSE, raw resources, and same-org nonmember denials; the same PostgreSQL authenticated-front-door gate proves terminal WebSocket authorization outside Chromium and exact team_id NULL owner/viewer behavior)
+      file: crates/ah-core/src/rest_task_manager.rs
+    - test_name: database_store_cache_only_create_race_stays_with_owning_team_before_and_after_row
+      description: A task-bound Team A session remains visible to Team A and hidden from same-org Team B in bounded and unbounded lists while cache-only and after its team-stamped sessions row becomes durable; deletion removes the cache ownership metadata.
+      status: passing
+      file: crates/ah-rest-server/src/models.rs
+    - test_name: sdk_sub_session_preserves_task_team_and_rejects_cross_team_parent
+      description: A Team A SDK task rejects a same-org Team B parent; its accepted child durably retains Team A ownership and the task link.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sdk.rs
+    - test_name: branched_session_inherits_parent_team_scope
+      description: A branch created from a real Team A snapshot durably inherits its parent session's authoritative Team A scope.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+    - test_name: vm_session_creation_preserves_selected_team_and_task_scope
+      description: A VM-created session stamps the selected team and verified same-team task link while rejecting foreign-team parent and task reuse.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+    - test_name: rest_server_agent_execution_routes_stay_reachable
+      description: Real forced-RLS PostgreSQL and hosted-cookie production routing enforce selected-team ownership for detail/raw/SSE/WebSocket session resources using Axum's canonical decoded route id; a `%2D` alias cannot cross from selected Alpha to a Beta-owned id but remains fully interactive for selected Beta, while encoded slash/dot/unreserved, double-encoded, malformed-percent, invalid-UTF-8, method, query, and trailing-slash controls preserve gate/handler agreement. The same gate rejects a same-org nonmember team selection, preserves authorized same-org/cross-org access, and reserves team_id NULL sessions for org owners/operators. It now also proves this route contract remains reachable when the exact pre-rename product manifest is followed only by schema-only product expansion and current platform preparation, without recording full-current product metadata.
+      status: passing (includes production-CSR Chromium observation)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+
+** OT5: Org- and team-enrolled executors
+   :PROPERTIES:
+   :status: completed
+   :depends_on: OT3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Enrollment scope: a nullable team scope on the enrollment records
+      (`issued_svids`, `managed_executors`) and `BootstrapTokenScope` — NULL ⇒
+      org-enrolled (every team). An `executor_team_authorizations (executor_id,
+      org_id, team_id)` table lets a team-enrolled executor serve several teams;
+      enrollment/provision verifies team membership.
+      (Migration `20260723000003_add_executor_team_scope` (SQLite + PG twin) adds
+      `issued_svids.team_id` + the `executor_team_authorizations` table (also in
+      platform sqlite/postgres schema + rls.sql tenant_tables[] + the Rust
+      TENANT_SCOPED_TABLES const + m0b ALL_PLATFORM_TABLES — org-keyed RLS like
+      OT1's teams); `managed_executors.team_id` in the platform schema (that table
+      is platform-owned). New `ExecutorTeamAuthorizationStore`. The BYO
+      `mint_bootstrap_token` step verifies the authenticated user's live team
+      membership (OT2 `verify_team_membership`) before honoring a team scope;
+      cloud instance-identity enrollments are org-scoped (team NULL).)
+    - [X] Selection filters: add org+team filtering to the capability matcher
+      (`crates/ah-local-db/src/placement.rs`, closing the documented no-filter gap)
+      and to the hosted path (`executor_gateways.active_for_tenant` →
+      `active_for_team` with an "org-enrolled OR authorized-for-team" predicate);
+      record `team_id` on `hosted_executor_assignments`.
+      (`PlacementScope` + scoped matcher; `active_for_team`. Predicate: org matches
+      AND (enrollment team_id IS NULL [org pool] OR = active team OR an
+      executor_team_authorizations row exists). No active team ⇒ team leg dropped,
+      pre-OT5 behavior retained.)
+    - [X] Leases: set the real active team on `instance_leases.team_id` (stop
+      overloading the org id) in `crates/ah-rest-server/src/switch_os.rs`.
+      (`SwitchOsOrchestrator::with_team` writes the real active team when present,
+      falling back to the org id only for org-level handoffs — stops the overloading
+      for the team-scoped case. FOLLOW-UP DONE: `instance_leases.team_id` is now
+      FULLY NULLABLE (migration `20260723000004_make_instance_lease_team_nullable`,
+      SQLite + Postgres twins) and `IntendParams.team_id` became `Option<String>`
+      across its call sites (NULL ⇒ org-level, no org-id overload); the handoff-minted
+      lease records the real active team from the orchestrator's `with_team` (fed from
+      the request's OT2 `TeamContext`) or NULL for org-level. Test
+      `verify_instance_lease_carries_active_team_else_null`.)
+
+*** Verification
+    - test_name: test_org_enrolled_available_to_all_teams
+      description: An org-enrolled (team NULL) executor is available to every team in the org; a team-enrolled executor serves its team(s) and may be authorized for several.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_executors_ot5.rs
+    - test_name: test_executor_selection_filters_by_org_and_team
+      description: The capability matcher and hosted gateway selection filter executors by org and active team.
+      status: passing
+      file: crates/ah-local-db/tests/org_team_executors_ot5.rs
+
+** OT6: Config org/team tier split
+   :PROPERTIES:
+   :status: completed
+   :depends_on: OT2
+   :external_prereqs: Configuration-System-Reform.milestones.org
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Split the config reform's combined org/team layer into distinct org and
+      team tiers (org broader/lower precedence, higher pin-trust; team more
+      specific/higher precedence, subordinate to org pins).
+      (config-core `Scope::DbOrgTeam` → `DbOrg` + `DbTeam`, ordered
+      `System < DbOrg < DbTeam < User < …`. Because CFG1 masking is
+      foundation-upward, an org-tier `enforced` key masks a conflicting team-tier
+      value (org wins, `pinned_by = DbOrg`, dropped team override recorded). All
+      `DbOrgTeam` uses migrated: config-core lib.rs/tests, ah-rest-server config.rs
+      `fragment_scope_to_config_scope` (Org⇒DbOrg, Team⇒DbTeam), ah-cli
+      config_commands.rs/rest_branch_cmd.rs, ah-extras floor.rs; string tags
+      db-org-team → db-org/db-team. Normative precedence updated in
+      Configuration.md.)
+    - [X] Resolve `config_fragments.scope = 'team'` against the real `teams` entity
+      and `scope = 'org'` against the organization; the `ah-db://$org/…` /
+      `ah-db://$team/…` file-reference schemes resolve to the caller's current org
+      and active team respectively.
+      (`assemble_db_injected_layers` emits a distinct DbOrg (org fragment) and
+      DbTeam (active-team fragment) layer; the CFG7 `$team` selector was already
+      wired to the active team via `ScopeContext.team_key` — a distinct-entities
+      test was added.)
+    - [X] `ah config --explain` attributes values and pins to the org vs team tier.
+      (`render_explain`/`render_explain_security` route the winning scope through
+      the split `format_scope`, printing `db-org` vs `db-team` — no new logic
+      needed beyond the split.)
+
+*** Verification
+    - test_name: test_config_org_and_team_tiers_distinct
+      description: Ordinary merge and provenance distinguish the org tier from the team tier at their precedence positions; an org pin binds the team tier.
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
+    - test_name: test_ah_db_org_and_team_resolve_distinct_entities
+      description: ah-db://$org/<name> and ah-db://$team/<name> resolve to the caller's org and active-team fragments/files respectively.
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
+
+** OT7: Commercial-WebUI team management + usage rollup
+   :PROPERTIES:
+   :status: completed
+   :depends_on: OT4 OT5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Commercial-WebUI team management in the platform submodule (behind the
+      platform-contract seam + `<PlatformOnly>` capability, OSS stub): an org admin
+      creates/renames/deletes teams, assigns members and team roles, moves a
+      workspace between teams, and enrolls org- or team-scoped executors; new
+      `/api/v1/orgs/:org_id/teams…` routes.
+      (New `platform/…/team_management_handlers.rs` — first-class team CRUD +
+      membership + workspace-move + team-executor-enrollment, admin-gated
+      (`AdminOrg`) + org-scoped, over the OT1/OT3/OT4/OT5 stores; mounted via
+      `team_management_router`. Gated on the pre-existing `teams` capability (OSS
+      stub in `js-libs/platform-contract/src/team`). SolidJS `TeamManagementPage`
+      + viewmodel added — TS NOT tsc-compiled (no dev shell). FOLLOW-UP DONE: the
+      dedicated route-shell mount is now wired — `webui/app/src/routes/portal/
+      team-management.tsx` mounts `TeamManagementPage` via the
+      `@agent-harbor/platform-contract/team` seam wrapped in `<PlatformOnly
+      feature="teams">` (OSS shows the stub), with a "Teams" nav item gated on the
+      `teams` capability (`verify_team_management_route_gated_by_capability`, vitest
+      2/2). NOTE: distinct from the historically-named `team_handlers.rs`, which
+      manages `org_members`.)
+    - [X] Active team + team switcher in the WebUI fed by an extended
+      `/api/v1/user/me` + `PlatformContext` (wire the account-menu team-list
+      placeholder to real data).
+      (New `user_handlers.rs` `GET /api/v1/user/me` returns identity + live team
+      memberships across all orgs; the OT4 switcher (`getUserTeams`) now reads it
+      — the placeholder is live.)
+    - [X] Usage rollup: seats and executor-hours roll up from teams to the org for
+      metering (billing stays at the org), with per-team attribution for reporting.
+      (`usage_rollup.rs` `MeterRollup::from_team_usage` + `roll_up_org_usage`;
+      `usage_ledger` gains a nullable `team_id` attribution column (+ index) in
+      both platform schema twins. The org bill is unchanged — the meter totals
+      ALL rows regardless of team; the rollup additionally groups by `team_id` so
+      `org_total == Σ by_team`. Team is a reporting dimension, not a billing
+      entity; org stays the RLS boundary. FOLLOW-UP DONE: the live metering accrual
+      paths now stamp the active team on `usage_ledger.team_id` (ah-rest-server
+      metering + platform `executor_metering.rs`/`executor_orchestrator.rs`), so the
+      rollup reflects real attributed usage, not just seeded rows — billing totals are
+      unchanged (all rows still counted), team is the added attribution dimension.
+      Test `verify_live_metering_attributes_team`.)
+
+*** Verification
+    - test_name: test_org_admin_creates_team_and_assigns_members
+      description: An org admin creates a team, assigns members/roles, and moves a workspace between teams via the commercial endpoints; the OSS build shows the stub.
+      status: passing
+      file: platform/crates/ah-platform-api/tests/team_management_integration.rs
+    - test_name: test_usage_rolls_up_from_teams_to_org
+      description: Seat and executor-hour usage rolls up from teams to the org (billing stays org-scoped) with per-team attribution.
+      status: passing
+      file: platform/crates/ah-platform-api/tests/usage_rollup_integration.rs
+
+** OT8: Additive PostgreSQL tenants/orgs rollout compatibility
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: OT7
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Authenticate the exact immutable PostgreSQL migration history through
+      =20260719000003= plus fixed structural fingerprints of the released and
+      expanded catalogs. Fail closed on unknown checksums; altered
+      root/column/default/constraint/index/FK shapes; partial roots or columns;
+      divergent compatibility data; and modified function bodies, owners,
+      ACLs, triggers, checks, indexes, or FKs. The expansion runs transactionally
+      under SQLx's advisory migration lock.
+    - [X] Add =orgs= alongside =tenants= and =org_id= alongside every one of the
+      24 released PostgreSQL =tenant_id= columns. Bidirectional triggers keep
+      root insert/update/delete and old/current child writes synchronized;
+      validated equality checks reject explicitly divergent keys; every simple
+      tenant-key index and tenant-root foreign key has a one-to-one org clone.
+    - [X] Expose a narrow migration-role API,
+      =expand_postgres_org_schema(&PgPool)=, which performs schema-only expansion
+      without accepting or logging a DSN and without recording the rename or
+      running later migrations. This preserves the restart/rollback envelope:
+      old SQLx binaries reject unknown newer migration metadata.
+    - [X] Prepare the AgentHarborFS session branch-column rebrand in the same
+      schema-only compatibility window: preserve the old =agentfs_branch_id=
+      column and SQLx manifest, add =agentharborfs_branch_id=, and synchronize
+      old/current writes with a fail-closed trigger. A full-current migration
+      verifies the exact trigger and equal branch values, contracts the old
+      column only after the old binary is retired, and then runs the immutable
+      rename migration against the canonical-only table. Focused PostgreSQL
+      regression and hosted startup CI verification are pending; this is not
+      production rollout evidence.
+    - [X] Keep the ordinary self-hosted =Database::open_postgres= path as a full
+      upgrade. After the serving fleet is current, it records the exact released
+      rename checksum without executing its destructive SQL, applies later
+      migrations, and retains the dual schema for rollback.
+    - [X] Add the product =ah-migrate= one-shot and make real-hosted serving
+      consume only distinct request, tenant-global worker, and maintenance/JIT
+      URLs through the
+      platform's prepared-serving API. The generic NixOS module requires
+      disjoint migration/serving EnvironmentFiles, a value-free allowlist
+      preflight, and an explicit =schema-only-expansion= or =full-current=
+      phase; migration/preflight failure blocks serving. The serving startup
+      path connects to the existing product catalog without running product or
+      platform DDL and rejects missing restricted URLs before dependencies open.
+    - [X] Make current platform auth compatible with the exact pre-rename users
+      shape during =schema-only-expansion=. Reviewed current platform revision
+      =dea67a128b95cb5b891a6b27c7d654e1d66c33b6= retains the durable
+      mixed-version compatibility introduced by =5f94e0cb=, and the full hosted
+      agent-route acceptance reaches the prepared serving boundary without
+      recording full-current product metadata.
+    - [X] Prepare every product-owned additive object needed by the current
+      serving binaries while leaving the exact old manifest restartable:
+      =config_fragments=, =config_files=, =api_keys=, =support_tickets=, the
+      13 hosted parity relations with synchronized tenant/org keys where
+      tenant-scoped: =channels=, =channel_secrets=, =tenant_data_keys=,
+      =channel_messages=, =chat_user_bindings=, =chat_room_bindings=,
+      =chat_rbac_mappings=, =start_token_uses=, =recordings_index=,
+      =scheduled_tasks=, =scheduled_task_runs=,
+      =scheduled_task_run_extras=, and =scheduled_tasks_wakeup_signals=;
+      all current product-owned =team_id= columns/indexes, issued-SVID scope,
+      and nullable org-level instance leases. Structural fingerprints
+      authenticate the exact legacy and fully prepared catalogs; partial or
+      hostile complete shapes fail atomically under the same migration lock.
+    - [X] Restore PostgreSQL query parity for the stores exercised by this
+      slice: channel registry/DEK; user/room/RBAC bindings; channel messages;
+      start-token JTI replay defense; recording index; scheduled-task runtime;
+      AuditEventStore; and the production =ah-admin-api= queries. Mandatory
+      owner-level PostgreSQL tests exercise those exact operations, including
+      delivery-failure updates, cross-org admin denial, and support persistence.
+      This does not claim complete product/WebUI store parity; untouched stores
+      such as RepositoryCatalog remain part of the next hosted-portability
+      milestone.
+    - [X] Integrate the platform security-catalog foundation first reviewed at
+      =dea67a128b95cb5b891a6b27c7d654e1d66c33b6= and historically
+      pinned through security-foundation merge
+      =c8047b227676ffea298a701820c44a46f47fbd02=. The current descendant
+      source is reviewed and bound separately below. The historical
+      security-foundation merge contains independently signed reviewed commit
+      =7831e470edc20b65969023e892538fa7ecda2bcd= with exact tree
+      =0ea9c9ab533977c9e423a183ef8663d19ee8c3d8=.
+      Both disjoint
+      migration and serving environment files require the same exact 32-byte
+      =AH_ORG_CONTEXT_HMAC_KEY=; migration installs the matching database
+      verifier and prepared serving refuses a different key. The authoritative
+      platform migration, not a product test fixture, applies and attests
+      catalog-guarded ENABLE/FORCE RLS, request DML/owned-sequence grants, and
+      exactly 23 optional tenant relations, including product =audit_events=
+      and request-only =repos=;
+      explicit permissive ALL worker
+      policies on the audited 19 tenant-global RLS relations; and direct worker
+      grants on the three justified non-RLS relations =session_events=,
+      =recordings_index=, and =start_token_uses=. Shared registries replace the
+      duplicated product lists. Production normal shutdown and post-composition
+      bind failures close both product pools, invoke structured platform-cell
+      shutdown, and join all platform sweepers while preserving any primary
+      serving/startup error.
+    - [X] Align the current product Nix release source with the current
+      reviewed platform commit =5f67a7ad5e9b809752f23e416b30aa8345e55e9a=.
+      The existing product =flake.lock= and committed superproject gitlink
+      record that exact revision; the reviewed platform lock NAR =sha256-jmG2vnHtgDKEA4BoayFyYl11nOe9OlQ6MUx/Bedx5PY== with lastModified =1789736793=.
+      These exact immutable metadata were independently evaluated through
+      credential-free local =builtins.fetchTree= against the checked-out Git
+      revision. The earlier six-commit first-party platform delta from the former
+      =c8047b227676ffea298a701820c44a46f47fbd02= source contains the
+      fail-fast restricted =SET ROLE= serving preflight in
+      =ah-platform-api/src/hosted_boot.rs=, the shared Nix CI-action rename and
+      source contract, and platform specification/milestone changes. The
+      descendants through the previously reviewed =0ed41d31= source add
+      Third-Party Web Integration BYOS M0's frozen v0 browser/local launch
+      profile, origin/executor-label registries, fail-closed flags, symmetric
+      PostgreSQL test-role cleanup, and the platform 0.5.0 workspace lock
+      refresh. The newer =7acddb9= descendant lands TPWI M1's machine-checked
+      API/protocol contract behind its default-off flag; =2c915bc= centralizes
+      the hosted-test fixture guard used by both product consumers. TPWI M2 and
+      actual third-party endpoints remain open, as does the
+      separate AgentHarborOS attested-TEE campaign. Neither future
+      third-party subscription/embed nor TEE milestone is a
+      prerequisite for this internal native-executor/WebUI enrollment and
+      task/result validation path. This release-source alignment is not a
+      runtime security review or serving evidence. The release-source gate reads the committed
+      gitlink independently of the
+      local submodule checkout and rejects a stale self-consistent lock plus
+      manually moved checkout, a moved gitlink, reviewed-identity drift, and
+      locked NAR/lastModified drift. The shared Nix command wrapper now
+      refuses missing/nonadjacent Git source, a dirty/untracked checkout,
+      gitlink/checkout/lock disagreement, and fetched local NAR/time drift
+      before passing a pinned, shallow =git+file:= override to Nix; generic
+      =path:= substitution cannot provide release-source evidence. Local Nix
+      metadata reported that override's exact revision, NAR, time, and shallow
+      flag equal to the lock, and both the plain locked-input and overridden
+      WebUI dependency derivations resolved the same local =.drv= path. That
+      focused comparison is not serving-binary closure byte equality or
+      remote CI artifact publication. The already accepted AHPR-M01 exact-legacy
+      bridge remains separately frozen at platform
+      =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3= and its existing NAR identity;
+      hostile coverage rejects moving either legacy source declaration. This
+      is source-only reproducibility evidence. It neither publishes nor deploys
+      an artifact, authorizes the private-infrastructure rollout/cutover, proves
+      executor/WebUI production smoke, completes OT8 runtime parity, nor crosses
+      the irreversible public-launch boundary.
+    - [X] Complete explicit signer propagation for the exact audited product
+      security registry. =ah-local-db= exposes only a narrow context
+      establisher over a caller-opened =sqlx::Any= transaction; production REST
+      and Admin adapters implement it with the typed platform signer, and
+      =Database::begin_tenant_tx= opens once and establishes context on that
+      transaction. The 23 registered request relations use authenticated or
+      resource-parent organization authority and one transaction per logical
+      operation. The 19 registered supervisor relations and three direct
+      relations use explicitly separate background stores; request stores
+      reject cross-org supervisor methods. PostgreSQL without a provider fails
+      closed, while SQLite retains explicit local compatibility. No store
+      rediscovers authority from process globals, payload tenant identifiers,
+      raw request/worker =SET LOCAL=, or unsigned custom GUCs. Mandatory
+      restricted-role tests prove same-org success and cross-org invisibility,
+      including the registered Admin API relations =api_keys=,
+      =support_tickets=, and =audit_events= under the prepared non-owner
+      request login. The production Admin/WebUI constructor takes the typed
+      signer explicitly and attaches it to the request-role database itself;
+      no ambient or optional pre-attached context is accepted.
+    - [X] Add the AHPR-M01 policy-only =legacy-signed-context= phase ahead of
+      schema expansion. Before any database connection it requires distinct
+      safe root/effective-UID-owned canonical authorization and evidence files,
+      binds their independently authorized digest/window and requires the exact
+      release refs in the binary as well as both documents,
+      and requires exactly the two production access-point plus two production
+      executor-gateway process identities, artifact digests, and all authorized
+      probes with zero unsigned legacy processes. In one repeatable-read
+      transaction under the migration advisory lock, the product side exact-
+      seals the complete shared product/platform catalog with simultaneous,
+      quote-preserving NUL-sentinel name normalization that cannot collide with
+      PostgreSQL text, for released product
+      =61d73a7ae69438890930731ffc0bfa55bd196d15= plus byte-sealed platform
+      =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3=, then the platform side installs
+      and independently authenticates its HMAC-verifying signed-context plane.
+      Product migration metadata is unchanged; any product or platform error
+      rolls the entire cutover back; same-key retry is idempotent; wrong-key,
+      catalog drift (including a literal legacy normalization-token collision),
+      noncanonical evidence, unsafe files, topology drift, and probe failure are
+      refused. This is an implemented rollout gate, not a
+      claim that its production evidence documents exist or that cutover ran.
+    - [X] Add the outer AHPR-M01 exact-legacy bridge packaging and rollout
+      identity contract. Linux output
+      =ahpr-m01-legacy-signed-context-bridge= evaluates the exact product flake
+      =61d73a7ae69438890930731ffc0bfa55bd196d15= with its historical locked
+      dependency graph and independently cross-checks that graph's platform
+      input against exact outer source
+      =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3= and both NAR hashes. Its only
+      serving entry points fix the historical product fleet/access-point and
+      dedicated executor-gateway commands, force the access-point's
+      otherwise-default REST listener off, require PostgreSQL, an explicit
+      fleet listener, exactly one non-development files/SPIFFE identity, and a
+      constrained nonempty deployment-supplied =AH_NODE_ID=. Files identity
+      requires exactly one certificate/key/verification-CA tuple; SPIFFE
+      requires exactly one socket/ID tuple. Cross-mode, duplicate, incomplete,
+      and in-process CA-signing-key inputs are refused. They also refuse REST
+      and optional HTTP CONNECT listeners, database arguments, REST overrides,
+      owner/current/libpq database variables, and reach the production catalog through the released
+      =Database::connect_existing_postgres= path. The access-point's historical
+      local SQLite control plane remains migration-capable; no production
+      PostgreSQL startup migration is permitted. Both roles refuse
+      =AH_ORG_CONTEXT_HMAC_KEY=: the exact binaries cannot sign organization
+      context, must not be assumed functional after the signed-context cutover,
+      and are not a valid rollback target beyond that boundary without a
+      separately reviewed compatibility mechanism. The package does not expose
+      the legacy migration-capable commercial HTTP/WebUI plane. Its drop-in
+      migrator permits only value-free credential preflight and separately
+      authorized =legacy-signed-context=. A canonical installed JSON manifest
+      binds refs, NAR/source seals, exact four-process topology, commands,
+      forbidden phases, and the requirement to record each realized NAR digest
+      later. The focused Nix check builds the real closure and covers positive
+      exact-command delegation plus hostile REST, node, identity,
+      database/argument/environment/phase cases. Selected identity material is
+      validated by the exact binary at startup; the wrapper does not attest
+      host identity, so deployment evidence must bind =AH_NODE_ID= to each
+      expected node/process/artifact. The manifest and migrator agree on exact
+      non-circular pre-cutover probes: every process requires artifact identity,
+      connect-existing, and health; gateways additionally require authorized
+      QUIC and cross-org denial. =signed-org-context= is forbidden as cutover
+      input and is collected only after commit by an external restricted-role
+      database policy probe. This
+      completes only the reproducible artifact/contract slice: publication,
+      production authorization/evidence, deployment, the external
+      restricted-role post-cutover =signed-org-context= policy observation,
+      and WebUI availability remain open.
+    - [X] Add a mandatory real-PostgreSQL regression for the exact O18 hosted-BYO
+      failure boundary. An authenticated production-shaped =POST /api/v1/tasks=
+      now crosses the real server/socket, request-role task/session/assignment
+      transactions, detached =background_db= durable router, restricted gateway
+      claim/delivery/result path, and request-visible terminal task/session state.
+      The test first reproduces the unsigned request-role =commands= INSERT RLS
+      error, then revokes request-role command INSERT after prepared-server boot
+      as an identity tripwire. A database-side AFTER INSERT probe records the
+      successful command's =session_user= as the exact restricted worker, directly
+      excluding request, maintenance, owner, and migration-capable fallbacks. It
+      asserts exact org/team/task/session/
+      executor binding, non-idempotent launch payload and fencing, one command
+      row, one claim attempt, rejection of a duplicate terminal delivery, one
+      accepted output event, and persisted result. This is current-source
+      regression evidence only; it is not proof that the production artifact was
+      promoted or that an executor completed this path in production.
+    - [ ] Complete remaining real-hosted catalog/runtime parity. Tenant-bound
+      Admin/WebUI authority parity is complete for tenant detail/update/delete,
+      quota read/update, usage, API-key lifecycle, portal tenant/quota/usage,
+      support tickets, and organization-filtered audit history/events. Those
+      handlers and their audit writers now use one typed signed organization
+      transaction over the production request-role pool, and mandatory real
+      PostgreSQL drives the production constructor and real routers under the
+      exact non-owner/non-superuser/non-BYPASSRLS principal. Unsigned writes,
+      raw GUCs, an owner/migrator pool, unsafe catalog drift, a wrong signer,
+      and cross-org portal/audit access fail closed. The local constructor is
+      fallible and SQLite-only, so it cannot turn a PostgreSQL pool into global
+      compatibility authority. Because the root =orgs= table is intentionally
+      non-RLS, every tenant-known handler retains its exact organization
+      predicate in addition to the signed transaction. Support-ticket handle
+      allocation uses a bounded same-statement conflict retry, including when
+      another org's globally unique handle is hidden by request RLS; the ticket
+      and its required audit event still commit atomically.
+      The bounded project-browser slice ports every existing =RepoStore=
+      operation (=insert=, =get_by_id=, =get_by_root_path=, and =list=) to
+      genuine SQLite/PostgreSQL SQL over one operation-local transaction,
+      including UUID/timestamptz/id projection, owned-sequence allocation,
+      not-found semantics, exact organization predicates, and active-team plus
+      role-gated organization-level scope. Production =GET /repos=,
+      repository branch/file/autocomplete, semantic-search workspace
+      authorization, and raw snapshot-workspace authorization construct that
+      store only from the typed request =Database=; raw PostgreSQL construction
+      fails closed. =ah-core::DatabaseManager=, TUI, and remaining direct test
+      constructors are explicit SQLite/local paths. No background RepoStore
+      consumer exists, and neither worker nor maintenance receives repository
+      write or sequence authority. The distinct =RepositoryCatalogStore=,
+      =repository_catalog=, and =repository_metadata= path does not serve these
+      endpoints and remains part of this unfinished portability item.
+      Hosted pre-org API-key authentication now has a dedicated typed
+      =HostedApiKeyCredentialResolver=. Its production constructor opens
+      =AH_MAINTENANCE_DATABASE_URL= through the reviewed prepared-serving role
+      boundary, records the database-observed safe JIT =session_user= and exact
+      maintenance =current_user=, and validates both the principal and complete
+      forced-RLS catalog without migrations. The type exposes neither its pool
+      nor a generic maintenance transaction: its only database operation is a
+      schema-qualified candidate SELECT in an explicitly read-only transaction
+      under =set_maintenance_context=. The candidate prefix conveys no
+      authority; the complete presented secret must match Argon2, and multiple
+      matching rows are rejected as ambiguous. The derived key id, org id, and
+      exact verified hash are then re-read with the key and org lifecycle rows
+      locked in the existing signed request-role tenant transaction; that same
+      transaction rechecks revocation, expiry, active-org status, and hash
+      identity before stamping =last_used_at=. Deterministic rotate/revoke
+      races fail closed. Missing resolver configuration returns HTTP 503 with
+      no request-pool fallback. Migration/owner, request/reused, worker,
+      privileged, and cross-plane-reachable resolver logins, catalog drift,
+      and catalog-identity mismatches fail before state is retained; credential
+      text is redacted and rejected/closed states retain no PostgreSQL backend.
+      SQLite keeps its explicit local compatibility path, and org-bound portal
+      sessions remain functional without the resolver.
+      Hosted global tenant list/create and unfiltered audit history remain
+      explicitly unavailable (HTTP 503), because the narrow credential
+      resolver is not a global admin/read/write authority; initial default-org
+      enrollment/session/WebUI operation can use an org-bound portal session or
+      a verified API key, but secure multi-org WebUI provisioning remains a
+      critical follow-up. Delegated-agent audit tables and
+      chat-install/project/webhook relations used by global GitHub, WhatsApp,
+      auto-approval, and optional-install supervisors also remain unported.
+      Real-hosted keeps those loops disabled and owns/aborts every product task
+      handle it does start. Keep unavailable paths closed until their schemas,
+      signed transactions, policies, store dialects, and restricted-role tests
+      land. The pinned platform cell's separately owned pool/sweeper teardown
+      gap is closed by the structured lifecycle integration above.
+    - [ ] Production deployment/evidence: build and deploy the exact bridge
+      artifacts through the private infrastructure workflow; collect the
+      independent authorization and four-process observation documents; and
+      run the actual =legacy-signed-context= cutover. Then invoke
+      =schema-only-expansion= from a dedicated migration unit/role, remove
+      migration credentials and auto-migration from serving processes, and
+      execute the exact pinned pre-rename and current product/platform binaries
+      against the same production-shaped schema during the serial rollout.
+      =full-current= remains forbidden until old rollback targets are retired.
+      The library tests use exact embedded migration manifests, not two
+      distinct serving binaries, so they do not satisfy this deployment
+      evidence item. The private-infrastructure rollout, production
+      executor/WebUI smoke, retained evidence, and irreversible lifecycle
+      launch decision also remain open and are not claimed by this product
+      milestone.
+    - [ ] Realize the Darwin Nix CI package and devshell checks on the existing
+      organization Mac runner fleet. Both =nix-ci.yml= matrix cells now select
+      the same =self-hosted=, =nix-darwin=, =aarch64-darwin= labels used by the
+      existing release and backstore workflows, replacing a Cirrus image that
+      had no installed organization runner app and left required Mac jobs
+      queued. Their Xcode preflight reads the selected developer path and
+      Swift location without changing the host. On the previous PR head, the
+      real Mac package job reached Yarn but failed because the workspace-wide
+      =webui-csr-deps= fixed-output hash covered only Linux-compatible optional
+      native packages. The deps-only fetch staging now declares the explicit
+      Linux/Darwin, x64/arm64, glibc/musl Yarn architecture matrix, retains
+      immutable skip-build, and pins the fresh Linux-realized cache hash plus
+      a manifest/platform/matrix fingerprint. The ordinary CSR build remains
+      host-specific, immutable, and offline. Linux focused derivation/source
+      checks pass locally. The fresh signed PR head =4eea86f4e= repeated a
+      different PREBUILD macOS failure in the real Nix package, Nix devshell,
+      and Rust test jobs: =checkout@v5= could not clean persistent read-only
+      =nix-out/sandbox-tools= files and never reached Setup Nix, FOD, or build.
+      The independently reviewed Mac-only bootstrap signed as =0b44c9527=
+      validates an absolute checkout root, resolves
+      its physical path (accepting a safe symlink in an ancestor),
+      refuses final-component symlinks, makes only generated =nix-out= directories writable,
+      and removes only that exact path before the private token and recursive
+      =clean: true= checkout. The old release-workflow bootstrap remains a
+      separate broader precedent and is not modified here. Linux devshell
+      succeeded again on fresh =4eea86f4e=. The preceding-head Linux package
+      built, but its Attic publication returned HTTP 504 twice. On the fresh
+      =4eea86f4e= head, Nix CI run =35017007980= Linux package job
+      =104542859688= finished successful at 20:26 UTC: authenticated checkout,
+      ephemeral private-token guard, ah-migrate reproducibility, package build,
+      Attic push, and metadata upload were all green. This is head-specific
+      PRE-Mac-fix Linux publication evidence, not Darwin FOD/closure or serving
+      rollout authority. The previous-head
+      real Access Point VM, WebUI, and site jobs were green only as historical
+      head-specific evidence. The previous-head required lint flake-output
+      contract reported a 37-byte unique log that
+      was not uploaded; fresh =4eea86f4e= repeated the same required-lint
+      failure and 37-byte unuploaded log, so its precise cause remains
+      unproven and is a separate hard gate. On =0b44c9527=, both real Mac Nix
+      jobs passed toolchain preflight, narrow output cleanup, authenticated
+      recursive checkout, and Setup Nix. The Mac package job =104555954258=
+      then FAILED in the real Darwin build: =ah-cli= source
+      =crates/ah-cli/src/server/install.rs:38= could not read its
+      =include_str!("../../../../packaging/macos/com.agent-harbor.server.plist")=
+      target from filtered =ah-rust-workspace-src=. This is a separate
+      package-source gap, not a checkout regression. The narrow single-file
+      correction includes only that tracked plist in =rootFiles=, preserving
+      the filtered =fs.toSource= path into =ah-rust-workspace-src=; its
+      required-lint/Justfile regression contract passes focused locally.
+      At this implementation snapshot it had no independently accepted/signed
+      corrected head and had not compiled on the real Darwin package runner.
+      No usable Darwin closure or Attic
+      publication was established.
+      The real Mac Rust library-unit shard later FAILED in job =104556452640=;
+      its test failures and inherited skips require separate classification,
+      with no test weakening accepted. The =0b44c9527= Mac devshell job
+      =104555954303= was CANCELLED by workflow supersession after the later
+      artifact commit, so it has no build or Attic verdict.
+      The first failure-log artifact draft was independently REJECTED
+      because a persistent
+      =.result/test-logs= glob could include old and zero-byte matching logs.
+      Its run-attempt-isolated correction gives only the required gate an
+      =AH_TEST_LOG_DIR= under =runner.temp= keyed by =run_id= and =run_attempt=;
+      the immediately adjacent failure-only upload selects only that same
+      directory's unique log. It errors on missing logs, does not mask the
+      required check or widen App-token permissions, and locally rejects stale
+      workspace/prior-attempt fixtures. The corrected source passed independent
+      focused re-review and was signed/pushed as =2983cbe7275=.
+      At 21:20 UTC its required lint and Darwin package jobs were still queued;
+      by 21:32 UTC that old-head Darwin package had entered its build and lint
+      remained queued. At 21:42 UTC the =2983cbe7275= Darwin package job
+      =104568641906= FAILED on the same absent filtered-source plist; its
+      Linux package job =104568641771= built successfully but the mandatory
+      Attic publication FAILED on repeated nginx HTTP 504 NAR pushes. This
+      recurrent cache-transport failure is not a plist/source compilation
+      verdict and does not justify an unrelated Attic workaround here.
+      The same diagnostic =2983cbe7275= Access Point VM run =35024399736=
+      succeeded; this is historical source-fixture evidence before the plist
+      correction, not a corrected-head or serving rollout verdict.
+      The =2983cbe7275= required lint job =104568274371= FAILED its
+      flake-output gate; the adjacent failure-only upload succeeded and
+      artifact =10419982357= published its exact 37-byte log:
+      =contract failure: private URL leaked=. Source inspection shows the
+      oracle at =tests/nix_flake_output_contract.py:3188= bans the raw word
+      =github= anywhere in the call log, although the expected local
+      =git+file:= override can contain the runner checkout's
+      =/var/lib/github-runner-work/= path. That makes a false-positive
+      test oracle a strong inference, not proof that no private remote URL
+      leaked. The corrected-plist head =2748d30fc= required lint job
+      =104583165637= independently FAILED the same mandatory gate; adjacent
+      successful artifact upload =10420503671= again exposed exactly
+      =contract failure: private URL leaked= (37 bytes). At this source
+      snapshot the signed, independently reviewed oracle correction replaces the raw
+      substring ban with an exact local NAR-attestation/override two-call
+      identity and an explicit private-platform remote-URL predicate.
+      Focused unique-log fake-Nix regression is green, including a
+      =github-runner-work= local path and hostile remote refs in all four
+      command shapes. The newer =fea8fe021= required lint job accepted this
+      flake-output gate, but not the complete lint job;
+      a bounded full composite and =just lint-specs= stopped during Nix
+      evaluation/bootstrap without test or lint verdicts. The single-plist
+      correction's real Darwin compile succeeded on =fea8fe021=, but its
+      mandatory Attic publication failed. Complete CI, Darwin package publication, and
+      serving-artifact byte equality remain pending. This is not serving-binary
+      or production-rollout authority.
+      On exact signed PR head =fea8fe021=, required lint job =104590501539=
+      PASSED the executable flake-output gate and macOS plist guard, then
+      FAILED the unchanged mandatory Cargo registry policy. Its unique
+      persistent-workspace log was 23,138,266 bytes and had no failure
+      artifact; the precise policy cause remains unverified. A bounded local
+      90-second attempt reached the static-CDN fixed-output work but had no
+      policy verdict. The new run-attempt-only Cargo failure-artifact source
+      diagnostic passed independent focused review in this signed change;
+      fresh exact-head runner artifact evidence remains required. On the same
+      =fea8fe021= head, the real Mac package job
+      =104591025606= compiled =ah-cli= with the tracked server plist, and the
+      Linux package job =104591025828= completed Rust CLI/daemon build and
+      installation, but BOTH complete jobs FAILED at mandatory Attic pushes
+      after repeated HTTP 504. Hosted Access Point VM job =104590385120=
+      SUCCEEDED. These are source-build/VM observations, not published package
+      closures, a complete lint/CI pass, or serving deployment authority.
+      On the newer signed PR head =387cb4dc6=, real required lint run
+      =35037473502= job =104609783878= passed the fast Cargo failure-artifact
+      source contract and flake-output gate, then failed the unchanged real
+      Cargo registry policy. Its exact current-attempt artifact
+      =cargo-registry-failure-35037473502-1= (=10424238115=) contained the
+      complete 23,138,266-byte log. The log identifies a fresh-store
+      =nix build --rebuild= on the exact crate FOD as the failure: Nix cannot
+      compare an output that has not yet been realized. The source correction
+      first realizes that same FOD with substitutes disabled, checks its one
+      output and SHA-256, then retains a mandatory substitute-disabled forced
+      rebuild, identical output, static-CDN log, API ban, and SHA-256 before
+      the existing real offline package compile/install/execute checks. This
+      source change and its fake-Nix regression passed a different strict
+      review in this signed change; a fresh-head real FOD/offline runner
+      verdict remains pending. On =387cb4dc6= real commercial PostgreSQL job =104609783908=
+      completed SUCCESS, including platform PostgreSQL tests, schema-only
+      compatibility, and hosted migration/serving-split fixture checks;
+      this is source/fixture evidence, not a deployed =CommandStore=
+      =commands= RLS proof or an executor/WebUI canary. The required WebUI
+      check on the same current-head run also completed SUCCESS; this is
+      source CI evidence, not deployed WebUI session creation/execution proof.
+      The hosted Access Point VM check on the same head also completed
+      SUCCESS as a source fixture gate, not a production gateway or server
+      observation. The same-head TS milestones-file job =104609784084=
+      FAILED despite its 58 test assertions and three files passing, after
+      Vitest reported an unhandled worker =Timeout calling onTaskUpdate=;
+      the Mac Rust shard retained 20 historical failures. Neither is waived
+      or a full-suite pass, and this FOD-only fix does not alter those paths.
+      Linux and Mac package
+      jobs were still running at this status update, without publication
+      verdicts. The
+      earlier =fea8fe021= Linux/Mac Attic HTTP 504 failures remain real,
+      with no published closures or deployment authority inferred.
+      The later PR predecessor head
+      =181c748bbee9e021ec378ac99c3aeeafdb8a6b4a=, based on
+      =89dccd20dfcadddcdaafcc0d2d98e473fb33dc45=, completed the dedicated
+      real hosted Access Point VM job =104624928045= successfully in run
+      =35042404862=. That is positive source-fixture evidence for the
+      restricted application-created delivery-role authority introduced at
+      =ec5ba0c5a1ce613bc52354a2fade7b2d75029612=; it is not a published
+      package, production deployment, or executor/WebUI canary. The same
+      predecessor head's Linux package job =104625487430= completed the
+      62-minute release build before its mandatory Attic push failed with
+      HTTP 504, so no Linux publication is accepted. Its required lint,
+      WebUI, both devshell cells, and Darwin package job passed, while the
+      commercial PostgreSQL, Darwin Rust, milestones-file TypeScript,
+      aggregate TypeScript, archive-coverage, cloud-adapter, GUI/PTY, and one
+      durable-HA VM lane remained failed and the overall suite did not pass.
+      The earlier reconciliation merged =dev=
+      =dbb6d34c2341b441bf5f5a4e4dfa11254d072f98= into that predecessor head.
+      It retained =b3d2bdcff50a18dddb9f72091581ade9f700237b='s
+      OAuth and hook/schema work and incorporates =4691a68b0af633c9701f663eca261a88e399aea5='s
+      shared hosted-fixture teardown guard plus error-chain fidelity changes,
+      while preserving the delivery-role fixture. The normal hooks and stale
+      predecessor-head VM diagnostic caught both reconciliation requirements:
+      the parent =Cargo.lock= was missing the platform API's new =p256= and
+      =subtle= dependency edges, and the current platform flake lock still named
+      the prior =0ed41d31= gitlink. Offline Cargo resolution refreshed only the
+      two dependency edges; credential-free local =builtins.fetchTree= bound
+      exact =2c915bc= to the reviewed NAR and timestamp above. The current
+      reconciliation cleanly merges exact latest =dev=
+      =47f7a9df37eb159bf2432c8b039080876372d9db= into the independently
+      reviewed PR head =fb6eeb91388156a80871ef2fd85ebeaf1983c23f=. Its sole new
+      =dev= commit, parented by =dbb6d34c=, adds the reviewed Windows
+      AgentHarborFS volume-GUID/interposition and sandbox security correction,
+      regression, lock update, spelling entry, and public Windows sandbox spec.
+      The incoming commit has no path overlap with the PR's hosted authority
+      workflow or Nix access-point fixture, and the merged index retains their
+      reviewed PR bytes plus the exact platform gitlink =2c915bc=. Independent
+      strict review confirmed the conflict-free clean merge tree, identical
+      incoming source bytes (including the already-converged =Cargo.lock=),
+      unchanged hosted fixture bytes, and the locked milestone-hook contract's
+      16 runtime scenarios plus 29 hostile mutations. A fresh merged-head
+      hosted Access Point VM and relevant CI verdict remain
+      required; no predecessor result or local source comparison authorizes
+      artifact acceptance, deployment, or serving.
+    - [ ] Contract cleanup: only after every old serving binary and rollback
+      target is retired, remove =tenants=/=tenant_id=, compatibility functions,
+      triggers, checks, cloned indexes/FKs, and legacy dependent SQL in a new
+      forward migration. Never alter the released rename migration or its
+      checksum.
+
+*** Verification
+    - test_name: bash tests/macos-checkout-hygiene-contract-test
+      description: All three persistent self-hosted Mac Nix-package, Nix-devshell, and Rust-test jobs run an exact Mac-only pre-checkout bootstrap after any Nix Xcode preflight but before private App-token minting; it validates a nonempty absolute workspace and resolves its physical path while allowing a safe symlink in an ancestor, rejects final-component workspace/output symlinks and dot-segment traversal, makes only generated =nix-out= directories writable without following nested symlinks, removes exactly that path with error propagation, and leaves recursive read-only-token checkout explicitly =clean: true= with discarded credentials. Effective-YAML hostile mutations reject missing, reordered, conditionally skipped, failure/shell-masked, broad-workspace, symlink-following, incomplete-validation, and weakened checkout changes. Disposable runtime cases exercise read-only outputs, safe no-op, valid ancestor symlink, malformed/root/symlink workspaces, symlink output, and non-directory output while preserving checkout and outside user data.
+      status: passing focused locally on the independently reviewed, signed Mac checkout correction =0b44c9527= (unique settled-source log =macos-checkout-hygiene-contract.IROLKJ.log=; all three jobs, 42 hostile effective-YAML mutations rejected, ten executable runtime cases including valid ancestor-symlink checkout). Both adjacent shared-CI and Attic contracts passed focused review. Real =0b44c9527= Mac Nix package and devshell jobs passed preflight, narrow cleanup, recursive private checkout, and Setup Nix. Package job =104555954258= subsequently FAILED its real Darwin =ah-cli= compile on the filtered-source server plist =include_str!= target; this does not undo checkout evidence. The Mac Rust library-unit shard FAILED in job =104556452640=; its failures and inherited skips remain separately unclassified without weakening tests. Mac devshell job =104555954303= was CANCELLED when the later =2983cbe7275= workflow superseded it, so its build/Attic have no verdict. The exact single-plist correction was independently reviewed and signed as =2748d30fc=; on newer =fea8fe021= the real Darwin package job =104591025606= compiled =ah-cli= with that plist, then FAILED its mandatory Attic push on repeated HTTP 504. Thus checkout/source compilation evidence is positive, while complete Darwin package publication, full suite, and serving authority remain unestablished. The previous composite rerun against earlier uncommitted source timed out with no verdict (unique log =nix-flake-output-contract.SNuTsd.log=, zero bytes).
+    - test_name: bash tests/macos-server-plist-fileset-contract-test
+      description: The product =ah-cli= server installer embeds the exact tracked =packaging/macos/com.agent-harbor.server.plist= via its compile-time =include_str!= path. The filtered Nix =rootFiles= includes exactly that single file; the whole-module source oracle requires exactly one effective =rootFiles=, =memberToPath=, =workspaceMemberPaths=, =rustWorkspaceFiles=, =rustWorkspaceFilesetSource=, and =rustWorkspaceSource= binding, with Cargo.toml member mapping, =fs.unions (rootFiles ++ workspaceMemberPaths)=, and repository-root =fs.toSource= selecting that fileset. Exact WebUI CSR fast/hermetic selectors are also required. The effective =ah-rust-workspace-src= builder's COMPLETE normalized active 19-command shell program is compared to a readable reviewed allowlist: filtered source copy, platform crate copy loop/condition, generated Cargo member rewrite, and final WebUI CSR overlay; only blank/full-line/inline comments may vary. Extra active conditionals, exits, traps, erases, no-op decoys, masking, broad copies, or reordered commands fail even if all required commands still appear in order. Source mutants reject omission, path/target rename, comment/string oracle decoys, divergent duplicate effective bindings/entries, broad packaging or repository inclusions, emptied/broadened workspace members, wrong WebUI assets, and changed fileset/source construction while allowing benign code-looking Nix documentation strings. The required lint job and its unique-log Bash/Python Justfile gate execute unconditionally before the existing executable flake-output gate; effective-YAML mutants reject missing, skipped, masked, duplicated, or displaced gates and disabled/conditional/continue-on-error lint jobs. The real Darwin package job, not a local Linux source check, must compile the resulting =ah-rust-workspace-src= and establish a usable closure.
+      status: passing focused locally on the single-file source correction at this implementation snapshot after strict reviewer rejected the earlier 28-, 35-, and 42-mutant oracles for source/builder/control-flow bypasses (unique settled-source log =macos-server-plist-fileset-contract.ICU04s.log=; tracked exact target, whole-module effective Nix binding, COMPLETE reviewed 19-command active builder shell program, and required-CI source wiring accepted; 46 hostile mutations rejected, including all prior ten effective-source probes and four Nix-parse-valid shell-control probes). Benign Nix code-looking documentation strings and full-line/inline builder comments remain accepted; a divergent fileset with a quoted reviewed oracle is Nix-syntax valid yet rejected for the precise fileset-policy reason. The commented-out entire builder is rejected as missing an effective =rustWorkspaceSource= binding; Nix name resolution independently reports its undefined downstream variable. No local full Nix package/Darwin build or fileset realization was attempted; =nix/packages.nix= parsed successfully. Earlier =0b44c9527= and =2983cbe7275= Darwin package jobs =104555954258= and =104568641906= FAILED on the missing filtered-source plist. On =2983cbe7275= Linux package build passed but mandatory Attic push job =104568641771= FAILED repeated HTTP 504, a separate cache-transport gate. Its required lint gate FAILED with the exact 37-byte =private URL leaked= artifact =10419982357=; the overbroad raw =github= predicate is a separately inferred false-positive source, not a proven remote URL outcome. The independently reviewed corrected plist was signed as =2748d30fc=; on newer signed =fea8fe021= the real Mac package job =104591025606= compiled =ah-cli= with the tracked plist, but FAILED mandatory Attic push on repeated HTTP 504. No successful complete Mac package job, published Darwin closure, full suite, or serving authority was established.
+    - test_name: bash tests/ah-migrate-reproducibility-contract-test
+      description: The release-source contract binds the current platform lock's exact revision, NAR, and lastModified metadata to both the committed superproject gitlink and OT8's reviewed platform identity, still requires an exact clean local checkout for the authenticated private-source override, preserves the independent exact-legacy platform lock/source/bridge identity, and rejects stale lock plus moved checkout, moved gitlink, reviewed identity/metadata, current NAR/lastModified, or legacy source mutations. It also preserves the complete rebuild, NAR comparison, unique-log, and release-workflow contract.
+      status: passing focused on exact current platform =5df0808867e42ed82fe4cbac755d298439810c7a= with reviewed NAR/time and clean checkout (unique log =contract.TkzrNS.log=; 42 hostile source mutations rejected). The prior =0ed41d31= contract and runner evidence is historical and does not evidence this pin; fresh current-head package publication and deployment remain pending.
+    - test_name: bash tests/milestone-hook-target-contract-test
+      description: The required lint CI milestone hooks resolve the exact Cargo target, unconditionally run the exact lock-preserving =cargo build --locked -p ah-cli --bin ah= once before exec, preserve exact lint/status-gate argv and exit status, and reject removal, reordering, or unlocked fallback bypass of =--locked=; stale preexisting binary reuse; conditional or missing/reordered builds; masked Cargo/ah failures; wrong targets; retry/sleep bypasses; and disconnected Justfile/required CI wiring. Executable fake-Cargo scenarios require the exact locked build argv while exercising fresh overwrite of stale binaries, default and relocated targets, nonzero ah status, and Cargo build failure propagation for both hooks.
+      status: passing under independent focused review (unique final-validation log =milestone-hook-target-contract.E2U7x6.log=; two hooks, 16 runtime scenarios, 29 hostile mutations rejected). Exact reviewed base head =13675fe55befb92927b6fa08bb8d49418c74667b= CI run =35057168009= lint job =104669729465= failed at this focused gate after every preceding protected lint contract passed because the test oracle still modeled the old unlocked source command and runtime argv while both hooks already required =--locked=. The correction binds the exact lock-preserving command and adds explicit per-hook removal, reordering, and unlocked-fallback mutants; independent strict review accepted the source oracle, executable fake-Cargo scenarios, hostile mutations, and milestone claim. Fresh corrected-head CI remains pending; the signed review commit supplies source evidence only and does not claim complete lint, artifact publication, deployment, or serving authority.
+    - test_name: bash tests/nix-flake-output-contract-test
+      description: The executable flake-output contract accepts AH_PLATFORM_DIR only in the exact authenticated Linux ah-migrate reproducibility step, two Nix publisher steps, and the required protected lint derivation gate. The lint job mints a contents:read installation token, recursively checks out the private platform with credentials discarded, gives shared Nix devshell setup temporary step-only NIX_CONFIG fetch access, and invokes the exact required gate with AH_PLATFORM_DIR bound to that checkout; source/runtime regressions reject missing, conditional, failure-masked, permission-escalated, persistent, or misplaced credentials/evaluation. Both Nix publisher jobs also give their shared Nix setup only the short-lived read-only App fetch token as step-only NIX_CONFIG, then unconditionally guard that no token escaped setup before any migrator gate or publisher; hostile source/runtime checks reject omission, conditional or masked setup/guard, job/publisher leaks, persisted Nix credentials, and expanded App authority. The package gate follows recursive token-discarding checkout and Nix setup, precedes package publication, retains its exact command/Linux condition, rejects source override or token leakage in every other Nix publisher step, and rejects any extra App-token permission beyond read-only contents. Every token, recursive checkout, setup, and publisher step in both Nix jobs and the adjacent cloud-mock job must execute unconditionally and propagate failures; the Linux migrator gate alone retains its exact Linux matrix condition and also may not mask failure. Each mandatory action has exactly one reviewed step-level =uses= key and no =run= key; every publisher and the gate have exactly one step-level =run= key and no =uses= key. All three mandatory publisher =run= sources and the Linux migrator =run= are pinned to exact parsed commands, including the complete multiline package metadata sequence; legitimate future command changes require a reviewed oracle update. Both Mac matrix cells require the exact provisioned self-hosted Nix-Darwin ARM64 selector and read-only toolchain preflight before authenticated checkout; YAML-valid hostile mutations reject conditional, failure-masked, or shell-masked private-source steps, wrong effective actions hidden behind source comments, non-command publisher/gate actions, unavailable Cirrus, weak/wrong labels, Xcode mutation or bypass, disabled/masked jobs, dropped authenticated checkout, and the missing mandatory Linux migrator gate. The same required lint entrypoint invokes a WebUI CSR dependency-cache source oracle (exact manifest/platform/matrix fingerprint, FOD hash, immutable skip-build, offline CSR) and evaluates the actual Nix derivation, so stale dependency inputs fail even if Nix can reuse a previously substituted FOD path.
+      status: passing historical focused composite on signed, independently accepted source commit =96fc0cf13= (unique log =nix-flake-output-contract.rpw6NL.log=; 109 original source mutants, 36 protected-lint mutants, 32 Nix publisher setup/guard mutants, 22 exact platform identity/effective-flow mutants, 24 WebUI CSR mutants, runtime source/guard cases, real Nix export and WebUI derivation checks). The reviewer-rejected shim, Setup Nix adjacency, and stale platform lint pin were corrected and accepted on that commit. A 120-second local rerun against the earlier uncommitted Mac correction timed out with no verdict (unique log =nix-flake-output-contract.SNuTsd.log=, zero bytes). Both previous and =4eea86f4e= protected lint jobs failed this required gate with an unuploaded 37-byte log. The run-attempt-isolated failure-only artifact source passed focused review and was signed/pushed as =2983cbe7275=. On that head, required lint job =104568274371= FAILED the flake-output gate; successful failure-only artifact upload =10419982357= exposed the exact 37-byte =contract failure: private URL leaked= log. The raw =github= call-log ban can match the local runner checkout path, and corrected-plist head =2748d30fc= required lint job =104583165637= repeated the failure; successful adjacent artifact upload =10420503671= exposed the same exact 37-byte log. The signed, independently reviewed correction in =fea8fe021= requires the exact two-call local Git NAR attestation and command-specific =git+file:= override, while explicitly rejecting actual private-platform remote URLs rather than local runner path names. Focused unique-log =nix-flake-private-url-oracle-contract.EUxX9G.log= passes 42 synthetic path/remote mutants and 20 authenticated fake-Nix runtime cases; the first and second calls reject injected remote refs even when fake Nix exits zero. Independent strict focused review passed; the bounded complete composite and =just lint-specs= stopped in Nix evaluation/bootstrap without test or lint verdicts. On signed head =fea8fe021=, real required lint job =104590501539= PASSED this executable flake-output gate before FAILING the separate mandatory Cargo registry policy; its 23,138,266-byte unique log had no artifact on that head. This is head-specific gate evidence, not complete lint/CI or serving authority. The current-change bounded 120-second composite also timed out during Nix bootstrap with no local verdict (unique empty log =nix-flake-output-contract.tdBQQb.log=); it was not treated as a pass.
+    - test_name: bash tests/nix-flake-private-url-oracle-contract-test
+      description: Focused credential-free fake-Nix oracle binds exactly two local Git calls: the immutable =file://= NAR attestation and the command-specific =git+file:= override. Synthetic and executable runtime mutants reject omitted/reordered/extra calls, wrong override scheme, remote refs even when expected-call identity matches, and private platform remote URLs in attestation, publisher build, installer eval, or lint derivation, including credentialed HTTPS/SSH, HTTP/Git protocol and scp refs, =.git= suffix, query, fragment, and case variation. A legitimate runner checkout path containing =github-runner-work= remains accepted without relaxing the committed gitlink, checkout cleanliness, NAR, or override identity guards.
+      status: passing focused on exact current platform =5df0808867e42ed82fe4cbac755d298439810c7a= (unique log =nix-flake-private-url-oracle-contract.eo3VT7.log=; 42 synthetic path/remote mutants and 20 authenticated fake-Nix runtime cases). Direct =ah_platform_source_ref= also authenticated the exact current local Git NAR and emitted the exact shallow =git+file:= override. The older signed-head runner evidence is historical; complete current-head lint/CI and serving authority remain pending.
+    - test_name: bash tests/nix-flake-output-lint-artifact-contract-test
+      description: The required lint derivation gate keeps its exact command, authenticated checked-out platform, mandatory failure status, and unique-log wrapper. It sets =AH_TEST_LOG_DIR= only for that gate to an exact =runner.temp= directory keyed by current =github.run_id= and =github.run_attempt=. An immediately adjacent =upload-artifact@v4= action runs only when =failure()= and that gate's own conclusion is failure, collects only that same run-attempt directory's unique flake-output log glob, errors when no log exists, and gives host Node an empty loader path without receiving a private App/Nix token. The artifact name also distinguishes attempts. Effective-YAML/source mutants reject missing/reordered/interposed uploads, earlier-job-failure or success/cancellation upload conditions, conditional/masked gates, missing/mismatched/broad/persistent gate log dirs or artifact paths, removed run IDs/attempts, stale/sibling inclusion, wrong/duplicate actions, missing-file policy weakening, name collisions, and environment leakage. A disposable wrapper failure seeds historical matching logs in a persistent workspace and prior-attempt dir (including zero-byte output), then checks the action-selected glob includes exactly one current complete log, keeps stale content untouched/unselected, and preserves a nonzero required-gate result.
+      status: passing focused under independent strict re-review on the run-attempt-isolated correction (unique settled-source log =nix-flake-output-lint-artifact-contract.rNyljW.log=; 54 hostile effective workflows rejected, including duplicate identical gate log-dir keys, one disposable complete-current-log/nonzero runtime case excluding seeded stale and zero-byte logs). The first persistent-workspace artifact draft was independently rejected despite its 43 passing source mutants because its output selection was unsafe; it is superseded, not accepted. The accepted correction was signed/pushed as =2983cbe7275=. Its required lint job =104568274371= FAILED at the mandatory flake-output gate, while the immediately adjacent failure-only upload SUCCEEDED: artifact =10419982357= contained the exact 37-byte =contract failure: private URL leaked= unique log. Thus artifact publication succeeded but required lint did not; the overbroad raw =github= oracle appears to match the local runner checkout path, an inference for a separate narrow source fix, not proof that remote leakage is absent. The corrected-plist head =2748d30fc= required lint job =104583165637= repeated the same old-oracle failure, and successful adjacent artifact upload =10420503671= exposed the same exact 37-byte log. The adjacent artifact contract reran green on the signed, independently reviewed URL-oracle source =fea8fe021= (unique log =nix-flake-output-lint-artifact-contract.njLOCY.log=); this does not turn either failed required lint job green. On exact signed =fea8fe021=, the mandatory flake-output gate PASSED, so its failure-only upload did not run; the later Cargo registry gate FAILED without a Cargo-specific artifact. Complete reviewed-head lint/CI and serving authority remain pending.
+    - test_name: bash tests/attic-workflow-contract-test
+      description: The shared Setup Nix action's Attic input mapping remains immediately adjacent below each =uses:= line, including protected lint and both Nix publisher jobs; short-lived private-source token environment and fail-closed guards remain separate step-level controls after those reviewed inputs.
+      status: passing focused on the signed, independently accepted source correction =96fc0cf13=; the Setup Nix mapping adjacency and short-lived token confinement are retained. The independently reviewed =0b44c9527= Mac checkout change reran this contract green locally, and its real Mac Nix package/devshell jobs passed Setup Nix; on exact signed =fea8fe021= both Linux package job =104591025828= and Mac package job =104591025606= FAILED mandatory Attic publication after successful source builds. The focused source contract remains green, but the complete publisher gates did not pass.
+    - test_name: bash tests/devops-modules-ci-contract-test
+      description: The required protected-lint shared-CI contract runs before the executable Nix flake-output composite. It binds the exact current private platform lock revision/NAR/lastModified to the committed superproject Gitlink and, when a recursive checkout is present, its HEAD; the separate shared devops-modules input, 50 shared Setup Nix callers, benchmark argv, and retired-action hostile checks remain unchanged. Fake Git exercises each identity binding and fixed diagnostics without accepting a stale checkout that masks a moved Gitlink.
+      status: passing focused on exact current platform =5df0808867e42ed82fe4cbac755d298439810c7a= (unique log =devops-modules-ci-contract.TmhJ9R.log=; all 50 Setup Nix callers, 43 hostile mutations, seven fake-Git binding cases, and three benchmark argv cases). Older protected-lint evidence covered prior source pins; complete current-head lint/full suite and serving authority remain pending.
+    - test_name: bash tests/cargo-registry-contract-test
+      description: The existing crates.io/static CDN, 21 shared Rust-builder consumers, exact seven Git-output hashes, real FOD, and offline-package contract now binds the accepted SQLx-core =166dbaa99d0609daa94982d5d775de5bad6f4aab= Cargo.lock source to its reviewed =sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk== Nix hash. Two new source mutants must reject restoration of either the prior =228b8d33549011d98ccbf1358617d68791efff17= lock revision or =sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM== Nix hash without weakening the unchanged static-registry assertions.
+      status: passing focused on signed, independently reviewed SQLx oracle correction =4eea86f4e= (unique log =cargo-registry-contract.meZXol.log=; 21 Cargo consumers, 13 hostile mutants including both old pin restorations, 62 crates, two platform importers, exact static-CDN FOD rebuild, offline package compile/run). The earlier required-lint SQLx failure was a stale test oracle after an accepted source pin change. Fresh =4eea86f4e= required lint nevertheless failed its separate flake-output gate with an unuploaded 37-byte log. On exact signed =fea8fe021= required lint job =104590501539=, the flake-output gate PASSED, then this unchanged mandatory Cargo registry policy FAILED with an unuploaded 23,138,266-byte unique persistent-workspace log; the policy cause remains unverified. A capped 90-second local attempt reached static-CDN fixed-output work but yielded no policy verdict and did not waive any test. That =fea8fe021= snapshot had no uploaded artifact. The signed =387cb4dc6= current-attempt artifact =10424238115= has since identified the fresh-store =--rebuild= invalid-output cause before offline package work; the cold/warm source fix passed different strict review in this signed change, but a fresh real FOD/offline runner verdict is pending. Complete required lint/full-suite/Attic publication and serving authority remain pending.
+    - test_name: bash tests/cargo-registry-fod-contract-test
+      description: A separate unconditional protected lint step executes the exact Just/Bash fast fake-Nix oracle before the adjacent Cargo failure-artifact source oracle and unchanged real policy gate; the mandatory real policy also runs it before Nix evaluation. Cold and warm disposable stores require one exact substitute-disabled realization before the same FOD's substitute-disabled forced rebuild; the oracle verifies current-stage credential confinement, one real file and checksum, output equality, static-CDN rebuild log, API URL bans, strict failure propagation, and the real offline package gate remaining after the FOD. Effective YAML/raw-step/Just/wrapper source mutants reject deletion, skipping, masking, reordering, duplication, disconnection, the paired deletion of the standalone CI step plus in-process import/call, and removal of the real offline package call; FOD mutants reject stage removal/reordering, masking either nonzero exit, substitution, credential leakage in either stage, output-path inequality, omitted static/API checks, and weakened checksums. The independently mandatory artifact-source oracle also requires the protected cold step, so a removed standalone step is caught downstream.
+      status: passing focused under a different strict reviewer in this signed change (unique direct-wrapper review log =cargo-registry-fod-contract.yRZgsU.log=; 14 cold/warm/error scenarios; 14 hostile FOD and 13 protected-CI/source mutations rejected). The adjacent Cargo artifact oracle passed direct again (unique =cargo-registry-failure-artifact-contract.sPVGee.log=; 69 hostile mutations, one isolated runtime); the five adjacent flake-artifact, private-URL, Mac plist fileset, shared-CI, and Attic source guards also passed direct. Earlier bounded =just test-cargo-registry-fod-contract= (60 seconds) and =just lint-specs= (90 seconds) attempts stopped in Nix/Just bootstrap before their recipe/lint verdicts; neither was counted as passing. The reviewer repeated both =just test-cargo-registry-fod-contract= and =just lint-specs= with 120-second caps; both timed out in Nix/Just evaluation without recipe/lint verdicts. The signed =387cb4dc6= current-attempt failure artifact =10424238115= proves the old cold-store =--rebuild= error before offline package work; the source correction is independently reviewed in this signed change but not yet rerun against the real FOD/offline package on a fresh GitHub runner, nor does it establish a complete required lint/full-suite/Attic publication/serving verdict.
+    - test_name: bash tests/cargo-registry-failure-artifact-contract-test
+      description: The required lint job first executes the separately protected cold/warm FOD oracle, then its unconditional artifact-source oracle and the unchanged =just test-cargo-registry-contract= policy gate, with the gate's unique log only under =runner.temp= keyed by exact =github.run_id= and =github.run_attempt=. Its immediately adjacent =upload-artifact@v4= runs only when =failure()= and this gate's own conclusion is failure. The action selects only the same current-attempt =cargo-registry-contract.*.log= glob, uses a distinct run/attempt artifact name, errors on missing files, clears the host Node loader path, and receives no private App/Nix/GitHub credential. Source mutations reject disabled, conditional, masked, missing, duplicated, disconnected, or reordered source/policy/upload steps; broad, persistent, sibling/prior-attempt, wrong, or duplicated log paths; weaker failure conditions/missing-file policy; changed action/name/env; and a masked Justfile or Bash wrapper. Disposable runtime evidence seeds persistent historical, zero-byte, and prior-attempt logs, then forces a nonzero required gate to write one complete current-attempt log larger than the observed 23 MB failure and proves only that log is selected.
+      status: passing focused locally under independent strict review in the earlier signed failure-artifact change (unique review log =cargo-registry-failure-artifact-contract.qAYnXH.log=; 64 hostile source mutations rejected, including reversed/interposed steps and duplicate-identical YAML keys; one disposable complete-current-log/nonzero-gate runtime larger than 23 MB and excluding seeded persistent, prior-attempt, and zero-byte logs). On this cold/warm signed change, the updated artifact oracle passed a different direct review (unique =cargo-registry-failure-artifact-contract.sPVGee.log=; 69 hostile mutations and one isolated current-attempt runtime larger than 23 MB); adjacent flake failure-artifact, private-URL, Mac plist fileset, shared-CI, and Attic guards passed direct. The same complete flake-output composite timed out at 120 seconds in Nix bootstrap without a local verdict. The earlier required =just lint-specs= attempt also timed out in Nix bootstrap without a lint verdict; the reviewer repeated a bounded 120-second attempt with the same no-verdict result. That historical =fea8fe021= source-only diagnostic did not waive the real policy failure. On newer signed =387cb4dc6=, current-attempt artifact =10424238115= published the complete 23,138,266-byte log and proved the fresh-store =--rebuild= invalid-output cause before offline package work. The cold/warm source correction passed a different strict review in this signed change, but the fresh real FOD/offline GitHub verdict, complete reviewed-head lint/CI, Attic publication, and serving authority remain pending.
+    - test_name: nix build --no-link .#webui-csr-deps
+      description: Focused credential-free Linux Nix build realizes the dependency-only Yarn cache with explicit Linux/Darwin x64/arm64 glibc/musl optional-native package coverage and the reviewed manifest fingerprint. The real forced build with a temporary fake hash reports the hash to pin; no fake hash remains in source.
+      status: passing locally on x86_64-linux (forced matrix fetch hash =sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM==; final pinned =nix build --no-link .#webui-csr-deps= succeeded with the cached FOD on source subsequently signed as =96fc0cf13=). Fresh =0b44c9527= real Mac Nix jobs passed checkout and Setup Nix. Package job =104555954258= failed later in =ah-cli= source because filtered =ah-rust-workspace-src= lacked the server plist for =include_str!=; the narrow corrected fileset was independently reviewed and signed as =2748d30fc=; on newer signed =fea8fe021= Mac package job =104591025606= COMPILED =ah-cli= with that plist, then FAILED the mandatory Attic push on repeated HTTP 504, so the complete package job still did not pass. The =0b44c9527= Mac devshell job was CANCELLED by workflow supersession, so it has no closure/Attic verdict. No usable Darwin package closure/Attic publication is established; independent CSR-deps-only Darwin realization remains pending.
+    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=5df0808867e42ed82fe4cbac755d298439810c7a&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
+      description: A credential-free Linux Nix build overrides only the current private platform input with the authenticated exact local Git source at the locked revision, then realizes the current ah-migrate package check, current commercial access-point package check, and separately frozen exact-legacy bridge contract check together.
+      status: pending current-head Linux-runner realization for reviewed platform =5df0808867e42ed82fe4cbac755d298439810c7a=; every prior realization is historical and does not evidence this pin
+    - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
+      description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: nix build .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge --no-link
+      description: The focused Linux Nix check evaluates and builds the real exact historical serving/current restricted-migrator closure, authenticates product/platform refs, NAR hashes, reviewed source seals and the historical platform lock, requires the exact two-access-point/two-gateway topology and non-circular role-specific pre-cutover probes, fixed access-point =--no-rest= command, explicit unique fleet path, one non-development files/SPIFFE identity and constrained node id, proves only connect-existing PostgreSQL startup is admitted, records the post-cutover rollback limit, and rejects REST/HTTP-CONNECT/default-or-duplicate-identity/missing-or-invalid-node, non-PostgreSQL, database-argument, owner/libpq-variable, signer-secret, bypass, missing-or-duplicate-listener, alternate migrator arguments, schema-expansion, and full-current attempts without exposing raw serving or migration-capable WebUI binaries as bundle entry points.
+      status: passing (=nix build .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge --no-link=)
+    - test_name: rollout_ledger_rejects_missing_duplicate_unexpected_and_nonunique_processes
+      description: Missing, duplicate, unexpected, or non-unique production process observations fail before PostgreSQL can open.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_duplicate_keys_noncanonical_bytes_and_hash_mutations
+      description: Duplicate JSON keys at every nesting depth, noncanonical bytes or numbers, and unbound payload mutations fail closed.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_self_authorized_refs_topology_staleness_and_probe_failures
+      description: Evidence cannot authorize its own ref changes, stale window, nonzero unsigned legacy process count, or missing/false probes.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_self_consistent_non_bridge_release_refs
+      description: Self-consistent authorization, evidence, digest, and all process observations naming another valid product or platform ref are refused by the binary's immutable exact-pair binding.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_symlink_permissions_size_hardlink_and_unsafe_owner_model
+      description: Aliased documents, symlinks/hardlinks, unsafe owners or modes, unstable metadata, invalid object types, and empty/oversized files fail closed.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: legacy_catalog_normalization_is_simultaneous_quote_preserving_and_injective
+      description: Focused unit coverage proves normalization substitutes distinct ASCII source names in one pass into reserved NUL sentinels, never reprocesses output or strips identifier quotes, and distinguishes literal legacy tokens from normalized names.
+      status: passing (focused =ah-local-db= run; 2/2 selected, zero ignored; nextest run =50a48659-acea-419a-9329-dcd8bad082fa=)
+      file: crates/ah-local-db/src/org_schema_compatibility.rs
+    - test_name: legacy_catalog_normalization_rejects_ambiguous_or_unreserved_inputs
+      description: Duplicate, non-ASCII, overlength, empty, or NUL-containing normalization sources and reserved-delimiter catalog input are rejected.
+      status: passing (focused =ah-local-db= run; 2/2 selected, zero ignored; nextest run =50a48659-acea-419a-9329-dcd8bad082fa=)
+      file: crates/ah-local-db/src/org_schema_compatibility.rs
+    - test_name: legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempotent
+      description: Mandatory real PostgreSQL installs the byte-sealed exact released product/platform fixture, authenticates its complete unsigned catalog, consumes a valid independent two-file rollout ledger, performs only the signed-context cutover, proves product migration metadata is unchanged, raw GUC context is inert, the valid HMAC setter synchronizes both context names, same-key retry succeeds, and wrong-key or signed-verifier drift fails closed with no retained privileged backend.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: legacy_signed_context_complete_catalog_seal_rejects_hostile_object_classes
+      description: Mandatory real PostgreSQL independently mutates relations, indexes, columns (including renaming released =x25519_public= to the quoted literal-token name =x25519_@DATA_SCHEMA@= that collided under the retired algorithm), constraints, noninternal triggers, rewrite rules, inheritance edges, RLS policies, function bodies/attributes/ACLs, schema/relation ACLs and ownership provenance, sequences, enum/domain types, default ACLs, schema-local extensions, and database-global event triggers. Every complete-catalog mismatch is refused before signed helpers or migration metadata appear, with zero retained migrator sessions.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: legacy_signed_context_outer_transaction_rolls_back_mid_cutover_failure
+      description: A database-global event trigger injects a failure midway through the platform DDL after product catalog admission; the caller immediately rolls back the shared outer transaction and proves the unsigned catalog seal, migration metadata, security objects, and cluster-role edge are exactly restored.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: postgres_additive_org_expansion_supports_mixed_serving_versions
+      description: Mandatory ephemeral PostgreSQL proves concurrent/repeated schema-only expansion, absent rename metadata and restart by the exact pre-rename embedded migration manifest, all dual roots/columns, one-to-one indexes/FKs, nested bidirectional root and child writes including nullable executor gateways, explicit nil/non-nil mismatch rejection without mutation, immutable history, no drops, then the full current migration path with exact rename metadata and later migrations. Exact historical serving binaries remain a production evidence item.
+      status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
+      file: crates/ah-local-db/tests/tenant_to_org_migration.rs
+    - test_name: postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions
+      description: Mandatory real PostgreSQL applies the authentic old manifest, preserves an old task/session branch through schema-only expansion, exercises old and current task/session inserts and branch updates in both directions including current SessionStore insert/update/list before full-current DDL, rejects conflicting writes, disabled trigger and divergent stored values without partial mutation or rename metadata, proves the exact old SQLx binary can restart with no new metadata, then contracts into canonical-only full-current migration and reads all three sessions again.
+      status: pending (new focused regression added 2026-09-15; local Nix setup exceeded the 120-second cap before the test binary ran; targeted =just test-hosted-schema-only-agentharborfs-branch-pg= now precedes hosted boot in =.github/workflows/ci.yml=, but a successful mandatory real-PostgreSQL CI execution is still required)
+      file: crates/ah-local-db/tests/tenant_to_org_migration.rs
+    - test_name: postgres_additive_org_expansion_rejects_hostile_states_without_partial_mutation
+      description: Mandatory ephemeral PostgreSQL corrupts an immutable checksum; released root, column type/default, index, and FK shapes; partial-column/root and divergent-root states; and expanded function body/owner/PUBLIC ACL, trigger, check, index, and FK definitions. Every expansion fails closed without repair or metadata advancement.
+      status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
+      file: crates/ah-local-db/tests/tenant_to_org_migration.rs
+    - test_name: postgres_additive_org_expansion_preserves_platform_first_without_product_metadata
+      description: Mandatory ephemeral PostgreSQL proves a platform-first isolation root with no product migration metadata or compatibility columns remains non-mutating, while an unauthenticated product tenant_id column fails closed unchanged.
+      status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
+      file: crates/ah-local-db/tests/tenant_to_org_migration.rs
+    - test_name: migrator_schema_only_preserves_old_manifest_and_prepares_platform_catalog
+      description: The canonical real-PostgreSQL hosted-serving-split gate applies the exact pre-rename product manifest, runs the explicit schema-only product expansion followed by platform catalog preparation, retries schema-only after platform RLS/grant changes, proves all product-owned additive tables/team scopes and absent later metadata, restarts the exact old manifest, and verifies that the privileged product pool retained no backend.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_full_current_is_explicit_and_records_rename
+      description: The same mandatory ephemeral-PostgreSQL gate proves that only the explicit full-current phase records the released rename and applies later product migrations, followed by platform preparation with no retained privileged product backend.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_full_current_accepts_authentic_current_pre_parity_catalog
+      description: Mandatory real PostgreSQL advances the exact current catalog through 20260728000002, requires all 13 hosted parity relations afterward, and executes current ChatBindingStore delivery updates, room/RBAC/message stores, JTI first-use/replay, and recording-index insert/high-water/finalize/read operations.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_failure_closes_privileged_pool_and_does_not_prepare_platform
+      description: A hostile authenticated product catalog fails closed before platform preparation and still leaves no privileged product backend; absence of PostgreSQL is a test failure, never a passing skip.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_hostile_partial_additive_shape_rolls_back_org_expansion_and_platform_preparation
+      description: A partial product-owned additive relation with an unknown shape is refused inside the compatibility transaction; the org expansion rolls back, no sibling additive objects appear, platform preparation does not run, and no privileged backend remains.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_hostile_complete_additive_shape_blocks_full_current_without_partial_metadata
+      description: After an authentic schema-only catalog and platform preparation, a structural mutation to the complete api_keys catalog makes full-current fail closed before recording the rename or any later migration; the hostile shape is neither repaired nor partially advanced.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed
+      description: Mandatory PostgreSQL (absence is a failure) prepares the full product/platform catalog plus the safe maintenance/JIT login, connects directly as the restricted request login, proves the local compatibility constructor rejects PostgreSQL, and exercises the validated production constructors plus real Admin/WebUI routers for tenant detail/dynamic update, quotas, usage, organization-filtered audit, API-key mint/list/revoke, portal session tenant/usage/quotas, support persistence, and cross-org denial. A valid hosted API key derives its own organization and stamps =last_used_at=; wrong, expired, and revoked keys fail closed. Global tenant list/create remain 503 and the rejected create has no database mutation.
+      status: passing (final-source full Admin API real-PostgreSQL package rerun; 62/62, zero skipped; wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=. Final-source focused hosted-router rerun selected test 1/1, zero ignored and 61 selector-excluded; wrapper run =1fc0587f40a9925b2faeab5e0a849c3a=; nextest run =ea86cfa8-8b52-434b-85e5-bb934c85b38e=.)
+      file: crates/ah-admin-api/tests/hosted_portal_pg.rs
+    - test_name: registered_admin_tables_use_signed_request_role_transactions
+      description: Mandatory PostgreSQL prepares the authoritative 23-relation platform security layer, direct restricted request login, and distinct safe maintenance/JIT login. It proves the request =session_user=current_user= is exact and restricted while the resolver's database-observed =session_user= is the dedicated JIT login and =current_user= is the exact NOLOGIN maintenance role. Resolver construction rejects migration, owner, request/reused, worker, CREATEROLE, cross-plane-reachable, catalog-drifted, and cross-catalog inputs without credential leakage or retained backends; failed attachment and explicit state shutdown close both owned pools, and each rejected login must reach exact zero in =pg_stat_activity= through a bounded poll. The real portal router rejects malformed and noncanonical key wire shapes before an unavailable resolver can be reached, derives the active org only from a full Argon2 match across a same-prefix cross-org collision, accepts a real future PostgreSQL =timestamptz= expiration, stamps only through the signed request identity, rejects wrong/revoked/expired/suspended/ambiguous credentials, and deterministically rejects rotation and revocation between candidate verification and the locked tenant re-read. Missing resolver configuration returns 503 without a request-pool fallback. Possessing the resolver does not enable global tenant list/create or unfiltered audit. All prior tenant-bound Admin/WebUI, atomic support/audit, unsigned/raw-GUC, and cross-org denial proofs remain covered.
+      status: passing (final-source focused mandatory rerun selected test 1/1, zero ignored and 61 selector-excluded; wrapper run =7cdb7ca146c08b8d1fcfbee9dbdfd135=; nextest run =822613c7-9e2b-4296-950a-a9bcc18d5568=. Final-source full Admin API real-PostgreSQL package rerun 62/62, zero skipped; wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=.)
+      file: crates/ah-admin-api/src/request_role_pg_tests.rs
+    - test_name: real_hosted_project_repository_requests_use_signed_restricted_transactions
+      description: Mandatory real PostgreSQL prepares the authoritative current 23/19/3 product security catalog, starts the genuine hosted dependency state and socket under the exact non-owner/non-superuser/non-BYPASSRLS request login and typed signer, and exercises every RepoStore operation plus the real project repository list, branch, file, autocomplete, semantic-search authorization, and raw snapshot-workspace authorization paths. It proves generated sequence IDs, PostgreSQL UUID/timestamptz projections, not-found behavior, exact execution identity, signed same-org access, owner/operator-only organization-level policy, active-team filtering, live-membership fallback and revocation, and denial for wrong, forged, conflicting, missing-nonmember, cross-team, and cross-organization selections. Semantic-search and snapshot access are re-authorized against the authoritative session team scope; an SDK/default principal receives no implicit organization-level authority. Raw unsigned PostgreSQL, request sequence/DML drift, maintenance writes, worker authority, and retained backends are refused. RepositoryCatalogStore and its separate catalog/metadata relations are explicitly absent from this endpoint proof.
+      status: passing on exact product base =3ff803f2c475ad508b2beb89054db46cbe2ad023= (complete hosted-boot PostgreSQL file 7/7, zero skipped/ignored; wrapper run =169dda260fe14843a9152c8181baed9d=; nextest run =69767735-167d-4f16-945f-4a0663b61f9b=. Complete =ah-local-db= package 372/372, zero skipped/ignored; wrapper run =bbb59fda8871592500b2567bfca91fdc=; nextest run =2e6f79e7-6891-4447-bac2-43b1e5bb90ae=. Affected REST tenant-isolation suite 51/51, zero skipped/ignored; wrapper run =94453332e819e6a49c3e003455b7e53b=; nextest run =073b356c-db90-4077-9e9b-22c76a054543=. Focused SDK/default-principal gate 1/1, zero ignored and 897 selector-excluded; wrapper run =dd7e5dc70e2c830e319c418d986ae9ad=; nextest run =e52b8abb-a6ab-474e-b346-b8f8ca6fa322=.)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: real_hosted_background_worker_is_distinct_fail_closed_and_cross_org
+      description: Mandatory PostgreSQL proves the authoritative migration's exact 23/19/3 product security registries, rejects a wrong organization-context signer, missing worker URL, request-principal alias, missing explicit worker policy, and missing direct non-RLS grant before tasks start; the exact direct restricted worker then performs cross-org channel and due-schedule scans.
+      status: passing (canonical latest-tree real-PostgreSQL hosted-serving-split rerun; nextest run c9e776a1-7efb-4612-9aca-3b20ab62a535; 9/9 REST tests, zero skipped)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
+      description: Mandatory PostgreSQL drives an authenticated hosted-BYO task through the real server/socket and distinct restricted request, maintenance, and worker database identities, proves exact durable command org/team/task/session/executor binding and delivery payload, then uses a synthetic in-process gateway consumer to observe one fenced claim, one persisted result/output event, and terminal task/session/assignment state; the exact unsigned request-role RLS failure, request-INSERT revocation tripwire, and database-side =session_user= insert probe prove the successful enqueue used only the restricted worker rather than a request, maintenance, owner, or migration-capable fallback. This does not exercise real QUIC transport or a separately deployed gateway/executor process.
+      status: passing (canonical latest-tree real-PostgreSQL hosted-serving-split rerun; nextest run c9e776a1-7efb-4612-9aca-3b20ab62a535; 9/9 REST tests passed, zero skipped)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: real_hosted_bind_failure_structurally_shuts_down_owned_cell
+      description: Mandatory PostgreSQL deliberately occupies the configured REST address after full real-hosted composition, proves bind fails with its primary IO error, and immediately observes zero request, worker, or maintenance backends after the production cleanup path returns.
+      status: passing (canonical latest-tree real-PostgreSQL hosted-serving-split rerun; nextest run c9e776a1-7efb-4612-9aca-3b20ab62a535; 9/9 REST tests, zero skipped)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: org_context_secret_is_exact_and_redacted_from_platform_debug
+      description: Configuration accepts only a hex/base64 exact 32-byte organization-context key and its Debug surface includes only the signer's redacted representation, never the key material.
+      status: passing (focused ah-rest-server rerun; 1/1, zero ignored)
+      file: crates/ah-rest-server/src/config.rs
+    - test_name: server_new_owns_and_aborts_dependency_tasks_on_drop
+      description: A normally dropped local Server owns the executor, scheduled runner, and legacy non-hosted sweepers, and every retained task handle finishes after Server teardown.
+      status: passing (focused lifecycle rerun; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/server.rs
+    - test_name: refused_server_boot_aborts_dependency_tasks
+      description: A fail-closed hosted boot refusal cannot detach a dependency task; the supplied task is cancelled before the constructor returns its error.
+      status: passing (focused lifecycle rerun; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/server.rs
+    - test_name: branch_maintenance_worker_is_owned_and_aborted_with_server
+      description: A configured branch-maintenance worker is included in the exact local task-handle set and every handle finishes when the Server is dropped.
+      status: passing (focused lifecycle rerun; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/server.rs
+    - test_name: real_hosted_disables_unported_global_supervisors_only_on_strict_topology
+      description: Strict real-hosted mode disables the unported GitHub, WhatsApp, and auto-approval loops while preserving legacy supervisor startup outside that topology.
+      status: passing (focused lifecycle rerun; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/server.rs
+    - test_name: real_hosted_background_children_receive_only_worker_database_url
+      description: Real-hosted background children select only the worker DSN, never the request DSN, and retain a shareable database URL for child launch.
+      status: passing (focused lifecycle rerun; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/dependencies.rs
+    - test_name: command_builder_passes_configured_database_url_to_child
+      description: Branch-maintenance child construction passes the configured database URL through the dedicated environment variable.
+      status: passing (focused lifecycle rerun; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/branch_maintenance_command_builder.rs
+    - test_name: command_builder_fails_closed_for_unshareable_in_memory_database
+      description: Branch-maintenance child construction refuses an unshareable in-memory database without invoking the child command.
+      status: passing (7/7 focused lifecycle tests; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/branch_maintenance_command_builder.rs
+    - test_name: just test-hosted-credential-split-nix
+      description: Pure Nix evaluation proves disjoint migration and serving EnvironmentFiles, required preflight ordering, three restricted REST serving DSNs, Admin API runtime-only =servingSecretsFile= (including the maintenance resolver DSN), exact host/port arguments, rejection of store/relative credential paths, and absence of DSNs, HMAC keys, or tokens from rendered units and derivations.
+      status: passing (both pure Nix guards returned =ok=)
+    - test_name: nix build --no-link .#checks.x86_64-linux.ah-admin-api-test
+      description: The flake-registered NixOS VM test creates a runtime-generated non-secret maintenance-DSN sentinel after boot, restarts the generic Admin API service through its external =EnvironmentFile=, proves the exact value reaches the service environment but not =ExecStart=, and retains the existing hardened service/full-stack assertions.
+      status: passing (final-source flake check realized successfully; no credential or cloud access)
+    - test_name: nix build .#ah-migrate --no-link --print-out-paths
+      description: The actual flake package realizes the offline release ah-migrate binary from the tracked workspace source and locked dependencies.
+      status: passing (=nix build .#ah-migrate --no-link --print-out-paths= produced =/nix/store/ixj6iraqgs2270qza9dxwjcq5rz07vxw-ah-migrate-0.1.0=)
+
+* References
+  - [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]] — the design + Implementation Scope this plan executes
+  - [[file:../specs/Workspaces.md][Workspaces.md]] — workspaces/executors as team resources
+  - [[file:Configuration-System-Reform.milestones.org][Configuration-System-Reform.milestones.org]] — the config reform OT6 depends on

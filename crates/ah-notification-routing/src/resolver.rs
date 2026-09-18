@@ -4,7 +4,7 @@
 //! Route resolution algorithm for the Notification Routing subsystem.
 //!
 //! Implements the precedence chain documented in
-//! `specs/Public/Notification-Routing.md` § "Route resolution order":
+//! `specs/Notification-Routing.md` § "Route resolution order":
 //!
 //! ```text
 //!   1. DelegatedAgent (if notif.source = DelegatedAgent { id })

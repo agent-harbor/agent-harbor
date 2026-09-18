@@ -30,8 +30,8 @@
 //! Shared by the `ah extras` CLI, the launch path, and the REST server so the
 //! security-critical floor has one definition.
 //!
-//! See `specs/Public/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
-//! `specs/Public/Configuration.md` §"Security-critical keys and the monotonic
+//! See `specs/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+//! `specs/Configuration.md` §"Security-critical keys and the monotonic
 //! policy floor".
 
 use std::collections::HashSet;

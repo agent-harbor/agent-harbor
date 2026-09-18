@@ -274,4 +274,4 @@ describe('on-topic review detection', () => {
 // triage blocks. That form has one reader — `parse_triaged_findings` in
 // `crates/ah-cli/src/spec.rs` — and its tests live beside it. The TypeScript
 // loop reads triage as schema-validated structured output instead; see
-// `specs/Public/Spec-Writing.md` §"Reading a triage answer".
+// `specs/Spec-Writing.md` §"Reading a triage answer".

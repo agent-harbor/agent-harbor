@@ -177,7 +177,7 @@
 //! (real `which`-based detection) — never a blanket ignore.
 //!
 //! @tag ah-cli ssh-remote-sessions m8 m12 test-a loopback layer3
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -1126,7 +1126,7 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
 /// oracle), and the agent's env is wired to the remote daemon.
 ///
 /// @tag ah-cli ssh-remote-sessions m8 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_all_agents_ssh_localhost() {
     let agent = AgentType::MockAgent;
@@ -1171,7 +1171,7 @@ async fn remote_agent_matrix_all_agents_ssh_localhost() {
 /// network FS socket.
 ///
 /// @tag ah-cli ssh-remote-sessions m8 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_command_io_is_remote_local() {
     let remote = run_cell(AgentType::MockAgent, RemoteMode::SshLocalhost).await;
@@ -1369,7 +1369,7 @@ impl Drop for ScriptedProxy {
 // scripted scenario backend (the same `test-server` scenario this matrix already
 // serves) and everything else to the loopback upstream — so nothing escapes to
 // the real internet even if a request is not an inference call. See
-// specs/Public/LLM-Request-Capture.md ("Transparent interpose/MITM path",
+// specs/LLM-Request-Capture.md ("Transparent interpose/MITM path",
 // "Process-Scoped Trust Injection") and AHR-Event-Fusion.md ("Provider routing
 // policy").
 
@@ -3434,7 +3434,7 @@ async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
 /// `acp_session::write_claude_remote_bash_hook`.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_claude_real_agent_over_ssh() {
     // The allowlist path is verified only against claude-agent-acp 0.52+; older
@@ -3473,7 +3473,7 @@ async fn remote_agent_matrix_claude_real_agent_over_ssh() {
 /// ~50–100 on this branch.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m18 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_goose_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Goose).await;
@@ -3487,7 +3487,7 @@ async fn remote_agent_matrix_goose_real_agent_over_ssh() {
 /// are absent (silent early return in the shared helper).
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "opencode-local SIGILLs on this host's CPU baseline (needs AVX2 / a different host); \
             genuine environment block, not AH routing."]
@@ -3545,7 +3545,7 @@ async fn remote_agent_matrix_opencode_real_agent_over_ssh() {
 /// classified.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m19 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
@@ -3593,7 +3593,7 @@ async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
 /// honors a headless BYOK/offline credential for its ACP session-auth gate.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m14 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "github-copilot-cli 1.0.40's ACP `session/new` requires a REAL GitHub-validated \
             Copilot credential and cannot be satisfied headlessly. Copilot's sole advertised \
@@ -3623,7 +3623,7 @@ async fn remote_agent_matrix_copilot_real_agent_over_ssh() {
 /// the proxy grows a native Gemini wire format.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "gemini-cli's `--acp` server speaks the NATIVE Gemini API protocol \
             (v1beta streamGenerateContent), pointed via GOOGLE_GEMINI_BASE_URL. The scripted \
@@ -3646,7 +3646,7 @@ async fn remote_agent_matrix_gemini_real_agent_over_ssh() {
 /// ACP `--acp-agent-cmd` path against the OpenAI/Anthropic scripted proxy.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "amp 0.7.1 exposes NO Agent Client Protocol server: it is a native TUI \
             (interactive `amp`, single-shot `amp -x`, stream-json `amp --execute --stream-json`), \
@@ -3668,7 +3668,7 @@ async fn remote_agent_matrix_amp_real_agent_over_ssh() {
 /// override), so it cannot be pointed at the local scripted proxy.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "cursor-cli (cursor-agent, unstable-2026-04-08) exposes NO Agent Client Protocol \
             server flag (verified `cursor-agent --help` in the devshell: only `mcp`/`--api-key`/ \
@@ -3709,7 +3709,7 @@ async fn remote_agent_matrix_cursor_real_agent_over_ssh() {
 /// sockets and no local leak.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m19 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_grok_real_agent_over_ssh() {
     assert_real_agent_lands_marker_on_remote(AgentType::Grok).await;
@@ -3751,7 +3751,7 @@ async fn remote_agent_matrix_grok_real_agent_over_ssh() {
 /// the observed marker/error as evidence — NEVER a faked pass, NEVER substituted.
 ///
 /// @tag ah-cli agent-question aqa ra-grok m12 m19 loopback layer3
-/// @spec specs/Public/Agent-Question-Automation.milestones.org
+/// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_grok_question_round_trip() {
     use_short_socket_tmpdir();
@@ -3865,7 +3865,7 @@ async fn e2e_grok_question_round_trip() {
 /// pass, NEVER substituted.
 ///
 /// @tag ah-cli agent-question aqa ra-qwen m12 m19 loopback layer3
-/// @spec specs/Public/Agent-Question-Automation.milestones.org
+/// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_qwen_question_round_trip() {
     use_short_socket_tmpdir();
@@ -3996,7 +3996,7 @@ async fn e2e_qwen_question_round_trip() {
 /// tracked skip or substituted with self-approval.
 ///
 /// @tag ah-cli agent-question aqa ra-cursor m12 m19 loopback layer3
-/// @spec specs/Public/Agent-Question-Automation.milestones.org
+/// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_cursor_consent_round_trip() {
     use_short_socket_tmpdir();
@@ -4074,7 +4074,7 @@ async fn e2e_cursor_consent_round_trip() {
 /// with self-approval.
 ///
 /// @tag ah-cli agent-question aqa ra-goose m12 m19 loopback layer3
-/// @spec specs/Public/Agent-Question-Automation.milestones.org
+/// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_goose_consent_round_trip() {
     use_short_socket_tmpdir();
@@ -4183,7 +4183,7 @@ async fn e2e_goose_consent_round_trip() {
 /// round-trip by `remote_agent_matrix_claude_real_agent_over_ssh`.
 ///
 /// @tag ah-cli agent-question aqa ra-claude m12 loopback layer3
-/// @spec specs/Public/Agent-Question-Automation.milestones.org
+/// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "claude-agent-acp 0.32.0 does NOT surface its `AskUserQuestion` question to the ACP \
             client — verified first-hand from the adapter's ACP session/update stream: with the \
@@ -4263,7 +4263,7 @@ async fn e2e_claude_question_round_trip() {
 /// end-to-end today over its NATIVE TUI (`e2e_native_tui_question_real_agent_gemini`).
 ///
 /// @tag ah-cli agent-question aqa ra-gemini m12 loopback layer3
-/// @spec specs/Public/Agent-Question-Automation.milestones.org
+/// @spec milestones/Agent-Question-Automation.milestones.org
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "gemini-cli 0.40.1 does NOT surface its `ask_user` question over its `--acp` transport \
             — verified first-hand: with the mock LLM emitting the scripted `ask_user` tool call, \
@@ -4309,7 +4309,7 @@ async fn e2e_gemini_question_round_trip() {
 /// real-remote-FS edit AND identical (volatile-scrubbed) recording signature.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 test-a loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "M12 host-specific agent blocker: codex's real-remote-FS edit IS now produced and \
             deterministic (proven by `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`), \
@@ -4394,7 +4394,7 @@ async fn remote_agent_matrix_proxy_scenario_deterministic() {
 /// cell does.)
 ///
 /// @tag ah-cli ssh-remote-sessions m12 terminal-exec loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
     use_short_socket_tmpdir();
@@ -4553,7 +4553,7 @@ timeline:
 /// it — while no marker leaks onto any local path.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 fs-write loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
     use_short_socket_tmpdir();
@@ -4684,7 +4684,7 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
 /// blockers (claude/goose don't yet land the marker; opencode SIGILLs).
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-exec loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
     use_short_socket_tmpdir();
@@ -4753,7 +4753,7 @@ async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
 /// `which`-based detection); otherwise it is a real environment skip.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-exec decisiveness loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_codex_native_exec_routing_is_decisive() {
     use_short_socket_tmpdir();
@@ -5149,7 +5149,7 @@ fn workdir_local_leak_path(tmp_root: &Path, marker_basename: &str) -> PathBuf {
 /// daemon binary is genuinely absent.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_native_tui_command_lands_on_real_remote_fs() {
     use_short_socket_tmpdir();
@@ -5207,7 +5207,7 @@ async fn remote_agent_matrix_native_tui_command_lands_on_real_remote_fs() {
 /// cell's nonce assertion decisive rather than a loopback FS coincidence.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-tui decisiveness loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_native_tui_routing_is_decisive() {
     use_short_socket_tmpdir();
@@ -5817,7 +5817,7 @@ async fn assert_native_real_agent_lands_marker_on_remote_mode(
 /// (`remote_agent_matrix_grok_real_agent_over_ssh`).
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m19 m20 sbi native-tui loopback layer3
-/// @spec specs/Public/Static-Binary-Command-Interception.md
+/// @spec specs/Static-Binary-Command-Interception.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Grok).await;
@@ -5846,7 +5846,7 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
 /// of validating the injection path.
 ///
 /// @tag ah-cli ssh-remote-sessions sbi sbi-h4 native-tui loopback layer3
-/// @spec specs/Public/Static-Binary-Command-Interception.md (SBI-H4)
+/// @spec specs/Static-Binary-Command-Interception.md (SBI-H4)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
     // Host gate: the hybrid injects via ptrace, so the test environment must
@@ -5931,7 +5931,7 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
 /// (decisive), did not leak locally, and a `.ahr` recording was produced.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 native-tui loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Qwen).await;
@@ -5950,7 +5950,7 @@ async fn remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs() {
 /// serve.
 ///
 /// @tag ah-cli ssh-remote-sessions m16 native-tui loopback layer3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "amp native cell blocked by the proprietary Rivet thread-actor WebSocket provider wire \
             (NOT gemini's native-routing root cause — the real amp-cli IS route-everything-viable: \
@@ -6011,7 +6011,7 @@ async fn remote_agent_matrix_amp_native_tui_lands_on_real_remote_fs() {
 /// sockets are loopback-only (M19). This RETIRES route-everything for gemini.
 ///
 /// @tag ah-cli ssh-remote-sessions m15 m19 m20 native-tui loopback layer3
-/// @spec specs/Public/Proxy-Driven-Command-Routing.md
+/// @spec specs/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::Gemini).await;
@@ -6077,7 +6077,7 @@ async fn remote_agent_matrix_gemini_native_tui_lands_on_real_remote_fs() {
 /// don't use fds 3/4 (gemini, qwen, claude, goose, codex) simply ignore them.
 ///
 /// @tag ah-cli ssh-remote-sessions m12 m19 m20 native-tui loopback layer3
-/// @spec specs/Public/Proxy-Driven-Command-Routing.md
+/// @spec specs/Proxy-Driven-Command-Routing.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs() {
     assert_native_real_agent_lands_marker_on_remote(AgentType::CursorCli).await;

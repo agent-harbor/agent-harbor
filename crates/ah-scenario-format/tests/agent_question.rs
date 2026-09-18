@@ -5,7 +5,7 @@
 //! (Agent-Question-Automation M0).
 //!
 //! @tag scenario-format
-//! @spec specs/Public/Agent-Question-Automation.md
+//! @spec specs/Agent-Question-Automation.md
 
 use ah_scenario_format::Scenario;
 
@@ -26,7 +26,7 @@ fn parse_and_validate(timeline_body: &str) -> Result<Scenario, String> {
 /// This is the M0 verification test `test_agent_question_event_parse_validate`.
 ///
 /// @tag scenario-format
-/// @spec specs/Public/Agent-Question-Automation.md
+/// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_agent_question_event_parse_validate() {
     // ---- Happy path: every kind parses + validates ----

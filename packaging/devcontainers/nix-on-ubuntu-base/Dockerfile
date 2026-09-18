@@ -19,7 +19,7 @@
 # release window. New recipes should declare `[base].flavor = "nixos"`
 # or `"ubuntu"` instead of `"hybrid"`.
 #
-# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Per `specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered
 # Images"` item 1: standardize Nix, declare cache mount points, ship
 # `ah` + the enrollment-agent supervisor as ENTRYPOINT-recommended.
 #

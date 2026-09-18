@@ -5,7 +5,7 @@
 //!
 //! Several configuration keys hold a single command **string** rather than an
 //! argv vector — a Session Starting Point's `build-command` (see
-//! `specs/Public/Session-Starting-Points.md` and
+//! `specs/Session-Starting-Points.md` and
 //! [`ah_config_types::StartingPointConfig::build_command`]) is the canonical
 //! one, and `ah-workspace-delta`'s post-delta build command is another. Something
 //! has to interpret such a string. This module owns that decision and is the

@@ -4,7 +4,7 @@
 //! Shared image-discovery helpers.
 //!
 //! Implements the cloud-agnostic `image_ref` resolution per
-//! `specs/Public/Cloud-VM-Base-Images.md §1`:
+//! `specs/Cloud-VM-Base-Images.md §1`:
 //!
 //! - Canonical name: `agent-harbor-base-<arch>-<version>`.
 //! - Rolling alias: `agent-harbor-base-<arch>` → newest non-deprecated.

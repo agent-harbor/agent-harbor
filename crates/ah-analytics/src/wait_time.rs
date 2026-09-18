@@ -3,7 +3,7 @@
 
 //! Agent wait time from LLM request timing + structured proxy wait durations.
 //!
-//! Implements `specs/Public/Session-Analytics.md` §"Agent wait time". Wait time
+//! Implements `specs/Session-Analytics.md` §"Agent wait time". Wait time
 //! is decomposed into three categories:
 //!
 //! - **model wait** — the LLM request was in flight (start → first useful

@@ -10,7 +10,7 @@
 //!
 //! @tag rest-api
 //! @tag integration
-//! @spec specs/Public/REST-API-Spec.md
+//! @spec specs/REST-API-Spec.md
 //!
 //! ## Test Coverage
 //!
@@ -124,7 +124,7 @@ async fn shutdown_acp_server(
 ///
 /// @tag rest-api
 /// @tag integration
-/// @spec specs/Public/REST-API-Spec.md
+/// @spec specs/REST-API-Spec.md
 #[tokio::test]
 #[serial(acp_socket)]
 async fn test_prompt_to_paused_session_returns_error() {
@@ -253,7 +253,7 @@ async fn test_prompt_to_paused_session_returns_error() {
 ///
 /// @tag rest-api
 /// @tag integration
-/// @spec specs/Public/REST-API-Spec.md
+/// @spec specs/REST-API-Spec.md
 #[tokio::test]
 #[serial(acp_socket)]
 async fn test_prompt_to_cancelled_session_returns_error() {
@@ -372,7 +372,7 @@ async fn test_prompt_to_cancelled_session_returns_error() {
 ///
 /// @tag rest-api
 /// @tag integration
-/// @spec specs/Public/REST-API-Spec.md
+/// @spec specs/REST-API-Spec.md
 #[tokio::test]
 #[serial(acp_socket)]
 async fn test_prompt_to_active_session_succeeds() {
@@ -463,7 +463,7 @@ async fn test_prompt_to_active_session_succeeds() {
 ///
 /// @tag rest-api
 /// @tag integration
-/// @spec specs/Public/REST-API-Spec.md
+/// @spec specs/REST-API-Spec.md
 #[tokio::test]
 #[serial(acp_socket)]
 async fn test_prompt_to_pausing_session_returns_error() {
@@ -591,7 +591,7 @@ async fn test_prompt_to_pausing_session_returns_error() {
 ///
 /// @tag rest-api
 /// @tag integration
-/// @spec specs/Public/REST-API-Spec.md
+/// @spec specs/REST-API-Spec.md
 #[tokio::test]
 #[ignore = "Requires scenario playback to drive session to completion state"]
 async fn test_prompt_to_completed_session_returns_error() {
@@ -619,7 +619,7 @@ async fn test_prompt_to_completed_session_returns_error() {
 ///
 /// @tag rest-api
 /// @tag integration
-/// @spec specs/Public/REST-API-Spec.md
+/// @spec specs/REST-API-Spec.md
 #[tokio::test]
 #[ignore = "Requires scenario playback to drive session to failed state"]
 async fn test_prompt_to_failed_session_returns_error() {

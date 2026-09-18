@@ -3,7 +3,7 @@
 
 //! Extra manifest schema — serde-derived Rust types mirroring the
 //! `extra.toml` format defined in
-//! [`specs/Public/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Extras.md).
+//! [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md).
 //!
 //! All structs use `#[serde(deny_unknown_fields)]` so typos in a user's
 //! manifest surface as errors rather than being silently ignored, and the
@@ -252,7 +252,7 @@ pub struct Credential {
 /// launch path consults the injectable `EntitlementSource`
 /// ([`crate::entitlement`]) for the requesting org; an unentitled (or
 /// unknown/fail-closed) SKU is REFUSED before any materialization or credential
-/// injection. See `specs/Public/Extras.md` §"Extras Marketplace" (Paid Extras).
+/// injection. See `specs/Extras.md` §"Extras Marketplace" (Paid Extras).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
@@ -316,7 +316,7 @@ pub struct UiPlugin {
 
 /// The declared type of an [`ExtraOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref` set from
-/// `specs/Public/Extras.md` §"Options & Schema-Driven Dialogs".
+/// `specs/Extras.md` §"Options & Schema-Driven Dialogs".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OptionType {
@@ -492,8 +492,8 @@ impl ExtraManifest {
 
     /// Whether this Extra is **security-critical / privileged** for the purposes
     /// of the layered-defaults monotonic policy floor
-    /// (`specs/Public/Configuration.md` §"Security-critical keys and the
-    /// monotonic policy floor" and `specs/Public/Extras.md` §"Layered, but
+    /// (`specs/Configuration.md` §"Security-critical keys and the
+    /// monotonic policy floor" and `specs/Extras.md` §"Layered, but
     /// security-monotonic").
     ///
     /// An Extra is privileged when its payload grants privileged access —
@@ -526,7 +526,7 @@ impl ExtraManifest {
 
     /// Whether this Extra affects agent sessions — the classification the
     /// resolver consumes to decide where the Extra is selectable
-    /// (per-task/per-role vs per-workspace; see `specs/Public/Extras.md`
+    /// (per-task/per-role vs per-workspace; see `specs/Extras.md`
     /// §"Enablement Resolution").
     ///
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:

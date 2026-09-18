@@ -6,7 +6,7 @@
 #
 # Azure is the one cloud whose `userData` IMDS field is mutable from
 # inside the VM via IMDSv2 PUT.  Per
-# `specs/Public/Cloud-VM-Bootstrap-Wire.md §6` and `BI3`, the image
+# `specs/Cloud-VM-Bootstrap-Wire.md §6` and `BI3`, the image
 # issues an IMDS PUT of an empty string immediately after
 # `ah server bootstrap-from-carrier` copies the bootstrap payload to
 # `/var/lib/ah/bootstrap.json`.  That closes the leak window in which

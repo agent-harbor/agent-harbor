@@ -41,7 +41,7 @@
 //! m13_macos_ssh_inplace_agent_command_lands_on_real_guest_fs`.
 //!
 //! @tag ah-harness-vm ssh-remote-sessions m5 m13 macos vm host-gated
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![allow(clippy::disallowed_methods)] // eprintln! for test progress visibility
 

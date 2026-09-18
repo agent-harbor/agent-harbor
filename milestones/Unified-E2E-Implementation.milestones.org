@@ -1,0 +1,638 @@
+#+TITLE: Unified E2E Test Implementation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: E2E Test Coverage for Milestone Progress & Feedback APIs (M15)
+  :last_updated: 2026-04-07
+  :current_milestone: M15
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the full multi-phase unified E2E test where the test orchestrator sends ONE prompt and the production code (access point, loop driver, agents, fleet) handles everything else — mocking only the LLM via the proxy
+  :related_specs: [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]], [[file:../specs/CLI.md][CLI.md]]
+  :END:
+
+  The test sends a single prompt via the REST API with =taskExecutor: "agent-harbor"=
+  and =llmProvider= pointing at the LLM API Proxy loaded with a multi-role scenario.
+  The production code then:
+
+  1. Spawns the Manager Agent (via the loop driver under Node.js)
+  2. The proxy feeds the Manager Agent scripted responses that instruct it to
+     select a strategy and launch the implementation phase
+  3. The loop driver creates implementation sessions via REST API
+  4. The access point spawns implementation agents connected to the proxy
+  5. Implementation agents execute real tool calls (file writes, commands)
+  6. The loop driver advances through coordinator → reviewer → supervisor phases
+  7. Status events are delivered through communication channels
+  8. The test verifies: files created, SSE events received, channels notified
+
+  *Key constraint*: The loop driver runs under the system =node= binary (not Electron)
+  in the dev/test environment. In production, it runs under the Electron binary bundled
+  with the Agent Harbor GUI app (=ELECTRON_RUN_AS_NODE=1=). The =NodejsInterpreter::Auto=
+  mode handles this: it tries Electron first, falls back to system =node=.
+
+* Milestones
+
+** M0: Loop Driver Script Path Override
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add =AH_LOOP_DRIVER_SCRIPT= environment variable to =task_executor.rs= so
+   the E2E test can point at =packages/loop-driver/dist/index.js= instead of
+   the production path =lib/loop-driver/index.js=.
+
+*** Deliverables
+    - [ ] Add =AH_LOOP_DRIVER_SCRIPT= env var check in =resolve_loop_driver_path()=
+    - [ ] Fall back to existing =LOOP_DRIVER_SCRIPT= constant when env var is unset
+    - [ ] Add unit test verifying env var override works
+    - [ ] Document the env var in the function's doc comment
+
+*** Verification
+    - test_name: test_loop_driver_script_env_override
+      description: Set AH_LOOP_DRIVER_SCRIPT, verify resolve_loop_driver_path returns it
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/task_executor.rs (resolve_loop_driver_path)
+
+** M1: Forward llmProvider Through Loop Driver
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   The loop driver currently does NOT forward =llmProvider= from the original
+   task request to subsequent sessions. This means agents spawned by the loop
+   driver won't use the LLM proxy. Fix this in the TypeScript loop driver.
+
+*** Deliverables
+    - [ ] Read =llmProvider= from the initial task config in the loop driver
+    - [ ] Forward =llmProvider= in all =createTask()= calls (one-off, planning, coordinator, reviewer, supervisor)
+    - [ ] Add loop driver unit test verifying llmProvider is forwarded
+    - [ ] Document the llmProvider forwarding in the loop driver's README or code comments
+
+*** Verification
+    - test_name: test_llm_provider_forwarded
+      description: Create a task with llmProvider, verify loop driver forwards it to subsequent sessions
+      status: pending
+
+*** Key Source Files
+    - packages/loop-driver/src/strategies/one-off.ts (createTaskRequest)
+    - packages/loop-driver/src/strategies/planning.ts (createTaskRequest)
+    - packages/loop-driver/src/driver.ts (config propagation)
+
+** M2: In-Process Server with AgentHarbor Executor Support
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   The =AgentHarborExecutor= calls =ensure_server_running()= which spawns a
+   detached subprocess. For the E2E test, we need to use the already-running
+   in-process server. Add a mechanism to skip the subprocess launch when the
+   server is already available.
+
+*** Deliverables
+    - [ ] Add =AH_SERVER_PORT= env var support to =AgentHarborExecutor= to skip =ensure_server_running=
+    - [ ] When =AH_SERVER_PORT= is set, use that port directly without launching a subprocess
+    - [ ] Alternatively: make the executor accept an explicit port via =ExecutorConfig=
+    - [ ] Add unit test verifying the port override works
+
+*** Verification
+    - test_name: test_agent_harbor_executor_port_override
+      description: Set AH_SERVER_PORT, verify executor uses it without spawning subprocess
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/task_executor.rs (AgentHarborExecutor)
+    - crates/ah-core/src/server_lifecycle.rs (ensure_server_running)
+
+** M3: Multi-Role Scenario YAML for Full Loop
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create the actual multi-role scenario file that drives the entire long-horizon
+   loop through the LLM proxy. Each role has realistic prompts matching what
+   the loop driver's prompt templates produce.
+
+*** Deliverables
+    - [ ] Create =tests/unified-e2e/scenarios/multi-phase-loop.yaml= with roles: manager, implementation, coordinator, reviewer, supervisor
+    - [ ] Manager role: receives initial prompt, responds with ONE_OFF strategy selection
+    - [ ] Implementation role: receives implementation prompt, responds with writeFile + runCmd tool calls
+    - [ ] Coordinator role: responds with reviewer selection
+    - [ ] Reviewer role: responds with approval
+    - [ ] Supervisor role: responds with DEVELOPMENT_COMPLETE
+    - [ ] Each role's prompt patterns match the actual loop driver prompt templates
+    - [ ] Add channel events: inbound Slack message, presence change to Telegram
+    - [ ] Verify the scenario parses correctly with existing tests
+
+*** Verification
+    - test_name: test_multi_phase_scenario_parses
+      description: Load the scenario YAML, verify all 5 roles and timeline events parse correctly
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/scenarios/multi-phase-loop.yaml
+
+** M4: Full Multi-Phase E2E Test
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The culminating test. Starts infrastructure, sends ONE prompt, and verifies
+   the entire production pipeline executes.
+
+*** Deliverables
+    - [ ] Start in-process REST server
+    - [ ] Start LLM API Proxy subprocess with multi-role scenario
+    - [ ] Set =AH_LOOP_DRIVER_SCRIPT= pointing at built loop driver
+    - [ ] Set =AH_SERVER_PORT= pointing at in-process server
+    - [ ] Create task via REST API with =taskExecutor: "agent-harbor"= and =llmProvider= pointing at proxy
+    - [ ] Collect SSE events from all sessions (manager, implementation, coordinator, reviewer, supervisor)
+    - [ ] Verify files created by implementation agent
+    - [ ] Verify SSE events include all expected phases
+    - [ ] Verify channel notifications delivered correctly
+    - [ ] Test runs without =#[ignore]= as part of =just test-rust=
+    - [ ] Test completes in under 30 seconds
+
+*** Verification
+    - test_name: test_full_multi_phase_e2e
+      description: Send ONE prompt, verify loop driver executes all 5 phases through production code
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/tests/full_e2e.rs (extended)
+
+** M5: Update Design Document with Final Architecture
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Rewrote =Unified-E2E-Test-Design.md= to reflect the correct architecture:
+   test orchestrator does setup + ONE prompt, everything else is production code.
+   Includes server subprocess, fleet executors, Manager Agent, loop driver, and
+   multi-milestone execution.
+
+*** Deliverables
+    - [x] Document the loop driver execution flow (Node.js interpreter resolution, ELECTRON_RUN_AS_NODE)
+    - [x] Document how llmProvider flows from initial request through loop driver to agent sessions
+    - [x] Document the AH_LOOP_DRIVER_SCRIPT override for dev/test
+    - [x] Document role identification (API key pattern, prompt content, header fallback)
+    - [x] Document the complete 18-step production flow
+    - [x] Document three-layer verification (SSE events, channel delivery, workspace state)
+
+*** Verification
+    - test_name: test_design_doc_reflects_final_architecture
+      description: Manual review confirming Unified-E2E-Test-Design.md documents the loop driver flow, llmProvider propagation, role identification, the 18-step production flow, and three-layer verification
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/Unified-E2E-Test-Design.md
+
+** M6: Server Default LLM Provider Flag
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add =--default-llm-provider-url= flag to =ah server=. When set, all agents
+   spawned by the server inherit this URL as their LLM provider. This eliminates
+   the need for per-session =llmProvider= forwarding in some cases and ensures
+   every agent goes through the =LlmMockServer=.
+
+*** Deliverables
+    - [ ] Add =--default-llm-provider-url= CLI flag to =ah server= / =ah agent access-point=
+    - [ ] Store the URL in server state and pass it to agent executor
+    - [ ] When set, inject =llmProvider= into every =CreateTaskRequest= that doesn't already have one
+    - [ ] Add unit test verifying the flag is honored
+    - [ ] Document the flag in CLI.md
+
+*** Verification
+    - test_name: test_server_default_llm_provider
+      description: Start server with flag, create task without llmProvider, verify agent gets the default URL
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/access_point.rs (CLI flag)
+    - crates/ah-rest-server/src/handlers/tasks.rs (injection logic)
+
+** M7: Workspace Fixture with Pre-Built Semantic Index
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create the seeded workspace fixture with specs, memory files, a milestone file,
+   and a pre-built Semantic Index database. The Manager Agent's queries should return
+   results from the seeded specs.
+
+*** Deliverables
+    - [ ] Create =tests/unified-e2e/fixtures/seeded-workspace/= directory structure
+    - [ ] Write =specs/Feature-Spec.md= (a realistic spec for the Semantic Index to index)
+    - [ ] Write =.ah/memory/preferences.md= and =.ah/memory/decisions.md=
+    - [ ] Write =Feature.milestones.org= with M0 and M1 milestones
+    - [ ] Pre-build the Semantic Index database (=.ah/semantic-index.db=) from the seeded files
+    - [ ] Add a test that verifies the fixture loads and the Semantic Index returns results
+
+*** Verification
+    - test_name: test_seeded_workspace_index
+      description: Load pre-built index, query "greeting function", verify spec is returned
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/fixtures/seeded-workspace/ (workspace tree)
+
+** M8: Complete Multi-Role Scenario for 2-Milestone Loop
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Write the definitive scenario YAML that drives the full 2-milestone loop
+   through the =LlmMockServer=. Each role's responses must precisely match what
+   the loop driver's TypeScript prompt templates expect.
+
+*** Deliverables
+    - [x] Manager Agent responses: explore workspace, read memory, query index, select PLANNING
+    - [x] Implementation responses (M0): read milestone file, write greeting.py, write tests, run fleet pytest
+    - [x] Coordinator responses (M0): analyze changes, select code_quality reviewer
+    - [x] Reviewer responses (M0): review code, approve
+    - [x] Supervisor responses (M0): request_feedback, then CONTINUE_DEVELOPMENT
+    - [x] Implementation responses (M1): write farewell.py, write tests, run fleet pytest
+    - [x] Coordinator + reviewer + supervisor responses (M1): approve, DEVELOPMENT_COMPLETE
+    - [x] Channel events: presenceChange to Telegram between M0 and M1
+    - [x] Verify scenario parses with existing format tests
+
+*** Verification
+    - test_name: test_ultimate_scenario_parses
+      description: Load the scenario, verify all 5 roles across 2 milestones, correct event count
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/scenarios/ultimate-e2e.yaml
+
+** M9: Process Orchestrator for Real Server + Executors
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implemented =UltimateTestOrchestrator= using an in-process REST server (not
+   subprocess) with =default_llm_provider_url= pointing at the =ProxyHandle=
+   proxy. Workspace is seeded from the fixture directory and git-initialized.
+   Real QUIC executor enrollment deferred to M11.
+
+*** Deliverables
+    - [X] =UltimateTestOrchestrator=: coordinates proxy + in-process REST server + seeded workspace
+    - [X] =start_rest_server_with_llm_default()=: in-process server with =default_llm_provider_url= configured
+    - [X] =copy_workspace_fixture()=: copies fixture dir to temp, initializes git repo
+    - [X] =LlmMockServerHandle=: reuses existing =ProxyHandle= (dynamic port, health check)
+    - [X] Dynamic port allocation for server (bind-to-0) and proxy (port 0)
+    - [X] Health checks: HTTP GET to server /api/v1/healthz and proxy /health
+    - [X] Cleanup on drop and explicit =cleanup()= method
+
+*** Verification
+    - test_name: test_orchestrator_starts_and_stops
+      description: Start all processes, verify health checks pass, clean shutdown
+      status: passing
+      file: tests/unified-e2e/tests/orchestrator_lifecycle.rs
+
+*** Key Source Files
+    - tests/unified-e2e/src/process_orchestrator.rs (extended)
+
+** M10: The Ultimate E2E Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   The test that ties everything together. Starts infrastructure, sends ONE prompt,
+   and verifies the entire production pipeline executes all 18 steps.
+
+*** Deliverables
+    - [X] Start server with =default_llm_provider_url= via =UltimateTestOrchestrator=
+    - [X] Start LLM API Proxy with multi-phase scenario
+    - [ ] Enroll 3 executors (deferred to M11: requires real QUIC executor registry)
+    - [X] Seed workspace from fixture
+    - [X] POST one task with =taskExecutor: "agent-harbor"=
+    - [X] Spawn loop driver as Node.js subprocess
+    - [X] Collect SSE events from initial session
+    - [X] Verify Layer 1: SSE events received, terminal state reached
+    - [ ] Verify Layer 2: Channel delivery (deferred: requires channel harness integration)
+    - [ ] Verify Layer 3: Workspace files (depends on loop driver + proxy scenario alignment)
+    - [ ] Verify Layer 4: Executor listing (deferred to M11)
+    - [ ] Evidence capture to dump directory (future enhancement)
+    - [X] Test runs without =#[ignore]=
+    - [X] Strong assertions: no graceful fallbacks
+
+*** Verification
+    - test_name: test_ultimate_e2e
+      description: ONE prompt → loop driver spawned → SSE events collected → terminal state verified
+      status: passing
+      file: tests/unified-e2e/tests/ultimate_e2e.rs
+
+*** Key Source Files
+    - tests/unified-e2e/tests/ultimate_e2e.rs
+
+** M11: Wire QUIC Executor Registry into REST API
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   The =GET /api/v1/executors= endpoint currently returns hardcoded stub data
+   (a single =local-linux= executor). It does not reflect actually enrolled
+   executors from the QUIC control plane. This milestone wires the real executor
+   registry into the REST API so enrolled executors are visible.
+
+*** Current Reality
+    - =GET /api/v1/executors= returns one hardcoded entry (=capabilities.rs= line 78-93)
+    - =GET /api/v1/executors/fleet-availability= uses =MockHostRegistry= (=fleet_assignment.rs=)
+    - The QUIC executor registry (in =ah-connectivity= / access point code) tracks enrolled
+      executors but this data does NOT flow to the REST API handlers
+    - =HostRegistry= trait exists as the abstraction but only =MockHostRegistry= implements it
+
+*** Goal
+    - =GET /api/v1/executors= returns all currently enrolled executors with real data:
+      id, os, arch, status, labels, tags, snapshot capabilities, last heartbeat
+    - =GET /api/v1/executors/fleet-availability= uses the real registry, not mocks
+    - In multi-tenant mode, executors are filtered by tenant (=TenantContext=)
+    - The WebUI can show an accurate executor dashboard
+
+*** Deliverables
+    - [ ] Implement =QuicHostRegistry= (or =LiveHostRegistry=) that queries the QUIC
+          executor registry for enrolled hosts
+    - [ ] Replace =MockHostRegistry= usage in REST server with the real registry
+    - [ ] Update =list_executors()= in =capabilities.rs= to query the real registry
+    - [ ] Add tenant filtering: when =TenantContext= is present, filter executors by
+          the tenant's team binding (executors enroll with a team/tenant association)
+    - [ ] Add =GET /api/v1/executors/{id}= endpoint for individual executor details
+    - [ ] Update the =ExecutorsListResponse= type to include: labels, tags, last heartbeat,
+          connection state (connected/disconnected), and tenant_id
+    - [ ] Preserve =MockHostRegistry= for unit tests (behind a feature flag or test cfg)
+    - [ ] Add integration test: enroll 3 executors, call =GET /api/v1/executors=, verify all 3
+
+*** Verification
+    - test_name: test_executor_list_reflects_enrolled
+      description: Enroll 3 executors via QUIC, call GET /api/v1/executors, verify response contains all 3 with correct OS/labels
+      status: pending
+
+    - test_name: test_executor_list_tenant_isolation
+      description: In multi-tenant mode, executors from other tenants are not visible
+      status: pending
+
+    - test_name: test_fleet_availability_uses_real_registry
+      description: Enroll executors, call GET /api/v1/executors/fleet-availability, verify counts match enrolled
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/capabilities.rs (list_executors)
+    - crates/ah-rest-server/src/handlers/executors.rs (fleet-availability)
+    - crates/ah-rest-server/src/fleet_assignment.rs (HostRegistry trait, MockHostRegistry)
+    - crates/ah-connectivity/ (QUIC executor enrollment state)
+
+** M12: Executor Dashboard API for WebUI
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Extend the executor REST API with aggregation and detail endpoints that the
+   WebUI needs for its executor dashboard: a badge showing enrolled executor
+   counts by OS, and a popup list with full details.
+
+*** Current Reality
+    - WebUI has no executor visibility
+    - The =fleet-availability= endpoint returns per-OS counts but lacks detail for a full list view
+
+*** Goal
+    - WebUI shows a status badge: e.g., "3 executors (2 Linux, 1 macOS)"
+    - Clicking the badge opens a popup with the full list: name, OS, arch, status, labels, last seen
+    - The API behind this is =GET /api/v1/executors= (from M11) plus a summary sub-endpoint
+
+*** Deliverables
+    - [ ] Add =GET /api/v1/executors/summary= endpoint returning per-OS counts, total, and health breakdown
+    - [ ] Response format: ={ total, available, byOs: { linux: { total, available, busy, offline }, ... } }=
+    - [ ] Ensure =GET /api/v1/executors= response is suitable for the popup list
+          (includes name, os, arch, status, labels, tags, lastSeen)
+    - [ ] Add pagination support to =GET /api/v1/executors= (=page=, =perPage= query params)
+    - [ ] Add OpenAPI documentation for all executor endpoints (utoipa annotations)
+    - [ ] Document the executor dashboard API in =REST-Service/API.md=
+
+*** Verification
+    - test_name: test_executor_summary_counts
+      description: Enroll executors across OSes, call GET /api/v1/executors/summary, verify per-OS counts
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/executors.rs (summary endpoint)
+    - crates/ah-rest-api-contract/src/types.rs (ExecutorSummaryResponse)
+    - specs/REST-Service/API.md (documentation)
+
+** M13: Task Milestone Progress API
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add REST API endpoints for retrieving structured milestone progress from a task's
+   associated =.milestones.org= files. A task may have multiple milestone files
+   (e.g., one for the main feature and one for a sub-initiative). The API parses
+   the Org-mode files and returns JSON suitable for the WebUI's progress bar and
+   detail views.
+
+*** Current Reality
+    - No API endpoint provides parsed milestone progress
+    - The =.milestones.org= files exist on the workspace filesystem but are not exposed via REST
+    - The WebUI has no milestone visibility — task cards show status (Running/Completed) but no progress
+
+*** Goal
+    - =GET /api/v1/tasks/{id}/milestones= returns structured progress for ALL milestone files
+      associated with the task
+    - Each milestone file's progress is parsed: milestones with status, deliverable counts
+      (done/total), current milestone, verification test results
+    - The response is compact enough to render a progress bar on the task card and detailed
+      enough for an expanded view
+
+*** Deliverables
+    - [ ] Define =MilestoneProgressResponse= type in =ah-rest-api-contract=:
+          #+begin_src json
+          {
+            "taskId": "...",
+            "files": [
+              {
+                "path": "Feature.milestones.org",
+                "title": "Feature Milestones",
+                "currentMilestone": "M1",
+                "status": "active",
+                "lastUpdated": "2026-04-07",
+                "milestones": [
+                  {
+                    "id": "M0",
+                    "title": "Setup & Foundation",
+                    "status": "completed",
+                    "deliverables": { "done": 5, "total": 5 },
+                    "verifications": { "passing": 3, "failing": 0, "pending": 0 }
+                  },
+                  {
+                    "id": "M1",
+                    "title": "Core Implementation",
+                    "status": "in_progress",
+                    "deliverables": { "done": 2, "total": 7 },
+                    "verifications": { "passing": 1, "failing": 0, "pending": 2 }
+                  }
+                ],
+                "summary": {
+                  "totalMilestones": 5,
+                  "completedMilestones": 1,
+                  "progressPercent": 20,
+                  "currentMilestoneTitle": "Core Implementation"
+                }
+              }
+            ],
+            "pendingFeedback": [
+              {
+                "feedbackId": "fb-123",
+                "type": "confirmation",
+                "question": "Approve the M0 implementation?",
+                "createdAt": "2026-04-07T10:00:00Z",
+                "status": "pending"
+              }
+            ]
+          }
+          #+end_src
+    - [ ] Implement =GET /api/v1/tasks/{id}/milestones= handler that:
+          1. Reads the task's workspace path from the session/task record
+          2. Discovers all =.milestones.org= files in the workspace
+          3. Parses each file using the =ah-status-lint= parser (or a lightweight parser)
+          4. Extracts: milestone titles, statuses, deliverable checkbox counts, verification statuses
+          5. Computes summary: =progressPercent = completedMilestones / totalMilestones * 100=
+          6. Includes pending feedback requests from the Feedback API
+    - [ ] Add =GET /api/v1/tasks/{id}/milestones/stream= SSE endpoint that pushes
+          updates whenever the milestone file changes (file watcher or session event trigger)
+    - [ ] Add =PendingFeedbackSummary= to the response so the WebUI can show a
+          "Feedback Required" badge alongside the progress bar
+    - [ ] Document in =REST-Service/API.md=
+
+*** Verification
+    - test_name: test_milestone_progress_handler_structured_response
+      description: Create task with seeded workspace containing .milestones.org, call GET /api/v1/tasks/{id}/milestones, verify structured progress with correct counts
+      status: pending
+
+    - test_name: test_milestone_progress_handler_multiple_files
+      description: Workspace with 2 milestone files, verify both returned with independent progress
+      status: pending
+
+    - test_name: test_milestone_progress_handler_includes_feedback
+      description: Create feedback request, verify it appears in pendingFeedback array
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/milestones.rs (new)
+    - crates/ah-rest-api-contract/src/types.rs (MilestoneProgressResponse)
+    - crates/ah-status-lint/src/ (milestone file parser, reused)
+
+** M14: WebUI Task Progress Bar & Feedback Indicator
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Design and implement the WebUI components for task milestone progress and
+   feedback collection. The task card in the dashboard shows a compact progress
+   bar; the expanded view shows full milestone detail and feedback input.
+
+*** Current Reality
+    - Task cards show: status badge (Running/Completed/Failed), agent name, prompt preview
+    - No milestone progress visibility
+    - Feedback requests are not visible in the WebUI
+
+*** Goal
+    - Task card shows a **progress bar** with: percentage, current milestone name/description
+    - A **"Feedback Required"** badge appears prominently when feedback is pending
+    - Expanded task view shows: full milestone list, deliverable counts, verification status
+    - Feedback response UI: inline form matching the feedback type (confirmation button,
+      option selector, text input)
+    - Real-time updates via SSE (milestone progress and feedback state)
+
+*** Deliverables
+    - [ ] Design the task card progress bar component:
+          - Thin horizontal bar showing =completedMilestones / totalMilestones=
+          - Text below/beside: "M1: Core Implementation (2/7 deliverables)"
+          - Color coding: green (completed), blue (in progress), gray (planned)
+    - [ ] Design the feedback badge:
+          - Amber/orange badge on task card: "⚠ Feedback Required"
+          - Clicking opens the feedback detail panel
+          - Badge shows count if multiple feedback requests pending
+    - [ ] Design the expanded milestone view (task detail panel):
+          - List of all milestones with status icons
+          - Each milestone expandable to show deliverables and verification tests
+          - Progress percentage with visual bar
+    - [ ] Design the feedback response UI:
+          - =confirmation=: "Approve" / "Reject" buttons
+          - =options=: Radio buttons or selectable cards with option labels
+          - =question=: Text area with submit button
+          - =information=: "Acknowledged" button
+          - Link to view rich HTML content (opens in new tab/iframe)
+    - [ ] Implement real-time updates: subscribe to =GET /api/v1/tasks/{id}/milestones/stream=
+          and =GET /api/v1/tasks/{id}/feedback= polling/SSE
+    - [ ] Document UI patterns in the WebUI PRD
+
+*** Verification
+    - test_name: test_webui_task_progress_bar_and_feedback_indicator
+      description: WebUI renders the task card progress bar with milestone counts, shows the "Feedback Required" badge when feedback is pending, and exposes the inline feedback response form matching the feedback type
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/TaskCard.tsx (progress bar)
+    - webui/app/src/components/FeedbackBadge.tsx (feedback indicator)
+    - webui/app/src/components/MilestoneProgress.tsx (expanded view)
+    - webui/app/src/components/FeedbackResponse.tsx (inline response form)
+
+** M15: E2E Test Coverage for Milestone Progress & Feedback APIs
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Integration tests for =GET /api/v1/tasks/{id}/milestones= against a running
+   in-process REST server with seeded workspace. Tests exercise the full HTTP
+   round-trip: task creation, workspace discovery, file parsing, and JSON
+   serialization.
+
+*** Deliverables
+    - [x] Create =tests/unified-e2e/tests/milestone_api.rs= with integration tests
+    - [x] =test_milestone_progress_api=: Full HTTP round-trip verifying all fields
+          of =MilestoneProgressResponse= (task_id, file path/title/status,
+          milestone id/title/status, deliverable counts, verification counts,
+          summary with progress_percent, current_milestone_title)
+    - [x] =test_milestone_progress_multiple_files=: Programmatically add a second
+          =.milestones.org= file with mixed statuses (completed/in_progress),
+          verify both files returned with correct individual summaries
+    - [x] =test_milestone_progress_pending_feedback_empty=: Verify pendingFeedback
+          field is present as empty array, verify camelCase JSON serialization
+    - [x] =test_milestone_progress_task_not_found=: Verify 404 for non-existent task_id
+
+*** Verification
+    - test_name: test_milestone_progress_api
+      description: HTTP GET milestones for seeded workspace returns correct M0/M1 structure with all fields validated
+      status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
+
+    - test_name: test_milestone_progress_multiple_files
+      description: Two .milestones.org files discovered and parsed with correct summaries (0% and 50% progress)
+      status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
+
+    - test_name: test_milestone_progress_pending_feedback_empty
+      description: pendingFeedback field present as empty array with correct camelCase JSON format
+      status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
+
+    - test_name: test_milestone_progress_task_not_found
+      description: Non-existent task_id returns HTTP 404
+      status: passing
+      file: tests/unified-e2e/tests/milestone_api.rs
+
+*** Key Source Files
+    - tests/unified-e2e/tests/milestone_api.rs (integration tests)
+
+* References
+  - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Overall E2E test design
+  - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — Loop driver architecture
+  - [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]] — Existing E2E test patterns
+  - [[file:../../crates/ah-core/src/task_executor.rs][task_executor.rs]] — AgentHarborExecutor
+  - [[file:../../crates/ah-core/src/nodejs_interpreter.rs][nodejs_interpreter.rs]] — Node.js/Electron resolution
+  - [[file:../../packages/loop-driver/src/index.ts][loop-driver/index.ts]] — TypeScript loop driver entry point

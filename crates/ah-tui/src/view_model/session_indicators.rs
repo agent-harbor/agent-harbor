@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Session-health status indicators shared by the SessionViewer status bar
-//! (`specs/Public/ah-agent-record.md` §Status Bar Indicators) and the Agent
-//! Activity footer (`specs/Public/Agent-Activity-TUI-PRD.md` §Footer).
+//! (`specs/ah-agent-record.md` §Status Bar Indicators) and the Agent
+//! Activity footer (`specs/Agent-Activity-TUI-PRD.md` §Footer).
 //!
 //! Two health indicators replace the former raw snapshot count:
 //! - **⛨ N halts prevented** — running count of prevented halts for the session
-//!   (see `specs/Public/Prevented-Halts-Metric.md`). Activating it deep-links
+//!   (see `specs/Prevented-Halts-Metric.md`). Activating it deep-links
 //!   into the Analytics session view (destination screen lands in SA M5).
 //! - **◳ N changes recorded · S MB** — number of recorded changes (filesystem
 //!   snapshots, one per top-level tool execution) and the disk they consume
-//!   (see `specs/Public/Session-Analytics.md`). Activating it opens the
+//!   (see `specs/Session-Analytics.md`). Activating it opens the
 //!   recorded-changes management modal.
 //!
 //! A conditional **scroll-position indicator** (`42/61 ↕`) is shown *only when

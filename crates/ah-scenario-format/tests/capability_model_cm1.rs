@@ -6,7 +6,7 @@
 //! against the mode axis preserves its behavior.
 //!
 //! @tag agent-question
-//! @spec specs/Public/Agent-Capability-Model.md
+//! @spec specs/Agent-Capability-Model.md
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::capabilities::{

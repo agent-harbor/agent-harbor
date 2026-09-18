@@ -9,7 +9,7 @@
  *     the artifact is persisted and inspectable, and executing it completes
  *     the milestone fixture closing via ah milestone complete.
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org M5
+ * @see milestones/Adaptive-Execution-Loops.milestones.org M5
  * @see packages/loop-driver/src/strategies/program-loop.ts
  */
 

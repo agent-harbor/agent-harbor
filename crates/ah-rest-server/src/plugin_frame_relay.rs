@@ -11,7 +11,7 @@
 //! `experimental.plugins`: when the framework is disabled no plugin frame is ever
 //! relayed to any client.
 //!
-//! See `specs/Public/Plugin-Framework.md`.
+//! See `specs/Plugin-Framework.md`.
 
 use ah_plugin_protocol::messages::PanelWebFrameParams;
 use ah_plugin_protocol::relay::{SseEvent, web_frame_to_sse};

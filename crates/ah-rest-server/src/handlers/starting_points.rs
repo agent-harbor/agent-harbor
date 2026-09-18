@@ -23,7 +23,7 @@
 //! | DELETE | `/api/v1/starting-points/:id` | [`delete_starting_point`]   |
 //!
 //! See the *Session Starting Points* specification for the full design:
-//! `specs/Public/Session-Starting-Points.md`
+//! `specs/Session-Starting-Points.md`
 
 use crate::state::AppState;
 use crate::{

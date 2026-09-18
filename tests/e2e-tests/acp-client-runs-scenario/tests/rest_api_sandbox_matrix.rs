@@ -1531,7 +1531,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     // - Sandbox protects the HOST from the agent (network, other paths, secrets)
     // - Working-copy mode protects the SOURCE REPOSITORY from agent writes
     //
-    // Reference: specs/Public/CLI.md
+    // Reference: specs/CLI.md
     //   - `ah agent start --working-copy`: "Select how the agent's workspace is presented"
     //   - `ah agent start --sandbox`: "Sandbox profile to use"
     //   - "in-place: No isolation, work directly on repository"

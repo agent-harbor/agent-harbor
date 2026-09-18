@@ -5,7 +5,7 @@
  * Unit tests for the repository/branch catalog that backs the draft card's
  * repository and branch selectors.
  *
- * Covers the behaviour `specs/Public/WebUI-PRD.md` §"Branch Selector Details"
+ * Covers the behaviour `specs/WebUI-PRD.md` §"Branch Selector Details"
  * mandates — "Live autocomplete from git repository" and "Branch caching:
  * Per-repository branch cache with debounce refresh" — plus the failure and
  * empty-state paths.

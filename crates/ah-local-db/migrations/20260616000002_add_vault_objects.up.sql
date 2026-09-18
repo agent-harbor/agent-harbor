@@ -2,7 +2,7 @@
 --
 -- Backs the platform-side blind-relay object endpoints under
 -- `/api/v1/vault/objects` specified in
--- specs/Public/Platform-Login-and-Credential-Sync.md ("Sync Protocol"),
+-- specs/Platform-Login-and-Credential-Sync.md ("Sync Protocol"),
 -- milestone M4. The platform is a blind relay and metadata authority: it stores
 -- ONLY opaque ciphertext plus non-secret metadata (object id, version,
 -- timestamps), scoped to the owning user/tenant. It NEVER stores a key, never

@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 //! @tag fd-less-fs @tag remote-sessions @tag layer1
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 //!
 //! Layer-1 unit test for the FD-less filesystem forwarding path
 //! (SSH-Remote-Sessions milestone M2, §4.4 / §5).

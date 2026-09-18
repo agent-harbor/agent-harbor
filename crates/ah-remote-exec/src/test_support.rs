@@ -19,7 +19,7 @@
 //! `AH_SSH_TESTS=1`; this fixture replaces that assumption with a hermetic,
 //! per-test server so loopback tests run unconditionally in the Nix dev shell
 //! (which provides `sshd` / `ssh-keygen`). See
-//! `specs/Public/SSH-Remote-Sessions.md` §10 ("Prerequisite — local sshd
+//! `specs/SSH-Remote-Sessions.md` §10 ("Prerequisite — local sshd
 //! fixture").
 
 use crate::config::{RemoteHost, SshConfig};

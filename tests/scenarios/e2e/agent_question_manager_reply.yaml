@@ -8,7 +8,7 @@
 # harness answers it through the production `session/request_permission` path so
 # the real agent continues to completion. The distinguishing feature vs. the M2
 # `agent_question_confirm.yaml` cell is `answeredBy: manager`: the answer is the
-# one the Manager composes on the user's behalf (see specs/Public/Manager-Agent.md),
+# one the Manager composes on the user's behalf (see specs/Manager-Agent.md),
 # delivered via `Session::deliver`. The Manager's own decision is scripted through
 # a separate LLM API Proxy scenario (scenarios/manager/manager-answer.yaml in the
 # acp-client-runs-scenario crate); the test ties the two legs together.

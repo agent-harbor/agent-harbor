@@ -1,0 +1,277 @@
+# Configuration Keys Inventory
+
+This document contains a comprehensive inventory of all configuration keys mentioned across Agent Harbor specifications, organized by subsystem/crate based on Repository-Layout.md.
+
+## Inventory Methodology
+
+- Systematically scanned all spec files in `specs/` directory
+- Extracted keys from Configuration.md, CLI.md command options, JSON schema definitions, and other relevant specs
+- Mapped keys to subsystems based on Repository-Layout.md crate responsibilities
+- Identified primary crate ownership for each configuration subsystem
+- Included source file references for each configuration key
+
+## Configuration Keys by Subsystem
+
+### 1. Startup Configuration (ah-cli crate)
+
+**Primary Crate**: `ah-cli` (early startup decisions)
+
+Configuration keys:
+
+- `ui` (string: "tui"|"webui") - Default UI to launch (consulted before UI initialization)
+  - **Sources**: Configuration.md (lines 35, 67, 163), CLI.md (lines 65, 127, 372), Handling-AH-URL-Scheme.md (line 314)
+- `remote-server` (string) - Remote server name/URL (determines local vs remote mode)
+  - **Sources**: Configuration.md (lines 72, 123, 161), CLI.md (lines 67, 88, 372)
+- `agent-session-user` (string) - M13: the OS account agent sessions are spawned as; the
+  first and most authoritative of the three identity sources. Security-critical; no CLI
+  flag by design. ENV: `AH_AGENT_SESSION_USER`.
+  - **Sources**: Configuration.md §"Agent session identity", Executor-Enrollment.md §2.3.3
+
+**Subsystem Config Type**: `StartupConfig`
+
+### 2. UI/Interface Configuration (ah-tui crate)
+
+**Primary Crate**: `ah-tui` (TUI-specific config)
+
+Configuration keys:
+
+- `multiplexer` (string: "tmux"|"zellij"|"screen") - Terminal multiplexer
+  - **Sources**: Configuration.md (lines 197, 199), CLI.md (line 70)
+- `editor` (string) - Default editor command
+  - **Sources**: Configuration.md (line 199)
+- `tui-font-style` (string: "nerdfont"|"unicode"|"ascii") - TUI symbol style
+  - **Sources**: Configuration.md (line 73), TUI-PRD.md (line 100)
+- `tui-font` (string) - TUI font name
+  - **Sources**: Configuration.md (line 74)
+
+**Subsystem Config Type**: `TuiConfig`
+
+### 3. Repository/Project Configuration (ah-cli crate)
+
+**Primary Crate**: `ah-cli` (repo initialization behavior)
+
+Configuration keys:
+
+- `repo.supported-agents` (string|"all"|array) - Supported agent types
+  - **Sources**: Configuration.md (lines 212, 224)
+- `repo.init.vcs` (string: "git"|"hg"|"bzr"|"fossil") - Version control system
+  - **Sources**: Configuration.md (line 215)
+- `repo.init.devenv` (string: "nix"|"spack"|"bazel"|"none"|"no"|"custom") - Development environment
+  - **Sources**: Configuration.md (line 216)
+- `repo.init.devcontainer` (boolean) - Enable devcontainer
+  - **Sources**: Configuration.md (line 217)
+- `repo.init.direnv` (boolean) - Enable direnv
+  - **Sources**: Configuration.md (line 218)
+- `repo.init.task-runner` (string: "just"|"make") - Task runner tool
+  - **Sources**: Configuration.md (line 219)
+
+**Subsystem Config Type**: `RepoInitConfig`
+
+### 3. Browser Automation Configuration (ah-cli with browser automation)
+
+**Primary Crate**: `ah-cli` (integrates browser automation features)
+
+Configuration keys:
+
+- `browser-automation` (boolean) - Enable/disable browser automation
+  - **Sources**: Configuration.md (lines 68, 204), CLI.md (lines 115, 449, 1290, 1734, 1743)
+- `browser-profile` (string) - Browser profile name
+  - **Sources**: Configuration.md (lines 69, 205), CLI.md (line 116)
+- `chatgpt-username` (string) - ChatGPT username for profile discovery
+  - **Sources**: Configuration.md (lines 70, 206), CLI.md (line 117)
+- `codex-workspace` (string) - Codex workspace identifier
+  - **Sources**: Configuration.md (lines 71, 209), CLI.md (lines 118, 170)
+
+**Subsystem Config Type**: `BrowserAutomationConfig`
+
+### 4. Filesystem/Sandbox Configuration (agentharborfs-_, sandbox-_ crates)
+
+**Primary Crates**: `agentharborfs-core`, `sandbox-core`
+
+Configuration keys:
+
+- `fs-snapshots` (string: "auto"|"zfs"|"btrfs"|"agentharborfs"|"git"|"disable") - Filesystem snapshot provider
+  - **Sources**: Configuration.md (lines 172, 183), CLI.md (line 77)
+- `working-copy` (string: "auto"|"cow-overlay"|"worktree"|"in-place") - Working copy strategy
+  - **Sources**: Configuration.md (lines 173, 184), CLI.md (line 78)
+
+**Subsystem Config Types**: `FsSnapshotsConfig`, `SandboxConfig`
+
+### 4a. Sudo Broker Configuration (ah-sudo-broker, ah-cli crates)
+
+**Primary Crates**: `ah-sudo-broker`, `ah-cli`
+
+Configuration keys (under the `[sudo]` section):
+
+- `sudo.allow-dynamic` (bool) - Permit runtime `ah agent request-sudo` requests; arms the broker.
+  - **CLI**: `--allow-dynamic-sudo` · **Env**: `AH_SUDO_ALLOW_DYNAMIC`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.allowed-commands` (string) - Comma-separated glob allowlist of pre-approved privileged commands; a non-empty value arms the broker.
+  - **CLI**: `--allowed-sudo-commands <pats>` · **Env**: `AH_SUDO_ALLOWED_COMMANDS`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.run-as` (string, default "root") - Default elevation identity for approved commands.
+  - **CLI**: `--sudo-run-as <user>` · **Env**: `AH_SUDO_RUN_AS`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.use-daemon` (bool, default true) - Use the privileged-daemon backend when available; `--no-sudo-daemon` forces the `sudo -v` backend.
+  - **CLI**: `--no-sudo-daemon` (sets false) · **Env**: `AH_SUDO_USE_DAEMON`
+  - **Sources**: Sudo-Broker.md ("Configuration", "Agent-facing interface")
+- `sudo.keepalive-secs` (int, default 60) - Keepalive interval for the fallback `sudo -n -v` backend.
+  - **Env**: `AH_SUDO_KEEPALIVE_SECS`
+  - **Sources**: Sudo-Broker.md ("Configuration")
+
+Precedence: CLI flags > env vars > config file (system/user/repo/...). Either
+`allow-dynamic` or a non-empty `allowed-commands` arms the broker; supplying
+neither leaves `sudo` unavailable (the default, unchanged behavior).
+
+**Subsystem Config Type**: `SudoConfig`
+
+### 4a-egress. Egress Broker Configuration (ah-egress-broker, ah-cli crates)
+
+**Primary Crates**: `ah-egress-broker`, `ah-cli`
+
+Configuration keys (under the `[network]` section):
+
+- `network.allow-dynamic-domains` (bool, default false) - Permit the agent to
+  request runtime access to a network domain via `ah agent request-domain`; arms
+  the egress broker. **Security-critical / monotonic policy floor**: because
+  granting a domain widens egress, this key participates in the monotonic policy
+  floor — a lower-trust scope (repo/repo-user) may turn it _off_ (narrow) but may
+  not self-grant the dynamic-domain capability above the user/org floor. It is in
+  `SECURITY_CRITICAL_KEYS` (`network.allow-dynamic-domains`) and reported by
+  `ah config --explain-security`.
+  - **CLI**: `--allow-dynamic-domains` · **Env**: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
+  - **Sources**: Sandboxing/Egress-Broker.md ("The config knob", "Session
+    modification"), Configuration.md ("Security-critical keys and the monotonic
+    policy floor")
+
+Precedence: CLI flag > env var > config file (system/user/repo/...), then clamped
+by the monotonic policy floor. Supplying nothing leaves the dynamic-domain request
+path unavailable (the default, unchanged behavior).
+
+**Subsystem Config Type**: `NetworkAccessConfig`
+
+### 4b. Manager Autonomy Configuration (ah-manager-agent, ah-cli crates)
+
+**Primary Crates**: `ah-manager-agent`, `ah-cli`
+
+Configuration keys (under the `[manager]` section):
+
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`.
+  - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
+  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`.
+  - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy")
+
+Precedence: CLI flag > `AH_AUTO_ANSWER` env > config file (repo-user/repo/user/system).
+Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived default is
+applied after configuration is merged and the execution engine resolved.
+
+**Subsystem Config Type**: `ManagerConfig`
+
+### 4c. Extras Configuration (ah-config-types, ah-cli, ah-extras crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extras`
+
+Configuration keys (under the `[extras]` section):
+
+- `extras.<name>.enabled` (bool) — enablement of one [Extra](Extras.md) at the scope. Sourced from the `extras` config fragment across the database scopes (`tenant` | `team` | `workspace` | `repo`) and the config-file layers, and merged by the general configuration engine. Because the keys are **per-extra** and namespace-disjoint, the effective default set is the UNION of every scope's enabled Extras **by construction** — different scopes enabling different Extras accumulate with no bespoke union pass; a conflict on the same Extra resolves by layer precedence (repo-scope enablement is inherited by every workspace including the repo; a database repo fragment above the in-tree repo scope resolves database-wins with a warning). **Security-critical / pin-governed**: because Extras carry code execution, network egress, and secret access, a tenant/team admin enforces policy by **pinning** `extras.<name>.enabled` (mandatory `true` / forbidden `false`) in the fragment's `enforced` array — the reform's generalized [non-overridable pins](Configuration.md#non-overridable-pins-generalized) replace the bespoke monotonic floor for Extras. Reported by `ah config <key> --explain` (owning `extras` fragment + pin state) and `ah config --explain-security`.
+  - **CLI**: `ah extras add|remove <name> [--scope tenant|team|workspace|repo]` (writes the key) · per-task `--with <extra>` / `--without <extra>` launch overrides on `ah <agent>` / `ah agent start`, resolved after merge · **REST**: `extras` (`{ with: [...], without: [...] }`) on `CreateTaskRequest`; `PUT /api/v1/extras/defaults`.
+  - **Default**: none — an Extra with no `extras.<name>.enabled` key set is off; per-task `--with`/`--without` apply after merge: `effective = (merged_enabled ∪ with) \ without` (order-preserving, dedup by name).
+  - **Sources**: Extras.md ("Layering, Defaults & Per-Task Overrides", "Configuration-Backed Enablement"), Configuration.md ("`[extras]` Section", "Non-overridable pins (generalized)"), Extras.milestones.org ("EX11", "EX12")
+- `extras.<name>.options.<key>` (typed by the manifest `[[options]]` schema: string | bool | int | enum | secret-ref) — a user-settable option value for one Extra, stored in the `extras` fragment at the chosen scope and interpolated into the Extra's pieces via `${options.<key>}`. A `secret-ref` value resolves through the **vault**, never a plaintext config value (secrets are excluded from the reform's virtual files). Not itself grant-bearing, but travels with the enablement it configures.
+  - **CLI**: `ah extras options <name> --set key=value [--scope tenant|team|workspace|repo]` · per-task `--with <name>:key=value` · **REST**: `PUT /api/v1/extras/{name}/options?scope=…`; structured `ExtrasRequest.with = {name, version?, options?}`.
+  - **Default**: the manifest option's `default` seeds the value when unset.
+  - **Sources**: Extras.md ("Options & Schema-Driven Dialogs"), Extras.milestones.org ("EX13")
+- `extras.<name>.disabled` (bool) — the admin disabled marker for one Extra: `true` means an admin removed the offered Extra, so the resolver excludes it from sessions (never injected) and a UI-plugin Extra renders a remediation card instead of its live surface. Disabled state is **configuration** (an admin's removal is a configuration act that drives the server's in-memory state and the end-user surface), written at the scope the admin manages (typically tenant/team) and **pinned** in the fragment's `enforced` array so no higher-precedence layer can resurrect a removed Extra — the pin is the fail-safe. Companion keys carry the human context: `extras.<name>.disabled-reason` (string), an inline `extras.<name>.remediation` message string, and `extras.<name>.remediation-file` (a file reference the admin may set instead of or alongside the inline string — an `ah-db://$org|$team/<name>` virtual file, an `ah-lib://<path>` asset, or a repo-relative path — rendered as markdown when set, else the inline `remediation` string). Re-adding the Extra clears these keys.
+  - **CLI/REST**: written by the removal flow behind the general config reload (`ah config reload` / `POST /api/v1/config/reload`, `marketplace` subsystem); surfaced by `ah extras list|info` and the disabled card.
+  - **Default**: unset — an Extra with no `extras.<name>.disabled` key is not disabled.
+  - **Sources**: Extras.md ("Removal → Disabled State & Remediation"), Extras.milestones.org ("EX16")
+
+- `extras.trust.unsigned` (enum `refuse` | `warn` | `allow`) - The install-time trust policy (EX7) for an **unsigned/untrusted** Extra source (a local `--from` directory, or a Marketplace artifact lacking a valid trust-anchored signature). `refuse` fails the install closed; `warn` installs but surfaces a warning (populated on `MutationOutcome.trust_warning`); `allow` installs silently. A **signed** Extra fetched from a Marketplace registry is verified against the registry's `publishers.toml` trust anchor regardless of this key — the policy only governs the unsigned path, and the always-verify Marketplace path is never weakened. **Security-critical**: relaxing the policy weakens the trust posture, so it is in `SECURITY_CRITICAL_KEYS` (`extras.trust.unsigned`) and a lower-trust scope may only tighten it. Classified downstream into `ah_extras::manage::TrustPolicy` (this crate keeps `ah-config-types` free of an `ah-extras` dependency).
+  - **CLI**: `ah extras install|add [--yes]` (a `--yes` / interactive confirm gate applies for a privileged, unsigned source under `warn`) · **REST**: read from the merged `[extras.trust]` config
+  - **Default**: `warn` — the engine default when no layer sets it (`TrustPolicy::default()`); honest but non-blocking, preserving the local `--from` developer workflow.
+  - **Sources**: Extras.md ("Extras Marketplace" → Trust), Extras.milestones.org ("EX7")
+- `extras.trust.require-signature` (bool) - When `true`, every install must carry a trust-anchored signature: an unsigned source is refused regardless of `extras.trust.unsigned`. **Security-critical** (`extras.trust.require-signature` is in `SECURITY_CRITICAL_KEYS`); a lower-trust scope may only tighten (set it true), never relax it.
+  - **Default**: `false`.
+  - **Sources**: Extras.md ("Extras Marketplace" → Trust), Extras.milestones.org ("EX7")
+- `extras.marketplace` (path/dir) - The signed filesystem registry directory the Marketplace catalog is scanned from (`--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE`). An admin-managed **offered set** layers over it, and the general admin-gated config reload (`POST /api/v1/config/reload`, CLI `ah config reload [--subsystem marketplace]`) re-scans both live — as its `marketplace` subsystem — and returns an added/removed catalog diff (no server restart). This key selects a source directory only; it is not security-critical (install-time trust is governed by `extras.trust.*`).
+  - **Default**: none (no local Marketplace registry configured).
+  - **Sources**: Extras.md ("Extras Marketplace" → Catalog management via the general config reload), Extras.milestones.org ("EX15")
+
+Per-role Extras (under `[[review_agents]]` and the session-loop role config, not `[extras]`):
+
+- `review_agents.<name>.extras` / `.with` / `.without` (arrays of `name[@version]` references) - A review role's own Extra set, unioned with and overridable against the task's session-affecting Extras (EX14). A general per-role Extras config attaches the same to the session-loop roles (planning/implementation/reviewer/…). Only `affects_sessions=true` Extras are eligible per-role; a `[[ui_plugins]]`-only Extra named for a role is a reported error. **Security-critical grant dimension**: a role's additions are governed by the same `extras.<name>.enabled` fragment pins as ordinary enablement.
+  - **CLI/REST**: per-role Extra selection carried at launch.
+  - **Default**: none — a role with no Extras field runs with only the task's session-affecting set.
+  - **Sources**: Extras.md ("Per-Role & Sub-Agent Extras"), Extras.milestones.org ("EX14")
+
+**All Extras state is configuration (config keys, not tables).** The `extras.<name>.enabled`, `extras.<name>.options.<key>`, and disabled-state (`extras.<name>.disabled` / `extras.<name>.disabled-reason` / `extras.<name>.remediation` / `extras.<name>.remediation-file`) keys above live in the reform's `config_fragments` table as the `extras` fragment across the `tenant` | `team` | `workspace` | `repo` scopes AND in the config-file layers; the general engine merges them (EX11 defines the fragment usage; EX12 rides the general merge + pins). The former `tenant_extras` / `workspace_extra_defaults` / `repo_extra_defaults` tables are removed and **Extras adds no bespoke tables at all**. The effective set is the union of the scopes' enabled Extras by construction, then per-task `--with`/`--without`, then the entitlement gate + disabled-state clamp; grants are enforced by fragment pins during the merge, not a post-merge floor. Disabled/remediation state is configuration too — an admin's removal sets and **pins** `extras.<name>.disabled` at the tenant/team scope (the fail-safe), and the resolver reads it from the same merged configuration. A `secret-ref` option resolves to a vault credential, never a plaintext config value.
+
+Precedence: for ordinary resolution the standard layer precedence applies (CLI/`--with`/`--without` > config file / database fragments by scope position); for the security-critical grant dimension a fragment `enforced` **pin** on `extras.<name>.enabled` binds the higher-precedence layers (a lower-trust scope may narrow but a pin forces a mandated/forbidden Extra, and the trust policy may only be tightened). `[extras.trust]` is `Option<ExtrasTrustConfig>` (no `default_value`); the runtime `TrustPolicy` defaults to `warn` when unset.
+
+**Subsystem Config Type**: `ExtrasConfig` (with nested `ExtrasTrustConfig`)
+
+### 5. Logging/Debug Configuration (ah-logging crate)
+
+**Primary Crate**: `ah-logging`
+
+Configuration keys:
+
+- `log-level` (string: "debug"|"info"|"warn"|"error") - Logging verbosity level
+  - **Sources**: Configuration.md (lines 195, 228), CLI.md (line 75)
+
+**Subsystem Config Type**: `LoggingConfig`
+
+### 6. Prompts and System Prompt Delivery Configuration (ah-agents / ah-cli crates)
+
+**Primary Crate**: `ah-agents` / `ah-cli`
+
+Configuration keys:
+
+- `prompts.system-prompt-mode` (string: "auto"|"lite"|"full"|"assembly") - Global default system prompt delivery mode
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.lite-prompt` (string/URI) - Global default lite system prompt path/URI (default: `ah-lib://AH-lite-system-prompt.md`)
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.full-prompt` (string/URI) - Global default full system prompt path/URI (default: `ah-lib://AH-full-system-prompt.md`)
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.roles.<role>.system-prompt-mode` (string: "auto"|"lite"|"full"|"assembly") - Per-role mode override (supervisor, implementation, reviewer, coordinator, research, planning)
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.roles.<role>.lite-prompt` (string/URI) - Per-role lite system prompt path/URI
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+- `prompts.roles.<role>.full-prompt` (string/URI) - Per-role full system prompt path/URI
+  - **Sources**: Configuration.md (§`[prompts]` Section)
+
+**Subsystem Config Type**: `PromptsConfig`
+
+## Fleet and Server Configuration
+
+Additional configuration structures for multi-environment setups:
+
+### Fleet Configuration
+
+- `[[fleet]]` entries with name and member arrays
+- Each member has `type` ("container"|"remote"), `profile` (sandbox profile name), `url` (remote server URL)
+
+### Server Configuration
+
+- `[[server]]` entries with name and url for remote server aliases
+
+## Implementation Notes
+
+1. **Configuration Loading**: The `ah-cli` crate is responsible for loading configuration from all layers (system, user, repo, repo-user, environment, CLI flags) and creating the unified `Config` struct.
+
+2. **Subsystem Distribution**: Each subsystem receives its typed configuration object during initialization, ensuring type safety and encapsulation.
+
+3. **Schema Validation**: All configuration is validated against the JSON schema in `specs/schemas/config.schema.json`.
+
+4. **Environment Variables**: All keys support `AH_*` prefixed environment variables with underscores instead of dots/dashes.
+
+5. **CLI Flags**: Most keys support `--flag-name` equivalents for command-line override.
+
+## Next Steps
+
+This inventory should be used to:
+
+1. Update the JSON schema if any keys are missing
+2. Create the subsystem-specific configuration types in `ah-config-types`
+3. Implement configuration loading and distribution in `ah-cli`
+4. Add validation and error handling for each subsystem's config

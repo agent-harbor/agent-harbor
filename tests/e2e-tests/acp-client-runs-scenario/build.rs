@@ -26,7 +26,7 @@
 //! `cargo test` outside the DIY / Nix shell), each generator emits a single
 //! `fallback` sub-test that runs against whatever binary `which::which`
 //! resolves. See the M4 and M7 milestones in
-//! `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`.
+//! `milestones/Multi-Version-Agent-Compatibility.milestones.org`.
 
 use std::env;
 use std::fs;

@@ -530,7 +530,7 @@ fn write_session_metadata_event(session: &RecordingSession, args: &RecordArgs) -
 // `ah agent record` owns the recorded agent's PTY child, so it is the correct
 // place to run the agent's native session-file watcher and feed the parsed
 // SessionEvents into the recorder's EventFusionBuffer (per
-// specs/Public/AHR-Event-Fusion.md, source #4). Without this the AHR carried
+// specs/AHR-Event-Fusion.md, source #4). Without this the AHR carried
 // only PTY RecData + shim RecSnapshots + tag-5 SESSION_INFO metadata and never
 // any tool/thought/message RecAgentEvents.
 
@@ -1863,8 +1863,8 @@ fn token_usage_from_llm_api_call(
 
 /// Outbound Secret Shielding posture for the monitoring capability summary.
 ///
-/// See `specs/Public/AHR-Event-Fusion.md` and
-/// `specs/Public/Outbound-Secret-Shielding.md` → *Capability model*.
+/// See `specs/AHR-Event-Fusion.md` and
+/// `specs/Outbound-Secret-Shielding.md` → *Capability model*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretShieldingPosture {
     /// Shielding disabled, or monitoring disabled so the proxy is not in path.
@@ -2122,7 +2122,7 @@ mod request_capture_record_tests {
 
     /// M4: the monitoring capability summary reports the `secret_shielding`
     /// posture (`full` / `degraded` / `off`) correctly across the three
-    /// situations. See `specs/Public/AHR-Event-Fusion.md` → *Capability model*.
+    /// situations. See `specs/AHR-Event-Fusion.md` → *Capability model*.
     #[test]
     fn test_monitoring_summary_secret_shielding_field() {
         // (1) Full: monitoring on, proxy in path, shielding active and scanned.
@@ -2159,7 +2159,7 @@ mod request_capture_record_tests {
 
     /// M4: the three shielding events carry name/source, counts, direction, and
     /// reason but NEVER the secret value — checked on the serialized AHR form.
-    /// See `specs/Public/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
+    /// See `specs/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
     #[test]
     fn test_shielding_events_redact_value() {
         use ah_core::expected_events_client::{

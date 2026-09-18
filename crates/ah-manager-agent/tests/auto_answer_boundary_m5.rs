@@ -5,7 +5,7 @@
 //! set compiles to the expected [`ConsentBoundary`] flags, and the compiled
 //! boundary is the one fed into [`DecisionFramework::decide`].
 //!
-//! See `specs/Public/Agent-Question-Automation.md` §"Mapping onto
+//! See `specs/Agent-Question-Automation.md` §"Mapping onto
 //! `ConsentBoundary`". `questions`/`permissions` → `allow_answer_blocking`;
 //! `feedback` → `allow_async_feedback`; `product-decisions` →
 //! `allow_product_decision`; `allow_continue` always true; `all` → every flag;
@@ -13,7 +13,7 @@
 //!
 //! @tag manager
 //! @tag manager-decision
-//! @spec specs/Public/Agent-Question-Automation.milestones.org
+//! @spec milestones/Agent-Question-Automation.milestones.org
 
 use ah_domain_types::AutoAnswerCategory as C;
 use ah_lib_loader::AhLib;

@@ -7,7 +7,7 @@
 //! as a session over the established executor channel.
 //!
 //! This module is the LR2 deliverable from
-//! `specs/Public/Legacy-Retirement-Integration.plan.org`. LR4 removed the
+//! `milestones/Legacy-Retirement-Integration.plan.org`. LR4 removed the
 //! legacy M4–M6 SSH-tunnel + Tart `--dir` cred-mount transport entirely
 //! and replaced LR2's `PlaceholderDispatcher` with the production
 //! [`QuicExecuteAgentDispatcher`] that ships an `ExecuteAgent` pull-RPC

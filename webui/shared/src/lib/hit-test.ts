@@ -5,7 +5,7 @@
  * Click-to-open-file source-map hit-testing (TypeScript implementation).
  *
  * This is the WebUI/xterm.js side of the shared hit-test contract defined in
- * `specs/Public/Click-To-Open-File.md`. Given a source map (a list of link
+ * `specs/Click-To-Open-File.md`. Given a source map (a list of link
  * spans produced eagerly by the executor and delivered as `SessionEvent`s) and
  * a cursor position, it answers "is there a link here and what are its
  * targets?".

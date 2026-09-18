@@ -9,7 +9,7 @@
 # This scenario tests M13.4's partial failure handling requirement.
 #
 # References:
-# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.4)
+# - Multi-OS Testing spec: milestones/Multi-OS-Testing.status.md (M13.4)
 
 name: partial_failure
 description: 'Partial failure: One follower returns non-zero exit, aggregate reflects failure'

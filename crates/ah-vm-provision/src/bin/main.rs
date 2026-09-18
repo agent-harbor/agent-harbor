@@ -414,7 +414,7 @@ fn run_sipoff_doctor(
 
 // Allow println!/eprintln! for CLI user interface output. The provisioning
 // summary and error messages are primary CLI output that users expect to see,
-// not internal logging. See specs/Public/Logging-Guidelines.md for details.
+// not internal logging. See specs/Logging-Guidelines.md for details.
 #[allow(clippy::disallowed_methods)]
 #[tokio::main]
 async fn main() -> ExitCode {

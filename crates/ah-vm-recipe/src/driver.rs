@@ -3,7 +3,7 @@
 
 //! `RecipeDriver` — orchestrates a build over an [`ah_vm::VmOrchestrator`].
 //!
-//! See [`specs/Public/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md)
+//! See [`specs/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md)
 //! for the authoritative step sequence.
 //!
 //! This module is intentionally backend-agnostic: it talks to the
@@ -548,7 +548,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
     }
 
     /// Execute the build per
-    /// [`specs/Public/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
+    /// [`specs/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md).
     pub fn build(
         &self,
         recipe: &Recipe,

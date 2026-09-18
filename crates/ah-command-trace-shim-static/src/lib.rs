@@ -5,7 +5,7 @@
 //!
 //! Zero-`DT_NEEDED`, `no_std`, no-libc build variant of the command-trace
 //! shim's runtime FOUNDATION. This is milestone SBI-M1 of
-//! `specs/Public/Static-Binary-Command-Interception.md`: the dependency-free
+//! `specs/Static-Binary-Command-Interception.md`: the dependency-free
 //! substrate that a later ptrace bootstrap (SBI-M2/M3) will inject into a
 //! static-pie / Go target that `LD_PRELOAD` cannot reach.
 //!

@@ -417,7 +417,7 @@ pub struct ReviewCommonArgs {
     /// is not given. One of: `default` | `round-robin` | `highest-limit`
     /// | `auto`. Overrides `accounts.toml` for this invocation. `auto`
     /// runs the scored policy (see
-    /// `specs/Public/Credentials-Management.md`); with 2+ active
+    /// `specs/Credentials-Management.md`); with 2+ active
     /// accounts for the agent it fans out reviewers across accounts.
     #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
     pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
@@ -968,7 +968,7 @@ impl ReviewInvocation {
             .is_some_and(|error| error.is::<ParallelReviewInterrupted>());
 
         // Coordinator merge step (spec
-        // `specs/Public/Long-Horizon-Task-Execution.md:1072`): for every
+        // `specs/Long-Horizon-Task-Execution.md:1072`): for every
         // reviewer plan with a `task_branch`, merge that branch into a
         // single coordinator branch `ah-review/<run-id>` on the parent
         // repo. A conflict stops the merge and leaves the branch in the
@@ -5519,7 +5519,7 @@ async fn cleanup_review_workspaces(
 
 // ---------------------------------------------------------------------------
 // Coordinator merge step
-// (`specs/Public/Long-Horizon-Task-Execution.md:1072` — "the supervisor merges
+// (`specs/Long-Horizon-Task-Execution.md:1072` — "the supervisor merges
 // fixes from review agents (resolving conflicts)").
 //
 // After every reviewer commits its work into its isolated workspace, the
@@ -6971,7 +6971,7 @@ fn validate_or_apply_reviewer_fix_artifacts(
 
 /// Fix-without-commit guard: if `fixes_applied` claims any path edits, the
 /// reviewer's workspace MUST have at least one commit beyond the recorded
-/// `base_commit`. Per `specs/Public/Long-Horizon-Task-Execution.md:1072`, the
+/// `base_commit`. Per `specs/Long-Horizon-Task-Execution.md:1072`, the
 /// supervisor merges fixes from reviewer branches; if the reviewer wrote a
 /// report claiming fixes but never committed them, the merge would lose every
 /// edit and the user would have no idea.
@@ -7428,7 +7428,7 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Gate-then-nudge retry loop for reviewer JSON schema validation.
 //
-// `specs/Public/Long-Horizon-Task-Execution.md:984, 1113-1116, 1914-1920` says:
+// `specs/Long-Horizon-Task-Execution.md:984, 1113-1116, 1914-1920` says:
 // when a reviewer ends its turn without producing a valid JSON report at
 // `${output_file}`, the orchestrator MUST send an automated follow-up via ACP
 // (the spec calls this a "nudge") and give the agent another turn. The retry
@@ -7448,7 +7448,7 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
 /// Maximum number of nudges sent to a reviewer when its end-of-turn output
 /// fails schema validation.
 ///
-/// Cited from `specs/Public/Long-Horizon-Task-Execution.md:1916` ("up to a
+/// Cited from `specs/Long-Horizon-Task-Execution.md:1916` ("up to a
 /// configured limit (e.g., 3 retries)"). Do not change this constant without
 /// also updating the spec — the matching test
 /// `reviewer_gate_marks_infrastructure_failure_after_three_failed_retries`
@@ -7466,7 +7466,7 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
 pub(crate) const REVIEWER_NUDGE_BUDGET: usize = 3;
 
 /// Exact nudge text mandated by
-/// `specs/Public/Long-Horizon-Task-Execution.md:1915`. The reviewer agent must
+/// `specs/Long-Horizon-Task-Execution.md:1915`. The reviewer agent must
 /// receive this verbatim (modulo `${output_file}` and `<ValidationErrors>`
 /// substitution) so it can act on a predictable signal. Using `concat!` keeps
 /// the source close to the spec text and makes accidental rewording fail at
@@ -13241,7 +13241,7 @@ mod tests {
 
     // ----- Gate-then-nudge tests ---------------------------------------
     //
-    // These pin the contract in `specs/Public/Long-Horizon-Task-Execution.md`:
+    // These pin the contract in `specs/Long-Horizon-Task-Execution.md`:
     //   - `:1914-1916` — nudge text + retry budget (3).
     //   - `:1920`     — after the budget the run is an *infrastructure
     //                    failure*, distinct from a content "fail" verdict.
@@ -13381,7 +13381,7 @@ mod tests {
     #[test]
     fn format_reviewer_nudge_matches_spec_text_verbatim() {
         // Pin the exact wording from
-        // `specs/Public/Long-Horizon-Task-Execution.md:1915` so any future
+        // `specs/Long-Horizon-Task-Execution.md:1915` so any future
         // refactor that paraphrases the prompt breaks this test loudly.
         let nudge = format_reviewer_nudge(
             Path::new("/tmp/ah_review_result.json"),
@@ -13500,7 +13500,7 @@ mod tests {
 
     // ----- Piece 1: fix-without-commit guard --------------------------
     //
-    // `specs/Public/Long-Horizon-Task-Execution.md:1072` says the
+    // `specs/Long-Horizon-Task-Execution.md:1072` says the
     // supervisor merges fixes from review agents. If a reviewer claims
     // `fixes_applied` entries but never commits them, the merge cannot
     // see those edits — they would be lost. The guard
@@ -14536,7 +14536,7 @@ mod tests {
 
     // ----- Piece 2: coordinator merge step ----------------------------
     //
-    // `specs/Public/Long-Horizon-Task-Execution.md:1072`: "the supervisor
+    // `specs/Long-Horizon-Task-Execution.md:1072`: "the supervisor
     // merges fixes from review agents (resolving conflicts)". The
     // coordinator creates a single `ah-review/<run-id>` branch from the
     // snapshot HEAD and merges each reviewer's `task_branch` into it.

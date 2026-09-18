@@ -30,7 +30,7 @@
 //!
 //! # References
 //!
-//! - specs/Public/Multi-OS-Testing.md
+//! - specs/Multi-OS-Testing.md
 
 use ah_domain_types::{FleetHost, OperatingSystem};
 use ah_rest_api_contract::{

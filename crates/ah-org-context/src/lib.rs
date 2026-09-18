@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Pure org-context RBAC resolver for `.ah/org/org.toml`
-//! ([`specs/Public/Organizational-Context.md`], schema `ah.org-context.v1`).
+//! ([`specs/Organizational-Context.md`], schema `ah.org-context.v1`).
 //!
 //! This crate is the **pure, unit-tested foundation** of the org-context
 //! authorization model: it parses the authoritative `.ah/org/org.toml` document,
@@ -775,7 +775,7 @@ impl OrgContext {
 
     /// Resolve a person's applicable **monthly spend envelope** — their authority
     /// for agent-initiated spending (the `spend.approve` request category;
-    /// [`specs/Public/Organizational-Context.md`] §"[spend]").
+    /// [`specs/Organizational-Context.md`] §"[spend]").
     ///
     /// The `[spend]` block is keyed by ROLE, so a person's envelope is resolved
     /// from the roles they hold: the **most permissive** envelope across those
@@ -848,7 +848,7 @@ impl OrgContext {
     }
 
     /// The **escalation chain** for a request category: the ordered list of
-    /// ROLE ids to ask, first reachable wins ([`specs/Public/Organizational-Context.md`]
+    /// ROLE ids to ask, first reachable wins ([`specs/Organizational-Context.md`]
     /// §"[escalation]": `category -> ordered list of roles to ask; first
     /// reachable wins`, with a reserved `default` chain).
     ///

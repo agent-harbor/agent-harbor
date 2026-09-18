@@ -499,7 +499,7 @@ jobs:
   # suites below need Node and nothing else, and the tree they cover is not
   # confined to one directory: `ah-lib/` is EMBEDDED in the `ah` binary, and
   # `js-libs/milestones-file`'s campaign-plans test reads every
-  # `*.milestones.org` under `specs/Public/`, so a PR that touches neither
+  # `*.milestones.org` under `specs/`, so a PR that touches neither
   # directory can still break them. A `paths:` filter would skip exactly the
   # changes worth catching. ci.yml also carries `merge_group`, which the
   # path-filtered workflows do not.

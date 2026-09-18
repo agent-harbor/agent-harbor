@@ -2070,7 +2070,7 @@ impl SessionStore {
 /// Tracks the server-side high-water-mark and finalization state for
 /// the Dev-VM-Sessions M3 streaming endpoints
 /// (`POST /api/v1/sessions/{id}/recording/{append,finalize}`).
-/// See `specs/Public/Dev-VM-Sessions.md` and the
+/// See `specs/Dev-VM-Sessions.md` and the
 /// `recordings_index` table schema in `schema.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingsIndexRecord {
@@ -4188,7 +4188,7 @@ impl std::fmt::Display for AuditEventId {
 /// - `ResourceCreated`: Security-relevant resource created
 /// - `ResourceDeleted`: Security-relevant resource deleted
 ///
-/// See specs/Public/Multi-Tenant-Access-Point.status.org M7 for details.
+/// See specs/Multi-Tenant-Access-Point.status.org M7 for details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditEventType {

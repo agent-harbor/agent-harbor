@@ -1,8 +1,8 @@
 -- Durable-Execution-State-and-HA M4: operations outbox + executor-side
 -- accepted-epoch table.
 --
--- See `specs/Public/Durable-Execution-State-and-HA.md` §4/§5 and
--- `specs/Public/Durable-Execution-State-and-HA.milestones.org` M4.
+-- See `specs/Durable-Execution-State-and-HA.md` §4/§5 and
+-- `milestones/Durable-Execution-State-and-HA.milestones.org` M4.
 --
 --   * `operations` — the durable outbox for every state-changing substrate
 --     mutation. The owning replica writes the row IN THE SAME TRANSACTION as

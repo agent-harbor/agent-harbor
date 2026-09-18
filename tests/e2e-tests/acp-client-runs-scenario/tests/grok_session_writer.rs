@@ -80,7 +80,7 @@ fn create_comprehensive_grok_timeline(workspace_path: &Path) -> ObservedEventTim
             tool_name: "Glob".to_string(),
             args: serde_json::json!({"glob_pattern": "**/*Grok*"}),
             result: ToolResult::success(
-                "Result of search in '' (total 5 files):\n- ./specs/Public/3rd-Party-Agents/Grok-Build.md\n",
+                "Result of search in '' (total 5 files):\n- ./specs/3rd-Party-Agents/Grok-Build.md\n",
             ),
             duration_ms: 42,
         },

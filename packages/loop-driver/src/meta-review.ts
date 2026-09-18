@@ -20,7 +20,7 @@
  * by the optional Prompt Distiller (Enhancement 4) into framework PR
  * suggestions.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md (Process Meta-Reviewer)
+ * @see specs/Long-Horizon-Task-Execution.md (Process Meta-Reviewer)
  */
 
 import * as fs from 'node:fs/promises';

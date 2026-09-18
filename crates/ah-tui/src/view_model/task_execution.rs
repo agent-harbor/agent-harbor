@@ -396,7 +396,7 @@ pub enum AgentActivityRow {
     /// (→ `Session::deliver`), and the row transitions to `answer = Some(..)`
     /// (rendered as answered) while the agent unblocks.
     ///
-    /// See `specs/Public/Agent-Activity-TUI-PRD.md` §"Inline Blocking-Question
+    /// See `specs/Agent-Activity-TUI-PRD.md` §"Inline Blocking-Question
     /// Card".
     AgentQuestion(AgentQuestionRow),
 }
@@ -815,7 +815,7 @@ pub struct PreparedWorkspaceRecord {
 /// M7, mirroring the WebUI `active-tasks-accordion-vm` buckets). A session
 /// parked on an unanswered blocking question sorts into **Blocked** — ahead of
 /// async feedback — exactly like a session whose agent "ended its turn awaiting
-/// user action". See `specs/Public/Agent-Activity-TUI-PRD.md` §"Inbox-on-stop".
+/// user action". See `specs/Agent-Activity-TUI-PRD.md` §"Inbox-on-stop".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InboxBucket {
     /// Agent is stopped waiting for the user (blocked on an unanswered question

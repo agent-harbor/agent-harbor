@@ -20,9 +20,9 @@
 //! - **macOS**: FSKit (or FUSE-T fallback) overlay + `chroot(2)`
 //! - **Windows**: WinFsp overlay + `subst` / `DefineDosDevice`
 //!
-//! See `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Conceptual Model" for the
+//! See `specs/AgentHarborFS/AgentHarborFS.md` § "Conceptual Model" for the
 //! canonical cross-platform table and
-//! `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
+//! `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
 //! worldview-swap details. The Windows branch of
 //! `prepare_writable_workspace` below contains a short reprise of the
 //! Windows mechanism specifically — that comment is illustrative; the
@@ -35,7 +35,7 @@
 //! spawns `agentharborfs-winfsp-host.exe` and holds it in a process-singleton
 //! `OnceLock<WinFspHost>` (its Drop kills the child on process exit).
 //! This is the Phase-1 plumbing for the unified daemon model described
-//! in `specs/Public/Auto-Daemonization.md`; Phase 2 moves ownership
+//! in `specs/Auto-Daemonization.md`; Phase 2 moves ownership
 //! into `ah daemon serve`'s Windows path so the host outlives a single
 //! CLI invocation. The bench harness exercises this auto-spawn path
 //! when it asks for `--fs agentharborfs` on Windows — no pre-mounted drive
@@ -808,7 +808,7 @@ impl AgentHarborFsProvider {
     /// Attach a per-session `PathPolicyConfig` to this provider — every
     /// branch it creates will record this policy and consult it on
     /// VFS accesses.  See
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
     pub fn with_path_policy(mut self, policy: agentharborfs_core::PathPolicyConfig) -> Self {
         self.path_policy = Some(policy);
         self
@@ -1148,7 +1148,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // vanilla — the same overlay-and-isolation
                         // experience as Git/worktree at materially
                         // lower disk usage.  Spec:
-                        // `specs/Public/CLI.md` § "Global options"
+                        // `specs/CLI.md` § "Global options"
                         // (`--fs-snapshots`).
                         let _ = repo;
                         notes.push(
@@ -1499,7 +1499,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
             // macOS/Linux do. `Auto` resolves to `Fuse` on Windows (see
             // `effective_mode`), which is the WinFsp transport — the one
             // that ships to end users, per
-            // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+            // `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
             // § 1.1 and `crates/ah-cli/src/tui.rs:126-128`.
             let effective_mode = self.effective_mode();
             tracing::info!(
@@ -3565,7 +3565,7 @@ impl AgentHarborFsProvider {
     /// Prepare a writable workspace using an existing AgentHarborFS daemon socket
     /// Prepare a Windows **WinFsp (KBP) transport** workspace — the
     /// transport that ships to end users on this platform
-    /// (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1).
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1).
     ///
     /// Joins (or lazily spawns) the shared per-user
     /// `agentharborfs-winfsp-host`, creates a branch carrying the
@@ -3587,8 +3587,8 @@ impl AgentHarborFsProvider {
     ) -> Result<PreparedWorkspace> {
         // Windows instance of the cross-platform overlay +
         // worldview-swap model documented in
-        // `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Conceptual Model"
-        // and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        // `specs/AgentHarborFS/AgentHarborFS.md` § "Conceptual Model"
+        // and `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
         // §1 + §5.1. On Windows the worldview-swap is `subst` /
         // `DefineDosDevice`: the user's source stays at its usual
         // drive letter (e.g. D:\code\repo) and the launcher
@@ -3672,7 +3672,7 @@ impl AgentHarborFsProvider {
     ///
     /// Interpose mode is a measurement instrument and a parity vehicle,
     /// not the shipping Windows transport — see
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.
     /// Its data path is FD forwarding: `fd_open` materializes an upper
     /// entry and `DuplicateHandle`s a real NTFS handle into the shim,
     /// after which **the kernel** serves open/write/read/mmap with the
@@ -3908,7 +3908,7 @@ impl AgentHarborFsProvider {
             // The Windows sandbox then installs a per-process device map
             // that redirects the workspace's drive letter to the branch
             // root, so the child sees its CWD at the original host path.
-            // See `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+            // See `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
             let snapshot = control.snapshot_create(None, None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let workspace_prefix = Some(agentharborfs_core::config::workspace_prefix_for_path(
@@ -4213,7 +4213,7 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
                 // pre-branch files (e.g. read-through of `.seed_file`
                 // seeded into the source dir), matching what
                 // Windows CreateProcess sees when it opens the CWD.
-                // See `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+                // See `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
                 match workspace_path.strip_prefix(mount_root) {
                     Ok(rel) if !rel.as_os_str().is_empty() => base.join(rel),
                     _ => base,
@@ -4249,7 +4249,7 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
             // the workspace lives on D:\ and the mount on C:\.  In this
             // case the WinFsp host exposes the workspace at its drive-
             // shaped path inside the branch (see `FsConfig::workspace_prefix`
-            // and `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`),
+            // and `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`),
             // so the branch exec_path must include the workspace's drive-
             // relative components — otherwise cwd-into-exec_path lands at
             // the branch root which is now a ghost directory.
@@ -4772,9 +4772,9 @@ mod fuse {
         /// channel; the daemon / WinFsp host store the parsed policy
         /// on the branch and consult it on every VFS access.
         ///
-        /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        /// See `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
         /// §5.2 and
-        /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+        /// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
         pub fn branch_create_with_policy(
             &self,
             from: &str,

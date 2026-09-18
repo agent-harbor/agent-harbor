@@ -14,7 +14,7 @@
  * Pattern: mirrors SmartLoopStrategy — dependency-injected interfaces for
  * testability, production factories that call real CLI/LLM.
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org M5
+ * @see milestones/Adaptive-Execution-Loops.milestones.org M5
  */
 
 import * as path from 'node:path';

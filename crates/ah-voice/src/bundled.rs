@@ -8,7 +8,7 @@
 //! the Whisper GGML model, the Piper TTS executable, and the Piper voice model
 //! are shipped inside the application's `resources/voice-models/` directory
 //! (see `electron-app/electron-builder.yml` and
-//! `specs/Public/Packaging.md` §Voice).
+//! `specs/Packaging.md` §Voice).
 //!
 //! `ah.exe` is installed at `<resources>/cli/ah.exe`, so the bundled assets
 //! sit at `<resources>/voice-models/` — i.e. `../voice-models` relative to the

@@ -16,7 +16,7 @@
  * test proves the WebUI, fed that production-shaped event, renders the path as a
  * clickable link on the thought card via the M6 client with NO client change.
  *
- * See specs/Public/Session-Viewer-UI-Extensions-Followups.milestones.org (FM3).
+ * See milestones/Session-Viewer-UI-Extensions-Followups.milestones.org (FM3).
  */
 
 import { describe, it, expect, afterEach } from 'vitest';

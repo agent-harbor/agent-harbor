@@ -10,7 +10,7 @@
 //! 4. Server ack: card confirmed (spinner removed)
 //! 5. Turn complete: GO/OPTIONS return
 //!
-//! See M12 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M12 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Submission State Machine
 //!

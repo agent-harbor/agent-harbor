@@ -9525,7 +9525,7 @@ timeline:
     /// does NOT rewrite the fixture.
     ///
     /// @tag agent-request-fixtures
-    /// @spec specs/Public/Agent-Request-Fixtures.md
+    /// @spec specs/Agent-Request-Fixtures.md
     #[test]
     fn test_fixture_stable_under_volatile_request_changes() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -9588,7 +9588,7 @@ timeline:
     /// not.
     ///
     /// @tag agent-request-fixtures
-    /// @spec specs/Public/Agent-Request-Fixtures.md
+    /// @spec specs/Agent-Request-Fixtures.md
     #[test]
     fn test_fixture_refreshes_on_tool_definition_change() {
         let dir = tempfile::TempDir::new().expect("temp dir");

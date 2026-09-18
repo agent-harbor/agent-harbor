@@ -14,7 +14,7 @@
 //! here — only serialisable structs, enums, and trivial conversions.
 //!
 //! See the *Session Starting Points* specification for full design rationale:
-//! `specs/Public/Session-Starting-Points.md`
+//! `specs/Session-Starting-Points.md`
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;

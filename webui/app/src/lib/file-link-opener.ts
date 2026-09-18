@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Click-to-open-file: opening a resolved file link into the Task Details files
- * sidebar (see `specs/Public/Click-To-Open-File.md`, §WebUI).
+ * sidebar (see `specs/Click-To-Open-File.md`, §WebUI).
  *
  * A link target from the executor's source map opens either as a diff (for a
  * session-modified file, via the existing `handleFileClick`/`requestSessionFileDiff`

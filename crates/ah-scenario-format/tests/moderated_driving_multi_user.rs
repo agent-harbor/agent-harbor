@@ -12,7 +12,7 @@
 //!
 //! @tag session-sharing
 //! @tag scenario-format
-//! @spec specs/Public/Scenario-Format.md
+//! @spec specs/Scenario-Format.md
 
 use ah_scenario_format::{
     Scenario, ShareGrantMode, ShareGrantScope, SuggestDecisionKind, TimelineEvent,

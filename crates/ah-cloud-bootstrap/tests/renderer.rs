@@ -10,7 +10,7 @@
 //! BI1 verification — per-platform renderer round-trip + AWS oversize
 //! second-stage fall-back.
 //!
-//! See `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org` §BI1.
+//! See `milestones/Cloud-VM-Bootstrap-Wire.plan.org` §BI1.
 
 use std::path::PathBuf;
 

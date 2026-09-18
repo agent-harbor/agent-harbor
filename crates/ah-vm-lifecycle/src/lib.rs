@@ -19,7 +19,7 @@
 //!    (`ah_vm::orchestrator::VmOrchestrator`)** behind the same
 //!    [`VmAdapter`] interface. The [`local_orchestrator::OrchestratorAdapter`]
 //!    bridge is what fixes the **orphan-Tart-VM problem** described
-//!    in `specs/Public/Cloud-VM-Adapters.md` §"Crash-safe lifecycle":
+//!    in `specs/Cloud-VM-Adapters.md` §"Crash-safe lifecycle":
 //!    a local Tart VM created via `OrchestratorAdapter` is just as
 //!    discoverable by [`reconcile_orphans`] as a cloud VM.
 //! 4. **Reconcile orphans on daemon restart** by walking
@@ -31,7 +31,7 @@
 //!
 //! The op strings persisted to `vm_lifecycle_events.op` match the
 //! adapter-protocol vocabulary from CV13
-//! (`specs/Public/Cloud-VM-Adapter-Protocol.md` §3.1):
+//! (`specs/Cloud-VM-Adapter-Protocol.md` §3.1):
 //! `provision`, `destroy`, `attach_disk`, `snapshot_volume`,
 //! `snapshot_vm`, `restore`. The non-mutating ops (`version`,
 //! `probe`, `list`, `get_console`, `watch_events`, `wait_operation`)

@@ -1280,7 +1280,7 @@ fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
         &log,
     );
 
-    let packaging = read_repo("specs/Public/Packaging.md");
+    let packaging = read_repo("specs/Packaging.md");
     assert_contains_all(
         "Packaging.md Linux VM session tool contract",
         &packaging,
@@ -1454,7 +1454,7 @@ fn nixpkgs_package_exports_same_activation_contract() {
 #[test]
 fn m2_milestone_and_package_docs_track_nix_activation_contract() {
     let log = TestLog::new("m2_milestone_and_package_docs_track_nix_activation_contract");
-    let milestones = read_repo("specs/Public/Installed-Version-Activation.milestones.org");
+    let milestones = read_repo("milestones/Installed-Version-Activation.milestones.org");
     let m2 = org_milestone_section(&milestones, "M2")
         .expect("Installed-Version-Activation.milestones.org must contain M2");
     assert_contains_all(
@@ -1506,7 +1506,7 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
         &log,
     );
 
-    let packaging = read_repo("specs/Public/Packaging.md");
+    let packaging = read_repo("specs/Packaging.md");
     assert_contains_all(
         "Packaging.md Nix contract",
         &packaging,
@@ -1521,7 +1521,7 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
         &log,
     );
 
-    let hot_upgrades = read_repo("specs/Public/Daemon-Hot-Upgrades.md");
+    let hot_upgrades = read_repo("specs/Daemon-Hot-Upgrades.md");
     assert_contains_all(
         "Daemon-Hot-Upgrades.md Nix contract",
         &hot_upgrades,

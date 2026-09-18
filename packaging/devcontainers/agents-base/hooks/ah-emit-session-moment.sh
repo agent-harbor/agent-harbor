@@ -4,7 +4,7 @@
 #
 # Per-spec time-travel hook emitter.
 #
-# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md
+# Per `specs/Nix-Devcontainer/Devcontainer-Design.md
 # §"Time-Travel Event Emission in Devcontainer"`: agent tool built-in
 # hooks (Claude Code hooks, Codex hooks) emit SessionMoment events at
 # tool boundaries. This script is the canonical helper a hook

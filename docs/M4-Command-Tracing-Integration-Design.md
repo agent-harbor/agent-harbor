@@ -637,6 +637,6 @@ async fn test_command_trace_integration_with_acp_client() {
 
 ## References
 
-- [Command-Execution-Tracing.md](../specs/Public/Command-Execution-Tracing.md)
-- [ACP.md](../specs/Public/ACP.md)
-- [Agent-Activity-TUI-Integration-Tests.status.org](../specs/Public/Agent-Activity-TUI-Integration-Tests.status.org)
+- [Command-Execution-Tracing.md](../specs/Command-Execution-Tracing.md)
+- [ACP.md](../specs/ACP.md)
+- [Agent-Activity-TUI-Integration-Tests.status.org](../specs/Agent-Activity-TUI-Integration-Tests.status.org)

@@ -13,7 +13,7 @@
 # - Declarative registration entry management
 # - Integration with Agent Harbor access point and executor identity
 #
-# See specs/Public/Executor-Enrollment.md for SPIFFE integration details.
+# See specs/Executor-Enrollment.md for SPIFFE integration details.
 # See https://spiffe.io/docs/latest/deploying/spire/ for SPIRE documentation.
 
 {

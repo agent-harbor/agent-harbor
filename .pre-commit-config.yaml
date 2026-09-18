@@ -539,7 +539,7 @@ repos:
         language: system
         files: \.(milestones|plan)\.org$
         exclude: >-
-          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/Public/(Managed-Agent-Sandbox-Executor\.plan\.org))$
+          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|milestones/(Managed-Agent-Sandbox-Executor\.plan\.org))$
         types: [file]
 
       - id: milestone-status-gate
@@ -567,10 +567,10 @@ repos:
           # cross-platform Cargo.lock as a side effect of resolving the graph.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
           cargo build --locked -p ah-cli --bin ah >/dev/null
-          exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
+          exec "$AH_BIN" lint --status-gate milestones/Durable-Execution-State-and-HA.milestones.org
           ' --
         language: system
-        files: ^specs/Public/Durable-Execution-State-and-HA\.milestones\.org$
+        files: ^milestones/Durable-Execution-State-and-HA\.milestones\.org$
         pass_filenames: false
 
       # ========================================================================

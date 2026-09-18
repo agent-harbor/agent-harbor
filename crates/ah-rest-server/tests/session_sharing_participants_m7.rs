@@ -16,7 +16,7 @@
 //! @tag session-sharing
 //! @tag rest-api
 //! @tag integration
-//! @spec specs/Public/Session-Sharing.md
+//! @spec specs/Session-Sharing.md
 
 use std::net::TcpListener;
 use std::sync::Arc;

@@ -9,7 +9,7 @@
 //! standard precedence chain — CLI flag > `AH_AUTO_ANSWER` env > repo-user >
 //! repo > user > system — and, like every precedence-participating option, is
 //! declared as `Option<Vec<AutoAnswerCategory>>` with **no clap
-//! `default_value`** (`specs/Public/Configuration.md`): the default is applied
+//! `default_value`** (`specs/Configuration.md`): the default is applied
 //! **after** the layers merge and **after** the execution engine is resolved.
 //!
 //! [`resolve_auto_answer`] is that post-merge resolution step. It takes the

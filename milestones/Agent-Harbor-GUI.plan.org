@@ -1,0 +1,325 @@
+#+TITLE: Agent Harbor GUI Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M8 PID file and dynamic port discovery
+  :last_updated: 2026-02-06
+  :current_milestone: M8
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement native desktop GUI features for Agent Harbor Electron app
+  :related_specs: [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]]
+  :END:
+
+  This status file tracks implementation of desktop GUI features specified in
+  Agent-Harbor-GUI.md including subprocess management, system tray, notifications,
+  global keyboard shortcuts, and URL scheme handling.
+
+* Milestones
+
+** M1: WebUI Auto-Restart with Exponential Backoff
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Track subprocess start time and restart count
+    - [X] If crash within 10s of start: show error, don't auto-restart
+    - [X] If crash after stable operation (>10s): auto-restart with exponential backoff
+    - [X] Maximum 3 restart attempts before showing persistent error
+
+*** Verification
+    - test_name: Early crash behavior (within stability threshold)
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies early crash (within 10s) does not trigger auto-restart
+      status: passing
+
+    - test_name: Stable operation crash behavior (after stability threshold)
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies stable crash (after 10s) triggers restart with backoff
+      status: passing
+
+    - test_name: should stop restarting after 3 attempts
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies restart stops after 3 attempts
+      status: passing
+
+*** Implementation Details
+    Added state tracking variables (lastStartTime, restartCount, currentBackoffMs) to
+    ah-webui-subprocess.ts. The handleUnexpectedExit() function implements the restart
+    logic with 10s stability threshold and exponential backoff (1s, 2s, 4s).
+
+*** Key Source Files
+    - electron-app/src/main/ah-webui-subprocess.ts - Subprocess management with restart logic
+
+** M2: WebUI Status IPC Events
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Main to Renderer: webui-status-update event with status
+    - [X] Renderer to Main: webui-restart request handler
+    - [X] Renderer to Main: webui-status-request handler
+
+*** Verification
+    - test_name: should return ready when process is running with port
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies getWebuiStatus returns correct status
+      status: passing
+
+    - test_name: should return restarting when restart is scheduled
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies restart state is reflected in status
+      status: passing
+
+*** Implementation Details
+    Added getWebuiStatus() and requestRestartAhWebui() exports. Main process subscribes
+    to status updates and forwards to all BrowserWindows. IPC handlers registered for
+    webui-status-request and webui-restart.
+
+*** Key Source Files
+    - electron-app/src/main/ah-webui-subprocess.ts - Status query and restart functions
+    - electron-app/src/main/index.ts - IPC handler registration
+    - electron-app/src/renderer/preload.ts - Renderer API exposure
+
+** M3: WebUI Configuration Options
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] webui.autoStart (boolean, default: true)
+    - [X] webui.port (number or null, default: null) — RETIRED/SUPERSEDED: the key was
+      removed. Port discovery is handled entirely by ~ah webui~, which writes the chosen
+      port to a PID file that the Electron main process reads. Evidence: =WebuiConfig= in
+      =electron-app/src/main/config.ts= has no =port= member, the module header there
+      states the supersession, and the =webui.*= settings table in
+      [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] (§Configuration) no longer lists a
+      port key.
+    - [X] webui.startupTimeout (number, default: 10000)
+    - [X] webui.restartOnCrash (boolean, default: true)
+    - [X] webui.maxRestartAttempts (number, default: 3)
+
+*** Verification
+    - test_name: Default values
+      file: electron-app/src/main/__tests__/config.test.ts
+      description: Verifies default values match spec
+      status: passing
+
+    NOTE: the former entry "should use configured port if set" is RETIRED along with the
+    ~webui.port~ deliverable above. No such test exists any more; the header of
+    =electron-app/src/main/__tests__/config.test.ts= records why verbatim — "Port
+    configuration has been removed. Port discovery is now handled entirely by `ah webui`
+    which writes the chosen port to a PID file." Port selection is therefore verified on
+    the ~ah webui~ side (PID-file discovery), not by the Electron config module.
+
+*** Implementation Details
+    Created config.ts module using electron-store with typed schema. Subprocess
+    management reads config values for timeouts and restart behavior. Port selection is
+    NOT configured here — ~ah webui~ picks the port and publishes it via the PID file.
+
+*** Key Source Files
+    - electron-app/src/main/config.ts - Configuration management
+    - electron-app/src/main/ah-webui-subprocess.ts - Config integration
+
+** M4: URL Scheme Handler
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Register protocol on app startup (app.setAsDefaultProtocolClient)
+    - [X] Handle open-url event on macOS
+    - [X] Handle second-instance arguments on Windows/Linux
+    - [X] Route URLs to appropriate WebUI pages via navigation
+
+*** Verification
+    - test_name: parseAgentHarborUrl - valid URLs
+      file: electron-app/src/main/__tests__/protocol-handler.test.ts
+      description: Verifies agent-harbor://task/id URLs are parsed correctly
+      status: passing
+
+    - test_name: invalid task IDs
+      file: electron-app/src/main/__tests__/protocol-handler.test.ts
+      description: Verifies task ID validation (6-128 chars, alphanumeric/dash/underscore)
+      status: passing
+
+    - test_name: should check protocol client registration status
+      file: electron-app/tests/shortcuts-and-protocol.spec.ts
+      description: Integration test verifying protocol registration
+      status: passing
+
+*** Implementation Details
+    Created protocol-handler.ts for URL parsing and validation. Index.ts registers
+    protocol on startup, handles open-url (macOS) and second-instance (Win/Linux)
+    events. Single instance lock ensures URLs go to running app.
+
+*** Key Source Files
+    - electron-app/src/main/protocol-handler.ts - URL parsing and validation
+    - electron-app/src/main/index.ts - Protocol registration and event handling
+
+** M5: System Tray Integration
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Show tray icon when app is running
+    - [X] Context menu with Show Window, Start/Stop WebUI, Quit
+    - [X] Update icon based on WebUI status (ready/stopped/error)
+    - [X] Click to show/focus main window
+
+*** Verification
+    - test_name: should create tray with default status (stopped)
+      file: electron-app/src/main/__tests__/tray.test.ts
+      description: Verifies tray creation and initial state
+      status: passing
+
+    - test_name: Status Updates
+      file: electron-app/src/main/__tests__/tray.test.ts
+      description: Verifies status icon updates
+      status: passing
+
+*** Implementation Details
+    Created tray.ts with programmatic icon generation (SVG-based). Icons are colored
+    circles: green (ready), gray (stopped), red (error), amber (starting/restarting).
+    Context menu updates dynamically based on WebUI status.
+
+*** Key Source Files
+    - electron-app/src/main/tray.ts - Tray management and icons
+    - electron-app/src/main/index.ts - Tray initialization and status forwarding
+
+** M6: Native OS Notifications
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Use Electron Notification API
+    - [X] Notify on WebUI crash/restart events
+    - [X] Notify on task completion via IPC from WebUI
+
+*** Verification
+    - test_name: Basic Notification Creation
+      file: electron-app/src/main/__tests__/notifications.test.ts
+      description: Verifies notification creation
+      status: passing
+
+    - test_name: WebUI Crash Notification
+      file: electron-app/src/main/__tests__/notifications.test.ts
+      description: Verifies crash notification content
+      status: passing
+
+*** Implementation Details
+    Created notifications.ts with notification functions for each event type.
+    IPC handler allows renderer to trigger task completion notifications.
+    Click handler focuses app window.
+
+*** Key Source Files
+    - electron-app/src/main/notifications.ts - Notification functions
+    - electron-app/src/renderer/preload.ts - notifyTaskCompletion API
+
+** M7: Global Keyboard Shortcuts
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Use Electron globalShortcut API
+    - [X] Register configurable shortcuts (show/hide window, restart WebUI)
+    - [X] Handle conflicts gracefully (warn if shortcut already registered)
+
+*** Verification
+    - test_name: should register all shortcuts successfully with default config
+      file: electron-app/src/main/__tests__/shortcuts.test.ts
+      description: Verifies shortcut registration
+      status: passing
+
+    - test_name: Conflict Handling
+      file: electron-app/src/main/__tests__/shortcuts.test.ts
+      description: Verifies conflict handling logs warning
+      status: passing
+
+    - test_name: should verify shortcuts are registered on app ready
+      file: electron-app/tests/shortcuts-and-protocol.spec.ts
+      description: Integration test verifying shortcuts work in running app
+      status: passing
+
+*** Implementation Details
+    Created shortcuts.ts with configurable shortcuts. Default: CmdOrCtrl+Shift+H
+    (toggle window), CmdOrCtrl+Shift+R (restart WebUI). Config stored in electron-store.
+    Graceful handling when shortcuts are already registered by other apps.
+
+*** Key Source Files
+    - electron-app/src/main/shortcuts.ts - Shortcut registration
+    - electron-app/src/main/config.ts - Shortcut configuration
+
+** M8: PID File and Dynamic Port Discovery
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] ah webui: Dynamic port discovery starting from default port (3001)
+    - [ ] ah webui: Write PID file with PID, port, host, and timestamp
+    - [ ] ah webui: Clean up PID file on graceful shutdown
+    - [ ] Electron: Check for existing ah webui via PID file before spawning
+    - [ ] Electron: Reuse existing server if PID file valid and process alive
+    - [ ] Electron: Wait for PID file when spawning new process
+    - [ ] Electron: Track whether we spawned the process (for shutdown behavior)
+
+*** Verification
+    - test_name: should find available port starting from default
+      file: crates/ah-cli/src/webui.rs
+      description: Verifies port discovery increments until free port found
+      status: pending
+
+    - test_name: should write PID file after binding
+      file: crates/ah-cli/src/webui.rs
+      description: Verifies PID file is created with correct format
+      status: pending
+
+    - test_name: should clean up PID file on shutdown
+      file: crates/ah-cli/src/webui.rs
+      description: Verifies PID file removed on SIGTERM/SIGINT
+      status: pending
+
+    - test_name: should reuse existing server if PID file valid
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies Electron reuses existing server
+      status: pending
+
+    - test_name: should spawn new server if no PID file exists
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies Electron spawns when no server running
+      status: pending
+
+    - test_name: should detect stale PID file
+      file: electron-app/src/main/__tests__/ah-webui-subprocess.test.ts
+      description: Verifies stale PID file (dead process) triggers new spawn
+      status: pending
+
+*** Implementation Details
+    PID file approach enables process sharing between multiple clients (Electron,
+    CLI, browser). The ah webui command handles port discovery and writes the PID
+    file. Electron checks PID file first before spawning.
+
+    PID file location:
+    - macOS: ~/Library/Application Support/agent-harbor/webui.pid
+    - Linux: ~/.local/share/agent-harbor/webui.pid
+    - Windows: %APPDATA%/agent-harbor/webui.pid
+
+    PID file format (JSON):
+    {"pid": 12345, "port": 3001, "host": "127.0.0.1", "started_at": "2024-01-15T10:30:00Z"}
+
+*** Key Source Files
+    - crates/ah-cli/src/webui.rs - Port discovery and PID file management
+    - electron-app/src/main/ah-webui-subprocess.ts - PID file checking and process reuse
+
+* References
+  - [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] - Full specification
+  - [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]] - URL scheme specification
+  - [[https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app][Electron Deep Links Tutorial]]

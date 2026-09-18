@@ -1,0 +1,273 @@
+#+TITLE: Harness Types Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones complete. Future work: implement ah chat and ah cloud-agent CLI commands, add more E2E scenario tests.
+  :last_updated: 2026-04-17
+  :current_milestone: M7 (completed)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build three TypeScript agent harnesses (coding, delegating, manager) with ACP hybrid client/server mode and full event pipeline integration
+  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/ACP.md][ACP.md]]
+  :END:
+
+  Agent Harbor needs three TypeScript harness types driven by cloud LLMs or any
+  ACP agent. Each harness acts as both an ACP client (connecting upstream to an
+  LLM backend) and an ACP server (exposing events downstream to TUI/WebUI).
+
+  1. *Coding Agent Harness* (already built in =packages/cloud-harness/=): LLM
+     generates JavaScript calling =h.run()=, =h.read()=, =h.write()=, =h.done()=.
+
+  2. *Delegating Agent Harness* (new): LLM spawns and coordinates sub-agents via
+     =d.spawnAgent()=, =d.waitForAgent()=, collecting reports and relaying events.
+
+  3. *Manager Agent Harness* (new, alongside existing loop-driver): LLM
+     orchestrates long-horizon tasks via the REST API surface using =m.createSession()=,
+     =m.subscribeToSession()=, =m.readStatusFile()= etc.
+
+* Milestones
+
+** M0: Event Type Foundation
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Add =SessionSubAgentEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
+    - [x] Add =SessionDelegationEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
+    - [x] Add =SessionOrchestrationEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
+    - [x] Add =SubAgent=, =Delegation=, =Orchestration= variants to =SessionEvent= enum
+    - [x] Add factory methods and =timestamp()= match arms for all three
+    - [x] Add TypeScript event interfaces to =js-libs/rest-client/src/types.ts=
+    - [x] Update =ah-acp-bridge= translation for =harbor/sub_agent_*=, =harbor/delegation_*=, =harbor/orchestration_*= custom notifications
+    - [x] Add serialization round-trip tests for all three new event types
+    - [x] Add ACP bridge translation tests
+
+*** Verification
+    - test_name: test_sub_agent_event_serialization_roundtrip
+      description: Serialize and deserialize SessionSubAgentEvent through JSON; assert all fields survive
+      status: pending
+
+    - test_name: test_delegation_event_serialization_roundtrip
+      description: Serialize and deserialize SessionDelegationEvent through JSON
+      status: pending
+
+    - test_name: test_orchestration_event_serialization_roundtrip
+      description: Serialize and deserialize SessionOrchestrationEvent through JSON
+      status: pending
+
+    - test_name: test_acp_bridge_sub_agent_notification_translation
+      description: Translate a harbor/sub_agent_spawned custom ACP notification into a typed SessionEvent::SubAgent
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M1: ACP LLM Adapter
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Create =packages/cloud-harness/src/acp-llm-adapter.ts= — wrap cloud LLM as minimal ACP server (initialize, session/new, session/prompt)
+    - [x] Create =packages/cloud-harness/src/acp-server.ts= — ACP stdout emission mode for the coding harness agent-loop
+    - [x] Support stdio transport (JSON-RPC 2.0 over stdin/stdout)
+    - [x] Emit =session/update= notifications with =AgentMessageChunk= content blocks
+
+*** Verification
+    - test_name: test_acp_llm_adapter_initialize_handshake
+      description: Send initialize request to adapter, verify it returns capabilities
+      status: pending
+
+    - test_name: test_acp_llm_adapter_session_prompt_response
+      description: Create session then send prompt; verify adapter calls LLM backend and returns response as session/update notifications
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M2: Delegating Harness — Types & Core
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] Create =packages/delegating-harness/= package with tsconfig, package.json
+    - [x] Define =DelegatingHarness= interface with =spawnAgent=, =waitForAgent=, =waitForAll=, =waitForAny=, =getAgentStatus=, =cancelAgent=
+    - [x] Define =SubAgentConfig=, =SubAgentHandle=, =SubAgentResult=, =SubAgentProgress=, =ReportFunctionDef= types
+    - [x] Implement =DelegatingHarnessImpl= using REST API for session creation and SSE for event subscription
+    - [x] Implement report function injection into sub-agent system prompts
+    - [x] Build system prompt for the =d.*= API
+
+*** Verification
+    - test_name: test_delegating_harness_spawn_agent
+      description: Spawn a sub-agent via mock REST server, verify session creation request and SSE subscription
+      status: pending
+
+    - test_name: test_delegating_harness_wait_for_agent
+      description: Wait for a mock sub-agent to complete, verify result collection
+      status: pending
+
+    - test_name: test_delegating_harness_report_function_injection
+      description: Define a report function and verify it appears in the sub-agent system prompt
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Delegating Harness — Agent Loop & Events
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] Implement delegating agent loop (LLM generates code calling =d.*= API)
+    - [x] Implement sub-agent event propagation (SSE -> parent -> ACP stdout)
+    - [x] Emit =harbor/sub_agent_spawned=, =harbor/sub_agent_progress=, =harbor/sub_agent_completed= notifications
+    - [x] Emit =harbor/delegation_started=, =harbor/delegation_step=, =harbor/delegation_completed= notifications
+    - [x] Handle error cases: sub-agent failure, timeout, cancellation
+
+*** Verification
+    - test_name: test_delegation_loop_spawns_and_waits
+      description: Full delegation round-trip with mock LLM that generates d.spawnAgent code and mock sub-agent
+      status: pending
+
+    - test_name: test_sub_agent_event_propagation
+      description: Verify sub-agent SSE events are relayed as harbor/sub_agent_progress ACP notifications on parent stdout
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M4: Manager Harness — Types & Core
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] Create =packages/manager-harness/= package with tsconfig, package.json
+    - [x] Define =ManagerHarness= interface wrapping REST client + SSE client + milestones-file
+    - [x] Implement session lifecycle methods (createTask, createSession, subscribeToSession, sendPrompt, listSessions, getSession, cancelSession)
+    - [x] Implement workspace operations (createSnapshot, createBranch)
+    - [x] Implement status file operations using =@agent-harbor/milestones-file=
+    - [x] Implement semantic search and memory file access
+    - [x] Build system prompt with strategy documentation + REST API spec
+
+*** Verification
+    - test_name: test_manager_harness_create_session
+      description: Create a session via mock REST server, verify request format
+      status: pending
+
+    - test_name: test_manager_harness_subscribe_to_session
+      description: Subscribe to session events via mock SSE, verify event delivery
+      status: pending
+
+    - test_name: test_manager_harness_status_file_operations
+      description: Read and write status files, verify round-trip
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: Manager Harness — Agent Loop & Orchestration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [x] Implement manager agent loop (LLM generates code calling =m.*= API)
+    - [x] Emit =harbor/orchestration_*= notifications (milestone_updated, session_orchestrated, review_requested)
+    - [x] Integrate strategy documentation from =manager_agent.rs= into system prompt
+    - [x] Integrate repository context scanning (reuse from loop-driver =StartupAgent=)
+
+*** Verification
+    - test_name: test_manager_loop_creates_and_monitors_session
+      description: Full orchestration round-trip with mock LLM and mock REST server
+      status: pending
+
+    - test_name: test_orchestration_event_emission
+      description: Verify harbor/orchestration_* notifications are emitted to ACP stdout
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M6: WebUI Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3 M5
+   :END:
+
+*** Deliverables
+    - [x] Wire new event types through WebUI SSE manager
+    - [x] Render sub-agent tree in SubSessionMenu component
+    - [x] Add delegation activity cards (sub-agent spawned, progress, completed)
+    - [x] Add orchestration activity cards (milestone updated, session orchestrated)
+
+*** Verification
+    - test_name: test_webui_sub_agent_event_rendering
+      description: Verify SubAgentEvent data renders in the session activity feed
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M7: E2E Integration Tests
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M6
+   :END:
+
+*** Deliverables
+    - [x] Full pipeline test: coding harness -> ACP -> REST -> SSE -> event verification
+    - [x] Full pipeline test: delegating harness with mock sub-agents
+    - [x] Full pipeline test: manager harness with mock REST server
+    - [x] Scenario-based tests following patterns from =tests/e2e-tests/acp-client-runs-scenario/=
+
+*** Verification
+    - test_name: e2e_coding_harness_full_pipeline
+      description: End-to-end test of coding harness through ACP to SSE events
+      status: pending
+
+    - test_name: e2e_delegating_harness_sub_agent_lifecycle
+      description: End-to-end delegation with sub-agent lifecycle events
+      status: pending
+
+    - test_name: e2e_manager_harness_orchestration
+      description: End-to-end manager orchestration with session creation and monitoring
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks

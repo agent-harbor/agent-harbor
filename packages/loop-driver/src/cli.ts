@@ -13,7 +13,7 @@
  *   npx loop-driver recover <dump-dir>  - Recover and resume from crash
  *   npx loop-driver --help
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org
+ * @see specs/Long-Horizon-Loop-Driver.status.org
  */
 
 import { Command } from 'commander';

@@ -4,7 +4,7 @@
 //! Cloud-VM base-image credential leak guard.
 //!
 //! This crate is the Packer-time / OCI-layer-time guard described by BI4 of
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org`. A scan walks a mounted
+//! `milestones/Cloud-VM-Bootstrap-Wire.plan.org`. A scan walks a mounted
 //! image (or an extracted OCI layer) and returns every credential artefact
 //! that should never survive into a public base image.
 //!

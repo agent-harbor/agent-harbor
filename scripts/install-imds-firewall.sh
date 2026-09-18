@@ -4,7 +4,7 @@
 #
 # install-imds-firewall.sh — Linux base-image firewall installer for
 # Agent Harbor cloud VMs.  Implements the IPv4 + IPv6 IMDS-leak guard
-# specified in `specs/Public/Cloud-VM-Bootstrap-Wire.md §6` and the
+# specified in `specs/Cloud-VM-Bootstrap-Wire.md §6` and the
 # `BI3` milestone of `Cloud-VM-Bootstrap-Wire.plan.org`.
 #
 # WHAT IT DOES

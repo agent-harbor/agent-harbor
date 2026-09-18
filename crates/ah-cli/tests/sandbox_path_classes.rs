@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Cross-platform sandbox path-class invariants — the executable contract
-//! for the six classes from `specs/Public/Sandboxing/Local-Sandboxing-on-
+//! for the six classes from `specs/Sandboxing/Local-Sandboxing-on-
 //! Windows.md` §5.2 (the semantics generalise unchanged to Linux and
 //! macOS).
 //!

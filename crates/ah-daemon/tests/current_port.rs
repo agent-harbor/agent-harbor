@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tests for `ah_daemon::current_port()` — the M2 deliverable from
-//! `specs/Public/Dev-VM-Sessions.md` §_M2 — `ah_daemon::current_port()`
+//! `specs/Dev-VM-Sessions.md` §_M2 — `ah_daemon::current_port()`
 //! primitive_.
 //!
 //! Each test isolates daemon state under a fresh tempdir and uses the

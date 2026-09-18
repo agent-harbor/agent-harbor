@@ -3,7 +3,7 @@
 
 // reason: this is a CLI binary entrypoint; println!/eprintln! to the
 // operator's terminal is the intended output channel, not structured
-// logging. See specs/Public/Logging-Guidelines.md.
+// logging. See specs/Logging-Guidelines.md.
 #![allow(clippy::disallowed_methods)]
 
 //! `ah-harness-vm-test` — entry point invoked by the M36 Justfile

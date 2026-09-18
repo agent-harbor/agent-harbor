@@ -11,7 +11,7 @@
 //! [`ah_analytics::build_view`], so this ViewModel and its WebUI twin
 //! (`webui/shared/src/viewmodel/analytics-view-vm.ts`) compute the same
 //! series/heatmap buckets. Reachable from the dashboard header (per
-//! `specs/Public/TUI-PRD.md`) and as the destination of the SA-M3
+//! `specs/TUI-PRD.md`) and as the destination of the SA-M3
 //! `SessionViewerNavIntent::OpenAnalyticsForSession` deep-link.
 
 use ah_analytics::{AnalyticsStore, AnalyticsView, Scope, SnapshotFootprintInput, build_view};

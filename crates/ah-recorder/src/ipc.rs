@@ -3,7 +3,7 @@
 
 // IPC server for receiving snapshot notifications from external commands
 //
-// See: specs/Public/ah-agent-record.md section 7 for protocol specification
+// See: specs/ah-agent-record.md section 7 for protocol specification
 //
 // The recorder provides a Unix domain socket (or TCP on Windows) for receiving
 // snapshot notifications from `ah agent fs snapshot` and other external commands.

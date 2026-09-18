@@ -6,7 +6,7 @@
  * `.ah/program-authoring/task-loop.mjs`.
  *
  * The mode's shape is "the Manager authors a deterministic loop program, and
- * that program then runs" (`specs/Public/Adaptive-Execution-Loops.milestones.org`
+ * that program then runs" (`milestones/Adaptive-Execution-Loops.milestones.org`
  * line 21), and the artifact is deliberately persisted so a human can read it and
  * so an operator's edits to it survive a re-run. Both of those make the run step
  * read a file rather than a value it just produced — and that file is an ordinary

@@ -203,7 +203,7 @@ fn log_detail(name: &str, detail: &str) -> String {
 // nothing is ever linted on its behalf and nothing complains. That is not a
 // hypothetical — the `AgentFS` -> `AgentHarborFS` rename moved 278 files, and
 // re-adding the (now nonexistent)
-// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` to the list
+// `specs/AgentFS/Windows-Interpose-Parity.milestones.org` to the list
 // leaves all of them green.
 //
 // Catching it needs the list read as a *list* rather than as a predicate, so
@@ -390,7 +390,7 @@ fn peel_outer_group(s: &str) -> String {
 /// quantifier or a character class — and must be treated as an opaque pattern.
 fn expand_literal_branch(branch: &str) -> Option<Vec<String>> {
     // Every path prefix built so far. A group multiplies this set by its arms,
-    // which is what turns `specs/Public/(A|B)` into two entries.
+    // which is what turns `specs/(A|B)` into two entries.
     let mut prefixes = vec![String::new()];
     let chars: Vec<char> = branch.chars().collect();
     let mut i = 0usize;
@@ -568,7 +568,7 @@ fn every_milestone_file_the_hook_checks_passes_plain_ah_lint() {
 /// as this split. Two ways to get it wrong, and both are silent against the
 /// live list:
 ///
-///   * Split too little — miss the nested `specs/Public/(A|B)` shape and a dead
+///   * Split too little — miss the nested `specs/(A|B)` shape and a dead
 ///     `B` hides behind a live `A`, which is the bug the whole test exists for.
 ///   * Split too much — expand the `(milestones|plan)` filename suffix and the
 ///     `.plan.org` half is reported dead, because this repository happens to
@@ -588,14 +588,14 @@ fn exclude_decomposition_splits_entries_but_not_filenames() {
     let pattern = |src: &str| Alternative::Pattern(src.to_owned());
 
     // The live shape: one category branch (kept whole, `(milestones|plan)` is
-    // one filename) and one debt branch behind a shared `specs/Public/` prefix.
+    // one filename) and one debt branch behind a shared `specs/` prefix.
     assert_eq!(
         alternatives(
-            r"^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/Public/(Managed-Agent-Sandbox-Executor\.plan\.org))$"
+            r"^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/(Managed-Agent-Sandbox-Executor\.plan\.org))$"
         ),
         vec![
             pattern(r"tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org"),
-            literal("specs/Public/Managed-Agent-Sandbox-Executor.plan.org"),
+            literal("milestones/Managed-Agent-Sandbox-Executor.plan.org"),
         ],
     );
 
@@ -681,7 +681,7 @@ fn exclude_decomposition_splits_entries_but_not_filenames() {
 /// naming a file that no longer exists is matched by neither, so it sits there
 /// unexamined — the `AgentFS` -> `AgentHarborFS` rename of 278 files is exactly
 /// how that happens, and re-adding
-/// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` leaves all
+/// `specs/AgentFS/Windows-Interpose-Parity.milestones.org` leaves all
 /// three of the other assertions green.
 ///
 /// A dead entry gates nothing today, which is precisely why it survives review

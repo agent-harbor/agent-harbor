@@ -12,7 +12,7 @@
 //! - **Arguments/values**: `theme.text`
 //! - **$ prefix**: Should be present on command lines (styled with `theme.muted`)
 //!
-//! See M6 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M6 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Reference Implementation
 //!

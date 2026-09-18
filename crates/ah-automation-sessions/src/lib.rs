@@ -3,7 +3,7 @@
 
 //! Session lifecycle primitives shared by `ah browser` and `ah desktop`.
 //!
-//! See `specs/Public/Automation-Session-Lifecycle.md` for the full contract.
+//! See `specs/Automation-Session-Lifecycle.md` for the full contract.
 
 use std::fs;
 use std::io::Write;
@@ -80,7 +80,7 @@ impl EntityKind {
 }
 
 /// On-disk registration record. Mirrors the JSON schema in
-/// `specs/Public/Automation-Session-Lifecycle.md#on-disk-discovery`.
+/// `specs/Automation-Session-Lifecycle.md#on-disk-discovery`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub id: String,

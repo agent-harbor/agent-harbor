@@ -82,7 +82,7 @@
 //! @tag manager
 //! @tag manager-decision
 //! @tag agent-question
-//! @spec specs/Public/Agent-Question-Automation.milestones.org
+//! @spec milestones/Agent-Question-Automation.milestones.org
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -10,7 +10,7 @@
 //! BI3 verification tests for the IMDS-leak guards installed by
 //! `ah server bootstrap-from-carrier` and the BI3 firewall scripts.
 //!
-//! See `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org §BI3` and
+//! See `milestones/Cloud-VM-Bootstrap-Wire.plan.org §BI3` and
 //! `Cloud-VM-Bootstrap-Wire.md §6`.
 //!
 //! Tests:

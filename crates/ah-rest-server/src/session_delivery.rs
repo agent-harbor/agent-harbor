@@ -2467,7 +2467,7 @@ pub async fn resume_session_continuation(
 ///
 /// This is what makes a Manager-driven `SessionResumed{deliverer=Manager}`
 /// observable in the recorded session-event stream — the signal the
-/// Prevented-Halts metric (`specs/Public/Prevented-Halts-Metric.md`) reads.
+/// Prevented-Halts metric (`specs/Prevented-Halts-Metric.md`) reads.
 #[derive(Clone, Default)]
 pub struct RecordingLifecycleSink {
     actions: Arc<Mutex<Vec<RecordedLifecycleAction>>>,

@@ -90,7 +90,7 @@ fn verify_macos_model_b_decision_recorded() {
     let root = repo_root();
     log.record(format!("repo root: {}", root.display()));
 
-    let overview = read_doc(&root, "specs/Public/Editor-Support/Editor-Support.md");
+    let overview = read_doc(&root, "specs/Editor-Support/Editor-Support.md");
     let macos_row = overview
         .lines()
         .find(|line| line.starts_with("| macOS"))
@@ -100,7 +100,7 @@ fn verify_macos_model_b_decision_recorded() {
         "Editor-Support.md macOS row must say Model B is not supported and Model A only: {macos_row}"
     );
     assert_contains_all(
-        "specs/Public/Editor-Support/Editor-Support.md",
+        "specs/Editor-Support/Editor-Support.md",
         &overview,
         &[
             "Live retarget of a _user-launched_ editor requires a per-process FS-view mechanism that macOS does not expose",
@@ -112,15 +112,15 @@ fn verify_macos_model_b_decision_recorded() {
 
     let editor_prds = [
         (
-            "specs/Public/Editor-Support/VS-Code-Extension-PRD.md",
+            "specs/Editor-Support/VS-Code-Extension-PRD.md",
             "macOS task-focus command does not call daemon live retarget",
         ),
         (
-            "specs/Public/Editor-Support/Emacs-Extension-PRD.md",
+            "specs/Editor-Support/Emacs-Extension-PRD.md",
             "The sandboxed-Emacs power-user mode is therefore Linux/Windows-only",
         ),
         (
-            "specs/Public/Editor-Support/Vim-Extension-PRD.md",
+            "specs/Editor-Support/Vim-Extension-PRD.md",
             "The sandboxed-Neovim power-user mode is therefore Linux/Windows-only",
         ),
     ];
@@ -143,10 +143,10 @@ fn verify_macos_model_b_decision_recorded() {
 
     let cross_machine = read_doc(
         &root,
-        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
+        "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
     );
     assert_contains_all(
-        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
+        "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
         &cross_machine,
         &[
             "does not add a macOS FSKit current-branch volume teardown or live-retarget path",
@@ -166,23 +166,23 @@ fn verify_macos_model_b_decision_recorded() {
         );
     }
     assert_no_live_macos_retarget_claims(
-        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
+        "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
         &cross_machine,
     );
 
     for relative in [
-        "specs/Public/Editor-Support/Editor-Support.md",
-        "specs/Public/Editor-Support/VS-Code-Extension-PRD.md",
-        "specs/Public/Editor-Support/Emacs-Extension-PRD.md",
-        "specs/Public/Editor-Support/Vim-Extension-PRD.md",
-        "specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
+        "specs/Editor-Support/Editor-Support.md",
+        "specs/Editor-Support/VS-Code-Extension-PRD.md",
+        "specs/Editor-Support/Emacs-Extension-PRD.md",
+        "specs/Editor-Support/Vim-Extension-PRD.md",
+        "specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md",
     ] {
         let text = read_doc(&root, relative);
         assert_no_live_macos_retarget_claims(relative, &text);
     }
 
     assert!(
-        !root.join("specs/Public/AgentHarborFS/Retarget-Behavior-macOS.md").exists(),
+        !root.join("specs/AgentHarborFS/Retarget-Behavior-macOS.md").exists(),
         "M36 is a decision record; Retarget-Behavior-macOS.md must not be built"
     );
     log.record("macOS Model B decision record verified");

@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 Zero-`DT_NEEDED`, `no_std`, no-libc build variant of the command-trace shim's
 runtime **foundation**. This is milestone **SBI-M1** of
-[`specs/Public/Static-Binary-Command-Interception.md`](../../specs/Public/Static-Binary-Command-Interception.md).
+[`specs/Static-Binary-Command-Interception.md`](../../specs/Static-Binary-Command-Interception.md).
 
 `LD_PRELOAD` cannot load `crates/ah-command-trace-shim` into static-pie / Go
 binaries (no `PT_INTERP`, so `ld.so` never runs). The plan (SBI-M2+) is a

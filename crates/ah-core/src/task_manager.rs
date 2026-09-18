@@ -1612,7 +1612,7 @@ pub enum SessionEvent {
     /// surface it as an inline, answerable "AGENT QUESTION" activity card drawn
     /// with the blocked accent. Released **only** by delivering an answer
     /// through `Session::deliver` (the same answer path the follow-up prompt
-    /// channel backs). See `specs/Public/Agent-Question-Automation.md`
+    /// channel backs). See `specs/Agent-Question-Automation.md`
     /// §"Human Fallback: Inline Card + Inbox-on-Stop".
     AgentQuestion {
         /// The originating request id that opened the wait (correlates with the

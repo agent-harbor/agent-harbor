@@ -4,7 +4,7 @@
 //! Semantic Index: hybrid BM25 + vector search over project documentation.
 //!
 //! This crate provides the [`SemanticIndex`] trait and a default SQLite+FTS5
-//! backend. See `specs/Public/Semantic-Index.md` for the full specification.
+//! backend. See `specs/Semantic-Index.md` for the full specification.
 
 pub mod docset_ingester;
 pub mod embedding;

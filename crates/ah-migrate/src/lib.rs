@@ -49,7 +49,7 @@ pub const LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-legacy-c
 /// and the inputs it could otherwise quote — the migration database URL and its
 /// password — are credentials, so the RETURNED error stays redacted. The log is
 /// the recoverable channel, per
-/// [specs/Public/Logging-Guidelines.md](../../specs/Public/Logging-Guidelines.md)
+/// [specs/Logging-Guidelines.md](../../specs/Logging-Guidelines.md)
 /// ("Never log sensitive information: API keys, passwords, tokens").
 ///
 /// What is safe to log here: every pool this crate builds calls

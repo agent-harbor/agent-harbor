@@ -10,7 +10,7 @@
 # See:
 #   - packaging/devcontainers/ubuntu-base/Dockerfile (canonical body).
 #   - packaging/devcontainers/ubuntu-base/README.md (build instructions).
-#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"
+#   - specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"
 #     (SC28 two-flavour split).
 
 [recipe]

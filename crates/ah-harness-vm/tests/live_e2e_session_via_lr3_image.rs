@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! LR4 live end-to-end verification test
-//! (`specs/Public/Legacy-Retirement-Integration.plan.org §LR4.Verification`).
+//! (`milestones/Legacy-Retirement-Integration.plan.org §LR4.Verification`).
 //!
 //! This test gates the LR track by running the full
 //! `ah agent start --sandbox vm` flow against a freshly built LR3 Tart

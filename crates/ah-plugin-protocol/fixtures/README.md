@@ -28,7 +28,7 @@ fixtures/
 The shared JSON Schema these packets validate against lives one level up at
 `../schemas/plugin-protocol.schema.json`.
 
-## Tiering (per `specs/Public/Plugin-Framework.md` §Fixtures)
+## Tiering (per `specs/Plugin-Framework.md` §Fixtures)
 
 - **Text goldens live in git.** JSON packets, HTML fragments, DOM snapshots, and
   TUI cell-grid snapshots are text — diffable and reviewable. They are the T0/T1/T2

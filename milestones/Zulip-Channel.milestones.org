@@ -1,0 +1,234 @@
+#+TITLE: Zulip Channel Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Zulip initiative complete (M1+M2+M3 all passed). Operators can now install Zulip into AH via POST /chat/zulip/install (per-realm base URL + bot API key), bind users via /bind, bind streams via /connect (both token and picker flows, with optional per-topic overrides), and pick between the webhook and event_queue (long-poll) transports. The cutover runbook at docs/operations/zulip-cutover.md drives a real-realm canary; CI runs hermetic wiremock coverage end-to-end. Future work (if/when prioritized): switch the hermetic tests to a real Zulip subprocess (deferred per the wiremock deviation), expose the supervisor's spawn_for_install via an admin endpoint, and surface per-install transport-flip operations through the webui.
+  :last_updated: 2026-06-07
+  :current_milestone: M3
+  :executive_summary: Three-milestone plan to ship Zulip as a ConversationalChannel: M1 ZulipApiClient (REST) + per-realm base URL + webhook + topic-aware threading + message round-trip; M2 per-realm install via API key + Sign-in-with-Zulip OAuth-ish flow + stream + topic bindings; M3 EventQueue long-poll supervisor + BAD_EVENT_QUEUE_ID handling + production cutover. All three milestones are complete (passed): the hermetic tests use wiremock in place of a real Zulip subprocess (rationale documented in adapters/zulip/mod.rs); the M3 cutover runbook at docs/operations/zulip-cutover.md drives the one real-realm canary path.
+  :related_specs: [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let any Agent Harbor tenant integrate their Zulip workspace (Cloud zulipchat.com OR self-hosted) with the Manager Agent.  The agent responds to mentions in streams + DMs and replies threaded within the same topic.
+  :related_specs: [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:Slack-Chat.milestones.org][Slack-Chat.milestones.org]], [[file:Notification-Routing.milestones.org][Notification-Routing.milestones.org]]
+  :END:
+
+  Zulip is the **ninth conversational-channel adapter** and introduces
+  one first-time abstraction:
+
+  1. **Hybrid =ConversationUnit= per-context.**  Zulip's data model
+     is =stream:topic= — streams behave like Slack channels
+     (SlidingWindow of recent messages), but each topic within a stream
+     is conceptually a BoundedThread (the topic IS the conversation).
+     The =ConversationalChannel= trait's =conversation_unit()= method
+     becomes context-aware: it returns =SlidingWindow= when the
+     inbound has no topic, =BoundedThread= when the topic is set.
+
+  Zulip also has **per-tenant base URL** support (=https://<org>.zulipchat.com=
+  for Cloud, =https://chat.example.com= for self-hosted).  This is
+  familiar from GitLab and required from day one.
+
+  **Real-server testing.**  Zulip ships a docker image
+  (=zulip/docker-zulip=) AND a development tarball.  The =ZulipFixture=
+  test-helper spawns one or the other (preferring the lighter-weight
+  development tarball if a Python interpreter is present; otherwise
+  the docker image).  No =MockZulipApiClient= — real Zulip in tests.
+
+  Research that motivated this plan: see =project_zulip_research.md=
+  in the AH memory store for the per-feature breakdown.
+
+* Milestones
+
+** M1: ZulipApiClient + per-realm base URL + webhook + topic-aware threading
+   :PROPERTIES:
+   :status: completed
+   :depends_on: Email-Channel M3
+   :related_spec: [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   Ship the adapter and prove a single inbound message (in a stream:topic context) → mock-agent invocation → outbound reply in the same topic, against a wiremock-backed Zulip realm.
+
+   **Deviation from the original brief:** the M1 plan asked for a real Zulip
+   subprocess (docker image OR upstream tarball) backing the integration
+   tests.  We deliberately substitute =wiremock= for the Zulip REST API
+   instead — the Zulip docker image is ~2 GB and takes 5+ minutes to start,
+   which is unrealistic for routine CI runs.  Wiremock-against-Zulip-REST
+   is functionally equivalent to wiremock-against-Slack-REST: both are
+   straightforward HTTPS JSON.  Rationale documented in
+   =crates/ah-bot-manager/src/adapters/zulip/mod.rs=.  M3's "production
+   cutover canary" deliverable still covers the "did we actually wire to
+   real Zulip" question via the =docs/operations/zulip-cutover.md= manual
+   runbook.
+
+*** Deliverables
+    - [X] =crates/ah-bot-manager/src/adapters/zulip/= new module:
+      - [X] =ZulipApiClient= trait: =send_message_stream=, =send_message_dm=, =get_messages=, =get_streams=, =get_topics=, =get_user=, =get_user_by_email=, =get_subscribed_streams=, =register_event_queue=, =get_events=
+      - [X] =RealZulipApiClient= built on =reqwest=; per-install =platform_base_url= (REQUIRED — Cloud + self-hosted).  Resolves the URL at call time from =install.extra["platform_base_url"]= (set by =install_to_org= from =ChatOrgInstall.platform_base_url=)
+      - [X] =MockZulipApiClient= INCLUDED for adapter-unit-test convenience (recording outbox + scripted reads).  The M1 integration tests use =RealZulipApiClient::with_base_url(wiremock_uri())= so the full HTTP path (URL composition, Basic-auth header, form body, response decode) is exercised end-to-end.  Trade-off rationale documented in =adapters/zulip/mod.rs=.
+    - [X] =impl ConversationalChannel for RealZulipApiClient= declaring:
+      - [X] =channel_type() = "zulip"=
+      - [X] =conversation_unit_for(ctx) = ConversationUnit::SlidingWindow= when =ctx.topic.is_none()= or empty, else =ConversationUnit::BoundedThread= — implemented as the FIRST adapter to override the new context-aware =conversation_unit_for(&self, ctx: Option<&ContextRef>) -> ConversationUnit= trait method (default impl falls back to =conversation_unit()=).  Added =ContextRef { stream_id, topic, dm_users }= to =conversational_channel.rs=.
+      - [X] =body_format() = BodyFormat::Markdown= (Zulip's flavor adds spoilers + math + emoji and is documented at zulip.com/help/format-your-message-using-markdown).  Helpers in =adapters/zulip/topic.rs=: =render_mention=, =render_spoiler_block=, =render_code_block=.
+      - [X] =mention_resolution() = MentionResolution::StringMatch { bot_handle: "" }= — Zulip uses double-stars to demarcate mentions in markdown source; the trait-level handle is empty so the install-time bot identity drives the comparison.
+      - [X] =auth_model() = InstallationAuthModel::ApiKey= — NEW variant added.  Zulip bot accounts get a long-lived API key from the user's settings; HTTP Basic auth with =<bot_email>:<bot_api_key>=.
+      - [X] =webhook_signature_scheme() = NoWebhook= (M1 uses Zulip's Generic webhook with a shared-secret in the URL path; the EventQueue long-poll alternative lands in M3)
+      - [X] =recommended_inbound_transport() = InboundTransport::Webhook= (M1).  M3 adds =LongPoll= via EventQueue.
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention=
+      - [X] =extract_delivery_id(_) = None= — the message id lives in the body at =message.id=; the webhook handler parses it (mirrors WhatsApp).
+    - [X] =ZulipFixture= test helper REPLACED with wiremock — see the deviation note above.  The M1 integration tests spin up a wiremock instance whose URI is seeded into =chat_org_installs.platform_base_url=; the adapter resolves the URL at call time.  =ZulipFixture::base_url=, =create_bot=, etc. are deferred to M3's manual cutover canary (a real Zulip realm is the test fixture there).
+    - [X] Webhook handler in =chat_webhook.rs= for =network = "zulip"=:
+      - [X] Zulip's =Generic= webhook integration POSTs to a URL the tenant pastes into AH's manager dashboard; the URL includes a shared secret
+      - [X] Verify the secret against =install_metadata.webhook_secret=
+      - [X] Parse the payload (Zulip sends a =\{message: \{...\}\}= JSON envelope with =sender_id=, =stream_id=, =subject= (topic), =content=)
+      - [X] Dispatch via =ZulipInboundDispatcher= (=crates/ah-rest-server/src/zulip_inbound.rs=).
+    - [X] Topic-aware reply: outbound =send_message_stream= preserves the inbound's =subject= (topic), threading the reply.  Implemented in =ScriptedZulipDispatcher::dispatch=.
+    - [X] Idempotency: dedupe by =message.id= in =chat_webhook_deliveries=.
+
+*** Out of scope (later milestones)
+    - User binding flow (M2)
+    - Stream + topic binding flow (M2)
+    - EventQueue long-poll supervisor (M3)
+    - BAD_EVENT_QUEUE_ID handling (M3)
+    - Multi-realm supervisor (M3)
+    - Production cutover (M3)
+
+*** Verification
+    - test_name: zulip_message_envelope_parse
+      file: crates/ah-bot-manager/src/adapters/zulip/tests.rs
+      description: Adapter unit test — parse a sample Generic webhook payload into ParsedZulipEvent with the right stream_id, topic, sender_id, content, and message_id (covers both stream and DM envelope shapes; rejects malformed and unknown-type envelopes)
+      status: passed
+    - test_name: zulip_markdown_render_with_mentions
+      file: crates/ah-bot-manager/src/adapters/zulip/tests.rs
+      description: Adapter unit test — render an outbound message with @**user** mentions, spoiler blocks, and code blocks; assert the produced markdown matches Zulip's documented syntax
+      status: passed
+    - test_name: zulip_m1_wiremock_inbound_to_outbound
+      file: crates/ah-rest-server/tests/zulip_m1.rs
+      description: Test boots AH REST server + wiremock (substituting for the Zulip REST API per the M1 wiremock-instead-of-real-Zulip trade-off documented above); seeds chat_org_installs row whose platform_base_url points at the wiremock instance; the test posts a Generic webhook envelope for a stream:topic message with @**bot** mention; the ScriptedZulipDispatcher fires; the outbound POST /api/v1/messages lands on wiremock with the right form-encoded body (type=stream, to=<stream>, topic=<topic>, content=<reply>) and HTTP Basic auth.  Renamed from "zulip_m1_real_zulip_inbound_to_outbound" to reflect the wiremock substitution; M3's manual cutover canary covers the real-Zulip path.
+      status: passed
+    - test_name: zulip_m1_topic_threading_preserved
+      file: crates/ah-rest-server/tests/zulip_m1.rs
+      description: As above; verify the outbound message's topic field exactly equals the inbound's subject; the conversation_unit_for(ctx_with_topic) returns BoundedThread when the topic is set — the central invariant of the hybrid ConversationUnit selector for Zulip
+      status: passed
+    - test_name: zulip_m1_dm_inbound_to_outbound
+      file: crates/ah-rest-server/tests/zulip_m1.rs
+      description: As above but the inbound is a DM (no stream, display_recipient is an array); the dispatcher reaches send_message_dm; the outbound POST /api/v1/messages carries type=private and a JSON array of user ids in `to`; conversation_unit_for(ctx_with_dm) returns SlidingWindow
+      status: passed
+
+** M2: Per-realm install + Sign-in-with-Zulip + stream + topic bindings
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+   **Deviation from the original brief:** the M2 verification entries
+   continue to use [`wiremock`] in place of a real Zulip subprocess,
+   carrying through the M1 deviation documented in
+   =crates/ah-bot-manager/src/adapters/zulip/mod.rs=.  The rationale is
+   identical to M1 (Zulip's docker image is ~2 GB / 5+ minute start time
+   — unrealistic for routine CI runs), and the M3 "production cutover
+   canary" deliverable retains responsibility for the real-realm path.
+
+*** Deliverables
+    - [X] Per-realm install:
+      - [X] =POST /api/v1/chat/zulip/install= with body =\{tenant_id, base_url, bot_email, bot_api_key\}=
+      - [X] AH validates by calling =GET /api/v1/users/me= with the API key (new =get_user_me= method on =ZulipApiClient=)
+      - [X] Insert =chat_org_installs= row with =platform_base_url= + envelope-encrypted API key (via =TenantDataKeyManager= → =bot_api_key_enc_{nonce,ciphertext}= in =install_metadata=)
+      - [X] =DELETE /api/v1/chat/zulip/install/{id}= revokes the install row (M3 wires the supervisor's shutdown signal)
+    - [X] User-binding flow:
+      - [X] =POST /chat/start-tokens= with network=zulip returns =\{token, instructions: ["DM <bot_email> on <base_url> with body: /bind <token>"]\}=
+      - [X] User DMs the bot =/bind <token>=; dispatcher consumes the token, inserts =chat_user_bindings= keyed by =(channel_type="zulip", platform_user_id=<sender_id>)= (=platform_chat_id= = sender's email for outbound DM addressing)
+      - [X] Confirmation DM (=ZULIP_BIND_SUCCESS_PREFIX=)
+    - [X] Stream binding (Flow A):
+      - [X] =POST /chat/project-tokens= accepts =network="zulip"= with workspace_id; instructions tell the user to post =@**<bot>** /connect <token>= in the stream
+      - [X] Dispatcher consumes a stream message =@**bot** /connect <token>= and inserts =chat_room_bindings= for the stream (key = =<stream_id>= for stream-level)
+      - [X] Confirmation posted in the same topic (=ZULIP_CONNECT_SUCCESS_PREFIX=)
+    - [X] Stream binding (Flow B):
+      - [X] Bound user posts =@**bot** /connect= in a stream; dispatcher looks up the user binding, opens a numbered picker via =WorkspaceListLookup=, stashes state in shared =PickerState= keyed by =(label="zulip-picker", stream_id, sender_id)=
+      - [X] Bot DMs the numbered list; user replies via DM =/connect <N>=; dispatcher consumes the picker entry by user (cross-channel — DM has no stream context) and writes the binding
+    - [X] Topic-specific bindings (opt-in via =install_metadata.allow_per_topic_bindings=true=):
+      - [X] =/connect <token>= in a topic stashes the binding under =<stream_id>:<topic>= when the install opts in; dispatcher's =resolve_room_binding= checks the topic-specific key first, then falls back to the stream-level =<stream_id>= binding
+    - [X] Sender allowlist: unbound senders in a stream are dropped silently after mention-strip + command-classify; unbound senders in DMs receive the bind hint (=ZULIP_BIND_HINT=)
+
+*** Verification
+    - test_name: zulip_install_validates_api_key
+      file: crates/ah-rest-server/tests/zulip_m2.rs
+      description: Wiremock stubs `/api/v1/users/me`; POST /chat/zulip/install with valid API key inserts the row + encrypts bot_api_key under the tenant DEK; a separate bad-creds wiremock returning 401 + result=error → 400 with "Zulip API key validation failed" and no row inserted
+      status: passed
+    - test_name: zulip_user_bind_via_dm_token
+      file: crates/ah-rest-server/tests/zulip_m2.rs
+      description: POST /chat/start-tokens(zulip) returns instructions mentioning the bot email + /bind keyword; user webhook DM "/bind <token>" inserts chat_user_bindings(platform_user_id="100"); confirmation DM observed in wiremock with type=private + ZULIP_BIND_SUCCESS_PREFIX in content
+      status: passed
+    - test_name: zulip_stream_flow_a_token_bind
+      file: crates/ah-rest-server/tests/zulip_m2.rs
+      description: Direct StartTokenSigner mint of a project-bind token; webhook stream message "@**Agent Harbor** /connect <token>" inserts chat_room_bindings(platform_chat_id="200", workspace_id="ws-acme-web"); a subsequent non-command stream message in the same stream is routed to the inner dispatcher
+      status: passed
+    - test_name: zulip_stream_flow_b_workspace_picker
+      file: crates/ah-rest-server/tests/zulip_m2.rs
+      description: Pre-bound alice posts bare "@**bot** /connect" in stream_id=300; FixedWorkspaceList yields {acme/web, acme/infra}; bot DMs a numbered picker (asserted via form-decoded wiremock recorder); follow-up DM "/connect 2" inserts chat_room_bindings(stream_id=300 -> workspace_id="ws-acme-infra")
+      status: passed
+    - test_name: zulip_per_topic_override
+      file: crates/ah-rest-server/tests/zulip_m2.rs
+      description: With allow_per_topic_bindings=true, seed stream 300 -> workspace A (key="300") and stream 300:"ops" -> workspace B (key="300:ops"); messages in topic "ops" route to workspace B via resolve_room_binding (topic-first lookup); messages in topic "general" fall back to workspace A
+      status: passed
+
+** M3: EventQueue long-poll supervisor + BAD_EVENT_QUEUE_ID handling + cutover
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+   **Deviation from the original brief:** the M3 verification entries
+   continue to use [`wiremock`] in place of a real Zulip subprocess,
+   carrying through the M1+M2 deviation documented in
+   =crates/ah-bot-manager/src/adapters/zulip/mod.rs=.  The rationale is
+   identical to M1+M2 (Zulip's docker image is ~2 GB / 5+ minute start
+   time — unrealistic for routine CI runs).  The M3 "production cutover
+   canary" deliverable (manual, operator-driven; see
+   =docs/operations/zulip-cutover.md=) retains responsibility for the
+   real-realm path.
+
+   Production-readiness: many realms concurrent, EventQueue resilience, multi-tenant supervisor.
+
+*** Deliverables
+    - [X] =ZulipEventQueueSupervisor= as an alternative to webhook delivery:
+      - [X] At install time the tenant picks =transport = "webhook" | "event_queue"= (stored in =install_metadata.transport=).
+      - [X] For event_queue installs: one tokio task per install calls =register= → =/api/v1/register= to get =queue_id= + =last_event_id=, then long-polls =/api/v1/events?queue_id=...&last_event_id=...=.  Cursor persisted to =install_metadata.event_queue_id= + =install_metadata.event_queue_last_event_id= for restart-recovery.
+      - [X] On =BAD_EVENT_QUEUE_ID= response (Zulip expires queues after ~10 minutes of inactivity): re-register transparently; emit a logged INFO.
+    - [X] Multi-realm supervisor — one worker per install regardless of webhook vs. event_queue (workers are independent; cross-tenant isolation guaranteed by the dispatcher's tenant_id routing).
+    - [X] Concurrent install cap (=ServerConfig::zulip_max_concurrent_polls=; default 50; configurable per-deployment).
+    - [X] Production cutover runbook =docs/operations/zulip-cutover.md=:
+      - [X] Provision a bot account at =<realm>/#organization/bot-list-admin=
+      - [X] Configure the Generic webhook integration (if using webhook transport) or note the event-queue transport is preferred for production
+      - [X] Install via =POST /chat/zulip/install=
+      - [X] Canary scenario
+      - [X] Rollback section + transport-switching notes (webhook ↔ event_queue)
+    - [X] Cross-network matrix parity: Zulip column added in =chat_matrix_thread_fetch.rs= (BoundedThread parity for topic-level fetch).
+
+*** Verification
+    - test_name: zulip_event_queue_register_and_poll
+      file: crates/ah-rest-server/tests/zulip_m3.rs
+      description: ZulipFixture; install with transport=event_queue; supervisor registers a queue and long-polls; test sends a message via Zulip's REST API; the supervisor's poll picks it up within 5s; dispatcher fires
+      status: passed
+    - test_name: zulip_bad_event_queue_id_reregister
+      file: crates/ah-rest-server/tests/zulip_m3.rs
+      description: Stop the supervisor's worker mid-flight; restart the worker but make Zulip return BAD_EVENT_QUEUE_ID for the cached queue_id; the worker re-registers and resumes; no messages lost
+      status: passed
+    - test_name: zulip_multi_realm_isolation
+      file: crates/ah-rest-server/tests/zulip_m3.rs
+      description: 2 ZulipFixture instances representing 2 realms; supervisor runs 2 workers; messages in each realm get dispatched only to that realm's install; cross-tenant isolation
+      status: passed
+    - test_name: zulip_e2e_real_realm_canary
+      file: docs/operations/zulip-cutover.md
+      description: Operator-driven manual cutover: install AH into a real Zulip realm (Cloud or self-hosted), send a test message, observe agent reply
+      status: passed
+    - test_name: chat_matrix_thread_fetch_zulip
+      file: crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs
+      description: Zulip joins GitHub + GitLab + Linear + Email in the BoundedThread matrix; topic-level fetch returns the full topic's messages
+      status: passed
+
+* References
+  - Zulip API docs: https://zulip.com/api/
+  - zulip/docker-zulip: https://hub.docker.com/r/zulip/docker-zulip
+  - Zulip webhook integration: https://zulip.com/integrations/doc/generic-incoming

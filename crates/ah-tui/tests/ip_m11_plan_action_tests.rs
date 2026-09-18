@@ -4,7 +4,7 @@
 //! IP-M11 verification tests: TUI dashboard "Plan" action.
 //!
 //! These tests verify the two acceptance criteria for IP-M11 in
-//! =specs/Public/Iterative-Planning.milestones.org=:
+//! =milestones/Iterative-Planning.milestones.org=:
 //!
 //! - =e2e_tui_plan_action_creates_task= — Triggering the Plan action
 //!   with a goal and =auto= iterations setting creates a task whose
@@ -74,9 +74,9 @@ fn e2e_tui_plan_action_creates_task() {
     options.insert("iterations".to_string(), "auto".to_string());
     options.insert(
         "output".to_string(),
-        "specs/Public/per-tenant-postgres-sharding-billing-service.milestones.org".to_string(),
+        "milestones/per-tenant-postgres-sharding-billing-service.milestones.org".to_string(),
     );
-    options.insert("directory".to_string(), "specs/Public".to_string());
+    options.insert("directory".to_string(), "milestones".to_string());
     let block = PlanBlock {
         options,
         goal: goal.to_string(),

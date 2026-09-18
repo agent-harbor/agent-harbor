@@ -8,8 +8,8 @@
  * which reviewers should examine the changes. It can also signal abandonment
  * if the implementation appears to have failed catastrophically.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M16 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M16 milestone
  */
 
 import type { Milestone, StatusFile } from '../types.js';

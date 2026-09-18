@@ -33,7 +33,7 @@ pub enum Request {
     /// Atomically match `command` against the server-owned allowlist and, on a
     /// hit, consume (remove) the entry. The response's `route` flag tells the
     /// shim whether to rewrite-route this exec to the remote (`true`) or run it
-    /// local (`false`). @spec specs/Public/Proxy-Driven-Command-Routing.md
+    /// local (`false`). @spec specs/Proxy-Driven-Command-Routing.md
     AllowlistMatchConsume(AllowlistMatchConsume),
 }
 

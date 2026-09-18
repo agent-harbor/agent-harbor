@@ -10,12 +10,12 @@ This is the **overridable system-prompt prefix** for the Manager Agent. It is th
 cache-stable preamble prepended to **every** Manager invocation; a per-situation instruction
 body (one of `ah-lib/agents/manager/<Situation>.md`) is appended after it, followed by the
 situation's injected context. Keeping the shared, identical text first maximizes LLM prompt
-cache hits (see [Long-Horizon-Task-Execution.md](../../specs/Public/Long-Horizon-Task-Execution.md) §Start-Up
+cache hits (see [Long-Horizon-Task-Execution.md](../../specs/Long-Horizon-Task-Execution.md) §Start-Up
 Agent Prompt); only the per-situation body and injected context are charged at full price.
 
 The Manager's **behavior and system fit are specified** in
-[Manager-Agent.md](../../specs/Public/Manager-Agent.md) (the spec) and the invocation/prompt mapping in
-[Manager-Agent-Invocations.md](../../specs/Public/Manager-Agent-Invocations.md). This file contains the prompt
+[Manager-Agent.md](../../specs/Manager-Agent.md) (the spec) and the invocation/prompt mapping in
+[Manager-Agent-Invocations.md](../../specs/Manager-Agent-Invocations.md). This file contains the prompt
 text only.
 
 ## Prompt
@@ -92,6 +92,6 @@ then act using the injected context and the available tools.
 
 ## See Also
 
-- [Manager-Agent.md](../../specs/Public/Manager-Agent.md) — the Manager behavioral specification.
-- [Manager-Agent-Invocations.md](../../specs/Public/Manager-Agent-Invocations.md) — situations → prompt templates → injected context.
+- [Manager-Agent.md](../../specs/Manager-Agent.md) — the Manager behavioral specification.
+- [Manager-Agent-Invocations.md](../../specs/Manager-Agent-Invocations.md) — situations → prompt templates → injected context.
 - `ah-lib/agents/manager/` — the per-situation prompt templates appended to this prefix.

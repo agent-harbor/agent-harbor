@@ -28,7 +28,7 @@
 //! same bytes, proving a single shared `FsCore`.
 //!
 //! @tag agentharborfs-e2e ssh-remote-sessions m3
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(all(unix, not(target_os = "windows")))]
 
@@ -133,7 +133,7 @@ async fn run_remote_command(
 /// within one session, proving they share one FsCore via the loopback socket.
 ///
 /// @tag agentharborfs-e2e ssh-remote-sessions m3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_child_shares_agent_harbor_fs_view() {
     let shim = find_shim_path();

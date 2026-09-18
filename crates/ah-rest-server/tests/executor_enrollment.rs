@@ -4,7 +4,7 @@
 //! Integration tests for the Cloud-VM enrollment endpoints (M13).
 //!
 //! Covers the verification entries listed in
-//! `specs/Public/Executor-Enrollment.plan.org §M13.Verification`:
+//! `milestones/Executor-Enrollment.plan.org §M13.Verification`:
 //!
 //! 1. `enroll_jwt_happy_path_issues_svid`
 //! 2. `enroll_jwt_replay_rejected`
@@ -474,7 +474,7 @@ async fn enroll_workload_identity_malformed_proof_returns_400() {
     // SC13 made GCP + Azure supported; SC29 (AF 4.1) then implemented the
     // OCI / K8s / Nomad workload-identity verifiers, so none of these
     // methods return `501 method_not_supported` any longer (see
-    // specs/Public/Accumulated-Followups.md §4.1 — DONE). A request that
+    // specs/Accumulated-Followups.md §4.1 — DONE). A request that
     // names a supported method but carries an unparseable proof body is
     // now rejected with a structured `400 invalid_proof` rather than a
     // 501, matching the GCP/Azure/AWS handlers' contract.

@@ -112,7 +112,7 @@ fn build_uploader(base_url: &str) -> AhrUploader {
 ///
 /// @tag session-leadership-migration
 /// @tag recorder
-/// @spec specs/Public/Session-Leadership-Migration.md
+/// @spec specs/Session-Leadership-Migration.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_switch_os_flush_blocks_until_acked() {
     let (base_url, state) = spawn_mock_append_server().await;

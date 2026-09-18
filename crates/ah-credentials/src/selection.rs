@@ -9,7 +9,7 @@
 //! candidate into an [`AccountCandidate`] and ask [`select_assignments`]
 //! for an ordered list of slot → account assignments.
 //!
-//! See `specs/Public/Credentials-Management.md` for the standalone problem
+//! See `specs/Credentials-Management.md` for the standalone problem
 //! statement and the rationale for the current scoring formula.
 //!
 //! ## Design goals

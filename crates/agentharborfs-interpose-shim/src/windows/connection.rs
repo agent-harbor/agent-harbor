@@ -41,7 +41,7 @@ impl DaemonConnection {
     /// Every failure path here surfaces to the hooks as
     /// `ERROR_GEN_FAILURE` / `STATUS_INTERNAL_ERROR` (the "daemon
     /// unreachable / transport failure" arm mandated by
-    /// `specs/Public/AgentHarborFS/Windows-FS-Hooks.md`), which the application
+    /// `specs/AgentHarborFS/Windows-FS-Hooks.md`), which the application
     /// then reports as the almost-useless "A device attached to the system
     /// is not functioning".  The failure detail is therefore logged here —
     /// the single choke point for *all* shim→daemon traffic — so a

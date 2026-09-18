@@ -600,7 +600,7 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
 #[test]
 fn e2e_docker_upgrade_strategy_requires_rolling_replacement() {
     let log = TestLog::new("e2e_docker_upgrade_strategy_requires_rolling_replacement");
-    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let packaging = read_repo("specs/Packaging.md", &log);
     assert!(
         packaging.contains("Not an in-place hot upgrade")
             && packaging.contains("Use rolling replacement")
@@ -714,7 +714,7 @@ fn e2e_portable_and_appimage_side_by_side_upgrade() {
         "same-path overwrite was not detected; {}",
         log.failure_hint()
     );
-    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let packaging = read_repo("specs/Packaging.md", &log);
     assert!(
         packaging
             .contains("Hot upgrade requires user-managed side-by-side extraction/current pointer")

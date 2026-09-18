@@ -199,9 +199,9 @@ scenario.
 
 ## Relationship to Other Design Documents
 
-- `specs/Public/AHR-Event-Fusion.md` defines why AHR is the canonical fused
+- `specs/AHR-Event-Fusion.md` defines why AHR is the canonical fused
   event stream.
-- `specs/Public/LLM-Request-Capture.md` defines the transparent request-capture
+- `specs/LLM-Request-Capture.md` defines the transparent request-capture
   and selective-routing architecture.
 - `tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md`
   describes the broader scenario-driven E2E framework.

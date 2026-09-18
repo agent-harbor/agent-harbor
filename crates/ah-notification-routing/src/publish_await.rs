@@ -3,7 +3,7 @@
 
 //! Oneshot bookkeeping for [`NotificationRouter::publish_and_await`].
 //!
-//! See `specs/Public/Notification-Routing.md` § "Rust API for Sources"
+//! See `specs/Notification-Routing.md` § "Rust API for Sources"
 //! and the architecture sketch at `src/ ... publish_await.rs // oneshot
 //! bookkeeping for publish_and_await`.
 //!

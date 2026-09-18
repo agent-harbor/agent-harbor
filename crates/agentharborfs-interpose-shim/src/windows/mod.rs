@@ -108,7 +108,7 @@ static CARVEOUT_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
 /// overlay-cache paths and route them through `nt_fd_open_via_daemon`
 /// instead of denying (M4 write-deny) or passing through (M3 read-only
 /// passthrough).  See
-/// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+/// `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
 /// M2.
 static OVERLAY_ROOTS: OnceCell<Vec<String>> = OnceCell::new();
 
@@ -130,11 +130,11 @@ pub(crate) const ENV_INTERPOSE_OVERLAY: &str = "AGENTHARBORFS_INTERPOSE_OVERLAY"
 ///  * The shim is injected into WinFsp-transport sessions too
 ///    (`crates/ah-cli/src/sandbox.rs`, where `agentharborfs_windows_mode`
 ///    covers both modes), and there the device map *is* the data path
-///    (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196
+///    (`specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196
 ///    — "here the device map **is** the isolation mechanism"), so bypassing it
 ///    must never happen by default.  Only the interpose transport, whose
 ///    isolation is the hook coverage
-///    (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:303), may opt
+///    (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`:303), may opt
 ///    in at all.
 ///  * Even there it is opt-in rather than default, because the effect measured
 ///    on a real build is inside the run-to-run spread — see §5.10's "Where the
@@ -183,7 +183,7 @@ static INIT_ATTEMPTED_PID: AtomicU32 = AtomicU32::new(0);
 /// This is acceptable — the typical Fix-2 workload (init time
 /// inheritance / parent → child dup before child's first close)
 /// is fully covered.  See Fix-2 entry in
-/// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+/// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
 ///
 /// Hot-path access pattern: relaxed atomic load (the same pattern
 /// the `LOG_ENABLED` gate uses in `log.rs`).  No memory ordering
@@ -584,7 +584,7 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
     // the ORIGINAL input so both `nul`, `nul.txt`, `subdir\nul`,
     // `D:\path\nul.bak`, and the NT-form `\??\nul` all classify as
     // pass-through.  See Fix-4 in
-    // `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+    // `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
     if is_win32_reserved_device(input) {
         return None;
     }
@@ -892,7 +892,7 @@ pub fn is_outside_workspace_fs_path(input: &str) -> bool {
 /// filesystem?
 ///
 /// Used exclusively by the M4 read-only-passthrough write-deny (spec
-/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3,
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3,
 /// "Read-only passthrough — Read-only host access") to separate two
 /// cases that the deny previously conflated:
 ///
@@ -1207,17 +1207,17 @@ pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
 // ─── Device-map-independent respelling of read-only passthrough ────────────
 //
 // Spec §5.2 row 3 (`ReadOnlyPassthrough`, "Read-only host access"):
-// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:203-214.
+// `specs/Sandboxing/Local-Sandboxing-on-Windows.md`:203-214.
 //
 // ## The problem
 //
 // A DOS device map redirects a whole **drive letter**, never a subtree.  An
 // `agentharborfs-interpose` session points the workspace's letter at the
 // AgentHarborFS branch root (decision record of 2026-07-30 in
-// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`),
+// `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`),
 // and the shim re-binds that map in every descendant so the safety net
 // actually covers the process tree
-// (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196).
+// (`specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196).
 //
 // The consequence is that *every* path on that drive resolves through the
 // branch — including the ones the shim has just classified as
@@ -1237,7 +1237,7 @@ pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
 // the private device-map directory and the object manager falls back to
 // `\GLOBAL??`, where the volume-GUID symlinks live (the same fallback that
 // keeps `C:` working inside the sandbox — see
-// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:313, "the object
+// `specs/Sandboxing/Local-Sandboxing-on-Windows.md`:313, "the object
 // manager already falls back to `\GLOBAL??` when a name misses a process
 // device map").  MSDN on the spelling itself:
 // <https://learn.microsoft.com/windows/win32/fileio/naming-a-volume>.

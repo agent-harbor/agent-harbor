@@ -178,8 +178,8 @@ prompt`) → narrow-restart (fresh agent scoped to the gap) →
 
 - Skills: `commercialization-research`, `blind-persona-testing`,
   `marketing-operations`.
-- [Spec-Writing.md](../../specs/Public/Spec-Writing.md) — the document
+- [Spec-Writing.md](../../specs/Spec-Writing.md) — the document
   pipeline and stage ladder.
-- [Workflows.md](../../specs/Public/Workflows.md) — multi-turn playbooks.
-- [Organizational-Context.md](../../specs/Public/Organizational-Context.md)
+- [Workflows.md](../../specs/Workflows.md) — multi-turn playbooks.
+- [Organizational-Context.md](../../specs/Organizational-Context.md)
   — the `publication.approve` authority the marketing engine runs under.

@@ -19,8 +19,8 @@
 //!   confirms the SSZ union reserves the trailing four discriminants for the
 //!   lifecycle variants without disturbing the existing ones.
 //!
-//! Spec: `specs/Public/Session-Lifecycle.md` §"Session Lifecycle Events",
-//! `specs/Public/Prevented-Halts-Metric.md`.
+//! Spec: `specs/Session-Lifecycle.md` §"Session Lifecycle Events",
+//! `specs/Prevented-Halts-Metric.md`.
 
 use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome, SessionEvent};
 use ssz::{Decode, Encode};

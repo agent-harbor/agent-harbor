@@ -3,7 +3,7 @@
 
 //! WhatsApp-Channel M2 integration tests.
 //!
-//! Five verification entries from `specs/Public/WhatsApp-Channel.milestones.org`:
+//! Five verification entries from `milestones/WhatsApp-Channel.milestones.org`:
 //!
 //! 1. `whatsapp_install_validates_access_token` — POST
 //!    `/chat/whatsapp/install` calls Cloud API's

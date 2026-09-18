@@ -19,12 +19,12 @@ those artifacts feed.
 ### The operating loop
 
 The unit of work is a **monitor → draft → approve → act → learn**
-cycle, run on a cadence via [Scheduled-Tasks](../../specs/Public/Scheduled-Tasks.md):
+cycle, run on a cadence via [Scheduled-Tasks](../../specs/Scheduled-Tasks.md):
 
 1. **Monitor.** Agents watch channels of interest (HN, Reddit,
    relevant Discords/Slacks, X/Mastodon/Bluesky, GitHub issues,
    competitor blogs, search terms). Where a channel has an API, use
-   an [AMPA](../../specs/Public/Agent-Messaging-and-Presence-Adapters.md)
+   an [AMPA](../../specs/Agent-Messaging-and-Presence-Adapters.md)
    adapter; where it doesn't, agents **build their own monitoring
    tool** using the `desktop-automation` skill and Agent Harbor
    browser/desktop automation, and version that tool in the product
@@ -38,7 +38,7 @@ cycle, run on a cadence via [Scheduled-Tasks](../../specs/Public/Scheduled-Tasks
    applies — falsifiable claims win, absolutes lose).
 3. **Approve.** The draft is a **proposal**, not an action. It routes
    to the human who holds the `publication.approve` grant
-   ([Organizational-Context](../../specs/Public/Organizational-Context.md))
+   ([Organizational-Context](../../specs/Organizational-Context.md))
    through their preferred channel. Nothing outward-facing ships
    without that approval. Approval can be per-item, or per-category
    under a standing policy the human sets (e.g. "auto-approve replies
@@ -51,7 +51,7 @@ cycle, run on a cadence via [Scheduled-Tasks](../../specs/Public/Scheduled-Tasks
    objections become new claims-with-evidence or new FAQ entries;
    this is how the knowledge base compounds.
 
-The [Manager Agent](../../specs/Public/Manager-Agent.md) drives the
+The [Manager Agent](../../specs/Manager-Agent.md) drives the
 cadence and the autonomy bias; the human sets direction and approves,
 exactly as in the org-context consent model.
 
@@ -63,7 +63,7 @@ strongest guardrails in the system:
 - **`publication.approve` gates every outward action** (posts,
   replies, emails, outreach, PRs to public repos). This is a
   first-class request category in
-  [Organizational-Context](../../specs/Public/Organizational-Context.md);
+  [Organizational-Context](../../specs/Organizational-Context.md);
   the marketing agents hold `task.create`/`task.steer` at most, never
   `publication.approve` themselves.
 - **Direction is versioned, not conversational.** Campaign goals,
@@ -148,12 +148,12 @@ research` + `blind-persona-testing`).
 
 ### Cross-references
 
-- [Organizational-Context](../../specs/Public/Organizational-Context.md)
+- [Organizational-Context](../../specs/Organizational-Context.md)
   — `publication.approve` / `spend.approve` grants and escalation.
-- [Scheduled-Tasks](../../specs/Public/Scheduled-Tasks.md) — the cadence engine.
-- [Agent-Messaging-and-Presence-Adapters](../../specs/Public/Agent-Messaging-and-Presence-Adapters.md)
+- [Scheduled-Tasks](../../specs/Scheduled-Tasks.md) — the cadence engine.
+- [Agent-Messaging-and-Presence-Adapters](../../specs/Agent-Messaging-and-Presence-Adapters.md)
   — channel presence where APIs exist.
 - `desktop-automation` skill — building tools for channels without APIs.
-- [Manager-Agent](../../specs/Public/Manager-Agent.md) — cadence, autonomy bias, consent.
+- [Manager-Agent](../../specs/Manager-Agent.md) — cadence, autonomy bias, consent.
 - `commercialization-research`, `blind-persona-testing` — the upstream
   work that produces the knowledge base this engine runs on.

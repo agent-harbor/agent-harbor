@@ -21,7 +21,7 @@
 //! 3. The SDK ensures protocol correctness and handles ACP framing
 //! 4. Unlike the access point, the TUI doesn't need ID rewriting or session sharing
 //!
-//! See specs/Public/ACP-Gaps.status.org M5 for the rationale behind keeping
+//! See specs/ACP-Gaps.status.org M5 for the rationale behind keeping
 //! this architecture while using shared translation utilities from ah-acp-bridge.
 
 use std::io::{IsTerminal, Write};
@@ -530,7 +530,7 @@ pub struct AcpClientConfig {
     ///   process will have HOME set to `session_home` if provided, enabling credential
     ///   isolation per session.
     ///
-    /// This policy is documented in specs/Public/Credentials-Management.md.
+    /// This policy is documented in specs/Credentials-Management.md.
     pub session_home: Option<PathBuf>,
     /// Optional path to task manager socket for direct event forwarding.
     /// When specified, CoreSessionEvents will be forwarded to this socket for

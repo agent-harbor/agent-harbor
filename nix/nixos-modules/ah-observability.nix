@@ -45,7 +45,7 @@
 # - Replication lag > 10s (for 2 minutes)
 # - Service down (for 1 minute)
 #
-# See specs/Public/Multi-Tenant-Access-Point.status.org M12 for design details.
+# See specs/Multi-Tenant-Access-Point.status.org M12 for design details.
 
 {
   config,

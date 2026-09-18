@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Schedule-spec parser + next-fire computation for the Scheduled
-//! Tasks subsystem (Phase S.3 of `specs/Public/Scheduled-Tasks.md`).
+//! Tasks subsystem (Phase S.3 of `specs/Scheduled-Tasks.md`).
 //!
 //! Used by:
 //! - S.4 scheduler runtime to compute `next_fire_at`.

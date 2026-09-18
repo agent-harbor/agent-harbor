@@ -248,7 +248,7 @@ pub fn render_session_viewer(
 }
 
 /// Render the recorded-changes management modal
-/// (`specs/Public/Agent-Activity-TUI-PRD.md` §Snapshot Management Modal).
+/// (`specs/Agent-Activity-TUI-PRD.md` §Snapshot Management Modal).
 fn render_changes_modal(
     frame: &mut Frame<'_>,
     area: Rect,

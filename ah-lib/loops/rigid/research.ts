@@ -182,7 +182,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
     );
   }
 
-  // `specs/Public/<Project>/features/` — the layout
+  // `specs/<Project>/features/` — the layout
   // `ah-lib/specs/Feature-Catalog.md` §"Directory Structure" states in its first
   // sentence, and which no command produced. The default used to be a flat
   // `specs/features/` with no project segment at all, so two projects

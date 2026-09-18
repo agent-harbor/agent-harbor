@@ -9,7 +9,7 @@
 //! provider (or the ACP/loop-driver harness) behind [`ManagerLlm`], while tests
 //! drive it with [`ScriptedManagerLlm`] — pre-scripted responses keyed to the
 //! situation, exactly like the LLM API Proxy / mock-agent scenario mechanism
-//! (`specs/Public/Scenario-Format.md`) that the higher-layer harnesses use.
+//! (`specs/Scenario-Format.md`) that the higher-layer harnesses use.
 //! No test in this initiative ever contacts a live provider.
 
 use std::collections::HashMap;
@@ -117,7 +117,7 @@ impl<T: ManagerLlm + ?Sized> ManagerLlm for std::sync::Arc<T> {
 /// This is the real invocation seam the Manager uses in production and in the
 /// higher-layer end-to-end harnesses: pointed at a live provider it talks to
 /// that provider; pointed at the **LLM API Proxy** (`crates/llm-api-proxy`,
-/// `specs/Public/Scenario-Format.md`) it is driven by scripted `llmResponse`
+/// `specs/Scenario-Format.md`) it is driven by scripted `llmResponse`
 /// events, which is how the deterministic end-to-end test drives the Manager
 /// through a proxied LLM without contacting any live provider.
 ///

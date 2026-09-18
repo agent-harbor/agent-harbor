@@ -6,7 +6,7 @@
  * point — what it does not.
  *
  * `smart` is a FIXED loop with judgement injected between iterations
- * (`specs/Public/Adaptive-Execution-Loops.milestones.org` line 19). The Manager
+ * (`milestones/Adaptive-Execution-Loops.milestones.org` line 19). The Manager
  * may keep it going, steer the next implementer turn, or widen the review; it
  * may not invent a step, shrink the review below what the operator asked for,
  * or close a milestone. Closure is `ah milestone complete` and only that.

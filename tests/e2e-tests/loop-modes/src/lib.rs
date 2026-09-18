@@ -210,7 +210,7 @@ pub enum Unavailable {
     /// running some other agent in its place would prove nothing at all. The
     /// reason names the exact gap so it is actionable rather than folklore, and
     /// every one of them is recorded as an Outstanding Task under M14 in
-    /// `specs/Public/ah-workflow-commands.milestones.org`.
+    /// `milestones/ah-workflow-commands.milestones.org`.
     NotYetDrivable {
         agent: &'static str,
         detail: &'static str,

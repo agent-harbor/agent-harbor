@@ -1,7 +1,7 @@
 -- OAuth 2.0 Device Authorization Grant (RFC 8628) backing store (PostgreSQL).
 --
 -- PostgreSQL equivalent of the SQLite `device_authorizations` migration. See
--- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M2) and the
+-- specs/Platform-Login-and-Credential-Sync.md (milestone M2) and the
 -- SQLite up-migration for the full rationale.
 --
 -- Timestamp columns are TEXT (RFC 3339 / ISO-8601) rather than TIMESTAMPTZ so

@@ -6,7 +6,7 @@
 //! Binds the FS and command-exec listeners, prints a machine-readable "ready"
 //! line on stdout (so a launcher can parse both socket paths), and serves until
 //! `SIGTERM`/`SIGINT` or the idle timeout. See
-//! `specs/Public/SSH-Remote-Sessions.md` and `lib.rs` for the design.
+//! `specs/SSH-Remote-Sessions.md` and `lib.rs` for the design.
 //!
 //! The whole daemon impl (`RemoteSessionDaemon::bind` and everything it drives)
 //! is `#[cfg(unix)]` in the library — it binds Unix-domain sockets and sets

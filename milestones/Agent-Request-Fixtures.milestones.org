@@ -1,0 +1,86 @@
+#+TITLE: Agent Request Fixtures Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Initiative complete. Downstream: the Agent-Question-Automation initiative consumes the tracked question-tool fixtures and mapping to design the agentQuestion translation/capability table.
+  :last_updated: 2026-07-02
+  :current_milestone: M2
+  :executive_summary: Complete: fixed the spurious-refresh bug in agent-request fixtures (compare canonicalized tool definitions only), consolidated the scattered agent-requests directories into one canonical root with a single capture command, and use the fixtures to track third-party agents' question tools with a schema-change check.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Turn the agent-request fixtures into a reliable, low-noise record of third-party agents' tool definitions: re-record a fixture ONLY when the tool definitions materially change (not on volatile system-prompt/sampling/ordering churn), consolidate the scattered agent-requests directories into one canonical location with a single capture command and clear commit guidance, and use the fixtures to track the agents' question tools that feed the agentQuestion design.
+  :related_specs: [[file:../specs/Agent-Request-Fixtures.md][Agent Request Fixtures]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:Scenario-Format.status.md][Scenario Format Status]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]]
+  :END:
+
+  Today fixtures live in several =agent-requests/= directories and =save_agent_request=
+  (=crates/llm-api-proxy/src/scenario/mod.rs=) masks only a 4-field denylist before a full
+  structural compare — so the dynamic =system= prompt (date/cwd/git/env), sampling params, and
+  key/array ordering leak through and the fixture is rewritten on almost every run. The
+  extraction/canonicalization building blocks already exist in =scenario/tool_profiles.rs=
+  (=DeclaredTools::from_request_payload=, =tool_entry_name=, =canonical_capability_name=); this
+  initiative routes the save/compare through them.
+
+* Milestones
+
+** M0: Tool-Definitions-Only Fixtures & Material-Change Detection
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Make the fixture content the CANONICALIZED tool definitions only: extract tool entries (reuse =DeclaredTools::from_request_payload= / =tool_entry_name=), keeping each tool's name + description + schema, discarding the request envelope (=system=, =messages=, sampling/beta/cache, metadata, stream) — =canonical_tool_definitions= in =crates/llm-api-proxy/src/scenario/mod.rs=
+    - [X] Canonicalize deterministically: sort tools by =canonical_capability_name=, recursively sort object keys, strip per-tool =cache_control= markers — =canonicalize_json_value= + =canonical_tool_definitions=
+    - [X] Compare the canonicalized tool definitions (not the whole body) and rewrite the fixture IFF they differ — replacing the 4-field denylist + full-body equality in =save_agent_request= (=crates/llm-api-proxy/src/scenario/mod.rs=)
+
+*** Verification
+    - test_name: test_fixture_stable_under_volatile_request_changes
+      description: A captured request whose system prompt / sampling params / key-and-tool ordering differ but whose tool definitions are identical does NOT rewrite the fixture
+      status: passing
+      file: crates/llm-api-proxy/src/scenario/mod.rs
+
+    - test_name: test_fixture_refreshes_on_tool_definition_change
+      description: A change to a tool's name, description, or schema rewrites the fixture; no other change does
+      status: passing
+      file: crates/llm-api-proxy/src/scenario/mod.rs
+
+** M1: Consolidate Storage, Capture Command & Commit Guidance
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] Consolidate the scattered =agent-requests/= directories (=crates/llm-api-proxy/=, =crates/ah-tui/=, top-level, =tests/e2e-tests/...=) into one canonical root keyed by ={agent}/{version}/tools.json=; migrate existing fixtures — the single root is the repo-level =agent-requests/=, resolved by =agent_requests_base_dir= in =crates/llm-api-proxy/src/scenario/mod.rs=; every recorded request was consolidated into the corpus =crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/{agent}/{version}/request.json= and canonicalized into 17 =tools.json= fixtures (synthetic =InvalidTool= unit-test artifacts and byte-identical duplicates dropped)
+    - [X] A single capture =just= target that runs the scenario mock backend in capture mode and updates the canonical fixtures; live-agent capture stays manual/opt-in (no provider calls in CI) — =just capture-agent-request-fixtures= runs the =capture-agent-request-fixtures= binary (=crates/llm-api-proxy/src/bin/=), which replays the recorded corpus through the runtime capture path (=capture_agent_request=) with no provider calls; live-agent capture writes into the corpus via the strict/=FORCE_TOOLS_VALIDATION_FAILURE= path
+    - [X] A README in the fixture root stating the commit rule: commit a fixture change only when it is a real tool-definition change; any unexpected diff is a signal (genuine change to record, or a canonicalization bug to fix) — never churn to ignore — =agent-requests/README.md=
+
+*** Verification
+    - test_name: test_single_canonical_fixture_root
+      description: Fixtures resolve to one canonical root; scratch captures honor LLM_API_PROXY_AGENT_REQUESTS_DIR without touching committed fixtures
+      status: passing
+      file: crates/llm-api-proxy/tests/agent_request_fixtures.rs
+
+    - test_name: e2e_capture_command_updates_canonical_fixtures
+      description: The capture target records/refreshes fixtures in the canonical root and is a no-op when tool definitions are unchanged
+      status: passing
+      notes: Drives the capture entrypoint binary directly (the exact program the =just capture-agent-request-fixtures= target invokes) for deterministic, network-free execution in the sandbox, rather than shelling out to =just=.
+      file: crates/llm-api-proxy/tests/agent_request_fixtures.rs
+
+** M2: Track Third-Party Question Tools
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [X] Capture and track the question tools across supported agents (Claude =AskUserQuestion=, Codex =request_user_input=, Gemini =ask_user=, Cline =ask_followup_question=, …) as fixtures — the ={agent → question-tool name}= mapping is =TRACKED_QUESTION_TOOLS= in =crates/llm-api-proxy/src/scenario/question_tools.rs=, keyed on the fixture directory; =present_question_tools= locates each tool in the canonical =agent-requests/= corpus. Claude =AskUserQuestion= (=agent-requests/claude-code/{2.1.77,2.1.137}/tools.json=), Codex =request_user_input= (all =agent-requests/codex/*/tools.json=), and Gemini =ask_user= (=agent-requests/gemini-cli/0.40.1/tools.json=) are captured; Cline =ask_followup_question= has no recorded request yet, so it is tracked-but-absent and reported explicitly (Continue/OpenCode/Aider have no structured question tool and are intentionally not in the mapping). The mapping + tracked tools are also documented in =agent-requests/README.md=
+    - [X] A check that surfaces when a tracked question tool's schema changes, prompting a revisit of the [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]] translation/capability table — =extract_question_tool= pulls a tracked tool's canonicalized definition out of a fixture's tool set, and the verification test drives a schema mutation through the ARF-M0 material-change path (=write_tool_definitions_fixture=), asserting a schema change rewrites the fixture while volatile system-prompt/sampling/ordering/=cache_control= churn does not
+
+*** Verification
+    - test_name: test_question_tool_schema_tracked_per_agent
+      description: Each supported agent's question-tool schema is captured as a fixture and a schema change surfaces as a fixture diff
+      status: passing
+      notes: =crates/llm-api-proxy/tests/question_tool_tracking.rs=. Part 1 asserts each captured agent's (Claude, Codex, Gemini) question tool is found in a committed fixture carrying a schema, and that not-yet-captured agents (Cline) are surfaced as absent rather than silently passing. Part 2 seeds a temp fixture from the committed Claude =AskUserQuestion= tools and drives it through the real capture path: a volatile envelope/ordering/=cache_control= change is a no-op, while an injected schema property rewrites the fixture. Backed by lib unit tests in =scenario::question_tools= (mapping + both tool-array shapes).
+      file: crates/llm-api-proxy/tests/question_tool_tracking.rs

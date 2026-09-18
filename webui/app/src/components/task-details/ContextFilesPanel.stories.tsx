@@ -36,9 +36,9 @@ const allReasonsGrouped: ContextFilesGrouped = {
     makeFile('docs/testing-guide.md', 'referenced_guide'),
   ],
   requested: [
-    makeFile('specs/Public/Auth.md', 'requested'),
-    makeFile('specs/Public/WebUI-PRD.md', 'requested'),
-    makeFile('specs/Public/Task-Executor-Integration.md', 'requested'),
+    makeFile('specs/Auth.md', 'requested'),
+    makeFile('specs/WebUI-PRD.md', 'requested'),
+    makeFile('specs/Task-Executor-Integration.md', 'requested'),
   ],
 };
 
@@ -56,13 +56,13 @@ const manyFilesGrouped: ContextFilesGrouped = {
     makeFile('docs/contributors/rest-api-patterns.md', 'referenced_guide'),
   ],
   requested: [
-    makeFile('specs/Public/Auth.md', 'requested'),
-    makeFile('specs/Public/WebUI-PRD.md', 'requested'),
-    makeFile('specs/Public/Task-Executor-Integration.md', 'requested'),
-    makeFile('specs/Public/Mock-Server-Design.md', 'requested'),
-    makeFile('specs/Public/Milestone-Files.md', 'requested'),
-    makeFile('specs/Public/Context-Files.md', 'requested'),
-    makeFile('specs/Public/Semantic-Search.md', 'requested'),
+    makeFile('specs/Auth.md', 'requested'),
+    makeFile('specs/WebUI-PRD.md', 'requested'),
+    makeFile('specs/Task-Executor-Integration.md', 'requested'),
+    makeFile('specs/Mock-Server-Design.md', 'requested'),
+    makeFile('specs/Milestone-Files.md', 'requested'),
+    makeFile('specs/Context-Files.md', 'requested'),
+    makeFile('specs/Semantic-Search.md', 'requested'),
   ],
 };
 

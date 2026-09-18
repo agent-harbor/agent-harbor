@@ -21,7 +21,7 @@
 //!    verification).
 //! 2. **Transition to Dormant.** On confirmation the local agent exits cleanly
 //!    and the session transitions to `Dormant` per
-//!    [`Session-Lifecycle.md`](../../../specs/Public/Session-Lifecycle.md); its
+//!    [`Session-Lifecycle.md`](../../../specs/Session-Lifecycle.md); its
 //!    history is durable. We persist a `Dormant`-mapped status (`Paused`) so the
 //!    REST projection agrees with the in-memory liveness while the leader is
 //!    being re-provisioned.

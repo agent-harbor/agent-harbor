@@ -6,7 +6,7 @@
 //! binary.
 //!
 //! The in-VM enrollment daemon runs as `ah-enroll` (UID 602 per
-//! `specs/Public/Cloud-VM-Base-Images.md §3`); when it spawns the
+//! `specs/Cloud-VM-Base-Images.md §3`); when it spawns the
 //! agent CLI (codex, claude, …) for an `ExecuteAgent` pull-RPC, the
 //! child must NOT inherit `ah-enroll`'s identity:
 //!
@@ -96,7 +96,7 @@ impl DropPrivsExecArgs {
         if let Some(principal) = ah_core::session_identity::privileged_principal(&self.user) {
             bail!(
                 "drop-privs-exec: refusing to run as '{}': that is {}. See \
-                 specs/Public/Configuration.md 'Agent session identity'.",
+                 specs/Configuration.md 'Agent session identity'.",
                 self.user,
                 principal.explanation()
             );
@@ -112,7 +112,7 @@ impl DropPrivsExecArgs {
         if user.uid.is_root() {
             bail!(
                 "drop-privs-exec: refusing to run as '{}': it is uid 0, so this would not be a \
-                 privilege drop at all. See specs/Public/Configuration.md 'Agent session \
+                 privilege drop at all. See specs/Configuration.md 'Agent session \
                  identity'.",
                 self.user
             );

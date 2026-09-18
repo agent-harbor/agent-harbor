@@ -5,7 +5,7 @@
 //! current-SVID reuse, and graceful shutdown on revoked SVID.
 //!
 //! Covers two entries from
-//! `specs/Public/Executor-Enrollment.plan.org §M14.Verification`:
+//! `milestones/Executor-Enrollment.plan.org §M14.Verification`:
 //!
 //! 1. `executor_reconnects_with_same_svid_within_reattach_window`
 //! 2. `revoked_svid_causes_graceful_shutdown`

@@ -20,7 +20,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.status.md` (M13.4)
+//! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.4)
 
 use crate::event_verification::ExtractedSummary;
 use crate::leader_execution::ScenarioFile;

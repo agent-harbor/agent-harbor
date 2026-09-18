@@ -18,7 +18,7 @@
 //!    session-info metadata. In the current codebase the recorder does NOT feed
 //!    the agent's native session-file events into its `EventFusionBuffer`, so
 //!    this stage alone produces NO tool/message/thought `RecAgentEvent`s — see
-//!    the enrichment note below and `specs/Public/AHR-Event-Fusion.md`.
+//!    the enrichment note below and `specs/AHR-Event-Fusion.md`.
 //!
 //! 2. `enrich_<agent>_dual_ui_fixture_with_fusion` splices REAL
 //!    fusion-produced `RecAgentEvent`s into the recorded `.ahr` by driving the

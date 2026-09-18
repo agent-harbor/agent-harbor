@@ -4,7 +4,7 @@
 //! Tier-3 EndpointSecurity `AUTH_EXEC` observer — the exec authorization seam.
 //!
 //! This crate is the macOS **Tier-3** command-interception path from
-//! `specs/Public/Static-Binary-Command-Interception.macOS.md`: an
+//! `specs/Static-Binary-Command-Interception.macOS.md`: an
 //! EndpointSecurity client subscribes to `ES_EVENT_TYPE_AUTH_EXEC` and, for each
 //! attempted exec, decides `ES_AUTH_RESULT_ALLOW` vs `ES_AUTH_RESULT_DENY`.
 //! Unlike the LD_PRELOAD shim (Tier 1) or the SBI ptrace notifier, an ES observer

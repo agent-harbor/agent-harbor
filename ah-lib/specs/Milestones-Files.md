@@ -23,7 +23,7 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 ## File Naming and Location
 
 - Milestone files use the extension `.milestones.org`
-- They are placed in `specs/Public/` or subdirectories alongside related specification files
+- They are placed in `specs/` or subdirectories alongside related specification files
 - Naming convention: `<InitiativeName>.milestones.org` (e.g., `MVP.milestones.org`, `TUI.milestones.org`)
 - Large initiatives MAY be split into a milestone wiki. The entry point may be
   either an index `.milestones.org` file or a directory of split milestone pages
@@ -437,7 +437,7 @@ Some work cannot run just anywhere. An MSI must be built on Windows, a Metal
 shader test needs a GPU that has Metal, a desktop-automation check needs a
 display. `:requires:` lets a milestone say so, in the vocabulary the executor
 fleet already advertises
-([Executor-Enrollment.md §Capability advertisement](../../specs/Public/Executor-Enrollment.md)):
+([Executor-Enrollment.md §Capability advertisement](../../specs/Executor-Enrollment.md)):
 
 ```org
 ** M7: ship the Windows installer
@@ -492,7 +492,7 @@ large = "heavy"
 The mapping is operator-configured rather than built in because which agent
 `heavy` means is already the user's decision — that is the whole point of the
 tier indirection ([Task-Orchestration-SDK.md §Requirements, not
-resources](../../specs/Public/Task-Orchestration-SDK.md)). A built-in table
+resources](../../specs/Task-Orchestration-SDK.md)). A built-in table
 would leave the operator choosing what `heavy` costs but not whether their own
 `large` milestones are worth it.
 
@@ -941,7 +941,7 @@ milestone plan legitimately names ahead of time.
 ah milestone create My-Feature
 
 # Create with custom location and milestone count
-ah milestone create --dir specs/Public/AgentHarborFS --milestones 5 Branch-Support
+ah milestone create --dir specs/AgentHarborFS --milestones 5 Branch-Support
 ```
 
 The `ah milestone create` command generates a new `.milestones.org` file with the correct structure: `#+TITLE`, `* Document` with required properties, `* Introduction`, and `* Milestones` with the specified number of milestone stubs.
@@ -974,16 +974,16 @@ and the [CLI reference](CLI.md) for the full command specification.
 ah lint
 
 # Lint a specific milestone file
-ah lint specs/Public/MVP.milestones.org
+ah lint specs/MVP.milestones.org
 
 # Lint with auto-fix (where possible)
-ah lint --fix specs/Public/MVP.milestones.org
+ah lint --fix specs/MVP.milestones.org
 
 # Additionally verify that every non-pending verification pointer resolves
-ah lint --check-tests specs/Public/MVP.milestones.org
+ah lint --check-tests specs/MVP.milestones.org
 
 # Additionally verify that every Key Source Files path exists
-ah lint --check-paths specs/Public/MVP.milestones.org
+ah lint --check-paths specs/MVP.milestones.org
 ```
 
 `--check-tests` and `--check-paths` are opt-**in**. Plain `ah lint` runs the
@@ -993,9 +993,9 @@ hook invokes.
 ### Linter Output
 
 ```
-$ ah lint specs/Public/R9.milestones.org
+$ ah lint specs/R9.milestones.org
 
-specs/Public/R9.milestones.org:
+specs/R9.milestones.org:
   [ERROR] Line 45: Test 'test_nonexistent_function' not found in codebase
   [ERROR] Line 67: Path 'crates/missing/src/lib.rs' does not exist
   [WARN]  Line 23: Section 'Future Work' is not allowed; use Outstanding Tasks

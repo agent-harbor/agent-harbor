@@ -35,7 +35,7 @@ test-mocks = []
 # feature off, macOS uses the static materialization fallback (and the primary
 # AgentHarborFS mount path there is the FSKit extension, not FUSE). Linux always links
 # `fuser` (pure-Rust mount, no external dylib) regardless of this feature.
-# See build.rs (`agentharborfs_fuse` cfg) and specs/Public/Packaging.md.
+# See build.rs (`agentharborfs_fuse` cfg) and specs/Packaging.md.
 agentharborfs-import-fuse = ["dep:fuser"]
 
 [dependencies]
@@ -117,7 +117,7 @@ ah-org-context = { workspace = true }
 # runs on startup so the M0b foundation is no longer runtime-dead.
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 # Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
-# fan-out (behind experimental.plugins). See specs/Public/Plugin-Framework.md.
+# fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }

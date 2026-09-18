@@ -1,0 +1,566 @@
+#+TITLE: Plugin Framework Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: The framework is now END-TO-END: the contract campaign (X0–X6), the on-screen live-app integration (X7), and the production auto-feed (X8) are all complete. A deployed ah-rest-server spawns and supervises exactly ONE plugin-host subprocess (X8a); that host loads the installed plugins over real worker_threads and auto-streams live panel/inbox/activity into the shared PluginFrameHub, so a deployed server auto-emits on GET /api/v1/plugin/{frames,tui-frames,inbox,activity} with no test pushing, and a running ah-tui dashboard auto-populates its plugin panel + status-bar slot from that same host (X8b). The server-owned activation flow makes an installed extra go live for real (X8c): =plugin_install::install_extra= lands the extra's bundled agent skills into ah-agents AND stages its plugin into the host's plugins dir + reloads the host, so the new plugin goes live over the existing feed; disable reverses both — proven end-to-end against a real supervised host. And a real API install now activates a plugin (X8d): the flag-gated =POST /api/v1/plugin/extras/{install,disable}= endpoints invoke that flow on the RUNNING supervised host (reached via a Weak registration the server makes after spawn), so a real HTTP POST makes the plugin's marker appear LIVE on the already-open SSE and lands its skills — proven THROUGH the HTTP layer — and disable reverses it; the endpoints are distinct from the untouched legacy /api/v1/extras/install components installer. Everything stays behind off-by-default experimental.plugins with the default product byte-identical (endpoints 404 with the flag off). X9a then CLOSED both X8 residuals. (1) The full crossterm =run_dashboard= loop is now integration-tested under a pseudo-terminal against a LIVE supervised host: the REAL loop (spawned via the mock-tui-dashboard binary) composites the plugin panel + status-bar slot as real cells (tab strip, VT-parsed BOLD title, provider-derived body) driven only by the =/api/v1/plugin/tui-frames= SSE — the Analytics screen is opened via a gated startup seam because keystroke delivery through the basic test PTY is a documented crossterm limitation (every input-driven dashboard PTY test is =#[ignore]=d for exactly that reason), so this is a real-loop-under-PTY test with a live feed, not a full interactive keystroke drive. (2) The commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture whose =activity/item=s appear LIVE on =GET /api/v1/plugin/activity= with the commercial capability on, and which the supervised host tier-gates out (route 404, nothing emitted) on OSS. The natural follow-up that remains is a persisted installed-extras registry that re-activates on server restart.
+  :last_updated: 2026-07-20
+  :current_milestone: X8
+  :executive_summary: EXPERIMENTAL, END-TO-END: a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (plus the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated by an abstract repo-stats plugin over swappable forge/CI providers, and now served by a deployed system. X6 freezes v1 of the whole contract surface (protocol 1.0, the four extension-point contracts, and the promoted forge.provider@1 / ci.provider@1 interfaces) behind a machine-checkable baseline, ships a published conformance test-kit (host mock + plugin mock + a breaking-vs-additive compatibility checker), and finalizes Extras marketplace packaging (ah-extra.json + ah-plugin.json, install/enable/disable/capability-grant flows, install-time version checks). X7 delivers the on-screen live-app integration on the frozen surface: the SolidJS Analytics panel + dashboard inbox/activity cards (X7a/X7b), the ah-tui on-screen panel + slot compositing (X7c), and install-time landing of an extra's bundled third-party coding-agent skills into ah-agents (X7d). X8 then closes the production loop: a deployed ah-rest-server spawns + supervises ONE plugin-host subprocess that auto-feeds the WebUI (panels/inbox/activity via the SSE routes) and the ah-tui dashboard (panel + status-bar slot) with no test pushing frames (X8a/X8b); the server-owned activation flow makes an installed extra's plugin go LIVE in that running host + lands its agent skills, with disable reversing both (X8c); and a flag-gated production HTTP endpoint (=POST /api/v1/plugin/extras/{install,disable}=) invokes that flow on the running host, so a real API install now activates a plugin end-to-end THROUGH the HTTP layer — proven by a real POST making the plugin's marker appear LIVE on the already-open SSE + landing its skills, with disable reversing it (X8d), and distinct from the untouched legacy /api/v1/extras/install installer. The FEATURE stays off by default behind experimental.plugins — what is frozen is the contract, not the enablement — and with the flag off no host is spawned, the routes 404, the install path is inert, and the default product is byte-identical. X9a closes the two X8 residuals: the crossterm PTY dashboard loop is now integration-tested (the REAL =run_dashboard= loop composites the plugin panel + slot as real cells under a pseudo-terminal against a live supervised host feed — Analytics opened via a gated startup seam, since keystroke delivery through the basic test PTY is a documented crossterm limitation), and the commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture (live on =/api/v1/plugin/activity= with the commercial capability on; tier-gated out / 404 on OSS).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give third parties a small, elegant, isolated way to extend the Agent Harbor UI, starting with the Analytics screen. One rendering mechanism (surface-native frames), one data mechanism (scoped capabilities), one composition mechanism (host-brokered services), and a short catalog of extension points. Everything ships off by default behind an experimental flag until the v1 contracts are proven and frozen.
+  :related_specs: [[file:../specs/Plugin-Framework.md][Plugin Framework]], [[file:../specs/Session-Analytics.md][Session Analytics]], [[file:Session-Analytics.milestones.org][Session Analytics Milestones]], [[file:../specs/Notification-Routing.md][Notification Routing]], [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:../specs/WebUI-PRD.md][WebUI PRD]], [[file:../specs/TUI-PRD.md][TUI PRD]], [[file:../../platform/specs/Platform-Analytics.md][Platform Analytics]], [[file:../specs/Forge-CI-Provider-Contracts.md][Forge & CI Provider Contracts]]
+  :END:
+
+  This initiative makes the Agent Harbor UI extensible. A plugin is an installable
+  package that declares typed contributions to host-defined extension points, renders
+  live content for host-allocated boxes that Agent Harbor places within its own surfaces and
+  composites (HTML fragments on the WebUI, ANSI terminal frames on the TUI), and may compose with other plugins through versioned service
+  interfaces. The model is deliberately borrowed from VS Code (static `contributes`
+  manifest, out-of-process extension host, extension-to-extension exports) and adapted to
+  Agent Harbor's dual WebUI/TUI surfaces and Rust core. The abstract `repo-stats` plugin —
+  an aggregator over swappable GitHub/GitLab/Linear/CI providers — is the worked example that
+  proves composition, all four extension points, the per-plugin time-series store, and the CI
+  custom-metrics scheme. The whole framework is EXPERIMENTAL: contracts churn freely until the
+  final milestone freezes v1.
+
+  Testing is layered to stay fast and combinatorially tractable (see Plugin-Framework.md §Testing
+  Strategy): contract-conformance (T0) and producer/consumer **golden-packet** tests (T1/T2, mostly
+  headless) are decoupled at each data seam, a thin seam-wiring layer (T3) and focused multi-tenant
+  isolation tests (T4) sit above them, and only a handful of canonical surfaces get browser tests.
+  Large test data is kept out of git (generate-don't-store; text goldens in-repo; binaries via
+  git-annex fetched on demand).
+
+* Milestones
+
+** X0: Plugin Host & Protocol Skeleton
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] FOUNDATION: the =experimental.plugins= flag in [[file:../../crates/config-core][config-core]] — off by default; the framework is inert unless opted in (=crates/ah-config-types/src/experimental.rs=, wired into =SchemaRoot=)
+    - [X] FOUNDATION: the JavaScript Plugin Host process that discovers and loads plugin packages, runs each plugin in its own worker, and supervises them (crash → restart with backoff) (=js-libs/plugin-host=)
+    - [X] FOUNDATION: the versioned Plugin Protocol (JSON-RPC over stdio/WS) with a =hello= handshake that negotiates protocol version and preserves unknown fields (AMPA manifest discipline) (shared schema =crates/ah-plugin-protocol/schemas/plugin-protocol.schema.json=; Rust + JS message types with flattened unknown-field catch-alls)
+    - [X] A =panels/register= path: a loaded plugin registers one =panel= contribution and pushes one static frame (=panel/web/frame= HTML and =panel/tui/frame= ANSI)
+    - [X] Core-side plumbing: =ah-rest-server= relays web frames over the existing SSE/WS fan-out (=crates/ah-rest-server/src/plugin_frame_relay.rs=); =ah-tui= composites the plugin's ANSI terminal frame into a host-allocated =Rect= via a VT parser (=crates/ah-tui/src/view/plugin_panel.rs= over =ah-plugin-protocol::compositor=, the =tui-term= / zellij-pane technique)
+    - [X] A trivial =hello-panel= reference plugin exercising the loop on both surfaces (=js-libs/plugin-host/plugins/hello-panel=)
+    - [X] TEST FOUNDATION: shared schemas for the Plugin Protocol messages + a golden-packet harness (T0 conformance + T1 producer / T2 consumer goldens), with an injected fixed clock/seed so packets are deterministic and byte-exact (=crates/ah-plugin-protocol/fixtures/goldens=, shared by Rust consumer + JS producer)
+    - [X] TEST FOUNDATION: fixture management — text goldens in-repo (diffable); a small seed+generator for large deterministic corpora (generate-don't-store, =fixtures/generate_corpus.mjs=); =git-annex= wiring for large binaries is DEFERRED to the browser/visual tier (X1+) and documented in =fixtures/README.md= (X0 is text-tier only and depends on no annexed content)
+
+*** Verification
+    - test_name: test_protocol_golden_conforms_to_schema
+      file: crates/ah-plugin-protocol/tests/conformance.rs
+      description: T0 — golden Plugin Protocol packets validate against the shared schema; a contract change fails on both producer and consumer sides
+      status: passing
+    - test_name: test_plugin_host_loads_and_registers_panel
+      file: js-libs/plugin-host/tests/host.test.ts
+      description: A loaded plugin registers a panel contribution and the host relays its manifest to core via the negotiated protocol
+      status: passing
+    - test_name: test_static_frame_renders_on_both_surfaces
+      file: crates/ah-plugin-protocol/tests/render.rs
+      description: A static HTML frame morphs into the WebUI box and a static cell buffer composites into the TUI Rect
+      status: passing
+    - test_name: test_unknown_protocol_fields_preserved
+      file: crates/ah-plugin-protocol/tests/unknown_fields.rs
+      description: A plugin built against a newer minor protocol negotiates down and unknown fields are preserved, not rejected
+      status: passing
+    - test_name: test_plugin_disabled_without_flag
+      file: crates/ah-plugin-protocol/tests/gate.rs
+      description: With experimental.plugins off, no plugin is loaded and no plugin surface is exposed
+      status: passing
+
+** X1: Panel Extension Point — Live & Interactive
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X0
+   :END:
+
+*** Deliverables
+    - [X] Live WebUI frames: the AH mini-LiveView client runtime morphs streamed HTML fragments (morphdom/idiomorph-style, preserving focus/selection/scroll via node reuse) into each contribution box, demuxed by contribution id — plugin code never runs in the browser (=js-libs/plugin-host/src/client-runtime.ts=, =js-libs/plugin-host/src/morph.ts=)
+    - [X] Event round-trip: declarative bindings (=data-ah-action=, =data-ah-model=) delegate to the runtime, forward as =contribution/event=, and drive a re-render in the worker — with NO plugin JavaScript in the browser (scripts + inline handlers sanitized out) (=client-runtime.ts=, =js-libs/plugin-host/src/live-host.ts=, =worker.mjs=)
+    - [X] Live TUI frames + focus: streamed ANSI updates re-composite each frame through the VT parser; =ah-tui= forwards key events to the focused contribution and emits =contribution/resize= on layout change (=crates/ah-tui/src/view/plugin_panel.rs= over =ah-plugin-protocol::container=)
+    - [X] Panel-container LOGIC + event machinery: the container owns layout, the scope tab strip (session/project/global), time range, focus, and key routing, and forwards =contribution/open=, =scope=, =timeRange=, =theme=, and resize events to open panels (=crates/ah-plugin-protocol/src/container.rs=); wired live on the TUI as stacked-tabbed Rects (=crates/ah-tui/src/view/plugin_panel.rs=). NOTE: the WebUI SolidJS presentational shell (the CSS-grid Analytics route + on-screen scope tab-strip component that mounts the client runtime) is DEFERRED to the live app-integration follow-on (it was originally earmarked for X5 but was deferred again through X5's completion; X6 freezes the contract surface, not the on-screen screen wiring) — the web container logic (box demux, morph, event forwarding) is delivered and headless-tested here, only the SolidJS screen wiring is deferred
+    - [X] Per-frame size and per-contribution frame-rate budgets; a breach kills+restarts the worker with backoff (reusing X0 supervision) without affecting other plugins (=live-host.ts= =BudgetTracker= / =LiveSession=)
+
+*** Verification
+    - test_name: test_web_frame_morph_preserves_focus_and_scroll
+      file: js-libs/plugin-host/tests/client-runtime.test.ts
+      description: A streamed HTML update morphs in place, preserving input focus, form state, and scroll position
+      status: passing
+    - test_name: test_event_roundtrip_rerenders_without_browser_js
+      file: js-libs/plugin-host/tests/client-runtime.test.ts
+      description: A data-ah-action click forwards to the plugin and yields a new frame; no plugin script executes in the page
+      status: passing
+    - test_name: test_tui_panel_focus_and_resize
+      file: crates/ah-plugin-protocol/tests/container.rs
+      description: Key events route only to the focused panel; a layout change delivers contribution/resize with new box dims
+      status: passing
+    - test_name: test_scope_and_timerange_events_delivered
+      file: crates/ah-plugin-protocol/tests/container.rs
+      description: Switching scope/time range in the container delivers the corresponding events to open panels
+      status: passing
+    - test_name: test_frame_budget_breach_restarts_worker
+      file: js-libs/plugin-host/tests/budget.test.ts
+      description: A plugin exceeding its frame size/rate budget is killed and restarted with backoff without affecting other plugins
+      status: passing
+    - test_name: test_panel_golden_frame_renders_to_snapshot
+      file: crates/ah-plugin-protocol/tests/snapshot.rs
+      description: T2 (headless) — a golden panel/web/frame morphs to the expected serialized DOM snapshot (jsdom, js-libs/plugin-host/tests/client-runtime.test.ts), and a golden ANSI frame VT-parses to the expected text cell-grid snapshot (Rust); no browser
+      status: passing
+
+** X2: Host Capabilities — Data, Time Series, Secrets, Ingestion
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X1, Session-Analytics.milestones.org#M0
+   :END:
+
+*** Deliverables
+    - [X] =data.read=: scoped, tenant-safe reads of the [[file:../../crates/ah-analytics][ah-analytics]] rollup + event stream via =data/subscribe= / =data/query=, honoring the container's current scope + time range (=crates/ah-plugin-protocol/src/host_data.rs= — =TenantAnalytics= over a tenant-partitioned =AnalyticsStore=; reads authorized per scope tab + confined to the viewer's tenant + time range)
+    - [X] =timeseries=: a plugin-namespaced append/query store over the ah-analytics substrate (=timeseries/append=, =timeseries/query=), with host-owned retention + rollup (=crates/ah-plugin-protocol/src/timeseries.rs= — series keyed by =(tenant, plugin, series)=, session→project→global union rollup, =apply_retention= eviction)
+    - [X] =secrets=: named secret access from the host secret store, granted at install (=crates/ah-plugin-protocol/src/secrets.rs= — tenant-scoped =SecretStore=, denied without the named grant)
+    - [X] =webhook= + =poll=: a signature-verified inbound route =POST /extras/{plugin}/webhook= (=crates/ah-plugin-protocol/src/webhook.rs= HMAC-SHA256 verify + thin =crates/ah-rest-server/src/plugin_webhook.rs= route) and a managed poll scheduler with durable cursors / watermark resume (=crates/ah-plugin-protocol/src/poll.rs=). =network= egress is enforced as an allow-list *grant* at the capability broker (a plugin may only reach granted hosts); the actual egress-proxy transport is DEFERRED to the provider milestone (X5), where a real network-using provider plugin exists to drive it — no X2 deliverable or test needs the live proxy
+    - [X] Capability grants enforced from the manifest at install and re-checked at call time (=crates/ah-plugin-protocol/src/capabilities.rs= =CapabilityBroker=: grants snapshotted at =install=, re-validated at every call via =authorize=; mirrored host-side in =js-libs/plugin-host/src/capabilities.ts=)
+    - [X] TENANT ISOLATION (T4): a two-tenant harness proving a plugin enabled for tenant A is never loaded/fetched/rendered for tenant B, and that =data.read=/=timeseries= reads are denied across tenants with no cross-tenant bytes in any packet — asserted at the protocol/data layer (headless, fast). Isolation is STRUCTURAL: installs, analytics stores, secrets, and timeseries namespaces are all keyed by tenant, so a tenant-B context can never resolve tenant-A state
+    - [X] DATA-PROCESSING GOLDEN (T1): a fixed recorded-event corpus (generated from a small seed, =tests/common/mod.rs::generate_corpus=) → golden =AnalyticsRollup= + =data/sample= stream (=fixtures/analytics/rollup.json=, =fixtures/analytics/data_sample_stream.json=), proving analytics data is processed correctly independent of any UI
+
+*** Verification
+    - test_name: test_tenant_isolation_no_cross_tenant_load_or_data
+      file: crates/ah-plugin-protocol/tests/tenant_isolation.rs
+      description: T4 — a plugin enabled for tenant A produces no protocol traffic, data, or UI for tenant B; cross-tenant data.read/timeseries reads are denied and no packet carries another tenant's bytes
+      status: passing
+    - test_name: test_analytics_rollup_golden_from_recorded_events
+      file: crates/ah-plugin-protocol/tests/analytics_golden.rs
+      description: T1 (headless) — a fixed recorded-event corpus produces the golden AnalyticsRollup and data/sample stream deterministically, proving correct analytics processing without a UI
+      status: passing
+    - test_name: test_data_read_scoped_to_viewer_tenant_and_scope
+      file: crates/ah-plugin-protocol/tests/data_read.rs
+      description: A plugin reads only rollup data within its granted scope and the viewer's tenant; out-of-scope reads are denied
+      status: passing
+    - test_name: test_timeseries_namespaced_append_and_query
+      file: crates/ah-plugin-protocol/tests/timeseries.rs
+      description: Appended points are isolated to the plugin's namespace and query correctly with rollup across session/project/global
+      status: passing
+    - test_name: test_webhook_signature_verified_and_scheduler_cursor_resumes
+      file: crates/ah-plugin-protocol/tests/webhook_poll.rs
+      description: Unsigned webhook payloads are rejected; a restarted poll resumes from its durable cursor without duplicate alerts
+      status: passing
+    - test_name: test_secret_access_denied_without_capability
+      file: crates/ah-plugin-protocol/tests/secrets.rs
+      description: A plugin without a secrets grant cannot read a named secret
+      status: passing
+
+** X3: Inbox-Item, Activity-Feed & Slot Extension Points
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X2
+   :END:
+
+*** Deliverables
+    - [X] =inbox-item= (OSS): plugins upsert *actionable* items (kind, title, body, urgency, =actions[]=, state, links) into the dashboard Input-Required inbox (=inbox/upsert= + =inbox/retract=), attributed to their source and visibly distinct from agent task cards; action clicks arrive as =contribution/event=. This is a UI-surface contribution, NOT a [[file:../specs/Notification-Routing.md][Notification Routing]] sink/source (protocol messages in =crates/ah-plugin-protocol/src/messages.rs=; host model =crates/ah-plugin-protocol/src/inbox.rs= =InboxModel= — upsert/retract, source attribution, closed =actions[]= vocabulary, coexistence ordering, action→=contribution/event=)
+    - [X] =activity-feed= (COMMERCIAL): commercial-tier plugins contribute informational per-user activity items into the per-user activity feed; the host owns ordering/virtualization and SANITIZES item text, extending the [[file:../../crates/ah-tui/tests/activity_feed_sanitization.rs][activity_feed_sanitization]] discipline to plugin content (ported into =crates/ah-plugin-protocol/src/sanitize.rs= — the fast crate cannot depend on =ah-tui=, which already depends on it); optional size-limited per-item frame (host model =crates/ah-plugin-protocol/src/activity.rs= =build_activity_feed= — gated so the payload is NEVER fetched on OSS, host-ordered, sanitized)
+    - [X] =slot=: tiny typed widget/frame contributions in host-managed inline locations (status bar, task-card badge, indicator) with host-owned size limits (=crates/ah-plugin-protocol/src/slot.rs= =place_slot= — clamp to location max + sanitize on both surfaces)
+    - [X] Tier gating: a contribution to a commercial-tier extension point is never loaded/fetched/rendered on an OSS deployment (mirrors =commercialAnalytics=/=promptFeed= gating), enforced STRUCTURALLY both in the fast crate (=crates/ah-plugin-protocol/src/extensions.rs= =DeploymentTier::admit_plugins=) and at the JS host load boundary (=js-libs/plugin-host/src/extension-points.ts= + =host.ts=: an OSS deployment never spawns a worker for a commercial plugin); the manifest =contributes= keys surface each extra's targets and tier
+    - NOTE (honest deferral): the fully wired on-screen SolidJS inbox/feed cards and the ah-tui status-bar/badge slot compositing are DEFERRED to the live app-integration follow-on (the same deferral that carried the SolidJS panel shell past X5) — the item CONTRACTS, tier gating, sanitization, and protocol messages are implemented and tested here in the fast =ah-plugin-protocol= crate + JS host; =ah-tui=/=ah-rest-server= were not modified (confirmed still building). The X3 verification tests exercise the host models directly, not a rendered screen.
+
+*** Verification
+    - test_name: test_inbox_item_actionable_and_attributed
+      file: crates/ah-plugin-protocol/tests/inbox_item.rs
+      description: A plugin inbox item appears in the dashboard inbox with its actions[] and source attribution, visibly distinct from agent task cards; an action click is delivered as contribution/event
+      status: passing
+    - test_name: test_activity_feed_item_gated_and_sanitized
+      file: crates/ah-plugin-protocol/tests/activity_feed.rs
+      description: An activity-feed item renders on the commercial platform (host-ordered, sanitized of ANSI/control/script payloads) and is absent — never fetched, never loaded (both structural load-gating and fetch-gating) — on an OSS deployment
+      status: passing
+    - test_name: test_slot_contribution_renders_inline
+      file: crates/ah-plugin-protocol/tests/slot.rs
+      description: A slot contribution renders in its host-managed location within size limits on both surfaces (oversized/hostile requests clamped + sanitized)
+      status: passing
+    - test_name: tier gating at the host load boundary
+      file: js-libs/plugin-host/tests/extension-points.test.ts
+      description: An OSS PluginHost never spawns a worker for a commercial-tier plugin (structurally absent from the admitted set); a commercial deployment loads both; default deployment is OSS. Plus host-side item sanitization of escape/control/script content
+      status: passing
+
+** X4: Services & Composition
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X1
+   :END:
+
+*** Deliverables
+    - [X] =provides= / =consumes= in the manifest with versioned interfaces and cardinality; the host resolves consumers to providers at load and hands over a registry handle (=forges.detect(repo) → [provider…]=), mirroring the [[file:../../crates/cloud-providers][cloud-providers]] ProviderRegistry / [[file:../../crates/ah-agents][ah-agents]] AgentExecutor idiom (=crates/ah-plugin-protocol/src/services.rs= — =ServiceInterface=/=VersionReq=/=Cardinality=, =parse_provides=/=parse_consumes=, =ServiceHost::register_provider=/=bind_consumer=/=resolve=, and the =RegistryHandle= with =providers()=/=detect()=; mirrored host-side in =js-libs/plugin-host/src/services.ts=)
+    - [X] Host-brokered cross-plugin calls (=service/invoke= / =service/result=) with capability + rate-limit enforcement at the boundary; NO peer-to-peer calls (=ServiceHost::invoke= is the sole call path — structural tenant-enablement + consume-grant check + fixed-window =RateLimit=, then dispatch to the provider handler; every hop is recorded in the =BrokeredCall= audit log; a =ProviderRef= carries identity only, no callable, so there is no peer path; wire types =ServiceInvokeParams=/=ServiceResultParams= with flattened unknown-field catch-alls + schema defs)
+    - [X] The credential-ownership property: a consumer reaches provider data only through the broker and never holds the provider's secrets (the provider handler runs in the PROVIDER's =CallContext=, so only it reads the provider's secret via the X2 =SecretStore=/=CapabilityBroker=; the consumer receives only the normalized value and, lacking the grant, cannot read the secret by name)
+    - [X] Version negotiation + unknown-field preservation for service interfaces (same discipline as the host protocol) (=services::negotiate= — same-major, agree on the lower minor; =ServiceInvokeParams=/=ServiceResultParams= preserve unknown newer-minor fields across a serialize round-trip and validate against the shared schema)
+
+*** Verification
+    - test_name: test_consumer_bound_to_registered_providers
+      file: crates/ah-plugin-protocol/tests/services.rs
+      description: A consumer with cardinality "many" receives a registry handle enumerating all registered providers of the interface (adding a second provider makes it appear with no consumer change); mirrored in js-libs/plugin-host/tests/services.test.ts
+      status: passing
+    - test_name: test_cross_plugin_call_is_brokered_and_scoped
+      file: crates/ah-plugin-protocol/tests/services.rs
+      description: A service call routes through the host (recorded in the broker audit log), is capability-checked and rate-limited (a rate-limit breach is rejected), and never occurs peer-to-peer; a non-consumer and a cross-tenant consumer are denied at the boundary; mirrored in js-libs/plugin-host/tests/services.test.ts
+      status: passing
+    - test_name: test_consumer_cannot_access_provider_secret
+      file: crates/ah-plugin-protocol/tests/services.rs
+      description: The consumer obtains normalized data via the broker but has no access to the provider's credential (the secret value never appears in the result and a direct read by the consumer is denied at the capability boundary); mirrored in js-libs/plugin-host/tests/services.test.ts
+      status: passing
+
+** X5: repo-stats Worked Example + Providers + CI Metrics
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X3, X4
+   :END:
+
+*** Deliverables
+    - [X] The =forge.provider= and =ci.provider= interfaces (defined by repo-stats initially; drafted in [[file:../specs/Forge-CI-Provider-Contracts.md][Forge & CI Provider Contracts]]) — normalized model + capabilities implemented in =crates/ah-plugin-protocol/src/providers.rs=; the wire =forge.provider@1= / =ci.provider@1= methods answered by real provider workers in =js-libs/plugin-host/tests/fixtures/plugins-live-x5/{github,gitlab,ci-x,gitea}=
+    - [X] =github= + =gitlab= provider plugins: own the token/egress/webhook and normalize commits/PRs/reviewers into the common model from RECORDED API-response fixtures (T1 discipline, no live network) — Rust normalizers =normalize_github=/=normalize_gitlab= (=providers.rs=) + live worker plugins that hold the secret (injected only into the provider worker) and answer brokered calls
+    - [X] A =ci-x= provider plugin: run/job status, durations, and =fetchMetrics= over the CI custom-metrics artifact (=providers.rs= =normalize_ci_runs=/=ci_provider_handler= + =plugins-live-x5/ci-x=)
+    - [X] The CI per-file custom-metrics scheme: =.ah/metrics/*.jsonl= records ({metric, value, unit?, file?, labels?, ts?}) parsed (=parse_metrics_jsonl=) and ingested (=ingest_ci_metrics=) into the X2 timeseries store keyed by =(plugin, project, file, metric)= (series name =project/file/metric=), queryable per file
+    - [X] The =repo-stats= aggregator: platform-agnostic (ZERO forge-/CI-vendor code, asserted at the source level) panel (merged commits/PRs, PRs-waiting-for-review spans, human-reviewer stats, CI status, avg CI job time per project, custom-metric count) + actionable =inbox-item=s (pr.review-requested, ci.broken) computed ONLY through the X4 registry handle — Rust =crates/ah-plugin-protocol/src/repo_stats.rs= + the live consumer =plugins-live-x5/repo-stats/index.mjs=. NOTE (honest deferral): the on-screen SolidJS Analytics-route panel/inbox card rendering remains DEFERRED (as in X1/X3); X5 delivers + tests the data/composition/live-worker delivery, not a rendered SolidJS screen. The optional commercial =work-activity= sibling was not added in X5 (the tier-targeting seam is already proven by X3).
+    - [X] LIVE delivery (X4's deferred half made real): repo-stats consumes providers through the registry over LIVE =worker_threads= =service/invoke= / =service/result= — real provider workers answering real wire messages via the host broker (=js-libs/plugin-host/src/live-services.ts= =LiveServiceHost= + =src/worker.mjs= service round-trip), proven end to end with distinct non-main worker thread ids + the brokered audit log
+
+*** Verification
+    - test_name: test_repo_stats_renders_over_swappable_providers
+      file: crates/ah-plugin-protocol/tests/repo_stats.rs
+      description: (golden, in-process registry) repo-stats produces its panel + inbox contributions using only the provider registry, unchanged when a second forge provider is added; the live variant proves real workers over the wire (brokered audit log + distinct worker thread ids)
+      status: passing
+    - test_name: renders its panel + inbox composing providers ONLY through the registry, over real workers
+      file: js-libs/plugin-host/tests/repo-stats-live.test.ts
+      description: (LIVE worker_threads) the same panel + inbox are produced over REAL provider workers through the broker, not an in-process fake.
+      status: passing
+    - test_name: is unchanged when a second forge provider is added — the SAME panel grows
+      file: js-libs/plugin-host/tests/repo-stats-live.test.ts
+      description: (LIVE worker_threads) adding a second forge provider grows the SAME panel with no aggregator change.
+      status: passing
+    - test_name: test_ci_per_file_metrics_ingested_as_timeseries
+      file: crates/ah-plugin-protocol/tests/repo_stats.rs
+      description: A .ah/metrics JSONL artifact with per-file records is ingested into the X2 plugin-namespaced timeseries store keyed by (plugin, project, file, metric) and is queryable per file (two coverage points for src/router.rs, isolated from src/store.rs and the webui bundle metric)
+      status: passing
+    - test_name: test_new_forge_added_without_aggregator_change
+      file: crates/ah-plugin-protocol/tests/repo_stats.rs
+      description: (golden, in-process registry) Installing an additional forge.provider plugin (a brand-new gitea package) surfaces its repos in repo-stats with NO change to the byte-identical repo-stats source, asserted at the source level (the aggregator names no platform) and behaviorally (the new forge's repo appears)
+      status: passing
+    - test_name: surfaces a brand-new forge with NO change to the byte-identical repo-stats source
+      file: js-libs/plugin-host/tests/repo-stats-live.test.ts
+      description: (LIVE worker_threads) Installing an additional forge.provider plugin (a brand-new gitea package) surfaces its repos in repo-stats with NO change to the byte-identical repo-stats source, asserted at the source level (the aggregator names no platform) and behaviorally (the new forge's repo appears)
+      status: passing
+
+** X6: Stabilize v1 Contracts
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X5
+   :END:
+
+*** Deliverables
+    - [X] Freeze v1 of the Plugin Protocol, the four extension-point contracts, and the promoted service interfaces; document the back-compat guarantee and the experimental → stable promotion of any remaining =experimental:true= contracts. FROZEN version constants: =PROTOCOL_MAJOR=1=/=PROTOCOL_MINOR=0= (Rust =messages.rs= + JS =protocol.ts=), the four =FROZEN_EXTENSION_POINTS=, and the two promoted =FROZEN_SERVICE_INTERFACES= (=forge.provider@1=, =ci.provider@1=) in =crates/ah-plugin-protocol/src/conformance.rs=. The freeze is MACHINE-CHECKABLE: a recorded baseline (=fixtures/v1-baseline/contract-v1.json=) pins the SHA-256 of the schema + every golden packet, so any wire-contract drift trips =test_v1_contracts_frozen_and_documented=. The back-compat guarantee is written in =Plugin-Framework.md= §"V1 Contract Freeze" and embedded as =V1_BACKCOMPAT_GUARANTEE=. This freezes the CONTRACT SURFACE only; the FEATURE stays behind the off-by-default =experimental.plugins= flag.
+    - [X] A conformance/mock harness plugin authors run against a contract version (host mock + plugin mock) — the graduation of the T0 schema + golden-packet tiers into a published, versioned contract test-kit — so future contract changes are cheap to re-validate (=crates/ah-plugin-protocol/src/conformance.rs= =MockHost=/=MockPlugin=/=run_conformance= + =check_compatibility=; mirrored in =js-libs/plugin-host/src/conformance.ts=). The =check_compatibility= checker combines a structural =$defs= diff (new required field / removed-or-retyped property / removed definition) with golden re-validation (a frozen producer packet that no longer validates) to classify a candidate contract as additive (a legal new minor) or breaking (a required major bump).
+    - [X] Marketplace packaging: the decided manifest location + packaging format, install/enable/disable/capability-grant flows, and version-compatibility checks at install (=crates/ah-plugin-protocol/src/marketplace.rs= =HostContract=/=plan_install=/=commit_install=/=disable=; mirrored in =js-libs/plugin-host/src/marketplace.ts=). =plan_install= rejects a plugin needing a protocol major/minor or a KNOWN service-interface version the host cannot satisfy; =commit_install= surfaces the requested capabilities for a grant decision and records the install (grants snapshotted into the X2 =CapabilityBroker=) only on full approval; a declined grant aborts. Enable/disable are the presence/absence of the =(tenant, plugin)= install row.
+    - [X] Finalize Extras marketplace packaging: the extra manifest (=ah-extra.json=) + per-plugin =ah-plugin.json=, install/enable/disable/capability-grant flows, and bundling of third-party-agent skills/plugin files (=ExtraBundle=/=parseExtraBundle= parse the =parts.{plugins,agentSkills,assets}= envelope; the =hello-panel= reference extra ships both manifests). Naming reconciliation is consistent: the legacy =Extras-Framework.md= installer doc is renamed to =Cloud-Setup-Mixins.md= with references repointed (including the stale =ah-notification-routing= =SinkKind= doc comment, now pointed at =Plugin-Framework.md=). NOTE (honest deferral): the on-screen live-app UI integration (the SolidJS Analytics-route panel/inbox/feed shell + ah-tui slot compositing) remains DEFERRED to the live app-integration follow-on — X6 completes the CONTRACT surface, not the rendered screen; the third-party-agent skill/asset install is enumerated by =ExtraBundle= but its landing into =ah-agents= is delegated, not wired here.
+
+*** Verification
+    - test_name: test_v1_contracts_frozen_and_documented
+      file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
+      description: The v1 protocol/extension-point/service contracts are versioned (frozen constants), frozen (the recorded SHA-256 baseline matches the live schema+golden set), and carry a documented back-compat guarantee (embedded const + spec §"V1 Contract Freeze"); mirrored in js-libs/plugin-host/tests/x6-conformance.test.ts
+      status: passing
+    - test_name: test_conformance_harness_flags_breaking_change
+      file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
+      description: The conformance harness detects a breaking contract change between two protocol versions — a new-required-field v2 and a retyped-field v2 are both flagged (structurally AND by golden re-validation) while an additive-only v2 (new optional field + new definition) is NOT flagged; mirrored in js-libs/plugin-host/tests/x6-conformance.test.ts
+      status: passing
+    - test_name: test_marketplace_install_enforces_version_and_capabilities
+      file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
+      description: Installing a plugin checks protocol/interface version compatibility (rejecting an incompatible protocol major, a too-new protocol minor, and an unsatisfiable known-interface major) and prompts for / records its requested capability grants (a declined grant aborts the install; a granted secret authorizes, an un-requested capability is denied; disable drops the row); mirrored in js-libs/plugin-host/tests/x6-marketplace.test.ts
+      status: passing
+
+** X7: Live App Integration — render the frozen contracts in the real product
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X6
+   :END:
+
+   Mounts the frozen v1 contracts in the running WebUI (SolidStart) + TUI (ratatui)
+   product, behind the off-by-default =experimental.plugins= flag. Delivered as
+   focused sub-passes (each its own commit): X7a WebUI panel render, X7b dashboard
+   inbox/activity cards, X7c TUI on-screen, X7d ExtraBundle→ah-agents skill landing.
+
+*** Deliverables
+    - [X] X7a WebUI panel render: =ah-rest-server= serves plugin =panel/web/frame= frames over the real SSE/WS fan-out — =GET /api/v1/plugin/frames= (SSE) + =POST /api/v1/plugin/events=, mounting the frozen =plugin_frame_relay= seam, both 404 unless =experimental.plugins= (proven over real TCP by =crates/ah-rest-server/tests/plugin_frames_route.rs=); the SolidStart Analytics route (=webui/app/src/routes/(app)/analytics/index.tsx=) mounts the mini-LiveView client runtime + a panel-container (CSS grid + scope tab strip); the =repo-stats= panel renders live in the browser and a =data-ah-action= click round-trips to a morphed frame, behind =experimental.plugins=; default (flag off) product unchanged. The browser e2e subscribes to the IDENTICAL =panel/web/frame= SSE wire served by an out-of-process host running the real X5 workers (the WebUI mock harness cannot host Node =worker_threads=); the Rust route serving that exact wire is proven separately, per the framework's wire-seam decoupling discipline. REMAINING (later X7): the deployed running-host → =ah-rest-server= =PluginFrameHub= production feed is not yet wired — X7a proves the route and the wire, but no live host yet pushes frames into the server's hub (a test pushes them); a deployed server does not auto-emit frames until that glue lands.
+    - [X] X7b dashboard inbox + activity cards: plugin =inbox-item=s render as actionable cards in the dashboard Input-Required inbox (attributed, distinct from agent task cards; action clicks round-trip as =contribution/event=); =activity-feed= items render in the per-user activity feed (commercial-gated); flag off / OSS → absent. =ah-rest-server= gains the sibling transport routes =GET /api/v1/plugin/inbox= (SSE host-ordered inbox card snapshots) + =GET /api/v1/plugin/activity= (SSE host-ordered/sanitized activity snapshots, additionally commercial-gated), both mounting the frozen =ah_plugin_protocol::relay= seam over the frozen =InboxModel= / =build_activity_feed= host models, all 404 unless =experimental.plugins= (activity additionally 404 on OSS) — proven over real TCP by =crates/ah-rest-server/tests/plugin_inbox_activity_route.rs=. The SolidStart dashboard mounts =LivePluginInbox= (=webui/app/src/components/plugins/LivePluginInbox.tsx=, gated on =experimentalPlugins=) rendering host-owned typed cards, source-attributed and distinct from agent task cards, with the closed =actions[]= vocabulary as buttons whose clicks round-trip as =contribution/event= (dismiss → terminal → the card drops out); the Analytics screen mounts =LivePluginActivity= (=webui/app/src/components/plugins/LivePluginActivity.tsx=, gated on =experimentalPlugins= AND =commercialAnalytics=). The browser e2e drives real Chromium against the real SSR app and subscribes to the IDENTICAL =plugin.inbox.state= / =plugin.activity.state= SSE wire served by an out-of-process host running the real X5 =repo-stats= workers (inbox) + the commercial =work-activity= plugin (activity), per the framework's wire-seam decoupling discipline; the Rust routes serving that exact wire are proven separately. The JS host gains =InboxModel= / =buildActivityFeed= mirrors (=js-libs/plugin-host/src/{inbox,activity}.ts=). Default (flag off) product unchanged; on OSS the commercial activity payload is never fetched.
+    - [X] X7c TUI on-screen: =ah-tui= renders the plugin panel container (=LivePluginPanels=/=PanelContainer=) on the real Analytics screen + slot compositing (status bar / task-card badge) in the dashboard, behind the flag. The Analytics screen (=crate::view::analytics_view::render_analytics_screen=) carries an =Option<AnalyticsPluginSurface>= on its =AnalyticsViewModel= that is populated only behind =experimental.plugins=; when present it reserves a bottom band and status row, VT-parses the focused panel's streamed ANSI frame into cells via the frozen =ah_plugin_protocol::compositor=, draws the container-owned tab strip, repositions the container to its host-allocated =Rect= (=LivePluginPanels::place=, with =on_resize= emitting =contribution/resize= on the event path), and composites a host-placed =PlacedSlot= (clamped + sanitized by =place_slot=) into the status-bar location. With the flag off the surface is =None=: the layout, sections, and drawing are byte-identical to today (the committed =snapshot_analytics_screen= goldens still pass unchanged). Proven headlessly by =crates/ah-tui/tests/tui_analytics_plugin_panel_tests.rs= over the ratatui =TestBackend= buffer harness. REMAINING (later X7, same glue as X7a/X7b): the running-host → live TUI Analytics screen feed is not yet wired — no production dashboard-loop call site attaches the surface or pushes =panel/tui/frame= streams into it yet (the test attaches it and sets a frame); the compositing path is proven, but a running =ah-tui= does not auto-populate the surface until that glue lands.
+    - [X] X7d ExtraBundle → ah-agents skill landing: installing an extra lands its bundled third-party-agent skills / plugin files (=ExtraBundle.parts.agentSkills=) into the agent adapter layer (=ah-agents=) at install time. Implemented as =ah_agents::install_extra_agent_skills= (module =crates/ah-agents/src/extras_install.rs=), which reuses EX2's exact per-agent skill-directory convention (=skills_root_for=): each bundled skill lands as =<root>/.claude/skills/<name>/SKILL.md= (+ =.codex/=, =.cursor/= for the skill-capable agents), the skill name taken from the file's front-matter =name:= (else its dir/file stem). Landing is gated on =experimental.plugins= via the frozen =ah_plugin_protocol::gate::plugins_enabled= choke point (flag off → lands nothing) and an extra with no =agentSkills= is a strict no-op. Enable/disable reconciliation mirrors EX2 =materialize=/=teardown=: install returns the exact landed set and =uninstall_extra_agent_skills= removes precisely those files (pruning the now-empty per-skill dirs), so a disabled/removed extra leaves no skill active. NOTE (same glue as X7a/X7b/X7c): the primitive is not yet auto-invoked by a production install call-site — the running-host → adapter install wiring lands with the shared auto-feed glue below.
+
+*** Verification
+    - test_name: test_webui_analytics_renders_plugin_panel_live
+      file: webui/e2e-tests/tests/plugin-panel-live.spec.ts
+      description: With experimental.plugins on, the SolidStart Analytics screen renders the repo-stats plugin panel with live streamed content and a data-ah-action interaction round-trips to a new frame; with the flag off the panel is absent and the default screen is unchanged (browser/e2e). The ah-rest-server plugin frame transport (GET /api/v1/plugin/frames SSE + POST /api/v1/plugin/events, mounting plugin_frame_relay) is proven by crates/ah-rest-server/tests/plugin_frames_route.rs.
+      status: passing
+    - test_name: test_dashboard_inbox_and_activity_cards_render
+      file: webui/e2e-tests/tests/plugin-inbox-activity.spec.ts
+      description: A plugin inbox-item appears as an actionable, source-attributed card in the dashboard inbox (distinct from agent task cards; an action click round-trips) and a commercial activity-feed item renders only on the platform; both absent when the flag is off / on OSS (browser/e2e against the real SSR app). The ah-rest-server inbox/activity transport (GET /api/v1/plugin/inbox + GET /api/v1/plugin/activity SSE, mounting the frozen relay over InboxModel/build_activity_feed, flag- and commercial-gated) is proven by crates/ah-rest-server/tests/plugin_inbox_activity_route.rs.
+      status: passing
+    - test_name: test_tui_analytics_renders_plugin_panel_and_slot
+      file: crates/ah-tui/tests/tui_analytics_plugin_panel_tests.rs
+      description: The ah-tui Analytics screen composites the plugin panel container into its Rect (VT-parsed repo-stats ANSI frame cells + container tab strip naming the open contribution, with the title carrying the frame's BOLD attribute) and a slot contribution renders in its host-managed status-bar location; with the flag off the panel + slot are absent and the standard metric sections render unchanged. Verified over ah-tui's ratatui TestBackend buffer harness.
+      status: passing
+    - test_name: test_extra_install_lands_agent_skills
+      file: crates/ah-agents/tests/extra_install_lands_agent_skills.rs
+      description: Installing an extra whose ah-extra.json declares bundled agentSkills genuinely lands those skill files into the ah-agents per-agent skill directories (=.claude/skills/<name>/SKILL.md=, =.codex/skills/…=, =.cursor/skills/…=) at install, with the bundled payload byte-for-byte, in an isolated temp root; an extra without agentSkills lands nothing (no skill tree created); the disable/removal reconciliation removes exactly the landed files and prunes the empty per-skill dirs; and with experimental.plugins off the landing path is inert. Verified against real on-disk files, not mocks.
+      status: passing
+
+** X8: Production Auto-Feed — a deployed system that actually serves plugins
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X7
+   :END:
+
+   The one remaining production glue: make a DEPLOYED server + TUI actually serve
+   live plugins (no test pushing frames). Model: =ah-rest-server= spawns and
+   supervises ONE flag-gated plugin-host subprocess; the host loads the installed
+   plugins, runs their =worker_threads=, and streams live frames/inbox/activity
+   into the server's =PluginFrameHub=; the WebUI and TUI consume from the server;
+   install activates plugins. Sub-passes (each its own commit): X8a server↔host
+   lifecycle + web auto-feed, X8b TUI auto-feed, X8c install activation,
+   X8d endpoint wiring (a real API install activates a plugin).
+
+*** Deliverables
+    - [X] X8a Host lifecycle + web auto-feed: behind =experimental.plugins=, =ah-rest-server= spawns and supervises ONE plugin-host subprocess (crash → restart with backoff; clean shutdown, no orphan). A host "serve" mode connects to the server over the Plugin Protocol (stdio/socket), loads the installed plugins + runs their =worker_threads=, and streams live =panel/web/frame= + =plugin.inbox.state= + =plugin.activity.state= into the server's =PluginFrameHub= — so a DEPLOYED server auto-emits on =GET /api/v1/plugin/{frames,inbox,activity}= with NO test pushing. Browser =contribution/event= POSTs route back through the server → host → plugin. Flag off → no host spawned, routes 404.
+    - [X] X8b TUI auto-feed: behind the flag, the =ah-tui= dashboard loop attaches the =AnalyticsPluginSurface= and streams =panel/tui/frame= from the running host (via the server it already talks to), so a running =ah-tui= auto-populates the plugin panel + status-bar slot with NO test setting the frame; key/resize events route back to the host. Flag off → surface stays =None= (default TUI byte-identical).
+    - [X] X8c Install activation: the server-owned activation flow (=ah_rest_server::plugin_install::install_extra=) BOTH lands the extra's agent skills (=ah_agents::install_extra_agent_skills=, X7d) AND makes the plugin LIVE in the running host — it stages the plugin package into the supervised host's =plugins_dir= and calls =PluginHostSupervisor::reload()=, which cleanly restarts the host child so =serve.ts= re-discovers the full plugin set and the new plugin's workers stream frames/inbox into the shared hub (its panel/inbox appear over the existing feed). =disable_extra= reverses both: it reconciles the landed skills (=ah_agents::uninstall_extra_agent_skills=), drops the plugin package from =plugins_dir=, and reloads — so the plugin's frames stop. Off-gate the whole flow is a strict no-op (returns =None=, nothing staged/landed/reloaded). This flow is proven end-to-end against a real supervised host as the server-owned call-site primitive (X8d then mounts the deployed endpoint that invokes it).
+    - [X] X8d Endpoint wiring: a flag-gated production HTTP endpoint invokes the X8c activation flow on the RUNNING supervised host, so a real API install now activates a plugin end-to-end. =POST /api/v1/plugin/extras/install= resolves an extra reference (its =ah-extra.json= → =ExtraBundle=), calls =plugin_install::install_extra= against the same supervised host + shared =PluginFrameHub= the deployed server runs (reached via a process-wide =Weak= registration the server makes right after =spawn_if_enabled=, so it never keeps the child alive past teardown), and returns the activated plugin id + landed skills; =POST /api/v1/plugin/extras/disable= reverses it (reconciles skills, drops the plugin, reloads). Both are mounted in =plugin_install::routes()= and merged in =server.rs= alongside the frame routes, and both =404= when =experimental.plugins= is off. This is DISTINCT from the legacy env-setup =POST /api/v1/extras/install= components installer, which is untouched. Flag off → endpoint 404, nothing staged/landed/reloaded; default product byte-identical.
+
+*** Verification
+    - test_name: test_deployed_server_auto_serves_plugin_frames
+      description: With experimental.plugins on, the SAME spawn_if_enabled path a deployed ah-rest-server uses spawns + supervises a REAL tsx serve.ts host that loads the X5 repo-stats worked example over real worker_threads and auto-feeds the shared PluginFrameHub; a live HTTP/SSE client reads real repo-stats-derived panel frames (repo-stats:repo-overview, provider-derived content) and the inbox snapshot (pr.review-requested) off the production routes with NO test push. The commercial activity auto-feed path is exercised end-to-end separately by X9a (test_commercial_activity_autofeeds_from_supervised_host) against a real commercial work-activity fixture; on this OSS (commercial-off) host the activity route stays 404. With the flag off no host is spawned and the routes 404.
+      file: crates/ah-rest-server/tests/plugin_host_supervisor_autofeed.rs
+      status: passing
+    - test_name: test_host_subprocess_supervised_and_recovers
+      description: The spawned plugin-host subprocess is supervised — a crash restarts it with backoff and frames resume; clean server shutdown terminates the host with no orphaned process
+      file: crates/ah-rest-server/tests/plugin_host_supervisor_autofeed.rs
+      status: passing
+    - test_name: test_tui_dashboard_auto_populates_plugin_surface
+      description: The ah-tui dashboard's live plugin feed (PluginSurfaceFeed — the same unit the production dashboard_loop wires behind experimental.plugins), flag on with a REAL supervised serve.ts host, auto-attaches the AnalyticsPluginSurface and composites the plugin panel (bold title VT-parsed from the live ANSI SGR) + status-bar slot from the /tui-frames SSE without a test setting the frame; flag off (route 404s) leaves the surface None and the screen byte-identical. The production dashboard_loop call-sites (resolve_plugin_feed + apply_pending on tick/open/key + key/resize round-trip) exist and compile; the full crossterm PTY loop is now integration-tested end-to-end by X9a (test_real_dashboard_loop_composites_live_plugin_panel_under_pty), which drives the REAL run_dashboard loop under a pseudo-terminal against a live supervised host and asserts the composited panel/slot cells
+      file: crates/ah-tui/tests/tui_dashboard_auto_populates_plugin_surface.rs
+      status: passing
+    - test_name: test_install_activates_plugin_end_to_end
+      file: crates/ah-rest-server/tests/plugin_install_activation.rs
+      description: A REAL supervised tsx serve.ts host serves a writable temp copy of the X5 base plugin set (which does NOT contain the target plugin), so the target's unique marker is absent from the live /api/v1/plugin/{frames,inbox} SSE. The production install flow (=plugin_install::install_extra=) then stages the purpose-built x8c-live plugin into the host plugins dir, lands its bundled agent skill as real on-disk SKILL.md files under .claude/.codex/.cursor (X7d), and reloads the running host — after which the marker appears LIVE on the SAME still-open frames + inbox SSE (the running host re-discovered it, not a caller-seeded restart). Disabling then removes the landed skills + the plugin package and reloads, and a fresh base frame arrives with the marker count frozen (the disabled plugin's frames stopped). A companion test asserts the flag-off install path is strictly inert (returns None; nothing staged/landed)
+      status: passing
+    - test_name: test_install_endpoint_activates_plugin
+      file: crates/ah-rest-server/tests/plugin_install_endpoint.rs
+      description: Drives the X8d endpoint THROUGH the HTTP layer end-to-end. A REAL supervised tsx serve.ts host serves a writable temp copy of the X5 base plugin set (without the target plugin) and is registered so the endpoint can reach it; the frames + inbox SSE are opened and the target x8c-live marker is confirmed ABSENT. A REAL HTTP POST (over TCP, not a Rust call) to =POST /api/v1/plugin/extras/install= returns 200 with activated:true, lands the bundled agent skill as real on-disk SKILL.md files under .claude/.codex/.cursor (X7d), stages the plugin, and — driven only by the endpoint — makes the marker appear LIVE on the SAME still-open frames + inbox SSE (the running host reloaded + re-discovered it). A REAL HTTP POST to =POST /api/v1/plugin/extras/disable= returns 200 with disabled:true, removes the landed skills + plugin package, and a fresh base frame arrives with the marker count frozen (the disabled plugin's frames stopped). A companion test asserts both endpoints 404 with the flag off and that nothing is staged/landed. The endpoints are DISTINCT from the untouched legacy =/api/v1/extras/install= installer
+      status: passing
+    - test_name: test_real_dashboard_loop_composites_live_plugin_panel_under_pty
+      file: crates/ah-tui/tests/tui_dashboard_pty_plugin_panel.rs
+      description: X9a — closes the X8 crossterm-PTY residual. Drives the REAL ah-tui =run_dashboard= crossterm loop (spawned via the mock-tui-dashboard binary, which builds the production TuiDependencies and calls run_dashboard) inside a real pseudo-terminal via the tui-testing harness, with experimental.plugins on and AH_PLUGIN_TUI_FRAMES_ADDR pointed at a live ah-rest-server whose X8a PluginHostSupervisor spawns the REAL tsx serve.ts host (X5 repo-stats over real worker_threads, streaming panel/tui/frame + slot/frame). The loop's own resolve_plugin_feed + tick-driven apply_pending pumps the /api/v1/plugin/tui-frames SSE into the Analytics screen, which composites each ANSI frame through the frozen VT compositor and renders it to the real crossterm backend on the PTY. The test asserts, against the vt100-parsed composited cells of the LIVE loop's terminal output, the plugin panel tab strip (repo-stats:repo-overview), the VT-parsed panel title carrying the live ANSI SGR-1 BOLD attribute, the provider-derived body, and the status-bar slot (>=2 repo-stats: occurrences = tab + slot). Level (honest): a real-loop-under-PTY test with a live host feed; the Analytics screen is opened via a gated startup seam (AH_TUI_OPEN_ANALYTICS_ON_START) rather than a Ctrl+G keystroke, because keystroke delivery through the basic test PTY is a documented crossterm limitation (every input-driven dashboard_integration_tests case is =#[ignore]=d for exactly this reason) — everything after the open (loop, tick pump, VT compositing, render to the real terminal) is the unmodified production path. A companion case proves the flag-off loop attaches no surface and renders no plugin content. The mock-tui-dashboard binary is pre-built by the build-mock-tui-dashboard nextest setup script (outside the per-test timeout).
+      status: passing
+    - test_name: test_commercial_activity_autofeeds_from_supervised_host
+      file: crates/ah-rest-server/tests/plugin_activity_autofeed.rs
+      description: X9a — closes the X8 commercial-activity residual. Adds a real commercial =work-activity= plugin fixture (js-libs/plugin-host/tests/fixtures/plugins-live-activity, targeting the commercial activity-feed extension point and pushing informational activity/item s) and drives it end-to-end through the X8a PluginHostSupervisor + the real serve.ts host + the X7b/X8 activity relay. With experimental.plugins + the commercial capability ON, the supervised host loads the plugin in a real worker_thread, streams each activity/item up its stdout, and the supervisor feeds them through the frozen host-ordered + host-sanitized build_activity_feed into the shared PluginFrameHub, so a live SSE client reads the activity cards off GET /api/v1/plugin/activity with NO test push — host-ordered (the sortKey=1 review item leads the sortKey=2 issue item pushed first) and sanitized (no ANSI). A companion case proves that on OSS (commercial off) the activity route is 404 (never fetched) AND the supervised host tier-gates the commercial plugin out before spawning any worker (deploymentAdmitsPlugin in serve.ts), so nothing is ever emitted.
+      status: passing
+
+** X9: Multi-Tenant Execution/State Model
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X8
+   :END:
+
+   Two follow-ups on top of the deployed system. X9a (completed) closed the two
+   X8 residuals — the crossterm-PTY dashboard loop and the commercial-activity
+   auto-feed (see the X8 Verification entries =test_real_dashboard_loop_composites_live_plugin_panel_under_pty=
+   and =test_commercial_activity_autofeeds_from_supervised_host=). X9b introduces
+   the **hybrid multi-tenant execution/state model**: a plugin declares, per
+   contribution and per service, a =scope: "shared" | "tenant"= (default
+   =tenant=, the safest). The host runs two tiers — a **shared tier**
+   (tenant-agnostic work that runs ONCE with no tenant =CallContext=, so it
+   structurally cannot be granted or read tenant secrets/data, and whose output is
+   reusable across every tenant) and a **tenant tier** (work touching tenant
+   secrets/data/config that runs per-tenant with a tenant =CallContext= and
+   tenant-namespaced state — the X2 keying). X9b-1 (this pass) is the
+   host-model/contract level; X9b-2 is the deployed tenant-aware wiring.
+
+   NOTE (unification cross-reference): plugin *install + enablement* unify
+   with the Extras subsystem under the corrective series
+   [[file:Extras.milestones.org][Extras EX10–EX17]]. The standalone
+   =ah-extra.json= ExtraBundle folds into the unified =extra.toml= superset as a
+   =[[ui_plugins]]= entry (EX10), and the per-=(tenant, plugin)= enablement below
+   — today the ephemeral =AH_PLUGIN_HOST_ENABLEMENT_FILE= that boot does not
+   rehydrate — is REPLACED by the =extras.<name>.enabled= keys of the =extras=
+   config fragment (EX11), so the file becomes a projection derived from the
+   merged configuration that survives restart. No
+   milestone here is duplicated: this framework keeps its execution/state/tenant
+   model; the manifest + enablement source-of-truth move to the Extras series.
+
+*** Deliverables
+    - [X] X9b-1 Scope model + shared/tenant tiers (host-model/contract level).
+      - [X] =scope= in the manifest/contract: an optional =scope: "shared" | "tenant"= (default =tenant=) parsed on contributions and services. Added to the Rust types (=TenancyScope=, =scoped_contributions=, =parse_provides_scoped= / =parse_consumes_scoped=), the shared JSON Schema (a =TenancyScope= =$def= + an optional =scope= on =PanelContribution=, additive), and the JS mirror (=tenancyScopeFromManifest=, =parseProvidesScoped= / =parseConsumesScoped=, =scopedUnits=). Frozen-v1 additive discipline preserved — =scope= is a new optional field, unknown-field preservation intact; the v1 baseline was deliberately re-blessed for the additive schema =$def= (only =schema_sha256= changed) and the X6 freeze/conformance tests still pass.
+      - [X] Shared-tier execution context: =CallContext::shared(plugin)= (no tenant) alongside the existing tenant =CallContext::new(tenant, plugin)=. The =CapabilityBroker= DENIES every tenant-scoped resource (secrets, =data.read=, timeseries, and every other tenant-keyed capability) to a shared context structurally — a shared call has no tenant, so it cannot resolve tenant-keyed state (new =CapabilityError::SharedContextDeniedTenantResource=); only tenant-agnostic egress (=network=) is reachable. A tenant-tier call keeps the exact X2 behavior. Shared installs are keyed by plugin only (=install_shared=).
+      - [X] Shared vs tenant state partitioning: a tier-partitioned =HostStateStore= keyed by =StateNamespace= (=Shared= | =Tenant(tenant)=, derived from the =CallContext=). Shared-tier state lives under one shared namespace (common to all tenants); tenant-tier state stays tenant-namespaced (X2 isolation). A tenant read layers its own namespace over the common shared namespace (shared is read-only from a tenant context); a shared read sees only shared state.
+      - [X] Host wiring (model level): =planExecutions= turns a plugin's declared scopes + a tenant set into the concrete executions — ONE shared execution (no tenant) for all shared-scope units, and one per-tenant execution for the tenant-scope units; the simplest correct model (a shared context with no tenant for shared units, a per-tenant context for tenant units). Everything stays behind =experimental.plugins=. Deployed tenant-aware worker wiring is X9b-2.
+    - [X] X9b-2 Deployed tenant-aware path: the shared/tenant tiers are wired into the DEPLOYED supervised host end to end, and the per-tenant enablement isolation is proven on the LIVE SSE path.
+      - [X] Per-`(tenant, plugin)` enablement: enabling a plugin is scoped to a tenant. A process-wide enablement registry (=plugin_tenancy.rs=) is serialized to the =AH_PLUGIN_HOST_ENABLEMENT_FILE= the supervised host reads on (re)spawn (absent ⇒ the single-tenant default: every discovered plugin enabled for the default tenant =t1=, so X8/X9a callers are unaffected). =POST /api/v1/plugin/{enable,disable}= (`{tenant, plugin}`) mutate it + reload the running host, so a change goes LIVE without a caller-seeded restart; enabling for tenant A never enables for tenant B (distinct rows).
+      - [X] Shared vs tenant execution over real worker_threads (=serve.ts= / =live-services.ts= / =worker.mjs= realize =planExecutions=): a plugin's =scope:"shared"= contributions run in ONE shared worker (no tenant =CallContext=) whose frames are tagged with the enabled-tenant list and fanned to each; its =scope:"tenant"= contributions run one worker PER enabled tenant, tenant-tagged. Worker records are keyed by =(tenant, plugin)= so a plugin runs concurrently for many tenants; the =CallContext.tenant/scope= flow into the worker so a plugin is scope-aware.
+      - [X] Tenant dimension on the SSE routes + hub: =GET /api/v1/plugin/{frames,inbox,activity,tui-frames}= resolve a tenant (=X-AH-Tenant= header / =?tenant==, default =t1=). The =PluginFrameHub= keeps a SEPARATE broadcast channel per tenant; the supervisor's frame pump routes each host-tagged frame — a tenant-tier frame to its producing tenant's channel only, a shared-tier frame fanned to exactly the enabled tenants' channels — so a subscriber for tenant B receives B's tenant-tier frames plus shared-tier frames of plugins enabled for B, and NEVER another tenant's tenant-tier frames (Q1). Per-tenant inbox models live per-child so a disable+reload drops the disabled plugin's items.
+      - [X] Multi-tenant items closed: deployed per-tenant enablement isolation is proven end-to-end on the live path (Q1), and the hybrid shared/tenant tiers run on the live deployed host (Q2 — one shared execution serves every enabled tenant while tenant-tier stays isolated).
+      - [X] Viewer→tenant client wiring + server authorization ("client sends + server authorizes"): the production clients now DERIVE the tenant from the authenticated viewer and SEND it, and the routes ADDITIONALLY authorize it against the session. The WebUI plugin surfaces (=LivePluginPanels=/=LivePluginInbox=/=LivePluginActivity=) append =?tenant=<tenantId>= (the viewer's tenant from =/api/v1/user/me= via =PlatformContext= — exactly the identifier the server authorizes against; an org IS a tenant, so =org_members.org_id= references =tenants(id)=) to the =EventSource= URL and open it with =withCredentials: true= so the same-origin session cookie reaches the server, and the events =POST= additionally sends the =X-AH-Tenant= header; when the viewer's tenant is unknown nothing is appended and credentials stay off (default single-tenant path unchanged). The =ah-tui= dashboard sends =X-AH-Tenant= on its =tui-frames= GET + event/resize POSTs, sourced from =AH_PLUGIN_TENANT= (mirroring =AH_PLUGIN_TUI_FRAMES_ADDR=); unset ⇒ header omitted (byte-identical). Server-side, the =GET /api/v1/plugin/{frames,inbox,activity,tui-frames}= and =POST /api/v1/plugin/{events,resize}= handlers read the authoritative =TenantContext= the tenant middleware injects: when the request is genuinely AUTHENTICATED (a non-default, non-tenant-zero context), THAT tenant is authoritative and a client that supplied a DIFFERENT =?tenant==/=X-AH-Tenant= is rejected =403= (never silently served the wrong or the client's tenant); when there is no authenticated session (single-user default, tests, headless) the handlers fall back to the exact header/=?tenant==/default-=t1= resolution as before, byte-identical. Proven by =crates/ah-rest-server/tests/plugin_tenant_authorization.rs= (authenticated viewer for tenant A is 403 for =?tenant=B= and receives only A's frames; the unauthenticated header path is preserved), the existing Q1/Q2 isolation tests (unmodified, still green), a WebUI vitest asserting the =EventSource= carries =?tenant=<orgId>= + =withCredentials= only when the org is known, and an =ah-tui= test asserting the outgoing GET/POST bytes carry =X-AH-Tenant= only when configured.
+
+*** Verification
+    - test_name: test_shared_scope_runs_once_without_tenant_context
+      file: crates/ah-plugin-protocol/tests/scope_model.rs
+      description: A shared-scope service (parsed from a manifest with =scope: "shared"=) runs in a SINGLE shared execution with no tenant =CallContext=; a computation counter proves it executes exactly once, and its one result (written to the shared state namespace) is read back identically by tenant A and tenant B — one computation serves every tenant, not two separate runs. The JS mirror (=js-libs/plugin-host/tests/scope.test.ts=) additionally asserts =planExecutions= produces exactly one shared (no-tenant) execution across a two-tenant set.
+      status: passing
+    - test_name: test_shared_tier_cannot_read_tenant_secrets_or_data
+      file: crates/ah-plugin-protocol/tests/scope_model.rs
+      description: A shared =CallContext= is DENIED tenant secrets, =data.read=, and tenant timeseries at the =CapabilityBroker= (=SharedContextDeniedTenantResource=) — proven with real denied =SecretStore::get= / =TenantAnalytics::query= / =TimeseriesStore::append=/=query= attempts AND direct =authorize= checks, even when the shared install was GRANTED those caps (the denial is structural, not grant-driven). A tenant =CallContext= reads its own secret/data/timeseries successfully, and a shared context may still reach an allow-listed public host (=network=). Mirrored in the JS host.
+      status: passing
+    - test_name: test_tenant_scope_state_isolated_across_tenants
+      file: crates/ah-plugin-protocol/tests/scope_model.rs
+      description: Tenant-tier state written under tenant A (both a timeseries append and a =HostStateStore= write) is invisible to tenant B — B's query returns empty and there is no =(tenant-b, …)= namespace at all (isolation is in the key, extending X2 to the scoped model). Shared-tier state written once (no tenant) is common to both A and B via the tenant-over-shared read fallback, and a tenant write cannot mutate the shared partition. Mirrored in the JS host.
+      status: passing
+    - test_name: test_deployed_per_tenant_enablement_isolation
+      file: crates/ah-rest-server/tests/plugin_tenancy_isolation.rs
+      description: The Q1 test, on the LIVE deployed path. With =experimental.plugins= on it starts the REAL supervised =tsx serve.ts= host, subscribes tenant A and tenant B to the real =GET /api/v1/plugin/{frames,inbox}= SSE routes (=X-AH-Tenant=), then ENABLES a plugin for tenant A ONLY over the real =POST /api/v1/plugin/enable= endpoint (rewrites the enablement file + reloads the host). It asserts the plugin's panel + inbox appear LIVE on A's stream (content produced by the running host over real worker_threads, NOT test-injected) and are ABSENT on B's over a bounded window; then ENABLES for B and asserts it appears for B (while B never carried A's tenant-tagged content); then DISABLES for A and asserts A's heartbeat frames STOP while B's keep arriving. Tenant B never receives tenant A's tenant-tier frames — the isolation is a routing fact of the per-tenant hub channels, not a filter the test sets.
+      status: passing
+    - test_name: test_deployed_shared_tier_broadcasts_tenant_tier_isolated
+      file: crates/ah-rest-server/tests/plugin_tenancy_isolation.rs
+      description: The Q2 hybrid-tier test on the live deployed path. A =hybrid-beacon= plugin declares a =scope:"shared"= panel AND a =scope:"tenant"= panel; it is enabled for tenants A and B. The REAL supervised host runs the shared contribution in ONE shared worker (no tenant) that mints a per-execution nonce, and the tenant contribution once per tenant. The test asserts BOTH A's and B's live SSE feeds receive the shared panel carrying the SAME nonce (proving a single shared execution served both, not one run per tenant), while A's tenant-tier panel names tenant-a and never appears on B's feed and vice-versa (tenant-tier isolation) — the hybrid shared/tenant model running on the live path.
+      status: passing
+
+** X9c: Real Live-API Forge/CI Provider Plugins
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X5, X9b
+   :END:
+
+   The X5 =github= / =gitlab= / =ci-x= providers were TEST FIXTURES that returned
+   hardcoded normalized data. X9c ships **real, production-shaped** provider
+   plugin packages that implement the frozen =forge.provider@1= / =ci.provider@1=
+   contracts by making genuine GitHub / GitLab / GitHub-Actions REST calls: auth
+   with the provider-owned secret, Link-header / =X-Next-Page= pagination,
+   =X-RateLimit-*= / =Retry-After= backoff, and normalization of ACTUAL API
+   response JSON into the common model. They are live-API-capable (would work
+   against the live services given real credentials) and verified deterministically
+   against RECORDED API-response fixtures replayed through an injectable HTTP
+   transport seam — production uses real =fetch=; tests supply recorded responses,
+   so NO live network is touched. Everything stays behind =experimental.plugins=;
+   these are plugin packages, not core. A live smoke test against the real APIs is
+   the only remaining step and needs real credentials (none in this environment).
+
+*** Deliverables
+    - [X] Real =github= forge provider (=tests/fixtures/plugins-live-x9c/github/=): =ah-plugin.json= (=provides: forge.provider@1=, =capabilities: {secrets:[github_token], network:[api.github.com], webhook:true}=, =scope:"tenant"=). =client.mjs= makes real GitHub REST calls — =/user/repos=, =/repos/:o/:n/commits= (Link-header pagination), =/pulls=, per-PR =/reviews= + =/issues/:n/timeline= — with =Authorization: Bearer <github_token>= on every request and transparent =X-RateLimit-Remaining:0= / =Retry-After= backoff+retry. =normalize.mjs= turns the raw JSON into the frozen =Commit= / =PullRequest= / =Review= / =RepoRef= model (human-vs-bot via =type:"Bot"= / =[bot]= login; =reviewRequestedAt= from the timeline, =firstReviewAt= from the first human review).
+    - [X] Real =gitlab= forge provider (=tests/fixtures/plugins-live-x9c/gitlab/=): same contract, GitLab REST (v4) shapes — =/projects=, =/repository/commits= (=X-Next-Page= pagination), =/merge_requests= (=429= + =Retry-After= backoff), MR system =notes= to reconstruct review-request + approval timing. Different raw field names (=iid=, =web_url=, =author.username=, approval notes) collapse to the IDENTICAL normalized shape as =github=, so the aggregator needs no per-forge code.
+    - [X] Real =github-actions= CI provider (=tests/fixtures/plugins-live-x9c/github-actions/=) implementing =ci.provider@1=: =currentStatus= (latest run per workflow), =listRuns= / =listJobs= with real durations, and =fetchMetrics= that downloads the run's artifact ZIP (=/actions/artifacts/:id/zip=), unzips it (a real minimal deflate ZIP reader, =zip.mjs=), and ingests every =.ah/metrics/*.jsonl= file into =MetricRecord= per-file series.
+    - [X] Injectable HTTP transport seam (=http.mjs=, one per package): =realTransport()= (real =fetch= + =setTimeout= backoff) for production; =replayTransport(recordings)= for tests (ordered recorded responses matched by method+URL, sequencing paginated follows and rate-limit retries, logging every request's headers + every backoff); =selectTransport(pluginId)= picks replay when the host exported =AH_PLUGIN_HTTP_FIXTURES= (a directory of =<pluginId>.json= recordings), else the live transport. The provider client NEVER calls =globalThis.fetch= directly — the seam is the whole reason tests need no network.
+    - [X] The UNCHANGED X5 =repo-stats= aggregator composes over these real providers (zero platform code; addresses providers only by the registry). Recorded-response fixtures, normalized-model goldens, a frozen-model JSON Schema (=forge-ci-model.schema.json=), and a ZIP-artifact generator (=tools/make-ci-fixture.mjs=) are all in-repo.
+    - REMAINING (honest deferral): a real live smoke test against api.github.com / gitlab.com / GitHub Actions needs real =github_token= / =gitlab_token= credentials (none exist in this environment); the user wires those to exercise the live =fetch= path. Live webhook/event push (=events=) was declared =false= (poll-only) in X9c; the =subscribe= live path is delivered for =github= in F3 Round 1 and for =gitlab= / =github-actions= in F3 Round 2 (below) — all three providers are now =events:true=.
+
+*** Verification
+    - test_name: X9c github forge provider (real client, recorded transport)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Drives the REAL github provider client code over the replay transport against RECORDED GitHub API JSON. Asserts: recorded responses → normalized golden model (=goldens/github-forge.json=); a MULTI-PAGE commit list is fully collected (Link header → 3 commits over 2 requested pages); a rate-limit response triggers a real backoff (=403 X-RateLimit-Remaining:0 Retry-After= produces exactly one =sleep(>0)= then a successful retry); human-vs-bot reviewer distinction (=carol= human, =dependabot[bot]= bot, bot excluded from the PR decision); the token is sent in the =Authorization: Bearer <token>= header on EVERY request and never appears in normalized output.
+      status: passing
+    - test_name: X9c gitlab forge provider (real client, recorded transport)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: The same drive for the REAL gitlab provider client over RECORDED GitLab REST (v4) JSON: recorded responses → =goldens/gitlab-forge.json=; =X-Next-Page= pagination collects 3 commits; a =429 Retry-After= produces exactly one =sleep(>0)= then a successful retry; the token is sent in the =Authorization: Bearer <token>= header on EVERY request and never appears in normalized output.
+      status: passing
+    - test_name: X9c: github + gitlab normalize to the IDENTICAL frozen shape
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: github + gitlab both validate against the frozen =forge.provider@1= schema (T0) with the same required-key shape, which is what lets the aggregator carry no per-forge code.
+      status: passing
+    - test_name: X9c github-actions CI provider (real client, recorded transport)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Recorded GitHub Actions runs/jobs + a real deflate ZIP artifact (built by =tools/make-ci-fixture.mjs=, round-tripped through the provider's own =zip.mjs= reader) → normalized =CiStatus= / =CiRun= / =CiJob= / =MetricRecord= golden (=goldens/ci.json=). Asserts per-job durations (test job 300000ms), current status per workflow (CI failure, WebUI success), and =.ah/metrics= ingestion into per-file series keyed by =(project, file, metric)= (=src/router.rs= coverage as a 2-point series, the bundle as a 1-point series). Every CI item validates against the frozen =ci.provider@1= schema.
+      status: passing
+    - test_name: X9c: unchanged repo-stats composes the real providers over live workers
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: The byte-identical X5 =repo-stats= aggregator runs over the REAL X9c providers through the =LiveServiceHost= broker across real worker threads, with each worker's transport replaying recordings via =AH_PLUGIN_HTTP_FIXTURES= (still zero live network). Asserts the panel derived from real normalized data (=merged commits: 3=, =merged PRs: 1=, =carol: 1=, no =dependabot=, =ci metrics: 3= from the zip artifact), the inbox (=ci.broken= + =pr.review-requested=), that adding the real =gitlab= provider grows the SAME panel with NO aggregator change (=merged commits: 6=, =grace: 1=), that every provider hop is a brokered host-mediated =delivered= call (never peer-to-peer), providers run on distinct non-main worker threads, and the provider-owned token never leaks into any artifact handed to the aggregator.
+      status: passing
+
+** F3: Live Forge/CI Webhook Subscribe (mechanism + all three providers) [COMPLETE]
+   :PROPERTIES:
+   :status: completed
+   :external_prereqs: X9b, X9c
+   :END:
+
+   X9c providers were POLL-ONLY (=events:false=): historical data pulled through
+   =service/invoke=, no push. F3 delivers LIVE forge/CI events end to end over
+   SIGNED webhooks. Round 1 built the reusable mechanism + the =github= vertical;
+   Round 2 extends it to the =gitlab= (forge.provider) and =github-actions=
+   (ci.provider) providers over the SAME provider-agnostic server routing + host
+   broker + worker wiring, with NO change to that mechanism — only the providers
+   gained =events:true= + =subscribe= + webhook normalization. All three providers
+   are now LIVE. The whole path stays behind =experimental.plugins=; with the flag
+   off no host is spawned, the webhook route =404=s, and the default product is
+   byte-identical.
+
+*** Deliverables
+    - [X] Server → host delivery (=crates/ah-rest-server/src/plugin_webhook.rs=): after a valid HMAC-SHA256 signature, =POST /extras/{plugin}/webhook= now FORWARDS the raw payload + the forge event-type header (=X-GitHub-Event= / =X-Gitlab-Event= / =X-AH-Plugin-Event=) to the running plugin host via a new =PluginFrameHub= webhook buffer (=record_webhook= / =drain_webhooks=); the supervisor drains it and writes a =webhook/deliver= NDJSON line to the host stdin (=plugin_host_supervisor.rs=), tenant-tagged. Existing =202/401/404= + signature-verification behavior preserved (an unverified payload is never forwarded).
+    - [X] Tenant routing — per-=(tenant, plugin)= webhook secret (SECURITY-CRITICAL): each tenant that subscribes plugin =P= configures its OWN webhook secret; =resolve_plugin_webhook_secrets= gathers every =(tenant, secret)= candidate (config =experimental.plugins.webhookSecrets.<plugin>= / =tenantWebhookSecrets.<plugin>=, env =AH_PLUGIN_WEBHOOK_SECRET(S)_<PLUGIN>=) and =route_to_tenant= attributes a payload to the SINGLE tenant whose secret HMAC-verifies it. Because HMAC is a keyed MAC, a payload signed with tenant A's secret verifies against A's secret alone — it can never fan to a tenant that did not subscribe, and an unverifiable one is rejected =401= before any host/tenant sees it.
+    - [X] Host subscribe/emit broker PUSH path (=js-libs/plugin-host/src/{live-services,worker,serve,plugin-api}.ts/.mjs=): a consumer =subscribeService(iface, provider, repo, sink)= opens a host-minted, globally-unique subscription; the host activates it in the provider worker (=providerSubscribe=) and answers the consumer; a delivered =webhook/deliver= → the provider worker normalizes → =sink(event)= → =providerEvent= → the host routes it to the owning consumer's =forgeEvent= sink → the consumer contributes (frame/inbox) → frame out. Returns a working =Unsubscribe=. The broker binds a consumer only to providers of its OWN tenant, and a =deliverWebhook(plugin, tenant, …)= reaches only that tenant's provider worker — the push path carries the same tenant isolation as the pull path.
+    - [X] GitHub provider (=tests/fixtures/plugins-live-x9c/github/=): =events:true=, =subscribe(repo, sink)= + =deliverWebhook= (repo-matched sink fan-out); =normalize.mjs= =normalizeWebhookEvent= for =pull_request= (opened → =pr.opened=, closed+merged → =pr.merged=, closed → =pr.closed=, review_requested → =pr.review_requested=) and =pull_request_review= submitted → =pr.review_submitted=, into the frozen =ForgeEvent= shape. Recorded webhook payload fixtures (=github/webhooks/*.json=) + normalized goldens (=goldens/github-webhooks.json=).
+    - [X] Round 2 — GitLab provider (=tests/fixtures/plugins-live-x9c/gitlab/=): =events:true=, =subscribe= + =deliverWebhook=; =normalize.mjs= =normalizeWebhookEvent= for the **Merge Request Hook** (=object_kind:"merge_request"=; =open=/=reopen= → =pr.opened=, =merge= → =pr.merged=, =close= → =pr.closed=, =update= with a =changes.reviewers= delta → =pr.review_requested= per added reviewer, =approved= → =pr.review_submitted=) and the **Note Hook** on a MergeRequest → =pr.review_submitted= (commented), keyed off the =X-Gitlab-Event= header (=Merge Request Hook= / =Note Hook=). GitLab's =object_attributes= shape and space-separated =… UTC= timestamps normalize to the IDENTICAL frozen =ForgeEvent= as =github= (a =toIso= converts GitLab's non-ISO webhook timestamps). Recorded payload fixtures (=gitlab/webhooks/*.json=) + golden (=goldens/gitlab-webhooks.json=).
+    - [X] Round 2 — github-actions CI provider (=tests/fixtures/plugins-live-x9c/github-actions/=): =events:true=, =subscribe= + =deliverWebhook=; =normalize.mjs= =normalizeWebhookEvent= for =workflow_run= (=completed= → =run.completed= carrying the final conclusion, =requested=/=in_progress= → =run.started=) and =workflow_job= (=completed= → =job.completed= with duration), into the frozen =CiEvent= shape — reusing the SAME =normalizeRun= / =normalizeJob= that pin the REST golden, so push and pull emit the identical shape. Delivered with =X-GitHub-Event: workflow_run= / =workflow_job=; distinguished from the =github= forge by its own plugin id in the webhook URL and by only normalizing =workflow_*=. =webhook:true= added to its manifest. Recorded payload fixtures (=github-actions/webhooks/*.json=) + golden (=goldens/github-actions-webhooks.json=).
+    - [X] Round 2 — CI-aware consumer (=tests/fixtures/plugins-live-x9c/ci-watch/=): the push analog of =forge-watch= for =ci.provider@1=; subscribes and contributes an inbox card + panel frame per =CiEvent=. =forge-watch= now watches BOTH a github and a gitlab repo (=listProviders= for a forge with no running provider returns =[]=, so a github-only deployment is unaffected), so the same consumer surfaces GitLab MR events live.
+    - [X] Round 2 — server header forwarding VERIFIED forge-agnostic: =extract_event_type= already forwards whichever of =X-GitHub-Event= / =X-Gitlab-Event= / =X-AH-Plugin-Event= is present (no change needed to tenant routing/verification); a focused unit test (=extracts_forge_event_type_header_for_every_provider=) pins github =pull_request=, github-actions =workflow_run=, gitlab =Merge Request Hook=, generic, and the empty (no-header) case.
+    - [X] Round 2 — same-secret-across-two-tenants misconfiguration documented (=Forge-CI-Provider-Contracts.md= §Live event delivery): a signed payload deterministically routes to exactly ONE tenant (the first candidate that verifies), never both — an availability quirk of misconfiguration only, never a leak or a duplicate.
+    - REMAINING (honest deferral): a real live webhook smoke test against api.github.com / gitlab.com / GitHub Actions needs a real repo webhook + secret (none in this environment); the recorded-payload goldens pin every normalization deterministically instead.
+
+*** Verification
+    - test_name: F3 github webhook normalization (producer golden)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Replays each recorded GitHub webhook payload (=github/webhooks/*.json=) through =normalizeWebhookEvent= → normalized =ForgeEvent=(s) matching =goldens/github-webhooks.json= (embedded =PullRequest= / =Review= schema-valid, T0); asserts =capabilities().events===true= and that an unmodeled event (=ping=) drops to no events.
+      status: passing
+    - test_name: F3 github provider subscribe(repo, sink) → deliverWebhook emits
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Drives =provider.subscribe(repo, sink)= + =deliverWebhook= directly — a matching repo emits the golden event, a non-matching repo emits nothing, and the returned Unsubscribe stops delivery.
+      status: passing
+    - test_name: F3 host: a delivered webhook surfaces LIVE on the subscribing consumer
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: A =forge-watch= consumer =subscribeService=s to the real =github= provider over the =LiveServiceHost= broker across real worker threads; =host.deliverWebhook('github', tenant, 'pull_request', payload)= (NOT injected into the sink) drives the provider worker's normalize + emit back over the wire to the consumer's sink, which contributes an inbox card — asserted LIVE, with the provider-owned token never in the artifact.
+      status: passing
+    - test_name: F3 tenant isolation: a webhook for tenant A never reaches tenant B
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Two tenants each run a =github= provider + =forge-watch= consumer; a webhook delivered for tenant A surfaces ONLY on A's consumer and, over a generous window, NEVER on B's; B's own webhook reaches only B. Proves the push path's per-tenant routing.
+      status: passing
+    - test_name: verified_webhook_is_forwarded_unverified_is_not
+      file: crates/ah-rest-server/src/plugin_webhook.rs
+      description: =route_to_tenant= attributes a payload signed with tenant A's secret to A alone (B's distinct secret never matches; an unknown secret reaches no tenant); the full =handle_plugin_webhook= forwards a valid (per-tenant-secret) webhook to the hub =202= tagged with the SIGNING tenant only, while a tampered signature is =401= and NOTHING is forwarded; the signature-verification seam is preserved.
+      status: passing
+    - test_name: F3 gitlab webhook normalization (producer golden)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Replays each recorded GitLab webhook payload (=gitlab/webhooks/*.json=) through =normalizeWebhookEvent= → normalized =ForgeEvent=(s) matching =goldens/gitlab-webhooks.json= (embedded =PullRequest= / =Review= schema-valid, T0 — the SAME frozen shape as github); asserts =capabilities().events===true=, that an unmodeled Push Hook drops to no events, and that a bare update with no reviewer delta emits NOTHING.
+      status: passing
+    - test_name: F3 gitlab provider subscribe(repo, sink) → deliverWebhook emits
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Drives =provider.subscribe(repo, sink)= + =deliverWebhook('Merge Request Hook', …)= directly — a matching project emits, a non-matching project + the returned Unsubscribe emit nothing.
+      status: passing
+    - test_name: F3 host: a delivered GitLab webhook surfaces LIVE on the subscribing consumer
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Over the REAL =LiveServiceHost= broker across real worker threads, =host.deliverWebhook('gitlab', tenant, 'Merge Request Hook', payload)= surfaces LIVE as a =forge-watch= inbox card (=PR #5 opened=), with the gitlab token never in the artifact.
+      status: passing
+    - test_name: F3 gitlab tenant isolation: a webhook for tenant A never reaches tenant B
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: A GitLab webhook delivered for tenant A NEVER reaches tenant B, and B's own merge reaches only B.
+      status: passing
+    - test_name: F3 github-actions webhook normalization (producer golden)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Replays each recorded GitHub Actions webhook payload (=github-actions/webhooks/*.json=) through =normalizeWebhookEvent= → normalized =CiEvent=(s) matching =goldens/github-actions-webhooks.json= (embedded =CiRun= / =CiJob= schema-valid, T0); asserts =capabilities().events===true=, and that an unmodeled event type and a non-terminal =workflow_job= both drop to no events.
+      status: passing
+    - test_name: F3 github-actions provider subscribe(repo, sink) → deliverWebhook emits CiEvents
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Drives =provider.subscribe= + =deliverWebhook('workflow_run', …)= directly — a matching repo emits, a non-matching repo + the returned Unsubscribe emit nothing.
+      status: passing
+    - test_name: F3 host: a delivered github-actions webhook surfaces LIVE on the CI consumer
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Over the REAL broker across real worker threads, =host.deliverWebhook('github-actions', tenant, 'workflow_run', payload)= surfaces LIVE as a =ci-watch= inbox card (=run 601 …=), with the github token never in the artifact.
+      status: passing
+    - test_name: F3 github-actions tenant isolation: a CI webhook for tenant A never reaches tenant B
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: A CI webhook for tenant A NEVER reaches tenant B, and B's own run reaches only B.
+      status: passing
+    - test_name: extracts_forge_event_type_header_for_every_provider
+      file: crates/ah-rest-server/src/plugin_webhook.rs
+      description: =extract_event_type= extracts github =pull_request=, github-actions =workflow_run= (both =X-GitHub-Event=), gitlab =Merge Request Hook= (=X-Gitlab-Event=), the generic =X-AH-Plugin-Event=, and the empty (no forge header) case — proving the one server-side seam Round 2 relies on is forge-agnostic, with tenant routing + signature verification untouched.
+      status: passing

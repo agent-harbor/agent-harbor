@@ -4,8 +4,8 @@
 //! Session-Analytics **M1** verification suite: the prevented-halts metric.
 //!
 //! These are the three verification tests enumerated in the M1 section of
-//! `specs/Public/Session-Analytics.milestones.org`, implementing the counting
-//! rule of `specs/Public/Prevented-Halts-Metric.md`.
+//! `milestones/Session-Analytics.milestones.org`, implementing the counting
+//! rule of `specs/Prevented-Halts-Metric.md`.
 //!
 //! Per `docs/contributors/Designing-Automated-Tests.md`:
 //! - the **lowest layer** (the counting rule + dedup) is tested directly against

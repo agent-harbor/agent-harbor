@@ -4,7 +4,7 @@ This is the driver prompt for `ah implement --loop=agentic`. It instructs a
 capable supervising agent to execute a milestone campaign **with no fixed loop** —
 deciding each step live and driving everything through `ah` commands. It is the
 concrete realization of the `agentic` point on the rigid↔dynamic spectrum (see
-[Long-Horizon Task Execution → Execution Levels](../../specs/Public/Long-Horizon-Task-Execution.md#execution-levels-and-the-rigiddynamic-spectrum)).
+[Long-Horizon Task Execution → Execution Levels](../../specs/Long-Horizon-Task-Execution.md#execution-levels-and-the-rigiddynamic-spectrum)).
 
 ## Loop Mode and Milestone-Strategy Flags
 
@@ -24,13 +24,13 @@ Example invocations:
 
 ```sh
 # Recommended: agentic loop, auto inner strategy (driven by :complexity:)
-ah implement specs/Public/My-Feature.milestones.org --loop agentic
+ah implement specs/My-Feature.milestones.org --loop agentic
 
 # smart loop with backlog strategy for all milestones
-ah implement specs/Public/My-Feature.milestones.org --loop smart --milestone-strategy backlog
+ah implement specs/My-Feature.milestones.org --loop smart --milestone-strategy backlog
 
 # Dry-run to see what would run without executing
-ah implement specs/Public/My-Feature.milestones.org --loop agentic --dry-run
+ah implement specs/My-Feature.milestones.org --loop agentic --dry-run
 ```
 
 ## The "Use `ah` as a User" Rule
@@ -105,7 +105,7 @@ The user selected **`${agent}`** as the agent for this session, so your
 `ah implement` and `ah review` commands already default to it — you normally do
 not pass `--agent` at all. ${agent_policy}
 
-See the `ah session` command docs in `specs/Public/CLI.md` for the full surface
+See the `ah session` command docs in `specs/CLI.md` for the full surface
 for communicating with and inspecting implementer agents (prompt, logs, show,
 diff, tail, stop, pause, resume). Your goal is to have the SAME capabilities here
 that a Claude Code session has when managing sub-agents.

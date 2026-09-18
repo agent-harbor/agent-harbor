@@ -1,7 +1,7 @@
 # Scenario Files
 
 This directory contains all scenario files used for testing Agent Harbor components.
-Scenarios follow the [Scenario Format](../../specs/Public/Scenario-Format.md) specification.
+Scenarios follow the [Scenario Format](../../specs/Scenario-Format.md) specification.
 
 ## Directory Structure
 
@@ -134,7 +134,7 @@ Simple demonstration scenarios:
 ## Adding New Scenarios
 
 1. Choose the appropriate subdirectory based on the scenario's **content type**
-2. Follow the [Scenario Format](../../specs/Public/Scenario-Format.md) specification
+2. Follow the [Scenario Format](../../specs/Scenario-Format.md) specification
 3. Only create component-specific directories for scenarios with narrow, non-reusable focus
 4. Consider reusing or extending existing scenarios when possible
 5. Add appropriate tags for discoverability

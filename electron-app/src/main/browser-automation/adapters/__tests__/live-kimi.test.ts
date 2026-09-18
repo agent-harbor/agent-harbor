@@ -28,7 +28,7 @@
  * - Real-time web search capability
  * - 200K token context window (one of the longest)
  *
- * @see specs/Public/Cloud-Automation.status.md - Milestone M-Live-Kimi
+ * @see milestones/Cloud-Automation.status.md - Milestone M-Live-Kimi
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

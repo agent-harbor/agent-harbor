@@ -4,7 +4,7 @@
 //! Consent/safety boundary configuration (deliverable 6): which decisions and
 //! questions the Manager may act on vs. defer to the human.
 //!
-//! Per `specs/Public/Manager-Agent.md` §"The decision the Manager is asked to
+//! Per `specs/Manager-Agent.md` §"The decision the Manager is asked to
 //! make" and the shared prompt prefix (§"YOUR STANDING OBJECTIVES" #4), the
 //! Manager must "respect the developer's consent/safety boundary … Defer to
 //! the human for anything outside your boundary." This type is the machine
@@ -20,7 +20,7 @@ use crate::decision::action::{ManagerAction, ManagerActionKind};
 /// knob) into a [`ConsentBoundary`] fed into
 /// [`DecisionFramework::decide`](crate::decision::DecisionFramework::decide).
 ///
-/// Mapping (per `specs/Public/Agent-Question-Automation.md` §"Mapping onto
+/// Mapping (per `specs/Agent-Question-Automation.md` §"Mapping onto
 /// `ConsentBoundary`"):
 ///
 /// - `questions` **or** `permissions` → `allow_answer_blocking = true`

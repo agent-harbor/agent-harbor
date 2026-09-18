@@ -36,7 +36,7 @@ pub enum WorkingCopyMode {
     /// Never falls back to in-place. This is the default.
     ///
     /// Accepts the CLI value `auto` (the spec-mandated name per
-    /// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration")
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration")
     /// in addition to `isolated`. Both decode to this variant; the
     /// canonical serialized name remains `isolated` for backward
     /// compatibility with existing TOML/JSON configs.

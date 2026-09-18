@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Manager-agent tool surface for the Scheduled Tasks subsystem
-//! (Phase S.7 of `specs/Public/Scheduled-Tasks.md`).
+//! (Phase S.7 of `specs/Scheduled-Tasks.md`).
 //!
 //! Each method on [`ScheduledTaskTools`] is a thin wrapper over the
 //! S.1 [`ScheduledTasksStore`] + S.3 parser + the S.6 lifecycle handlers,

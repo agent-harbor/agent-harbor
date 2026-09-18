@@ -5,7 +5,7 @@
 //! `required_executor_features` wired into the
 //! [`ExecutorPlacementMatcher`] from Phase B M8.f.
 //!
-//! Per `specs/Public/AMPA-v1.1.milestones.org` § E.2, this file pins
+//! Per `milestones/AMPA-v1.1.milestones.org` § E.2, this file pins
 //! four verification entries:
 //!
 //! * `placement_rejects_executor_missing_required_feature`

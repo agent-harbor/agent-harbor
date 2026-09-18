@@ -498,6 +498,6 @@ M-Grok-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [Grok.status.md](../../../specs/Public/Cloud-Providers/Grok.status.md) - Status tracking
+- [Grok.status.md](../../../specs/Cloud-Providers/Grok.status.md) - Status tracking
 - [xAI Grok](https://x.ai/grok) - Official Grok page
 - [Grok Model Card](https://data.x.ai/) - Model documentation

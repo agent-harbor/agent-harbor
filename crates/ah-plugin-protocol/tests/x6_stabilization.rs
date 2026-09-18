@@ -101,7 +101,7 @@ fn test_v1_contracts_frozen_and_documented() {
 }
 
 fn spec_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/Public/Plugin-Framework.md")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/Plugin-Framework.md")
 }
 
 // ===========================================================================

@@ -1136,7 +1136,7 @@ function ActiveAgentsSettings() {
  * REST endpoints (list / add / remove). The `installed` and `clamped` diagnostics
  * from the list response are surfaced as badges so the operator can see which
  * defaults are backed by the local store and which the monotonic policy floor
- * clamped. See `specs/Public/Extras.md`.
+ * clamped. See `specs/Extras.md`.
  */
 function ExtrasSettings() {
   const [extras, { refetch }] = createResource<ExtrasListResponse>(() => apiClient.listExtras());
@@ -1279,7 +1279,7 @@ function parseOptionsInput(raw: string): Record<string, string> {
  * it (`PUT /api/v1/extras/defaults`), writing the `extras.<name>.enabled` (and any
  * `extras.<name>.options.<key>`) keys of the `extras` fragment at that scope. A
  * disabled Extra in the set renders its EX16 remediation card in place of the row.
- * See `specs/Public/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
+ * See `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
  * Default Editors".
  */
 export function ExtrasDefaultEditors() {

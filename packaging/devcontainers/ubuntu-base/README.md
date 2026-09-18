@@ -19,7 +19,7 @@ difference is the substrate (OCI image vs full VM disk image).
 
 Family A (the flake-built NixOS variant) lives at
 `packaging/devcontainers/nixos-base/`. See
-[`specs/Public/Nix-Devcontainer/Devcontainer-Design.md` §"Layered Images"](../../../specs/Public/Nix-Devcontainer/Devcontainer-Design.md)
+[`specs/Nix-Devcontainer/Devcontainer-Design.md` §"Layered Images"](../../../specs/Nix-Devcontainer/Devcontainer-Design.md)
 for the cross-flavour contents matrix.
 
 ## Contents

@@ -21,8 +21,8 @@ use crate::milestone::{self, Milestone};
 
 /// Axis A — the outer loop mode selected by `--loop`.
 ///
-/// See `specs/Public/Long-Horizon-Task-Execution.md` (Execution Levels and the
-/// Rigid↔Dynamic Spectrum) and `specs/Public/CLI.md` (`ah implement --loop`).
+/// See `specs/Long-Horizon-Task-Execution.md` (Execution Levels and the
+/// Rigid↔Dynamic Spectrum) and `specs/CLI.md` (`ah implement --loop`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum LoopMode {
     /// Hardcoded implementation→review→supervisor loop (today's behavior).
@@ -229,7 +229,7 @@ impl ImplementArgs {
     /// The execution engine this command runs on. `ah implement` always
     /// orchestrates via the loop driver, so its engine is `agent-harbor`
     /// (the task-command default per
-    /// `specs/Public/Agent-Question-Automation.md`).
+    /// `specs/Agent-Question-Automation.md`).
     pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
         crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
     }
@@ -1439,7 +1439,7 @@ fn print_dry_run(
     println!(
         "Note: the preview above summarizes each milestone. At runtime the loop\n\
          driver (PLANNING strategy) builds the actual implementation-agent prompt\n\
-         from the milestone file itself, per specs/Public/Implementation-Agent.md —\n\
+         from the milestone file itself, per specs/Implementation-Agent.md —\n\
          the milestone file is the agent's sole channel of milestone content."
     );
     println!("=== End of dry run (no agents were launched) ===");
@@ -1676,7 +1676,7 @@ fn working_copy_mode_to_driver_str(mode: ah_fs_snapshots::WorkingCopyMode) -> &'
 
 /// Build the top-level task prompt handed to the loop driver's `run --prompt`.
 ///
-/// Per `specs/Public/Implementation-Agent.md`, the inner implementation agent's
+/// Per `specs/Implementation-Agent.md`, the inner implementation agent's
 /// entire task is to read the milestone file and implement the next incomplete
 /// milestone — the milestone content itself lives in the `.milestones.org` file
 /// (which the driver loads via `--status-file`). This prompt is deliberately a
@@ -1873,7 +1873,7 @@ fn build_loop_driver_args(
     args.push(ts_strategy.to_string());
 
     // The driver's `run` command requires a top-level `--prompt`. Per
-    // `specs/Public/Implementation-Agent.md` the inner agent's task is simply to
+    // `specs/Implementation-Agent.md` the inner agent's task is simply to
     // read the milestone file and implement the next incomplete milestone; the
     // milestone context itself is derived from the status file. Keep this prompt
     // a spec-faithful pointer so the milestones file remains the sole channel of
@@ -3302,7 +3302,7 @@ mod tests {
             eprintln!("skipping: workflow not found at {}", workflow.display());
             return;
         }
-        let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
+        let ms = repo_root.join("milestones/Adaptive-Execution-Loops.milestones.org");
         let prompt =
             render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
         assert!(
@@ -3510,7 +3510,7 @@ mod tests {
         // --loop=agentic renders the driver prompt pointed at the milestone file.
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if repo_root.join("ah-lib/workflows/subagent-milestone-execution.md").exists() {
-            let ms = repo_root.join("specs/Public/Adaptive-Execution-Loops.milestones.org");
+            let ms = repo_root.join("milestones/Adaptive-Execution-Loops.milestones.org");
             let prompt =
                 render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
             assert!(prompt.contains(&ms.display().to_string()));
@@ -4049,7 +4049,7 @@ large = \"heavy\"
         }
         // File signals: extension or path separator.
         for f in [
-            "specs/Public/Adaptive-Execution-Loops.milestones.org",
+            "milestones/Adaptive-Execution-Loops.milestones.org",
             "plan.milestones.org",
             "foo.org",
             "./relative/thing.org",
@@ -4066,14 +4066,14 @@ large = \"heavy\"
     fn normalize_shifts_bare_file_positional_to_file() {
         // `ah implement <file>` — the campaign launch / whole-plan form.
         let mut a = args_with_positionals(
-            Some("specs/Public/Adaptive-Execution-Loops.milestones.org"),
+            Some("milestones/Adaptive-Execution-Loops.milestones.org"),
             None,
             DEFAULT_MILESTONE_FILE,
         );
         a.normalize_positional_file(Path::new("/repo"));
         assert_eq!(
             a.file,
-            PathBuf::from("specs/Public/Adaptive-Execution-Loops.milestones.org")
+            PathBuf::from("milestones/Adaptive-Execution-Loops.milestones.org")
         );
         assert_eq!(a.milestones, None);
         assert_eq!(a.guidance, None);
@@ -4083,14 +4083,14 @@ large = \"heavy\"
     fn normalize_maps_file_milestone_pair() {
         // `ah implement <file> M3` — file + selector, no brief.
         let mut a = args_with_positionals(
-            Some("specs/Public/Adaptive-Execution-Loops.milestones.org"),
+            Some("milestones/Adaptive-Execution-Loops.milestones.org"),
             Some("M3"),
             DEFAULT_MILESTONE_FILE,
         );
         a.normalize_positional_file(Path::new("/repo"));
         assert_eq!(
             a.file,
-            PathBuf::from("specs/Public/Adaptive-Execution-Loops.milestones.org")
+            PathBuf::from("milestones/Adaptive-Execution-Loops.milestones.org")
         );
         assert_eq!(a.milestones.as_deref(), Some("M3"));
         assert_eq!(a.guidance, None);
@@ -4102,7 +4102,7 @@ large = \"heavy\"
         // all three positionals bound by clap (milestones=file, guidance=M3,
         // brief="do X"). After normalization the brief becomes guidance.
         let mut a = args_with_positionals3(
-            Some("specs/Public/Adaptive-Execution-Loops.milestones.org"),
+            Some("milestones/Adaptive-Execution-Loops.milestones.org"),
             Some("M3"),
             Some("focus the gate in one place; add a regression test"),
             DEFAULT_MILESTONE_FILE,
@@ -4110,7 +4110,7 @@ large = \"heavy\"
         a.normalize_positional_file(Path::new("/repo"));
         assert_eq!(
             a.file,
-            PathBuf::from("specs/Public/Adaptive-Execution-Loops.milestones.org")
+            PathBuf::from("milestones/Adaptive-Execution-Loops.milestones.org")
         );
         assert_eq!(a.milestones.as_deref(), Some("M3"));
         assert_eq!(

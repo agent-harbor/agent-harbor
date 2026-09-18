@@ -498,9 +498,9 @@ ah agent replay --fast --no-colors \
 
 ## References
 
-- [`specs/Public/Dev-VM-Sessions.smoke-procedure.md`](../../specs/Public/Dev-VM-Sessions.smoke-procedure.md)
+- [`specs/Dev-VM-Sessions.smoke-procedure.md`](../../specs/Dev-VM-Sessions.smoke-procedure.md)
   — the broader LR3/SC3 smoke procedure this guide overlays.
-- [`specs/Public/Project-VM-Recipes.md`](../../specs/Public/Project-VM-Recipes.md)
+- [`specs/Project-VM-Recipes.md`](../../specs/Project-VM-Recipes.md)
   — recipe-driven Layer-3 build pipeline.
-- [`specs/Public/AH-Server-Consolidation.plan.org`](../../specs/Public/AH-Server-Consolidation.plan.org)
+- [`milestones/AH-Server-Consolidation.plan.org`](../../milestones/AH-Server-Consolidation.plan.org)
   §SC6 — the milestone this guide closes the manual half of.

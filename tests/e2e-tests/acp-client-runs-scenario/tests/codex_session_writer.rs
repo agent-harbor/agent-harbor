@@ -64,7 +64,7 @@
 //! # References
 //!
 //! - Codex CLI source: https://github.com/openai/codex
-//! - Spec: specs/Research/Codex-Session-File-Format.md
+//! - Spec: docs/research/Codex-Session-File-Format.md
 
 use ah_agents::codex_session::{
     CodexContentBlock, CodexEventMsgPayload, CodexFunctionCallPayload, CodexGitState,

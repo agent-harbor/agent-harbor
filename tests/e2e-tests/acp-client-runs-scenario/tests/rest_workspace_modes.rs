@@ -1010,7 +1010,7 @@ async fn test_workspace_cleanup() -> Result<()> {
 //
 // The CLI resolver in `crates/ah-cli/src/agent/workspace.rs::
 // resolve_workspace_prepare_fs_snapshots` is required by
-// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md:123-131` to emit a
+// `specs/FS-Snapshots/FS-Snapshots-Overview.md:123-131` to emit a
 // diagnostic whenever a CoW-overlay-capable working copy is requested but
 // only the Git provider is available — the user gets a worktree, not a CoW
 // overlay, and is told why. These tests drive the real `ah` binary so they

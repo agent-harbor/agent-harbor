@@ -1,7 +1,7 @@
 -- OAuth 2.0 Authorization Code + PKCE (RFC 7636) backing store (PostgreSQL).
 --
 -- PostgreSQL equivalent of the SQLite `pkce_authorizations` migration. See
--- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M13) and the
+-- specs/Platform-Login-and-Credential-Sync.md (milestone M13) and the
 -- SQLite up-migration for the full rationale.
 --
 -- Timestamp columns are TEXT (RFC 3339 / ISO-8601) rather than TIMESTAMPTZ so

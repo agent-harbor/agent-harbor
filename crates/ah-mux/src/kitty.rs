@@ -4,7 +4,7 @@
 //! kitty multiplexer implementation
 //!
 //! Implements the Multiplexer trait for kitty using its remote control interface.
-//! Based on the kitty integration guide in specs/Public/Terminal-Multiplexers/kitty.md
+//! Based on the kitty integration guide in specs/Terminal-Multiplexers/kitty.md
 //!
 //! ## Configuration Required
 //!

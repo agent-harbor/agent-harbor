@@ -338,7 +338,7 @@ impl SessionSnapshotFootprint {
 ///
 /// The active snapshot and any branch point with live descendants must
 /// survive so time-travel / branch flows are not broken
-/// (`specs/Public/Session-Analytics.md` §"Deletability").
+/// (`specs/Session-Analytics.md` §"Deletability").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotPinReason {
     /// The session's current/active (head) snapshot.

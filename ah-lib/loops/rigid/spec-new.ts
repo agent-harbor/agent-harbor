@@ -207,7 +207,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   }
 
   const projectName = flagString(args, 'project-name', deriveProjectName(description));
-  // `specs/Public/<Project>/`, the layout `specs/Public/CLI.md`,
+  // `specs/<Project>/`, the layout `specs/CLI.md`,
   // `ah-lib/specs/Feature-Catalog.md` and `ah plan`'s own `--directory` default
   // all describe. It used to be `specs/`, so three specs described a layout no
   // command produced; M2 and M3 both recorded the gap and neither closed it

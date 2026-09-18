@@ -95,7 +95,7 @@ pub struct ProgressSample {
     /// delay accounting is unavailable (older kernels, non-Linux, or the
     /// counter reads as unsupported), in which case analytics fall back to the
     /// CPU-time-vs-I/O-**bytes** ratio (see
-    /// `specs/Public/Session-Analytics.md` §"CPU-time vs. I/O-wait ratio").
+    /// `specs/Session-Analytics.md` §"CPU-time vs. I/O-wait ratio").
     pub io_wait_us: Option<u64>,
 
     /// Cumulative bytes sent and received over network.

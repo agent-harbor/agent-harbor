@@ -53,7 +53,7 @@ pub const FROZEN_EXTENSION_POINTS: &[&str] = &["panel", "inbox-item", "activity-
 
 /// The documented back-compatibility guarantee for the frozen v1 contract
 /// surface. This is the machine-embedded copy of the guarantee written up in
-/// `specs/Public/Plugin-Framework.md` §"V1 Contract Freeze"; the freeze test
+/// `specs/Plugin-Framework.md` §"V1 Contract Freeze"; the freeze test
 /// asserts the spec carries it too, so code and spec cannot drift apart.
 pub const V1_BACKCOMPAT_GUARANTEE: &str = "\
 Within protocol major version 1, the Agent Harbor Plugin Framework guarantees \

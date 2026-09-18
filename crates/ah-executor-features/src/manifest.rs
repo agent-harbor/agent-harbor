@@ -8,7 +8,7 @@
 //! (Windows) lets the operator layer extra features, attribute patches,
 //! or health overrides on top of the probe library's discovery output.
 //!
-//! See `specs/Public/Executor-Enrollment.md` § 6.8 "Executor-side
+//! See `specs/Executor-Enrollment.md` § 6.8 "Executor-side
 //! manifest".
 
 use ah_domain_types::executor_features::{
@@ -110,7 +110,7 @@ impl FeatureManifest {
     /// shown in the spec (`unavailable: { reason: "..." }`) rather than
     /// serde_yaml 0.9's tag form (`!unavailable\nreason: "..."`). This
     /// keeps the manifest YAML human-friendly and matches the example
-    /// in `specs/Public/Executor-Enrollment.md` § 6.8.
+    /// in `specs/Executor-Enrollment.md` § 6.8.
     pub async fn load_from(path: &Path) -> anyhow::Result<Self> {
         let contents = match tokio::fs::read_to_string(path).await {
             Ok(s) => s,

@@ -182,7 +182,7 @@ fn test_branch_creation() { }
 ```rust
 /// Validates session metadata persistence per M15 requirements.
 /// @tag session
-/// @spec specs/Public/Session-Management.status.org#M15
+/// @spec specs/Session-Management.status.org#M15
 #[test]
 fn test_session_persistence() { }
 ```

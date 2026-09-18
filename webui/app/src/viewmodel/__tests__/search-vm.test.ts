@@ -27,7 +27,7 @@ function createSearchResult(overrides: Partial<SearchResult> = {}): SearchResult
   return {
     type: 'spec',
     title: 'WebUI-PRD.md',
-    path: 'specs/Public/WebUI-PRD.md',
+    path: 'specs/WebUI-PRD.md',
     snippet: 'OAuth2 sign-in flow',
     score: 0.95,
     ...overrides,

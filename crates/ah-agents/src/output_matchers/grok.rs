@@ -400,7 +400,7 @@ mod tests {
 
         assert!(!matcher.is_agent_message("#1 Run ls -la and tell me what you see."));
         assert!(!matcher.is_agent_message("◆ Run ls -la"));
-        assert!(!matcher.is_agent_message("◆ Read specs/Public/Grok-Build.md"));
+        assert!(!matcher.is_agent_message("◆ Read specs/Grok-Build.md"));
         assert!(!matcher.is_agent_message("❙ ◆ Thought for 0.0s"));
         assert!(!matcher.is_agent_message("◆ Thinking…"));
         assert!(!matcher.is_agent_message("⠋ Starting session… 0.0s"));
@@ -452,7 +452,7 @@ mod tests {
             Some("Shell".to_string())
         );
         assert_eq!(
-            matcher.is_tool_start("◆ Read specs/Public/Grok-Build.md"),
+            matcher.is_tool_start("◆ Read specs/Grok-Build.md"),
             Some("Read".to_string())
         );
         assert_eq!(

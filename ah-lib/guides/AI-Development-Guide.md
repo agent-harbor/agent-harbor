@@ -177,5 +177,5 @@ Every feature or refactoring task follows a structured cycle across four converg
 - [Spec-Driven-Development.md](Spec-Driven-Development.md) - Structuring specifications, milestones, and living documentation
 - [Authoring-Prose-For-Agents.md](Authoring-Prose-For-Agents.md) - Best practices for writing specifications and instructions for LLM agents
 - [Milestones-Files.md](../specs/Milestones-Files.md) - Format specification for `.milestones.org` files
-- [Long-Horizon Task Execution](../../specs/Public/Long-Horizon-Task-Execution.md) - Full specification for autonomous multi-milestone execution
+- [Long-Horizon Task Execution](../../specs/Long-Horizon-Task-Execution.md) - Full specification for autonomous multi-milestone execution
 - [Sub-Agent Milestone Execution](../workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern

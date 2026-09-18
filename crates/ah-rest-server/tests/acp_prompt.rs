@@ -122,7 +122,7 @@ async fn acp_prompt_round_trip() {
 }
 
 /// Gate-then-nudge parity: drive the documented schema-validation nudge
-/// (`specs/Public/Long-Horizon-Task-Execution.md:1915`) through the same
+/// (`specs/Long-Horizon-Task-Execution.md:1915`) through the same
 /// `session/prompt` plumbing the reviewer schema gate uses in
 /// `crates/ah-cli/src/review.rs::run_reviewer_schema_gate` and assert the
 /// nudge body lands intact on the prompt subscriber (it is echoed back as a

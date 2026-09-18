@@ -38,7 +38,7 @@
 # seen on the WinFsp transport): this script would have caught the Chromium
 # chrome.exe / out/Release leak in 2 seconds.  Note the leak class is not
 # WinFsp-specific -- do not use "WinFSP" as shorthand for "AgentHarborFS"; see
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 
 set -euo pipefail
 

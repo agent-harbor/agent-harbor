@@ -7,7 +7,7 @@
 //! (`cold`, `warm`, `post_load`), and emits a JSON object with RSS, file
 //! descriptors, threads, and idle CPU at each point. The numbers feed
 //! the Regime A vs Regime B decision documented in
-//! `specs/Public/Auto-Daemonization.md` §_What to measure before
+//! `specs/Auto-Daemonization.md` §_What to measure before
 //! deciding_.
 
 // Only the `FootprintArgs::run` entry point compiles on non-unix (it just

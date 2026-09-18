@@ -4,7 +4,7 @@
 //! Crash-injection acceptance harness — Task-Resource-Management **M7** (§3/§4).
 //!
 //! This is the campaign's **acceptance gate**: it turns the failure-mode
-//! catalog (`specs/Public/Task-Resource-Management.md` §3) into an automated
+//! catalog (`specs/Task-Resource-Management.md` §3) into an automated
 //! fault-injection suite that composes the *real* building blocks from the
 //! earlier milestones and proves — under each failure — the three invariants:
 //!

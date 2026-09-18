@@ -4,7 +4,7 @@
 //! Session → project → global rollups.
 //!
 //! Implements the M0 FOUNDATION (store) rollup model from
-//! `specs/Public/Session-Analytics.md` §"Aggregation Tiers": counters **sum**
+//! `specs/Session-Analytics.md` §"Aggregation Tiers": counters **sum**
 //! across the contained sessions; time series are stored per session and
 //! **re-bucketed** (union) when aggregated to project/global, so a project
 //! heatmap is the union of its sessions' series. This is the `GROUP BY`/replay

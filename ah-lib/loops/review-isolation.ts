@@ -4,7 +4,7 @@
  *
  * How a milestone review ROUND is executed, given the working copy it runs in.
  *
- * `specs/Public/Long-Horizon-Task-Execution.md` §"Workspace Isolation for
+ * `specs/Long-Horizon-Task-Execution.md` §"Workspace Isolation for
  * Concurrent Reviews" states the rule this module implements, and states it in
  * two halves that have to travel together:
  *

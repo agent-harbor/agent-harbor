@@ -4,7 +4,7 @@
 //! Sudo-broker configuration types.
 //!
 //! These keys configure the configurable sudo broker described in
-//! `specs/Public/Sandboxing/Sudo-Broker.md`. They live under the `[sudo]`
+//! `specs/Sandboxing/Sudo-Broker.md`. They live under the `[sudo]`
 //! section in config files and map to `AH_SUDO_*` environment variables and the
 //! `--allowed-sudo-commands` / `--allow-dynamic-sudo` / `--sudo-run-as` /
 //! `--no-sudo-daemon` launch flags.

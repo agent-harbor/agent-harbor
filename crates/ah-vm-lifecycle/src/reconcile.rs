@@ -16,7 +16,7 @@
 //!   `reconciled_no_op`. This is the case where the daemon crashed
 //!   BEFORE the adapter call started, or the cloud already cleaned up.
 //!
-//! See `specs/Public/Cloud-VM-Adapters.md` §"Crash-safe lifecycle"
+//! See `specs/Cloud-VM-Adapters.md` §"Crash-safe lifecycle"
 //! for the design rationale.
 
 use std::collections::HashMap;

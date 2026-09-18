@@ -17,7 +17,7 @@
 //! struct. M8.f only requires `required_features` to exist somewhere
 //! shared, so the matcher's input shape can be expressed.
 //!
-//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Public/Executor-Enrollment.md
+//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Executor-Enrollment.md
 
 use serde::{Deserialize, Serialize};
 

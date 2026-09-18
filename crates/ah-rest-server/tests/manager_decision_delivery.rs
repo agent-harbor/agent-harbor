@@ -21,7 +21,7 @@
 //!
 //! @tag manager
 //! @tag manager-decision
-//! @spec specs/Public/Manager-Decision-Making.milestones.org
+//! @spec milestones/Manager-Decision-Making.milestones.org
 
 use std::sync::Arc;
 

@@ -2175,7 +2175,7 @@ mod tests {
 /// previous catalog WITHOUT a server restart. Interior-mutable so every clone of
 /// the shared `AppState` reaches one instance.
 ///
-/// See `specs/Public/Extras.md` §"Catalog management via the general config
+/// See `specs/Extras.md` §"Catalog management via the general config
 /// reload".
 #[derive(Debug, Default)]
 pub struct MarketplaceCatalogState {

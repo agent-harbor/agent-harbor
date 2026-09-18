@@ -1,7 +1,7 @@
 # Manager — New-Task Triage
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Public/Manager-Agent-Invocations.md` §New-task triage. Static instruction body first
+> `specs/Manager-Agent-Invocations.md` §New-task triage. Static instruction body first
 > (cache-stable); injected context last.
 
 ---

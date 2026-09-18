@@ -22,7 +22,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.md`
+//! - Multi-OS Testing spec: `specs/Multi-OS-Testing.md`
 //! - Fence types: `ah_domain_types::FenceState`, `ah_domain_types::FenceMetadata`
 //! - REST types: `ah_rest_api_contract::{SessionInfoResponse, FleetInfo, FollowerInfo}`
 

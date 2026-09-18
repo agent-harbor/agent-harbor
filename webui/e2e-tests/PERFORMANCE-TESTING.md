@@ -12,7 +12,7 @@ Some assertions in `performance-tests.spec.ts` therefore carry **two numbers**: 
 
 ## Performance Targets
 
-Based on [WebUI-PRD.md](../../specs/Public/WebUI-PRD.md) and M15 requirements:
+Based on [WebUI-PRD.md](../../specs/WebUI-PRD.md) and M15 requirements:
 
 ### Core Web Vitals
 
@@ -391,8 +391,8 @@ Recommended performance budgets for build tooling:
 - [web-vitals Library](https://github.com/GoogleChrome/web-vitals)
 - [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
 - [Performance Resource Timing API](https://developer.mozilla.org/en-US/docs/Web/API/Performance_API/Resource_timing)
-- [WebUI PRD](../../specs/Public/WebUI-PRD.md)
-- [M15 Status](../../specs/Public/WebUI-E2E-Testing.status.org)
+- [WebUI PRD](../../specs/WebUI-PRD.md)
+- [M15 Status](../../specs/WebUI-E2E-Testing.status.org)
 
 ## Next Steps
 

@@ -142,7 +142,7 @@ if llm_provider.api_style != agent.native_api_style() {
 }
 ```
 
-See [REST-Service/API.md](../../../specs/Public/REST-Service/API.md) for full REST API documentation.
+See [REST-Service/API.md](../../../specs/REST-Service/API.md) for full REST API documentation.
 
 ### Current Limitations
 

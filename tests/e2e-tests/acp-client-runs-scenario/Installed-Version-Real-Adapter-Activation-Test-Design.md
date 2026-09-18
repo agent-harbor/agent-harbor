@@ -72,4 +72,4 @@ Pacman, Homebrew, MSI, NSIS, AppImage, or app-bundle artifacts. It does not run
 inside Docker, Incus, a VM, macOS, or Windows. It does not cover package-manager
 rollback fault injection, prepared guest restore behavior, daemon service-manager
 handoff, or the full M6/M7 release gates. Those remain tracked in
-`specs/Public/Installed-Version-Activation.milestones.org`.
+`milestones/Installed-Version-Activation.milestones.org`.

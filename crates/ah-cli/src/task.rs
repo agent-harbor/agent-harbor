@@ -67,7 +67,7 @@ pub enum TaskWorkingCopyMode {
 /// Idle timeout (seconds) handed to the remote-session daemon for a
 /// `ah task --remote` run. After the locally-launched agent (which runs detached
 /// past this `ah task` invocation) disconnects, the daemon self-reaps once idle
-/// for this long. See `specs/Public/SSH-Remote-Sessions.md` §7/§9. This bounds
+/// for this long. See `specs/SSH-Remote-Sessions.md` §7/§9. This bounds
 /// remote daemon/scratch lifetime; the intentionally detached local SSH
 /// forwarding processes require separate agent-exit supervision.
 const REMOTE_SESSION_IDLE_TIMEOUT_SECS: u64 = 3600;
@@ -487,7 +487,7 @@ pub struct TaskCreateArgs {
     /// `all` / `none`). Precedence-participating: declared as
     /// `Option<Vec<_>>` with no clap default; the default is engine-derived and
     /// applied after config merge. See
-    /// `specs/Public/Agent-Question-Automation.md`.
+    /// `specs/Agent-Question-Automation.md`.
     #[arg(
         long = "auto-answer",
         value_enum,
@@ -630,7 +630,7 @@ pub struct TaskCreateArgs {
     /// - `<id>`: Use a specific starting point by its ID
     ///
     /// See the Session Starting Points specification for full details:
-    /// `specs/Public/Session-Starting-Points.md`
+    /// `specs/Session-Starting-Points.md`
     #[arg(long = "starting-point", value_name = "MODE|ID")]
     pub starting_point: Option<StartingPointMode>,
 
@@ -741,7 +741,7 @@ pub struct TaskCreateArgs {
     ///
     /// When `--remote user@host` is supplied the agent runs locally but its
     /// filesystem operations and launched commands execute on the remote host.
-    /// See `specs/Public/SSH-Remote-Sessions.md`.
+    /// See `specs/SSH-Remote-Sessions.md`.
     #[command(flatten)]
     pub remote: crate::remote::RemoteTaskArgs,
 }
@@ -913,7 +913,7 @@ impl TaskCreateArgs {
     /// The execution engine this task submission defaults to.
     ///
     /// `ah task` defaults its execution engine to `agent-harbor` (the
-    /// task-command default per `specs/Public/Agent-Question-Automation.md`),
+    /// task-command default per `specs/Agent-Question-Automation.md`),
     /// so — via the engine-derived default — it defaults to `--auto-answer
     /// all`. (`ah task` does not expose `--task-executor`; the orchestrated
     /// engine is implied.)
@@ -950,7 +950,7 @@ impl TaskCreateArgs {
 
     /// The REST base URL the caller NAMED, if any.
     ///
-    /// Precedence follows `specs/Public/Configuration.md`: the `--remote-server`
+    /// Precedence follows `specs/Configuration.md`: the `--remote-server`
     /// flag, then `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`, then the
     /// `remote-server` configuration key (whose documented meaning is exactly
     /// "determines local vs remote mode").
@@ -4886,7 +4886,7 @@ kind = "fixture"
     }
 
     /// M29: the `remote-server` configuration key means "local vs remote mode"
-    /// (`specs/Public/Configuration.md`), so it routes too.
+    /// (`specs/Configuration.md`), so it routes too.
     #[test]
     #[serial_test::serial(env)]
     fn configured_remote_server_routes_to_that_server() {

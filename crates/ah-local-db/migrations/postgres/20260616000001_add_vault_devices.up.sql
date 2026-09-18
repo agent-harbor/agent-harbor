@@ -1,7 +1,7 @@
 -- E2E-encrypted credential vault: per-device enrollment records (PostgreSQL).
 --
 -- PostgreSQL equivalent of the SQLite `vault_devices` migration. See
--- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M3) and the
+-- specs/Platform-Login-and-Credential-Sync.md (milestone M3) and the
 -- SQLite up-migration for the full rationale. The platform is a blind relay:
 -- it stores only public keys, opaque ciphertext (the UMK wrapped to the
 -- device's X25519 public key) and non-secret metadata; never an unwrapped key.

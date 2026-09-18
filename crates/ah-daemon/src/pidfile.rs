@@ -38,7 +38,7 @@ pub struct RestEndpoint {
 }
 
 /// Legacy `webui.pid` shim shape — matches what the Electron GUI expects per
-/// `specs/Public/Agent-Harbor-GUI.md` §_PID File and Port Discovery_. Written
+/// `specs/Agent-Harbor-GUI.md` §_PID File and Port Discovery_. Written
 /// by the daemon while the unified daemon is the canonical REST host so that
 /// existing GUI process discovery keeps working during the deprecation
 /// window.

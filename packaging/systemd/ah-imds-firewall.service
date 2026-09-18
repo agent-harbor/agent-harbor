@@ -5,7 +5,7 @@
 # rules that block the cloud Instance Metadata Service (IMDS) from
 # every UID except `ah-enroll` and `spire-agent`.
 #
-# Implements BI3 of `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org` and
+# Implements BI3 of `milestones/Cloud-VM-Bootstrap-Wire.plan.org` and
 # §6 of `Cloud-VM-Bootstrap-Wire.md`.
 #
 # The rules are installed BEFORE the network is brought up so no

@@ -5,12 +5,12 @@
 //!
 //! Each situation maps 1:1 to an overridable template file under
 //! `ah-lib/agents/manager/<Situation>.md`, per
-//! `specs/Public/Manager-Agent-Invocations.md` §Invocation Situations.
+//! `specs/Manager-Agent-Invocations.md` §Invocation Situations.
 
 /// A situation the Manager is woken in.
 ///
 /// The set matches the invocation table in
-/// `specs/Public/Manager-Agent-Invocations.md`. The voice-call turn is
+/// `specs/Manager-Agent-Invocations.md`. The voice-call turn is
 /// intentionally absent: it is handled by the voice live-responder prompt (see
 /// `Voice-Channel.md`), not a text template under `ah-lib/agents/manager/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

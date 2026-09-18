@@ -7,7 +7,7 @@
 //! endpoint, verifying scope precedence (DelegatedAgent → User → Tenant →
 //! BuiltInDefault), match-filter semantics, and FanoutMode behaviour.
 //! Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` § A.3:
+//! `milestones/Notification-Routing.milestones.org` § A.3:
 //!
 //!   1. route_precedence_user_overrides_tenant
 //!   2. route_precedence_delegated_agent_overrides_user

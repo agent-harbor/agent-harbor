@@ -1,0 +1,2163 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Fleet Connect Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M0-M4 are landed. The two resident modes are real switches over software the installer already put on the machine: `ah daemon autostart` writes a per-user login registration through one generalized backend — one renderer, one parser and one status probe per platform, keyed by app identity, so the Tier-1 launcher and the daemon share a template rather than a copy — and `ah daemon remote-tasks` writes `daemon.accept-remote-tasks` and pokes the daemon, which now re-reads that key on every pass instead of the value it started with. Status reports what the supervisor says rather than what AH last wrote, `enable` rewrites a stale program path in place, Linux lingering is explained and never applied, and no command in either direction on any platform can escalate: `elevation_reason` is a guard every external call goes through, not a convention. Packaging installs software and activates nothing, and uninstall now removes the login registration it never created. Next is M5 — the shared onboarding backend and the TUI sign-in and run-modes steps, which consume the `ResidentModes` surface this milestone landed.
+  :last_updated: 2026-09-19
+  :current_milestone: M5
+  :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make a machine join the user's fleet as a consequence of signing in rather than as a separate ceremony; reduce every remaining choice to two non-privileged resident-mode checkboxes ("Start Agent Harbor automatically when this computer starts" and "Let me start tasks on this computer from anywhere", both on by default); make the tray icon report the whole fleet once connected; and make `ah session attach` reach a live session's terminal on any machine in the fleet, tmux-style, with the server mediating.
+  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/CLI.md][CLI.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Sharing.md][Session-Sharing.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:Milestones-Files.md][Milestones-Files.md]], [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :END:
+
+  Today a user who wants their own machine in their own fleet must have an
+  organization administrator mint a bootstrap token, then paste it into
+  `ah enroll install`, then run `ah enroll daemon enable` so the enrollment
+  survives a reboot. Three ceremonies, one of which they cannot perform
+  themselves, for the machine they are already sitting at.
+
+  This initiative removes all three. Signing in (`ah login`) is the whole act:
+  the per-user daemon enrolls the host automatically for as long as it runs.
+  Explicit `ah enroll` stays exactly as specified for the cases it is actually
+  right for — shared build machines, cloud VMs, air-gapped hosts, anything
+  nobody is interactively signed in to.
+
+  What remains for the user to decide is not an installation but two **modes**
+  of software the installer already put on the machine, presented as two
+  checkboxes, both on by default: "Start Agent Harbor automatically when this
+  computer starts" and "Let me start tasks on this computer from anywhere".
+  Neither costs a privilege prompt — the first writes a per-user login
+  registration, the second a config key and a data row — because the privileged
+  work happened once, at install time. That split is normative in
+  [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] §Resident modes and
+  [[file:../specs/Packaging.md][Packaging.md]] §Installed Services vs. Activated Modes.
+
+  Two user-visible payoffs follow from being connected, and both are in scope
+  here because without them "connected" is a claim with nothing behind it. The
+  tray icon widens from "agents on this laptop" to "agents I am running
+  anywhere". And `ah session attach` stops being a local-multiplexer idea: it
+  attaches to a live session's real terminal on any machine in the fleet, with
+  the server mediating over the executor's existing outbound enrollment
+  channel — real output, real input, detach and reattach at will, no inbound
+  port on the target host.
+
+** Testing posture
+
+  Per [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing
+  Automated Tests]], every milestone below lands a lowest-layer test *and* a
+  higher-layer test in which **only the LLM is mocked**. Concretely, the
+  integration tests in this plan boot a real `ah server`, a real per-user
+  daemon, a real enrollment daemon holding a real QUIC connection with real
+  mTLS identity material, real REST/SSE, and a real agent process driven by
+  `mock-agent` or the LLM API Proxy.
+
+  The existing `tests/fleet-e2e/src/mock_executor.rs` is explicitly **not**
+  usable for this initiative's acceptance tests: a faked executor cannot
+  demonstrate that a token minted by a daemon is redeemed over a real
+  enrollment channel, and a faked terminal cannot demonstrate that keystrokes
+  reach a real PTY. A new harness crate (`tests/fleet-connect-e2e/`) boots the
+  real components and, for the cross-machine cases, a second real executor in a
+  container via the existing `tests/fleet-container-harness/`.
+
+* Milestones
+
+** M0: Device identity and enrollment-source provenance
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Goal
+    Give every host a stable, non-identifying device id, and give every
+    enrollment row an honest answer to "who created this?". Both are
+    prerequisites for anything the daemon does on the user's behalf: without a
+    stable id a reconnecting laptop becomes a second fleet entry, and without
+    provenance the daemon cannot tell which rows it is allowed to tear down.
+
+*** Deliverables
+    - [X] `device_id` derivation in the new `ah-device-id` crate:
+      `blake3(host_machine_id ‖ os_user_id ‖ "agent-harbor/device/v1")`
+      truncated to 128 bits, hex-rendered, reading `/etc/machine-id` on Linux,
+      `IOPlatformUUID` on macOS, `MachineGuid` on Windows
+    - [X] Persisted random fallback under `$STATE/agent-harbor/device-id`
+      (mode 0600) for hosts with no readable machine id
+    - [X] Human-facing device name defaulting to the hostname, overridable via
+      `ah login --device-name`, never used as an identity
+    - [X] `EnrollmentEntry.source: EnrollmentSource { Operator, Auto }` in
+      `ah-enroll-config`, defaulting to `Operator` when absent so existing
+      `enrollments.toml` files load unchanged
+    - [X] `ah enroll list` / `ah enroll status` render the source column and,
+      for automatic rows, the reason a row is not connected
+    - [X] Registry round-trip preserves `source` through the existing atomic
+      lock-guarded upsert path without disturbing operator rows
+
+*** Verification
+    - test_name: test_device_id_is_stable_across_processes
+      description: Two independent process invocations on the same host derive byte-identical device ids; a different OS user on the same host derives a different one
+      status: passing
+      file: crates/ah-device-id/tests/device_id.rs
+
+    - test_name: test_device_id_falls_back_to_persisted_random
+      description: With the platform machine-id source unreadable, the id is generated once, persisted 0600, and reused verbatim on the next call
+      status: passing
+      file: crates/ah-device-id/tests/device_id.rs
+
+    - test_name: test_device_id_is_not_derivable_from_hostname_or_user
+      description: Device ids for two hosts with identical hostname and username differ, and no plaintext hostname or username appears in the rendered id
+      status: passing
+      file: crates/ah-device-id/tests/device_id.rs
+
+    - test_name: test_enrollment_registry_roundtrips_source_field
+      description: A registry containing both operator and auto rows round-trips through load/upsert/save with sources preserved and legacy rows defaulting to operator
+      status: passing
+      file: crates/ah-enroll-config/src/lib.rs
+
+    - test_name: test_enroll_list_renders_source_column
+      description: `ah enroll list` output distinguishes daemon-managed rows from operator rows, and `ah enroll status` names the failure reason on a disconnected auto row
+      status: passing
+      file: crates/ah-cli/src/enroll/mod.rs
+
+    - test_name: ah_enroll_list_tags_row_provenance_at_the_cli_boundary
+      description: Higher-layer companion — the real `ah` binary stamps operator provenance into enrollments.toml, loads a daemon-written auto row, and tags both in `ah enroll list` output
+      status: passing
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
+
+*** Out of scope
+    - Anything that mints or redeems a token (M1)
+    - Any daemon behavior change (M2)
+
+*** Implementation Details
+
+    **Crate placement.** The deliverable offered `ah-domain-types` "or a new
+    small crate"; the work landed in a new `crates/ah-device-id`.
+    `ah-domain-types` is a direct dependency of fifty-nine crates in this
+    workspace and a transitive dependency of a hundred and nineteen of the two
+    hundred and twenty-five, and it is deliberately free of platform probing,
+    so adding an `ioreg`/registry shell-out plus `blake3`, `rand_core` and
+    `gethostname` to it would have made half the workspace rebuild on any
+    change to the device-identity rules, for a type only the enrollment path
+    consumes. The new crate is one ~700-line module with eight runtime
+    dependencies (`blake3`, `hex`, `rand_core`, `serde`, `thiserror`,
+    `tracing`, `gethostname`, and `libc` on Unix) and exactly one dependent,
+    `ah-cli` — so the platform probing reaches nothing else.
+
+    **Derivation.** `DeviceId::derive` feeds the BLAKE3 hasher the machine id,
+    then the OS user id, then the literal `agent-harbor/device/v1`, and renders
+    the first sixteen digest bytes as lowercase hex. No separator is inserted
+    because §2.4.3's formula is a plain concatenation and because the platform
+    fixes the machine id's width on any given host, so the field boundary is
+    unambiguous for every pair of ids that could be compared. The `os_user_id`
+    is the numeric uid on Unix — stable across a `usermod -l` rename and
+    unspoofable from the environment, unlike `$USER` — and `%USERNAME%` on
+    Windows.
+
+    **Machine-id probe.** Linux reads `/etc/machine-id` and falls back to
+    `/var/lib/dbus/machine-id`; macOS parses `IOPlatformUUID` out of
+    `ioreg -rd1 -c IOPlatformExpertDevice`; Windows parses `MachineGuid` out of
+    `reg query HKLM\SOFTWARE\Microsoft\Cryptography`. Both output parsers are
+    compiled on every platform, not just their own, so they stay under test
+    wherever the suite runs — the macOS and Windows parsers are exercised by
+    unit tests against captured fixtures even on a Linux CI runner, and the
+    macOS-only `ioreg` invocation is the only line that is not.
+
+    **Fallback.** The persisted value at `$STATE/agent-harbor/device-id` is the
+    device id itself, not a substitute machine id: the file is named
+    `device-id`, and a random 128-bit value rendered as hex is already
+    indistinguishable in shape from a derived one, so nothing downstream has to
+    special-case a fallback host. It is written through a temp file that is
+    chmodded `0600` before the rename, so a racing reader never sees either a
+    partial id or a world-readable one. A malformed file is regenerated rather
+    than treated as fatal — a host that lost its fallback id is better served
+    by a fresh stable one than by a hard failure on every daemon start.
+
+    **Testability.** `DeviceIdentity::for_test` injects the machine-id source,
+    the OS user id and the fallback path, mirroring the `AutostartPaths::for_test`
+    precedent in `ah-tier1`; no test reads a real system location. The
+    cross-process guarantee is tested against a real second process by way of
+    the `device_id_probe` binary, because two calls inside one process would be
+    satisfied by a per-process random value memoised in a `OnceLock` — exactly
+    the bug the test exists to catch.
+
+    **Provenance.** `EnrollmentSource` defaults to `Operator`, which is both the
+    §2.3 default and the only thing a pre-M0 `enrollments.toml` could have
+    contained, so legacy files load unchanged. The three writers of operator
+    rows (`ah enroll install`, the deprecated `ah executor enroll`, and
+    `ah server bootstrap-from-carrier`) set it explicitly. `ah enroll install`
+    landing on an existing `auto` row therefore *promotes* it in place, which
+    is §2.4.4's documented escape hatch rather than an accident.
+
+    **Status rendering.** `EnrollmentStatus` gained a `#[serde(default)]`
+    `source` field so a client talking to a pre-Fleet-Connect daemon still
+    parses. `ah enroll status` annotates `not-connected-because=` on auto rows
+    only: an operator executor's disappearance is an operator alert (§6.7.1),
+    not something the CLI narrates on the daemon's behalf.
+
+    **Layering of the CLI coverage.** The renderer test is the lowest-layer
+    one: it drives `format_enrollment_list_line`,
+    `format_enrollment_status_line` and the daemon-offline
+    `format_registry_list_line` directly, which is where the rule is encoded.
+    `ah_enroll_list_tags_row_provenance_at_the_cli_boundary` is the
+    higher-layer companion Designing-Automated-Tests.md asks for: it runs the
+    real `ah` binary against a temp `XDG_STATE_HOME`, so it is the only test
+    that proves `ah enroll install` stamps `source = "operator"` onto disk,
+    that the real loader accepts the `source = "auto"` row the M1/M2 daemon
+    will write, and that `run_list` actually reaches the on-disk branch when no
+    daemon is listening. No LLM, server or daemon is involved because M0 adds
+    no runtime behavior for one to exercise — the milestone's first
+    daemon-driven acceptance test arrives with M1's mint.
+
+*** Key Source Files
+    - crates/ah-device-id/src/lib.rs - DeviceId, DeviceIdentity, MachineIdSource, the platform probes and their parsers, the persisted fallback, and resolve_device_name.
+    - crates/ah-device-id/src/bin/device_id_probe.rs - Diagnostic probe, and the second process the cross-process stability test spawns.
+    - crates/ah-device-id/tests/device_id.rs - The three device-identity verification tests.
+    - crates/ah-enroll-config/src/lib.rs - EnrollmentSource, EnrollmentEntry.source, and the registry round-trip verification test.
+    - crates/ah-cli/src/enroll/mod.rs - Source column, auto-row disconnect reason, daemon-offline fallback rendering, and the CLI verification test.
+    - crates/ah-cli/src/enroll/control_protocol.rs - Provenance carried on EnrollmentStatus over the daemon control protocol.
+    - crates/ah-cli/src/server/enrollment_agent.rs - Daemon-side status snapshot carries the row's provenance.
+    - crates/ah-cli/src/login/mod.rs - Device name defaults to the hostname and is persisted in session.json.
+    - crates/ah-cli/src/executor/mod.rs - Deprecated operator-row writer, now explicit about its operator provenance.
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs - Carrier-seeded operator-row writer, now explicit about its operator provenance.
+    - crates/ah-cli/tests/ah_enroll_cli_tests.rs - Higher-layer verification test driving the real `ah enroll install` / `ah enroll list` binary.
+    - crates/ah-cli/tests/enrollment_pool_multiplexer.rs - Existing daemon fixture updated for the new field.
+    - crates/ah-cli/tests/enrollment_daemon_reconnect.rs - Existing daemon fixture updated for the new field.
+
+** M1: `executor.self_enroll` and the self-enroll endpoint
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Goal
+    Let an ordinary member enroll their own machine without an administrator,
+    while keeping the blast radius of that act strictly smaller than the
+    operator flow's.
+
+*** Deliverables
+    - [X] `executor.self_enroll` added to the named verb matrix
+      (Executor-Enrollment.md §3.4.1), granted to ordinary members by default
+      and revocable org-wide
+    - [X] `POST /api/v1/executors/self-enroll` in
+      `crates/ah-rest-server/src/handlers/executor_enrollment.rs`, minting the
+      same single-use ≤15-minute capability the operator route mints
+    - [X] Deterministic `executor_id` derived from `(tenant, device_id)` so a
+      returning machine binds to its existing row rather than creating a second
+    - [X] Owner-scoped executor records: placement considers a self-enrolled
+      executor only for sessions whose requesting principal is its enrolling
+      user, until widened
+    - [X] `ah enroll share --team <id>` widens an owner-scoped enrollment after
+      verifying the caller's live membership in that team
+    - [X] `409 enrollment_already_active` (carrying the existing `executor_id`)
+      when a valid SVID is already outstanding for the same
+      `(user, device_id)`
+    - [X] `403 self_enroll_forbidden` naming the withholding policy, plus the
+      standard per-user mint rate limit
+    - [X] Every decision — allow and deny — appends a `policy_decision_log` row
+      with the tenant-hashed actor, verb, `policy_version`, and `access_epoch`
+
+*** Verification
+    - test_name: test_self_enroll_requires_only_self_enroll_permission
+      description: A principal holding executor.self_enroll but not executor.admin succeeds; revoking executor.self_enroll turns the same call into 403 naming the policy
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_self_enroll_executor_id_is_deterministic_per_device
+      description: Two mints for the same (tenant, device_id) after a revocation resolve to the same executor_id; a different device_id in the same tenant resolves to a different one
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_self_enroll_is_idempotent_while_svid_valid
+      description: A second mint while a valid SVID is outstanding returns 409 enrollment_already_active with the existing executor_id rather than a second capability
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_self_enrolled_executor_is_owner_scoped_for_placement
+      description: A session requested by a different user in the same tenant is not placed on another user's self-enrolled executor until `enroll share --team` widens it
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_self_enroll_cannot_claim_another_tenants_device
+      description: A device_id already bound in tenant A cannot be claimed from tenant B; the executor rows stay disjoint and neither tenant can observe the other's
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: e2e_self_enroll_token_redeems_over_real_quic
+      description: A token minted by the self-enroll route is redeemed by a real enrollment daemon against a real server, yielding a working mTLS QUIC connection that heartbeats
+      status: passing
+      file: crates/ah-cli/tests/self_enroll_quic_e2e.rs
+
+    - test_name: test_self_enroll_decisions_are_logged_allow_and_deny
+      description: Both an allowed and a denied self-enroll append tamper-chained policy_decision_log rows with hashed actors and no raw principal ids
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_unauthenticated_self_enroll_denial_is_logged
+      description: A self-enroll carrying no authenticated principal is refused AND recorded; the deny row carries the tenant's anonymous actor marker, which is a digest rather than a raw value and is no principal's pseudonym, and it links into the tenant's own hash chain
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+    - test_name: test_enroll_share_widens_owner_scoped_executor_to_team
+      description: The real ah binary resolves the executor id from its staged bootstrap payload, POSTs to the documented share route with the platform session belonging to that server, widens the enrollment for a team the caller belongs to, and is refused with no authorization row written for a team the caller does not
+      status: passing
+      file: crates/ah-cli/tests/ah_enroll_cli_tests.rs
+
+    - test_name: test_choose_executor_applies_owner_scope_from_the_requesting_principal
+      description: A sub-session spawned inside one user's task is placed on that user's self-enrolled machine, while the identical spawn inside another org member's task is refused rather than borrowing it; the scope is derived by the running server from the task's owner, not built by the test
+      status: passing
+      file: crates/ah-rest-server/tests/sdk_placement.rs
+
+    - test_name: test_unauthenticated_share_denial_is_logged
+      description: An anonymous executor.share refusal appends exactly one deny row carrying the tenant's unauthenticated-actor marker, the tenant's policy version, and the target executor id, while the wire code stays share_forbidden so the caller cannot distinguish itself from an unauthorized one
+      status: passing
+      file: crates/ah-rest-server/tests/executor_self_enroll.rs
+
+*** Out of scope
+    - Daemon behavior: the reconciliation pass that calls this mint (M2)
+    - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
+    - Anything in the onboarding UI
+
+*** Implementation Details
+
+    **Where the verb lives.** `executor.self_enroll` is a real
+    `Permission::SelfEnrollExecutor` variant in the platform submodule's
+    central matrix (`platform/crates/ah-platform-api/src/middleware.rs`),
+    granted by every canonical member role including `viewer`. The tempting
+    shortcut was to compare role strings inside `ah-rest-server` and avoid a
+    cross-repo change, but `role_grants` is documented as "the single
+    permission matrix — endpoints call this rather than comparing role
+    strings", and a second authorization authority is exactly the defect that
+    documentation exists to prevent. `principal_can_self_enroll` therefore asks
+    the same function `principal_can_manage_executors` asks.
+
+    **Role grant versus tenant offer.** Two different questions needed two
+    different homes. "Does this role grant the verb?" is the matrix. "Does this
+    organization offer the verb at all?" is §2.4.5's org-wide revocation, and
+    putting it in the matrix would have meant a per-tenant matrix. It is a
+    per-org policy row (`org_executor_policies`), absent by default, and the
+    403 body names `policy_name` so the daemon's diagnostic points at something
+    an administrator can look up rather than at a role.
+
+    **`access_epoch` and `policy_version`.** Neither existed anywhere in the
+    workspace. Both are columns on that same per-org policy row, because the
+    administrative act that changes the policy is the act that bumps the epoch,
+    and because the decision path then needs one row read rather than two.
+    `bump_access_epoch` is the hook the membership-mutation path calls when a
+    member's roles change; M1 reads the epoch onto every decision, and the
+    writers that call it live in the hosted control plane.
+
+    **Decision log.** `policy_decision_log` is new
+    (`crates/ah-local-db/src/policy_decision_log.rs`). Two properties are
+    enforced by the type system rather than by caller discipline:
+    `PolicyDecision` has no field that could hold a raw principal, so the only
+    way to populate `actor_id_hash` is `hash_actor`, which is tenant-scoped and
+    length-prefixed; and `seq`, `prev_hash` and `event_hash` are computed
+    inside `append`'s transaction, so a caller cannot fork or rewrite a chain
+    through the public API. The table is append-only through `BEFORE UPDATE OR
+    DELETE` triggers on both backends. Two deliberate deviations from §3.4.1's
+    DDL: `decided_at` is a Unix-epoch integer because the shared `sqlx::Any`
+    pool has no portable TIMESTAMPTZ mapping (the `issued_svids.issued_at`
+    precedent), and the isolation column is `org_id` rather than `tenant_id`
+    because this schema completed the repo-wide tenant-to-org rename and
+    `tests/tenant_to_org_migration.rs` fails any table that reintroduces the
+    old name.
+
+    **The rate limit is the log.** The per-user mint budget counts this actor's
+    recent ALLOW rows for the verb instead of keeping a process-local bucket.
+    That makes the limit hold across replicas, survive a restart, and be
+    impossible to drift from the record, because the record is the counter.
+    Denials deliberately do not count, so a daemon retrying a failing mint
+    cannot lock itself out; request volume is bounded by the per-tenant rate
+    limit middleware that already fronts every route.
+
+    **Deterministic id.** `device_scoped_executor_id` routes through the
+    existing `tenant_scoped_executor_id` so the operator and self-enroll flows
+    share one tenant-namespacing rule, and supplies a `device_fingerprint` as
+    the display half. The fingerprint is a second, org-salted hash of the
+    device id rather than the device id itself: an executor id is visible to
+    every member of the org, and blinding it keeps the fleet view from handing
+    out the value the daemon presents at the mint. `device_name` is
+    deliberately not an input, because §2.4.3 says the name is never an
+    identity and folding it in would turn `ah login --device-name` into a way
+    to fork your own fleet entry.
+
+    **Owner binding is server-minted.** `BootstrapTokenScope.owner_user_id`
+    rides on the signed token and is written onto `issued_svids.owner_user_id`
+    at redemption, so a redeeming daemon can neither nominate an owner nor drop
+    the one it was issued. `rotate_svid_by_serial` preserves it; losing it
+    there would have silently promoted a personal laptop into the org-wide pool
+    the first time its SVID rotated.
+
+    **Owner scoping in placement.** `PlacementScope` gained
+    `requesting_user_id` and one shared SQL predicate applied by both scoped
+    branches, so the two cannot drift. An executor with a NULL owner is
+    unaffected; an owner-scoped one is a candidate only for its owner or for a
+    live member of a team it has been widened to, with the membership read
+    through `team_members.status = 'active'` so removing someone from the team
+    withdraws the grant immediately. A scope with no requesting user excludes
+    every owner-scoped executor, which is the fail-closed direction.
+
+    **Owner scoping is applied by the launch path, not merely available to it.**
+    The matcher's owner predicate is reached from `create_sub_session`, which is
+    the one caller of `choose_executor` and therefore the only place a session
+    is matched against the fleet. It is applied through a second entry point,
+    `ExecutorPlacementMatcher::with_owner_scope`, rather than through OT5's
+    `with_scope`: OT5's scope answers "which executors belong to this org's
+    fleet" and drops every executor with no enrollment row, which is what makes
+    its cross-org isolation hold — and would turn one milestone's owner check
+    into a fleet-wide placement outage in any deployment whose work runs on
+    locally-configured hosts. `with_owner_scope` drops an executor only when the
+    org holds a live enrollment binding it to a different owner. Both entry
+    points apply the same `OWNER_SCOPE_PREDICATE` constant, so the two cannot
+    disagree about what ownership means.
+
+    **The requesting principal is the task's owner.** `create_sub_session` is
+    reached with a task-scoped SDK token and by the task-graph scheduler, which
+    has no request at all; neither carries a user, and asking the credential
+    would have produced `None` on every call and quietly excluded every
+    self-enrolled machine from its own owner's work. A Manager spawning a
+    sub-session acts for the person whose task it is, which is exactly what
+    `tasks.created_by_user_id` records, so `create_task` now stamps it from the
+    authenticated principal. Only a real principal goes in that column — it is
+    also Platform-Analytics PM0's attribution join key, and a single-user
+    deployment writing the synthetic owner id there would put a person in the
+    analytics who does not exist. The synthetic anchor is supplied on the
+    placement side instead, by the same `owner_principal` function the mint binds
+    owners with, so the id written onto `issued_svids.owner_user_id` and the id
+    placement compares it against are produced by one rule. A multi-tenant
+    request that resolves no principal leaves the column NULL and the scope
+    unnamed, which excludes every owner-scoped executor — the fail-closed
+    direction.
+
+    **Takeover versus idempotency.** A second mint by the owner while a valid
+    SVID is outstanding is `409 enrollment_already_active` carrying the
+    existing id. A mint by a DIFFERENT principal for the same device is
+    `403 self_enroll_forbidden`, not a 409: the 409 body carries the executor
+    id, and returning it to someone who does not own the device would confirm
+    the device's presence in the fleet to whoever guessed its id.
+
+    **Single-user deployments.** The tenant middleware resolves no `user_id` in
+    single-user mode. Rather than carve out a mode where executors have no
+    owner, the owner binds to a stable per-deployment principal there; a
+    multi-tenant caller with no principal is still refused, because you cannot
+    own something without being someone.
+
+    **Configuration reach.** `AH_EXECUTOR_*` / `AH_BYO_EXECUTOR_ENABLED` were
+    read only by the standalone `ah-rest-server` binary, which made the whole
+    executor-enrollment surface unreachable under `ah server start` however the
+    host was configured. The overrides moved onto `PlatformConfig` and both
+    entry points now apply them.
+
+    **Test layering.** The six lower-layer entries drive the handler functions
+    directly so they can inject an arbitrary authenticated tenant and
+    membership role, which is what the tenant middleware resolves from a live
+    session. `e2e_self_enroll_token_redeems_over_real_quic` is the higher-layer
+    companion the testing posture asks for and mocks nothing: a real
+    `ah server start` process hosting the real REST listener and the real fleet
+    QUIC service over one shared CA, a real mint over HTTP, a real
+    `ah server enrollment-agent` process redeeming it and dialing the fleet
+    endpoint. Its assertions read the server's own database from outside both
+    processes, and the load-bearing one is that
+    `executor_gateways.svid_serial` equals the redeemed SVID's serial: that
+    column is written from the serial the QUIC layer reads off the verified
+    peer certificate, so the row cannot exist unless a real mTLS handshake
+    completed with exactly the identity the self-enroll token bought.
+
+    One harness detail is load-bearing and was not obvious: the fleet QUIC
+    service only receives a database when one is named on the command line
+    (`AccessPointArgs::open_fleet_database`), while the REST side reads
+    `AH_DAEMON_DB_PATH`. The test therefore passes `--db-path` pointing at the
+    same file the REST side uses. Without it the access point runs with
+    `database = None`, `claim_authorized` is never called, and
+    `executor_gateways` stays empty however real the handshake was — so the
+    load-bearing assertion would fail for a reason that has nothing to do with
+    self-enrollment.
+
+    **The decision record has no unlogged exit.** A request carrying *no*
+    authenticated principal is refused before any authorization question is
+    asked, and that refusal is now recorded like every other one. The obstacle
+    was `actor_id_hash`: there is no principal to pseudonymize, and the two
+    obvious answers are both dishonest — a raw sentinel breaks the column's
+    "only ever a digest" invariant, and `hash_actor(org, "anonymous")`
+    fabricates a person by making the row indistinguishable from the pseudonym
+    of a principal actually named `anonymous`. The answer is
+    `hash_unauthenticated_actor`: the same shape (64 hex characters,
+    tenant-scoped, no raw value) under its **own domain separator**, so
+    producing it from `hash_actor` would take a cross-domain SHA-256 collision
+    and a reader can conclude "this decision had no principal" from the value
+    alone. The tenant is never in doubt — `TenantContext` is a required
+    extractor and every middleware path that reaches the handler inserts one —
+    so the row links into the chain of the organization whose fleet the caller
+    tried to join, keeping that chain contiguous. Every row under the marker is
+    a deny by construction, and the rate-limit counter reads only ALLOW rows,
+    so the marker being shared across a tenant's anonymous callers can never
+    spend anybody's budget. The wire code stays `403 self_enroll_forbidden`
+    (API.md's contract) while the record says `self_enroll_unauthenticated`:
+    the response is a contract and the record is evidence, and neither is bent
+    to match the other.
+
+    **`ah enroll share --team` is covered on both sides.** `share_executor` is
+    exercised through the real handler for owner-only widening, live team
+    membership, and immediate withdrawal when a member leaves the team. The CLI
+    plumbing around it — resolving the enrollment, reading the staged `vm_id`,
+    picking the platform session — is covered by
+    `test_enroll_share_widens_owner_scoped_executor_to_team`, which runs the
+    real `ah` binary against the real handler over real HTTP. Only the tenant
+    middleware is stood in for, because turning a bearer token into a principal
+    is precisely the input that test needs to vary, and the stand-in does it the
+    same way: no recognized token, no principal, no handler.
+
+    **`executor.share` logs its anonymous refusals too.** Closing the
+    `self_enroll` hole exposed the identical one next door: `share_executor`
+    refused a request with no authenticated principal before its
+    `DecisionContext` existed, so the one class of caller most worth having
+    evidence about left none. Sharing is the verb that widens who may be placed
+    onto a machine, which makes an unattributable attempt at it exactly what an
+    operator would later go looking for. The handler now resolves the principal
+    to an `Option`, builds the context from the policy read (which supplies the
+    `policy_version` and `access_epoch` a row must pin), and denies through
+    `deny_as`. The wire code stays `share_forbidden` so an anonymous caller
+    still cannot distinguish itself from an unauthorized one; only the record
+    separates them, by `reason_code` and the actor marker.
+
+*** Key Source Files
+    - platform/crates/ah-platform-api/src/middleware.rs - Permission::SelfEnrollExecutor and the role_grants rows that grant it to every member role.
+    - crates/ah-local-db/migrations/20260917000001_add_policy_decision_log.up.sql - policy_decision_log, its append-only triggers, org_executor_policies, and issued_svids.owner_user_id.
+    - crates/ah-local-db/migrations/postgres/20260917000001_add_policy_decision_log.up.sql - PostgreSQL twin of the same schema.
+    - crates/ah-local-db/src/policy_decision_log.rs - Tenant-scoped actor hashing, the per-tenant tamper chain, chain verification, and the rate-limit counter.
+    - crates/ah-local-db/src/executor_policy.rs - Per-org self-enroll policy, policy_version, and the tenant access_epoch.
+    - crates/ah-local-db/src/enrollment.rs - IssuedSvidRow.owner_user_id and the tenant-qualified outstanding-SVID lookup the mint and share paths use.
+    - crates/ah-local-db/src/placement.rs - PlacementScope.requesting_user_id, the shared owner-scope predicate every scoped branch applies, and with_owner_scope, the entry point a launch path uses.
+    - crates/ah-rest-server/src/placement.rs - choose_executor takes the requesting principal's scope and applies the owner predicate over the capability match.
+    - crates/ah-rest-server/src/handlers/sdk.rs - create_sub_session derives that scope from the task's owner, for both spawnSession and the task-graph scheduler.
+    - crates/ah-rest-server/src/handlers/tasks.rs - create_task stamps tasks.created_by_user_id through the same owner_principal rule the self-enroll mint binds owners with.
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs - The self-enroll and share handlers, the deterministic device-scoped executor id, and the decision-recording helpers.
+    - crates/ah-rest-server/src/enrollment/tokens.rs - The owner binding carried on the signed bootstrap token.
+    - crates/ah-rest-server/src/config.rs - The self-enrollment mint budget and the shared executor environment overrides.
+    - crates/ah-rest-server/src/server.rs - Routes for POST /executors/self-enroll and POST /executors/:id/share.
+    - crates/ah-cli/src/enroll/mod.rs - The ah enroll share subcommand.
+    - crates/ah-cli/src/daemon/runtime.rs - ah server start now applies the executor environment overrides.
+    - crates/ah-rest-server/tests/executor_self_enroll.rs - The six lower-layer verification tests plus the rate-limit and rotation regressions.
+    - crates/ah-cli/tests/self_enroll_quic_e2e.rs - The real-server, real-daemon, real-QUIC verification test.
+    - crates/ah-cli/tests/ah_enroll_cli_tests.rs - The ah enroll share CLI verification test and its real-handler HTTP fixture.
+    - crates/ah-rest-server/tests/sdk_placement.rs - The owner-scoping verification test, driven through the real server's spawnSession route.
+
+** M2: Daemon-owned automatic fleet enrollment
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Goal
+    Make "the daemon is running and I am signed in" the complete and only
+    condition for this machine being in the fleet.
+
+*** Deliverables
+    - [X] Fleet-reconciliation pass on daemon start: for every platform session
+      in the login store, ensure an `auto` enrollment row and a live connection
+      loop; for every `auto` row with no matching session, disconnect and wipe
+      its identity material
+    - [X] Operator rows are never touched by reconciliation, in either
+      direction
+    - [X] `ReconcileFleet` control-socket RPC in `ah-core::control_plane_wire`,
+      so `ah login` / `ah logout` take effect immediately
+    - [X] `ah login` spawns the daemon if none is running, then pokes it;
+      `ah logout` tears down that server's auto enrollment and wipes its
+      identity material
+    - [X] Self-enroll mint performed by the daemon using the stored platform
+      session, skipped entirely when a valid SVID is already present
+    - [X] Reconciliation runs on a background task and never blocks or fails
+      the `ah` command that spawned the daemon; failures are recorded on the
+      row and surfaced by `ah enroll status`
+    - [X] `Goodbye` on each auto enrollment at shutdown so the server marks the
+      executor offline promptly instead of waiting out heartbeats
+    - [X] `daemon.accept-remote-tasks` config key honored (the mode surface
+      itself lands in M4; M2 honors the key)
+    - [X] Reconciliation is serialized with the existing `enrollments.toml`
+      lock so a concurrent `ah enroll install` cannot produce a torn row
+
+*** Verification
+    - test_name: e2e_login_enrolls_machine_without_ah_enroll
+      description: Against a real server and daemon, an executor appears in GET /api/v1/executors after `ah login` alone, with source=auto, and the test asserts no `ah enroll` was invoked
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m2_e2e.rs
+
+    - test_name: e2e_daemon_stop_marks_executor_offline_promptly
+      description: Stopping the daemon drives the executor to offline via an observed Goodbye rather than a heartbeat timeout, and a restart returns the same executor_id
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m2_e2e.rs
+
+    - test_name: e2e_logout_removes_enrollment_and_wipes_identity
+      description: `ah logout` tears down the auto connection loop and deletes the per-enrollment identity material, while an operator row on the same host stays connected
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m2_e2e.rs
+
+    - test_name: e2e_enrollment_failure_never_fails_the_user_command
+      description: With the platform session pointing at an unreachable (black-holed) server, the daemon signals readiness well inside the mint's own 30s budget while the mint is still outstanding, `ah task create` succeeds without leaking the failure, a real ACP agent session runs to completion under the same conditions, and the failure appears only on the row and in `ah enroll status`
+      status: passing
+      file: crates/ah-cli/tests/fleet_failure_never_fails_command_e2e.rs
+
+    - test_name: test_reconcile_leaves_operator_rows_untouched
+      description: Reconciliation with zero platform sessions removes every auto row and leaves every operator row, its state, and its identity material intact
+      status: passing
+      file: crates/ah-cli/tests/fleet_reconcile.rs
+
+    - test_name: test_accept_remote_tasks_off_suppresses_auto_rows
+      description: With daemon.accept-remote-tasks = false, a valid platform session produces no auto enrollment while remote fleet access and credential sync still work
+      status: passing
+      file: crates/ah-cli/tests/fleet_reconcile.rs
+
+    - test_name: test_reconcile_and_enroll_install_do_not_tear_registry
+      description: Both the reconciler and `ah enroll install` are shown to block on the shared `enrollments.lock` while it is held, and a concurrent reconciliation and `ah enroll install` leave a well-formed registry containing both rows
+      status: passing
+      file: crates/ah-cli/tests/fleet_reconcile.rs
+
+    - test_name: test_enroll_status_reports_both_owners_rows
+      description: Against a real `ah server enrollment-agent` that is first asserted to report operator rows only, `ah enroll status` reports both owners' rows out of the shared registry, including the auto row's recorded last-error, and a name filter resolves against the union
+      status: passing
+      file: crates/ah-cli/tests/enrollment_daemon_control_socket.rs
+
+    - test_name: test_daemon_pool_honors_operator_state_dir
+      description: With `enrollment.state-dir` set, the per-user daemon's fleet context resolves the operator's state directory rather than the XDG default, and a real reconciliation pass reads and preserves the operator row staged there
+      status: passing
+      file: crates/ah-cli/src/fleet/mod.rs
+
+*** Out of scope
+    - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
+    - The `ah daemon remote-tasks` CLI surface (M4)
+    - Onboarding UI (M5/M6)
+
+*** Deviations: which process holds the `auto` connection loops
+
+    **The decision.** Enrollment ownership is split across two processes by the
+    row's provenance, and that is the intended design, not a stopgap. The
+    per-user daemon (`ah server start` / `run_unified_server`) runs
+    `source = auto` rows; `ah server enrollment-agent` runs `source = operator`
+    rows. The three normative passages that said otherwise have been amended to
+    describe it (below), so this is no longer an open question.
+
+    **Why.** Nothing in this checkout brings `ah server enrollment-agent` up on
+    a workstation. `ensure_daemon_running`'s production spawn argv is always
+    `ah server start` (`rest_cli.rs:689`, `webui.rs:73`); the only auto-spawn of
+    the enrollment-agent is the in-VM carrier path
+    (`server/bootstrap_from_carrier.rs:1763`, SC10) and the packaged container
+    entrypoints. There is one further spawn — the LR1 `ServiceActivator`
+    fallback (`server/service_activator.rs:173`, `:296`) — but it cannot
+    bootstrap anything: `ensure_executor_available` reaches it only after
+    `resolve_executor_dispatch` has already resolved an *enrolled* executor id
+    out of the database, so it wakes an executor that automatic enrollment
+    already created. Had the `auto` loops been put in the enrollment-agent's
+    pool, automatic fleet enrollment would simply never run in the §2.4 case the
+    feature exists for. Beyond reachability the split is also the correct
+    lifetime boundary: an operator row is a host-scoped assertion that must
+    survive every login and logout on the machine, while an `auto` row exists
+    only as long as one user's platform session and is minted with that user's
+    credentials.
+
+    **The invariant.** Exactly one process dials for any given `executor_id`,
+    and the row's provenance decides which: user-scoped (`auto`) enrollments
+    belong to the per-user daemon that owns the login session; host-scoped
+    (`operator`) enrollments belong to the per-host enrollment daemon an
+    operator installed. The two row sets are disjoint, out of one
+    `enrollments.toml` guarded by one `enrollments.lock`, so the server never
+    arbitrates between two claimants of one identity and `ah logout` can never
+    disturb a row an operator asserted. The cost is a second QUIC transport on
+    a host that runs both — paid only where a system enrollment service is
+    already installed.
+
+    **What the specs now say.**
+
+    - Executor-Enrollment.md §2.2 no longer claims "all enrollments are
+      multiplexed inside one enrollment-daemon process". It says an enrollment
+      is multiplexed inside the one daemon that *owns* it, names provenance as
+      the owner, and states the one-dialler invariant. §2.2's original "why one
+      process and not N" reasoning — one unit to install and one log to read, a
+      bounded footprint of one QUIC stack and one runtime, record routing that
+      is a HashMap lookup, and enrollment configuration detached from the Nix
+      package — is kept verbatim and re-scoped to hold *per owner*, which is why
+      the split is by provenance and never by enrollment count. So is the
+      per-enrollment isolation bullet: one SVID, one IdentityProvider context,
+      one QUIC connection per enrollment, with no reach from one enrollment into
+      another's state. The state-directory bullet now says the directory is
+      shared across owners. A new paragraph gives the lifetime and reachability
+      argument, and names the convergence target.
+    - Auto-Daemonization.md §_Automatic fleet enrollment_ no longer closes with
+      "it does not add a process, a unit, or a second transport". It says
+      automatic enrollment adds a second *owner*, not a unit — no service, no
+      operator step — and then states plainly that on a host also running an
+      operator-installed enrollment daemon there are two processes holding two
+      transports, why that is sound (disjoint row sets, one dialler per
+      identity), and what the alternative would have cost.
+    - REST-Service/API.md §_Single-topology architecture_ no longer says
+      `ah server start` "does NOT run agent code". A new paragraph says it
+      carries the executor role for the host's user-scoped enrollments — its
+      pool's `drive_connection` spawns the pull-RPC dispatcher over
+      `InVmLocalServices` — while the enrollment-agent carries it for
+      operator-installed rows, and names the condition for convergence, which
+      that section already gestures at: the auto-daemonization machinery must
+      bring **both** processes up. The section's opening claim that the
+      "auto-daemon plays both roles" duality "is removed" is corrected to say
+      the one-process-per-role end state is the target and is not reached yet.
+    - Two supporting keys are documented rather than amended:
+      Configuration.md gains `enrollment.state-dir` (defect 2's record), and
+      CLI.md's `ah enroll` entry now says the reading subcommands report the
+      union of the responding daemon's rows and the registry's (defect 1).
+
+    **Two defects the split exposed, both fixed.**
+
+    1. *An `auto` row's diagnostic was unreachable on an operator host.*
+       `ah enroll status` printed the control-socket reply verbatim whenever a
+       daemon answered, and after M2 that reply carries operator rows only — so
+       on exactly the hosts where an enrollment-agent runs, the `last_error`
+       §2.4.2 requires to be "surfaced by `ah enroll status`" was invisible. The
+       registry is the union of both owners' rows, so `status` (and `list`, for
+       §2.2's one-row-per-enrollment promise) now renders that union: the
+       responding daemon's live view for the rows it owns, the on-disk row for
+       every other, tagged `(no live status; owned by another daemon)` rather
+       than the old blanket `(daemon offline)`. A name filter resolves against
+       the union too. With no daemon answering the behaviour is unchanged.
+       Covered by `test_enroll_status_reports_both_owners_rows`, which stages
+       both rows in one registry, boots a *real* enrollment-agent, asserts as a
+       premise that it reports the operator row only, and then requires
+       `ah enroll status` to print both plus the auto row's recorded failure.
+    2. *Two registries when an operator used `--state-dir`.* The per-user daemon
+       called `EnrollmentPaths::resolve(None, None)`, hardcoding the XDG default
+       state directory, so an operator who installed the agent with
+       `--state-dir` got two `enrollments.toml` files. There was no discoverable
+       record of that choice anywhere — `--state-dir` is a per-invocation flag
+       on `ah enroll` and `ah server enrollment-agent` with no environment
+       fallback, no config key, and nothing persisted outside the directory it
+       names. So the fix creates the record rather than guessing at one: the
+       `enrollment.state-dir` configuration key, resolved through a single
+       `EnrollmentPaths::resolve_for_host` that the fleet reconciler, the
+       `ah enroll` tree, `ah executor enroll`, and the enrollment-agent all go
+       through, with the flag still winning for one invocation. The residual
+       case — a flag passed with the key unset — is made loud rather than
+       silent: the enrollment-agent warns at startup naming both paths and the
+       consequence. Covered by `test_daemon_pool_honors_operator_state_dir`,
+       which pins the resolved directory and then shows the resolution is
+       load-bearing by running a real reconciliation pass that reads the
+       operator row staged there.
+
+    **One consequence is the feature working as designed.** The fleet pool and
+    its reconciliation pass are built by **every** `ah server start`, so a
+    process started as a dedicated server reconciles against whatever login
+    session its `HOME` holds. That is what automatic enrollment *is*: signing in
+    on a machine is what puts that machine in your fleet, and a daemon reading
+    the sessions of the home directory it was given is the mechanism, not a leak
+    in it. Its bound is exact — no platform session in that `HOME` means no
+    `auto` rows and no mint, and `daemon.accept-remote-tasks = false` suppresses
+    them even when a session exists. An operator who does not want a server host
+    contributing capacity gives it a `HOME` with no login session, which is what
+    the e2e harness does for its platform process (and why it isolates
+    `HOME`/`AH_HOME` — to keep the test's fleet from containing the developer's
+    laptop, not to paper over a defect).
+
+    **Still open, and correctly out of scope here.** The per-user daemon's pool
+    is not wired to an `IpcRouter`, so §2.2's `--enrollment` record routing does
+    not reach `auto` rows; a local agent process targeting an `auto` enrollment
+    by name has no router to resolve it. That is a missing feature in the
+    per-user daemon's pool, not a consequence of the ownership split, and it
+    belongs with the work that gives `auto` rows the full §2.2 local surface.
+
+    **The convergence target**, recorded so it is not rediscovered: a single
+    per-host process owning both row sets, which is the shape
+    REST-Service/API.md §_Single-topology architecture_ describes — "the
+    auto-daemonization machinery brings both processes up the first time the
+    user runs any `ah` command". That sentence is today true of the server
+    process only, and that is the blocker: until auto-daemonization starts the
+    enrollment daemon as reliably as it starts the per-user daemon, moving the
+    `auto` loops into the enrollment-agent's pool would break automatic
+    enrollment on a workstation. Once it does, the move is mechanical — the
+    reconciler stays in `run_unified_server`, the pool does not — and it is a
+    milestone of its own.
+
+*** Implementation Details
+
+    **Which daemon owns an `auto` row.** The specs used to assume one per-host
+    daemon; they now describe the provenance split this section implements (see
+    the design note above). `ah server enrollment-agent` is the §2.3
+    per-host multiplexer an operator installs, and `ah server start`
+    (`run_unified_server`) is the per-user daemon Auto-Daemonization.md
+    describes: it writes the PID file every `ah` command discovers, it is what
+    `ensure_daemon_running` spawns, and its listeners are the "REST / control /
+    task-manager listeners" §_Automatic fleet enrollment_ step 1 names. M2
+    therefore gives the **per-user** daemon an `EnrollmentPool` of its own and
+    splits ownership by provenance rather than by file: the per-user daemon runs
+    `auto` rows, the enrollment-agent runs `operator` rows, and
+    `enrollments.toml` stays one file that `ah enroll list` shows in full. The
+    alternative — letting both processes run every row — would open two QUIC
+    connections for one `executor_id` and make the server arbitrate between two
+    claimants of one identity. On a laptop (the §2.4 case) no enrollment-agent
+    is installed at all, so the split costs nothing there; on an operator host
+    it is what keeps `ah logout` from disturbing a row the operator asserted.
+
+    **One pass, three callers.** `fleet::reconcile_once` is the only code that
+    decides which rows should exist. The daemon's startup task, the
+    `ReconcileFleet` RPC, and `ah logout` all go through it, so "which rows
+    should exist" cannot develop two answers. `reconcile_and_apply` adds the
+    pool half; `reconcile_never_failing` adds §2.4.2's "never fails the user's
+    command" rule in exactly one place, so neither caller can forget it.
+    `ah logout` deliberately runs the registry half **in-process** rather than
+    delegating to the daemon: with no daemon running there would otherwise be
+    nothing to tear the row down, and the next daemon start would silently
+    re-enroll a machine whose owner had explicitly signed out.
+
+    **A lock, because an atomic write is not an atomic cycle.**
+    `EnrollmentRegistry::save_atomic` already made a single write atomic
+    (temp file, fsync, rename), which is why no reader ever sees a half-written
+    file. That is not the property this milestone needs. Reconciliation and
+    `ah enroll install` each perform a read-modify-write of the whole registry,
+    and two of those interleaving lose whichever row was written
+    second-to-last — a torn registry assembled out of two perfectly atomic
+    writes. `RegistryLock` is a new `flock`-style advisory lock on a sibling
+    `enrollments.lock` file (a lock on the registry itself would be detached by
+    the rename) held across the entire cycle by every mutating `ah enroll`
+    subcommand and by the reconciler.
+
+    **The mint is skipped by looking where the connector writes.** §2.4.2 step 4
+    says a mint happens on first enrollment and after a revocation, never on
+    every daemon start. `has_identity_material` tests for `cert.pem` and
+    `key.pem` under the same `<per-enrollment dir>/<name>` path
+    `production_connector::identity_dir_for_bootstrap_source` writes them to, so
+    the two cannot drift. It checks presence only, deliberately: the connector
+    is the component that learns an SVID is no longer accepted, because it is
+    the one that presents it, and a second validity judgement here would give
+    the daemon two answers to one question. A materially expired SVID surfaces
+    as a connect failure, which is M3's revocation recovery.
+
+    **A staged capability counts as a mint.** `ah login` writes the session,
+    spawns the daemon (whose startup pass reconciles) and then pokes it (which
+    reconciles again), so two passes overlap on every first sign-in. Testing
+    only for an SVID would have the second pass mint a duplicate capability and
+    spend the user's §2.4.5 rate-limit budget on a certificate it already holds
+    a ticket for, which is what `e2e_login_enrolls_machine_without_ah_enroll`
+    catches by counting mints on the wire. The skip therefore also covers an
+    unredeemed `bootstrap.json`, and it reads the token's own `exp` rather than
+    the file's presence: a capability is single-use and at most fifteen minutes,
+    so a staged token that aged out must not strand the enrollment for as long
+    as the file survives.
+
+    **Failures live on the row.** `EnrollmentEntry.last_error` is new. §2.4.2
+    requires a self-enrollment failure to be "recorded on the enrollment row and
+    surfaced by `ah enroll status`", and a process-local error would not survive
+    the daemon that saw it — the daemon idles out, and an offline laptop is
+    exactly when the user asks. A row whose mint failed is kept out of the
+    connection pool by `row_is_connectable`: it has no identity material, so
+    handing it to the pool would produce an endless connect-and-backoff loop
+    against material that was never written and bury the real error under the
+    connector's. `ah enroll status` gained a registry-backed renderer for the
+    same reason; before M2 the daemon-unreachable path fell through to
+    `ah enroll list`, which is precisely where the diagnostic would have been
+    dropped. That renderer is now reached for any row the responding daemon does
+    not own, not only when no daemon answers at all — see the design note's
+    defect 1, without which the diagnostic was unreachable on exactly the hosts
+    running an enrollment-agent.
+
+    **`Goodbye` became a wire frame.** `broadcast_goodbye` existed but only
+    emitted a log line; the on-wire frame was left for "the connection-ref
+    refactor". That refactor is here: `EnrollmentHandle` carries a
+    `LiveConnection` (the `quinn::Connection` plus the `Hello` identity the
+    access point validates against), published after the `HelloAck` and cleared
+    when the connection ends. Shutdown now opens a bidi stream and writes a real
+    `ControlMessage::Goodbye`, which the access point's
+    `handle_executor_connection` decodes, logs, and answers by releasing the
+    gateway claim and forgetting the presence row. The existing structured log
+    line stays, because the LR1 idle-shutdown coverage asserts on it. Delivery
+    is best-effort with a two-second bound on the peer's acknowledgement: a peer
+    that is itself going away must not hold the daemon's shutdown open, and
+    failing shutdown over an undeliverable Goodbye would be worse than the
+    heartbeat timeout it is trying to avoid.
+
+    **`daemon.accept-remote-tasks`.** Read straight out of the merged
+    configuration (`/daemon/accept-remote-tasks`), the way `acp.*` is read,
+    rather than added to `SchemaRoot`; M4 owns the `ah daemon remote-tasks`
+    surface and can land the typed section with it. Default **true**, per
+    Auto-Daemonization.md §_The mode matrix_. Off, the pass removes every auto
+    row and adds none, and — this is the part that makes the mode honest rather
+    than a disguised logout — it does not touch the session store, so credential
+    sync and remote fleet access keep working; the machine simply contributes no
+    capacity.
+
+    **The fleet view had to learn provenance.** The milestone's first
+    verification entry asserts `GET /api/v1/executors` lists the machine "with
+    source=auto", and neither half of that was true: `Executor` had no `source`
+    field, and the gateway-backed branch of `list_executors` was gated on
+    `deployment_mode == MultiTenant`, so a single-user `ah server start` with a
+    fleet listener up never listed a connected executor at all. The gate was
+    never about tenancy — the query underneath is org-scoped in every mode — so
+    it is now `platform.byo_executor_enabled`. `source` is derived from
+    `issued_svids.owner_user_id`, which is written at redemption from the signed
+    bootstrap token's scope and is set only by the self-enroll mint: a bound
+    owner *is* the durable record that a user's own daemon enrolled this device.
+    When the SVID row cannot be read the field is omitted rather than guessed,
+    because §2.4.4 hangs an alerting decision off it and a wrong provenance is
+    worse than none.
+
+    **Test layering, and the one stand-in.** The three `test_` entries drive
+    `fleet::reconcile_once` and the real `ah enroll install` binary, which is
+    where the §2.4.4 ownership rule, the mode, and the lock are actually
+    decided. The four `e2e_` entries boot a real `ah server start` platform
+    (real REST, real fleet QUIC, real SQLite read from outside both processes),
+    a real per-user daemon spawned by `ah login` itself, a real mint, a real
+    redemption and a real mTLS QUIC handshake. One thing is stood in for and it
+    is worth naming: `ah login` speaks the RFC 8628 device grant, whose
+    endpoints live in the hosted control plane (`platform/crates/ah-platform-api`,
+    a separate Cargo workspace) and are not served by `ah server start` at all.
+    The harness therefore answers those three routes itself and reverse-proxies
+    every other request verbatim to the real server, so the session `ah login`
+    writes is a real session whose bearer token the daemon presents to the real
+    mint. That proxy also counts mints, which is how
+    `e2e_daemon_stop_marks_executor_offline_promptly` holds the daemon to
+    §2.4.2 step 4 across a restart.
+
+    **`e2e_enrollment_failure_never_fails_the_user_command` uses a black hole,
+    not a refused port.** A refused connection fails in microseconds and would
+    not discriminate a background reconciliation from a blocking one. The test's
+    unreachable platform accepts the connection, reads the request and never
+    answers, so the mint stays outstanding for its full thirty-second budget
+    while the test asserts the daemon reached readiness and the user's work ran.
+    The agent session is driven through `ah agent record` around a real ACP
+    client talking to a real `mock-agent`, because `ah task create --agent acp`
+    cannot forward an ACP agent command today (`ah acp client --acp-agent-cmd`
+    is a required flag with no environment fallback) and `--model mock` mocks
+    nothing; `ah task create` is still run, and still asserted to succeed, as
+    the user command the failure must not reach.
+
+*** Key Source Files
+    - crates/ah-cli/src/fleet/mod.rs - The reconciliation pass, the self-enroll mint, the identity wipe, the accept-remote-tasks gate, and the daemon poke used by login and logout.
+    - crates/ah-cli/src/daemon/runtime.rs - The per-user daemon's enrollment pool, its background startup pass, the ReconcileFleet handler, and the Goodbye broadcast at shutdown.
+    - crates/ah-cli/src/server/enrollment_pool.rs - LiveConnection on the handle and the real on-wire Goodbye frame that replaces the log-only announcement.
+    - crates/ah-cli/src/server/enrollment_agent.rs - Provenance split: the operator daemon now runs only operator-owned rows.
+    - crates/ah-cli/src/login/mod.rs - ah login spawns the daemon when none is running and pokes it to reconcile.
+    - crates/ah-cli/src/login/session.rs - Enumerable platform sessions, the reconciler's only input on which rows should exist.
+    - crates/ah-cli/src/logout.rs - ah logout tears down this server's auto enrollment, wipes its identity material, and pokes a running daemon.
+    - crates/ah-cli/src/enroll/mod.rs - Shared enrollment-name derivation, lock-guarded mutations, and the union renderers that make ah enroll list / status report both owners' rows.
+    - crates/ah-cli/src/enroll/paths.rs - resolve_for_host and the enrollment.state-dir key both owners resolve the shared registry through.
+    - crates/ah-enroll-config/src/lib.rs - RegistryLock and EnrollmentEntry.last_error.
+    - crates/ah-core/src/control_plane_wire.rs - ReconcileFleet request and response on the daemon control protocol.
+    - crates/ah-daemon/src/rpc/server.rs - The injected FleetReconciler hook and the ReconcileFleet dispatch arm.
+    - crates/ah-daemon/src/rpc/client.rs - reconcile_fleet_on_stream, the one-shot poke login and logout send.
+    - crates/ah-rest-api-contract/src/types.rs - Executor.source, the fleet view's enrollment provenance.
+    - crates/ah-rest-server/src/handlers/capabilities.rs - Gateway-backed executors are listed wherever BYO enrollment is enabled, with provenance read off the issued SVID.
+    - crates/ah-cli/tests/fleet_reconcile.rs - The three lower-layer verification tests.
+    - crates/ah-cli/tests/fleet_connect_m2_e2e.rs - The login, daemon-stop and logout end-to-end verification tests.
+    - crates/ah-cli/tests/fleet_failure_never_fails_command_e2e.rs - The unreachable-platform end-to-end verification test.
+    - crates/ah-cli/tests/enrollment_pool_multiplexer.rs - Existing pool fixture updated for the new row field.
+    - crates/ah-cli/tests/enrollment_daemon_reconnect.rs - Existing reconnect fixture updated for the new row field.
+    - public-repo/api/openapi.json - Regenerated for Executor.source.
+    - specs/Public/REST-Service/API.md - Documents the new source field on GET /api/v1/executors.
+
+** M3: Revocation recovery and desktop presence semantics
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Goal
+    A laptop that sleeps, is reaped, and wakes up a day later must come back as
+    itself, without a human, and without the fleet treating an ordinary closed
+    lid as an incident.
+
+*** Deliverables
+    - [X] On reconnect refused for a revoked SVID, the daemon re-runs the
+      self-enroll mint transparently and binds the new SVID to the same
+      executor row via the stable `device_id`
+    - [X] Revocation handling stays scoped to the affected connection loop; the
+      daemon process and every other enrollment survive
+    - [X] `auto` executors walking `Degraded → Lost → Reaped` do not raise the
+      operator alert an `operator` executor's disappearance raises; the UI says
+      "this machine is offline"
+    - [X] Placement stops immediately on `Degraded` regardless of source; only
+      the alerting differs
+    - [X] `ah enroll install` against a server that already has an `auto` row
+      promotes it to `operator` in place, keeping the existing SVID
+    - [X] Re-mint attempts are rate-limited and backed off so a persistently
+      revoked device cannot hammer the mint endpoint
+
+*** Verification
+    - test_name: e2e_revoked_auto_executor_re_enrolls_as_same_row
+      description: Revoking a self-enrolled executor's SVID server-side and reconnecting yields a fresh SVID bound to the same executor_id, with continuous history and no human step
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3_e2e.rs
+
+    - test_name: test_revocation_of_one_enrollment_spares_the_others
+      description: A revoked auto enrollment goes terminal while the same daemon's second enrollment keeps its connection and its running session
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_auto_executor_loss_does_not_raise_operator_alert
+      description: An auto executor reaching Lost emits no operator alert while an operator executor reaching Lost does; both stop receiving placements at Degraded
+      status: passing
+      file: crates/ah-rest-server/tests/fleet_connect_m3_presence.rs
+
+    - test_name: test_enroll_install_promotes_auto_row_in_place
+      description: `ah enroll install` over an auto row flips source to operator, preserves the SVID and executor_id, and makes the row immune to subsequent reconciliation
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_remint_is_rate_limited_after_repeated_revocation
+      description: A device whose SVID is revoked on every connect backs off exponentially instead of minting on every retry
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_pausing_an_enrollment_stops_its_remint_episode
+      description: Pausing an enrollment mid-episode stops its re-mint loop and its dialling rather than shortening the backoff, and the enrollment still reports itself paused
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_policy_denied_mint_fails_closed_naming_the_policy
+      description: A mint refused by the tenant's org-wide policy is asked for exactly once, stops the reconnect loop, and records a diagnostic naming the withholding policy on the line ah enroll status prints
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_enroll_status_reports_remint_activity
+      description: The status snapshot the control socket answers ah enroll status with carries re-mint attempts and successes, they are rendered on the status line, and an enrollment that has never re-minted reports nothing
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+    - test_name: test_remint_episode_does_not_disturb_a_sibling_enrollment
+      description: On a recovering pool running two enrollments, one repeatedly refused and re-minting leaves the other on the same QUIC connection with heartbeats still progressing and its running session intact
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+*** Out of scope
+    - The `ah daemon remote-tasks` CLI surface and the two resident-mode
+      checkboxes (M4)
+    - Rendering the "this machine is offline" phrasing in the tray and the
+      WebUI; M3 fixes the decision and the constant, M8 renders the fleet
+
+*** Implementation Details
+
+    **The refusal had to become a contract before it could become a recovery.**
+    Before M3 an access point that would not accept an identity and one that
+    could not complete a handshake were indistinguishable to the executor: both
+    arrived as an error out of `send_hello_and_await_ack`, and the supervisor
+    answered both with the §6.7.1 reconnect schedule — an endless loop against
+    material the server had already decided it would never accept again. So the
+    refusal is now a shared constant, `HELLO_ACK_SVID_NOT_ACTIVE`, with one
+    classifier (`hello_ack_refused_for_svid`) both sides go through. The
+    classifier errs toward recovery, matching a lower-cased "revoked" as well as
+    the exact marker, because a spurious re-mint costs one rate-limited round
+    trip while a missed one leaves the machine out of the fleet until a human
+    intervenes.
+
+    **Revocation is enforced on every database backend, not only on PostgreSQL.**
+    `authoritative_executor_tenant` already rejected a revoked serial, but it is
+    also the function that resolves the tenant, and the SQLite and no-database
+    modes deliberately keep the single-fleet tenant fallback. That left
+    revocation unenforced on exactly the deployments a workstation runs:
+    `revoke_executor`'s promise that "future QUIC reconnects fail the
+    authoritative SVID lookup" held on hosted PostgreSQL and nowhere else.
+    Splitting the liveness question out of the tenant question
+    (`ensure_presented_svid_is_active`) fixes that without disturbing the
+    fallback: a serial the store has never heard of is left alone, while a serial
+    it does know must be unrevoked, unexpired and bound to the certificate's own
+    `vm_id`.
+
+    **A refusal nobody reads is a transport error.** `SendStream::finish` only
+    queues the FIN, and returning an error from `handle_executor_connection`
+    drops the `quinn::Connection` on the next line, which can close it before the
+    refusal is on the wire. The access point now waits, bounded at two seconds,
+    for the peer to acknowledge the refusal stream. Without that wait the whole
+    recovery path degrades to a race that happens to win on loopback.
+
+    **Recovery is a pool capability, injected, not a call into the CLI.** The
+    connection pool is the §2.2 multiplexer and has no business knowing about
+    platform sessions or `enrollments.toml`, and the authority to re-mint is
+    provenance-scoped: only the per-user daemon may re-mint, and only its own
+    `auto` rows (§2.4.4). Both facts are served by one design —
+    `PoolConfig::remint`, an optional `RevocationRecovery`. The per-user daemon
+    installs `fleet::SelfEnrollRecovery`, holding the same `FleetContext` the
+    reconciler uses so "which session backs this row" has exactly one answer.
+    `ah server enrollment-agent` installs none, and therefore keeps §6.7.1's
+    original behaviour verbatim: mark that enrollment terminal, stop its
+    reconnect loop, leave the process and every sibling alone.
+
+    **The re-mint asks for the same identity rather than choosing one.** It
+    reuses `mint_self_enroll_token` and `stage_bootstrap_payload` — the same two
+    functions first enrollment uses — because the executor id is derived
+    server-side from the §2.4.3 device id, so re-running the mint on the same
+    host necessarily returns the same `executor_id`. A parallel staging routine
+    could drift from what the connector expects, and then "the machine reappears
+    as itself" would hold only on the path that happened to be tested. The order
+    is chosen so a failure cannot leave the host worse off than it started: the
+    mint runs first, and the refused identity material is deleted only once a
+    replacement capability is in hand. A crash between the two leaves a staged,
+    unredeemed capability, which the next reconciliation pass recognizes rather
+    than minting over.
+
+    **The rate limit is the reconnect backoff type, reused.** The question is
+    identical — how long before the next attempt at something that just failed —
+    so `PoolConfig::remint_backoff` is a `BackoffPolicy`, with the same schedule
+    shape, the same cap and the same full jitter. The first re-mint of an episode
+    is deliberately not delayed: a laptop waking up after its identity was reaped
+    should rejoin at once. It is the repeat that is throttled, and the counter
+    survives the episode rather than resetting per refusal — a device whose fresh
+    SVID is refused the moment it presents it would otherwise restart the
+    schedule at zero every round trip and mint on every retry, which is exactly
+    the behaviour the limit exists to prevent. The counter is cleared only when
+    the access point has actually **accepted** the identity, which is why
+    `ConnectionOutcome` distinguishes three answers rather than two: a
+    `Hello`/`HelloAck` exchange that fails *without* the server saying anything
+    about the identity — a torn control stream, or a rejection about this attempt
+    such as "the gateway claim is held by another node" — is
+    `HandshakeFailed`, and reconnects exactly as a disconnect does while leaving
+    the episode counter alone. Folding those two together let one transport
+    hiccup between two refusals restart the schedule at zero, producing the flat
+    ~17 ms mint loop that
+    `test_a_failed_handshake_does_not_reset_the_mint_rate_limit` now pins.
+
+    **Why the recovery episode is a loop of its own.** Once the server has
+    refused an identity, dialing again with the same material is pointless by
+    construction, so the only thing worth retrying is the mint.
+    `recover_refused_identity` therefore owns the retry rather than returning to
+    the supervisor's connect loop — which, after a failed mint, would have dialed
+    with no identity material at all, failed for a different reason, and never
+    reached the mint again. Everything the function touches belongs to one task,
+    which is what keeps §6.7.1's scoping true.
+
+    **Owning the loop means owning the two ways out of it.** A supervisor loop
+    notices a pause at its head; an episode that has taken the loop away from the
+    supervisor has to notice it itself, and the coupling makes the failure worse
+    than a missed check. `EnrollmentPool::set_state` publishes `Paused` and then
+    pokes `notify_reload`, which is the same `Notify` the re-mint backoff sleeps
+    on — so an episode that did not re-read the state answered a pause by minting
+    *sooner*, and kept minting for as long as the server kept refusing. The state
+    is now re-read before every mint and immediately after the wait, and the
+    refusal record no longer overwrites a `Paused` that arrived while the
+    connection was being refused. The decision is a third `RecoveryDecision`
+    variant rather than a `Terminal`: a paused enrollment is not finished, it is
+    parked, and it re-enters recovery on its next refusal after `ah enroll
+    resume`.
+
+    **A refusal the tenant meant is not a refusal to retry.** §2.4.5 ends with a
+    requirement the backoff alone cannot meet — an organization that revokes
+    `executor.self_enroll` org-wide must see the daemon "fail closed with a
+    diagnostic naming the policy". Every mint failure used to be one shape, so an
+    administrator's decision was answered with a permanent one-per-minute stream
+    of refused requests at the 60 s cap and a diagnostic that said only "re-mint
+    failed". `RemintRefusal` splits the two: everything a later attempt might fix
+    — offline, 5xx, 429, an expired login — is `Transient` and keeps the existing
+    rate-limited retry, while a `403 self_enroll_forbidden` is `PolicyDenied` and
+    ends the episode. Both halves of that classification are load-bearing and
+    neither is sufficient alone: the status must be 403 because a proxy that
+    rewrote the body would not rewrite the status, and the body's `error` must be
+    the code because a 403 from an intermediary says nothing about the tenant's
+    policy and must stay retryable. Anything unrecognized is transient, which is
+    the direction that cannot strand a machine. The policy's name travels as a
+    field (`EnrollErrorBody.policy_name`, written by the handler's own
+    `DecisionContext`) rather than as a phrase inside the English detail, because
+    the daemon has to put it in front of a person and scraping it back out of a
+    sentence would make the diagnostic depend on the sentence's wording; a server
+    too old to send the field falls back to the detail, which names the policy
+    too.
+
+    **Re-mint activity is reported, which is what makes the diagnostic
+    legible.** `remint_attempts` and `remints_succeeded` reached the pool's
+    runtime status and stopped there — `snapshot_status` did not carry them and
+    no renderer printed them — so `remint_attempts`' own doc comment, which
+    claimed it was surfaced, was false of the code. Both now travel through
+    `EnrollmentStatus` to the line `ah enroll status` prints, because the three
+    states a user needs to tell apart all look like "not connected": no re-mint
+    attempted, one being backed off, and several that succeeded and were refused
+    anyway. They are printed only when non-zero — a column of zeroes on every
+    healthy row would bury the one row that is struggling — and they are what
+    makes the §2.4.5 policy diagnostic beside them readable as an end state
+    rather than as a pause.
+
+    **M2's knowingly-deferred SVID-expiry gap is closed.** M2's mint-skip test
+    was presence-only (`has_identity_material`), on the reasoning that the
+    connector is the component that learns an SVID is no longer accepted. That
+    reasoning holds for revocation, which is a server-side decision this host
+    cannot observe without asking, and M3's recovery is the ask. It does not hold
+    for expiry, which is written on the certificate the daemon is holding: an
+    expired SVID is refused by the TLS stack itself, so "identity present, skip
+    the mint" left an enrollment that could never recover on its own — a machine
+    that slept past its SVID's lifetime would wake, skip the mint because two
+    files existed, fail the handshake and back off forever.
+    `identity_material_is_usable` now parses the leaf certificate and requires
+    `not_after` to be at least a minute away. An unreadable or unparseable
+    certificate is treated as unusable, which fails toward minting a fresh one.
+    `has_identity_material` survives as its own function because the
+    presence-only question is still the right one for `row_is_connectable`, and
+    the unit test in the same module pins the difference: the same two files on
+    disk are usable with a live certificate and not usable with an expired one.
+
+    **Promotion in place had to keep the identity, not just the name.** §2.4.4's
+    escape hatch says `ah enroll install` over an `auto` row "promotes that row
+    to `operator` in place, keeping the existing SVID". The row `run_install`
+    writes is assembled entirely from its arguments, so an install with no
+    `--bootstrap-token` cleared `bootstrap_source` — the only pointer to the
+    identity directory the daemon's redemption wrote — and an install with no
+    `--fleet-url` cleared the QUIC target the mint had handed back. The promoted
+    row kept its name and lost its identity, charging the user the
+    re-enrollment ceremony the hatch exists to avoid. A daemon-owned row's
+    identity is now carried forward field by field wherever the operator did not
+    state a replacement. Only `auto` rows are treated this way: an operator
+    re-installing over their own row is restating a configuration they hold, and
+    silently keeping omitted fields would make `ah enroll install`
+    un-idempotent for the flow it was written for.
+
+    **Presence alerting is a function of provenance and state, and of nothing
+    else.** `EnrollmentProvenance` is derived from `issued_svids.owner_user_id` —
+    only the self-enroll mint binds an owner onto a bootstrap token, so a bound
+    owner is the durable record that a user's own daemon enrolled this device —
+    and the same derivation now feeds both the fleet view a user reads and the
+    alert an operator gets, so the two cannot develop two answers. `Unknown`
+    provenance alerts: failing toward "tell somebody" is the safe direction when
+    the evidence for "this is a laptop" is missing. The decision is reported on
+    `TransitionOutcome` as a value rather than left implicit in a log level, so
+    the UI, the alert sink and the tests read the same thing.
+
+    **Placement stops at `Degraded` by construction.** `accepts_new_placements`
+    takes a presence and nothing else, which is what makes "regardless of source"
+    a property of the signature rather than of a matching rule someone has to
+    keep correct. `choose_executor` applies it over the capability match, and
+    distinguishes three outcomes that were previously two: no executor advertises
+    the feature (unchanged), some do but none is accepting placements (a new
+    `ServiceUnavailable`, because `Ok(None)` would have landed the work on the
+    degraded host the filter just excluded), and a placement. An executor with no
+    presence row is kept — the registry only holds executors that completed a
+    fleet QUIC `Hello` against this process, and treating "absent" as "degraded"
+    would refuse every placement in a deployment whose work runs on
+    locally-configured hosts.
+
+    **The e2e is the §2.4.1 story end to end, with nothing on the fleet path
+    stood in for.** A real `ah server start` platform, a real per-user daemon
+    process running the production connector, a real mint, a real redemption, a
+    real mTLS QUIC handshake, and a real `POST /api/v1/executors/{id}/revoke`.
+    The wake-up is not a second sign-in: the daemon is brought up with the exact
+    argv `ensure_daemon_running` uses, and readiness is taken from
+    `ah_ipc::ReadinessChannel` rather than from the PID file, which is published
+    before the daemon reaches the fleet-reconciliation step. Assertions are read
+    from the server's own SQLite database from outside both processes: the
+    executor id is identical before and after, the SVID serial is different, the
+    old issuance row is still on record and still revoked, the new one is live
+    and bound to the same owner, `executor_gateways` still holds exactly one row,
+    and the proxy counted exactly one additional mint with no `ah enroll`
+    anywhere in the process tree.
+
+    **Three fixtures were shared rather than copied.** The mock fleet access
+    point (now able to refuse one named executor's identity), the dialing test
+    connector and the small pool fixtures moved to
+    `tests/common/mock_fleet_access_point.rs`, and M2's end-to-end harness moved
+    to `tests/common/fleet_connect_harness.rs`. Two copies of "what is real in
+    these tests" is one copy too many, and a second mock access point could have
+    left one suite testing against a handshake the other does not speak.
+
+*** Deviations
+
+    **A revoked enrollment is terminal only where it cannot recover.** §6.7.1
+    states the executor-side rule as "if reconnect fails because the SVID was
+    revoked the daemon marks that specific enrollment terminal and stops its
+    reconnect loop". §2.4.1 states the daemon-side rule as "the daemon notices
+    the revocation on reconnect, transparently re-runs the §2.4.2 self-enroll
+    mint, and gets a fresh SVID". Both are implemented, and which one applies is
+    decided by provenance rather than by a mode: an enrollment whose owner can
+    re-mint it recovers, and one whose owner cannot goes terminal. The per-user
+    daemon can re-mint its own `auto` rows because it holds the platform session
+    the mint is authorized by; `ah server enrollment-agent` cannot re-mint an
+    operator row, because an administrator revoking an operator-enrolled host's
+    identity meant it, and a daemon that minted its way back would be defeating
+    the revocation rather than recovering from it. §6.7.1's scoping rule — the
+    parent process and every sibling enrollment survive — holds in both cases,
+    and is what `test_revocation_of_one_enrollment_spares_the_others` pins.
+
+    **`choose_executor` can now fail where it previously placed the work.** Its
+    `Ok` arm never carried "no placement" to correct: `find_candidates` answers
+    an unmet requirement with `Err(NoMatchingExecutor)`, so a candidate list that
+    came back was always non-empty and the old code returned its head. What M3
+    adds is a filter over that list, and a filter can empty it — a capability
+    match that finds executors, every one of which is `Degraded` or worse. That
+    case is now a `503` naming §6.7.1, which is a genuinely new failure mode for
+    a caller that previously always got an executor id. It is deliberate, and
+    both alternatives are worse: `Ok(None)` means "place it anywhere" to
+    `create_sub_session`, which would land the work on the very host the presence
+    filter just excluded, and `NoMatchingExecutor` would send an operator hunting
+    for a capability that is installed and simply unreachable right now.
+
+*** Key Source Files
+    - crates/ah-connectivity/src/control_messages.rs - HELLO_ACK_SVID_NOT_ACTIVE and hello_ack_refused_for_svid, the two-sided contract that lets an executor tell a refused identity from a failed attempt.
+    - crates/ah-cli/src/agent/access_point.rs - ensure_presented_svid_is_active on every database backend, the bounded wait for the refusal to reach the peer, and the presence registration that carries enrollment provenance.
+    - crates/ah-cli/src/server/enrollment_pool.rs - The RevocationRecovery hook, the rate-limited recovery episode and its pause and policy-denied exits, RemintRefusal, the ConnectionOutcome split, and the HelloOutcome that distinguishes a refused identity from a refused attempt.
+    - crates/ah-cli/src/fleet/mod.rs - SelfEnrollRecovery and remint_auto_enrollment, the policy_denial classifier that tells a withheld verb from a transient failure, plus identity_material_is_usable, which closes M2's presence-only SVID-expiry gap.
+    - crates/ah-cli/src/enroll/control_protocol.rs - EnrollmentStatus carries re-mint activity to ah enroll status.
+    - crates/ah-cli/src/server/enrollment_agent.rs - snapshot_status carries the re-mint counters into the control-socket status reply.
+    - crates/ah-cli/src/enroll/mod.rs - format_enrollment_status_line renders re-mint activity and the policy diagnostic.
+    - crates/ah-rest-server/src/handlers/executor_enrollment.rs - EnrollErrorBody.policy_name, so a refusal names the policy that decided it as a field rather than as prose.
+    - crates/ah-cli/src/daemon/runtime.rs - Installs the self-enroll recovery on the per-user daemon's fleet pool, and only there.
+    - crates/ah-cli/src/enroll/mod.rs - Promotion in place: a daemon-owned row's identity is carried forward wherever the operator did not state a replacement.
+    - crates/ah-rest-server/src/executor_presence.rs - EnrollmentProvenance, raises_operator_alert, accepts_new_placements, and the transition outcome that reports the alert decision as a value.
+    - crates/ah-rest-server/src/placement.rs - The placement gate that reads presence and never reads provenance, and the distinct answer for "matched but none available".
+    - crates/ah-rest-server/src/handlers/sdk.rs - Sub-session placement consults the presence registry.
+    - crates/ah-rest-server/src/handlers/capabilities.rs - The fleet view derives Executor.source through the same EnrollmentProvenance the alerting uses.
+    - crates/ah-cli/tests/fleet_connect_m3.rs - The seven lower-layer verification tests, plus test_a_failed_handshake_does_not_reset_the_mint_rate_limit, the regression test for the episode counter.
+    - crates/ah-cli/tests/fleet_connect_m3_e2e.rs - The end-to-end revocation-recovery verification test.
+    - crates/ah-rest-server/tests/fleet_connect_m3_presence.rs - The presence-semantics verification test and the full alert matrix.
+    - crates/ah-cli/tests/common/mock_fleet_access_point.rs - The shared mock access point, now able to refuse one named executor's SVID, plus the dialing test connector and pool fixtures.
+    - crates/ah-cli/tests/common/fleet_connect_harness.rs - M2's end-to-end harness, extracted so M3's e2e suite runs against the same real platform, daemon and device-grant stand-in.
+    - crates/ah-cli/tests/enrollment_daemon_reconnect.rs - Rewired onto the shared mock access point; its two M14 entries are unchanged.
+    - crates/ah-cli/tests/fleet_connect_m2_e2e.rs - Rewired onto the shared harness; its three M2 entries are unchanged.
+
+** M4: Resident modes — start at startup and accept remote tasks
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :requires: os.linux os.macos os.windows
+   :END:
+
+*** Goal
+    Give the user two honest, non-elevating switches over software the
+    installer already put on the machine — and make "off" a supported
+    configuration rather than a degraded one.
+
+*** Current Reality
+    The service artifacts already exist and are already installed by the
+    installer or the OS package: `ah-fs-snapshots-daemon` as a system unit, the
+    enrollment-daemon unit shipped dormant, `com.agent-harbor.server.plist` via
+    `ah server install`. A per-user login-registration backend for all three
+    platforms also already exists — `crates/ah-tier1/src/autostart.rs` writes
+    `~/Library/LaunchAgents/*.plist`, `$XDG_CONFIG_HOME/systemd/user/*.service`,
+    and the `HKCU\…\Run` value for the Tier-1 launcher. This milestone
+    generalizes that backend and exposes the two modes; it does **not** add a
+    new installer, a new unit format, or a privileged path.
+
+*** Deliverables
+    - [X] A single `ResidentMode` surface in `ah-core` covering `Autostart`,
+      `AcceptRemoteTasks`, `QuickLaunchShortcuts`, and `AlwaysOnVoice`, with a
+      `ModeStatus { enabled, unavailable_reason, registration }` per mode
+    - [X] `ah daemon autostart enable|disable|status [--json]` activating the
+      per-user login registration, generalizing `ah-tier1::autostart` rather
+      than growing a fourth backend
+    - [X] `ah daemon remote-tasks enable|disable|status [--json]` setting
+      `daemon.accept-remote-tasks` and poking the daemon to reconcile now
+    - [X] Linux lingering is detected and *explained* (login-scoped vs
+      boot-scoped start, with the `loginctl enable-linger` command printed),
+      never applied
+    - [X] `enable` is idempotent and self-healing: a registration whose program
+      path went stale after an upgrade or a new Nix generation is rewritten in
+      place on the next `enable` or daemon start
+    - [X] `status` reports the platform supervisor's and the daemon's actual
+      state — `disabled` for a registration removed behind AH's back,
+      `unmanaged` where the build ships no resident unit, `unsupported` where
+      no non-elevating mechanism exists
+    - [X] Packaging audit + guard: no postinstall enables a per-user resident
+      unit, registers a login item, or enrolls the machine; uninstall removes
+      the uninstalling user's login registration
+
+*** Verification
+    - test_name: e2e_autostart_registers_and_starts_on_login
+      description: On each supported platform, enable writes the per-user registration at the documented path and a daemon started by that registration (not by a CLI spawn) answers /api/health and accepts a control-socket RPC
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
+
+    - test_name: test_resident_mode_toggles_never_elevate
+      description: Neither autostart nor remote-tasks, in either direction, invokes sudo, osascript-with-administrator-privileges, or an elevated SCM call on any platform
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4.rs
+
+    - test_name: test_autostart_status_reflects_external_removal
+      description: Removing the registration outside AH makes status report disabled rather than echoing AH's own last-written intent; a build with no resident unit reports unmanaged
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
+
+    - test_name: test_autostart_enable_rewrites_stale_program_path
+      description: A registration pointing at a moved binary is rewritten in place on the next enable and remains a single registration rather than a duplicate
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
+
+    - test_name: test_autostart_reports_unsupported_without_failing_open
+      description: On a platform with no non-elevating mechanism, status reports unsupported and enable returns a naming error instead of falling back to an elevated path
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
+
+    - test_name: test_linux_autostart_explains_linger_without_applying_it
+      description: With lingering disabled, enable succeeds, reports login-scoped start, prints the loginctl command, and does not invoke it
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
+
+    - test_name: e2e_remote_tasks_disable_keeps_fleet_access
+      description: Disabling remote-tasks drops the automatic enrollment while the platform session, credential sync, the fleet view, and attaching to a session on another machine all keep working
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
+
+    - test_name: test_remote_tasks_does_not_touch_operator_rows
+      description: Toggling remote-tasks off and on leaves an `ah enroll install` row on the same host connected and unmodified throughout
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
+
+    - test_name: e2e_both_modes_off_preserves_every_local_feature
+      description: With both modes off, a real agent session runs to completion through on-demand spawn and no surface reports an error or degraded state
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
+
+    - test_name: test_package_postinstall_activates_no_resident_mode
+      description: Installing every package format leaves no per-user login registration, no login item, and no enrollment row; uninstall removes the uninstalling user's registration
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4.rs
+
+*** Out of scope
+    - The onboarding presentation of the two checkboxes: the TUI step (M5) and
+      the Electron step (M6)
+    - The tray's fleet-scoped numbers (M7, M8)
+    - Cross-machine terminal attach (M9 through M12); this milestone asserts the
+      fleet reachability attach is built on, not attach itself
+
+*** Implementation Details
+
+    **One template per platform, with the app as a parameter.** The three
+    backends the Tier-1 launcher already had were hardcoded to its identity —
+    `Description=Agent Harbor Tier-1 launcher`, the label `com.agent-harbor.tier1`,
+    a `SYSTEMD_UNIT_NAME` constant. M4 needs a *daemon* registration alongside
+    the launcher one, and a second copy-pasted set would have been a second place
+    for "no elevation, ever" to drift. The renderers, the installers, the status
+    probes and the guard now live in `ah-core::resident::autostart`, keyed by an
+    `AutostartApp` value (`TIER1_APP`, `DAEMON_APP`); `ah-tier1::autostart` is a
+    thin adapter that supplies the launcher's identity and re-exports the types
+    it used to own, so nothing outside it changed shape.
+
+    **Honest status is something built, not something called.** The module had
+    no status query at all. `AutostartEngine::status` asks the platform
+    supervisor and reports what it says: on Linux `systemctl --user is-enabled`,
+    falling back to the `default.target.wants` symlink (which is exactly what
+    `systemctl --user enable` creates and what systemd itself reads at login) when
+    no user bus answers; on macOS the LaunchAgent's presence plus its own
+    `RunAtLoad` key plus `launchctl print-disabled gui/<uid>`, which is how a
+    label disabled behind our back becomes visible; on Windows
+    `reg query HKCU\…\Run`, whose non-zero exit for a missing value *is* the
+    registry saying there is no registration. Nothing consults what Agent Harbor
+    last wrote, which is why a file removed with `rm` reads `disabled`.
+
+    **`unmanaged` is a property of the build, not of the user's choices.** The
+    status path resolves the program the registration *would* name and reports
+    `unmanaged` when it is not on disk — a CLI-only install with no Tier-1
+    binary, for instance. Reporting `disabled` there would invite the user to
+    enable something that does not exist, and reporting `enabled` would be a lie
+    about a unit nothing ships.
+
+    **Self-healing is a rewrite in place, and the action says which.**
+    `AutostartAction` distinguishes `installed`, `unchanged` and `rewritten`,
+    which is what lets a test tell "the registration now points at the new
+    binary" from "a second registration also points at the new binary". The
+    staleness comparison covers the argv **and** the environment, because a
+    registration that named the right binary with the wrong `AH_HOME` would start
+    a daemon nothing else can reach.
+
+    **The registration carries the daemon's identity environment, by
+    allowlist.** A login supervisor does not read the user's shell, so a
+    registration that carried no environment would start a daemon against
+    whatever the defaults resolve to rather than against the profile every `ah`
+    command uses. `DAEMON_IDENTITY_ENV` is the documented allowlist — `HOME`,
+    `AH_HOME`, the XDG roots, `AH_BIN` and the daemon's own endpoint overrides —
+    captured in declaration order so a re-`enable` writes byte-identical bytes.
+    It is deliberately an allowlist and not "every `AH_*` variable in scope": a
+    Nix dev shell exports session-scoped `AH_*` variables (installed agent
+    versions, sandbox staging roots) that would make the registration large,
+    stale the moment the shell moved on, and — since a changed environment is
+    what staleness means — permanently in need of rewriting.
+    `AUTOSTART_ENV_DENYLIST` excludes the three per-invocation variables that
+    must never be frozen: the payload version, the one-shot readiness token, and
+    the test-home hook.
+
+    **The argv is the production spawn recipe, not a second one.**
+    `daemon_autostart_spec` takes its program and arguments from
+    `rest_cli::strict_local_daemon_ensure_options`, the same builder
+    `ensure_daemon_running` uses. A daemon started at login is therefore
+    byte-identical to one any `ah` command spawns on demand; a second recipe
+    would be a second daemon identity, and the two would churn each other on
+    every alternation.
+
+    **No privilege escalation is a guard, not a convention.**
+    `elevation_reason` classifies a command as elevating — the unix wrappers,
+    AppleScript's `with administrator privileges`, the Windows SCM and `runas`,
+    `launchctl`'s system domain, `systemctl` without `--user`, and the `HKLM`
+    hive — and every external command the engine issues goes through it before it
+    runs. A future backend that reached for `sudo` fails inside Agent Harbor
+    instead of prompting the user. The same function is what the verification
+    test classifies the recorded command list with, and the test also pins the
+    classifier in both directions so a version that answered `None` to everything
+    could not make the other assertions vacuous.
+
+    **Lingering is detected and explained, and the explanation is not the
+    policy.** `loginctl show-user <uid> --property=Linger` decides whether the
+    reported start scope is `login` or `boot`; with lingering off the outcome
+    carries the exact `loginctl enable-linger <uid>` command as a note. The test
+    asserts the negative over the *recorded command list* rather than over the
+    message, because "we printed the right words" and "we did not run it" are
+    independent claims and only the second one is the rule.
+
+    **`remote-tasks` needed the daemon to re-read the key it had just been told
+    about.** The daemon captured `accept_remote_tasks` into its `FleetContext` at
+    startup, and `ah daemon remote-tasks disable` writes the key and *then* pokes
+    the `ReconcileFleet` RPC — so the pass would have run against the value the
+    user had just changed and left the machine contributing capacity it was told
+    to stop contributing. The RPC now refreshes that one field from configuration
+    on every pass. Only that field: the state directory and the session path are
+    process-scoped, and changing them under a live connection pool would be a
+    different daemon.
+
+    **The config write had to be typed.** `ah config set` writes every value as a
+    TOML string, and `accept_remote_tasks_from_resolved` only accepts a boolean —
+    so `daemon.accept-remote-tasks = "false"` would have logged "not a boolean"
+    and silently kept the default. `config_commands::write_config_key` takes a
+    `toml::Value`, and is also atomic (temp file plus rename), which the
+    string-only path it now backs was not.
+
+    **With no daemon running, the change is applied in place.** Disabling must
+    remove this machine's automatic rows even when nothing is up to be told about
+    it, so a `None` from the poke falls through to an in-process
+    `fleet::reconcile_once` against a context carrying the value this invocation
+    just decided. Enabling spawns the daemon (logging in and turning this on are
+    both moments the user asked to be reachable); disabling never does.
+
+    **The daemon heals a stale registration at start.** Auto-Daemonization's
+    self-healing rule says "on the next `enable` **or daemon start**".
+    `heal_stale_autostart_registration` runs during daemon startup, and does
+    three things deliberately not at all: it never creates a registration (a
+    config key alone is not consent to write a login item), it never removes one,
+    and it never fails the daemon — a daemon that refused to serve local work
+    because it could not touch a login item would be trading the floor for a
+    convenience.
+
+    **Uninstall now removes what activation wrote.** Nothing did, on any format.
+    `packaging/nfpm/scripts/preremove.sh` removes the uninstalling user's systemd
+    user units, their `default.target.wants` symlinks and their LaunchAgents on
+    final removal only — an upgrade must not silently stop a machine from
+    starting at startup — resolving the profile from `SUDO_USER`, falling back to
+    `$HOME` only when the script really is running as root so that a
+    maintainer-script test cannot delete a developer's own login items. The
+    Homebrew cask's `zap` gained the three LaunchAgent paths and a `launchctl`
+    bootout list.
+
+    **The packaging guard executes the scripts rather than grepping them.** The
+    real `postinstall.sh` runs against an isolated profile with `systemctl`,
+    `launchctl` and `reg` shimmed onto `PATH`, and the assertion is that the
+    profile is untouched and that no supervisor call names `--user`,
+    `bootstrap gui/`, the Run key or the enrollment daemon. The uninstall half
+    runs against a profile that really holds four registrations written by the
+    production engine, so a `preremove` that removed the wrong path fails. The
+    static half covers the formats that have no executable hook — the cask, the
+    formula, the four nfpm manifests, the NixOS module's conditional `wantedBy`,
+    and electron-builder's absence of an install hook.
+
+    **The end-to-end autostart test starts the daemon from the artifact.** It
+    reads the registration back off disk, extracts its argv and environment, and
+    executes exactly that with the process environment cleared first — so every
+    Agent Harbor variable has to come out of the registration or the daemon comes
+    up against a different profile and the PID-file wait fails. The daemon it
+    starts then has to answer health *and* serve a control-socket `ReconcileFleet`
+    RPC, because health alone would pass for a daemon that bound its listener and
+    failed to finish initializing.
+
+*** Deviations
+
+    **The health endpoint is `/api/v1/healthz`, not `/api/health`.** The
+    verification entry's description names `/api/health`, following
+    Auto-Daemonization.md §_Discovery sequence_ step 4 and
+    Agent-Harbor-GUI.md. No Rust surface serves that path: the daemon's REST
+    router registers `/healthz`, nested under `/api/v1`, and the only
+    `/api/health` in the tree is in `webui/mock-server`. The end-to-end test
+    therefore asserts `GET /api/v1/healthz` returns 200 and records what
+    `/api/health` answers (404) in its log rather than pretending the spelling
+    exists. Verification corrected the two specs rather than leaving them
+    pointing at a 404: Auto-Daemonization.md §_Discovery sequence_ step 4 and
+    Agent-Harbor-GUI.md §_Startup Coordination_ now name `/api/v1/healthz` and
+    say why. The one remaining `/api/health` in the specs is
+    Agent-Harbor-GUI.md's *mock server* requirement, which is accurate —
+    `webui/mock-server` really does serve that path — and is itself a
+    divergence from the real contract that belongs to whoever owns the mock.
+
+    **The supervisors themselves are not run, and the gap is named.** A
+    `cargo nextest` process has no login session to `launchctl bootstrap` into,
+    and on a developer's machine it would be bootstrapping into theirs. The e2e
+    test therefore executes the registration's own argv and environment rather
+    than asking launchd or `systemd --user` to do it. What that leaves unproven
+    is whether the supervisor would accept the artifact as well-formed;
+    everything it would then do — resolve the program, apply the environment, and
+    have the result be a usable daemon — is asserted.
+
+    **Re-enabling remote tasks restores the row, not necessarily the connection,
+    within the test's window.** Turning the mode off removes this machine's auto
+    row *and wipes its identity material*, which is M2's landed teardown
+    behaviour and the same thing `ah logout` does. The server still holds the
+    previous enrollment inside its reattach window, so the immediate re-mint is
+    answered `409 enrollment_already_active` and retried under the pool's backoff
+    until the old identity is reaped. That is Executor-Enrollment §2.4's
+    transient-refusal path behaving as specified, and
+    `e2e_remote_tasks_disable_keeps_fleet_access` asserts the row returns and the
+    mode reports enabled rather than asserting a reconnection timing the server
+    owns. Making an off/on round trip reconnect promptly would mean having the
+    teardown release the enrollment server-side, which changes M2's contract and
+    belongs in its own change.
+
+    **The packaging guard covers distributable packages, not VM images, and one
+    image does enable the enrollment daemon.**
+    `packaging/sc27-base-images/ubuntu/Dockerfile` runs
+    `systemctl enable ah-server-enrollment-agent.service`. That is deliberate
+    and in-spec — Packaging.md's table puts VM-image units in their own row
+    ("Image-only; see Cloud-VM-Base-Images.md"), and an SC27 executor image
+    whose whole purpose is to come up enrolled is not a package deciding a mode
+    for a human who ran `apt install`. Stating it here because the unit is
+    reached under the alias `ah-server-enrollment-agent.service`, which a naive
+    grep for `ah-enrollment-daemon` misses: the guard's `INSTALL_TIME_SCRIPTS`
+    list is the distributable formats, it does not include any Dockerfile, and
+    it asserts the *alias* is absent from the nfpm manifests and from what the
+    nfpm postinstall runs.
+
+    **The daemon-start half of the self-heal has no test.**
+    `heal_stale_autostart_registration` runs only when `daemon.autostart` is
+    true, and no test sets that key — deleting the function's whole body leaves
+    every M4 test green (verified by mutation). Its *decision* is now pinned by
+    `autostart_self_heal_acts_only_on_an_existing_stale_registration`, which
+    covers the intent gate and two of the three non-actions; what remains
+    unproven is the I/O: that a daemon starting from a stale registration
+    actually rewrites it. Closing that needs a daemon-start e2e with
+    `daemon.autostart = true`, and it cannot be written safely until the heal
+    stops resolving the *real* user's login items from a process whose
+    `AH_HOME` may be test- or sandbox-scoped (see below).
+
+    **The self-heal can rewrite the real user's login item from an
+    `AH_HOME`-scoped daemon.** `heal_stale_autostart_registration` compares the
+    registration against `daemon_autostart_spec()`, which captures *this
+    process's* identity environment, while `AutostartPaths::from_env` resolves
+    the *real* user home by design. A daemon running under an AH-managed
+    `AH_HOME` (Auto-Daemonization.md §_Sockets and ports_ anticipates these)
+    would therefore see the real registration as stale and rewrite it to point
+    at the scoped profile. It is unreachable today because nothing writes
+    `daemon.autostart`; M5's onboarding step is what makes it reachable, and
+    M5 must gate the heal on the daemon being the registered one before it
+    writes the key.
+
+    **`daemon.autostart` is read but never written by this milestone.** The key
+    records the user's intent and is what the daemon-start self-heal consults;
+    the surface that writes it is the onboarding step in M5. `ah daemon autostart`
+    itself writes the registration, because for this mode the supervisor's own
+    registration is the source of truth and a config key that disagreed with it
+    would be a second answer.
+
+*** Key Source Files
+    - crates/ah-core/src/resident/mod.rs - The ResidentMode surface: ResidentMode, ResidentModes, ModeStatus and ModeUnavailable in the shapes User-Onboarding.md specifies, plus the one conversion from an autostart status into a mode status.
+    - crates/ah-core/src/resident/autostart.rs - The generalized login-registration engine: one renderer and one parser per platform keyed by AutostartApp, the supervisor-backed status probe, the idempotent self-healing enable, linger detection, and elevation_reason with the guard every command goes through.
+    - crates/ah-tier1/src/autostart.rs - Reduced to the Tier-1 launcher's identity applied to that engine, re-exporting the types it used to own.
+    - crates/ah-tier1/src/lib.rs - Re-exports follow the generalized types; install and uninstall report the action alongside the status.
+    - crates/ah-cli/src/daemon/modes.rs - ah daemon autostart and ah daemon remote-tasks: the verbs, the JSON and text reports, daemon_autostart_spec built from the production daemon spawn recipe, and the remote-tasks state machine including not-signed-in and policy-denied.
+    - crates/ah-cli/src/daemon/mod.rs - The two new subcommands, and the config threading they need.
+    - crates/ah-cli/src/main.rs - ah daemon receives the merged configuration, as ah login and ah logout already did.
+    - crates/ah-cli/src/daemon/runtime.rs - heal_stale_autostart_registration at daemon start, and the ReconcileFleet RPC re-reading daemon.accept-remote-tasks on every pass instead of using the value the daemon started with.
+    - crates/ah-cli/src/config_commands.rs - write_config_key, a typed and atomic single-key writer that the string-only ah config set path now delegates to.
+    - crates/ah-cli/src/server/enrollment_pool.rs - POLICY_DENIED_MARKER, so the writer of a policy-denied diagnostic and the reader of it cannot drift into two sentences.
+    - packaging/nfpm/scripts/preremove.sh - Final removal deletes the uninstalling user's systemd user units, their enable symlinks and their LaunchAgents; an upgrade leaves them alone.
+    - packaging/homebrew/agent-harbor.rb.cask - zap removes the three LaunchAgents Agent Harbor can write and boots out their labels.
+    - crates/ah-core/tests/resident_autostart.rs - The four lowest-layer verification tests, plus the renderer/parser round trip and the environment-capture rule.
+    - crates/ah-cli/tests/fleet_connect_m4.rs - test_resident_mode_toggles_never_elevate across all three backends and the real binary, and the executed packaging guard.
+    - crates/ah-cli/tests/fleet_connect_m4_e2e.rs - The three end-to-end entries plus the operator-row guard, on M2's shared fleet harness.
+    - crates/ah-tier1/tests/m12g_autostart_tray.rs - Rewired onto the generalized API; its Tier-1 entries are unchanged.
+
+** M5: Onboarding backend and TUI sign-in / run-modes steps
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M4
+   :complexity: medium
+   :END:
+
+*** Goal
+    Put both remaining decisions in front of the user exactly once, in the place
+    they already expect to make setup decisions, with the recommended answers
+    preselected, skipping never penalized, and no privilege prompt anywhere.
+
+*** Deliverables
+    - [ ] `detect_platform_connection()`, `detect_modes()`, and `set_mode()` in
+      the shared `ah-core` onboarding backend, with the
+      `PlatformConnectionStatus` / `EnrollmentSummary` / `ResidentModes` /
+      `ModeStatus` / `ModeUnavailable` shapes from User-Onboarding.md
+    - [ ] TUI Step 4 "Connect to Agent Harbor": sign in / use a different
+      server / skip; browser+PKCE when usable, device code otherwise with the
+      verification URL and user code displayed and polled
+    - [ ] The success panel reports the *enrollment outcome the daemon
+      produced* — account plus fleet size — and never asks the user to enroll
+    - [ ] A `denied` enrollment (policy withholds `executor.self_enroll`) is
+      reported plainly and does not fail the step
+    - [ ] TUI Step 5 "How should Agent Harbor run on this computer?": the two
+      checkboxes on one screen, both checked by default
+    - [ ] An unavailable checkbox renders in its **disabled** form with the
+      reason ("Not available on this system", "Sign in to enable") rather than
+      being hidden; the step is skipped only when both would be unavailable
+    - [ ] The consent wording for the second checkbox follows the normative
+      rules in User-Onboarding.md: the user is the actor, the owner-only scope
+      is named in the same breath, and the mechanism is never surfaced
+    - [ ] Dynamic step numbering computed from the steps that will actually run
+    - [ ] `daemon.autostart` and `daemon.accept-remote-tasks` persisted;
+      `remote-server` written only when previously unset
+    - [ ] Skips recorded so a re-run does not nag, while `ah login`,
+      `ah daemon autostart`, and `ah daemon remote-tasks` remain the paths in
+
+*** Verification
+    - test_name: e2e_onboard_sign_in_enrolls_machine
+      description: Driving the real TUI wizard against a real server and daemon through the device flow makes the machine appear in the fleet, with no `ah enroll` invoked anywhere in the test
+      status: pending
+
+    - test_name: e2e_onboard_default_modes_take_effect
+      description: A default-path wizard run leaves the login registration in place pointing at the current binary and the machine accepting remote tasks, with no elevation requested at any step
+      status: pending
+
+    - test_name: e2e_onboard_skip_sign_in_stays_local
+      description: Skipping sign-in leaves a fully working local install that runs a real agent session, with no enrollment rows and no outbound platform requests
+      status: pending
+
+    - test_name: test_onboard_renders_unavailable_modes_as_disabled
+      description: With sign-in skipped the remote-tasks checkbox renders disabled with "Sign in to enable" rather than hidden; with autostart unsupported the other renders disabled; the step is skipped only when both are unavailable
+      status: pending
+
+    - test_name: e2e_onboard_both_modes_off_still_works
+      description: Declining both checkboxes leaves every local feature working through on-demand spawn, and no later surface reports an error or degraded state
+      status: pending
+
+    - test_name: test_onboard_step_count_adapts_to_skipped_steps
+      description: Step numbering matches the steps that actually run for already-signed-in, both-modes-unavailable, and no-browser-profile combinations
+      status: pending
+
+    - test_name: test_onboard_reports_denied_enrollment_without_failing
+      description: With executor.self_enroll withheld, the wizard completes, reports that this machine cannot join the fleet, and still records a successful sign-in
+      status: pending
+
+    - test_name: test_onboard_does_not_overwrite_existing_remote_server
+      description: A config with remote-server already set keeps its value through a wizard run that signs in to that same server
+      status: pending
+
+** M6: Onboarding REST surface and Electron wizard steps
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: medium
+   :END:
+
+*** Goal
+    Give the GUI the same two decisions through the shared backend, without
+    leaking a single enrollment implementation detail into the UI.
+
+*** Deliverables
+    - [ ] `POST /api/onboard/sign-in`, `GET /api/onboard/sign-in/status`, and
+      `POST /api/onboard/modes` in `ah-rest-server`, plus the `platform` and
+      `modes` blocks on `GET /api/onboard/status`
+    - [ ] `POST /api/onboard/modes` returns the **resolved state of every mode**
+      rather than echoing the request, so a partially-applied change is
+      visible rather than assumed
+    - [ ] Electron Step 5 "Connect Account" with a collapsed server selector
+      defaulting to the hosted control plane, a provider-auth `BrowserWindow`
+      for the browser flow, and a copyable user code for the device flow
+    - [ ] Electron Step 6 "How should Agent Harbor run on this computer?" with
+      both toggles on by default, disabled states carrying their reason, and
+      the Linux lingering note rendered as copyable text
+    - [ ] Enforced anti-requirements: no executor id, bootstrap token, QUIC URL,
+      or "enroll this machine" control anywhere in the wizard; the second
+      toggle is never described as remote control of the machine
+    - [ ] Onboarding does not block on the background enrollment: a
+      `connecting` state after a short grace continues to the next step and
+      hands off to the main window's connection indicator
+    - [ ] Wizard state (`signInAttempted`, `signedIn`, `signInSkipped`,
+      `autostartEnabled`, `acceptRemoteTasksEnabled`) persisted and resumable
+
+*** Verification
+    - test_name: e2e_gui_onboarding_sign_in_joins_fleet
+      description: A Playwright run of the real wizard against a real server and daemon completes the device flow and shows the machine joined, asserted against GET /api/v1/executors
+      status: pending
+
+    - test_name: the connect-account step never renders an executor id or bootstrap token
+      description: Vitest assertion over the rendered Connect Account step for every enrollment state (connected, connecting, denied, offline) that no enrollment implementation detail is present
+      status: pending
+
+    - test_name: the run-modes step defaults both toggles on and posts modes once
+      description: Vitest assertion that the run-modes step renders both toggles checked and issues exactly one POST /api/onboard/modes on continue
+      status: pending
+
+    - test_name: an unavailable run mode renders disabled with its reason
+      description: Vitest assertion that a not-signed-in remote-tasks toggle and an unsupported autostart toggle each render greyed with their explanation rather than being omitted
+      status: pending
+
+    - test_name: the wizard advances when enrollment is still connecting
+      description: Vitest assertion that a connecting enrollment state does not block the step and that the completion screen still renders
+      status: pending
+
+    - test_name: test_onboard_signin_status_reports_daemon_enrollment_state
+      description: GET /api/onboard/sign-in/status reflects the state the daemon's reconciliation actually produced, including the denied and offline reasons
+      status: pending
+
+    - test_name: test_onboard_modes_endpoint_returns_resolved_state
+      description: POST /api/onboard/modes returns every mode's resolved state, is idempotent on repeat, and reports a mode that could not be applied as still disabled with a reason
+      status: pending
+
+** M7: Fleet-scoped token metrics
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Goal
+    Make the number in the tray mean "agents I am running", not "agents on this
+    laptop", the moment the machine is connected — without the GUI learning a
+    second transport.
+
+*** Deliverables
+    - [ ] `scope=local|fleet` query parameter on
+      `GET /api/v1/metrics/tokens`, with a server-side fleet aggregator rolling
+      up every session the authenticated principal runs across every executor
+    - [ ] `TrayActivity` extended with `scope`, optional `degraded`, and an
+      optional `executors` breakdown (`deviceName`, `activeAgents`,
+      `tokensPerSec`, `online`) — additive, so existing consumers are unaffected
+    - [ ] Daemon subscribes upstream with `scope=fleet` when a platform session
+      exists and re-publishes frames on its own local endpoint, rewriting only
+      `targetTokensPerSec`
+    - [ ] Upstream loss degrades to local aggregation with `degraded: true` and
+      exponential-backoff retry; the local SSE stream is never dropped
+    - [ ] `scope=fleet` against a server with no fleet answers truthfully with
+      `scope: "local"` rather than erroring
+    - [ ] No client-side aggregation anywhere: a session reachable by more than
+      one path is counted once, on the server
+
+*** Verification
+    - test_name: e2e_tray_feed_reports_fleet_scope_across_two_executors
+      description: With one local session and one session on a second real container-backed executor, the local /api/v1/metrics/tokens stream reports scope=fleet and activeAgents=2
+      status: pending
+
+    - test_name: e2e_tray_feed_degrades_to_local_without_dropping_stream
+      description: Killing the daemon's upstream subscription mid-stream flips the local frames to scope=local with degraded=true and activeAgents=1, with no SSE disconnect observed by the client
+      status: pending
+
+    - test_name: test_fleet_rollup_counts_each_session_once
+      description: A session visible through two routes appears once in the fleet rollup's activeAgents and contributes its token deltas once
+      status: pending
+
+    - test_name: test_fleet_rollup_is_principal_scoped
+      description: A second user's sessions in the same tenant never appear in the first user's fleet rollup or executors breakdown
+      status: pending
+
+    - test_name: test_fleet_scope_on_fleetless_server_returns_local
+      description: scope=fleet against a server with no enrolled executors returns a well-formed frame with scope=local rather than an error
+      status: pending
+
+    - test_name: test_tray_activity_extension_is_backward_compatible
+      description: A consumer reading only the original five fields parses a fleet frame unchanged, and an absent scope is treated as local
+      status: pending
+
+** M8: Fleet-aware tray rendering
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :complexity: small
+   :END:
+
+*** Goal
+    Show the widened numbers without inventing a second visual language, and
+    never let a reporting fallback masquerade as a change in agent activity.
+
+*** Deliverables
+    - [ ] Tooltip names the breadth when `scope === 'fleet'` and appends the
+      fallback note when `degraded`
+    - [ ] Context menu gains a read-only fleet section listing each executor
+      with its agent count, offline machines dimmed, selecting one opening the
+      WebUI fleet view
+    - [ ] Icon rendering is unchanged: the same classifier, fill level, badge,
+      and animation read the same inputs with widened meaning
+    - [ ] `degraded` never influences activity classification
+    - [ ] Storybook stories and the visual gallery cover the fleet and degraded
+      variants alongside the existing states
+
+*** Verification
+    - test_name: the tooltip names the fleet breadth when scope is fleet
+      description: Vitest assertion that a fleet snapshot renders a machine count in the tooltip and a local snapshot does not
+      status: pending
+
+    - test_name: a degraded fleet feed does not change the activity state
+      description: Vitest assertion that classification of identical activity inputs is unchanged by the degraded flag, and that the tooltip discloses the fallback
+      status: pending
+
+    - test_name: the tray menu lists fleet executors with offline machines dimmed
+      description: Vitest assertion over the constructed context menu for a mixed online/offline executors array
+      status: pending
+
+    - test_name: the tray renders an unknown scope as local
+      description: Vitest assertion that a snapshot with no scope field renders exactly as today's local snapshot
+      status: pending
+
+** M9: `AttachSessionTerminal` over the enrollment channel
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: large
+   :END:
+
+*** Goal
+    Carry the existing session-socket follower protocol, unchanged, across the
+    executor's outbound QUIC connection — so a live terminal on any enrolled
+    machine is reachable without an inbound port.
+
+*** Deliverables
+    - [ ] `AttachSessionTerminal` on `ExecutorControl`: a long-lived
+      bidirectional stream whose body is length-prefixed SSZ
+      `TaskManagerMessage` frames, identical to what a local follower exchanges
+      over the recorder's UNIX session socket
+    - [ ] Executor-side handler bridging the stream to the target session's
+      recorder session socket, resolving `(session_id, execution_id)` and
+      defaulting to the session's live leader
+    - [ ] `AttachOk { execution_id, cols, rows }` / `AttachErr { code }` with
+      `session_not_found`, `no_live_execution`, `already_terminal`
+    - [ ] `BacklogRequest` — `FromLastClear` (default), `Bytes(n)`, `None` —
+      replayed as ordinary `PtyData`/`Resize` frames before live subscription
+    - [ ] Read-only enforcement **on the executor**: `Keystrokes` frames are
+      dropped on a read-only stream rather than trusting the edge
+    - [ ] Multiple concurrent attachments with output fan-out and interleaved
+      input; PTY sized to the smallest attached viewport, recomputed on detach
+    - [ ] Detach is a stream drop with no effect on the session; reattach
+      replays backlog and resumes
+    - [ ] An attachment is not work: it does not extend idle-shutdown beyond
+      ordinary connection activity and never blocks session completion
+    - [ ] `connection_epoch` echoed on the stream so a superseded transport's
+      frames are fenced
+
+*** Verification
+    - test_name: e2e_attach_terminal_streams_real_pty_across_quic
+      description: A follower attached over a real enrollment channel to a real agent session receives the agent's actual PTY output and its injected keystrokes reach the real PTY
+      status: pending
+
+    - test_name: e2e_attach_replays_backlog_then_live
+      description: Attaching mid-session paints the current screen from backlog before the first live frame, and FromLastClear, Bytes(n), and None each deliver their documented extent
+      status: pending
+
+    - test_name: e2e_detach_does_not_disturb_the_session
+      description: Dropping the stream leaves the agent running and recording; reattaching later replays and resumes with no gap in the recording
+      status: pending
+
+    - test_name: e2e_two_attachments_fan_out_and_interleave
+      description: Two concurrent read-write attachments both receive all output and both of their keystrokes reach the PTY in order
+      status: pending
+
+    - test_name: test_attach_pty_sizes_to_smallest_viewport
+      description: The PTY resizes to the smallest attached client's dimensions, every attachment is told the result, and a detach recomputes and may grow it back
+      status: pending
+
+    - test_name: test_executor_drops_keystrokes_on_read_only_stream
+      description: Keystrokes sent on a read-only stream never reach the PTY even when the server-side filter is bypassed in the test
+      status: pending
+
+    - test_name: test_attach_rejects_ended_and_unknown_sessions
+      description: Attaching to an ended session yields already_terminal and to an unknown id yields session_not_found, in both cases without opening a PTY
+      status: pending
+
+    - test_name: test_attach_frames_are_fenced_by_connection_epoch
+      description: Frames arriving on a superseded transport for the same executor are dropped without side effect
+      status: pending
+
+** M10: `WS /api/v1/sessions/{id}/terminal` and attach authorization
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :complexity: medium
+   :END:
+
+*** Goal
+    One client-facing endpoint for interactive attachment, routing to a local
+    recorder or a remote executor identically, gated by a permission that is
+    about control rather than observation.
+
+*** Deliverables
+    - [ ] `WS /api/v1/sessions/{id}/terminal?mode=&backlog=&cols=&rows=`
+      carrying the follower frames as binary messages, with the server
+      byte-pumping and never re-wrapping a frame body
+    - [ ] Routing: connect directly when the authoritative recorder is local to
+      the server process; otherwise open `AttachSessionTerminal` over the
+      session's executor's enrollment channel
+    - [ ] `executor.attach_terminal` added to the verb matrix and required for
+      `mode=rw`; `mode=ro` requires only `executor.read_logs`
+    - [ ] Errors: `404 session_not_found`, `409 no_live_execution`,
+      `403 attach_forbidden`, `503 executor_unreachable` naming the machine and
+      its last-seen time
+    - [ ] Every attach — allow and deny — appends a `policy_decision_log` row
+    - [ ] The read-only `GET /sessions/{id}/pty` SSE endpoint keeps working
+      unchanged for dashboards
+
+*** Verification
+    - test_name: e2e_ws_terminal_attaches_to_local_and_remote_identically
+      description: The same client code attaches to a session on the server's own host and to one on a second real executor, receiving equivalent framing and behavior in both
+      status: pending
+
+    - test_name: test_attach_terminal_permission_gates_write_not_read
+      description: A principal with executor.read_logs but not executor.attach_terminal is granted mode=ro and denied mode=rw, and the denial is logged
+      status: pending
+
+    - test_name: test_ws_terminal_reports_unreachable_executor_with_context
+      description: Attaching to a session on a Lost executor returns 503 executor_unreachable naming the machine and its last-seen time rather than hanging
+      status: pending
+
+    - test_name: test_ws_terminal_cross_tenant_attach_is_denied
+      description: A principal in another tenant cannot attach to a session by id, and the denial appears in policy_decision_log with a hashed actor
+      status: pending
+
+    - test_name: test_ws_terminal_does_not_rewrite_frame_bodies
+      description: Bytes captured at the executor and at the client are identical for every frame type, including an unrecognized one
+      status: pending
+
+    - test_name: test_pty_sse_endpoint_unchanged_alongside_ws_terminal
+      description: The existing read-only /pty SSE stream keeps its event shapes and behavior while a WS attachment is live on the same session
+      status: pending
+
+** M11: `ah session attach` across the fleet
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: large
+   :END:
+
+*** Goal
+    Make the command the user already knows work wherever the session is,
+    without them having to know or say where that is.
+
+*** Deliverables
+    - [ ] Resolution order in `ah session attach <SESSION_ID>`: local session →
+      fleet session via the configured/logged-in server → share permalink or
+      token (`ah session join` semantics)
+    - [ ] `JoinTarget::RemoteSession` implemented, retiring the "not yet
+      implemented" arm in `crates/ah-cli/src/session_cmd.rs`
+    - [ ] Client-side terminal runtime reused from the existing follower path:
+      raw mode, resize propagation, predictive echo, and the detach key
+    - [ ] `--read-only`, `--backlog <screen|N|none>`, and `--server` flags
+    - [ ] Reconnect on transient network loss with backlog replay; a dropped
+      connection detaches and never kills the session
+    - [ ] Clear diagnostics distinguishing "no such session anywhere",
+      "the session ended", "that machine is offline", and "you may watch but
+      not type"
+
+*** Verification
+    - test_name: e2e_attach_reaches_a_session_on_another_machine
+      description: From host A, `ah session attach` drives a real agent session running on a second real executor: output arrives, typed input reaches the agent, and the agent acts on it
+      status: pending
+
+    - test_name: e2e_attach_detach_reattach_preserves_session
+      description: Detaching mid-run leaves the agent working; reattaching repaints the current screen and resumes live output with no lost recording
+      status: pending
+
+    - test_name: e2e_attach_survives_network_interruption
+      description: Severing the client's connection mid-attach detaches cleanly, the session keeps running, and a reconnect replays backlog and resumes
+      status: pending
+
+    - test_name: test_attach_resolution_prefers_local_then_fleet_then_share
+      description: An id that matches locally attaches locally with no network call; an id that matches only in the fleet routes to the server; a permalink routes to the share path
+      status: pending
+
+    - test_name: test_attach_read_only_cannot_type
+      description: `--read-only` produces a session in which keystrokes are not delivered, verified at the executor's PTY rather than only in the client
+      status: pending
+
+    - test_name: test_attach_error_messages_distinguish_causes
+      description: Unknown id, ended session, offline machine, and insufficient permission each produce a distinct, actionable message naming the cause
+      status: pending
+
+** M12: WebUI terminal panel on the shared endpoint
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: medium
+   :END:
+
+*** Goal
+    Honor the specs' claim that CLI and browser attachment cannot diverge, by
+    making the browser use the same endpoint and the same frames.
+
+*** Deliverables
+    - [ ] xterm.js terminal panel in the WebUI bound to
+      `WS /api/v1/sessions/{id}/terminal`, decoding the same follower frames
+    - [ ] Resize propagation from the browser viewport participating in the
+      same smallest-viewport negotiation as CLI attachments
+    - [ ] Read-only presentation when the principal lacks
+      `executor.attach_terminal`, with the reason shown rather than a dead
+      terminal
+    - [ ] Reconnect with backlog replay on transport loss
+
+*** Verification
+    - test_name: e2e_webui_terminal_and_cli_attach_share_one_session
+      description: A browser attachment and a CLI attachment to the same live session both see the same output and both of their inputs reach the agent
+      status: pending
+
+    - test_name: the terminal panel renders read-only with a reason when attach is forbidden
+      description: Playwright assertion that a principal without executor.attach_terminal sees a read-only terminal and an explanation rather than an unresponsive one
+      status: pending
+
+    - test_name: the terminal panel replays backlog after a transport drop
+      description: Playwright assertion that severing the WebSocket and reconnecting repaints the current screen and resumes live output
+      status: pending
+
+** M13: Two-machine acceptance gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M5 M6 M8 M11
+   :complexity: medium
+   :END:
+
+*** Goal
+    Prove the whole story end to end, on real components, in the order a real
+    user meets it — because each milestone above verifies its own seam and none
+    of them verifies the seams' composition.
+
+*** Deliverables
+    - [ ] `tests/fleet-connect-e2e/` harness booting a real `ah server`, two
+      real per-user daemons on two real hosts (the second container-backed via
+      `tests/fleet-container-harness/`), real enrollment channels, and real
+      agent processes; the LLM is the only mocked component
+    - [ ] The harness asserts, by construction, that no `ah enroll` command and
+      no mocked executor participate in the acceptance path
+    - [ ] Scripted acceptance walk: fresh install → onboarding with sign-in and
+      both run modes left at their defaults → both machines appear in one fleet
+      → start a task on machine B from machine A → tray on A reports both →
+      attach from A to B's session, type, detach, reattach →
+      reboot-equivalent restart of B → B returns as the same executor →
+      `ah logout` on B removes it
+    - [ ] The walk asserts **no privilege prompt** is raised at any point after
+      install, on any platform
+    - [ ] Failure-path walk in the same harness: server unreachable during
+      onboarding, `executor.self_enroll` withheld, B offline at attach time,
+      and both run modes declined
+    - [ ] Justfile target so the gate is runnable as one command
+
+*** Verification
+    - test_name: e2e_fleet_connect_acceptance_walk
+      description: The full scripted walk across two real hosts, asserting fleet membership, cross-machine task start, fleet tray counts, cross-machine attach with real input, restart identity continuity, and logout removal
+      status: pending
+
+    - test_name: e2e_fleet_connect_failure_paths
+      description: Server unreachable, self-enroll withheld, target machine offline, and both run modes declined each degrade exactly as specified, with local work unaffected and every diagnostic naming its cause
+      status: pending
+
+    - test_name: just test-fleet-connect-e2e
+      description: Runs the two-machine acceptance gate as a single command in the project's Nix dev shell
+      status: pending
+
+    - test_name: test_acceptance_harness_uses_no_mock_executor
+      description: The harness fails loudly if a mocked executor, a mocked task manager, or a stubbed enrollment channel is wired into the acceptance path
+      status: pending
+
+* References
+
+  - [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]] §2.4 (automatic
+    enrollment), §3.4.1 (verb matrix), §6.3 (`AttachSessionTerminal`), §6.7.1
+    (presence).
+  - [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] — automatic fleet
+    enrollment, autostart, local vs. fleet tray scope.
+  - [[file:../specs/User-Onboarding.md][User-Onboarding.md]] — TUI steps 4–5, GUI steps
+    5–6, `/api/onboard/*` additions.
+  - [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] — `TrayActivity` fleet
+    extension and rendering rules.
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] — `self-enroll`,
+    `metrics/tokens?scope=`, `WS /sessions/{id}/terminal`.
+  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+    — the "mock only the LLM" rule this plan's integration tests follow.

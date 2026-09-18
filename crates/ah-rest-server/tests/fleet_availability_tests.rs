@@ -22,7 +22,7 @@
 //!
 //! ## References
 //!
-//! - specs/Public/Multi-OS-Testing.md
+//! - specs/Multi-OS-Testing.md
 //! - M12.3 in docs/status/M12-Multi-OS-Testing.status.md
 
 use std::path::PathBuf;

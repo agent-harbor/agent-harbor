@@ -1,0 +1,173 @@
+# Agent Harbor ACP Behavior (Authoritative Reference)
+
+This document captures how Agent Harbor implements the Agent Client Protocol (ACP) when acting as a **server** or as an **ACP-aware client**. It consolidates requirements from `ACP.server.status.md`, `ACP.client.status.md`, `ACP.extensions.md`, and the sandbox / FS snapshot specs to describe the expected end-to-end behavior going forward.
+
+> **SC32 note**: as of the SC32 _Unified-RunningAgent-Trait_ campaign, the hybrid ACP server is being expressed in terms of the [`RunningAgent`](RunningAgent.md) trait. The legacy `AcpAgentHandle` API is still live and the contracts in this document are unchanged; the trait is an additive layer that lets clients address ACP sessions, PTY sessions, and remote-VM sessions through one Rust surface. See `RunningAgent.md` for the trait, the capability matrix, and the new `POST /sessions/{id}/input | /model | /permissions/{req_id}` endpoints.
+
+---
+
+## Roles and Transports
+
+- **Server:** `ah server` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
+- **Client tunnel:** `ah acp` is a thin stdio ↔ UDS/WebSocket tunnel used by IDEs/CLIs; it must keep stdout JSON-only and log to files.
+
+> **Daemon lifecycle (spawn / idle shutdown / discovery)** is shared with the
+> rest of the CLI under [Auto-Daemonization](Auto-Daemonization.md). The ACP
+> server reuses the same per-user daemon, sockets, and idle-timer logic
+> described there; this document only specifies ACP protocol-level behavior.
+
+---
+
+## Session Creation & Workspace Preparation
+
+1. **When `session/new` arrives** (from an ACP client):
+   - The server selects the downstream agent (by model prefix or default).
+   - It **prepares a writable workspace** for the session using `prepare_workspace_with_fallback` (FS snapshots spec):
+     - Provider chosen automatically (ZFS/Btrfs/AgentHarborFS/Git; falls back to in-place only if explicitly configured).
+     - The working copy is mounted so the agent **sees the original repo path** (Cow overlay) whenever supported; otherwise a worktree path is used.
+     - A `cleanup_token` is recorded to allow deterministic teardown.
+   - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
+2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the server still records that choice but does not copy the FS.
+
+---
+
+## Sandboxing & the “Illusion”
+
+- Commands initiated by downstream agents **run inside Harbor’s sandbox**, mirroring `ah agent start` defaults:
+  - Process isolation, PID limits, network off by default, opt-in `allow-network`, optional container/VM/KVM allowances per config.
+  - Filesystem illusion: paths inside the sandbox match the user’s repo path; build caches are mounted read-only unless explicitly allowed.
+  - Interactive read allow-list (dynamic mode) is enforced when configured; approvals flow through ACP permission requests.
+- Sandbox configuration derives from Harbor policy (config/env/CLI flags) rather than from the downstream ACP agent.
+
+---
+
+## Command Execution & Terminals
+
+1. **terminal/create from the downstream agent** is intercepted by the server and executed **inside the session sandbox**:
+   - The command is launched via the **Passthrough recorder**, so recorder captures PTY output and metadata.
+   - The passthrough recorder exposes a session socket that preserves output backlog (default 5 seconds after command completion), allowing late-joining followers to retrieve complete output and exit codes.
+   - Immediately after launch, the server sends the ACP client a `terminal/create` response whose command is:
+     - `ah show-sandbox-execution "<original command>" --id <execution_id> --session-socket <path>`
+     - This is the follower command the ACP client runs locally; it connects to the session socket and replays the live sandbox PTY stream (including backlog if joining late).
+   - Multiple followers can attach to the same session socket simultaneously, each receiving backlog + live output; keystrokes from any follower are forwarded to the running process.
+2. **terminal/output / wait_for_exit / kill / release** are served from the recorder's live PTY; exit codes come from the sandboxed process.
+3. **session/update** events include recorder-driven tool/terminal updates so ACP clients see real-time progress without trusting downstream agent stdout.
+4. **Implementation details** are documented in `specs/Command-Execution-Tracing.md`, including the passthrough recorder's session socket protocol, backlog preservation semantics, and follower attachment lifecycle.
+
+---
+
+## File System Operations
+
+- **Edits are applied by the server**, not by the downstream agent process:
+  - ACP `fs/*` requests are fulfilled directly against the session’s workspace branch.
+  - Writes respect the sandboxed working copy (snapshot provider) and are captured in the recorder / change tracker.
+  - Snapshot provider keeps isolation: CoW overlays or worktrees prevent mutation of the user’s original working copy unless `workingCopy=in-place` is explicitly selected.
+
+---
+
+## Model Discovery & Routing
+
+- On startup the server probes each downstream agent (`initialize` + `session/new` probe) and collects their `availableModels`.
+- It advertises a combined list where **each modelId is prefixed with the agent name** (from `agentInfo.name`, or executable basename if absent), e.g. `opencode/grok-code-fast-1`.
+- When an ACP client requests `session/new` with a prefixed modelId, the server routes to that agent and strips the prefix before forwarding.
+
+---
+
+## Logging & Clean Shutdown
+
+- Server and daemon log to the standard Harbor log location (file) by default; stdout is reserved for JSON-RPC only.
+- Daemon spawn, idle timeout, PID file, and socket cleanup are specified by
+  [Auto-Daemonization](Auto-Daemonization.md). On idle timeout or graceful
+  shutdown, the daemon also performs the ACP-specific teardown below.
+- On client disconnect or idle timeout:
+  - All sandboxed terminals/processes for the session are terminated.
+  - `cleanup_prepared_workspace` is called with the stored `cleanup_token`.
+  - UDS/WebSocket listeners are closed; stale sockets are removed on next launch.
+
+---
+
+## Behavioral Guarantees (What to Test)
+
+- `session/new` creates a sandboxed, path-preserving workspace when CoW is available; falls back to worktree or in-place per config.
+- `terminal/create` returns a `show-sandbox-execution` follower command and the sandboxed process is recorded via passthrough recorder.
+- `fs/*` methods mutate only the session workspace branch; snapshots remain isolated from the user’s original tree.
+- Model list is aggregated and prefixed; routing honors the prefix.
+- Daemonize auto: if the UDS is missing/stale, `ah acp` respawns the server daemon and retries.
+
+---
+
+## Shared Infrastructure
+
+The ACP implementation uses unified shared infrastructure across all integration paths (Server, ACP Pool/Session, TUI). For detailed architecture documentation, component reference, and usage examples, see:
+
+- **[crates/ah-agents/README.md](../../crates/ah-agents/README.md)** - Comprehensive guide to the shared ACP infrastructure including:
+  - Architecture diagrams and decision trees
+  - Component reference (UnifiedSessionEntry, MessageRoutingContext, AgentInit, TerminalExecutor, etc.)
+  - Usage examples for each integration path
+  - Migration guides
+
+---
+
+## TaskManager Event Pipeline
+
+When running ACP agents in the context of Harbor's TaskManager infrastructure (LocalTaskManager, RestTaskManager), events can flow through a **direct semantic path** that bypasses PTY output parsing entirely:
+
+### Direct ACP Event Path
+
+```
+ACP Agent stdout (JSON-RPC)
+    │
+    ▼
+AcpAgentSession (ah-agents crate)
+    │ Parses JSON-RPC directly from stdout
+    ▼
+ah-acp-bridge::acp_message_to_task_events()
+    │ Converts ACP messages to TaskEvents:
+    │   SessionUpdate::AgentThoughtChunk → TaskEvent::Thought
+    │   SessionUpdate::ToolCall → TaskEvent::ToolUse
+    │   SessionUpdate::ToolCallUpdate → TaskEvent::ToolResult
+    │   etc.
+    ▼
+task_event_to_session_event()
+    │ Converts to wire format
+    ▼
+TaskManagerMessage::SessionEvent
+    │ Unix socket (config.task_manager_socket)
+    ▼
+LocalTaskManager / RestTaskManager
+```
+
+### Enabling Direct Event Forwarding
+
+The direct path is enabled by passing the `--task-manager-socket <path>` CLI parameter to `ah agent start` (or setting the `AH_TASK_MANAGER_SOCKET` environment variable as a fallback). The socket path flows through the configuration chain:
+
+1. **CLI Layer** (`ah agent start --task-manager-socket /path/to/socket`):
+   - Parameter captured in `AgentStartArgs::task_manager_socket`
+   - Passed to `AgentLaunchConfig::task_manager_socket`
+
+2. **Agent Executor Layer** (`ah-agents/src/acp.rs`):
+   - `AcpAgent::prepare_launch()` passes socket to `ah tui acp-client --task-manager-socket`
+
+3. **TUI Client Layer** (`ah-tui/src/acp_client.rs`):
+   - `AcpClientConfig::task_manager_socket` field holds the path
+   - `spawn_task_event_forwarder()` creates a forwarder that:
+     - Subscribes to TaskEvents from the AcpAgentSession
+     - Converts each TaskEvent to SessionEvent format
+     - Sends as `TaskManagerMessage::SessionEvent` over the socket
+
+**Configuration flows through Rust types**, not environment variable checks in library code. The `AH_TASK_MANAGER_SOCKET` environment variable is only handled by clap at the CLI boundary.
+
+This is **preferred over PTY parsing** for ACP-compliant agents because:
+
+- Semantic events are extracted directly from the JSON-RPC protocol
+- No heuristic screen parsing is required
+- All ACP message types are preserved
+- Event ordering is guaranteed
+
+---
+
+## Open Items / Future Work
+
+- Formalize policy mapping (allow-network/containers/KVM) from Harbor config into ACP capability advertisement.
+- Expose snapshot metadata (`provider`, `workingCopy`) in ACP `_meta` fields of `session/new` responses.
+- Add GC for leaked workspaces using `cleanup_token` telemetry.

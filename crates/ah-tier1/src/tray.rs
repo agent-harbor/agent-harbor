@@ -164,7 +164,7 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
 }
 
 /// Render the static AH constellation tray icon described by
-/// `specs/Public/Agent-Harbor-GUI.md`, section "Icon shape: the AH constellation".
+/// `specs/Agent-Harbor-GUI.md`, section "Icon shape: the AH constellation".
 pub fn render_constellation_icon(size: u32, color: RgbaColor) -> TrayIconImage {
     render_tray_icon(size, color, TrayAudioState::Idle)
 }

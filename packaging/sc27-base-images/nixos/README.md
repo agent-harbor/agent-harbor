@@ -14,7 +14,7 @@ It carries:
   `PermitRootLogin no`.
 - The `ah-enrollment-daemon` systemd unit (enabled by default;
   multiplexes Phase-2/3 enrollments per
-  [`Executor-Enrollment.md` §2.2](../../../specs/Public/Executor-Enrollment.md)).
+  [`Executor-Enrollment.md` §2.2](../../../specs/Executor-Enrollment.md)).
 - The `ah-bootstrap-from-carrier.service` oneshot (runs once at
   first boot to read the BI1 carrier and seed `enrollments.toml`).
 - The `ah-enroll` system user (UID 602) + the `ah-enroll-admin` and
@@ -25,7 +25,7 @@ It carries:
 
 Family B (the Ubuntu-via-install-script variant) lives under
 `packaging/sc27-base-images/ubuntu/`. See
-[`specs/Public/Cloud-VM-Base-Images.md` §3](../../../specs/Public/Cloud-VM-Base-Images.md#3-base-image-contents)
+[`specs/Cloud-VM-Base-Images.md` §3](../../../specs/Cloud-VM-Base-Images.md#3-base-image-contents)
 for the cross-family contents matrix.
 
 ## Build
@@ -111,4 +111,4 @@ incus launch ah-linux-nixos-base ah-base-smoke && \
   flake output, which already builds an OCI image from the same
   `pkgs.ah` derivation. Kubernetes / KubeVirt substrates consume it
   as a `containerDisk` source per the publishing pipeline in
-  `specs/Public/Cloud-VM-Base-Images.md` §4.
+  `specs/Cloud-VM-Base-Images.md` §4.

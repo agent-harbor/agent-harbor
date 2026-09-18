@@ -713,7 +713,7 @@ mod tests {
     /// and legacy rows defaulting to operator."
     ///
     /// @tag fleet-connect
-    /// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+    /// @spec specs/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
     #[test]
     fn test_enrollment_registry_roundtrips_source_field() {
         let mut log = TestLog::new("test_enrollment_registry_roundtrips_source_field");

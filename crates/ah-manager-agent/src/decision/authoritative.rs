@@ -4,8 +4,8 @@
 //! Reading the developer's **authoritative requirements** from the project
 //! spec files (deliverable 5).
 //!
-//! Per `specs/Public/Manager-Agent.md` §Autonomy bias and
-//! `specs/Public/Spec-Writing.md` §Provenance, the authoritative requirements
+//! Per `specs/Manager-Agent.md` §Autonomy bias and
+//! `specs/Spec-Writing.md` §Provenance, the authoritative requirements
 //! are **not** injected into the Manager prompt as content — only the
 //! spec-root **location** (`{{SPEC_ROOT}}`) is. The Manager (and, for tests,
 //! this reader) then **reads** them from:
@@ -17,7 +17,7 @@
 //!
 //! This module implements the *reading mechanism*. The **production population**
 //! of these files is the separate Authoritative-Requirements & Provenance
-//! initiative (`specs/Public/Authoritative-Requirements.milestones.org`); M0
+//! initiative (`milestones/Authoritative-Requirements.milestones.org`); M0
 //! only reads them, and is tested against a fixture spec-root.
 
 use std::fs;

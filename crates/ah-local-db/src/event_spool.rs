@@ -56,7 +56,7 @@
 //! - [`DataClass::ReconstructableUi`] is dropped and rebuilt later from durable
 //!   sources.
 //!
-//! [`Daemon-Hot-Upgrades.md`]: ../../../specs/Public/Daemon-Hot-Upgrades.md
+//! [`Daemon-Hot-Upgrades.md`]: ../../../specs/Daemon-Hot-Upgrades.md
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

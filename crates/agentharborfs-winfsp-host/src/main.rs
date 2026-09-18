@@ -77,7 +77,7 @@ struct Args {
     config: Option<PathBuf>,
 
     /// Workspace root used to derive defaults.  When omitted, the
-    /// host walks up from CWD per `specs/Public/Glossary.md`
+    /// host walks up from CWD per `specs/Glossary.md`
     /// § "Workspace" — `.ah-workspace` marker → top-most multi-repo
     /// parent → nearest VCS root → CWD.
     #[arg(long)]
@@ -166,7 +166,7 @@ enum ResolvedPath {
     /// what the sandbox is supposed to isolate: only the **workspace**
     /// gets overlay semantics.
     ///
-    /// Per `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+    /// Per `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
     /// §5.2, the correct class for these is **Read-only passthrough**
     /// ("Read-only host access after policy approval"): reads resolve
     /// to the real host object, every write is denied with
@@ -192,7 +192,7 @@ struct FileContext {
     /// Set when this handle refers to a
     /// [`ResolvedPath::BranchPassthrough`] target — a real host object
     /// exposed **read-only** through the redirected drive per
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
     /// row 3.  Mutually exclusive with `handle_id` (no AgentHarborFS handle
     /// exists for passthrough objects).
     passthrough: Option<PassthroughContext>,
@@ -228,7 +228,7 @@ struct AgentHarborFsWinFsp {
 /// The two are related by construction: the prefix *is* the
 /// drive-relative path of the workspace root (see
 /// `agentharborfs_core::config::workspace_prefix_for_path` and
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+/// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
 /// § "Drive-Shaped Branch Layout").  The check is componentwise and
 /// case-insensitive, and **fails closed** — returning `None`, i.e. no
 /// passthrough at all — if the two ever disagree, rather than guessing a
@@ -264,7 +264,7 @@ fn drive_root_from_lower_root(lower_root: &Path, prefix: &[String]) -> Option<Pa
 /// workspaces — that is the stated design property of the drive-shaped
 /// layout ("Each branch carries its OWN prefix, so a single shared WinFsp
 /// host process can serve overlays for many different workspaces
-/// concurrently", `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+/// concurrently", `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
 /// § "Drive-Shaped Branch Layout").  `FsConfig::overlay.lower_root`, by
 /// contrast, is a single process-wide value fixed at host startup from
 /// `--workspace-root`.  Deriving the drive root from it therefore only
@@ -278,7 +278,7 @@ fn drive_root_from_lower_root(lower_root: &Path, prefix: &[String]) -> Option<Pa
 /// `STATUS_DLL_NOT_FOUND` (0xC0000135) — the exact opposite of M4's
 /// "Ensure `ReadOnlyPassthrough` READS still succeed" and M5's "must not
 /// break `rustc.exe` self-exec or `link.exe` system-lib access"
-/// (`specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+/// (`milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
 /// lines 151 and 180).
 ///
 /// The branch's own policy carries the absolute host workspace path
@@ -596,7 +596,7 @@ impl AgentHarborFsWinFsp {
     /// Derivation: the branch's `workspace_prefix` is by construction the
     /// drive-relative POSIX path of that branch's workspace root (see
     /// `agentharborfs_core::config::workspace_prefix_for_path` and
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+    /// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
     /// § "Drive-Shaped Branch Layout").  Stripping the prefix's
     /// components off the tail of the workspace root therefore yields
     /// exactly the drive root — and the componentwise, case-insensitive
@@ -662,7 +662,7 @@ impl AgentHarborFsWinFsp {
     /// explicit: writes "go directly to host filesystem, no overlay" and
     /// "survive past sandbox teardown"
     /// (`PathPolicyConfig::writable_carveouts`, and
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2).
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2).
     ///
     /// This was latent until the device map reached descendants
     /// (`9d5735213`): before that a carve-out write issued by anything
@@ -1707,12 +1707,12 @@ impl AgentHarborFsWinFsp {
     /// The sandbox's per-process device map redirects an entire DOS drive
     /// letter at the branch root, so every path on that drive arrives in
     /// this adapter — and per
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
     /// the non-workspace ones are **read-only passthrough**, not absent:
     /// "out-of-workspace paths on the workspace's drive MUST stay readable"
     /// (`crates/ah-cli/src/sandbox.rs`, the `use_winfsp_overlay_redirect`
     /// rationale, citing
-    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
     /// M4 line 151 and M5 line 180).
     ///
     /// `open` has honoured that from the start — [`ResolvedPath::BranchPassthrough`]
@@ -2509,7 +2509,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         offset: u64,
     ) -> WinFspResult<u32> {
         // T4 ("Interpose zero-overhead",
-        // `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15)
+        // `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15)
         // asserts this counter stays at zero for a shimmed process's file
         // I/O, because the kernel is supposed to be serving a forwarded
         // handle instead.  See `op_counters`.
@@ -3142,7 +3142,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 /// milliseconds.
 ///
 /// Exists so the experiment in
-/// `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`
+/// `specs/AgentHarborFS/Cygwin-Binary-Rebasing.md`
 /// § "Correction (2026-09-16)" is repeatable without editing and
 /// rebuilding the host, and **without changing the shipped default**.
 ///
@@ -3222,7 +3222,7 @@ fn cygwin_guard_flush_and_purge_on_cleanup() -> bool {
 /// Build the FsConfig from CLI args when no `--config` JSON is
 /// supplied.  Starts from `FsConfig::for_workspace(workspace)` (the
 /// HostFs + overlay + Eager-with-reflink default — see
-/// `specs/Public/Configuration.md` § "[agentharborfs]") and overrides the
+/// `specs/Configuration.md` § "[agentharborfs]") and overrides the
 /// fields the user passed explicitly.  Also applies the
 /// WinFsp-host-specific Windows tweaks (case-insensitive preserving,
 /// 512 MiB in-memory cap, larger handle/branch/snapshot limits,
@@ -3284,7 +3284,7 @@ fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
 
     // WinFsp-host-specific tweaks layered on top of for_workspace defaults.
     // Windows mounts are case-preserving but case-insensitive
-    // (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6).  Go
+    // (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6).  Go
     // through the shared helper rather than naming the variant here, so the
     // WinFsp host and the interpose daemon cannot drift apart on what a
     // Windows-facing mount means.
@@ -3762,7 +3762,7 @@ fn main() -> Result<()> {
         // argument would be exactly the mistake that produced this
         // comment.  Instead both are overridable at runtime (see the
         // env vars below) so the experiment can be run;
-        // `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`
+        // `specs/AgentHarborFS/Cygwin-Binary-Rebasing.md`
         // § "Correction (2026-09-16)" states it, and
         // `docs/AgentHarborFS-Overhead-Research-Log.md` O4/O5 record
         // that these two settings cost 22–33 % of the metadata overhead
@@ -3957,7 +3957,7 @@ mod resolve_winfsp_path_tests {
     /// the workspace, which is why the device map could never actually
     /// be switched on.
     ///
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
     /// classifies exactly these paths as **"Read-only passthrough —
     /// Read-only host access after policy approval"**, and §5.1 requires
     /// the sandbox to "present the host filesystem at its usual drive
@@ -4026,7 +4026,7 @@ mod resolve_winfsp_path_tests {
 /// letter into the branch root, so paths like
 /// `D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe` arrive at this adapter
 /// even though only `D:\ah\dev\agent-harbor` is the workspace.
-/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
 /// classifies those as **read-only passthrough** ("Read-only host access
 /// after policy approval") while §5.1 requires the sandbox to "present
 /// the host filesystem at its usual drive letters and paths".  These
@@ -4059,7 +4059,7 @@ mod passthrough_path_tests {
     /// its imported DLLs on the redirected drive.
     ///
     /// The assertion is the positive contract required by
-    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
     /// M4 (line 151, "Ensure `ReadOnlyPassthrough` READS still succeed")
     /// and M5 (line 180, the device map "must not break `rustc.exe`
     /// self-exec or `link.exe` system-lib access").

@@ -7,7 +7,7 @@
 //! `docs/AgentHarborFS-Overhead-Research-Log.md` (2026-09-16, question 3):
 //!
 //! 1. **The specified decline ladder was not implemented on Windows.**
-//!    `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+//!    `specs/AgentHarborFS/AgentHarborFS-Core.md`
 //!    § "Interpose / FD forwarding control-plane" requires
 //!    clone → bounded copy → `FORWARDING_UNAVAILABLE`, but
 //!    `FsCore::fd_open_windows_resolve` had only a size gate returning

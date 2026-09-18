@@ -5,7 +5,7 @@
  * E2E: WebUI /auth/device verification (approval) view — RFC 8628 device flow.
  *
  * Milestone: M17, test_name `e2e_device_verification_view_approves`
- *   (specs/Public/Platform-Login-and-Credential-Sync.milestones.org). Deferred
+ *   (milestones/Platform-Login-and-Credential-Sync.milestones.org). Deferred
  *   from M3; its blockers are now resolved (M16 production WebAuthn signer; the
  *   M3 verification view + the M2 device flow exist).
  *

@@ -49,7 +49,7 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 /// Authoritative liveness / restore state of a [`Session`](crate) per
-/// `specs/Public/Session-Lifecycle.md`.
+/// `specs/Session-Lifecycle.md`.
 ///
 /// A Session is the durable identity of a unit of agent work that is *aware of
 /// whether a live agent process currently backs it*. This is **authoritative

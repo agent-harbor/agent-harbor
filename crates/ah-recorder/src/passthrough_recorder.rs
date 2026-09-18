@@ -205,8 +205,8 @@ pub struct PassthroughRecorderConfig {
     /// When `None`, the recorder does not perform any LLM-proxy env
     /// injection — useful for tests and for PTY-only recordings.
     ///
-    /// See specs/Public/SC8-In-VM-Recording.md §"MITM LLM proxy" and
-    /// specs/Public/LLM-API-Proxy-MITM.status.md for the full design.
+    /// See specs/SC8-In-VM-Recording.md §"MITM LLM proxy" and
+    /// milestones/LLM-API-Proxy-MITM.status.md for the full design.
     pub mitm_proxy_listen: Option<SocketAddr>,
 
     /// SC17: provider-pointing environment variable map computed from
@@ -240,7 +240,7 @@ pub struct PassthroughRecorderConfig {
     /// command-trace interposition — recording continues with PTY and
     /// session-file observers only.
     ///
-    /// See specs/Public/Command-Execution-Tracing.md for the shim's
+    /// See specs/Command-Execution-Tracing.md for the shim's
     /// contract.
     pub trace_shim_path: Option<PathBuf>,
 
@@ -271,7 +271,7 @@ pub struct PassthroughRecorderConfig {
     /// resolved link spans to the AHR as `RecAgentEvent` (`EVENT_TAG_LINK_SPANS`)
     /// records alongside the `RecData`. When `None`, no link resolution is
     /// performed and recordings stay byte-identical. See
-    /// `specs/Public/Click-To-Open-File.md`.
+    /// `specs/Click-To-Open-File.md`.
     pub link_resolver_root: Option<PathBuf>,
 }
 
@@ -1143,7 +1143,7 @@ pub struct RecorderSnapshotMoment {
 /// logic.
 ///
 /// See `crates/ah-tui/src/record.rs::fusion_feed_from_session_file_event` for
-/// the producer and `specs/Public/AHR-Event-Fusion.md` for the pipeline.
+/// the producer and `specs/AHR-Event-Fusion.md` for the pipeline.
 #[derive(Debug, Clone)]
 pub struct SessionEventFeed {
     /// Correlation id (tool_use_id) for snapshot fusion, when applicable.
@@ -1260,7 +1260,7 @@ impl PassthroughRecorder {
         // portable-pty PTY backend (full terminal emulation); on Windows we use
         // a piped-stdio backend because portable-pty's ConPTY backend does not
         // execute headless children reliably (the child is created but never
-        // actually runs — see `specs/Public/Windows-E2E-Test-Remaining-Work.md`
+        // actually runs — see `specs/Windows-E2E-Test-Remaining-Work.md`
         // and the diagnostic logged in commit 37fee4f6a). The piped backend
         // captures stdout/stderr byte-by-byte and feeds the same `PtyEvent`
         // channel that the Unix path uses, so the rest of the recorder
@@ -1293,7 +1293,7 @@ impl PassthroughRecorder {
         // Enable event fusion buffer for snapshot/session-event correlation.
         // The fusion buffer correlates snapshots with session file events via
         // tool_use_id, enabling precise AHR timeline construction.
-        // See: specs/Public/AHR-Event-Fusion.md
+        // See: specs/AHR-Event-Fusion.md
         let workspace_root = std::path::PathBuf::from(&config.command)
             .parent()
             .unwrap_or(std::path::Path::new("."))
@@ -1508,7 +1508,7 @@ impl PassthroughRecorder {
     /// functional requires switching the child to `Stdio::piped()` only
     /// when a follower is actively attached AND closing the writer
     /// otherwise, which is best done as a follow-up. See
-    /// `specs/Public/Command-Execution-Tracing.md` § "Platform Backends".
+    /// `specs/Command-Execution-Tracing.md` § "Platform Backends".
     #[cfg(windows)]
     fn spawn_piped_backend(config: &PassthroughRecorderConfig) -> Result<PipedBackend> {
         use portable_pty::ChildKiller;

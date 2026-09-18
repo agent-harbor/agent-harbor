@@ -1,0 +1,240 @@
+#+TITLE: AHR Event Fusion Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 (grant-type invariant) — enforce full/fail-closed shielding + un-degraded monitoring after config merge for third-party grants.
+  :last_updated: 2026-08-01
+  :current_milestone: M0
+  :executive_summary: Planned: third-party grant full/fail-closed invariant, cross-class snapshot/data ordering, tool-use context propagation, snapshot quiescence, audit-sink fail-closed + signing-key lifecycle.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make AHR event fusion trustworthy under a third-party trust class: a monitored grant runs only with un-degraded, fail-closed shielding and capture; snapshot and terminal records reconstruct one logical timeline regardless of physical order; tool correlations are authoritative only with a propagated id; snapshots capture a quiesced filesystem; and the tamper-evident audit stream is always written with a well-defined signing-key lifecycle.
+  :related_specs: [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  These milestones close the round-4 fusion gaps: the grant-type invariant is
+  tightened to require effective shielding =full= and un-degraded monitoring;
+  record classes reorder physically but replay one logical timeline; tool-use
+  correlation is bound to an explicit context-propagation contract; snapshots wait
+  for quiescence rather than a fixed grace period; and the audit sink becomes a
+  fail-closed dependency with a component signing-key lifecycle.
+
+* Implemented Security Invariants
+
+  - [X] Native session-file ingestion is scoped by declared canonical cwd,
+    native creation time and session ID from one complete metadata record,
+    pre-spawn baseline, and an exclusive
+    =(native-root, agent, workspace)= lease. Missing ownership metadata fails
+    closed; same-home/same-workspace concurrency is rejected before spawn while
+    isolated homes remain independent. Baseline ordinary-session paths,
+    symlinked files, replaced roots/shared stores, source replacements, and a
+    second discovered session identity are rejected; a shared store may admit
+    only a newly created non-baseline row, and the lease remains held through
+    event forwarding. Discovery depth/count, ownership metadata bytes, and
+    shared-store rows are bounded and fail closed; watcher-to-recorder and
+    recorder-to-REST queues apply bounded backpressure.
+  - [X] Recorders routed through =AH_REMOTE_COMMAND_EXEC_SOCKET= never start a
+    host native-session watcher. Guest event upload remains authoritative and
+    the host AHR retains orchestration/monitoring metadata.
+  - [X] Deterministic regressions cover concurrent foreign Claude files, shared
+    versus isolated home leases, different-workspace concurrency, ambient
+    native homes, root/path aliases, malformed metadata and timestamp bounds,
+    and a mock remote command-exec launch that mutates a matching host Claude
+    file without admitting its payload to AHR or preparing host discovery. The
+    recorder forwards only already-proven events to the REST/WebUI transport,
+    retains the existing bounded REST projection while keeping full local AHR
+    fusion payloads, and derives Grok creation time only from its production
+    UUIDv7 session identity. Guest upload retains its bounded session-event
+    transport.
+  - [X] Stable OpenCode and Goose SQLite enrichment selects exactly one
+    launch-matching session row and pins its ID in local recording and guest
+    replay; the resulting proven events feed REST monitoring without independent
+    server-side discovery. Pre-launch row IDs are baselined and remain
+    ineligible after mutation; malformed baseline stores and
+    same-workspace-ambiguous stores fail closed while PTY and AH orchestration
+    recording remain available. Passthrough finalization requests watcher
+    shutdown and waits for bounded catch-up/channel closure before the final AHR
+    fusion flush, including delayed post-exit native events.
+  - [X] AntiGravity native recording and VM/container replay use the shared
+    recorder pipeline. A transcript is eligible only when its conversation UUID,
+    initial prompt and creation time uniquely correlate with a bounded
+    =history.jsonl= row declaring the canonical launch workspace; malformed,
+    ambiguous, oversized, replaced, wrong-workspace and time-mismatched pairs
+    fail closed. The REST server does not retain a separate AntiGravity scanner.
+
+* Milestones
+
+** M0: Third-party grant-type invariant (full, fail-closed)
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Enforce the tightened invariant after config merge: a
+      =third_party_grant= requires =monitoring.profile == third_party_no_store=,
+      =monitoring.enabled == true=, =secret_shielding == full= (strict, not
+      degraded/off), =event_fusion == full=, =llm_request_capture == true=, and
+      =capture_guard_verified == true=.
+    - [ ] Treat a =degraded= posture as as-forbidden-as =off=: any unscannable
+      body, missing shim/route, egress-capture bypass, or
+      =degraded=/=SecretShieldDegraded= event for such a grant fails launch or
+      blocks the offending request with a typed error.
+    - [ ] Fail launch with a typed =third_party_monitoring_required= error when a
+      grant is launched with =--no-monitoring=, a non-=third_party_no_store=
+      profile, or =secret_shielding=/=event_fusion= at anything other than =full=.
+    - [ ] Block (not forward) an individual request that degrades mid-session
+      (unscannable body, capture bypass, budget-reservation failure) with its
+      typed error.
+
+*** Verification
+    - test_name: test_grant_invariant_requires_full_not_degraded
+      description: A third-party grant with secret_shielding=degraded or event_fusion=degraded fails launch with third_party_monitoring_required.
+      status: pending
+    - test_name: test_grant_invariant_missing_capture_guard_fails
+      description: A grant whose capture_guard_verified is false fails launch rather than running.
+      status: pending
+    - test_name: test_grant_mid_session_degrade_blocks_request
+      description: A request that degrades mid-session (unscannable body / capture bypass) is blocked with a typed error, not forwarded.
+      status: pending
+
+** M1: Cross-class RecSnapshot/RecData ordering
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Allow record classes (=RecData=, =RecSnapshot=, =RecAgentEvent=) to be
+      physically non-interleaved: =RecData= appends as bytes arrive, a correlated
+      =RecSnapshot=/=RecAgentEvent= appends when correlation completes (possibly
+      after later =RecData=).
+    - [ ] Carry =anchor_byte= (PTY offset) and a monotonic logical sequence number
+      on each =RecSnapshot= so readers can reconstruct the logical timeline
+      independent of physical position.
+    - [ ] Require readers to index by =anchor_byte= / logical sequence, not by
+      physical file offset, when placing snapshot indicators relative to terminal
+      bytes.
+    - [ ] Bound reordering with a fusion **watermark**: never emit a correlated
+      record whose =anchor_byte= is older than the watermark of records already
+      flushed for that class.
+
+*** Verification
+    - test_name: test_late_correlated_snapshot_replays_at_anchor_byte
+      description: A snapshot correlated after later RecData and a later RecAgentEvent replays with its indicator at the correct anchor_byte.
+      status: pending
+    - test_name: test_reader_orders_by_anchor_byte_not_physical_offset
+      description: A reader ordering by anchor_byte/logical sequence reconstructs the same timeline regardless of physical append order across the three record classes.
+      status: pending
+    - test_name: test_fusion_watermark_bounds_reordering
+      description: The fusion layer never emits a correlated record with an anchor_byte older than the flushed watermark for its class.
+      status: pending
+
+** M2: Tool-use context-propagation contract
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Hook-driven agents pass the id on the command line
+      (=ah agent fs snapshot --tool-use-id <id>= and equivalent hook calls) so the
+      authoritative trigger already carries the id.
+    - [ ] Wrapper-invoked tools inherit =AH_TOOL_USE_ID=<id>=; the shim reads it
+      from the process environment and the process-tree root so a wrapping shell or
+      nested child inherits the same id, and concurrent tools each carry their own.
+    - [ ] Precedence: explicit =--tool-use-id= overrides inherited
+      =AH_TOOL_USE_ID=, which overrides any timestamp/name fallback.
+    - [ ] Flag a fallback-only correlation =correlation: "uncertain"= and bar it
+      from authoritative snapshot attachment — write such a snapshot uncorrelated
+      rather than binding it to a possibly-wrong tool call.
+
+*** Verification
+    - test_name: test_tool_use_id_propagates_through_wrapping_shell
+      description: A tool spawned under a wrapping shell inherits AH_TOOL_USE_ID from the process-tree root and correlates to its snapshot.
+      status: pending
+    - test_name: test_concurrent_tools_distinct_ids_do_not_collide
+      description: Two concurrent tools with distinct AH_TOOL_USE_ID values correlate to their own snapshots.
+      status: pending
+    - test_name: test_uncertain_correlation_barred_from_authoritative_attach
+      description: A fallback-only correlation is flagged uncertain and its snapshot is written uncorrelated, never attached authoritatively.
+      status: pending
+
+** M3: Snapshot quiescence rules
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Replace the fixed grace period with quiescence detection: wait for
+      process-group/tree exit, workspace fd close, and a filesystem settle window
+      (=inotify=/=FSEvents=/equivalent silent for a short window).
+    - [ ] Apply a bounded timeout: if quiescence is not reached within the upper
+      limit, take the snapshot anyway and mark it partial/best-effort.
+    - [ ] Mark the resulting =RecSnapshot= =quiescence: "partial"= when a detached
+      (double-forked) writer still holds a workspace fd or the bounded timeout
+      fired before quiescence.
+    - [ ] Allow a **follow-up snapshot** for the same tool execution when a
+      detached writer finally quiesces, rather than silently capturing a torn
+      filesystem state.
+
+*** Verification
+    - test_name: test_snapshot_waits_for_fd_close_and_settle_window
+      description: The snapshot fires only after process-tree exit, workspace fd close, and a silent filesystem settle window.
+      status: pending
+    - test_name: test_detached_writer_marks_partial_and_allows_followup
+      description: A double-forked writer still holding a workspace fd yields a quiescence=partial snapshot and a permitted follow-up when it quiesces.
+      status: pending
+    - test_name: test_bounded_timeout_takes_best_effort_snapshot
+      description: When quiescence is not reached within the bound, a best-effort snapshot is taken and marked partial.
+      status: pending
+
+** M4: Audit-sink fail-closed and component signing-key lifecycle
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Put the WORM audit sink on the critical path for a =third_party_no_store=
+      grant: when the sink is unreachable, block grant/relay/connector/tool-invoke
+      actions that would emit a security-audit record with a typed
+      =security_audit_unavailable= error rather than proceeding without evidence.
+    - [ ] Allow a short bounded local durable buffer to absorb a transient blip;
+      once exhausted or its bound is exceeded, block rather than drop evidence.
+    - [ ] Permit trusted local sessions (no third-party grant) to continue with a
+      =SecurityAuditDegraded= marker; a third-party grant MUST NOT.
+    - [ ] Implement the component signing-key lifecycle: per-component provisioning
+      bound to component identity and =key_inventory=; overlapping-window rotation
+      with checkpoint-committed active key set; revocation by effective sequence
+      position; compromise recovery (revoke, provision fresh, co-sign checkpoint,
+      flag range for re-verification).
+
+*** Verification
+    - test_name: test_audit_sink_unavailable_blocks_third_party_grant
+      description: An unreachable WORM audit sink blocks third-party grant actions with security_audit_unavailable once the local buffer is exhausted.
+      status: pending
+    - test_name: test_audit_buffer_bound_blocks_rather_than_drops
+      description: When the bounded local durable buffer is exceeded the session blocks rather than dropping evidence.
+      status: pending
+    - test_name: test_signing_key_rotation_overlap_verifies_both_windows
+      description: In-flight records verify against either the old or new key across an overlapping rotation window committed by a signed checkpoint.
+      status: pending
+    - test_name: test_revoked_key_invalidates_only_post_revocation_records
+      description: Records signed after a key's revocation position fail verification while earlier records remain valid.
+      status: pending
+
+* References
+
+  - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — canonical fusion spec (grant invariant, cross-class ordering, tool-use propagation, quiescence, audit stream).
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] — capture-guard and monitoring-capability inputs to the grant invariant.
+  - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — the shielding posture the grant invariant requires to be full.
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

@@ -6,7 +6,7 @@
 //!
 //! Verifies the deferred spec entry
 //! `chat_matrix_attention_model_includes_slack` from
-//! `specs/Public/Slack-Chat.milestones.org`.  The scenario is run
+//! `milestones/Slack-Chat.milestones.org`.  The scenario is run
 //! against Telegram and Slack: three ambient messages buffer to
 //! `channel_messages` without firing an agent invocation, then one
 //! addressed message buffers AND triggers the dispatcher's invoke

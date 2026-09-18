@@ -1,0 +1,324 @@
+#+TITLE: CLI and Architecture Refactoring Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones (M0–M7) complete. Branch-local work done; main-branch mass rename was handled in the initial commit.
+  :last_updated: 2026-04-05
+  :current_milestone: M7 (completed)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Restructure CLI command surface, rename status files to milestone files, introduce workspace model, redesign agent memory as file-based, add ah search/ah milestone/ah manager/ah voice commands, align terminology across all specs
+  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]]
+  :END:
+
+  Agent Harbor's CLI surface, terminology, and workspace model need restructuring to
+  reflect the product's evolution. This plan covers: renaming CLI commands (access-point
+  → server, enroll → executor enroll), renaming status files to milestone files, introducing
+  the workspace model, redesigning agent memory as file-based, and adding unified search,
+  milestone validation, manager channel, and voice commands.
+
+  *Structure of this plan:* The target specs listed in =:related_specs:= have been
+  updated in-place to describe the goal state matter-of-factly, as if the changes are
+  already in place. This milestone file documents the migration path. Each milestone contains
+  a *Current Reality* subsection describing what exists at the start of that milestone
+  and a *Goal* subsection describing the desired end state, with references to the
+  target spec that defines it. This dual structure allows any developer (human or agent)
+  to understand both where we are and where we're going.
+
+* Milestones
+
+** M0: Milestone File Format & Mass Rename
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Rename Status-Files.md → Milestone-Files.md with full content rewrite
+    - [x] Replace all status/milestone terminology in Milestone-Files.md
+    - [x] Replace ah-status-lint with ah lint in spec
+    - [x] Rename Local-Docs.status.org → Local-Docs.milestones.org (the only .status.org on this branch)
+    - [x] Update Justfile: lint-status-files → lint-milestone-files, ah-status-lint → ah-milestone-lint
+    - [x] Update Justfile repomix patterns (.status.org → .milestones.org)
+
+*** Verification
+    - test_name: grep_no_status_org_in_milestone_files_md
+      description: Milestone-Files.md contains no .status.org references
+      status: pending
+
+*** Current Reality
+    - Files use =.status.org= extension; 36 files exist across the repository.
+    - The spec defining the format is called =Status-Files.md=.
+    - The internal linter is =ah-status-lint=, invoked via =just lint-status-files=.
+    - Terminology throughout all specs says "status file" and "status.org".
+
+*** Goal
+    - All files renamed to =.milestones.org= (see [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]).
+    - Spec is =Milestone-Files.md=, linter is =ah lint=, Justfile target is =lint=.
+    - All specs use "milestone file" terminology consistently.
+
+*** Implementation Details
+    The mass rename of all 35 tracked .status.org files to .milestones.org needs to happen
+    on the main branch, since those files are deleted from the local-docs branch.
+    Only Local-Docs.status.org existed on disk in this branch and was renamed.
+
+** M1: CLI Command Surface
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] ah server replaces ah agent access-point in CLI.md
+    - [x] ah executor enroll replaces ah agent enroll in CLI.md
+    - [x] ah search section added to CLI.md (unified semantic search)
+    - [x] ah milestone create and ah lint sections added to CLI.md (milestone file management)
+    - [x] ah manager join/channels/leave sections added to CLI.md
+    - [x] ah voice record/transcribe/correct/rebuild-dictionary/voices added to CLI.md
+    - [x] ah workspace list/show/create sections added to CLI.md
+    - [x] ah task --voice-input and --voice-prompt-file flags added
+    - [x] Daemonization section updated (ah server, ah executor enroll)
+
+*** Verification
+    - test_name: grep_no_agent_access_point_in_cli_md
+      description: CLI.md contains no "ah agent access-point" references
+      status: pending
+
+*** Current Reality
+    - Server is started with =ah agent access-point=.
+    - Executors enroll with =ah agent enroll=.
+    - No =ah search=, =ah milestone=, =ah manager=, =ah voice=, or =ah workspace= commands.
+    - Semantic index has no CLI; memory has =ah memory= commands backed by SQLite.
+    - Voice input for tasks does not exist.
+    - Milestone file linting is internal (=ah-status-lint=), not exposed to users.
+
+*** Goal
+    - =ah server= (see [[file:../specs/CLI.md][CLI.md]] section 10).
+    - =ah executor enroll= (see [[file:../specs/CLI.md][CLI.md]] section 10).
+    - =ah search= with =--specs/--docs/--code/--memory= scope flags and
+      =--mode hybrid/keyword/grep= search modes (section 14).
+    - =ah milestone create= and =ah lint= for milestone file management (section 15).
+    - =ah manager join/channels/leave= for communication channels (section 16).
+    - =ah voice= for debugging audio pipeline (section 17).
+    - =ah workspace= for workspace management (section 18).
+    - =ah task --voice-input= and =--voice-prompt-file= for voice task submission.
+
+*** Implementation Details
+    CLI.md section numbering extended: sections 14-18 added for search, milestone, manager,
+    voice, and workspace commands. The ah agent access-point and ah agent enroll sections
+    were renamed in-place to ah server and ah executor enroll respectively. Internal
+    references (daemonize, acp) updated to use new command names.
+
+** M2: Workspace Model
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Current Reality
+    - AH detects single repositories via =CLI-Repository-Selection.md= (walks up to find VCS root).
+    - No concept of multi-repo workspaces.
+    - Tasks, sessions, and search are implicitly scoped to a single repo.
+    - No workspace-first navigation in TUI or WebUI.
+    - On multi-tenant servers, teams exist but there is no formal workspace/team ownership model.
+
+*** Goal
+    - Workspace = directory containing >=1 VCS repos, auto-detected by walking up from CWD
+      (see [[file:../specs/Workspaces.md][Workspaces.md]]).
+    - Explicit =.ah-workspace= marker for complex layouts.
+    - Workspaces auto-register with the active server.
+    - Each workspace on a server has one Manager Agent.
+    - On multi-tenant servers, teams own workspaces and executors.
+    - TUI and WebUI default to workspace selection as primary navigation.
+
+*** Deliverables
+    - [x] Create Workspaces.md spec (auto-detection, .ah-workspace, server registration, manager binding)
+    - [x] Add Workspace term to Glossary.md
+    - [x] Add workspace_id to Manager-Agent.md ProjectState
+    - [x] Add workspace scoping to Manager-Agent.md
+    - [x] Add Workspaces cross-reference to Communication-Channels.md
+
+*** Verification
+    - test_name: workspaces_spec_exists
+      description: specs/Workspaces.md exists and has correct frontmatter
+      status: pending
+
+** M3: Agent Memory Redesign
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Current Reality
+    - Agent-Memory.md describes a =MemoryStore= trait with SQLite backend.
+    - Typed memory entries (factual, episodic, procedural, preference) stored in a =memories= table.
+    - =ah memory recall/store/forget= CLI commands for managing memory.
+    - Decay rates and scheduled consolidation algorithms.
+
+*** Goal
+    - Memory stored as markdown files in =.ah/memory/= (see [[file:../specs/Agent-Memory.md][Agent-Memory.md]]).
+    - File categories: =preferences.md=, =decisions.md=, =procedures.md=, =project-context.md=, =episodes/*.md=.
+    - No =MemoryStore= trait, no SQLite memory tables, no =ah memory= commands.
+    - Agents edit files directly via prompt engineering.
+    - Semantic Index indexes memory files as =doc_type: "memory"=; =ah search --memory= for recall.
+    - Consolidation happens naturally during task execution, not on a schedule.
+
+*** Deliverables
+    - [x] Rewrite Agent-Memory.md for file-based memory (.ah/memory/ markdown files)
+    - [x] Remove MemoryStore trait, SQLite tables, ah memory commands
+    - [x] Add memory categories: preferences, decisions, procedures, project-context, episodes
+    - [x] Update Glossary: Memory Store → Agent Memory, Memory Type → Memory Category
+    - [x] Update Manager-Agent.md to reference file-based memory
+    - [x] Update Semantic-Index.md to index memory files as doc_type: "memory"
+    - [x] ah search --memory replaces ah memory recall
+
+*** Verification
+    - test_name: grep_no_memory_store_trait
+      description: Agent-Memory.md contains no MemoryStore trait references
+      status: pending
+
+** M4: Manager & Voice Integration
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Current Reality
+    - No =ah manager= CLI commands; manager concept exists only in specs.
+    - No way to join communication channels (Slack, Telegram) from CLI.
+    - =ah voice= commands include both debugging and task-input semantics mixed together.
+    - No way to launch tasks with voice input.
+
+*** Goal
+    - =ah manager join <channel>= registers channels with the workspace's manager
+      (see [[file:../specs/Communication-Channels.md][Communication-Channels.md]]).
+    - =ah voice record/transcribe/correct= are debugging tools only
+      (see [[file:../specs/Voice-Channel.md][Voice-Channel.md]]).
+    - =ah task --voice-input= and =--voice-prompt-file= for voice task submission.
+
+*** Deliverables
+    - [x] ah manager join <channel> command in Communication-Channels.md
+    - [x] Channel registration section in Communication-Channels.md
+    - [x] ah voice commands as developer/debugging tools in Voice-Channel.md
+    - [x] ah task --voice-input/--voice-prompt-file in Voice-Channel.md
+    - [x] Manager-Agent.md Channel Management section
+
+*** Verification
+    - test_name: voice_channel_has_task_voice_input
+      description: Voice-Channel.md documents --voice-input flag
+      status: pending
+
+** M5: Core Spec Terminology Sweep
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Current Reality
+    - Core specs (Long-Horizon-Task-Execution.md, Implementation-Agent.md, etc.) use
+      "status file", ".status.org", "supervisor agent", "Status-Files.md" terminology.
+    - Glossary defines =MemoryStore= trait, =Memory Type=, no Milestone File or Workspace terms.
+    - Repository-Layout.md references =ah-status-lint=.
+
+*** Goal
+    - All core target specs use "milestone file", ".milestones.org", "Manager Agent", "Milestone-Files.md".
+    - Glossary defines Agent Memory (file-based), Memory Category, Milestone File, Server,
+      Executor, Workspace (see [[file:../specs/Glossary.md][Glossary.md]]).
+    - Repository-Layout.md references =ah-milestone-lint=; =ah lint= dispatches via =ah-core=.
+
+*** Deliverables
+    - [x] Long-Horizon-Task-Execution.md: ~33 edits (.status.org → .milestones.org, status file → milestone file, supervisor agent → Manager Agent, Status-Files.md → Milestone-Files.md)
+    - [x] Implementation-Agent.md: ~10 edits (status file → milestone file, .status.org → .milestones.org, Status-Files.md → Milestone-Files.md, status_file_path → milestone_file_path in prompt template)
+    - [x] Semantic-Index.md: status files → milestone files in summary and ah-core integration
+    - [x] Repository-Layout.md: ah-status-lint → ah-milestone-lint; ah lint dispatches via ah-core
+    - [x] Glossary.md: Milestone File term, Server term, Executor term, Workspace term, Agent Memory rewrite, milestone file usage guidance
+    - [x] Manager-Agent.md: removed stale ah memory from crate table
+
+*** Verification
+    - test_name: grep_no_status_file_in_core_specs
+      description: Core target specs contain no "status file" references
+      status: pending
+
+** M6: Extended Terminology Sweep
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Current Reality
+    - ~12 additional specs still use "ah agent access-point", "ah agent enroll",
+      "access point", "status file", ".status.org" terminology.
+    - Executor-Enrollment.md, ACP.md, Multi-OS-Testing.md, WebUI-PRD.md, Configuration.md,
+      State-Persistence.md, Spec-Writing.md, Agent-Anti-Halting.md, and others have stale terms.
+
+*** Goal
+    - All specs use "ah server", "ah executor enroll", "server", "milestone file", ".milestones.org"
+      consistently. No remaining "access point" or "status file" references except in
+      explicitly historical context.
+
+*** Deliverables
+    - [x] Executor-Enrollment.md: access point → server, ah agent enroll → ah executor enroll (~10 occurrences)
+    - [x] ACP.md: access point → server terminology (~3 occurrences)
+    - [x] Multi-OS-Testing.md: ah agent enroll → ah executor enroll, access point → server (~5 occurrences)
+    - [x] Configuration.md: ah agent access-point → ah server (~1 occurrence)
+    - [x] State-Persistence.md: access point server → server (~1 occurrence)
+    - [x] WebUI-PRD.md: ah agent access-point → ah server, access point daemon → server (~3 occurrences)
+    - [x] REST-Service/API.md: access point daemon → server (~1 occurrence)
+    - [x] REST-Service/Tech-Stack.md: access point → server references
+    - [x] Spec-Writing.md: Status File → Milestone File, Status-Files.md → Milestone-Files.md, .status.org → .milestones.org (~10 occurrences)
+    - [x] Agent-Anti-Halting.md: status file → milestone file, .status.org → .milestones.org (~15 occurrences)
+    - [x] Existing-VM-Fleet-Setup.md: ah agent enroll → ah executor enroll (~1 occurrence)
+    - [x] Packaging.md: .status.org → .milestones.org references (~3 occurrences)
+    - [x] Various .status.md files: terminology where relevant (these are legacy markdown status files, not .milestones.org)
+    - [x] Validate all cross-references between specs resolve correctly
+
+*** Verification
+    - test_name: grep_no_agent_access_point_in_specs
+      description: No spec references "ah agent access-point"
+      status: pending
+
+    - test_name: grep_no_status_org_in_md_specs
+      description: No .md spec references ".status.org" except in historical context
+      status: pending
+
+** M7: Mass File Rename on Main Branch
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Current Reality
+    - 35 =.status.org= files exist on the main branch.
+    - Pre-commit hook validates =.status.org= files.
+    - CI references =.status.org= in build scripts and test patterns.
+
+*** Goal
+    - All files renamed to =.plan.org= (planning/tracking) or =.milestones.org= (milestone-format) via =git mv=.
+    - Pre-commit hook validates =.milestones.org= and =.plan.org= files via =ah-milestone-lint=.
+    - Zero =.status.org= files in the repository.
+
+*** Deliverables
+    - [x] git mv the remaining .status.org file to .plan.org (Shared-Test-Suite-pjdfstest-Parity)
+    - [x] Update .pre-commit-config.yaml hook patterns and binary name (status-lint → milestone-lint, ah-status-lint → ah-milestone-lint, file pattern → .(milestones|plan).org)
+    - [x] Update Justfile targets that reference .status.org patterns (done in initial commit)
+    - [x] Update cross-references in .plan.org and .md files pointing to old .status.org names
+    - Note: The initial commit already renamed 35 .status.org files to .plan.org and updated the Justfile
+
+*** Verification
+    - test_name: no_status_org_files_exist
+      description: find . -name '*.status.org' returns zero results
+      status: pending
+
+    - test_name: milestone_lint_passes
+      description: ah lint passes on all .milestones.org and .plan.org files
+      status: pending
+
+*** Outstanding Tasks
+    - [x] This milestone was executed on the local-docs branch; the initial commit handled the mass rename
+    - [x] Cross-references updated to use .plan.org extensions
+
+* References
+  - [[file:../specs/CLI.md][CLI.md]] — Updated command tree
+  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] — Milestone file format specification (renamed from Status-Files.md)
+  - [[file:../specs/Workspaces.md][Workspaces.md]] — Workspace model specification
+  - [[file:../specs/Agent-Memory.md][Agent-Memory.md]] — File-based agent memory specification
+  - [[file:../specs/Semantic-Index.md][Semantic-Index.md]] — Unified search with ah search command
+  - [[file:../specs/Manager-Agent.md][Manager-Agent.md]] — Workspace-scoped manager with channel management
+  - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] — ah manager join for channel registration
+  - [[file:../specs/Voice-Channel.md][Voice-Channel.md]] — ah voice debugging commands, ah task --voice-input
+  - [[file:../specs/Glossary.md][Glossary.md]] — New terms: Milestone File, Server, Executor, Workspace
+  - [[file:../specs/Repository-Layout.md][Repository-Layout.md]] — ah-milestone-lint crate, ah lint dispatch via ah-core

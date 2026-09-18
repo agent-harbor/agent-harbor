@@ -4,7 +4,7 @@
 #
 # SC25 C4a — Codex `on_thinking` hook.
 #
-# Per `specs/Public/AHR-Event-Fusion.md §Design` step 4: structured
+# Per `specs/AHR-Event-Fusion.md §Design` step 4: structured
 # reasoning-pass signals (Codex's chain-of-thought boundaries) feed
 # the AHR's `agent_thinking` channel for time-travel replay.
 

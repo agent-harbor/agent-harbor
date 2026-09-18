@@ -7,7 +7,7 @@
 //!
 //! Since EG2a the domain vertical shares the sudo broker's socket (there is no
 //! separate `AH_NET_REQUEST_SOCKET`). Per the design
-//! (`specs/Public/Sandboxing/Egress-Broker.md`), this GRANTS egress rather than
+//! (`specs/Sandboxing/Egress-Broker.md`), this GRANTS egress rather than
 //! performing the connection: on approval it exits `0` and the agent **retries
 //! the connection itself** (the resolver now resolves the host and the nft set
 //! admits its IPs). On denial it exits non-zero.

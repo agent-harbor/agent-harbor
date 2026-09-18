@@ -5,8 +5,8 @@
 # SC17 — install the command-trace shim binary at the canonical path
 # the in-VM `PassthroughRecorder` probes at agent-spawn time.
 #
-# Background: see specs/Public/Command-Execution-Tracing.md and
-# specs/Public/SC8-In-VM-Recording.md §"Failure modes & gaps".
+# Background: see specs/Command-Execution-Tracing.md and
+# specs/SC8-In-VM-Recording.md §"Failure modes & gaps".
 #
 # Canonical install paths (these are baked into the recorder's probe
 # logic in crates/ah-cli/src/server/in_vm_local_services.rs):
@@ -59,5 +59,5 @@ PTY + LLM-proxy + session-file observers continue to run.
 To install the shim, rebuild this image with:
   --build-arg AH_TRACE_SHIM_PATH=/path/to/libah_command_trace_shim.so
 
-Spec: specs/Public/Command-Execution-Tracing.md
+Spec: specs/Command-Execution-Tracing.md
 EOF

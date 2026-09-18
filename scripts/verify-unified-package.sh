@@ -176,7 +176,7 @@ echo ""
 
 # 7. Check milestones file marks M2 as completed
 echo "--- milestones ---"
-milestones_file="$REPO_ROOT/specs/Public/AH-Lib-and-Packaging.milestones.org"
+milestones_file="$REPO_ROOT/milestones/AH-Lib-and-Packaging.milestones.org"
 if [ -f "$milestones_file" ]; then
   if grep -A2 'M2: Package consolidation' "$milestones_file" | grep -q 'status: completed'; then
     pass "M2 milestone marked as completed"

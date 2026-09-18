@@ -23,7 +23,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.status.md` (M13.2)
+//! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.2)
 //! - Fenced sync: `crates/ah-mutagen-sync/src/fenced_sync.rs`
 
 use anyhow::Result;

@@ -69,7 +69,7 @@ describe('Plan page', () => {
     });
     const preview = screen.getByTestId('plan-output-preview');
     expect(preview.textContent).toContain(
-      'specs/Public/per-tenant-postgres-sharding-billing.milestones.org',
+      'specs/per-tenant-postgres-sharding-billing.milestones.org',
     );
   });
 
@@ -98,7 +98,7 @@ describe('Plan page', () => {
     expect(prompt.startsWith('/plan ')).toBe(true);
     expect(prompt).toContain('iterations=auto');
     expect(prompt).toContain(
-      'output=specs/Public/per-tenant-postgres-sharding-billing.milestones.org',
+      'output=specs/per-tenant-postgres-sharding-billing.milestones.org',
     );
     expect(prompt).toContain('Add per-tenant Postgres sharding to billing');
 
@@ -135,7 +135,7 @@ describe('Plan page', () => {
       target: { value: 'Add OAuth device flow' },
     });
     fireEvent.input(screen.getByTestId('plan-related-specs-textarea'), {
-      target: { value: 'specs/Public/Auth.md, specs/Public/OAuth2.md' },
+      target: { value: 'specs/Auth.md, specs/OAuth2.md' },
     });
     fireEvent.click(screen.getByTestId('plan-submit-button'));
 
@@ -144,7 +144,7 @@ describe('Plan page', () => {
 
     const body = createTask.mock.calls[0]![0] as Record<string, unknown>;
     const prompt = body['prompt'] as string;
-    expect(prompt).toContain('related-specs=specs/Public/Auth.md,specs/Public/OAuth2.md');
+    expect(prompt).toContain('related-specs=specs/Auth.md,specs/OAuth2.md');
   });
 
   it('refuses to submit when the goal is empty (only the template comments)', async () => {

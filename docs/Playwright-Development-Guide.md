@@ -344,7 +344,7 @@ Key files in the Playwright setup:
 ## Additional Resources
 
 - [NixOS Wiki: Playwright](https://wiki.nixos.org/wiki/Playwright)
-- [specs/Research/Using-Playwright-with-Nix.md](../specs/Research/Using-Playwright-with-Nix.md) - Detailed research notes
+- [docs/research/Using-Playwright-with-Nix.md](research/Using-Playwright-with-Nix.md) - Detailed research notes
 - [Playwright Documentation](https://playwright.dev/) - Official docs (but note: installation differs in our setup)
 
 ## Summary

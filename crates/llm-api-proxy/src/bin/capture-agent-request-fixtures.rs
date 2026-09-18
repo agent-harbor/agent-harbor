@@ -58,7 +58,7 @@ fn usage() -> String {
 
 fn main() -> ExitCode {
     // Legitimate CLI status output on a developer command, not application
-    // logging (see specs/Public/Logging-Guidelines.md).
+    // logging (see specs/Logging-Guidelines.md).
     #[allow(clippy::disallowed_methods)]
     match run() {
         Ok(Some(summary)) => {

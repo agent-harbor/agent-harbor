@@ -12,17 +12,17 @@ overlay-path = ".ah/ah-lib-overlay"
 #   ah ask --attach-bundle <name> "…"
 #
 # Glob: ah bundle "agentharborfs-*" packs all agentharborfs-* bundles.
-# See: specs/Public/Configuration.md §[bundles.*] Sections
+# See: specs/Configuration.md §[bundles.*] Sections
 
 [bundles.webui]
 include = [
-  "specs/Public/WebUI-PRD.md",
-  "specs/Public/WebUI.status.md",
-  "specs/Public/REST-Service.md",
-  "specs/Public/REST-Service.status.md",
-  "specs/Public/Configuration.md",
-  "specs/Public/Agent-Workflow-GUI.md",
-  "specs/Public/Schemas/session-events.schema.json",
+  "specs/WebUI-PRD.md",
+  "milestones/WebUI.status.md",
+  "specs/REST-Service.md",
+  "specs/REST-Service.status.md",
+  "specs/Configuration.md",
+  "specs/Agent-Workflow-GUI.md",
+  "specs/Schemas/session-events.schema.json",
   "webui/**",
 ]
 header = "WebUI Complete Implementation and Specification"
@@ -34,33 +34,33 @@ header = "Agent Harbor Specifications"
 format = "markdown"
 
 [bundles.agent-questions]
-include = ["specs/Public/3rd-Party-Agents/**"]
+include = ["specs/3rd-Party-Agents/**"]
 header = "Third-Party Agent Integration Questions and Research"
 format = "markdown"
 
 [bundles.multi-os-fleets]
 include = [
-  "specs/Public/Multi-OS-Testing.md",
-  "specs/Public/Multi-OS-Testing.status.md",
-  "specs/Public/FS-Snapshots/FS-Snapshots-Overview.md",
-  "specs/Public/Agent-Time-Travel.md",
-  "specs/Public/Lima-VM-Images.md",
-  "specs/Public/Lima-VM-Images.status.md",
-  "specs/Public/Executor-Enrollment.md",
-  "specs/Public/CLI.md",
-  "specs/Public/Repository-Layout.md",
-  "specs/Public/Logging-Guidelines.md",
-  "specs/Public/Configuration.md",
-  "specs/Research/How-to-persistent-SSH-connections.md",
-  "specs/Research/Intro-to-Mutagen-Projects.md",
-  "specs/Research/Can-SSH-work-over-HTTPS.md",
+  "specs/Multi-OS-Testing.md",
+  "milestones/Multi-OS-Testing.status.md",
+  "specs/FS-Snapshots/FS-Snapshots-Overview.md",
+  "specs/Agent-Time-Travel.md",
+  "specs/Lima-VM-Images.md",
+  "specs/Lima-VM-Images.status.md",
+  "specs/Executor-Enrollment.md",
+  "specs/CLI.md",
+  "specs/Repository-Layout.md",
+  "specs/Logging-Guidelines.md",
+  "specs/Configuration.md",
+  "docs/research/How-to-persistent-SSH-connections.md",
+  "docs/research/Intro-to-Mutagen-Projects.md",
+  "docs/research/Can-SSH-work-over-HTTPS.md",
 ]
 header = "Multi-OS Fleets Specifications and Plans"
 format = "markdown"
 
 [bundles.tui]
 include = [
-  "specs/Public/TUI-Design.md",
+  "specs/TUI-Design.md",
   "crates/ah-tui/**",
   "crates/ah-mux/**",
   "crates/ah-mux-core/**",
@@ -70,17 +70,17 @@ format = "markdown"
 
 [bundles.agentharborfs-specs]
 include = [
-  "specs/Public/AgentHarborFS/**",
-  "specs/Public/FS-Snapshots/FS-Snapshots-Overview.md",
-  "specs/Public/Schemas/agentharborfs-control.request.schema.json",
-  "specs/Public/Schemas/agentharborfs-control.response.schema.json",
+  "specs/AgentHarborFS/**",
+  "specs/FS-Snapshots/FS-Snapshots-Overview.md",
+  "specs/Schemas/agentharborfs-control.request.schema.json",
+  "specs/Schemas/agentharborfs-control.response.schema.json",
 ]
 header = "AgentHarborFS Specifications and Related Documentation"
 format = "markdown"
 
 [bundles.agentharborfs]
 include = [
-  "specs/Public/AgentHarborFS/**",
+  "specs/AgentHarborFS/**",
   "resources/fskit/**",
   "crates/agentharborfs-*/**",
   "apps/macos/AgentHarbor/**",
@@ -94,10 +94,10 @@ format = "markdown"
 
 [bundles.agentharborfs-interpose]
 include = [
-  "specs/Public/AgentHarborFS/AgentHarborFS.md",
-  "specs/Public/AgentHarborFS/AgentHarborFS-Core.md",
-  "specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md",
-  "specs/Public/AgentHarborFS/macOS-FS-Hooks.md",
+  "specs/AgentHarborFS/AgentHarborFS.md",
+  "specs/AgentHarborFS/AgentHarborFS-Core.md",
+  "specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md",
+  "specs/AgentHarborFS/macOS-FS-Hooks.md",
   "crates/agentharborfs-core/**",
   "crates/agentharborfs-proto/**",
   "crates/agentharborfs-interpose-shim/**",
@@ -108,29 +108,29 @@ format = "markdown"
 
 [bundles.cloud-automation]
 include = [
-  "specs/Public/Agent-Browsers/Agent-Browser-Profiles.md",
-  "specs/Public/Browser-Automation/**",
-  "specs/Public/Cloud-Automation.status.md",
+  "specs/Agent-Browsers/Agent-Browser-Profiles.md",
+  "specs/Browser-Automation/**",
+  "milestones/Cloud-Automation.status.md",
 ]
 header = "Cloud & Browser Automation Specifications and Status"
 format = "markdown"
 
 [bundles.computer-use]
 include = [
-  "specs/Public/Computer-Use/**",
-  "specs/Public/Browser-Automation/**",
-  "specs/Public/Agent-Browsers/Agent-Browser-Profiles.md",
-  "specs/Public/Cloud-Automation.status.md",
-  "specs/Public/Milestone-Files.md",
-  "specs/Public/Executor-Enrollment.md",
-  "specs/Public/Multi-OS-Testing.md",
+  "specs/Computer-Use/**",
+  "specs/Browser-Automation/**",
+  "specs/Agent-Browsers/Agent-Browser-Profiles.md",
+  "milestones/Cloud-Automation.status.md",
+  "specs/Milestone-Files.md",
+  "specs/Executor-Enrollment.md",
+  "specs/Multi-OS-Testing.md",
 ]
 header = "Agent Harbor — Computer Use & Browser Automation Specifications"
 format = "markdown"
 
 [bundles.record-replay]
 include = [
-  "specs/Public/ah-agent-record.md",
+  "specs/ah-agent-record.md",
   "crates/ah-recorder/**",
   "crates/ah-cli/src/agent/record.rs",
   "crates/ah-cli/src/agent/replay.rs",
@@ -144,21 +144,21 @@ header = "LLM API Proxy"
 format = "markdown"
 
 [bundles.sandbox-specs]
-include = ["specs/Public/Sandboxing/**", "specs/Public/Configuration.md"]
+include = ["specs/Sandboxing/**", "specs/Configuration.md"]
 header = "Sandbox Specifications"
 format = "markdown"
 
 [bundles.long-horizon]
 include = [
-  "specs/Public/Long-Horizon-Task-Execution.md",
-  "specs/Public/Agentic-Loop-Design-Insights.md",
-  "specs/Public/Adaptive-Execution-Loops.milestones.org",
+  "specs/Long-Horizon-Task-Execution.md",
+  "specs/Agentic-Loop-Design-Insights.md",
+  "milestones/Adaptive-Execution-Loops.milestones.org",
 ]
 header = "Long-Horizon Task Execution Specifications"
 format = "markdown"
 
 [bundles.manager-agent]
-include = ["specs/Public/Manager-Agent/**", "crates/ah-manager-agent/**"]
+include = ["specs/Manager-Agent/**", "crates/ah-manager-agent/**"]
 header = "Manager Agent Specifications and Implementation"
 format = "markdown"
 
@@ -171,8 +171,8 @@ format = "markdown"
 # and only `affects_sessions = true` Extras are eligible per-role (a
 # [[ui_plugins]]-only Extra named for a role is a reported error). Selections
 # also arrive at launch via `--role-with ROLE:EXTRA` / `--role-without ROLE:EXTRA`
-# (CLI) and `extras.roles.<role>` (REST). See specs/Public/Extras.md
-# §"Per-Role & Sub-Agent Extras" and specs/Public/Configuration.md §"[extras]".
+# (CLI) and `extras.roles.<role>` (REST). See specs/Extras.md
+# §"Per-Role & Sub-Agent Extras" and specs/Configuration.md §"[extras]".
 
 # General per-role Extras for the session-loop sub-agents (planning /
 # implementation / reviewer / …), OUTSIDE the [extras] enablement namespace.

@@ -22,8 +22,8 @@
 //! re-exported here so downstream code keeps one `ah_egress_broker::` import
 //! surface.
 //!
-//! See `specs/Public/Sandboxing/Egress-Broker.md` for the design and
-//! `specs/Public/Sandboxing/Egress-Broker.milestones.org` for progress.
+//! See `specs/Sandboxing/Egress-Broker.md` for the design and
+//! `milestones/Sandboxing/Egress-Broker.milestones.org` for progress.
 //!
 //! ## Trust boundary
 //!

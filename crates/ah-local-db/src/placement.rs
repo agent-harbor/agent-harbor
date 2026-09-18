@@ -60,7 +60,7 @@
 //! and the simpler policy never hides a reason that operators may
 //! need to fix.
 //!
-//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Public/Executor-Enrollment.md
+//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Executor-Enrollment.md
 
 use std::sync::Arc;
 

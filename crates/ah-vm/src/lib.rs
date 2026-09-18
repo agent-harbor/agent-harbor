@@ -29,7 +29,7 @@
 //!
 //! # References
 //!
-//! - [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md)
+//! - [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/VM-Orchestration/VM-Orchestration-Overview.md)
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -37,7 +37,7 @@
 pub mod backends;
 // Note: the `bootstrap` module (which ran `ah webui` inside the VM and
 // proxied tasks over its REST API) was removed in M4 of
-// `specs/Public/Dev-VM-Sessions.md`. The M4–M6 host-daemon-driven SSH-R
+// `specs/Dev-VM-Sessions.md`. The M4–M6 host-daemon-driven SSH-R
 // flow it temporarily replaced was retired in LR4. The current
 // mint+enroll+QUIC-dispatch flow lives in
 // `ah_cli::agent::vm_provisioning`.

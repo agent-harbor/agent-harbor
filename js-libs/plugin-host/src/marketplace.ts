@@ -7,7 +7,7 @@
  * on the install contract.
  *
  * Installing a plugin is gated on two things
- * (`specs/Public/Plugin-Framework.md` §"V1 Contract Freeze" / §"Packaging"):
+ * (`specs/Plugin-Framework.md` §"V1 Contract Freeze" / §"Packaging"):
  *
  * 1. **Version compatibility.** A plugin declares the protocol version it was
  *    built against and the service interfaces it `provides`/`consumes`. If the

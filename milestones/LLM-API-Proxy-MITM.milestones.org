@@ -1,0 +1,96 @@
+#+TITLE: LLM API Proxy MITM Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 (unsupported-protocol capability tie) — downgrade event_fusion/llm_request_capture to degraded on an unsupported-protocol observation and fail closed for third-party grants.
+  :last_updated: 2026-07-08
+  :current_milestone: M0
+  :executive_summary: Planned: unsupported-protocol observations downgrade/fail-closed capture capability, and plaintext-writer export-safe byte semantics with support-bundle/crash-dump exclusion + sentinel scans.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the MITM proxy honest about what it could and could not observe, and keep plaintext capture export-safe: a request exercising an unsupported protocol feature is never reported as fully captured, and the plaintext writer emits only post-shielding export-safe bytes that are excluded from diagnostics by default.
+  :related_specs: [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  These milestones tie the proxy's protocol-support gaps to the monitoring
+  capability model and pin the plaintext writer's byte semantics. An
+  unsupported-protocol observation downgrades capture and fails closed under a
+  third-party trust class, and the plaintext writer only ever handles
+  post-shielding export-safe bytes that never leak through support bundles or
+  crash dumps.
+
+* Milestones
+
+** M0: Unsupported-protocol capability tie
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Detect requests that exercise an unsupported protocol feature (HTTP/1.1
+      keep-alive reuse, chunked request bodies, HTTP/2 request bodies beyond the
+      bounded limit, streaming request upload, upstream HTTP/2) where the body
+      cannot be fully collected and scanned/parsed.
+    - [ ] Downgrade the session's =event_fusion= and =llm_request_capture= to
+      =degraded= for such an exchange rather than reporting =full= over an
+      unobserved body.
+    - [ ] Under a =third_party_no_store= trust class, fail closed: block the
+      offending request (and fail the grant if the gap is structural) rather than
+      forwarding it with degraded capture.
+
+*** Verification
+    - test_name: test_chunked_request_body_downgrades_capture
+      description: A chunked request body the proxy cannot fully collect downgrades event_fusion/llm_request_capture to degraded for that exchange.
+      status: pending
+    - test_name: test_unsupported_protocol_blocks_under_third_party
+      description: Under a third_party_no_store trust class an unsupported-protocol observation blocks the request rather than forwarding with degraded capture.
+      status: pending
+    - test_name: test_keep_alive_reuse_not_reported_full
+      description: An HTTP/1.1 keep-alive reuse the proxy does not support is never reported as full capture.
+      status: pending
+
+** M1: Plaintext-writer export-safe byte semantics
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Make the plaintext writer's inputs the **post-policy, post-shielding
+      export-safe** request/response bytes (after Outbound Secret Shielding
+      tokenization and payload-redaction policy — the same shielded form persisted
+      to AHR), not the raw pre-shielding bytes.
+    - [ ] Gate raw pre-shielding cleartext behind an explicit **owner-local
+      unsafe-debug mode** that is unavailable to any third-party trust class and
+      never selectable by a shared/exported preset.
+    - [ ] Exclude the =plaintext/= directory from support bundles and crash dumps
+      by default for all sessions, unless the owner explicitly opts a local bundle
+      into including it.
+    - [ ] Add sentinel scans over support bundles, logs, traces, and crash dumps
+      asserting no =plaintext/= bytes are present by default.
+
+*** Verification
+    - test_name: test_plaintext_writer_emits_shielded_bytes_by_default
+      description: The plaintext writer's default inputs are the post-shielding export-safe bytes, matching the AHR-persisted shielded form.
+      status: pending
+    - test_name: test_raw_cleartext_requires_owner_local_unsafe_debug
+      description: Raw pre-shielding cleartext is written only under owner-local unsafe-debug mode, never for a third-party class or a shared preset.
+      status: pending
+    - test_name: test_plaintext_excluded_from_support_bundle
+      description: Support-bundle and crash-dump collection skips the plaintext/ directory by default for all sessions.
+      status: pending
+    - test_name: test_sentinel_scan_finds_no_plaintext_in_diagnostics
+      description: Sentinel scans over bundles, logs, traces, and crash dumps assert no plaintext/ bytes are present by default.
+      status: pending
+
+* References
+
+  - [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]] — canonical status doc (protocol-capability tie, plaintext byte semantics).
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] — the monitoring capability model the protocol tie feeds.
+  - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — the shielding step that makes plaintext bytes export-safe.
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

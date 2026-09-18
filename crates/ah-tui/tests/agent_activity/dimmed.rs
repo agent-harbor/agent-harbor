@@ -9,7 +9,7 @@
 //! - Text: theme.dim_text
 //! - Background: unchanged (theme.bg)
 //!
-//! See M8 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M8 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Dimming Logic
 //!

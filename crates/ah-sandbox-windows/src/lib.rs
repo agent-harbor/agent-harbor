@@ -558,7 +558,7 @@ pub fn run_in_job_object_with_dlls_and_safety_net(
 /// root inside the WinFsp mount.  The child then sees its workspace at
 /// the original host path (e.g. `D:\ah\dev\agent-harbor`) and every
 /// I/O routes through the WinFsp overlay.  See
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` and
+/// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` and
 /// [`WinFspOverlayDeviceMap`].
 ///
 /// When `overlay` is `None`, behaves identically to
@@ -906,7 +906,7 @@ fn run_in_job_object_with_dlls_and_device_map(
         //   root in NT-object form.  Subst IS the primary mechanism here:
         //   the child sees its CWD at the original host path and the
         //   kernel routes every I/O through the WinFsp overlay.  See
-        //   `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+        //   `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
         // Install every drive-letter symlink in the shared private
         // device-map directory.  All entries share the same session_id
         // (and therefore the same directory) — the directory creation

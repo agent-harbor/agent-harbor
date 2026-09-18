@@ -28,7 +28,7 @@
 //! Exit code is non-zero if any targeted host fails.
 //!
 //! See the Multi-OS-Testing spec for full details:
-//! `specs/Public/Multi-OS-Testing.md`
+//! `specs/Multi-OS-Testing.md`
 
 use ah_access_pointd::FleetInventory;
 use ah_domain_types::{

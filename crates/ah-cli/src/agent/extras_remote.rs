@@ -29,8 +29,8 @@
 //! bundle is produced, mirroring the local seam — a remote launch never delivers
 //! an Extra that exceeds its declared capabilities.
 //!
-//! See `specs/Public/Extras.md` §"Executors" and the `EX4` milestone in
-//! `specs/Public/Extras.milestones.org` (the remote-executor delivery task).
+//! See `specs/Extras.md` §"Executors" and the `EX4` milestone in
+//! `milestones/Extras.milestones.org` (the remote-executor delivery task).
 
 use std::collections::BTreeMap;
 use std::io::Read as _;

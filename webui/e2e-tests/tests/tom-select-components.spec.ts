@@ -93,7 +93,7 @@ const SEEDED_DRAFT_REPOSITORY_URL = 'https://github.com/test/repo';
  * The repository catalog the dashboard's real code path reads.
  *
  * `ah_rest_api_contract::Repository` shape, matching `GET /api/v1/repos`
- * (`specs/Public/REST-Service/API.md`: "Each item includes `id`, `displayName`,
+ * (`specs/REST-Service/API.md`: "Each item includes `id`, `displayName`,
  * `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`"). Note the bare
  * array — that is what the server actually serializes, not an envelope.
  */
@@ -426,7 +426,7 @@ test.describe('TOM Select Components', () => {
     // `GET /api/v1/repositories/repo-test/branches` supplies the branch list,
     // which `RepositoryCatalog` hands to `TaskFeedDraftsSection` and on into
     // `DraftTaskCardView`'s `availableBranches`. That is what
-    // `specs/Public/WebUI-PRD.md` §"Branch Selector Details" requires:
+    // `specs/WebUI-PRD.md` §"Branch Selector Details" requires:
     // "Live autocomplete from git repository" plus "Branch caching:
     // Per-repository branch cache with debounce refresh".
     //

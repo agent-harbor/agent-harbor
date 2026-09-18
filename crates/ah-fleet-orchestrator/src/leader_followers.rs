@@ -4,7 +4,7 @@
 //! Leader / followers contract for multi-OS fleets (M27).
 //!
 //! This module implements the leader/followers model described in
-//! `blocksense/agent-harbor/main/specs/Public/Multi-OS-Testing.md` on top
+//! `blocksense/agent-harbor/main/specs/Multi-OS-Testing.md` on top
 //! of the primitives that already live in [`crate::config`], [`crate::execution`],
 //! [`ah_mutagen_sync::fenced_sync`], and [`ah_remote_exec`].
 //!

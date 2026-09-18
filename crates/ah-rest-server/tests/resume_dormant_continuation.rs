@@ -12,12 +12,12 @@
 //! the *only* mocked boundary is the final process spawn (the LLM/network
 //! boundary), supplied here as a recording [`ResumeLauncher`].
 //!
-//! Validates `specs/Public/Session-Lifecycle.md` (§Resume / Continuation) and
-//! the M2 milestone in `specs/Public/Session-Lifecycle.milestones.org`.
+//! Validates `specs/Session-Lifecycle.md` (§Resume / Continuation) and
+//! the M2 milestone in `milestones/Session-Lifecycle.milestones.org`.
 //!
 //! @tag session-lifecycle
 //! @tag integration
-//! @spec specs/Public/Session-Lifecycle.md
+//! @spec specs/Session-Lifecycle.md
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

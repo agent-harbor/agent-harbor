@@ -11,7 +11,7 @@
 //! `experimental.plugins`: when the framework is disabled the compositor is a
 //! no-op and no plugin content is ever drawn.
 //!
-//! See `specs/Public/Plugin-Framework.md`.
+//! See `specs/Plugin-Framework.md`.
 
 use std::collections::HashMap;
 

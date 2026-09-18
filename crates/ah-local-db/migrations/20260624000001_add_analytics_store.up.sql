@@ -3,8 +3,8 @@
 --
 -- Session-Analytics M0 FOUNDATION (store): the typed sample/counter store the
 -- `ah-analytics` crate writes into, projected onto SQL. See
--- `specs/Public/Session-Analytics.md` §"Current Reality and Feasibility" and
--- the M0 section of `specs/Public/Session-Analytics.milestones.org`.
+-- `specs/Session-Analytics.md` §"Current Reality and Feasibility" and
+-- the M0 section of `milestones/Session-Analytics.milestones.org`.
 --
 -- This mirrors the `delegated_agent_outbound_counters` precedent
 -- (`20260611000005_add_delegated_agent_quota_state.up.sql`): a COUNTER table

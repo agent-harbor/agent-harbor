@@ -20,8 +20,8 @@
  *
  * This maximizes cache hits when running multiple tasks in the same repo.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md - Execution strategies section
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M14 milestone
+ * @see specs/Long-Horizon-Task-Execution.md - Execution strategies section
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M14 milestone
  */
 
 import type { Strategy } from '../types.js';

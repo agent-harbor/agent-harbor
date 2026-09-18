@@ -3,7 +3,7 @@
 
 //! Platform-specific default paths for the unified daemon's PID file and
 //! control socket. Mirrors the discovery locations documented in
-//! `specs/Public/Auto-Daemonization.md` §_Daemon identity, sockets, and
+//! `specs/Auto-Daemonization.md` §_Daemon identity, sockets, and
 //! discovery_.
 
 use ah_domain_types::workspace::get_worktree_suffix;

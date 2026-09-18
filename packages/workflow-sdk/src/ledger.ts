@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Reader for the durable refinement ledger described in
- * `specs/Public/Spec-Writing.md` §"The refinement ledger" — a milestone file in
+ * `specs/Spec-Writing.md` §"The refinement ledger" — a milestone file in
  * which each subsystem is a tracked unit and each round records the signals the
  * normative convergence gate is evaluated against.
  *

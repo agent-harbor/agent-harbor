@@ -3,7 +3,7 @@
 
 //! AWS EC2 adapter implementing [`VmOrchestrator`] + [`CloudOrchestrator`].
 //!
-//! Per `specs/Public/Cloud-VM-Adapters.md`, the AWS adapter:
+//! Per `specs/Cloud-VM-Adapters.md`, the AWS adapter:
 //!
 //! - Drives EC2 via its public REST surface (`https://ec2.<region>.amazonaws.com`).
 //! - Renders BI1 [`BootstrapPayload`] into AWS' `UserData` (base64-encoded

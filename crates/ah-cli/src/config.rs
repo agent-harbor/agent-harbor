@@ -65,7 +65,7 @@ pub struct Config {
     /// set it. The default (`supervisor`) is applied after all layers merge, in
     /// `ah-cli`, then exported to the launched agent/proxy child environment as
     /// `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`. See
-    /// `specs/Public/Configuration.md` §"Filesystem Snapshots" neighbors and the
+    /// `specs/Configuration.md` §"Filesystem Snapshots" neighbors and the
     /// dedicated key description.
     #[serde(
         rename = "static-syscall-interception-method",
@@ -108,26 +108,26 @@ pub struct Config {
     pub logging: LoggingConfig,
 
     /// Sandbox configuration for Linux local sandboxing.
-    /// See specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
+    /// See specs/Sandboxing/Local-Sandboxing-on-Linux.md
     pub sandbox: Option<SandboxConfig>,
 
     /// Outbound Secret Shielding manifest (`[secret-shielding]`).
-    /// See specs/Public/Outbound-Secret-Shielding.md
+    /// See specs/Outbound-Secret-Shielding.md
     #[serde(rename = "secret-shielding")]
     pub secret_shielding: Option<SecretShieldingConfig>,
 
     /// Named LLM provider presets (`[[llm-provider]]`), usable as `--llm-api`
-    /// aliases (e.g. `--llm-api local`). See specs/Public/Configuration.md.
+    /// aliases (e.g. `--llm-api local`). See specs/Configuration.md.
     #[serde(default, rename = "llm-provider")]
     pub llm_provider: Vec<ah_config_types::llm_provider::LlmProviderPreset>,
 
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
-    /// See specs/Public/Sandboxing/Sudo-Broker.md
+    /// See specs/Sandboxing/Sudo-Broker.md
     pub sudo: Option<SudoConfig>,
 
     /// Egress-broker configuration (`[network]`) — scoped, audited, human-approved
     /// on-the-fly network-domain grants. Security-critical (monotonic policy
-    /// floor). See specs/Public/Sandboxing/Egress-Broker.md
+    /// floor). See specs/Sandboxing/Egress-Broker.md
     ///
     /// Bound to the `[network]` TOML table; the Rust field is `network_access`
     /// because the flattened REST `network` field already owns the identifier.
@@ -169,22 +169,22 @@ pub struct Config {
     /// Default SSH remote-session target/auth for `ah task --remote`.
     ///
     /// Mirrors the `--remote*` flags for non-interactive use. See
-    /// `specs/Public/SSH-Remote-Sessions.md`.
+    /// `specs/SSH-Remote-Sessions.md`.
     pub remote: Option<RemoteConfig>,
 
     /// Manager Agent autonomy surface (`[manager]` section).
     ///
     /// Today the only knob is `auto-answer`, the user-facing surface over the
     /// Manager's internal `ConsentBoundary`. See
-    /// `specs/Public/Configuration.md` §"[manager] Section" and
-    /// `specs/Public/Agent-Question-Automation.md` §"Answering Policy".
+    /// `specs/Configuration.md` §"[manager] Section" and
+    /// `specs/Agent-Question-Automation.md` §"Answering Policy".
     pub manager: Option<ManagerConfig>,
 
     /// Named bundle declarations (`[bundles.<name>]` sections).
     ///
     /// Participates in normal precedence layering — a repo-scope bundle can be
     /// overridden by name in a user- or repo-user-scope file. See
-    /// `specs/Public/Configuration.md` §"[bundles.*] Sections" and
+    /// `specs/Configuration.md` §"[bundles.*] Sections" and
     /// `ah bundle --help` for usage details.
     pub bundles: Option<BundlesConfig>,
 
@@ -197,8 +197,8 @@ pub struct Config {
     /// lower-trust scope may remove/narrow freely but may only add privileged
     /// Extras within the user/org floor). The repo-scope `.agents/config.toml`
     /// default is inherited by every workspace including the repo. See
-    /// `specs/Public/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
-    /// `specs/Public/Configuration.md` §"Security-critical keys and the monotonic
+    /// `specs/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+    /// `specs/Configuration.md` §"Security-critical keys and the monotonic
     /// policy floor", and [`crate::extras_resolve`].
     pub extras: Option<ExtrasConfig>,
 
@@ -207,7 +207,7 @@ pub struct Config {
     /// `pre-create` runs on the host before allocation; `post-create` runs
     /// inside the new branch after allocation. These keys run arbitrary code and
     /// are trust-tiered/consent-gated in `rest_branch_cmd`. See
-    /// `specs/Public/Configuration.md` §"[branch] Section".
+    /// `specs/Configuration.md` §"[branch] Section".
     pub branch: Option<BranchConfig>,
 }
 
@@ -645,7 +645,7 @@ pub fn base_config_dir(paths: &config_core::paths::Paths) -> std::path::PathBuf 
 #[cfg(test)]
 mod tests {
     /// These tests aim to verify the correctness of our implementation
-    /// against the specification in `specs/Public/Configuration.md`.
+    /// against the specification in `specs/Configuration.md`.
     use super::*;
     use ah_logging::CliLogLevel;
     use config_core::load_all;

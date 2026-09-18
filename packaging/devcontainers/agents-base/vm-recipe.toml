@@ -17,9 +17,9 @@
 #
 # See:
 #   - Dockerfile.nixos / Dockerfile.ubuntu / Dockerfile.legacy-hybrid.
-#   - specs/Public/Project-VM-Recipes.md §"[base] — parent image"
+#   - specs/Project-VM-Recipes.md §"[base] — parent image"
 #     for the `flavor` field semantics.
-#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+#   - specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered
 #     Images" for the architecture.
 
 [recipe]

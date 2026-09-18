@@ -4,7 +4,7 @@
 //! Adapter-level unit tests for GitLab-Channel M1.
 //!
 //! Three tests, mirroring the verification entries in
-//! `specs/Public/GitLab-Channel.milestones.org`:
+//! `milestones/GitLab-Channel.milestones.org`:
 //!
 //! - `gitlab_oauth_token_refresh` — wiremock stubs `/oauth/token`
 //!   returning a new access/refresh token; the adapter's

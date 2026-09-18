@@ -649,7 +649,7 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // is security-critical and obeys the monotonic policy floor — a lower-trust
     // scope (repo/repo-user) may turn it OFF (narrow) but may not self-grant the
     // dynamic-domain capability above the user/org floor. See
-    // `specs/Public/Sandboxing/Egress-Broker.md`.
+    // `specs/Sandboxing/Egress-Broker.md`.
     "network.allow-dynamic-domains",
     // M13: `agent-session-user` selects the OS identity an agent session is
     // spawned as. It is the most authoritative of the three identity sources,
@@ -657,7 +657,7 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // privilege-escalation vector and must be visible to an operator running
     // `ah config --explain-security`. See
     // `crate::server::session_identity` and
-    // `specs/Public/Configuration.md` §"Agent session identity".
+    // `specs/Configuration.md` §"Agent session identity".
     "agent-session-user",
 ];
 

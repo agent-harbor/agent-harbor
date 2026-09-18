@@ -6,7 +6,7 @@
  *
  * This module provides typed access to WebUI configuration options as specified
  * in the Agent-Harbor-GUI.md spec:
- * https://github.com/blocksense/agent-harbor/blob/main/specs/Public/Agent-Harbor-GUI.md
+ * https://github.com/blocksense/agent-harbor/blob/main/specs/Agent-Harbor-GUI.md
  *
  * The configuration is persisted to disk and survives app restarts.
  */

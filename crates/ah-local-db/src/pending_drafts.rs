@@ -13,7 +13,7 @@
 //! [`crate::delegated_agents`] for the rest of the surface.
 //!
 //! [Delegated-Agent-Layer §"Database schema" delegated_agent_pending_drafts]:
-//! ../../../../specs/Public/Delegated-Agent-Layer.md
+//! ../../../../specs/Delegated-Agent-Layer.md
 
 use ah_domain_types::delegated_agent::{ContentFormat, OutboundKind};
 use chrono::{DateTime, Utc};

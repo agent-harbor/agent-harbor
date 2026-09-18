@@ -1,7 +1,7 @@
 -- E2E-encrypted credential vault: opaque encrypted object store (PostgreSQL).
 --
 -- PostgreSQL equivalent of the SQLite `vault_objects` migration. See
--- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M4) and the
+-- specs/Platform-Login-and-Credential-Sync.md (milestone M4) and the
 -- SQLite up-migration for the full rationale. The platform is a blind relay: it
 -- stores only opaque ciphertext plus non-secret metadata (object id, version,
 -- timestamps); it never holds a key and never decrypts an object.

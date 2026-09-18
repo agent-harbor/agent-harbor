@@ -4,7 +4,7 @@
 //! Daemon-side background vault credential sync (milestone M14).
 //!
 //! The Platform Login & Credential Sync design
-//! (`specs/Public/Platform-Login-and-Credential-Sync.md`, §"Sync Protocol" →
+//! (`specs/Platform-Login-and-Credential-Sync.md`, §"Sync Protocol" →
 //! "Transport") runs credential sync "on a background interval in the daemon",
 //! so an enrolled, logged-in host keeps its synced credentials fresh without an
 //! explicit `ah credentials sync`. This module wires the reusable

@@ -6,9 +6,9 @@ launches resolve on the remote host. The primary command is **`ah ssh
 user@host`**; **`ah task --remote user@host`** is a retained alias that resolves
 to the same config. For Windows targets see `ah winrm` (scaffolded; M6). For the
 full design see
-[`specs/Public/SSH-Remote-Sessions.md`](../../specs/Public/SSH-Remote-Sessions.md);
+[`specs/SSH-Remote-Sessions.md`](../../specs/SSH-Remote-Sessions.md);
 for the flag reference see the `ah ssh` / `ah winrm` entry in
-[`specs/Public/CLI.md`](../../specs/Public/CLI.md).
+[`specs/CLI.md`](../../specs/CLI.md).
 
 > Status: Linux remote targets over `ah ssh` (the M4/M9 vertical slice, in-place
 > default backend). macOS lands in M5 (also `ah ssh`); Windows lands in M6 (via

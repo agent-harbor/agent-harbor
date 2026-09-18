@@ -10,7 +10,7 @@
 //! - ToolResult with metrics is correctly forwarded
 //! - Shell/Process correlation via shell_pid and parent_pid fields
 //!
-//! See `specs/Public/UI-Enhancements.status.org` for milestone details.
+//! See `specs/UI-Enhancements.status.org` for milestone details.
 
 use ah_core::SessionEvent;
 use ah_core::task_manager::{OutputStats, PipelineSegmentStatus};

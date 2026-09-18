@@ -7,7 +7,7 @@
 //! **rolled-up** [`AnalyticsStore`] (see [`crate::rollup`]) into the metric
 //! sections the Analytics screen renders, at any of the three aggregation tiers
 //! (`session` / `project` / `global`) defined by
-//! `specs/Public/Session-Analytics.md` §"Analytics Screen".
+//! `specs/Session-Analytics.md` §"Analytics Screen".
 //!
 //! It is deliberately free of any TUI/WebUI dependency: the TUI view-model
 //! ([`ah-tui`]) consumes [`AnalyticsView`] directly, and the REST server maps it

@@ -6,7 +6,7 @@
 //! Pinned: a single network "project" (GitHub repo, GitLab project, JIRA
 //! project, Linear team, Zulip stream, ...) is bound to exactly one
 //! `(org_id, workspace_id)` pair while active.  See
-//! `specs/Public/External-Conversation-Routing.md` §"chat_project_bindings"
+//! `specs/External-Conversation-Routing.md` §"chat_project_bindings"
 //! for the full design.
 //!
 //! GitHub-Channel M1 uses this as the *primary* binding lookup for

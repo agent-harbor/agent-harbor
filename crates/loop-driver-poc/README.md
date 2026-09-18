@@ -99,7 +99,7 @@ loop-driver-poc \
 
 ## Status File Format
 
-The loop driver reads org-mode status files (`*.status.org`). See [Status-Files.md](../../specs/Public/Status-Files.md) for the full specification.
+The loop driver reads org-mode status files (`*.status.org`). See [Status-Files.md](../../specs/Status-Files.md) for the full specification.
 
 **Minimal example:**
 

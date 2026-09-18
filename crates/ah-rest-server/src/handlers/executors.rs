@@ -20,7 +20,7 @@
 //! `fleet_assignment.rs`. Currently, a `MockHostRegistry` is used for testing.
 //! In production, this will be replaced with the real QUIC executor registry.
 //!
-//! See: specs/Public/Multi-OS-Testing.md
+//! See: specs/Multi-OS-Testing.md
 
 use crate::config::DeploymentMode;
 use crate::error::{ServerError, ServerResult};

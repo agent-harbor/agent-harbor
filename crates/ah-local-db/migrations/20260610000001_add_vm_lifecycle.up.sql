@@ -7,8 +7,8 @@
 -- (or whose finalization rows are missing for any other reason).
 --
 -- Design follows
--- `specs/Public/Cloud-VM-Adapters.md` §"Crash-safe lifecycle" and
--- `specs/Public/Cloud-VM-Adapter-Protocol.md` §3.4 ("list" op) +
+-- `specs/Cloud-VM-Adapters.md` §"Crash-safe lifecycle" and
+-- `specs/Cloud-VM-Adapter-Protocol.md` §3.4 ("list" op) +
 -- §3.3 ("destroy" op). The schema is intentionally adapter-agnostic
 -- so the same row shape is used for cloud adapters (AWS, Hetzner, …)
 -- AND for local VmOrchestrator backends (Tart, Lima, UTM) — wrapping

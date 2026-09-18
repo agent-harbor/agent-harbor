@@ -138,7 +138,7 @@ impl SessionStore for MockControlSessionStore {
     // closed with `501 Not Implemented`. That 501 is a harness capability gap,
     // not a product limitation — the fix belongs here, never in a "no inbox ->
     // record directly" fallback, which would reintroduce the non-atomic
-    // finalization `specs/Public/Session-Lifecycle.md` exists to close.
+    // finalization `specs/Session-Lifecycle.md` exists to close.
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         self.durable.session_delivery_pool()
     }

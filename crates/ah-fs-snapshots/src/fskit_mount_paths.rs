@@ -4,7 +4,7 @@
 //! Pure path-resolution + discovery for the reusable test/dev FSKit mount points.
 //!
 //! The `livefsd` registry is keyed by the `mountedOn` _path_
-//! (see `specs/Public/AgentHarborFS/FsKit-Resource-Management.md` §3.2). A phantom
+//! (see `specs/AgentHarborFS/FsKit-Resource-Management.md` §3.2). A phantom
 //! registration (F1/F3) left at a **fixed** path blocks any future mount there —
 //! `fskitd` fails the remount with `NSCocoaErrorDomain Code=516` ("LiveFS 516").
 //! The reusable test/dev mounts historically lived at fixed paths

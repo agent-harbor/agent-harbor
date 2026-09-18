@@ -246,7 +246,7 @@ impl InMemoryBackend {
     ///
     /// AgentHarborFS's storage layer is deliberately log-structured and GC-free,
     /// modelled on NILFS2 with the segment cleaner, the DAT and the segment
-    /// usage file all removed (see specs/Public/AgentHarborFS/
+    /// usage file all removed (see specs/AgentHarborFS/
     /// AgentHarborFS-Backing-Storage-Lifecycle.md §2). Content surviving an unlink is
     /// the intended behaviour: snapshots and branches retain history, and a
     /// bump allocator is only sound because individual objects are never
@@ -269,7 +269,7 @@ impl InMemoryBackend {
     /// The real gap is that bulk discard is not implemented either:
     /// `FsCore::branch_delete` reclaims nothing (it has its own TODO), and
     /// per-branch backing storage does not exist yet. Tracked as M7 in
-    /// specs/Public/AgentHarborFS/Adapter-Thinning.milestones.org.
+    /// milestones/AgentHarborFS/Adapter-Thinning.milestones.org.
     #[allow(dead_code)]
     fn decrement_refcount(&self, id: ContentId) {
         let mut refcounts = self.refcounts.lock().unwrap();
@@ -1104,7 +1104,7 @@ impl Backstore for HostFsBackstore {
         // a one-shot probe (and on Windows, a cheap
         // GetVolumeInformationW check); subsequent calls hit the
         // process-lifetime cache.  Spec: `MaterializationMode::Eager`
-        // in `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`.
+        // in `specs/AgentHarborFS/AgentHarborFS-Core.md`.
         crate::reflink::supports_reflink_cached(&self.root)
     }
 
@@ -1537,7 +1537,7 @@ mod tests {
     /// reach the filesystem as a path component.
     ///
     /// Satisfies the `snapshot_name_sanitization()` deliverable in
-    /// `specs/Public/AgentHarborFS/macOS-backstore-milestones.md` and is the
+    /// `milestones/AgentHarborFS/macOS-backstore-milestones.md` and is the
     /// regression test for a hard 500 from `POST /snapshots`: the WebUI E2E
     /// suite passes moment IDs that embed an ISO-8601 timestamp
     /// (`moment-file_edit-2026-05-13T10:00:01.000Z-<hash>`), and the old code

@@ -1,0 +1,823 @@
+# WebUI Testing Architecture
+
+## Overview
+
+The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architecture, Effect.ts for side effects, a programmable mock server for E2E tests, and Storybook for component-level visual snapshot testing. This document describes the testing architecture, best practices, and how to write effective tests.
+
+## Architecture Layers
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                    E2E Tests                             │
+│  (Playwright + Programmable Mock Server)                 │
+│  - Browser-specific behavior (scrolling, focus, CSS)     │
+│  - Visual regression (full-page screenshots)             │
+│  - Accessibility (screen reader, keyboard nav)           │
+│  - Integration flows requiring real navigation           │
+└────────────────┬─────────────────────────────────────────┘
+                 │
+┌────────────────▼─────────────────────────────────────────┐
+│          Storybook Visual Snapshot Tests                 │
+│  (Storybook + Chromatic / snapshot runner)               │
+│  - Component rendering from hardcoded ViewModel state    │
+│  - All visual variants of each component                 │
+│  - Responsive layout verification                        │
+│  - Theme / dark mode variants                            │
+│  - No SSE, no API, no navigation — pure props→pixels    │
+└────────────────┬─────────────────────────────────────────┘
+                 │
+┌────────────────▼─────────────────────────────────────────┐
+│              Integration Tests                           │
+│  (jsdom + Mock APIs)                                     │
+│  - Component integration                                 │
+│  - State management flows                                │
+│  - API interactions                                      │
+└────────────────┬─────────────────────────────────────────┘
+                 │
+┌────────────────▼─────────────────────────────────────────┐
+│               Unit Tests                                 │
+│  (Vitest + Pure Functions)                               │
+│  - ViewModels (pure state + transitions)                 │
+│  - Models (pure state transitions)                       │
+│  - Services (Effect.ts)                                  │
+│  - Scenario-driven state transition tests (YAML)         │
+└──────────────────────────────────────────────────────────┘
+```
+
+### Layer Responsibilities
+
+| Layer                   | What it tests                                           | Speed     | Needs browser?    |
+| ----------------------- | ------------------------------------------------------- | --------- | ----------------- |
+| **Unit (ViewModel)**    | State transitions, async ops (fake time), service calls | <1s       | No                |
+| **Storybook Snapshots** | Visual rendering from hardcoded state                   | ~5s/story | Headless Chromium |
+| **Integration**         | Multi-component flows                                   | ~2s       | No (jsdom)        |
+| **E2E (Playwright)**    | Full browser behavior, CSS, navigation                  | ~10s      | Yes               |
+
+## State Management Architecture
+
+The WebUI uses a **server-first** architecture:
+
+- **Server** is the source of truth (SQLite database per State-Persistence.md)
+- **Client** uses REST API for state mutations (per REST-Service/API.md)
+- **SSE** provides real-time updates for session events
+- **LiveStore class** (`state/live-store.ts`) manages client-side state
+
+### LiveStore Class
+
+The `LiveStore` class is a custom state management class (NOT a third-party library). It:
+
+- Stores sessions, drafts, and focus state in JavaScript Maps
+- Uses REST API (`ApiClient`) for server communication
+- Subscribes to SSE for live session activity updates
+- Uses Effect.ts for async operations (testable with fake time)
+- Provides a singleton via `getLiveStore()` for production
+
+### Context Providers
+
+Three SolidJS context providers delegate to LiveStore:
+
+| Context          | Responsibility                         |
+| ---------------- | -------------------------------------- |
+| `SessionContext` | Session list, refresh, stop, cancel    |
+| `DraftContext`   | Draft CRUD, auto-save, task creation   |
+| `FocusContext`   | Keyboard focus state, footer shortcuts |
+
+### Testing LiveStore
+
+LiveStore is fully testable with fake time:
+
+```typescript
+import { createTestRuntime } from '~/test/TestRuntime';
+import { LiveStore } from '~/state/live-store';
+
+const services = await createTestRuntime({
+  mockApiClient: { updateDraft: vi.fn().mockResolvedValue({ id: 'draft-1' }) },
+});
+const store = new LiveStore(services);
+```
+
+## Testing Principles
+
+1. **Test Pyramid**: Many unit tests, Storybook snapshots for visual variants, few E2E tests
+2. **AAA Pattern**: Arrange-Act-Assert in every test
+3. **Test Isolation**: Each test has independent state (no shared mocks)
+4. **Parallel Execution**: Tests run concurrently without interference
+5. **Deterministic**: Tests produce same results every time
+6. **Fast Feedback**: Unit tests <10s, Storybook snapshots <30s, E2E tests <2min
+7. **ViewModel/View Separation**: Business logic lives in pure ViewModels; View components are thin renderers that map ViewModel state to JSX
+
+## ViewModel / View Architecture
+
+### Design Pattern (Mirroring the TUI)
+
+The TUI crate (`ah-tui`) implements a clean ViewModel/View separation:
+
+- **`view_model/`** — Pure types representing what should appear on screen (e.g., `DashboardFocusState`, `AgentActivityRow`, `TaskCardType`). State transitions are defined as methods on these types. They can be instantiated with hardcoded values and tested without any rendering.
+- **`view/`** — Pure rendering functions that map ViewModel types to Ratatui widgets. Given a ViewModel instance, the view function produces deterministic output.
+- **`tests/`** — Golden snapshot tests create a ViewModel with specific state, render it, and compare the output to a stored reference image.
+
+The WebUI follows the same pattern:
+
+```
+┌──────────────────────────────┐     ┌──────────────────────────┐
+│     ViewModel                 │────▶│   View Component (JSX)   │
+│  - Reactive stores (SolidJS)  │     │  - Binds to VM state     │
+│  - State transitions          │     │  - No business logic     │
+│  - Async ops (with services)  │     │  - Delegates to VM       │
+│  - Testable with fake time    │     │                          │
+└──────────────────────────────┘     └──────────────────────────┘
+        │                                  │
+        ▼                                  ▼
+  Unit tests (Vitest)              Storybook stories
+  State transition tests           Visual snapshot tests
+  (with TestClock for async)       (hardcoded VM state)
+```
+
+### WebUI ViewModel Guidelines
+
+**A ViewModel stores state, not presentation**:
+
+ViewModels represent the _logical state_ of the UI, not how that state is visually rendered.
+This separation enables:
+
+- **i18n support**: Display text lives in the View layer where it can be translated
+- **Theme flexibility**: Colors and CSS classes can change without touching business logic
+- **Testability**: ViewModel tests verify state transitions, not visual output strings
+
+| ViewModel stores (state)             | View handles (presentation)                 |
+| ------------------------------------ | ------------------------------------------- |
+| `saveStatus: 'saved' \| 'saving'`    | Text: "Saved", "Saving..." (i18n)           |
+| `usageLevel: 'low' \| 'medium'`      | Colors: `text-green-600`, `text-yellow-600` |
+| `isExpanded: boolean`                | CSS classes, icon rotation                  |
+| `errorCode: string \| null`          | Error message text (i18n), error styling    |
+| `activityType: 'thinking' \| 'tool'` | Icons, row styling                          |
+
+**A ViewModel can**:
+
+- Be a TypeScript class or module with state management logic
+- Create and manage SolidJS reactive stores (`createStore`, `createSignal`) — this is the natural way to manage state that Views subscribe to
+- Have async methods for operations like API calls or delayed transitions
+- Depend on services (e.g., API clients, SSE managers) as long as those services are:
+  - Purely computational, OR
+  - Mockable with simulated delays using fake time (Effect.ts TestClock)
+- Expose state as reactive stores or computed properties that Views bind to
+- Store state as **enums or semantic values** (e.g., `'saved'`, `'error'`, `75` percent)
+
+**A ViewModel must NOT store**:
+
+- CSS class names (e.g., `'text-green-600'`, `'bg-red-50'`)
+- Display text that should be translated (e.g., `'Saved'`, `'Save failed'`)
+- Icon characters or icon component references
+- Theme-specific values
+
+**ViewModel Testing with Fake Time**:
+
+ViewModels with async operations are fully testable using Effect.ts TestClock:
+
+- Async operations execute instantly with simulated time advancement
+- Failures can be injected to test error handling paths
+- All state transitions are verified without actual delays or browser rendering
+- Tests remain fast (<1ms per test) and deterministic
+
+```typescript
+// Example: Testing async state transitions with fake time
+test('save status transitions through saving → saved', async () => {
+  await Effect.runPromise(resetTestTime(0));
+
+  const vm = new DraftCardVM({ saveDelay: 1000 });
+  vm.startSave(); // triggers async save
+
+  expect(vm.saveStatus).toBe('saving');
+
+  await Effect.runPromise(TestClockImpl.advanceTime(1000));
+
+  expect(vm.saveStatus).toBe('saved');
+});
+```
+
+**A View component must**:
+
+- Subscribe to ViewModel's reactive state (stores, signals)
+- Contain no business logic beyond JSX conditional rendering
+- Delegate all user interactions to ViewModel methods
+- **Map enum states to presentation**: colors, CSS classes, i18n text, icons
+- Use presentation helper functions (co-located with View or in `view/presentation/`)
+
+**View-layer presentation helpers**:
+
+Views may use helper functions to map ViewModel state to presentation. These helpers
+belong in the View layer (not ViewModel) and should be co-located with the View component
+or in a shared `view/presentation/` directory:
+
+```typescript
+// view/presentation/save-status-display.ts
+import type { SaveStatusType } from '~/viewmodel/types';
+import { t } from '~/i18n'; // hypothetical i18n function
+
+export interface SaveStatusDisplay {
+  text: string; // Localized text
+  icon: string; // Icon character or component
+  colorClass: string; // Tailwind CSS class
+  bgClass: string; // Tailwind CSS class
+}
+
+export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay => {
+  switch (status) {
+    case 'saved':
+      return {
+        text: t('status.saved'),
+        icon: '✓',
+        colorClass: 'text-green-600',
+        bgClass: 'bg-green-50',
+      };
+    case 'saving':
+      return {
+        text: t('status.saving'),
+        icon: '⟳',
+        colorClass: 'text-orange-600',
+        bgClass: 'bg-orange-50',
+      };
+    case 'unsaved':
+      return {
+        text: t('status.unsaved'),
+        icon: '○',
+        colorClass: 'text-gray-500',
+        bgClass: 'bg-gray-50',
+      };
+    case 'error':
+      return {
+        text: t('status.saveFailed'),
+        icon: '✗',
+        colorClass: 'text-red-600',
+        bgClass: 'bg-red-50',
+      };
+  }
+};
+```
+
+### Existing ViewModels
+
+The `viewmodel/` directory already contains pure ViewModels following this pattern:
+
+| ViewModel                  | File                                       | Purpose                                             |
+| -------------------------- | ------------------------------------------ | --------------------------------------------------- |
+| `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, usage level enum, cost data |
+| `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
+| `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
+| `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
+| `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |
+| `DraftCardVM`              | `viewmodel/draft-card-vm.ts`               | Draft save status enum, validation, prompt state    |
+
+Each has unit tests in `viewmodel/__tests__/` that verify state transitions with no browser or DOM.
+
+### Components Needing ViewModel Extraction
+
+Several components currently mix ViewModel logic with View rendering. These should be
+refactored to extract the state management and business logic into a ViewModel that:
+
+- Manages reactive state via SolidJS stores
+- Can be instantiated with mocked services for testing
+- Allows async operations to be tested with fake time
+
+| Component       | Current Pattern             | Needed ViewModel                                                 |
+| --------------- | --------------------------- | ---------------------------------------------------------------- |
+| `SessionCard`   | Props + 3 context providers | `SessionCardVM` — activity row computation, status display logic |
+| `AgentActivity` | Inline computed values      | `AgentActivityVM` — row formatting, overflow handling            |
+| `TaskFeed`      | Context-heavy orchestration | `TaskFeedVM` — section visibility, card ordering, keyboard focus |
+| `DiffViewer`    | Inline file diff logic      | `DiffViewerVM` — hunk parsing, line classification               |
+
+## Storybook Testing Layer
+
+### Purpose
+
+Storybook provides a middle ground between unit tests and E2E tests: visual verification
+of component rendering from known ViewModel state, without requiring a running backend,
+SSE connections, or browser navigation. This is the WebUI equivalent of the TUI's golden
+snapshot tests.
+
+Each Storybook story:
+
+1. Creates a ViewModel (or props equivalent) with hardcoded state
+2. Renders the View component in isolation
+3. Produces a deterministic visual output that can be snapshot-tested
+
+### Existing Storybook Infrastructure
+
+The project already has Storybook configured:
+
+- **Framework**: `storybook-solidjs-vite` (SolidJS + Vite integration)
+- **Addons**: docs, a11y, storysource, designs
+- **Config**: `app/.storybook/main.ts`, `app/.storybook/preview.ts`
+- **Deployment**: Cloudflare Pages
+
+Two story files exist as reference implementations:
+
+- `components/common/Icon/Icon.stories.tsx` — 6 icon variants
+- `components/task-feed/session/SessionCard.stories.tsx` — 17 session state variants
+
+### Writing Storybook Stories
+
+Stories should be written for the **View** layer, not the Connected wrapper.
+Each story provides hardcoded ViewModel state via props:
+
+```typescript
+// Example: SessionCard with 3 activity rows (active state)
+import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { SessionCardView } from './SessionCardView';
+import type { SessionCardVM } from '~/viewmodel/session-card-vm';
+
+export default {
+  title: 'Components/SessionCard',
+  component: SessionCardView,
+} satisfies Meta<typeof SessionCardView>;
+
+type Story = StoryObj<typeof SessionCardView>;
+
+export const ActiveWithThreeActivityRows: Story = {
+  args: {
+    vm: {
+      status: 'running',
+      prompt: 'Implement OAuth2 authentication',
+      branch: 'feature/auth',
+      activityRows: [
+        { type: 'thinking', text: 'Analyzing auth patterns' },
+        { type: 'tool', text: 'grep: Found 5 endpoints' },
+        { type: 'file_edit', text: 'src/auth/oauth2.ts (+25 -3)' },
+      ],
+      isFocused: false,
+    },
+  },
+};
+```
+
+### Story Coverage Goals
+
+Each component that has visual output should have stories covering:
+
+1. **All states** — Every status/variant the component can display (e.g., running, queued, paused, completed, failed, cancelled, stopping, provisioning for SessionCard)
+2. **Edge cases** — Empty data, overflow text, maximum content, zero-length arrays
+3. **Activity variants** — Different combinations of thinking, tool, file edit rows
+4. **Focus states** — Focused vs unfocused (keyboard navigation highlight)
+5. **Responsive** — Narrow vs wide container widths where layout changes
+
+### Priority Components for Stories
+
+Listed in order of visual complexity and user-facing importance:
+
+| Priority | Component                | Story Count (est.) | Notes                                            |
+| -------- | ------------------------ | ------------------ | ------------------------------------------------ |
+| P0       | `SessionCard`            | 17 (exists)        | Expand with ViewModel-based variants             |
+| P0       | `DraftTaskCard`          | ~10                | All draft states, validation errors, save status |
+| P0       | `AgentActivity`          | ~8                 | Row types, overflow, empty state                 |
+| P1       | `TaskFeed`               | ~6                 | Empty, single session, multiple sections         |
+| P1       | `DiffViewer`             | ~5                 | Single file, multi-file, large diffs             |
+| P1       | `Toast`                  | ~4                 | Error, success, info, queue overflow             |
+| P2       | `Navbar`                 | ~3                 | Default, with breadcrumbs, collapsed             |
+| P2       | `Footer`                 | ~2                 | Default, expanded status                         |
+| P2       | `ChatBox`                | ~5                 | Empty, with messages, streaming                  |
+| P2       | `ContextWindowIndicator` | ~4                 | Green/yellow/red, expanded tooltip               |
+
+### Snapshot Testing with Storybook
+
+Visual snapshots capture the rendered output of each story and detect unintended changes:
+
+```bash
+# Run Storybook visual snapshot tests
+just webui-test-storybook
+```
+
+**How it works**:
+
+1. Storybook renders each story in headless Chromium
+2. A snapshot runner (e.g., `@storybook/test-runner` or Chromatic) captures screenshots
+3. Subsequent runs compare against stored baselines
+4. Differences are flagged as test failures requiring review
+
+**When to update snapshots**:
+
+- After intentional visual changes (new styles, layout adjustments)
+- After theme updates
+- Run `just webui-test-storybook --update` to accept new baselines
+
+### Transitioning Existing Stories
+
+The existing `SessionCard.stories.tsx` wraps stories in context providers (`SessionProvider`,
+`DraftProvider`, `FocusProvider`). This works but couples stories to runtime context
+that may trigger SSE subscriptions or other side effects.
+
+The migration path:
+
+1. Extract the ViewModel logic into a dedicated ViewModel class/module with reactive stores
+2. Create a View component that binds to the ViewModel's reactive state
+3. Write Storybook stories that instantiate the ViewModel with hardcoded state
+4. In tests, the ViewModel can be tested with fake time for async operations
+5. E2E tests exercise the full stack with real services
+
+## Programmable Mock Server
+
+### Overview
+
+The mock server provides a programmable REST API for E2E tests where each test can independently configure mock responses and state using unique tenant/project IDs for isolation.
+
+### Key Features
+
+- **Tenant Isolation**: Each test gets unique tenant_id/project_id
+- **Request/Response Mocking**: Set up expected requests and responses
+- **Stateful Resources**: Initialize sessions, drafts, etc.
+- **Request Verification**: Capture and verify API calls
+- **Parallel Safe**: Multiple tests run simultaneously without conflict
+
+### Mock Control API Endpoints
+
+```
+POST   /__mock__/expect        Set up request/response expectation
+POST   /__mock__/state         Initialize stateful resources
+DELETE /__mock__/reset         Clear all mocks for a tenant
+GET    /__mock__/requests      Retrieve captured requests
+```
+
+See [Mock-Server-Design.md](Mock-Server-Design.md) for full API documentation.
+
+## Writing Tests
+
+### Unit Tests (ViewModels)
+
+**Location**: `app/src/viewmodel/__tests__/`
+
+ViewModel tests verify state transitions without any DOM or browser. Async operations
+are tested using Effect.ts TestClock for deterministic fake time:
+
+```typescript
+import { test, expect } from 'vitest';
+import { ContextWindowIndicatorVM } from '../context-window-indicator-vm';
+
+// ViewModel tests verify STATE (enums), not presentation (colors/text)
+
+test('usage level is "low" when below 60%', () => {
+  const vm = new ContextWindowIndicatorVM({
+    maxTokens: 200000,
+    inputTokens: 50000,
+    outputTokens: 10000,
+    inputCostPerToken: 0.000003,
+    outputCostPerToken: 0.000015,
+  });
+
+  expect(vm.percentage).toBe(30);
+  expect(vm.usageLevel).toBe('low'); // Enum, not 'green'
+});
+
+test('usage level transitions to "medium" at 60%', () => {
+  const vm = new ContextWindowIndicatorVM({
+    maxTokens: 100000,
+    inputTokens: 50000,
+    outputTokens: 10000,
+    inputCostPerToken: 0.000003,
+    outputCostPerToken: 0.000015,
+  });
+
+  expect(vm.percentage).toBe(60);
+  expect(vm.usageLevel).toBe('medium'); // Enum, not 'yellow'
+});
+
+test('toggleExpanded flips state', () => {
+  const vm = new ContextWindowIndicatorVM({
+    /* ... */
+  });
+  expect(vm.isExpanded).toBe(false);
+  vm.toggleExpanded();
+  expect(vm.isExpanded).toBe(true);
+});
+
+// The View maps usageLevel → colors:
+// - 'low' → text-green-600
+// - 'medium' → text-yellow-600
+// - 'high' → text-red-600
+```
+
+**Best Practices**:
+
+- Instantiate ViewModels with hardcoded initial state
+- Mock service dependencies to control responses and simulate failures
+- Use TestClock (Effect.ts) for async operations — advance time deterministically
+- Test every state transition path (each method call that changes state)
+- Test computed properties and derived values
+- Test edge cases: zero values, maximum values, empty arrays
+- Test error paths by injecting failures through mocked services
+- Keep tests fast (<1ms per test) — fake time enables this even for async code
+
+### Unit Tests (Models & Services)
+
+**Location**: `app/src/model/__tests__/`
+
+Model-layer tests verify pure domain logic (data transformations, validation rules)
+without any ViewModel or UI concerns.
+
+### E2E Tests (Playwright)
+
+**Location**: `e2e-tests/tests/`
+
+**Example**: E2E test with mock server
+
+```typescript
+import { test, expect } from '@playwright/test';
+import { MockServerClient } from '../test-helpers/mock-server';
+
+test('displays running sessions in task feed', async ({ page }) => {
+  // ========== ARRANGE ==========
+  const mockServer = new MockServerClient();
+  const context = mockServer.createTestContext('running-sessions');
+
+  await context.setSessionsState([
+    {
+      id: 'session-1',
+      status: 'running',
+      prompt: 'Implement user authentication',
+      vcs: {
+        repo_url: 'https://github.com/test/repo',
+        branch: 'feature/auth',
+      },
+    },
+  ]);
+
+  // ========== ACT ==========
+  await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
+
+  // ========== ASSERT ==========
+  const sessionCard = page.locator('[data-testid="task-card"]').first();
+  await expect(sessionCard).toBeVisible();
+  await expect(sessionCard).toContainText('Implement user authentication');
+
+  // ========== CLEANUP ==========
+  await context.cleanup();
+});
+```
+
+**Best Practices**:
+
+- Use `MockServerClient` for all test data setup
+- Create unique `TestContext` per test
+- Always call `context.cleanup()` in cleanup/finally
+- Use `context.getQueryParams()` to pass tenant/project IDs
+- Test only browser-specific behavior (not business logic)
+
+## Test Organization
+
+```
+webui/
+├── app/src/
+│   ├── components/
+│   │   └── task-feed/
+│   │       ├── session/
+│   │       │   ├── SessionCard.tsx              # View component (binds to VM)
+│   │       │   ├── SessionCard.stories.tsx      # Storybook stories (hardcoded VM state)
+│   │       │   └── SessionCard.test.tsx         # Component unit tests
+│   │       └── draft/
+│   │           ├── DraftTaskCard.tsx             # View component (binds to VM)
+│   │           ├── DraftTaskCard.stories.tsx     # Storybook stories
+│   │           └── DraftTaskCard.test.tsx        # Component unit tests
+│   ├── viewmodel/
+│   │   ├── context-window-indicator-vm.ts       # Pure ViewModel class
+│   │   ├── session-card-vm.ts                   # Pure ViewModel class
+│   │   └── __tests__/
+│   │       ├── context-window-indicator.test.ts  # ViewModel unit tests
+│   │       └── session-card-vm.test.ts           # ViewModel unit tests
+│   ├── model/
+│   │   └── __tests__/
+│   │       └── session.test.ts                   # Model unit tests
+│   └── test/
+│       ├── scenario-runner.ts                    # YAML scenario executor
+│       ├── scenario-types.ts                     # Scenario type definitions
+│       └── __tests__/
+│           └── e2e-scenario-tests.test.ts        # Scenario-driven state tests
+├── .storybook/
+│   ├── main.ts                                   # Storybook config
+│   └── preview.ts                                # Storybook decorators & theme
+└── e2e-tests/
+    ├── tests/
+    │   ├── visual-regression.spec.ts             # Full-page visual regression
+    │   ├── fixed-height-cards.spec.ts            # CSS-specific E2E tests
+    │   ├── layout-navigation.spec.ts             # Browser navigation E2E tests
+    │   └── accessibility.spec.ts                 # Accessibility E2E tests
+    └── test-helpers/
+        └── mock-server.ts                        # Programmable mock server client
+```
+
+## Running Tests
+
+### Unit Tests
+
+```bash
+just webui-test-unit
+```
+
+### E2E Tests
+
+```bash
+just webui-test-e2e
+```
+
+### All Tests
+
+```bash
+just webui-test
+```
+
+## Test Data Management
+
+### Creating Test Data
+
+**Simple Approach** (recommended):
+
+```typescript
+await context.setSessionsState([
+  {
+    id: 'session-1',
+    status: 'running',
+    prompt: 'Test task',
+  },
+]);
+```
+
+### Partial Session Objects
+
+The `setSessionsState()` method accepts partial Session objects and fills in defaults:
+
+- `id`: Auto-generated UUID if not provided
+- `tenant_id`: Automatically set to context tenant
+- `project_id`: Automatically set to context project
+- `status`: Defaults to 'queued'
+- `agent`: Defaults to `{ type: 'opencode-local', version: 'latest', count: 1 }`
+
+## Parallel Test Execution
+
+Tests can run in parallel using Playwright's `test.describe.parallel()`:
+
+```typescript
+test.describe.parallel('Session Management', () => {
+  test('create session', async ({ page }) => {
+    const context = mockServer.createTestContext('create-session');
+    // Each test has isolated state
+  });
+
+  test('delete session', async ({ page }) => {
+    const context = mockServer.createTestContext('delete-session');
+    // Different tenant_id - no interference
+  });
+});
+```
+
+**How Isolation Works**:
+
+1. Each test calls `createTestContext(testName)`
+2. Unique `tenant_id` generated: `test-{testName}-{timestamp}`
+3. All mock data scoped to this tenant
+4. Tests can run simultaneously without conflict
+5. `cleanup()` removes only this tenant's data
+
+## Best Practices
+
+### 1. Test Naming
+
+```typescript
+// Good: Descriptive, specific
+test('displays running session with 3 activity rows', ...);
+
+// Bad: Vague, unclear
+test('test sessions', ...);
+```
+
+### 2. AAA Pattern
+
+```typescript
+test('example', async ({ page }) => {
+  // ========== ARRANGE ==========
+  const context = mockServer.createTestContext('example');
+  await context.setSessionsState([...]);
+
+  // ========== ACT ==========
+  await page.goto('/');
+
+  // ========== ASSERT ==========
+  await expect(page.locator('.result')).toBeVisible();
+
+  // ========== CLEANUP ==========
+  await context.cleanup();
+});
+```
+
+### 3. Data-Testid Selectors
+
+```typescript
+// Good: Stable, semantic
+await page.locator('[data-testid="task-card"]');
+
+// Bad: Brittle
+await page.locator('.flex.rounded-lg.p-4');
+```
+
+### 4. Cleanup
+
+```typescript
+test('example', async ({ page }) => {
+  const context = mockServer.createTestContext('example');
+  try {
+    await context.setSessionsState([...]);
+    // ... test code ...
+  } finally {
+    await context.cleanup(); // Even if test fails
+  }
+});
+```
+
+## Migration from Old Tests
+
+### Before (Global Setup)
+
+```typescript
+// global-setup.ts - pre-populates 5 sessions for ALL tests
+await createSessions([...]);
+
+// test - uses shared sessions
+test('displays sessions', async ({ page }) => {
+  await page.goto('/');
+  // Hope the right session is there...
+});
+```
+
+**Problems**: All tests share same data, can't run in parallel
+
+### After (Isolated Contexts)
+
+```typescript
+test('displays specific session', async ({ page }) => {
+  const context = mockServer.createTestContext('my-test');
+
+  await context.setSessionsState([
+    {
+      id: 'specific-session',
+      status: 'running',
+      prompt: 'Specific test scenario',
+    },
+  ]);
+
+  await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
+
+  await expect(page.locator('[data-testid="task-card"]')).toContainText('Specific test scenario');
+
+  await context.cleanup();
+});
+```
+
+**Benefits**: Each test sets up its own data, tests can run in parallel
+
+## Troubleshooting
+
+### Mock Data Not Appearing
+
+**Solutions**:
+
+1. Verify `context.getQueryParams()` is used in page URL
+2. Check mock server logs for errors
+3. Ensure `await context.setSessionsState()` completes before navigation
+
+### Parallel Test Conflicts
+
+**Solutions**:
+
+1. Ensure each test calls `createTestContext()` with unique name
+2. Always call `context.cleanup()` after each test
+3. Don't share TestContext between tests
+
+## What Goes Where: Decision Guide
+
+When adding or modifying a feature, use this guide to determine which test layer to use:
+
+| Scenario                           | Test Layer               | Example                                                    |
+| ---------------------------------- | ------------------------ | ---------------------------------------------------------- |
+| State transition logic             | **ViewModel unit test**  | `expect(vm.saveStatus).toBe('saved')` — enum, not text     |
+| Async operations with services     | **ViewModel unit test**  | "API call failure sets `errorState` to `'network'`"        |
+| State → color/text mapping         | **Storybook story**      | "SaveStatus with `status='error'` renders red text"        |
+| All visual variants of a component | **Storybook stories**    | "SessionCard in each of 8 status states"                   |
+| CSS layout, pixel heights          | **E2E (Playwright)**     | "Task cards have fixed 180px height"                       |
+| Browser storage, navigation        | **E2E (Playwright)**     | "LocalStorage persists draft between reloads"              |
+| Accessibility (real screen reader) | **E2E (Playwright)**     | "ARIA roles and keyboard focus order"                      |
+| Full-page visual regression        | **E2E (Playwright)**     | "Main page layout matches baseline screenshot"             |
+| SSE-driven state transitions       | **Scenario test (YAML)** | "Session status changes from queued→running via SSE event" |
+
+**What ViewModel tests should NOT verify**:
+
+- Display text (e.g., `"Saved"`, `"Error"`) — this is i18n-dependent, belongs in View
+- CSS classes (e.g., `"text-green-600"`) — this is theme-dependent, belongs in View
+- Icon characters — belongs in View
+
+**Rule of thumb**: If the test doesn't need a browser, it shouldn't use Playwright.
+ViewModel tests verify _state enum values_. View/Storybook tests verify _visual rendering_.
+
+## References
+
+- [Mock Server Design](Mock-Server-Design.md) - Detailed API documentation
+- [E2E Test Migration Report](E2E-Test-Migration-Report.md) - Migration analysis
+- [Playwright Documentation](https://playwright.dev/docs/intro) - E2E testing framework
+- [Vitest Documentation](https://vitest.dev/) - Unit testing framework
+- [Storybook for SolidJS](https://storybook.js.org/docs/get-started/frameworks/solidjs) - Component story framework
+- [Storybook Test Runner](https://storybook.js.org/docs/writing-tests/test-runner) - Visual snapshot testing

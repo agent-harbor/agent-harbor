@@ -18,7 +18,7 @@
 //! request-capture connect-redirect — see
 //! `native_tui_harness::build_agent_command_string`.
 //!
-//! See `specs/Research/AntiGravity-Session-File-Format.md` for the surface
+//! See `docs/research/AntiGravity-Session-File-Format.md` for the surface
 //! these expectations are derived from.
 
 use acp_client_runs_scenario::agent_types::AgentType;

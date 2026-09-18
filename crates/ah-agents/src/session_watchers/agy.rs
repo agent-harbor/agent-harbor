@@ -18,7 +18,7 @@
 //! The authoritative store is `~/.gemini/antigravity-cli/conversations/<id>.db`
 //! (SQLite holding undocumented protobuf blobs); we deliberately parse the
 //! plain-text mirror instead. See
-//! [`specs/Research/AntiGravity-Session-File-Format.md`] for the full derivation.
+//! [`docs/research/AntiGravity-Session-File-Format.md`] for the full derivation.
 //!
 //! # Entry Format
 //!

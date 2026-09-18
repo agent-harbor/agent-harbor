@@ -20,7 +20,7 @@
 #   3. prove Goose continues (records the chosen backend in notes.md).
 #
 # Only the LLM is mocked. See the RA-Goose section of
-# specs/Public/Agent-Question-Automation.milestones.org.
+# milestones/Agent-Question-Automation.milestones.org.
 
 name: Goose Elicitation Round-Trip E2E
 description: Real Goose raises a schema-form elicitation; Agent Harbor answers via the structured accept payload; the same Goose continues (LLM-only mocked)

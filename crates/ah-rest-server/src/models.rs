@@ -235,7 +235,7 @@ impl InternalSession {
     /// `created_at`/`updated_at` used to be duplicated on `InternalSession`
     /// alongside the contract [`Session`]; they now live solely on the contract
     /// type (which serialises them as `createdAt`/`updatedAt` per
-    /// `specs/Public/REST-Service/API.md`) so the wire value and the value the
+    /// `specs/REST-Service/API.md`) so the wire value and the value the
     /// server sorts/ages by can never drift apart.
     pub fn created_at(&self) -> DateTime<Utc> {
         self.session.created_at

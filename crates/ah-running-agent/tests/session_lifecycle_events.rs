@@ -4,12 +4,12 @@
 //! Lowest-layer verification for Session-Lifecycle M3: the canonical
 //! lifecycle transition events the [`Session`] abstraction emits.
 //!
-//! Validates `specs/Public/Session-Lifecycle.md` (Session Lifecycle Events) and
-//! the M3 milestone in `specs/Public/Session-Lifecycle.milestones.org`.
+//! Validates `specs/Session-Lifecycle.md` (Session Lifecycle Events) and
+//! the M3 milestone in `milestones/Session-Lifecycle.milestones.org`.
 //!
 //! @tag session-lifecycle
 //! @tag integration
-//! @spec specs/Public/Session-Lifecycle.md
+//! @spec specs/Session-Lifecycle.md
 
 use std::sync::{Arc, Mutex};
 

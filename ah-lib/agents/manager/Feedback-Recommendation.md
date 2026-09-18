@@ -1,7 +1,7 @@
 # Manager — Feedback Recommendation
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Public/Manager-Agent-Invocations.md` §Feedback recommendation. Static instruction
+> `specs/Manager-Agent-Invocations.md` §Feedback recommendation. Static instruction
 > body first (cache-stable); injected context last.
 
 ---

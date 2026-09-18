@@ -3,7 +3,7 @@
 
 //! Matrix-Channel M2 integration tests.
 //!
-//! Five verification entries from `specs/Public/Matrix-Channel.milestones.org`:
+//! Five verification entries from `milestones/Matrix-Channel.milestones.org`:
 //!
 //! 1. `matrix_install_validates_login` — POST
 //!    `/api/v1/chat/matrix/install` calls `/login` against a real

@@ -4,7 +4,7 @@
 //! BI5 verification — second-stage pickup round-trip + TLS-pin
 //! mismatch rejection.
 //!
-//! See `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org` §BI5 and
+//! See `milestones/Cloud-VM-Bootstrap-Wire.plan.org` §BI5 and
 //! `Cloud-VM-Bootstrap-Wire.md §5`.
 //!
 //! Tests:

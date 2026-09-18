@@ -6,7 +6,7 @@
 //! Aggregates per-session token-rate samples + activity timestamps and
 //! exposes a [`TrayActivity`] snapshot driving the SSE stream at
 //! `GET /api/v1/metrics/tokens`. The shape mirrors the GUI contract in
-//! `specs/Public/Agent-Harbor-GUI.md` §_Data source_ exactly: camelCase
+//! `specs/Agent-Harbor-GUI.md` §_Data source_ exactly: camelCase
 //! field names, `idleSinceMs` is `null` while sessions are active, and
 //! `rateHistory` carries up to 16 per-2-second buckets of recent
 //! tokens/sec.

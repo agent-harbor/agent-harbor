@@ -6,7 +6,7 @@
 //! This subcommand is **not user-facing**. It is the `ExecStart` of the
 //! `ah-bootstrap.service` systemd unit (and of the equivalent macOS
 //! `LaunchDaemon`). It implements the first-boot lifecycle from
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §§4,9`:
+//! `specs/Cloud-VM-Bootstrap-Wire.md §§4,9`:
 //!
 //! 1. Locate the bootstrap payload by scanning the canonical in-guest
 //!    read paths in order (cloud-init NoCloud user-data, QEMU `fw_cfg`

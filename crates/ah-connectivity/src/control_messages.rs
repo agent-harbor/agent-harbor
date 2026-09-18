@@ -144,7 +144,7 @@ pub struct Hello {
     /// support) that omit this field receive an empty `Vec` via
     /// `#[serde(default)]`.
     ///
-    /// [Executor Enrollment §6.8 Hello extension]: ../../../../specs/Public/Executor-Enrollment.md
+    /// [Executor Enrollment §6.8 Hello extension]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub features: Vec<FeatureDescriptor>,
 
@@ -330,7 +330,7 @@ pub struct Heartbeat {
     /// form (a pre-M8.e executor's heartbeats), and `0` on either side
     /// is treated as "no drift information; skip the comparison".
     ///
-    /// [Executor Enrollment §6.8 "Heartbeat extension"]: ../../../../specs/Public/Executor-Enrollment.md
+    /// [Executor Enrollment §6.8 "Heartbeat extension"]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub feature_set_hash: FeatureSetHash,
 
@@ -345,7 +345,7 @@ pub struct Heartbeat {
     /// Backward compatible: defaults to `None` when missing from the
     /// wire form.
     ///
-    /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Public/Executor-Enrollment.md
+    /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub feature_health_diff: Option<FeatureHealthDiff>,
 }
@@ -418,7 +418,7 @@ impl Heartbeat {
 /// carries its current full `Vec<FeatureDescriptor>` and the
 /// authoritative hash. See [Executor Enrollment §6.8].
 ///
-/// [Executor Enrollment §6.8]: ../../../../specs/Public/Executor-Enrollment.md
+/// [Executor Enrollment §6.8]: ../../../../specs/Executor-Enrollment.md
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeaturesReannounceRequest {
     /// The executor whose inventory the server wants refreshed. Always

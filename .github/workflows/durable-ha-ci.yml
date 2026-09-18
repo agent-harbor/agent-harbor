@@ -6,7 +6,7 @@
 # Before this workflow, NO CI job provisioned PostgreSQL or ran the nixosTest VM
 # checks, so the large `*_pg` durable-HA test corpus and the OSS hosted-cell VM
 # checks silently SKIPPED in CI — `:status: passing` in
-# specs/Public/Durable-Execution-State-and-HA.milestones.org overstated coverage
+# milestones/Durable-Execution-State-and-HA.milestones.org overstated coverage
 # and violated the CI-status-gate principle.
 #
 # Edition split (see workspace policy): OSS-edition features are tested in this

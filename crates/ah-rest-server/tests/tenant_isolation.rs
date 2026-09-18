@@ -4,8 +4,8 @@
 //! M4: REST API Tenant Enforcement Integration Tests
 //!
 //! These tests verify the multi-tenant access control behavior as specified in:
-//! - specs/Public/Multi-Tenant-Access-Point.status.org (M4 section)
-//! - specs/Public/Proposed-Database-Schema.md (deployment modes)
+//! - specs/Multi-Tenant-Access-Point.status.org (M4 section)
+//! - specs/Proposed-Database-Schema.md (deployment modes)
 //!
 //! Test coverage:
 //! - test_single_user_mode_uses_default_tenant: Verify default tenant in single-user mode
@@ -5121,7 +5121,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
 // =============================================================================
 //
 // These tests verify executor-tenant binding as specified in:
-// - specs/Public/Multi-Tenant-Access-Point.status.org (M5 section)
+// - specs/Multi-Tenant-Access-Point.status.org (M5 section)
 
 use ah_rest_server::middleware::tenant_validation::{
     TenantValidationError, validate_fleet_homogeneity, validate_task_executor_tenant,
@@ -5589,7 +5589,7 @@ fn test_fleet_followers_default_tenant_id() {
 // =============================================================================
 //
 // These tests verify security hardening as specified in:
-// - specs/Public/Multi-Tenant-Access-Point.status.org (M7 section)
+// - specs/Multi-Tenant-Access-Point.status.org (M7 section)
 //
 // Test coverage:
 // - test_sql_injection_resistance: SQL injection attempts are properly escaped/rejected

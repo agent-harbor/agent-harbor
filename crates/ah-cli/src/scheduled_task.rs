@@ -6,7 +6,7 @@
 //! Thin REST wrappers around the `/api/v1/scheduled-tasks` surface
 //! shipped in S.2 / S.5 / S.6.  Each subcommand maps 1:1 to a REST
 //! endpoint; the command line surface is documented in
-//! `specs/Public/CLI.md` §"Scheduled Tasks".
+//! `specs/CLI.md` §"Scheduled Tasks".
 
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};

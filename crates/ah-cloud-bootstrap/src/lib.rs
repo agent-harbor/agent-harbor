@@ -4,9 +4,9 @@
 //! Per-platform first-boot bootstrap-payload renderer.
 //!
 //! This crate is the daemon-side implementation of BI1 from
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org`. It turns a canonical
+//! `milestones/Cloud-VM-Bootstrap-Wire.plan.org`. It turns a canonical
 //! [`BootstrapPayload`] (the JSON wire shape from
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §2`) into the platform's
+//! `specs/Cloud-VM-Bootstrap-Wire.md §2`) into the platform's
 //! native first-boot configuration channel — `UserData`, a NoCloud
 //! seed.iso, a virtio-fs share, a `fw_cfg` blob, or a Kubernetes Secret
 //! holding NoCloud user-data.
@@ -449,7 +449,7 @@ pub struct RenderContext {
 
 /// Bootstrap-related capability bits surfaced by every adapter (and, in
 /// the absence of a real adapter binary, by the renderer itself). See
-/// `specs/Public/Cloud-VM-Adapter-Protocol.md §4.1`.
+/// `specs/Cloud-VM-Adapter-Protocol.md §4.1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapCaps {
     /// Which native first-boot channel this platform exposes.

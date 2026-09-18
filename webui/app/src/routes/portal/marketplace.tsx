@@ -4,7 +4,7 @@
  *
  * Marketplace feature-slot (thin route shell, PM2 / EX17 re-gate).
  *
- * RE-GATED per `specs/Public/Extras-Marketplace-WebUI.md`: the OSS Marketplace
+ * RE-GATED per `specs/Extras-Marketplace-WebUI.md`: the OSS Marketplace
  * FRAMEWORK (browse / install / enable-disable of free & OSS Extras, options +
  * default editors, disabled card, self-hosted-admin catalog management) renders
  * UNCONDITIONALLY — it is OSS-available and no longer wrapped in `PlatformOnly`.

@@ -6,7 +6,7 @@ use serde_yaml::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Root Scenario-Format structure (see specs/Public/Scenario-Format.md).
+/// Root Scenario-Format structure (see specs/Scenario-Format.md).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scenario {
@@ -1231,7 +1231,7 @@ pub enum TimelineEvent {
     },
     /// Agent asks the user one or more questions (agent-agnostic surface over
     /// each agent's concrete question mechanism). See
-    /// specs/Public/Agent-Question-Automation.md.
+    /// specs/Agent-Question-Automation.md.
     AgentQuestion {
         #[serde(rename = "agentQuestion")]
         agent_question: AgentQuestionData,
@@ -3210,7 +3210,7 @@ pub struct PermissionOption {
 ///
 /// Grounded in the real per-agent question tools tracked by Agent-Request-Fixtures
 /// M2 (`crates/llm-api-proxy/src/scenario/question_tools.rs`) — see
-/// specs/Public/Agent-Question-Automation.md §Question Taxonomy:
+/// specs/Agent-Question-Automation.md §Question Taxonomy:
 ///
 /// - `free_form` — a bare text prompt (Gemini `text`, Aider `prompt_ask`, and the
 ///   auto-"Other" fallback of Claude/Codex).
@@ -3238,7 +3238,7 @@ impl QuestionKind {
 /// Who is expected to answer the question the agent asks.
 ///
 /// `human` is the Input-Required flow; `manager` is the Manager Agent replying
-/// on the user's behalf (see specs/Public/Manager-Agent.md). Both flow through
+/// on the user's behalf (see specs/Manager-Agent.md). Both flow through
 /// the same delivery path (`Session::deliver`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3470,7 +3470,7 @@ impl QuestionSpec {
 /// The `agentQuestion` timeline event: the agent asks the user one or more
 /// questions and the harness automates the expected answer(s).
 ///
-/// See specs/Public/Agent-Question-Automation.md for the full design and the
+/// See specs/Agent-Question-Automation.md for the full design and the
 /// per-agent question-tool taxonomy this event abstracts over.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -25,7 +25,7 @@
 //! such a write surfaces as `files were modified by this hook` on a checkout the
 //! developer never touched. Verification has no such failure mode.
 //!
-//! `specs/Public/Configuration.status.md` already claims "Build fails when
+//! `milestones/Configuration.status.md` already claims "Build fails when
 //! schema differs from expected"; before this module, it did not.
 //!
 //! ## Shared with `build.rs`

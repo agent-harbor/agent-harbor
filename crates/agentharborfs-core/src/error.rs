@@ -53,7 +53,7 @@ pub enum FsError {
     /// `FORWARDING_UNAVAILABLE` — interpose-mode FD forwarding is
     /// declined **for this one file**.
     ///
-    /// Specified by `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+    /// Specified by `specs/AgentHarborFS/AgentHarborFS-Core.md`
     /// § "Interpose / FD forwarding control-plane" as the last rung of
     /// the copy-up ladder: clone → bounded copy → decline. It is reached
     /// only when the file exceeds `interpose.max_copy_bytes` **and** the

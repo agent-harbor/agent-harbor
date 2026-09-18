@@ -7,7 +7,7 @@
 //! per-message Allow/Deny decision logic.  Consulted by the group-room
 //! dispatcher (`channel_inbound.rs::handle_group_inbound`) after the
 //! attention classifier returns `Invoke` but before the agent handler
-//! fires.  See `specs/Public/External-Conversation-Routing.md` §"RBAC
+//! fires.  See `specs/External-Conversation-Routing.md` §"RBAC
 //! role-mapping framework" for the canonical schema and semantics.
 //!
 //! ## Default policy

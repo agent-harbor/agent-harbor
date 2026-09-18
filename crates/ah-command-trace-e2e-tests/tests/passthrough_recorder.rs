@@ -586,7 +586,7 @@ async fn passthrough_sigkill_piped_preserves_backlog() -> Result<()> {
 ///     (`crates/ah-recorder/src/passthrough_recorder.rs::spawn_piped_backend`),
 ///     because portable-pty's ConPTY backend does not execute headless
 ///     children on Windows 11 26200 (commit `37fee4f6a` diagnostic; spec
-///     `specs/Public/Command-Execution-Tracing.md` § "Platform Backends").
+///     `specs/Command-Execution-Tracing.md` § "Platform Backends").
 ///     `PRINT_SIZE` is replaced with an extra `OUT` line on Windows
 ///     because the helper's `PRINT_SIZE` reads the controlling tty's
 ///     winsize via `ioctl(TIOCGWINSZ)` which is Unix-only.

@@ -434,7 +434,7 @@ pub async fn ensure_task_branch(
 
 ## Related Links
 
-- [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)
-- [Git-Based-Snapshots.md](../../specs/Public/FS-Snapshots/Git-Based-Snapshots.md)
+- [FS-Snapshots-Overview.md](../../specs/FS-Snapshots/FS-Snapshots-Overview.md)
+- [Git-Based-Snapshots.md](../../specs/FS-Snapshots/Git-Based-Snapshots.md)
 - [PR Creation Module](../../crates/ah-tui/src/view_model/pr_creation.rs)
-- [CLI Specification](../../specs/Public/CLI.md)
+- [CLI Specification](../../specs/CLI.md)

@@ -3,7 +3,7 @@
 
 //! Delegated Agent Layer configuration model (Phase F.1 + F.2).
 //!
-//! See [`specs/Public/Delegated-Agent-Layer.md`] §"Configuration model"
+//! See [`specs/Delegated-Agent-Layer.md`] §"Configuration model"
 //! and §"Workspace template model" for the canonical definition.
 //!
 //! This module is pure data: no protocol, no DB, no business logic.

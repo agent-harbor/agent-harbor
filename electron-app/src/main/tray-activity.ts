@@ -16,8 +16,8 @@
  * reserved for the "stalled" state (active agents producing no tokens) where
  * attention is genuinely warranted.
  *
- * Data source: see specs/Public/Agent-Harbor-GUI.md ("Animated Tray Icon")
- * and specs/Public/REST-Service/API.md. The visual layer here is decoupled
+ * Data source: see specs/Agent-Harbor-GUI.md ("Animated Tray Icon")
+ * and specs/REST-Service/API.md. The visual layer here is decoupled
  * from any specific transport; consumers feed it `TrayActivity` snapshots
  * derived from REST polling and/or SSE events.
  */

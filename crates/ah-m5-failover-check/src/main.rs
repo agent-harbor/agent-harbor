@@ -35,7 +35,7 @@ use ah_local_db::{
 
 /// Write a line to stdout via a locked handle (the sanctioned pattern; the
 /// workspace bans the `print!`/`println!` macros — see
-/// `specs/Public/Logging-Guidelines.md`).
+/// `specs/Logging-Guidelines.md`).
 fn say(msg: &str) {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();

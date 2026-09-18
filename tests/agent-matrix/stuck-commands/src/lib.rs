@@ -39,7 +39,7 @@
 //!
 //! - `tests/scenarios/stuck-commands/` - M33 scenario files
 //! - `tests/e2e-tests/acp-client-runs-scenario/` - E2E test infrastructure
-//! - `specs/Public/Agent-Anti-Halting.md` - Anti-halting specification
+//! - `specs/Agent-Anti-Halting.md` - Anti-halting specification
 //! - `crates/ah-command-trace-server/src/anti_halting/` - Feedback generation
 
 pub mod config;

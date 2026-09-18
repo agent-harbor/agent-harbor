@@ -5,8 +5,8 @@
 //!
 //! Implements the server-side endpoints that the in-VM enrollment-daemon
 //! POSTs to during Phase-2 redemption, per
-//! `specs/Public/Executor-Enrollment.md §3.7` and
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §§2,5`:
+//! `specs/Executor-Enrollment.md §3.7` and
+//! `specs/Cloud-VM-Bootstrap-Wire.md §§2,5`:
 //!
 //! - `POST /api/v1/executors/enroll` — accepts a `jwt_token` bootstrap
 //!   proof, an `iid_aws` instance-identity-document proof, or an mTLS

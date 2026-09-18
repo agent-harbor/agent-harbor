@@ -2,4 +2,4 @@
 {"type":"user","content":[{"type":"text","text":"Document the Grok session file format for M4."}]}
 {"type":"reasoning","id":"rs_dbecf732-c54d-9a8d-87e1-78df2c766c89","summary":[{"type":"summary_text","text":"The user wants M4 session file format documentation."}],"encrypted_content":"K41WEz4Y","status":"completed"}
 {"type":"assistant","content":"I'll start by exploring the workspace.\n","tool_calls":[{"id":"call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9","name":"Glob","arguments":"{\"glob_pattern\":\"**/*Grok*\"}"}],"model_id":"grok-composer-2.5-fast","model_fingerprint":"fp_c72a2afe18"}
-{"type":"tool_result","tool_call_id":"call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9","content":"Result of search in '' (total 5 files):\n- ./specs/Public/3rd-Party-Agents/Grok-Build.md\n"}
+{"type":"tool_result","tool_call_id":"call-ff49ed4c-61e2-4612-8ddf-46cb8b331e4a-composer_call_MimB9","content":"Result of search in '' (total 5 files):\n- ./specs/3rd-Party-Agents/Grok-Build.md\n"}

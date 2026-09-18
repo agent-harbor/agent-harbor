@@ -7,7 +7,7 @@
 // for capturing terminal sessions with byte-perfect fidelity using PTY capture,
 // vt100 parsing, and Brotli-compressed .ahr file format.
 //
-// See: specs/Public/ah-agent-record.md for complete specification
+// See: specs/ah-agent-record.md for complete specification
 
 pub mod command_exec;
 pub mod event_fusion;

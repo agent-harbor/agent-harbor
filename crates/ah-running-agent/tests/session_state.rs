@@ -4,12 +4,12 @@
 //! Lowest-layer verification for Session-Lifecycle M0: the [`Session`]
 //! abstraction's authoritative `Live` / `Dormant` / `Resuming` state.
 //!
-//! Validates `specs/Public/Session-Lifecycle.md` (Session State) and the M0
-//! milestone in `specs/Public/Session-Lifecycle.milestones.org`.
+//! Validates `specs/Session-Lifecycle.md` (Session State) and the M0
+//! milestone in `milestones/Session-Lifecycle.milestones.org`.
 //!
 //! @tag session-lifecycle
 //! @tag integration
-//! @spec specs/Public/Session-Lifecycle.md
+//! @spec specs/Session-Lifecycle.md
 
 use std::sync::Arc;
 

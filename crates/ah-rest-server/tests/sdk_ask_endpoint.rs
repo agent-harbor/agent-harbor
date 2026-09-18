@@ -335,7 +335,7 @@ fn verify_complete_rest_scenario_linkage() -> anyhow::Result<()> {
 /// @tag complete-rest
 /// @tag rest
 /// @tag security
-/// @spec specs/Public/Task-Orchestration-SDK.md
+/// @spec specs/Task-Orchestration-SDK.md
 #[tokio::test]
 async fn e2e_complete_rest_workflow_sdk_credential_lifecycle() {
     let mut log = FailureLog::new("ah-rest-server", "sdk-workflow-credential-lifecycle");
@@ -1009,7 +1009,7 @@ async fn closing_a_workflow_task_revokes_the_credential_it_was_opened_with() -> 
     // The counterpart of minting. A task-scoped SDK token's JWT expiry is thirty
     // days out, so `ensure_task_not_terminal` — the task reaching a terminal
     // status — is its ONLY early revocation, and
-    // `specs/Public/Task-Orchestration-SDK.md` promises the credential "expires
+    // `specs/Task-Orchestration-SDK.md` promises the credential "expires
     // when the task reaches a terminal status".
     //
     // Nothing else on the task surface can keep that promise for a workflow run.

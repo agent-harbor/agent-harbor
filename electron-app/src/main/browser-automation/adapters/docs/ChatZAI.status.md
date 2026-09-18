@@ -649,4 +649,4 @@ ignoreDefaultArgs: ['--enable-automation'],
 ## References
 
 - [chat.z.ai Official Site](https://chat.z.ai)
-- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md)
+- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md)

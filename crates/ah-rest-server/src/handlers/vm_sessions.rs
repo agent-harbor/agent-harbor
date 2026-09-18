@@ -3,7 +3,7 @@
 
 //! LR3 `POST /api/v1/vm-sessions/launch` — co-located VM-session launch.
 //!
-//! See `specs/Public/Legacy-Retirement-Integration.plan.org §LR3`.
+//! See `milestones/Legacy-Retirement-Integration.plan.org §LR3`.
 //!
 //! The handler runs INSIDE the daemon process (the only process that
 //! holds the live [`crate::enrollment::EnrollmentService`] +

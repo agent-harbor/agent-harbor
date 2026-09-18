@@ -45,8 +45,8 @@ CONFIGURATION:
     ~/.config/agent-harbor/config.toml (user scope):
 
     [bundles.commercial-model]
-    include    = ["specs/Public/Billing*.md", "crates/ah-billing/**"]
-    primer     = ["specs/Public/Glossary.md"]
+    include    = ["specs/Billing*.md", "crates/ah-billing/**"]
+    primer     = ["specs/Glossary.md"]
     header     = "Commercial model — specs + implementation"
     format     = "markdown"
     max-tokens = 120000
@@ -575,7 +575,7 @@ max-tokens = 50000
             ..Default::default()
         };
         let user_bundle = BundleConfig {
-            include: vec!["specs/Public/Billing*.md".to_string()],
+            include: vec!["specs/Billing*.md".to_string()],
             header: Some("Billing — user scope".to_string()),
             ..Default::default()
         };

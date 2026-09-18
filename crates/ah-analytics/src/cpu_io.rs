@@ -3,7 +3,7 @@
 
 //! CPU-time vs. I/O ratio derivation from the anti-halting resource sampler.
 //!
-//! Implements `specs/Public/Session-Analytics.md` §"CPU-time vs. I/O-wait ratio
+//! Implements `specs/Session-Analytics.md` §"CPU-time vs. I/O-wait ratio
 //! per process". The metric reuses the existing `ah_hang_diag::ProgressSample`
 //! stream (no new probing): CPU time comes from `cpu_time_us` and I/O comes
 //! from either `io_wait_us` (`delayacct_blkio_ticks`, when the kernel exposes

@@ -694,7 +694,7 @@ function normalizeRepositoriesListResponse(value: unknown): RepositoriesListResp
 /**
  * Normalizes one branch entry, accepting both the implemented camelCase
  * spelling (`isDefault`/`lastCommit`) and the snake_case spelling used in the
- * `specs/Public/REST-Service/API.md` example (`is_default`/`last_commit`).
+ * `specs/REST-Service/API.md` example (`is_default`/`last_commit`).
  */
 function normalizeBranchInfo(value: unknown): BranchInfo | null {
   if (typeof value === 'string') {
@@ -1670,7 +1670,7 @@ export class ApiClient {
    *
    * Hits `GET /api/v1/repos`, which is the route the server actually mounts
    * (`crates/ah-rest-server/src/server.rs`, `handlers::projects::list_repositories`)
-   * and the one `specs/Public/REST-Service/API.md` documents:
+   * and the one `specs/REST-Service/API.md` documents:
    *
    * > `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories
    * > the service has indexed (from historical tasks or explicit imports).
@@ -1707,11 +1707,11 @@ export class ApiClient {
    * Lists the branches of an indexed repository.
    *
    * `GET /api/v1/repositories/{id}/branches`
-   * (`specs/Public/REST-Service/API.md` §"Repository Branches"). The server
+   * (`specs/REST-Service/API.md` §"Repository Branches"). The server
    * resolves them from the actual VCS repository
    * (`RepositoryService::get_repository_branches` → `VcsRepo::list_branches_with_info`),
    * which is what makes the WebUI's "Live autocomplete from git repository"
-   * (`specs/Public/WebUI-PRD.md` §"Branch Selector Details") live rather than
+   * (`specs/WebUI-PRD.md` §"Branch Selector Details") live rather than
    * synthetic.
    *
    * @param repositoryId - The repository `id` from {@link listRepositories}
@@ -2870,7 +2870,7 @@ export class ApiClient {
    * `request_permission` RPC (via the ACP client's `answer_question` sink),
    * resumes the session if it went dormant, and lets the real agent continue.
    * This is the human half of the fallback described in
-   * `specs/Public/Agent-Question-Automation.md` §"Human Fallback"; the inline
+   * `specs/Agent-Question-Automation.md` §"Human Fallback"; the inline
    * AGENT QUESTION card and the Input-Required inbox both call this method.
    *
    * @param sessionId - Session ID the question is parked on
@@ -5220,7 +5220,7 @@ export class ApiClient {
    * top-level resource that turns a missing/expired provider session into a
    * user-visible Inbox task; the WebUI blocked-bucket "LOGIN REQUIRED" card
    * surfaces `pending` requests. See
-   * `specs/Public/Interactive-Login-Requests.md`.
+   * `specs/Interactive-Login-Requests.md`.
    *
    * @param status - Optional status filter (e.g. `pending`)
    * @returns The matching login requests
@@ -5275,7 +5275,7 @@ export class ApiClient {
    * Backed by `POST /api/v1/sessions/{id}/suggestions`. A `suggest`-mode
    * participant proposes a message; it is NOT delivered to the agent but held
    * as a pending {@link Suggestion} for an approver (unless the approval policy
-   * auto-approves it). See `specs/Public/Session-Sharing.md` §"Moderated
+   * auto-approves it). See `specs/Session-Sharing.md` §"Moderated
    * Driving (Suggest-and-Approve)".
    *
    * @param sessionId - The session the proposal targets

@@ -12,7 +12,7 @@
 //! (ZFS / Btrfs / AgentHarborFS / Git) for the underlying snapshot work, and an
 //! `ah-vm::VmOrchestrator` for the VM lifecycle (start/stop/exec/snapshot).
 //!
-//! # Lifecycle (per `specs/Public/Session-Starting-Points.md`)
+//! # Lifecycle (per `specs/Session-Starting-Points.md`)
 //!
 //! - **Bootstrap.** Create an `FsSnapshot` at commit *X* inside the VM,
 //!   run the project's build inside the VM, and snapshot the result as

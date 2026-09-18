@@ -256,7 +256,7 @@
       # a fully portable directory that can be embedded in the .app bundle at
       # Contents/Resources/sandbox-tools/.
       #
-      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      # See: specs/Packaging.md §Binary Portability Requirements
       sandbox-tools-portable =
         pkgs.runCommand "sandbox-tools-portable"
           {
@@ -376,7 +376,7 @@
       # walks the closure to a fixpoint — abseil dylibs reference each other several
       # levels deep, so a fixed depth would miss transitive nodes.
       #
-      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      # See: specs/Packaging.md §Binary Portability Requirements
       onnxruntime-portable =
         pkgs.runCommand "onnxruntime-portable"
           {

@@ -9,7 +9,7 @@
 # This is the canonical "happy path" scenario for M13.4 E2E testing.
 #
 # References:
-# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.4)
+# - Multi-OS Testing spec: milestones/Multi-OS-Testing.status.md (M13.4)
 
 name: happy_path_three_hosts
 description: 'Happy path: 3 executors (Linux leader, macOS follower, Windows follower) all succeed'

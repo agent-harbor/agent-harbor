@@ -3,7 +3,7 @@
 
 //! Bootstrap-pickup token minting + payload staging (M13).
 //!
-//! See `specs/Public/Cloud-VM-Bootstrap-Wire.md §5` — when the
+//! See `specs/Cloud-VM-Bootstrap-Wire.md §5` — when the
 //! rendered bootstrap payload exceeds the platform's user-data ceiling,
 //! the adapter stages the full payload here and embeds only a
 //! pickup-descriptor in the first-stage user-data.

@@ -7,7 +7,7 @@
  * Milestone files are used to track progress on multi-milestone projects.
  * They follow the org-mode format with specific sections and properties.
  *
- * @see specs/Public/Milestones-Files.md
+ * @see specs/Milestones-Files.md
  */
 
 // =============================================================================

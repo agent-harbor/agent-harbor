@@ -12,7 +12,7 @@
 //! chips were removed from the bar in the footer redesign; the shortcuts now live
 //! in the `?` help modal.
 //!
-//! See M10 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M10 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Context Percentage Color Thresholds
 //!

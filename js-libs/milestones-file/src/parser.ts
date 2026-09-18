@@ -5,7 +5,7 @@
  * Parser for org-mode milestone files.
  *
  * Parses .milestones.org files into structured data following the specification
- * in specs/Public/Milestones-Files.md.
+ * in specs/Milestones-Files.md.
  *
  * Org content is turned into an AST by `./org-parse.js` — the `orga` grammar
  * driven by a stack-safe, chunk-at-a-time driver, because `orga`'s own driver
@@ -17,9 +17,9 @@
  * contract; the other half is `is_milestone_id` in
  * `crates/ah-cli/src/milestone.rs`, and
  * `crates/ah-cli/tests/milestone_parser_conformance.rs` holds them together
- * over every plan in `specs/Public/`.
+ * over every plan in `specs/`.
  *
- * @see specs/Public/Milestones-Files.md
+ * @see specs/Milestones-Files.md
  * @see https://github.com/orgapp/orgajs - orga parser documentation
  */
 
@@ -836,7 +836,7 @@ function parseMilestonesForDocument(
   }
 
   // A `* Milestones` section that is PRESENT but carries no milestones is a
-  // plan with nothing to do, not a malformed file — `specs/Public/`
+  // plan with nothing to do, not a malformed file — `specs/`
   // Platform-Commercial.milestones.org is exactly that, a redirect stub whose
   // section holds prose pointing at the submodule that now owns the content.
   // The Rust parser reads it as an empty list; refusing it here was the two

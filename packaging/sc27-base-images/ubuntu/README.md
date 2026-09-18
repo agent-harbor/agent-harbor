@@ -12,7 +12,7 @@ static-musl-linked `ah` binary with no `/nix/store` references.
 
 Family A (the flake-built NixOS variant) lives under
 `packaging/sc27-base-images/nixos/`. See
-[`specs/Public/Cloud-VM-Base-Images.md` §3](../../../specs/Public/Cloud-VM-Base-Images.md#3-base-image-contents)
+[`specs/Cloud-VM-Base-Images.md` §3](../../../specs/Cloud-VM-Base-Images.md#3-base-image-contents)
 for the cross-family contents matrix.
 
 ## Build

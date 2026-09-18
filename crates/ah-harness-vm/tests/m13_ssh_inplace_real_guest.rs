@@ -28,7 +28,7 @@
 //! skips gracefully with a clear message if that env is not set.
 //!
 //! @tag ah-harness-vm ssh-remote-sessions m13 test-b vm
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![allow(clippy::disallowed_methods)] // eprintln! for test progress visibility
 

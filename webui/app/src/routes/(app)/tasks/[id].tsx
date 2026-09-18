@@ -433,7 +433,7 @@ const clientOnlyResourceOptions = {};
  * only resume after the response lands) and neither `task-details-loading`
  * nor "Task not found" ever entered the DOM.
  *
- * Spec: `specs/Public/WebUI-PRD.md` expects a loading state while the task
+ * Spec: `specs/WebUI-PRD.md` expects a loading state while the task
  * resolves, not a blank page.
  */
 export default function TaskDetailsPage() {

@@ -9,7 +9,7 @@
 //! answered in place the card renders the resolved answer.
 //!
 //! See `docs/contributors/Designing-Automated-Tests.md` (golden snapshot
-//! pattern) and `specs/Public/Agent-Activity-TUI-PRD.md` §"Inline
+//! pattern) and `specs/Agent-Activity-TUI-PRD.md` §"Inline
 //! Blocking-Question Card".
 
 use ah_rest_api_contract::types::{SessionAgentQuestionKind, SessionAgentQuestionOption};

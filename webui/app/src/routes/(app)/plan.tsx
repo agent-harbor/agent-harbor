@@ -5,7 +5,7 @@
  * Plan Page (IP-M12)
  *
  * Adds the WebUI "Plan" affordance described in
- * `specs/Public/Iterative-Planning.milestones.org` IP-M12. Mirrors the
+ * `milestones/Iterative-Planning.milestones.org` IP-M12. Mirrors the
  * CLI's `ah plan` and the TUI's Plan modal: the form captures a goal,
  * iteration mode (1 / auto / N), an optional output-path override, and
  * a list of related specs, then POSTs a request body to
@@ -251,7 +251,7 @@ export default function PlanPage(): JSX.Element {
               class="mt-2 block h-20 w-full rounded border border-bdr bg-surface-card px-3 py-2 font-mono text-sm text-primary focus:border-brand/50 focus:outline-none"
               value={state().relatedSpecsRaw}
               onInput={handleRelatedSpecsInput}
-              placeholder="specs/Public/Auth.md, specs/Public/OAuth2.md"
+              placeholder="specs/Auth.md, specs/OAuth2.md"
             />
           </div>
 

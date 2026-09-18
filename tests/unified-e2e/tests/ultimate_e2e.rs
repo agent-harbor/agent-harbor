@@ -1264,7 +1264,7 @@ async fn test_ultimate_e2e() {
 
     // Seeded fixture files MUST be present.
     assert!(workspace.join("Feature.milestones.org").exists());
-    assert!(workspace.join("specs/Public/Feature-Spec.md").exists());
+    assert!(workspace.join("specs/Feature-Spec.md").exists());
     assert!(workspace.join(".ah/memory/preferences.md").exists());
     assert!(workspace.join(".ah/memory/decisions.md").exists());
 

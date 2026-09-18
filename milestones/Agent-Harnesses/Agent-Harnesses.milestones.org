@@ -1,0 +1,218 @@
+#+TITLE: Agent Harnesses Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M6 — TUI Context Files Display
+  :last_updated: 2026-04-16
+  :current_milestone: M5 (completed)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Rename harness packages, create proper specifications, extract shared file APIs with AGENTS.md context enrichment, add ContextFiles events for UI tracking
+  :related_specs: [[file:../Milestone-Files.md][Milestone-Files.md]]
+  :END:
+
+  The three TypeScript agent harnesses (coding, delegating, workspace-manager) need
+  renaming for clarity, proper specification documents, and a shared file APIs module
+  that enriches file reads with AGENTS.md policies and frontmatter-referenced guides.
+
+* Milestones
+
+** M0: Rename Packages
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Rename =packages/cloud-harness/= to =packages/coding-agent-harness/=
+    - [ ] Rename =packages/delegating-harness/= to =packages/delegating-agent-harness/=
+    - [ ] Rename =packages/manager-harness/= to =packages/workspace-manager-harness/=
+    - [ ] Update all package.json names, tsconfig paths, import paths
+    - [ ] Update Rust executor script paths in =task_executor.rs=
+    - [ ] Update CLI.md, ACP.extensions.md, milestones files
+    - [ ] Verify TypeScript compilation in all three packages
+    - [ ] Verify Rust workspace compilation
+
+*** Verification
+    - test_name: verify_typescript_compilation_all_packages
+      description: npx tsc --noEmit passes in all three renamed packages
+      status: pending
+
+    - test_name: verify_rust_workspace_compilation
+      description: cargo check --workspace compiles clean after rename
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M1: Specification Documents
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Create =specs/Agent-Harnesses/Agent-Harbor-Harnesses.md= (overview)
+    - [ ] Create =specs/Agent-Harnesses/Coding-Agent-Harness.md=
+    - [ ] Create =specs/Agent-Harnesses/Delegating-Agent-Harness.md=
+    - [ ] Create =specs/Agent-Harnesses/Workspace-Manager-Harness.md=
+
+*** Verification
+    - test_name: verify_specs_lint
+      description: Markdown specs pass linting
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M2: Shared File APIs Module
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Create =packages/coding-agent-harness/src/file-apis.ts= with read/write/ls operations
+    - [ ] Create =packages/coding-agent-harness/src/context-tracker.ts= for inclusion tracking
+    - [ ] Create =packages/coding-agent-harness/src/agents-md.ts= for AGENTS.md discovery and frontmatter parsing
+    - [ ] Support frontmatter =@ah-guides= in all major programming languages
+    - [ ] Unit tests for context tracker, AGENTS.md discovery, and frontmatter parsing
+
+*** Verification
+    - test_name: test_context_tracker_deduplication
+      description: Track file, verify duplicate detection by content hash
+      status: pending
+
+    - test_name: test_agents_md_parent_walk
+      description: Walk parent directories, collect AGENTS.md files up to workspace root
+      status: pending
+
+    - test_name: test_frontmatter_extraction_all_languages
+      description: Extract @ah-guides from JS, TS, Python, Rust, Go, C, Java, Ruby, Shell block comments
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M3: Harness Read Enrichment
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [X] Intercept =h.read()= to inject AGENTS.md content from parent directories
+    - [X] Wrap all output in =<file-contents>= XML tags with path and relevancy attributes
+    - [X] Deduplicate: skip files already in context with same content
+    - [X] Load and inject =@ah-guides= referenced specs
+    - [X] Unit tests for enriched read output
+
+*** Verification
+    - test_name: test_enriched_read_includes_agents_md
+      description: Read a file in a directory with AGENTS.md, verify XML-wrapped output includes both
+      status: passed
+
+    - test_name: test_enriched_read_deduplicates
+      description: Read two files in same directory, verify AGENTS.md only included once
+      status: passed
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M4: ContextFiles Event Type
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [X] Add =ContextFiles= variant to Rust =SessionEvent= enum with kind (added/removed/snapshot)
+    - [X] Add TypeScript =ContextFilesEvent= interface
+    - [X] Update ACP bridge translation
+    - [X] Add =emitContextFiles()= to =AcpServerEmitter=
+    - [X] Update all exhaustive match sites
+    - [X] Serialization round-trip tests
+
+*** Verification
+    - test_name: test_context_files_event_roundtrip
+      description: Serialize and deserialize ContextFilesEvent through JSON
+      status: passed
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M5: WebUI Context Files Panel
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [x] Create =context-files-vm.ts= ViewModel with incremental update logic
+    - [x] Create =ContextFilesPanel.tsx= component (collapsible, grouped by reason)
+    - [x] Storybook stories for all states
+    - [x] Unit tests for ViewModel (20 tests) and component (10 tests)
+    - [x] Wire into task detail page (ContextFilesEvent in applyEventToActivity)
+
+*** Verification
+    - test_name: context-files-vm.test.ts
+      description: Apply added/removed/snapshot events, verify correct file list state (20 tests)
+      status: passed
+    - test_name: ContextFilesPanel.test.tsx
+      description: Component rendering, expand/collapse, grouping by reason (10 tests)
+      status: passed
+
+*** Implementation Details
+*** Key Source Files
+    - [[file:../../../webui/app/src/viewmodel/context-files-vm.ts][context-files-vm.ts]] — ViewModel with incremental update logic
+    - [[file:../../../webui/app/src/components/task-details/ContextFilesPanel.tsx][ContextFilesPanel.tsx]] — Collapsible panel component
+    - [[file:../../../webui/app/src/components/task-details/ContextFilesPanel.stories.tsx][ContextFilesPanel.stories.tsx]] — Storybook stories
+*** Outstanding Tasks
+
+** M6: TUI Context Files Display
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] Handle ContextFiles events in TUI
+    - [ ] Footer indicator showing file count
+    - [ ] Context files popup on keyboard shortcut
+
+*** Verification
+    - test_name: test_tui_context_files_footer
+      description: Process ContextFiles event, verify footer shows correct count
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M7: Wire File APIs into Other Harnesses
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Add =includeFileApis= config flag to delegating and workspace-manager harnesses
+    - [ ] When enabled, inject read/write/ls methods into the harness global
+    - [ ] Update system prompts to include file API declarations when enabled
+    - [ ] Unit tests
+
+*** Verification
+    - test_name: test_delegating_harness_with_file_apis
+      description: Create delegating harness with includeFileApis=true, verify read/write/ls available
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks

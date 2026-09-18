@@ -4,7 +4,7 @@
 //! LR1 integration test for server-side on-demand executor activation.
 //!
 //! Covers the `server_activates_executor_on_session_dispatch` entry
-//! from `specs/Public/Legacy-Retirement-Integration.plan.org §LR1`.
+//! from `milestones/Legacy-Retirement-Integration.plan.org §LR1`.
 //!
 //! Scenario:
 //!

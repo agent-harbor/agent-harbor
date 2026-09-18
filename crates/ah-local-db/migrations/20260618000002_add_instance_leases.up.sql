@@ -1,7 +1,7 @@
 -- Durable-Execution-State-and-HA M1: instance-lease schema + write-ahead store.
 --
 -- This migration adds the durable foundation for the instance-lease layer
--- specified in `specs/Public/Durable-Execution-State-and-HA.md` §1, §2, §4:
+-- specified in `specs/Durable-Execution-State-and-HA.md` §1, §2, §4:
 --
 --   * `instance_leases` — the single source of truth for "AH asked a
 --     substrate to create something that must eventually be destroyed."

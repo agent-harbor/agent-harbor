@@ -24,7 +24,7 @@
 //! # Coverage
 //!
 //! Each test references one or more scenarios from the master test scenarios
-//! list at `specs/Public/TUI-Dashboard-Test-Scenarios.md`.
+//! list at `specs/TUI-Dashboard-Test-Scenarios.md`.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -107,7 +107,7 @@ const DASHBOARD_INPUT_ECHO_BUDGET: Duration = Duration::from_secs(20);
 /// safe direction for an upper-bound assertion.
 ///
 /// `println!` is `disallowed-methods` workspace-wide (see
-/// `specs/Public/Logging-Guidelines.md` — stray stdout writes corrupt a TUI), but
+/// `specs/Logging-Guidelines.md` — stray stdout writes corrupt a TUI), but
 /// reporting the measurement on test stdout is the point of this helper and is
 /// the same exemption the other `ah-tui` PTY test files take.
 #[allow(clippy::disallowed_methods)]

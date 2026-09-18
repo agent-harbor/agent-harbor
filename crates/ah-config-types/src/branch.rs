@@ -5,8 +5,8 @@
 //! bracket the creation of an isolated branch/workspace by `ah branch create`
 //! (and `ah agent branch create`).
 //!
-//! See `specs/Public/Configuration.md` §"[branch] Section" and
-//! `specs/Public/CLI.md` §"ah branch".
+//! See `specs/Configuration.md` §"[branch] Section" and
+//! `specs/CLI.md` §"ah branch".
 //!
 //! ```toml
 //! [branch]

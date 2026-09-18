@@ -69,7 +69,7 @@ pub struct AuditListArgs {
     /// (`${XDG_STATE_HOME:-~/.local/state}/agent-harbor/sudo-audit/<session>.jsonl`)
     /// and prints the allow / deny / escalate decisions. Combine with
     /// `--session` to select a specific session and `--denied-only` to show
-    /// only refusals. See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// only refusals. See `specs/Sandboxing/Sudo-Broker.md`.
     #[arg(long)]
     pub sudo: bool,
 

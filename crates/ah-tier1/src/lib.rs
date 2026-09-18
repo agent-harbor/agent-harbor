@@ -2537,7 +2537,7 @@ fn apply_visual_capture_scenario(
                 view_model.set_allow_web_search(true);
                 view_model.set_allow_containers(true);
                 view_model.set_context_summary("Keep public API stable; prefer narrow patches.");
-                view_model.set_attachments("specs/Public/Slint-Tier1-Launcher-PRD.md");
+                view_model.set_attachments("specs/Slint-Tier1-Launcher-PRD.md");
                 view_model.update_prompt_autocomplete(prompt);
             }
             VisualCaptureScenarioKind::ChatEmpty => {

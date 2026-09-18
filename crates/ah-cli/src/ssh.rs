@@ -21,7 +21,7 @@
 //! host/auth + backend mode) is identical to the retained `ah task --remote`
 //! alias for the same inputs.
 //!
-//! @spec specs/Public/SSH-Remote-Sessions.md §1.2, §1.3, §3
+//! @spec specs/SSH-Remote-Sessions.md §1.2, §1.3, §3
 
 use std::path::PathBuf;
 

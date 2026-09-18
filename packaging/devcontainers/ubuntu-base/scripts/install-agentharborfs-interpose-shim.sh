@@ -29,5 +29,5 @@ AgentHarborFS daemon-backed sessions can still start, but Linux LD_PRELOAD path
 interposition will be unavailable until this image is rebuilt with:
   --build-arg AH_AGENTHARBORFS_INTERPOSE_SHIM_PATH=/path/to/libagentharborfs_interpose_shim.so
 
-Spec: specs/Public/AgentHarborFS.md
+Spec: specs/AgentHarborFS.md
 EOF

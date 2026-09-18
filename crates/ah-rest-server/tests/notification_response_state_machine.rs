@@ -7,7 +7,7 @@
 //! `/respond` + `/reassign` REST surface, the `publish_and_await`
 //! in-process API, JSON-Schema validation, retraction of sibling
 //! deliveries, and the TTL reaper.  Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` § A.6:
+//! `milestones/Notification-Routing.milestones.org` § A.6:
 //!
 //!   1. publish_and_await_resolves_on_respond
 //!   2. response_supersedes_sibling_deliveries

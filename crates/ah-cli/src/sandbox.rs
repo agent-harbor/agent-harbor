@@ -9,7 +9,7 @@
 //!
 //! CLI flags > Environment variables > CLI config file > Repo config > User config > System config
 //!
-//! See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specification.
+//! See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specification.
 
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
@@ -70,7 +70,7 @@ fn default_allow_kvm() -> bool {
 ///
 /// Borrowing (rather than taking by value) keeps this allocation-free and
 /// usable on an error the caller still owns and re-raises afterwards.
-/// `specs/Public/Logging-Guidelines.md:94` mandates `Display` formatting for the
+/// `specs/Logging-Guidelines.md:94` mandates `Display` formatting for the
 /// `error` field; this is that, with the causes the plain form drops.
 struct ErrorChain<'a, E: ?Sized>(&'a E);
 
@@ -1252,7 +1252,7 @@ impl SandboxRunArgs {
         // and consulted by agentharborfs-core at every VFS access (workspace
         // CoW, overlay-backed caches discarded at teardown, blacklisted
         // paths denied).  See
-        // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
+        // `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2.
         let session_path_policy = {
             let mut builder = ah_sandbox::PathPolicyBuilder::new().workspace(&workspace_path);
             for rw in &effective_config.rw_paths {
@@ -2265,7 +2265,7 @@ impl SandboxRunArgs {
             // I/O through the WinFsp overlay transparently — the child
             // sees its workspace at the same path it had outside the
             // sandbox, and every write routes through AgentHarborFS.  See
-            // `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+            // `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
             // for the architectural rationale.
             //
             // Interpose mode (`--fs-snapshots agentharborfs-interpose`) and
@@ -2298,7 +2298,7 @@ impl SandboxRunArgs {
             // `--fs-snapshots agentharborfs-fuse`, so every WinFsp cell took
             // the un-redirected path and died at `git init` in the
             // first phase.  See
-            // `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+            // `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
             // § "Drive-Shaped Branch Layout", which specifies the device
             // map + original-host-path CWD as a property of the WinFsp
             // transport, not of any particular CLI spelling.
@@ -2323,7 +2323,7 @@ impl SandboxRunArgs {
             //     hook could run.
             //   * A whole-drive unreachable redirect also contradicts the
             //     path-class contract: per
-            //     `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+            //     `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
             //     M4 ("Ensure `ReadOnlyPassthrough` READS still succeed —
             //     the classifier decision must gate WRITES, not READS",
             //     line 151) and M5's verification requirement ("the
@@ -2334,7 +2334,7 @@ impl SandboxRunArgs {
             //   * Pointing the drive at the AgentHarborFS branch root instead
             //     satisfies both: the branch presents the drive-shaped
             //     layout (`<branch>\ah\dev\…`, see
-            //     `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+            //     `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
             //     § "Drive-Shaped Branch Layout"), so non-workspace paths
             //     pass through to the host volume while the workspace
             //     subtree is CoW-isolated.  An unhooked syscall aimed at
@@ -2381,7 +2381,7 @@ impl SandboxRunArgs {
                 // workspace drive is mandatory; additional drives
                 // appear when carve-outs / overlays / blacklist entries
                 // live elsewhere.  See task #39 and
-                // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+                // `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
                 // §5.1.
                 let mut policy_paths: Vec<PathBuf> = Vec::new();
                 policy_paths.extend(effective_config.rw_paths.iter().map(PathBuf::from));
@@ -2658,7 +2658,7 @@ impl SandboxRunArgs {
             // daemon returns `OverlayBackedCache` for exactly the
             // paths the shim reroutes through
             // `nt_fd_open_via_daemon`.  See
-            // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+            // `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
             // M2.
             let overlay_paths_for_shim: Vec<String> = effective_config.overlay_paths.clone();
             // The interpose daemon + AGENTHARBORFS_INTERPOSE_* env vars must be
@@ -2978,8 +2978,8 @@ impl SandboxRunArgs {
             //
             //   In the **WinFsp transport** this redirect IS the isolation
             //   mechanism and the data path
-            //   (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196,
-            //   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`:303);
+            //   (`specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`:186-196,
+            //   `specs/Sandboxing/Local-Sandboxing-on-Windows.md`:303);
             //   without it the child would see the WinFsp backing path as
             //   its CWD.
             //
@@ -2988,7 +2988,7 @@ impl SandboxRunArgs {
             //   (§5.8, first paragraph).  Interpose sessions install it
             //   too, at the same target, per the 2026-07-30 decision
             //   record in
-            //   `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`:182-224;
+            //   `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`:182-224;
             //   see the long rationale on `use_winfsp_overlay_redirect`
             //   above.
             //
@@ -3503,7 +3503,7 @@ async fn prepare_workspace_with_fallback_owned(
             //
             //   1. It is the policy the branch enforces per-session
             //      (blacklist / overlay-backed cache / carve-out —
-            //      `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+            //      `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
             //      §5.2, milestones M2–M4).  Without it those classes were
             //      simply not enforced for this spelling.
             //   2. `PathPolicyConfig::workspace_roots` is the ONLY
@@ -6186,7 +6186,7 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
 /// `false`/`off`/`no`), which causes the leak-test invariants to
 /// surface real hook-coverage regressions instead of being masked by
 /// the safety net.  See M4 of
-/// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+/// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
 ///
 /// Returns `None` when the safety net is explicitly disabled or when
 /// the workspace path lacks a usable drive letter (e.g. UNC root,
@@ -6201,7 +6201,7 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
 /// coverage becomes the sole isolation mechanism for that session — which
 /// is what makes the leak tests able to surface a real hook-coverage
 /// regression instead of having it absorbed by the device map.  See M4 of
-/// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org` and
+/// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org` and
 /// `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`.
 ///
 /// Consulted by BOTH interpose device-map variants — the AgentHarborFS-overlay
@@ -6340,7 +6340,7 @@ fn workspace_drive_letter(p: &std::path::Path) -> Option<String> {
 /// `\\?\` extended-length without drive) or if the branch root cannot
 /// be derived from the exec_path / workspace_path pair.
 ///
-/// See `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
+/// See `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
 /// architectural rationale: with the workspace-prefix layout active
 /// in the WinFsp host, the branch contains the workspace at its drive-
 /// shaped path (e.g. `<branch-root>\ah\dev\agent-harbor\foo.txt`), so

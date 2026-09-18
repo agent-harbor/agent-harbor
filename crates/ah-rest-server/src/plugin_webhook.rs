@@ -29,8 +29,8 @@
 //! before any host or tenant sees it. See `resolve_plugin_webhook_secrets` +
 //! `route_to_tenant`, and the tests below.
 //!
-//! See `specs/Public/Plugin-Framework.md` §"Host Capabilities" and
-//! `specs/Public/Forge-CI-Provider-Contracts.md` §"Events".
+//! See `specs/Plugin-Framework.md` §"Host Capabilities" and
+//! `specs/Forge-CI-Provider-Contracts.md` §"Events".
 
 use ah_plugin_protocol::webhook::{WEBHOOK_SIGNATURE_HEADER, verify_signature};
 use axum::{

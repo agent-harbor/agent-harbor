@@ -13,7 +13,7 @@ static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
 #[test]
 fn verify_packaging_spec_describes_installed_version_activation() {
     let mut log = TestLog::new("verify_packaging_spec_describes_installed_version_activation");
-    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let packaging = read_repo("specs/Packaging.md", &log);
 
     let activation = markdown_section(&packaging, "### Installed Version Activation Model")
         .expect("Packaging.md must have Installed Version Activation Model section");
@@ -154,7 +154,7 @@ fn verify_packaging_spec_describes_installed_version_activation() {
 #[test]
 fn verify_cli_spec_describes_activate_installed_version() {
     let log = TestLog::new("verify_cli_spec_describes_activate_installed_version");
-    let cli = read_repo("specs/Public/CLI.md", &log);
+    let cli = read_repo("specs/CLI.md", &log);
     let activation_area = markdown_section(&cli, "### 0) Daemon Activation and Package Hooks")
         .expect("CLI.md must have daemon activation package-hooks section");
     let section = markdown_section(&cli, "#### ah daemon activate-installed-version")
@@ -271,7 +271,7 @@ fn verify_cli_spec_describes_activate_installed_version() {
 fn verify_current_state_gap_matrix_is_complete() {
     let log = TestLog::new("verify_current_state_gap_matrix_is_complete");
     let milestones = read_repo(
-        "specs/Public/Installed-Version-Activation.milestones.org",
+        "milestones/Installed-Version-Activation.milestones.org",
         &log,
     );
     let m0 = org_milestone_section(&milestones, "M0")
@@ -511,7 +511,7 @@ fn verify_current_state_gap_matrix_is_complete() {
 fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
     let log = TestLog::new("verify_every_planned_package_family_has_vm_or_container_release_gate");
     let milestones = read_repo(
-        "specs/Public/Installed-Version-Activation.milestones.org",
+        "milestones/Installed-Version-Activation.milestones.org",
         &log,
     );
 
@@ -3168,10 +3168,10 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
 #[test]
 fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
     let log = TestLog::new("verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint");
-    let hot_upgrades = read_repo("specs/Public/Daemon-Hot-Upgrades.md", &log);
-    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let hot_upgrades = read_repo("specs/Daemon-Hot-Upgrades.md", &log);
+    let packaging = read_repo("specs/Packaging.md", &log);
     let milestones = read_repo(
-        "specs/Public/Installed-Version-Activation.milestones.org",
+        "milestones/Installed-Version-Activation.milestones.org",
         &log,
     );
 
@@ -3696,7 +3696,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
 fn verify_installed_version_milestones_do_not_overclaim_completion() {
     let log = TestLog::new("verify_installed_version_milestones_do_not_overclaim_completion");
     let milestones = read_repo(
-        "specs/Public/Installed-Version-Activation.milestones.org",
+        "milestones/Installed-Version-Activation.milestones.org",
         &log,
     );
 

@@ -8,8 +8,8 @@
 # registry, and triggers ah-enrollment-daemon.service.
 #
 # See:
-#   specs/Public/Cloud-VM-Bootstrap-Wire.md       — protocol spec
-#   specs/Public/Cloud-VM-Bootstrap-Wire.plan.org — BI2 milestone
+#   specs/Cloud-VM-Bootstrap-Wire.md       — protocol spec
+#   milestones/Cloud-VM-Bootstrap-Wire.plan.org — BI2 milestone
 
 [Unit]
 Description=Agent Harbor first-boot bootstrap pickup

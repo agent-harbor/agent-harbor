@@ -1187,7 +1187,7 @@ mod tests {
     /// down still needs to see which rows the daemon owns.
     ///
     /// @tag fleet-connect
-    /// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+    /// @spec specs/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
     #[test]
     fn test_enroll_list_renders_source_column() {
         let mut log = TestLog::new("test_enroll_list_renders_source_column");

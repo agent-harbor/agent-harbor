@@ -1532,7 +1532,7 @@ pub struct AgentStartArgs {
     /// - `<id>`: Use a specific starting point by its ID
     ///
     /// See the Session Starting Points specification for full details:
-    /// `specs/Public/Session-Starting-Points.md`
+    /// `specs/Session-Starting-Points.md`
     #[arg(long = "starting-point", value_name = "MODE|ID")]
     pub starting_point: Option<StartingPointMode>,
 
@@ -1563,7 +1563,7 @@ pub struct AgentStartArgs {
     ///
     /// See the [VM Orchestration spec] for details on each backend.
     ///
-    /// [VM Orchestration spec]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md
+    /// [VM Orchestration spec]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/VM-Orchestration/VM-Orchestration-Overview.md
     #[arg(long, default_value = "auto")]
     pub vm_orchestrator: String,
 
@@ -1759,7 +1759,7 @@ pub struct AgentStartArgs {
     /// Add an Extra (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
     /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
-    /// --without`. See `specs/Public/Extras.md`.
+    /// --without`. See `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
@@ -1773,7 +1773,7 @@ pub struct AgentStartArgs {
     /// role) for this launch. Format `ROLE:EXTRA[:key=value]`; repeatable. The
     /// role's effective set is `UNION(task session-affecting set, role set)`; only
     /// `affects_sessions = true` Extras are eligible per-role. See
-    /// `specs/Public/Extras.md` §"Per-Role & Sub-Agent Extras".
+    /// `specs/Extras.md` §"Per-Role & Sub-Agent Extras".
     #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
     pub role_with_extras: Vec<String>,
 
@@ -1821,7 +1821,7 @@ pub struct AgentStartArgs {
     ///
     /// Patterns are shell-style globs over the canonical command string, e.g.
     /// `--allowed-sudo-commands 'apt-get *, npm i -g *'`. See
-    /// `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// `specs/Sandboxing/Sudo-Broker.md`.
     ///
     /// CLI: `--allowed-sudo-commands` · Config: `sudo.allowed-commands` ·
     /// Env: `AH_SUDO_ALLOWED_COMMANDS`
@@ -1854,7 +1854,7 @@ pub struct AgentStartArgs {
     /// Permit the agent to request runtime access to a network domain via
     /// `ah agent request-domain` (each request blocks until a human approves).
     /// Supplying this ARMS the egress broker. Security-critical: participates in
-    /// the monotonic policy floor. See `specs/Public/Sandboxing/Egress-Broker.md`.
+    /// the monotonic policy floor. See `specs/Sandboxing/Egress-Broker.md`.
     ///
     /// CLI: `--allow-dynamic-domains` · Config: `network.allow-dynamic-domains` ·
     /// Env: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
@@ -2385,7 +2385,7 @@ impl AgentStartArgs {
         // the prompt file in the child ENV, which the copy above carries onto the
         // wrapper, and `run_prepared_command_and_exit` re-establishes the
         // redirect from it just before spawning.
-        // @spec specs/Public/LLM-Request-Capture.md
+        // @spec specs/LLM-Request-Capture.md
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             wrapper.env(ah_logging::AH_LOG_FILE_ENV, log_path);
         }
@@ -4152,7 +4152,7 @@ impl AgentStartArgs {
                     // preload and either (hybrid) hand the AgentHarborFS socket to the
                     // in-tracee H5 file interpose, or fail loud (never leak).
                     // Dynamic agents fall straight through — byte-identical.
-                    // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
+                    // @spec specs/Static-Binary-Command-Interception.md (SBI-M4b sibling)
                     #[cfg(unix)]
                     let static_immune =
                         ah_core::agent_binary::AgentBinary::from_agent_type(&agent_software)
@@ -4996,7 +4996,7 @@ impl AgentStartArgs {
 
                 // ── Network isolation for the whole session tree ──────────
                 //
-                // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6
+                // `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §6
                 // requires the session get "no network capability unless
                 // `--allow-network` is set", and §7.1 makes that the default
                 // posture rather than an opt-in. §3/§4 name the Detours-based
@@ -6380,7 +6380,7 @@ impl AgentStartArgs {
     /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
     /// vault open — on an Extra the monotonic policy floor withholds, or a
     /// requested Extra that is missing/unresolvable, so a launch never partially
-    /// injects. See `specs/Public/Extras.md` §"Per-Agent Translation" /
+    /// injects. See `specs/Extras.md` §"Per-Agent Translation" /
     /// §"Credential Integration".
     fn apply_launch_extras(
         &self,
@@ -6991,7 +6991,7 @@ impl AgentStartArgs {
             // skip-guard on the wrapper so it does not rewrite/consume its
             // agent launch; `spawn_and_initialize` strips the guard from the
             // agent's env so the agent's command children ARE rewritten.
-            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            // @spec specs/SSH-Remote-Sessions.md §4.5
             //
             // NATIVE-TUI request capture (`ah agent start --agent <native>`,
             // NO `--acp-agent-cmd`) has the SAME wrapper hazard: when
@@ -7010,7 +7010,7 @@ impl AgentStartArgs {
             // agent runs LOCALLY under the MITM redirect); `raw-tls-mitm-launch`
             // strips the guard from the agent child env so the agent's OWN tool
             // commands ARE still rewritten and forwarded to the remote.
-            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            // @spec specs/SSH-Remote-Sessions.md §4.5
             if shim_found
                 && (self.acp_agent_cmd.is_some()
                     || self.request_capture_should_wrap_agent(agent_software))
@@ -9616,7 +9616,7 @@ impl AgentStartArgs {
     /// # References
     ///
     /// - VM Orchestration spec:
-    ///   [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md)
+    ///   [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/VM-Orchestration/VM-Orchestration-Overview.md)
     /// - Devcontainer sandbox (analogous pattern): [`run_in_devcontainer`]
     async fn run_in_vm(
         &self,
@@ -12380,7 +12380,7 @@ mod tests {
     /// file edits to the local disk.
     ///
     /// @tag ah-cli ssh-remote-sessions m12 gap1
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
         let fs_shim = "/lib/libagentharborfs_interpose_shim.so";
@@ -18435,7 +18435,7 @@ trust_level = "trusted"
     ///
     /// @tag workspace
     /// @tag unit
-    /// @spec specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+    /// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md
     #[test]
     fn test_is_already_isolated_workspace_detects_git_worktrees() {
         use std::path::Path;

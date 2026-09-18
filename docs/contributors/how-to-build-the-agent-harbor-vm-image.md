@@ -7,7 +7,7 @@ project image using agent-harbor's own dogfooded recipe at
 ## Background
 
 Agent Harbor ships a four-layer VM model
-(see [Project-VM-Recipes.md](../../specs/Public/Project-VM-Recipes.md)):
+(see [Project-VM-Recipes.md](../../specs/Project-VM-Recipes.md)):
 
 1. **Layer 1** — upstream cloud base (cirruslabs golden, etc.).
 2. **Layer 2** — the AH base image (`ah-test-runner-macos-v2` today;
@@ -161,13 +161,13 @@ of seams are still being shaken out:
   (creation timestamps aren't surfaced by every backend yet).
 
 These are tracked under SC4 / SC5 in
-[AH-Server-Consolidation.plan.org](../../specs/Public/AH-Server-Consolidation.plan.org).
+[AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolidation.plan.org).
 
 ## See also
 
-- [Project-VM-Recipes.md](../../specs/Public/Project-VM-Recipes.md) —
+- [Project-VM-Recipes.md](../../specs/Project-VM-Recipes.md) —
   the recipe format and driver semantics spec.
-- [Cloud-VM-Base-Images.md](../../specs/Public/Cloud-VM-Base-Images.md)
+- [Cloud-VM-Base-Images.md](../../specs/Cloud-VM-Base-Images.md)
   — the Layer-2 base image pipeline `ah vm push` delegates to.
 - `scripts/dev-vm/build-tart-image.sh` — the Layer-2 base image
   builder this recipe layers on top of.

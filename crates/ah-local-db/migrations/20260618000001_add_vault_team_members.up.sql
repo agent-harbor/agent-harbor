@@ -2,7 +2,7 @@
 --
 -- Backs the platform-side blind-relay team membership directory endpoints under
 -- `/api/v1/vault/teams/{team}/members` specified in
--- specs/Public/Platform-Login-and-Credential-Sync.md ("Authorized refresher,
+-- specs/Platform-Login-and-Credential-Sync.md ("Authorized refresher,
 -- shared use" and "Device Enrollment and Trust"), milestone M15. The platform
 -- is a blind relay and metadata authority: it stores ONLY members' PUBLISHED
 -- public keys (X25519 + Ed25519) plus non-secret membership metadata, scoped to

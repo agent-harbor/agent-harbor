@@ -32,7 +32,7 @@
 //!
 //! # References
 //!
-//! - Session format specs: `specs/Public/Scenario-Format.md`
+//! - Session format specs: `specs/Scenario-Format.md`
 //! - Session writers: `crates/ah-agents/src/*/session_writer.rs`
 //! - Agent launcher: `tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs`
 

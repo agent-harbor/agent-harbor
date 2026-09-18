@@ -3,7 +3,7 @@
 
 //! The autonomy-bias **curve** (Manager-Decision-Making M2).
 //!
-//! Per `specs/Public/Manager-Agent.md` §"Autonomy bias", how freely the Manager
+//! Per `specs/Manager-Agent.md` §"Autonomy bias", how freely the Manager
 //! acts is governed by a configurable **autonomy bias** that is
 //!
 //! 1. **anchored to the developer's authoritative requirements** — read from the
@@ -71,7 +71,7 @@ impl AutonomyCurve {
     /// The default curve: defer (bias `0.1`) for the first hour, then ramp over
     /// two hours to a willing-to-decide plateau (bias `0.9`) — i.e. by ~3 hours
     /// the Manager is willing to make the product decision and move on, matching
-    /// the worked example in `specs/Public/Manager-Agent.md` §Autonomy bias.
+    /// the worked example in `specs/Manager-Agent.md` §Autonomy bias.
     pub fn default_curve() -> Self {
         Self {
             initial: 0.1,

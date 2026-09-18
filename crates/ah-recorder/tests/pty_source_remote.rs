@@ -25,7 +25,7 @@
 //! * the child's exit code is propagated through `RecordingResult`.
 //!
 //! @tag ah-recorder ssh-remote-sessions m3
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
@@ -43,7 +43,7 @@ struct MockService {
 }
 
 /// @tag ah-recorder ssh-remote-sessions m3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_source_remote_loop_unit() {
     let tmp = tempfile::tempdir().expect("tempdir");

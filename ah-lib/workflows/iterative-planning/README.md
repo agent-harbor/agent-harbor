@@ -56,7 +56,7 @@ Reviewer-only placeholders:
 
 The pattern these templates implement is documented in
 `ah-lib/guides/Iterative-Planning-Pattern.md`. The user-facing CLI surface
-is documented in `specs/Public/Iterative-Planning.md`. This README only
+is documented in `specs/Iterative-Planning.md`. This README only
 inventories the files; the design rationale lives in the guide.
 
 ## Versioning

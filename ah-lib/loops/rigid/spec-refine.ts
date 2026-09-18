@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * The rigid refinement loop: the deterministic fallback described in
- * `specs/Public/Spec-Writing.md` §"Execution model" — fixed rounds, no
+ * `specs/Spec-Writing.md` §"Execution model" — fixed rounds, no
  * consolidation judgement of its own. Each unconverged subsystem gets one full
  * round (bundle → review → triage → apply → maybe consolidate), the round's
  * signals are recorded in the durable ledger, and the normative gate decides

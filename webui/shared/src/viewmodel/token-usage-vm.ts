@@ -16,7 +16,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/UI-Enhancements.status.org — M5 section
+ * **Spec Reference**: specs/UI-Enhancements.status.org — M5 section
  *
  * **Usage**:
  * ```typescript

@@ -6,7 +6,7 @@
 //! Exercises the [`WebhookSink`] end-to-end via the publish REST
 //! endpoint, with the receiver implemented as a `wiremock` instance.
 //! Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` § A.7:
+//! `milestones/Notification-Routing.milestones.org` § A.7:
 //!
 //!   1. webhook_sink_posts_with_hmac
 //!   2. webhook_sink_retries_on_5xx

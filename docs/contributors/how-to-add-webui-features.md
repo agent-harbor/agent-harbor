@@ -11,7 +11,7 @@ The WebUI codebase is split between two repositories:
 | Repository                 | Visibility                      | Purpose                                                                                                                                       |
 | -------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent-harbor` (this repo) | Will be open-sourced            | Core dashboard — powers a locally running Agent Harbor server for end users                                                                   |
-| `platform` (git submodule) | Private, Agent Harbor team only | Commercial features — auth, billing, team management, managed executors ([Platform-Commercial.md](../../specs/Public/Platform-Commercial.md)) |
+| `platform` (git submodule) | Private, Agent Harbor team only | Commercial features — auth, billing, team management, managed executors ([Platform-Commercial.md](../../specs/Platform-Commercial.md)) |
 
 The `platform/` directory is a **git submodule** (`git@github.com:agent-harbor/platform.git`).
 For Agent Harbor team members, `git submodule update --init` fetches it. For open-source
@@ -99,7 +99,7 @@ cover the browser-specific glue. Each layer has a distinct job.
 
 ## Step 1: Spec — Document the Feature
 
-**Where**: `specs/Public/WebUI-PRD.md`
+**Where**: `specs/WebUI-PRD.md`
 
 Add a section describing:
 
@@ -541,7 +541,7 @@ npx playwright test tests/executor-dashboard.spec.ts
 
 When adding a new feature, use this checklist:
 
-- [ ] **Spec**: Feature documented in `specs/Public/WebUI-PRD.md`
+- [ ] **Spec**: Feature documented in `specs/WebUI-PRD.md`
 - [ ] **REST API**: Backend endpoint exists (or created) with Rust tests
 - [ ] **REST Client**: TypeScript types + client method + re-exports
 - [ ] **ViewModel**: Pure TypeScript class with exported helpers
@@ -570,9 +570,9 @@ Here's how the Executor Dashboard (M1 of WebUI Backend Integration) was added:
 
 ## References
 
-- [WebUI PRD](../../specs/Public/WebUI-PRD.md) — Product requirements
-- [Platform-Commercial](../../specs/Public/Platform-Commercial.md) — Commercial platform features (auth, billing, teams)
-- [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md) — Test layers and patterns
-- [Mock Server Design](../../specs/Public/Mock-Server-Design.md) — Programmable mock server API
+- [WebUI PRD](../../specs/WebUI-PRD.md) — Product requirements
+- [Platform-Commercial](../../specs/Platform-Commercial.md) — Commercial platform features (auth, billing, teams)
+- [WebUI Testing Architecture](../../specs/WebUI-Testing-Architecture.md) — Test layers and patterns
+- [Mock Server Design](../../specs/Mock-Server-Design.md) — Programmable mock server API
 - [WebUI Testing Docs](../webui-testing/) — How to run and write tests
 - [Milestone Files Spec](../../ah-lib/specs/Milestones-Files.md) — Tracking implementation progress

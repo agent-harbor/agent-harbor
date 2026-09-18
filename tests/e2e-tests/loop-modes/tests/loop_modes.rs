@@ -24,7 +24,7 @@ use loop_modes_e2e::LoopModeTest;
 /// is not present on this host.
 ///
 /// A skip is RECORDED rather than printed: `eprintln!` is disallowed here (see
-/// specs/Public/Logging-Guidelines.md) precisely because a skip that only
+/// specs/Logging-Guidelines.md) precisely because a skip that only
 /// reaches stderr is invisible to `just test-results`. The case never
 /// substitutes a different agent — an `amp` case that quietly ran `claude`
 /// would report coverage that does not exist.
@@ -71,21 +71,21 @@ fn drive_spec_new_quick(agent: &str) {
         "Build a task manager with offline-first sync",
     ]);
 
-    // `specs/Public/<Project>/` — the layout `specs/Public/CLI.md` and
+    // `specs/<Project>/` — the layout `specs/CLI.md` and
     // `ah-lib/specs/Feature-Catalog.md` describe, and which `--output-dir`
     // defaults to. It used to default to a bare `specs/`, so the suite landed
     // one directory away from every spec that said where it lived.
     assert!(
-        t.exists("specs/Public/demo/Spec.md"),
+        t.exists("specs/demo/Spec.md"),
         "quick mode must write Spec.md"
     );
     assert!(
-        t.read("specs/Public/demo/Spec.md").contains("Task Manager Specification"),
+        t.read("specs/demo/Spec.md").contains("Task Manager Specification"),
         "the document must be what the agent returned"
     );
 
     // The Tier-1 document is part of every mode's core suite.
-    let ar = t.read("specs/Public/demo/Authoritative-Requirements.md");
+    let ar = t.read("specs/demo/Authoritative-Requirements.md");
     assert!(ar.contains("# Authoritative Requirements"));
     assert!(
         ar.contains("> Build a task manager with offline-first sync"),
@@ -93,8 +93,8 @@ fn drive_spec_new_quick(agent: &str) {
     );
 
     // Quick "skips refinement entirely" — no index, no deep documents.
-    assert!(!t.exists("specs/Public/demo/Spec-Index.md"));
-    assert!(!t.exists("specs/Public/demo/PRD.md"));
+    assert!(!t.exists("specs/demo/Spec-Index.md"));
+    assert!(!t.exists("specs/demo/PRD.md"));
 
     // The run must not outlive itself.
     //
@@ -104,7 +104,7 @@ fn drive_spec_new_quick(agent: &str) {
     // reaching a terminal status. So a run that ends without closing its task
     // leaves a live credential behind for a month, and every `ah spec new` /
     // `ah plan new` / `ah research` mints another;
-    // `specs/Public/Task-Orchestration-SDK.md` promises the opposite. The task
+    // `specs/Task-Orchestration-SDK.md` promises the opposite. The task
     // row also keeps listing as live work in the dashboard.
     //
     // This is asserted here, on a real end-to-end run, because the property is
@@ -171,7 +171,7 @@ fn drive_spec_new_deep(agent: &str) {
 
     for file in ["PRD.md", "Architecture.md", "API.md", "Spec-Index.md"] {
         assert!(
-            t.exists(&format!("specs/Public/demo/{file}")),
+            t.exists(&format!("specs/demo/{file}")),
             "deep mode must write {file}; prompts seen:
 {}",
             t.prompt_trace()
@@ -179,11 +179,11 @@ fn drive_spec_new_deep(agent: &str) {
     }
     // Each document must come from ITS OWN template — identical content would
     // mean the loop sent one prompt three times.
-    assert!(t.read("specs/Public/demo/PRD.md").contains("Product Requirements Document"));
-    assert!(t.read("specs/Public/demo/Architecture.md").contains("Reliability"));
-    assert!(t.read("specs/Public/demo/API.md").contains("Endpoints"));
+    assert!(t.read("specs/demo/PRD.md").contains("Product Requirements Document"));
+    assert!(t.read("specs/demo/Architecture.md").contains("Reliability"));
+    assert!(t.read("specs/demo/API.md").contains("Endpoints"));
 
-    let index = t.read("specs/Public/demo/Spec-Index.md");
+    let index = t.read("specs/demo/Spec-Index.md");
     assert!(index.contains("[PRD.md](PRD.md)"));
 
     // The handoff into refinement is what makes deep "deep", and the loop
@@ -240,7 +240,7 @@ fn drive_plan_single(agent: &str) {
 
     // The filename comes from the documented inference rule: the leading verb
     // is stripped and stopwords dropped.
-    let planned = "specs/Public/offline-first-sync-task-manager.milestones.org";
+    let planned = "specs/offline-first-sync-task-manager.milestones.org";
     assert!(
         t.exists(planned),
         "plan must land at the inferred path, not {planned}"

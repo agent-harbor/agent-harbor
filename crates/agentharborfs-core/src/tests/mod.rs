@@ -1615,7 +1615,7 @@ fn max_open_handles_is_an_atomic_filesystem_wide_limit() {
 }
 
 /// `FsLimits::default()` must agree with the `FsLimits` construction written
-/// down in `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` §"Usage Sketch
+/// down in `specs/AgentHarborFS/AgentHarborFS-Core.md` §"Usage Sketch
 /// (Rust)".
 ///
 /// # Why this is a test and not a comment
@@ -1666,7 +1666,7 @@ fn default_fs_limits_agree_with_the_core_spec() {
     let _failure_log = FailureLog(log_path.clone());
 
     let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../specs/Public/AgentHarborFS/AgentHarborFS-Core.md");
+        .join("../../specs/AgentHarborFS/AgentHarborFS-Core.md");
     let spec = std::fs::read_to_string(&spec_path).unwrap_or_else(|err| {
         panic!(
             "cannot read the AgentHarborFS core spec at {}: {err}. This test pins \

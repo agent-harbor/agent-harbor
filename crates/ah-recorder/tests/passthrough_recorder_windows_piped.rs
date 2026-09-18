@@ -7,7 +7,7 @@
 //! Background: portable-pty's ConPTY backend does not reliably execute headless
 //! children on Windows (the child process is created but never actually runs —
 //! see `crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs` for
-//! the diagnostic and `specs/Public/Command-Execution-Tracing.md` for the
+//! the diagnostic and `specs/Command-Execution-Tracing.md` for the
 //! Windows platform notes). To deliver functional parity with Unix the
 //! recorder uses a piped-stdio fallback on Windows, captured by dedicated
 //! reader threads that produce the same `PtyEvent` stream the Unix PTY path

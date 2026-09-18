@@ -5,7 +5,7 @@
 //!
 //! This suite proves the deny-by-default per-host egress enforcement that EX8
 //! realizes (the interim nftables-in-netns IP allowlist; see
-//! `specs/Public/Extras.milestones.org`). A third-party Extra session is granted
+//! `milestones/Extras.milestones.org`). A third-party Extra session is granted
 //! network but restricted to exactly its declared MCP host(s): a non-allowlisted
 //! host MUST be genuinely unreachable from inside the sandboxed session, and the
 //! allowlisted host MUST stay reachable.

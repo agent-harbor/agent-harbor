@@ -245,7 +245,7 @@ is blocked on workstations without a Linux/aarch64 remote builder. On
 **2026-06-02** the module was switched to **Path C** — an Ubuntu 24.04 LTS
 aarch64 cloud image whose cloud-init `runcmd` installs the AH build
 toolchain on first boot. This is the same recipe documented in
-`agent-harbor/main/specs/Public/AH-Test-Resource-Profile.md` §"Triage path
+`agent-harbor/main/specs/AH-Test-Resource-Profile.md` §"Triage path
 actually used (2026-06-01)" — already validated end-to-end by hand against
 the Tart Ubuntu fallback — codified as cloud-init so every clone runs the
 provisioner unattended.
@@ -351,6 +351,6 @@ exits non-zero on any toolchain installer failure, so the existence of
   — campaign-level context, M33+M34 deliverables, verification tests.
 - [`../ubuntu/`](../ubuntu/) — the Ubuntu cloud-image VM builder whose
   structural pattern this module mirrors.
-- `agent-harbor/main/specs/Public/AH-Test-Resource-Profile.md` —
+- `agent-harbor/main/specs/AH-Test-Resource-Profile.md` —
   produced by M33; documents the triage measurements taken inside this
   guest.

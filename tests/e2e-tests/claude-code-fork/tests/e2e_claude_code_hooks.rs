@@ -24,7 +24,7 @@
 //! # References
 //!
 //! - Hook handler implementation: crates/ah-agents/src/claude_code/hooks.rs
-//! - Hook input format spec: specs/Public/3rd-Party-Agents/Claude-Code-Hooks.md
+//! - Hook input format spec: specs/3rd-Party-Agents/Claude-Code-Hooks.md
 
 use ah_agents::ClaudeCodeSessionWriter;
 use ah_agents::claude_code::hooks::{

@@ -9,7 +9,7 @@
 # This scenario tests M13.4's sync-fence timeout handling requirement.
 #
 # References:
-# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.4)
+# - Multi-OS Testing spec: milestones/Multi-OS-Testing.status.md (M13.4)
 
 name: timeout_handling
 description: 'Timeout handling: Slow follower times out, others succeed'

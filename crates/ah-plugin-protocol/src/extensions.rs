@@ -4,7 +4,7 @@
 //! Extension-point catalog and **tier gating** (X3).
 //!
 //! The host defines a short catalog of extension points, each carrying a **tier**
-//! — OSS core or commercial platform (`specs/Public/Plugin-Framework.md`
+//! — OSS core or commercial platform (`specs/Plugin-Framework.md`
 //! §"Extension Points", §"Targeting is explicit"). The tier is the single fact
 //! that decides whether a contribution is admitted on a given deployment:
 //!

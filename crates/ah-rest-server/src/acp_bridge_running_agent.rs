@@ -15,7 +15,7 @@
 //! Once every call site of `AcpAgentHandle::send` has been migrated to
 //! `RunningAgent::send_input`, the bridge can stop exposing
 //! `AcpAgentHandle` directly and own only `Box<dyn RunningAgent>`s —
-//! tracked in `specs/Public/RunningAgent.md`.
+//! tracked in `specs/RunningAgent.md`.
 
 use std::sync::Arc;
 

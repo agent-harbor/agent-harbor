@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! LR2 verification tests
-//! (`specs/Public/Legacy-Retirement-Integration.plan.org §LR2.Verification`).
+//! (`milestones/Legacy-Retirement-Integration.plan.org §LR2.Verification`).
 //!
 //! - [`vm_provisioning_mints_jwt_and_stages_share`] — runs the mint +
 //!   render slice against a stub Tart backend and asserts the JWT scope,

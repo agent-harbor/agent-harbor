@@ -29,8 +29,8 @@
 //!
 //! ## Session idle-TTL pause integration
 //!
-//! Per `specs/Public/Browser-Automation/AH-Browser.milestones.org` § M11
-//! and `specs/Public/Automation-Session-Lifecycle.md`, the automation
+//! Per `milestones/Browser-Automation/AH-Browser.milestones.org` § M11
+//! and `specs/Automation-Session-Lifecycle.md`, the automation
 //! session's idle TTL must be paused while awaiting a response and
 //! resumed when the response arrives (or the await expires).  M11 ships
 //! the bridge with a [`SessionTtlGuard`] hook the caller threads in;
@@ -70,9 +70,9 @@
 //! # }
 //! ```
 //!
-//! See `specs/Public/Browser-Automation/README.md` §
+//! See `specs/Browser-Automation/README.md` §
 //! `requestHumanAttention (host bridge)` and
-//! `specs/Public/Notification-Routing.md` §
+//! `specs/Notification-Routing.md` §
 //! `requestHumanAttention JS API (Automation Sources)` for the wire
 //! contract.
 
@@ -86,7 +86,7 @@ use chrono::Utc;
 /// Caller-supplied options for [`request_human_attention`].
 ///
 /// This mirrors the JS `RequestHumanAttentionOptions` interface in
-/// `specs/Public/Notification-Routing.md` 1:1, plus the `session_id` +
+/// `specs/Notification-Routing.md` 1:1, plus the `session_id` +
 /// `script` audit fields that the host fills in (these are not part of
 /// the JS interface — the host derives them from the calling
 /// automation session and the running script identifier).
@@ -209,8 +209,8 @@ impl AttentionKind {
 /// Hook the host threads in so the bridge can pause + resume the
 /// automation session's idle TTL while a response is pending.
 ///
-/// Per `specs/Public/Browser-Automation/AH-Browser.milestones.org` § M11
-/// and `specs/Public/Automation-Session-Lifecycle.md`, the session's
+/// Per `milestones/Browser-Automation/AH-Browser.milestones.org` § M11
+/// and `specs/Automation-Session-Lifecycle.md`, the session's
 /// idle reaper must NOT fire while the script is awaiting a
 /// `requestHumanAttention` response — the user could be away from
 /// keyboard for minutes between receiving the alert and typing a 2FA
@@ -450,7 +450,7 @@ pub struct DesktopAttentionOpts {
 /// surfaces this URL, so production code passes `None` for the
 /// resolver argument — the wrapper then leaves the URL untouched.
 ///
-/// See `specs/Public/Computer-Use/Computer-Use.milestones.org` § M9
+/// See `milestones/Computer-Use/Computer-Use.milestones.org` § M9
 /// for the wire contract.
 pub trait DesktopHandoffUrlResolver: Send + Sync {
     /// Return the visual handoff URL for the current desktop session,
@@ -473,7 +473,7 @@ pub trait DesktopHandoffUrlResolver: Send + Sync {
 ///      guard and the publish/await semantics are identical to the
 ///      browser-automation surface.
 ///
-/// See `specs/Public/Computer-Use/Computer-Use.md` § Human-attention
+/// See `specs/Computer-Use/Computer-Use.md` § Human-attention
 /// handoff API for the user-facing JS surface.
 pub async fn desktop_request_human_attention(
     router: &impl NotificationRouter,
@@ -534,9 +534,9 @@ pub async fn desktop_request_human_attention(
 ///      `payload.extras.attention_kind` so downstream UIs can
 ///      re-discriminate.
 ///
-/// See `specs/Public/Agent-Messaging-and-Presence-Adapters.md` § 5.2
+/// See `specs/Agent-Messaging-and-Presence-Adapters.md` § 5.2
 /// (`inbound/human_attention` row) for the wire contract and
-/// `specs/Public/Notification-Routing.md` § "Per-Sink Configuration
+/// `specs/Notification-Routing.md` § "Per-Sink Configuration
 /// Reference" for the AMPA notification kinds.
 #[derive(Debug, Clone)]
 pub struct AmpaAttentionOpts {
@@ -669,7 +669,7 @@ pub fn build_ampa_new_notification(
 /// This is the AMPA cousin of [`request_human_attention`]: it reuses
 /// the same router surface but populates a different source identity +
 /// kind mapping per AMPA v1.1 Milestone E.3 (see the AMPA spec § 5.2,
-/// `specs/Public/Agent-Messaging-and-Presence-Adapters.md`).
+/// `specs/Agent-Messaging-and-Presence-Adapters.md`).
 ///
 /// Returns:
 ///   * `Ok(Some(payload))` when `expect_response == true` and a
@@ -793,7 +793,7 @@ pub fn build_ampa_rate_limit_notification(
 ///
 /// The notification surfaces in the operator's inbox; the adapter is
 /// not blocked on a response (the upstream rate limit clears on its
-/// own).  See `specs/Public/Notification-Routing.md` §
+/// own).  See `specs/Notification-Routing.md` §
 /// "Per-Sink Configuration Reference" for the AMPA rate-limit kind.
 pub async fn ampa_publish_rate_limit<R: NotificationRouter>(
     router: &R,

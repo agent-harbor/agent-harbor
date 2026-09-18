@@ -16,7 +16,7 @@
 //!
 //! @tag session-leadership-migration
 //! @tag switch-os
-//! @spec specs/Public/Session-Leadership-Migration.milestones.org
+//! @spec milestones/Session-Leadership-Migration.milestones.org
 
 use std::sync::Arc;
 

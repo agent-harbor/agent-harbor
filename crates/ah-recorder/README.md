@@ -130,7 +130,7 @@ Tests cover:
 
 ## Specification
 
-See [specs/Public/ah-agent-record.md](../../specs/Public/ah-agent-record.md) for the complete specification.
+See [specs/ah-agent-record.md](../../specs/ah-agent-record.md) for the complete specification.
 
 ## Future Work
 

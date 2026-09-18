@@ -16,7 +16,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/Code-Review-Agents/
+ * **Spec Reference**: specs/Code-Review-Agents/
  *
  * **Usage**:
  * ```typescript

@@ -644,7 +644,7 @@ console.log('stderr:', result.stderr);
 
 - **Jules Documentation**: <https://jules.google/docs/cli/reference/>
 - **Jules Announcement**: <https://developers.googleblog.com/en/meet-jules-tools-a-command-line-companion-for-googles-async-coding-agent/>
-- **Spec Document**: `specs/Public/3rd-Party-Agents/Jules-Cloud.md`
+- **Spec Document**: `specs/3rd-Party-Agents/Jules-Cloud.md`
 - **Interface Definition**: `scripts/cloud-coding-interfaces.ts`
 - **Adapter Implementation**: `scripts/cloud-agents/jules-cloud-adapter.ts`
 

@@ -8,12 +8,12 @@ last_updated: 2026-04-24
 
 ## Summary
 
-A Feature Catalog is a navigable wiki of small org-mode files, one per feature, stored in `specs/Public/<Project>/features/`. The dependency graph is derived by parsing `depends_on` links across files. An auto-generated `Feature-Index.org` provides the full overview.
+A Feature Catalog is a navigable wiki of small org-mode files, one per feature, stored in `specs/<Project>/features/`. The dependency graph is derived by parsing `depends_on` links across files. An auto-generated `Feature-Index.org` provides the full overview.
 
 ## Directory Structure
 
 ```
-specs/Public/<Project>/features/
+specs/<Project>/features/
 ├── Feature-Index.org
 ├── user-authentication.org
 ├── document-editing.org

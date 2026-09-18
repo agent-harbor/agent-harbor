@@ -4,8 +4,8 @@
 //! Cross-platform reflink / block-clone primitive for AgentHarborFS.
 //!
 //! Implements the reflink fast path used by `MaterializationMode::Eager` per
-//! `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` § "Materialization Modes"
-//! and `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Overlay Materialization
+//! `specs/AgentHarborFS/AgentHarborFS-Core.md` § "Materialization Modes"
+//! and `specs/AgentHarborFS/AgentHarborFS.md` § "Overlay Materialization
 //! Modes": the spec calls for "APFS `clonefile`, Btrfs/XFS reflink,
 //! ReFS block cloning"; this module is the single implementation
 //! point for all three.

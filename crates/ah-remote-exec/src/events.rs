@@ -44,7 +44,7 @@
 //! event is dropped (with a `tracing::debug!`) rather than blocking
 //! the command. This matches the "observability MUST NOT alter
 //! command timing" invariant from
-//! `specs/Public/Existing-VM-Fleet-Setup.md` §3.
+//! `specs/Existing-VM-Fleet-Setup.md` §3.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;

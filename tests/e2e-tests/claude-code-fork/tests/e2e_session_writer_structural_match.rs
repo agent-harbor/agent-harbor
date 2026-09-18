@@ -5,7 +5,7 @@
 //!
 //! This module provides comprehensive structural validation tests that verify
 //! ClaudeCodeSessionWriter produces valid Claude Code session files conforming
-//! to the format specification documented in `specs/Research/Claude-Session-File-Format.md`.
+//! to the format specification documented in `docs/research/Claude-Session-File-Format.md`.
 //!
 //! # Test Strategy
 //!
@@ -23,7 +23,7 @@
 //!
 //! # References
 //!
-//! - Claude Code session format spec: specs/Research/Claude-Session-File-Format.md
+//! - Claude Code session format spec: docs/research/Claude-Session-File-Format.md
 //! - ClaudeCodeSessionWriter implementation: crates/ah-agents/src/claude_code/session_writer.rs
 
 use ah_agents::ClaudeCodeSessionWriter;
@@ -55,7 +55,7 @@ fn init_logging() {
 
 /// Parsed Claude Code session entry for structural validation.
 ///
-/// This structure matches the format documented in `specs/Research/Claude-Session-File-Format.md`.
+/// This structure matches the format documented in `docs/research/Claude-Session-File-Format.md`.
 /// Fields use camelCase as per Claude Code's native format.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

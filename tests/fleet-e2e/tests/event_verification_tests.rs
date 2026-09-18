@@ -25,7 +25,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.status.md` (M13.3)
+//! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.3)
 
 use fleet_e2e::CollectedEvent;
 use fleet_e2e::event_verification::{

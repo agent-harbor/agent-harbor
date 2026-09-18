@@ -4,7 +4,7 @@
 //! Communication channel abstraction for Agent Harbor.
 //!
 //! Defines the `CommunicationChannel` trait and supporting types.
-//! See `specs/Public/Communication-Channels.md`.
+//! See `specs/Communication-Channels.md`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -3,7 +3,7 @@
 
 // File format definitions for .ahr (Agent Harbor Recording) files
 //
-// See: specs/Public/ah-agent-record.md for complete specification
+// See: specs/ah-agent-record.md for complete specification
 // Format: Sequence of independent Brotli-compressed blocks with timestamped PTY records
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -29,7 +29,7 @@ pub const REC_AGENT_EVENT: u8 = 5;
 ///
 /// Carries the JSON representation of `AgentHarborFsManifestResponse` from the
 /// REST sync protocol. This stable tag intentionally matches the section kind
-/// allocated by `specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md`.
+/// allocated by `specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md`.
 pub const REC_SNAPSHOT_MANIFEST: u8 = 0x10;
 /// AgentHarborFS CAS blob payload record.
 ///
@@ -51,7 +51,7 @@ pub const EVENT_TAG_SESSION_INFO: u8 = 5;
 pub const EVENT_TAG_SUB_AGENT_START: u8 = 6;
 pub const EVENT_TAG_SUB_AGENT_END: u8 = 7;
 /// Click-to-open-file link spans (source map). Payload is a JSON-encoded
-/// `SessionEvent::LinkSpans`. See `specs/Public/Click-To-Open-File.md`.
+/// `SessionEvent::LinkSpans`. See `specs/Click-To-Open-File.md`.
 pub const EVENT_TAG_LINK_SPANS: u8 = 8;
 
 /// Block header (48 bytes, little-endian)

@@ -321,7 +321,7 @@ describe('Milestone Progress ViewModel Tests', () => {
             ],
             { title: 'Issue Fixing Campaign Milestones', currentMilestone: 'M1' },
           ),
-          path: 'specs/Public/Issue-Fixing.milestones.org',
+          path: 'specs/Issue-Fixing.milestones.org',
         };
 
         const vm = new MilestoneProgressVM(

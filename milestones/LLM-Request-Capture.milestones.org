@@ -1,0 +1,197 @@
+#+TITLE: LLM Request Capture Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 (egress-authorization residency gate) — call the residency engine before every upstream connect and pin policy_version/route_decision_id on the LlmRequest.
+  :last_updated: 2026-07-08
+  :current_milestone: M0
+  :executive_summary: Planned: fail-closed residency egress gate, all-provider-host body scanning, egress capture guard, preflight budget + exactly-once accounting, versioned ProviderObservation.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make transparent LLM request capture a hard security boundary: no provider traffic egresses uncaptured or unauthorized, every request is residency-authorized and budget-reserved before it leaves, all provider-host bodies (inference and non-inference) are scanned, and each captured exchange is a versioned, exactly-once-accountable observation.
+  :related_specs: [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  These milestones harden the request-capture path so a session that reports
+  =full= monitoring provably observed, authorized, and accounted for every
+  provider request. The gate calls the platform Residency-Aware LLM Routing
+  engine (Enterprise-Control-Plane §6) and the standalone billing ledger
+  (Platform-Commercial §5) rather than re-implementing policy; it enforces their
+  fail-closed decisions at the network layer for third-party grants.
+
+* Milestones
+
+** M0: Egress-authorization residency gate
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Mandatory egress-authorization step before **every** upstream connect
+      and before routing to any custom backend, subordinating the "forward
+      original by default" fallthrough to the gate's decision.
+    - [ ] Call the residency policy engine (=residency_engine.authorize(tenant_id,
+      data_region, requested_model?, endpoint_host, endpoint_region)=) and block a
+      denied request with a typed =residency_egress_denied= error (fail closed),
+      never silently forwarding to the original upstream.
+    - [ ] Pin the engine decision (=policy_version=, =route_decision_id=) on every
+      authorized request's =LlmRequest= so an auditor can replay which policy
+      version admitted the egress.
+    - [ ] Apply the gate to **all** provider hosts (inference, non-inference,
+      unknown), non-overridable for a =third_party_no_store= session.
+
+*** Verification
+    - test_name: test_residency_gate_denies_disallowed_region_fail_closed
+      description: A request to an endpoint whose region/contract is disallowed is blocked with residency_egress_denied and never forwarded to the original upstream.
+      status: pending
+    - test_name: test_residency_gate_pins_policy_version_and_route_decision_id
+      description: An authorized request records the engine's policy_version and route_decision_id on its LlmRequest.
+      status: pending
+    - test_name: test_residency_gate_applies_to_noninference_and_unknown_hosts
+      description: The gate authorizes non-inference/telemetry and unknown provider hosts, not only parsed inference endpoints.
+      status: pending
+
+** M1: Outbound body scanning for all provider-host requests
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Run the Outbound Secret Shielding scan on **every** provider-host
+      request body before forwarding, not only on parsed inference bodies.
+    - [ ] Cover non-inference provider endpoints (telemetry, traces, crash/error
+      reports, config uploads) with the same outbound scan even when the endpoint
+      is "forward original".
+    - [ ] In =on= mode, forward an unparseable/unscannable non-inference body and
+      record a =degraded= event (matching shielding =on= semantics).
+    - [ ] In =strict= mode and for any =third_party_no_store= session, block or
+      strip an unparseable/unscannable non-inference payload rather than
+      forwarding unscanned bytes.
+
+*** Verification
+    - test_name: test_noninference_body_is_scanned_before_forward
+      description: A telemetry/crash-report provider body is run through the shielding scan before it is relayed upstream.
+      status: pending
+    - test_name: test_noninference_unscannable_on_mode_degraded
+      description: In on mode an unscannable non-inference body is forwarded and a degraded event is recorded.
+      status: pending
+    - test_name: test_noninference_unscannable_strict_blocked
+      description: In strict/third-party mode an unscannable non-inference body is blocked or stripped, never forwarded unscanned.
+      status: pending
+
+** M2: Egress capture guard and per-agent capture self-tests
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Enforce default-deny for known provider hosts: all provider traffic
+      from the launched process tree traverses the MITM or is blocked, covering
+      every resolved address family (IPv4 + IPv6) for a routed host rather than
+      redirecting one best-effort literal IP.
+    - [ ] Refuse a known-provider connection that cannot be routed through the
+      MITM (Happy-Eyeballs race, IPv6 fallback, alternate resolved address,
+      DNS-over-HTTPS) instead of allowing a direct bypass leak.
+    - [ ] Per-agent capture self-test at session start (and periodically) that
+      issues a known provider-shaped request and confirms it was observed at the
+      MITM.
+    - [ ] On observed capture bypass, downgrade the session capability below
+      =full= (to =degraded=); for a =third_party_no_store= grant, fail the grant
+      rather than run with a monitoring gap.
+
+*** Verification
+    - test_name: test_capture_guard_blocks_ipv6_bypass
+      description: A known-provider connection attempted over an IPv6/alternate address that bypasses the loopback listener is refused, not leaked.
+      status: pending
+    - test_name: test_capture_self_test_confirms_mitm_observation
+      description: The session-start self-test issues a known provider-shaped request and confirms it was observed at the MITM.
+      status: pending
+    - test_name: test_capture_bypass_downgrades_and_fails_third_party
+      description: An observed capture bypass downgrades a trusted session to degraded and fails a third_party_no_store grant.
+      status: pending
+
+** M3: Preflight token-budget gate and exactly-once egress accounting
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Preflight budget gate: estimate the call's maximum tokens (prompt
+      tokens present + request output cap) and reserve that maximum against the
+      authoritative =usage_ledger=, keyed by the request idempotency key so a
+      retry reserves once.
+    - [ ] Block a request whose reservation would exceed the session/grant budget
+      with a typed =budget_exceeded= error before any bytes egress.
+    - [ ] Stream-enforce output caps while relaying, aborting the upstream stream
+      if output exceeds the reserved cap.
+    - [ ] Reconcile on completion: replace the reservation with the provider's
+      authoritative usage keyed by =(logical-call id, provider request id,
+      idempotency key)= so a retry/duplicate reconciles the same ledger row
+      exactly once.
+    - [ ] Persist the provider request id, client idempotency key, and retry
+      lineage on the =LlmRequest= for crash-recovery-safe exactly-once
+      reconciliation; mandatory and fail-closed for a =third_party_no_store=
+      grant.
+
+*** Verification
+    - test_name: test_preflight_reserves_before_forward
+      description: The maximum-token reservation is written to the usage ledger before any request bytes egress upstream.
+      status: pending
+    - test_name: test_budget_exceeded_blocks_before_egress
+      description: A reservation exceeding the session/grant budget blocks the request with budget_exceeded before bytes leave.
+      status: pending
+    - test_name: test_retry_reconciles_once_same_ledger_row
+      description: A retried request sharing the logical-call id and idempotency key reconciles the same ledger row rather than double-counting.
+      status: pending
+    - test_name: test_output_cap_aborts_overrun_stream
+      description: A response stream exceeding the reserved output cap is aborted upstream.
+      status: pending
+
+** M4: Versioned ProviderObservation and golden fixtures
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Emit a versioned =ProviderObservation= (=schema_version=,
+      =parser_version=, =parse_status=, =confidence=, =source_chunks=,
+      =usage_raw=, =usage_normalized=, =unparsed_reason=) rather than an ad-hoc
+      struct.
+    - [ ] Represent unknown/unparsed exchanges explicitly (=parse_status=
+      unparsed/unknown with =unparsed_reason=) instead of dropping them or
+      reporting zero usage.
+    - [ ] Tie each observation to the raw capture chunks it was built from via
+      =source_chunks= for debugging and streaming reassembly.
+    - [ ] Ship per-provider **golden fixtures** (captured request/response bytes →
+      expected =ProviderObservation=) covering happy-path, partial, and
+      unknown/unparsed states.
+
+*** Verification
+    - test_name: test_provider_observation_schema_and_versioning
+      description: ProviderObservation carries schema_version/parser_version and normalized+raw usage fields.
+      status: pending
+    - test_name: test_unparsed_exchange_marked_not_dropped
+      description: An undecodable exchange is emitted as unparsed/unknown with an unparsed_reason rather than dropped or zero-usage.
+      status: pending
+    - test_name: test_provider_golden_fixtures_regression
+      description: Each provider parser reproduces its golden ProviderObservation fixtures, including partial/unknown cases.
+      status: pending
+
+* References
+
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] — canonical capture spec (egress gate, all-host scanning, capture guard, budget gate, ProviderObservation).
+  - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — how captured LlmRequest events reconcile against the usage ledger and feed monitoring capabilities.
+  - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — the outbound scan applied to every provider-host body.
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

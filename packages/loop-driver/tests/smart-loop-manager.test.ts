@@ -10,7 +10,7 @@
  *     answered-or-deferred within the autonomy bias and the session resumes;
  *     all delivery goes through ah session prompt / ah feedback respond.
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
+ * @see milestones/Adaptive-Execution-Loops.milestones.org M4
  * @see packages/loop-driver/src/manager-heartbeat.ts
  * @see packages/loop-driver/src/strategies/smart-loop.ts
  */

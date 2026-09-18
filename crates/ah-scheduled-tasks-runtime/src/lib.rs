@@ -28,7 +28,7 @@
 //! real clock or REST surface.  Production wiring uses
 //! [`SystemClock`] + [`fire_dispatcher::RestFireDispatcher`].
 //!
-//! See [`specs/Public/Scheduled-Tasks.md`] §"Scheduler runtime" for the
+//! See [`specs/Scheduled-Tasks.md`] §"Scheduler runtime" for the
 //! design rationale and the spec's multi-host-coordination notes.
 
 pub mod clock;

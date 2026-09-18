@@ -16,7 +16,7 @@ version). This matches the record-arm resolver
 ``tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs``.
 
 The rolling two-month compatibility window (see the milestone file
-``specs/Public/Multi-Version-Agent-Compatibility.milestones.org``)
+``milestones/Multi-Version-Agent-Compatibility.milestones.org``)
 enumerates each agent's in-window versions, in CHRONOLOGICAL order, in
 ``nix/agent-versions.nix``. That order is authoritative — it is NOT a
 naive semver sort (amp's ``0.0.<epoch>-g<sha>`` and grok's calendar/opaque

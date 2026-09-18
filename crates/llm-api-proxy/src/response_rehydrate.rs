@@ -4,7 +4,7 @@
 //! Outbound Secret Shielding — response-path rehydration (milestones M2 + M5).
 //!
 //! This module implements the **response path** of the tokenization engine
-//! described in `specs/Public/Outbound-Secret-Shielding.md`
+//! described in `specs/Outbound-Secret-Shielding.md`
 //! ("Tokenization engine → Response path"): placeholders the provider echoes
 //! back (e.g. in a tool call the model emits, "write `[AH_TKN_…]` to
 //! `config.yaml`") are replaced with the **real** secret value *before* the

@@ -36,7 +36,7 @@
 //! without an envelope, while JSON tolerates every shape and remains
 //! dev-tool inspectable via `sqlite3`.
 //!
-//! [Delegated Agent Layer §"Database schema"]: ../../../../specs/Public/Delegated-Agent-Layer.md
+//! [Delegated Agent Layer §"Database schema"]: ../../../../specs/Delegated-Agent-Layer.md
 
 use ah_domain_types::delegated_agent::{
     AuditLogEntry, AuditLogLevel, AwaitingReason, DelegatedAgent, DelegatedAgentId,

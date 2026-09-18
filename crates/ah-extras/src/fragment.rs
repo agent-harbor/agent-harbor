@@ -26,8 +26,8 @@
 //! higher layers, and a pinned `extras.<name>.disabled = true` is the fail-safe
 //! that no higher-precedence layer can resurrect.
 //!
-//! See `specs/Public/Extras.md` §"Configuration-Backed Enablement" and
-//! `specs/Public/Configuration.md` §"`[extras]` Section".
+//! See `specs/Extras.md` §"Configuration-Backed Enablement" and
+//! `specs/Configuration.md` §"`[extras]` Section".
 
 use std::collections::{BTreeMap, BTreeSet};
 

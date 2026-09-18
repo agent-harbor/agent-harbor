@@ -31,7 +31,7 @@
 //!   session.
 //!
 //! The MITM LLM proxy and the command-trace shim are deferred to a
-//! follow-up milestone (see `specs/Public/SC8-In-VM-Recording.md` for
+//! follow-up milestone (see `specs/SC8-In-VM-Recording.md` for
 //! the gap list). When neither observer is present, the AHR contains
 //! the raw PTY byte stream plus whatever the agent's own session-file
 //! watcher emits (e.g. codex rollout JSONL).
@@ -903,7 +903,7 @@ fn drop_privs_target_account(configured: Option<&str>) -> &str {
                     "M13: ignoring `agent-session-user` = '{name}' for the privilege-drop \
                      wrapper: that is {}. Using the built-in '{BUILT_IN}' account instead. \
                      The agent session itself is refused outright — see \
-                     specs/Public/Configuration.md 'Agent session identity'.",
+                     specs/Configuration.md 'Agent session identity'.",
                     principal.explanation()
                 );
                 BUILT_IN

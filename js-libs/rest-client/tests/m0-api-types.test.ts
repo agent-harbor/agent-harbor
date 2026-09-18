@@ -143,7 +143,7 @@ describe('test_milestone_progress_types', () => {
       taskId: 'task-123',
       files: [
         {
-          path: 'specs/Public/Feature.milestones.org',
+          path: 'specs/Feature.milestones.org',
           title: 'Feature Milestones',
           currentMilestone: 'M1',
           status: 'in_progress',

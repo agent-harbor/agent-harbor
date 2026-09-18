@@ -5,7 +5,7 @@
 //!
 //! This crate ties the SSH transport building blocks into a single lifecycle
 //! object, [`RemoteSession`], implementing the M1 deliverables of
-//! `specs/Public/SSH-Remote-Sessions.md`:
+//! `specs/SSH-Remote-Sessions.md`:
 //!
 //! 1. **connect** — establish an [`SshRemoteExecutor`] with a live
 //!    ControlMaster (multiplexed connection reused by every later step);
@@ -754,7 +754,7 @@ mod tests {
     /// resolver that `RemoteSession::open` calls before constructing SSH state.
     ///
     /// @tag ah-remote-session ssh-remote-sessions lifecycle idle-timeout
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn managed_idle_timeout_policy_is_finite_and_validated() {
         let mut log = TestLog::new("managed_idle_timeout_policy_is_finite_and_validated");

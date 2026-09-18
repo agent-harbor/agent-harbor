@@ -12,7 +12,7 @@ export default defineConfig(
   globalIgnores([
     // Transpiled third-party artifacts extracted from the AntiGravity IDE
     // bundle while researching its session-file format (see
-    // specs/Research/AntiGravity-Session-File-Format.md). They landed in the
+    // docs/research/AntiGravity-Session-File-Format.md). They landed in the
     // repo ROOT by accident in 779fb0c1b and are machine-generated, so they
     // are neither ours to lint nor part of any tsconfig project.
     'extract_files.js',

@@ -6,7 +6,7 @@
 //! EndpointSecurity (`AUTH_EXEC`) client.
 //!
 //! This is milestone **M1** of the SIP-Off VM Automation initiative
-//! (`specs/Public/macOS-SIP-Off-VM-Automation.milestones.org`). It is a **pure
+//! (`milestones/macOS-SIP-Off-VM-Automation.milestones.org`). It is a **pure
 //! parsing + decision library**: every function here takes a `&str` (the raw
 //! stdout/stderr of a security-posture command) and returns a typed value. It
 //! never shells out, so it builds and unit-tests on any platform, including the

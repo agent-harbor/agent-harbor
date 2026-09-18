@@ -10,7 +10,7 @@
 //! - Hunk headers (@@): `theme.muted` foreground
 //! - Header summary: "+N" in accent, "-N" in error
 //!
-//! See M5 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M5 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Reference Implementation
 //!

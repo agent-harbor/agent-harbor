@@ -14,7 +14,7 @@
  *
  * The view opens at **session** scope (the deep-linked session) and lets the
  * reviewer switch to the containing project or the installation-wide global
- * tier, per `specs/Public/Session-Analytics.md` §"Analytics Screen".
+ * tier, per `specs/Session-Analytics.md` §"Analytics Screen".
  */
 
 import { createMemo, createResource, createSignal, Show } from 'solid-js';

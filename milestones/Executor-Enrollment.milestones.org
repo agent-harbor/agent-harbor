@@ -1,0 +1,225 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Executor Enrollment Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land the round-3 enrollment hardening — the one-process-per-host enrollment-daemon multiplexer (M1) and the executor route-level RBAC verb matrix + policy_decision_log hosted release gate (M2).
+  :last_updated: 2026-07-07
+  :current_milestone: M1
+  :executive_summary: Round-3 enrollment work delivers the per-host multiplexing enrollment daemon (single unit, N per-server connection loops) and the named-verb executor RBAC matrix enforced across all entry points with a durable policy_decision_log.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make executor enrollment a single per-host multiplexing daemon and make user→executor→verb authorization normative — a fixed named-verb permission set enforced on every executor-facing entry point against current DB membership, with every privileged decision pinned in a durable policy_decision_log.
+  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  Implementation plan for the round-3 [[file:../specs/Executor-Enrollment.md][Executor
+  Enrollment]] changes: the §3.9 rewrite to a one-process-per-host enrollment
+  multiplexer, and the §3.4.1 executor route-level RBAC verb matrix with its
+  `policy_decision_log` decision audit. Both build on the existing SPIFFE/mTLS
+  identity layer and the tenant-isolation gate; the named-verb matrix layers on
+  top of tenant scoping, which is necessary but not sufficient.
+
+* Milestones
+
+** M1: One-process-per-host enrollment-daemon multiplexer
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+   The enrollment-agent daemon is ONE process per executor host — not one per
+   session and not one per server (§3.9). The single process multiplexes all of
+   the host's enrollments: N parallel per-`(this executor, remote-server)`
+   connection loops, each with its own SVID / IdentityProvider context / outbound
+   QUIC connection, sharing one systemd unit, one state directory, one set of
+   local IPC sockets, and one router. A legacy one-process-per-server layout is
+   retained only as an explicit compatibility mode.
+
+*** Deliverables
+    - [ ] Single host daemon holding N per-enrollment connection loops selected by
+      the record's `enrollment` selector (§2.2); `ah enroll install` adds a
+      connection loop inside the running daemon rather than spawning a second
+      daemon process.
+    - [ ] Strict per-enrollment isolation: each enrollment's SVID and key
+      material live in the one host daemon but a compromised SVID for one
+      enrollment cannot reach another's connection or state; one QUIC connection
+      per enrollment, session multiplexing at the stream layer (§4.1).
+    - [ ] Shared per-host infrastructure: one systemd unit, one state directory,
+      one `task_manager_sock` + `notification_socket` set, and one router;
+      local processes remain transport-naive (no new local IPC introduced) and
+      the daemon is the only component that knows QUIC/mTLS/SVIDs.
+    - [ ] Per-enrollment outbound AHR batcher coalescing frames across sessions
+      with a single backpressure policy, plus an on-disk buffer that survives a
+      local session crash and replays from the last acknowledged offset on
+      reconnect; one presence-tracking subject per enrollment (§6.7.1).
+    - [ ] Pull-RPC dispatch: the daemon routes server-initiated reads
+      (`GetSessionDiff`, `ReadBranchFile`, live-tail) to the right local service
+      via narrow in-process handlers.
+    - [ ] Legacy one-process-per-server compatibility mode retained only for
+      hosts that cannot run the multiplexing daemon, giving each process a
+      DISTINCT state directory and IPC socket set and accepting the weaker
+      failure semantics; it is not the default.
+
+*** Verification
+    - test_name: enroll_install_adds_connection_loop_not_new_process
+      description: running `ah enroll install` for a second server adds a connection loop inside the running host daemon and does not spawn a second daemon process.
+      status: pending
+    - test_name: per_enrollment_isolation_blocks_cross_enrollment_access
+      description: a compromised SVID for one enrollment cannot reach another enrollment's QUIC connection or state within the single host daemon.
+      status: pending
+    - test_name: host_daemon_multiplexes_multiple_enrollments_over_one_unit
+      description: sessions targeting two enrollments share one systemd unit, one state directory, and one local IPC socket set while each enrollment keeps its own SVID and QUIC connection.
+      status: pending
+    - test_name: legacy_one_process_per_server_uses_distinct_state_dirs
+      description: the compatibility one-process-per-server mode gives each process a distinct state directory and IPC socket set and is not selected by default.
+      status: pending
+
+** M2: Executor route-level RBAC verb matrix + policy_decision_log
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M1
+   :END:
+
+   `user → executor → verb` is normative, not advisory (§3.4.1). Every
+   executor-facing route is gated by a named permission from a fixed verb set,
+   enforced on the receiving server against CURRENT DB membership + roles across
+   CONNECT / WebSocket / REST / server→executor RPC. Every privileged decision —
+   allow and deny — appends a `policy_decision_log` row. The matrix +
+   `policy_decision_log` are a hosted/commercial release gate with same-tenant
+   negative tests.
+
+*** Deliverables
+    - [ ] Fixed verb set gating every executor-facing route: `executor.ssh`
+      (CONNECT tunnel + browser SSH terminal), `executor.exec` (ad-hoc command),
+      `executor.launch_session` (`LaunchSession` placement),
+      `executor.dispatch_process` (`DispatchProcess` / `ah session run`),
+      `executor.read_logs` (logs / live-tail / recordings), `executor.stop`
+      (stop / cancel / terminate), and `executor.admin` (enroll / revoke /
+      reconfigure / feature reannounce / mutate labels); `Claims::roles` maps to
+      permissions through the tenant's role bindings.
+    - [ ] Enforcement at every entry point BEFORE any side effect: the HTTP
+      CONNECT handler, the WebSocket upgrade, every REST route under
+      `/api/v1/executors/*` and the session-control routes, and every
+      server→executor RPC (`LaunchSession`, `DispatchProcess`, `PauseSession`,
+      `StopSession`, `CancelSession`).
+    - [ ] The check is evaluated on the receiving server against current DB
+      membership + roles — never a cached role or a forwarded claim — matching
+      the owner-side re-check rule for destructive actions in
+      Durable-Execution-State-and-HA.md §4.
+    - [ ] `policy_decision_log` table (both dialects) appending a row for each
+      allow AND deny of a privileged verb, pinning `decision_id`, `request_id`,
+      `principal`, `tenant_id`, `executor_id`, `verb`, `decision`, `reason`,
+      `policy_version`, and `access_epoch` (the tenant membership/permission
+      revocation epoch, shared with the emergency-stop degraded mint).
+    - [ ] Hosted release-gate suite with same-tenant negative tests: a user with
+      `executor.read_logs` but not `executor.dispatch_process` is denied
+      `DispatchProcess`; a user removed from the org at `access_epoch e` is
+      denied at `e+1` even holding a still-cached token.
+
+*** Verification
+    - test_name: executor_verb_denied_within_same_tenant_missing_permission
+      description: a same-tenant user holding executor.read_logs but not executor.dispatch_process is denied DispatchProcess before any side effect.
+      status: pending
+    - test_name: revoked_user_denied_at_next_access_epoch_despite_cached_token
+      description: a user removed from the org at access_epoch e is denied at e+1 even holding a still-cached token, because the check re-evaluates against current DB membership.
+      status: pending
+    - test_name: rbac_enforced_across_connect_websocket_rest_and_rpc
+      description: the named-verb check fires at the CONNECT handler, the WebSocket upgrade, REST executor/session-control routes, and every server→executor RPC before any side effect.
+      status: pending
+    - test_name: policy_decision_log_records_allow_and_deny_with_epoch
+      description: each privileged allow and deny appends a policy_decision_log row pinning policy_version, access_epoch, principal, tenant, executor, verb, and outcome.
+      status: pending
+
+** M3: policy_decision_log tamper-evident conformance + executor mutation-identity hop
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M2
+   :END:
+
+   The M2 `policy_decision_log` is conformed to the ECP §1.4 tamper-evident audit
+   contract — a tenant-hashed actor plus a per-tenant hash chain — so the
+   executor RBAC decision log is a first-class audit stream an enterprise
+   customer can verify, not a private table. The same milestone lands the
+   executor `rpc_id` hop of the canonical mutation-identity derivation chain
+   (Durable-Execution-State-and-HA), so a server→executor RPC continues the one
+   mutation identity rather than minting its own.
+
+*** Deliverables
+    - [ ] Conform `policy_decision_log` to the ECP §1.4 tamper-evident contract:
+      the actor is written as a tenant-scoped hash (tenant-hashed actor, no
+      raw cross-tenant-correlatable principal), matching the ECP audit-record
+      shape.
+    - [ ] Each appended row extends a per-tenant hash chain (`prev_hash` →
+      `row_hash`), so a deletion or in-place edit of any decision row breaks the
+      chain and is detectable — the log is tamper-evident, not merely
+      append-intended.
+    - [ ] The executor RBAC decision carries the `rpc_id` hop of the canonical
+      mutation-identity derivation chain: the server→executor RPC extends the
+      inbound mutation identity by its stable `rpc_id` hop key rather than
+      generating an independent id, so the decision is correlatable end-to-end
+      to the originating mutation.
+    - [ ] The hash chain and tenant-hashed actor are verifiable by the ECP audit
+      export path with no raw-principal leakage across tenants.
+
+*** Verification
+    - test_name: policy_decision_log_hash_chain_detects_tamper
+      description: each policy_decision_log row extends a per-tenant prev_hash→row_hash chain; deleting or editing any row breaks the chain and is detected on verification.
+      status: pending
+    - test_name: policy_decision_log_actor_is_tenant_hashed
+      description: the logged actor is a tenant-scoped hash conforming to ECP §1.4, so no raw cross-tenant-correlatable principal is stored and export leaks no raw actor across tenants.
+      status: pending
+    - test_name: executor_rpc_id_hop_extends_canonical_mutation_identity
+      description: a server→executor RPC decision extends the inbound canonical mutation identity by its rpc_id hop key rather than minting an independent id, so the executor decision correlates end-to-end to the originating mutation.
+      status: pending
+
+** M4: connection_epoch fencing token + atomic enrollments.toml upsert
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M1
+   :END:
+
+   Two durability hardenings for the per-host multiplexer. A server-assigned
+   `connection_epoch` fences a stale connection loop from a prior incarnation so
+   it cannot interleave frames with the live connection, and the local
+   `enrollments.toml` record store becomes an atomic, keyed upsert so a crash
+   mid-write never truncates the file and a re-install never appends a duplicate.
+
+*** Deliverables
+    - [ ] Server-assigned `connection_epoch` fencing token: on each (re)connection
+      the server assigns a monotonic `connection_epoch` the daemon MUST echo in
+      every frame; the server drops any frame carrying a superseded epoch, so a
+      stale or duplicated connection loop from a prior incarnation cannot
+      interleave frames with the live one.
+    - [ ] Reconnect adopts the newest `connection_epoch` and abandons in-flight
+      frames stamped with the old epoch rather than replaying them under the new
+      connection, so a takeover is clean and no superseded frame is re-applied.
+    - [ ] Atomic `enrollments.toml` upsert: adding or updating an enrollment
+      record takes a file lock and writes via temp-file + atomic rename, so a
+      crash mid-write never leaves a truncated or half-parsed `enrollments.toml`.
+    - [ ] Records keyed by `(name, URL-hash)`: an `ah enroll install` for an
+      already-present `(name, server-URL)` upserts the existing record in place
+      instead of appending a duplicate, and a name collision across distinct URLs
+      is disambiguated by the URL hash.
+    - [ ] Concurrent upserts from two `ah enroll install` invocations serialize on
+      the lock and merge into the record set (last-writer-merges, not
+      last-writer-wins-whole-file), so neither invocation loses the other's record.
+
+*** Verification
+    - test_name: connection_epoch_supersedes_stale_frames
+      description: after the server assigns a newer connection_epoch on reconnect, a frame echoing a superseded epoch from a prior connection loop is dropped and the reconnect abandons old-epoch in-flight frames.
+      status: pending
+    - test_name: enrollments_toml_upsert_is_atomic_temp_rename
+      description: an enrollment upsert writes via a locked temp-file + atomic rename so a crash mid-write leaves the prior enrollments.toml intact rather than a truncated file.
+      status: pending
+    - test_name: enroll_install_upserts_by_name_url_hash_no_duplicate
+      description: `ah enroll install` for an already-present (name, server-URL) upserts in place keyed by (name, URL-hash) rather than appending a duplicate record.
+      status: pending

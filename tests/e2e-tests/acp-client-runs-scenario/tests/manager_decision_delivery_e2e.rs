@@ -27,7 +27,7 @@
 //!
 //! @tag manager
 //! @tag manager-decision
-//! @spec specs/Public/Manager-Decision-Making.milestones.org
+//! @spec milestones/Manager-Decision-Making.milestones.org
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -374,7 +374,7 @@ async fn e2e_manager_decision_delivered_live_and_dormant() {
     );
     // The continuation is delivered as a `Manager` participant, so it MUST
     // carry the `[from: Manager]` attribution header (Multi-Participant M2
-    // deliverable 1; see specs/Public/Multi-Participant-Sessions.md, the
+    // deliverable 1; see specs/Multi-Participant-Sessions.md, the
     // "Manager-marked messages" section and the sender→header table). This is
     // what lets the receiving agent distinguish a Manager coordination
     // instruction from a human request in its own context.

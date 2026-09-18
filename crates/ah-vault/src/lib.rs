@@ -31,7 +31,7 @@
 //! `temp/` is read or written, so the `ah-credentials` registry behaves exactly
 //! as before. Construction alone never creates the `vault/` directory.
 //!
-//! See `specs/Public/Platform-Login-and-Credential-Sync.md` ("Cryptographic
+//! See `specs/Platform-Login-and-Credential-Sync.md` ("Cryptographic
 //! Architecture", "Storage Layout and Configuration").
 
 #![forbid(unsafe_code)]

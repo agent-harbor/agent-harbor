@@ -2,10 +2,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
 -- Task-Resource-Management M1: the local resource-intent ledger (R1/R2
--- write-ahead). See specs/Public/Task-Resource-Management.md §1 (model:
+-- write-ahead). See specs/Task-Resource-Management.md §1 (model:
 -- branch -> session -> resource -> provider) and §2 (R1 persist-intent-before-
 -- allocation, R2 record-association + confirm-before-terminal), and the M1
--- section of specs/Public/Task-Resource-Management.milestones.org.
+-- section of milestones/Task-Resource-Management.milestones.org.
 --
 -- `resource_branches` is the ownership root: every resource intent is created
 -- FOR a branch, and the branch row MUST be committed before its first intent

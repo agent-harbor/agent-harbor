@@ -1,0 +1,1174 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Unified Test Harness Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: M0-M5 complete. Remaining work: fix AcpHarnessBuilder LocalSet issues, extend matrix coverage to advanced scenarios (M6), vendor Goose (M7-M8)
+  :last_updated: 2026-01-19
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Extend the matrix test infrastructure to support multiple test delivery mechanisms (ACP client, LocalTaskManager, RestTaskManager) with a unified harness abstraction
+  :related_specs: [[file:ACP-Test-Matrix-Refactor.plan.org][ACP-Test-Matrix-Refactor.plan.org]], [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]], [[file:REST-Service/REST-Service.status.md][REST-Service.status.md]]
+  :END:
+
+  The current matrix test infrastructure (from ACP-Test-Matrix-Refactor) runs scenarios
+  through an ACP client that communicates directly with agents via stdio. However, the
+  Agent Harbor architecture supports multiple ways to drive agent interactions:
+
+  1. *ACP Client* (current): Direct stdio JSON-RPC with agents
+  2. *LocalTaskManager*: Events via recording socket + Unix domain socket
+  3. *RestTaskManager*: Events via REST API + SSE streams
+
+  This initiative creates a unified test harness that can run the same scenarios through
+  all three delivery mechanisms, ensuring:
+  - Event parity across all channels
+  - Data pipeline correctness for LocalTaskManager and RestTaskManager
+  - Comprehensive coverage of the Agent Harbor event infrastructure
+
+** Architecture Overview
+
+   #+begin_src
+   ┌─────────────────────────────────────────────────────────────────────────────┐
+   │                         UNIFIED TEST HARNESS                                │
+   │                                                                             │
+   │  ┌─────────────────────────────────────────────────────────────────────┐   │
+   │  │                      TestHarness Trait                               │   │
+   │  │  • send_prompt(prompt) → Vec<TestEvent>                             │   │
+   │  │  • inject_tool_result(tool_id, result)                              │   │
+   │  │  • last_stop_reason() → Option<StopReason>                          │   │
+   │  │  • cleanup()                                                         │   │
+   │  └──────────────────────┬──────────────────────────────────────────────┘   │
+   │                         │                                                   │
+   │         ┌───────────────┼───────────────┬───────────────┐                  │
+   │         ▼               ▼               ▼               │                  │
+   │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐       │                  │
+   │  │ AcpClient   │ │ LocalTask   │ │ RestTask    │       │                  │
+   │  │ Harness     │ │ Harness     │ │ Harness     │       │                  │
+   │  │ (M1)        │ │ (M2)        │ │ (M4)        │       │                  │
+   │  └──────┬──────┘ └──────┬──────┘ └──────┬──────┘       │                  │
+   │         │               │               │               │                  │
+   │         ▼               ▼               ▼               │                  │
+   │  ┌─────────────────────────────────────────────────────┴────────────────┐ │
+   │  │                    Shared Test Infrastructure                         │ │
+   │  │  • Scenario files (tests/scenarios/e2e/*.yaml)                       │ │
+   │  │  • Mock-agent for deterministic responses                            │ │
+   │  │  • LLM API Proxy for API translation testing                         │ │
+   │  │  • TestEvent abstraction for unified assertions                      │ │
+   │  └──────────────────────────────────────────────────────────────────────┘ │
+   └─────────────────────────────────────────────────────────────────────────────┘
+   #+end_src
+
+** Test Setup Configurations
+
+*** ACP Client Harness (Current Implementation)
+    #+begin_src
+    ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+    │ Test Runner  │────▶│ LLM API      │◀────│ Real Agent   │
+    │              │     │ Proxy        │     │ (OpenCode,   │
+    │ ACP Client   │────▶│ (mock LLM)   │     │  Codex, etc) │
+    │ (JSON-RPC)   │     └──────────────┘     └──────────────┘
+    └──────────────┘
+    #+end_src
+
+    - Test runner spawns LLM API Proxy with scenario
+    - Test runner spawns real agent pointing to proxy
+    - Test runner connects via ACP JSON-RPC over stdio
+    - Events received directly from agent stdout
+
+*** LocalTaskManager Harness (New)
+    #+begin_src
+    ┌──────────────────────────────────────────────────────────────┐
+    │ Test Runner                                                  │
+    │                                                              │
+    │  LocalTaskManager.launch_task(params)                        │
+    │    params.acp_stdio_launch_command = "mock-agent --scenario" │
+    │    params.record = true                                      │
+    │                                                              │
+    └──────────────────────────┬───────────────────────────────────┘
+                               │ spawns
+                               ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ ah agent start --agent acp                                   │
+    │   └─▶ mock-agent --scenario scenario.yaml                    │
+    │         │ ACP JSON-RPC (stdout)                              │
+    │         ▼                                                    │
+    │   AcpAgentSession (when AH_TASK_MANAGER_SOCKET is set)       │
+    │     └─▶ ah-acp-bridge::acp_message_to_task_events()          │
+    │           └─▶ TaskEvent                                      │
+    │                 └─▶ task_event_to_session_event()            │
+    │                       └─▶ TaskManagerMessage::SessionEvent   │
+    └──────────────────────────┬───────────────────────────────────┘
+                               │ Unix socket (direct semantic events)
+                               ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ task-manager-socket (/tmp/ah/task-manager.sock)              │
+    │   └─▶ LocalTaskManager.handle_recorder_connection()          │
+    │         └─▶ session_event_to_task_event()                    │
+    │               └─▶ broadcast::Sender<TaskEvent>               │
+    └──────────────────────────────────────────────────────────────┘
+    #+end_src
+
+    *Key Architecture Note*: For ACP agents (mock-agent), the event flow uses direct
+    JSON-RPC parsing via ah-acp-bridge, NOT PTY output parsing. This is much more
+    efficient and reliable:
+
+    - Test runner creates LocalTaskManager and calls launch_task()
+    - TaskLaunchParams specifies mock-agent via acp_stdio_launch_command
+    - `ah agent start --agent acp` runs with AH_TASK_MANAGER_SOCKET env var
+    - *Direct ACP Path*: mock-agent stdout → ah-acp-bridge parses JSON-RPC →
+      TaskEvent → SessionEvent → TaskManagerMessage::SessionEvent → socket
+    - No PTY parsing needed for ACP agents - semantic events are extracted directly
+    - *Critical Path*: Ensure AH_TASK_MANAGER_SOCKET is set to enable direct forwarding
+
+*** RestTaskManager Harness (New)
+    #+begin_src
+    Test Runner
+        │
+        └─▶ RestTaskManager.launch_task(params)
+                │ params.agents[0].acp_stdio_launch_command = "mock-agent --scenario X.yaml"
+                │
+                │ POST /api/v1/tasks
+                │   body: CreateTaskRequest { agents: [{ acp_stdio_launch_command: ... }] }
+                ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ REST Server (ah-rest-server)                                 │
+    │   └─▶ SessionService.create_session()                        │
+    │         └─▶ spawns: ah agent start --agent acp               │
+    │               └─▶ mock-agent --scenario X.yaml               │
+    │                       │ ACP JSON-RPC (stdout)                │
+    │                       ▼                                      │
+    │               SessionStore.broadcast(SessionEvent)           │
+    └──────────────────────────┬───────────────────────────────────┘
+                               │ SSE: GET /api/v1/sessions/{id}/events
+                               ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ RestTaskManager.task_events_receiver()                       │
+    │   └─▶ stream_session_events() via SSE                        │
+    │         └─▶ convert_session_event() → TaskEvent              │
+    │               └─▶ broadcast::Sender<TaskEvent>               │
+    └──────────────────────────────────────────────────────────────┘
+    #+end_src
+
+    - Test runner creates RestTaskManager with REST client pointing to server
+    - launch_task(params) sends CreateTaskRequest with mock-agent via acp_stdio_launch_command
+    - REST server internally handles agent spawning (respects acp_stdio_launch_command)
+    - Events flow: Mock-Agent → REST Server → SessionStore → SSE → RestTaskManager
+    - *Critical Path*: SessionEvent → TaskEvent conversion and SSE streaming reliability
+
+** Event Data Pipeline Analysis
+
+   The event data pipeline must correctly transform ACP protocol messages through
+   multiple conversion stages. Potential issues may exist at each stage.
+
+*** Two Event Paths: Direct ACP vs PTY Parsing
+
+    *IMPORTANT*: For ACP-compliant agents (like mock-agent), Harbor supports a
+    *direct JSON-RPC parsing path* that bypasses PTY output parsing entirely.
+    This path is more efficient and reliable:
+
+    *Direct ACP Path* (for ACP agents like mock-agent):
+    #+begin_src
+    mock-agent stdout (JSON-RPC lines)
+        │
+        ▼
+    AcpAgentSession (ah-agents crate)
+        │ Parses JSON-RPC directly
+        ▼
+    ah-acp-bridge::acp_message_to_task_events()
+        │ Semantic conversion
+        ▼
+    TaskEvent
+        │ task_event_to_session_event()
+        ▼
+    TaskManagerMessage::SessionEvent
+        │ Unix socket (AH_TASK_MANAGER_SOCKET)
+        ▼
+    LocalTaskManager / RestTaskManager
+    #+end_src
+
+    *PTY Parsing Path* (for non-ACP agents like OpenCode, Codex):
+    #+begin_src
+    Agent PTY output (terminal escape codes + text)
+        │
+        ▼
+    PassthroughRecorder
+        │ Screen parsing heuristics
+        ▼
+    TaskManagerMessage::PtyData
+        │ Unix socket
+        ▼
+    LocalTaskManager (requires screen → SessionEvent conversion)
+    #+end_src
+
+    The test harness should leverage the *direct ACP path* for mock-agent testing,
+    as it provides:
+    - Exact semantic events (no parsing heuristics)
+    - Reliable event ordering
+    - Full ACP message coverage
+    - No loss of information
+
+    The `AH_TASK_MANAGER_SOCKET` environment variable enables direct event forwarding
+    in `ah-tui/src/acp_client.rs:spawn_task_event_forwarder()`.
+
+*** Stage 1: Mock-Agent ACP Output
+    - Mock-agent reads scenario YAML
+    - Converts scenario timeline to ACP JSON-RPC messages
+    - Outputs to stdout (for access-point consumption)
+    - *Verified*: Mock-agent already works with ACP client tests
+
+*** Stage 2: Access-Point Message Routing
+    - Receives ACP messages from agent stdout
+    - Routes by sessionId using MessageRoutingContext
+    - Broadcasts to subscribers (recording socket, REST API)
+    - *Potential Issues*:
+      - Message routing may not handle all ACP message types
+      - Session ID extraction may fail for some message formats
+      - Raw JSON backlog may not include all required messages
+
+*** Stage 3a: LocalTaskManager Recording Socket
+    - Recording socket receives SessionEvent via SSZ encoding
+    - TaskManagerMessage protocol wraps SessionEvent
+    - Conversion to TaskEvent via session_event_to_task_event()
+    - *Potential Issues*:
+      - Not all ACP message types may have SessionEvent equivalents
+      - Timestamp conversion may lose precision
+      - Tool execution IDs may not be preserved correctly
+
+*** Stage 3b: REST API SSE Stream
+    - Session store receives events from access-point
+    - Events are converted to ah_rest_api_contract::SessionEvent
+    - SSE endpoint streams events to clients
+    - RestTaskManager converts to TaskEvent
+    - *Potential Issues*:
+      - REST API contract may not support all event types
+      - SSE connection management may drop events
+      - Event ordering may not be preserved
+
+** Goose Vendoring
+
+   Goose is currently excluded from matrix tests due to mock proxy integration issues.
+   Vendoring Goose (similar to codex, opencode) will enable:
+
+   1. Local modifications to fix integration issues
+   2. Consistent builds across environments
+   3. Better debugging of ACP protocol handling
+
+   Goose repository: https://github.com/block/goose
+   - Has nix flake for easy local builds
+   - Supports ACP mode via `goose acp` subcommand
+
+   *IMPORTANT*: Enabling Goose may require fixes in multiple codebases:
+   - *LLM API Proxy* (crates/llm-api-proxy): Goose uses OpenAI-style API; the proxy's
+     response format or streaming behavior may need adjustments
+   - *Goose itself* (vendor/goose): ACP protocol handling, tool execution format,
+     or message routing may need patches
+   - *AgentBehavior trait*: Once Goose works, its quirks must be documented in the
+     agent_types.rs behavior implementation
+
+** Agent Quirks and Behavioral Differences
+
+   The ACP protocol specification defines expected behaviors, but agents do not
+   implement the spec identically. The matrix testing infrastructure handles these
+   differences through the =AgentBehavior= trait.
+
+*** Current Quirk Status
+
+    *Confirmed Quirks* (OpenCode only):
+    | Agent    | Quirk                        | Expected Behavior              | Actual Behavior                |
+    |----------+------------------------------+--------------------------------+--------------------------------|
+    | OpenCode | Cancellation stop reason     | =StopReason::Cancelled=        | =StopReason::EndTurn=          |
+    | OpenCode | Mode update notifications    | Emits =CurrentModeUpdate=      | Does NOT emit mode updates     |
+    | OpenCode | Permission request timing    | Proactive permission requests  | Only on-demand before actions  |
+
+    *Assumed Spec-Compliant* (pending confirmation):
+    - Codex: No quirks documented yet; marked as spec-compliant by default
+    - ClaudeCode: No quirks documented yet; marked as spec-compliant by default
+    - Goose: Excluded from tests; quirks unknown
+
+*** Adapter Pattern and Quirk Handling
+
+    The =AgentBehavior= trait serves as an adapter that allows all agents to pass all
+    scenarios by adjusting expectations based on known quirks. For example:
+
+    #+begin_src rust
+    // In assertions_matrix.rs:
+    pub fn assert_stop_reason_for_agent(actual: StopReason, expected: StopReason, agent: AgentType) {
+        if expected == StopReason::Cancelled {
+            let behavior = get_agent_behavior(agent);
+            let agent_expected = behavior.expected_cancellation_stop_reason();
+            // Compare against agent-specific expected value
+        }
+    }
+    #+end_src
+
+    This means:
+    - If Codex returns =StopReason::Cancelled= → passes (matches spec-compliant assumption)
+    - If Codex returns =StopReason::EndTurn= → fails, revealing a quirk to document
+    - Once documented, the adapter ensures future tests pass with adjusted expectations
+
+*** Current Test Coverage Gap
+
+    The adapter infrastructure is ready, but the *advanced scenarios* are not yet
+    running through the matrix:
+
+    | Scenario Type | Matrix Coverage | Notes |
+    |---------------+-----------------+-------|
+    | Simple prompt | ✅ All agents | matrix_simple.rs |
+    | Tool calls    | ✅ All agents | matrix_tools.rs |
+    | Cancellation  | ❌ OpenCode only | live_advanced.rs hardcodes AgentType::default() |
+    | Mode updates  | ❌ OpenCode only | live_advanced.rs hardcodes AgentType::default() |
+    | Permissions   | ❌ OpenCode only | live_advanced.rs hardcodes AgentType::default() |
+
+    *Action Required*: Convert the advanced tests in =live_advanced.rs= to use the
+    matrix runner. This will either confirm the "spec-compliant" assumptions for
+    Codex/ClaudeCode or reveal quirks that need documenting in =AgentBehavior=.
+
+*** Behavior-Aware Assertions
+
+    The unified test harness must integrate with the existing =AgentBehavior= trait
+    (defined in tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs):
+
+    #+begin_src rust
+    pub trait AgentBehavior: Send + Sync {
+        fn expected_cancellation_stop_reason(&self) -> StopReason;
+        fn emits_mode_updates(&self) -> bool;
+        fn emits_permission_requests_proactively(&self) -> bool;
+        fn known_quirks(&self) -> Vec<&'static str>;
+    }
+    #+end_src
+
+    The =TestHarness= trait implementations should use =AgentBehavior= to:
+    - Adjust expected stop reasons per agent
+    - Skip mode update assertions for agents that don't emit them
+    - Handle permission request timing differences
+
+** Existing Infrastructure to Refactor
+
+   *IMPORTANT*: This initiative is about REFACTORING existing test code, NOT creating
+   parallel implementations. The new =TestHarness= abstraction should wrap and reuse
+   the existing infrastructure in =tests/e2e-tests/acp-client-runs-scenario/=.
+
+*** Existing Source Files (src/)
+
+    | File | Purpose | Refactoring Plan |
+    |------+---------|------------------|
+    | =src/test_template.rs= | Core test orchestration: spawns proxy, agent, ACP client; runs scenario | M1: Wrap in =AcpClientHarness= implementing =TestHarness= trait |
+    | =src/matrix_runner.rs= | Runs tests across multiple agent types with skip/pass/fail aggregation | M5: Extend to support multiple =TestHarness= implementations |
+    | =src/agent_types.rs= | =AgentType= enum, =AgentBehavior= trait, agent capabilities | Reuse as-is; =TestHarness= implementations use this |
+    | =src/assertions_matrix.rs= | Behavior-aware assertions (=assert_stop_reason_for_agent=) | Reuse as-is; =TestHarness= tests use these |
+    | =src/agent_handle.rs= | Manages agent process lifecycle (spawn, kill, env setup) | Reuse in =AcpClientHarness= |
+    | =src/proxy_handle.rs= | Manages LLM API proxy process (spawn, health check) | Reuse in =AcpClientHarness= |
+    | =src/client.rs= | ACP client wrapper (=ClientSideConnection= usage) | Reuse in =AcpClientHarness= |
+    | =src/orchestrator.rs= | Full-stack test orchestrator for live tests | Reference for =RestTaskHarness= |
+    | =src/lib.rs= | Module exports | Update to export new harness types |
+
+*** Existing Test Files (tests/)
+
+    | File | Purpose | Refactoring Plan |
+    |------+---------|------------------|
+    | =tests/matrix_simple.rs= | Matrix test for simple_text scenario across agents | M5: Refactor to use =TestHarness= trait |
+    | =tests/matrix_tools.rs= | Matrix test for tool_call scenarios | M5: Refactor to use =TestHarness= trait |
+    | =tests/matrix_advanced.rs= | Advanced matrix scenarios | M6: Convert to matrix runner with =AgentBehavior= |
+    | =tests/live_advanced.rs= | Advanced tests (cancellation, modes, permissions) | M6: Refactor to use matrix runner |
+    | =tests/live_simple.rs= | Live E2E tests with real LLM | Keep separate (real LLM, not mock) |
+
+*** Key Refactoring Principle
+
+    #+begin_src
+    BEFORE (direct usage):
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ tests/matrix_simple.rs                                          │
+    │   └─▶ matrix_runner::run_matrix_test()                          │
+    │         └─▶ test_template::run_agent_scenario_test()            │
+    │               └─▶ agent_handle, proxy_handle, client (direct)   │
+    └─────────────────────────────────────────────────────────────────┘
+
+    AFTER (via TestHarness abstraction):
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ tests/matrix_simple.rs                                          │
+    │   └─▶ matrix_runner::run_matrix_test_with_harness<H: TestHarness>() │
+    │         └─▶ H::new(config) (AcpClientHarness, LocalTaskHarness, etc.) │
+    │               └─▶ Internally wraps: test_template, agent_handle, etc. │
+    └─────────────────────────────────────────────────────────────────┘
+    #+end_src
+
+    The =TestHarness= trait provides a unified interface, but the implementations
+    REUSE the existing infrastructure code. This is NOT a rewrite.
+
+* Milestones
+
+** M0: TestHarness Trait Definition
+   :PROPERTIES:
+   :status: completed
+   :completed_on: 2026-01-17
+   :depends_on: none
+   :END:
+
+   Define the core TestHarness trait abstraction that will be implemented by all
+   three harness types. This milestone is purely additive - no changes to existing
+   test infrastructure.
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/test_harness.rs
+    - [ ] Define TestHarness trait with methods:
+          - send_prompt(prompt: &str) -> Result<Vec<TestEvent>>
+          - inject_tool_result(tool_id: &str, result: &str) -> Result<()>
+          - last_stop_reason() -> Option<StopReason>
+          - cleanup() -> Result<()>
+    - [ ] Define TestEvent enum abstracting over ACP and TaskEvent:
+          - Text { content: String, ts: DateTime }
+          - ToolUse { name: String, args: Value, execution_id: String, ts: DateTime }
+          - ToolResult { name: String, output: String, execution_id: String, ts: DateTime }
+          - Thinking { content: String, ts: DateTime }
+          - Status { state: TestState, ts: DateTime }
+          - FileEdit { path: String, description: String, ts: DateTime }
+    - [ ] Define TestState enum: Pending, Running, Completed, Failed, Cancelled
+    - [ ] Define HarnessConfig struct for common configuration:
+          - scenario_path: PathBuf
+          - timeout: Duration
+          - working_dir: PathBuf
+    - [ ] Add unit tests for TestEvent serialization/comparison
+
+*** Verification
+    - test_name: test_harness_trait_compiles
+      description: Verify TestHarness trait and associated types compile
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/test_harness.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/test_harness.rs (new)
+
+** M1: ACP Client Harness Implementation
+   :PROPERTIES:
+   :status: completed
+   :completed_on: 2026-01-17
+   :depends_on: M0
+   :limitations: AcpHarnessBuilder has LocalSet constraints - tests manually orchestrate instead of using builder; cannot use MockAgent (requires real agents)
+   :END:
+
+   Implement TestHarness for the existing ACP client approach. This serves as the
+   reference implementation and validates the trait design. The existing matrix
+   tests should be refactorable to use this harness.
+
+   *Test Setup (ACP Client)*:
+
+   The ACP client harness uses the existing test infrastructure:
+
+   1. *Spawn LLM API Proxy*:
+      - Command: `llm-api-proxy test-server --port {port} --scenario-file {scenario} --agent-type {agent}`
+      - Provides mock LLM responses based on scenario
+      - Health check: GET http://localhost:{port}/health
+
+   2. *Spawn Real Agent*:
+      - Agent binary (opencode, codex-acp, claude-code-acp, goose acp)
+      - Environment: OPENAI_BASE_URL or ANTHROPIC_BASE_URL pointing to proxy
+      - Agent connects to proxy for LLM responses
+
+   3. *ACP Client Connection*:
+      - Connect to agent via stdin/stdout pipes
+      - Use agent_client_protocol::ClientSideConnection
+      - Send initialize, newSession, prompt requests
+      - Receive responses and sessionNotification events
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/acp_harness.rs
+    - [ ] Implement TestHarness for AcpClientHarness:
+          - Wrap existing test_template.rs functionality
+          - Convert ACP protocol messages to TestEvent
+          - Handle agent lifecycle (spawn, connect, cleanup)
+    - [ ] Create AcpHarnessBuilder for configuration:
+          - agent_type: AgentType
+          - scenario_path: PathBuf
+          - proxy_port: Option<u16> (auto-allocate if None)
+          - timeout: Duration
+    - [ ] Implement ACP → TestEvent conversion:
+          - SessionNotification::AgentMessageChunk → TestEvent::Text
+          - SessionNotification::ToolCallUpdate → TestEvent::ToolUse/ToolResult
+          - SessionNotification::ThinkingUpdate → TestEvent::Thinking
+          - StopReason → TestState mapping
+    - [ ] Add integration test using simple_text scenario
+    - [ ] Verify existing matrix_simple_text test can use AcpClientHarness
+
+*** Verification
+    - test_name: test_acp_harness_simple_text
+      description: AcpClientHarness runs simple_text scenario successfully
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/acp_harness.rs
+
+    - test_name: test_acp_harness_tool_call
+      description: AcpClientHarness handles tool call scenario
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/acp_harness.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/acp_harness.rs (new)
+    - tests/e2e-tests/acp-client-runs-scenario/src/test_template.rs (reference)
+
+** M2: LocalTaskManager Harness Implementation
+   :PROPERTIES:
+   :status: completed
+   :completed_on: 2026-01-17
+   :depends_on: M1
+   :limitations: multi-turn conversations limited (prompt injection beyond initial launch)
+   :END:
+
+   Implement TestHarness for LocalTaskManager. This tests the event pipeline by
+   using LocalTaskManager.launch_task() with mock-agent as the ACP agent.
+
+   *IMPORTANT*: This milestone may require fixes to the event data pipeline in
+   crates/ah-core/src/local_task_manager.rs and related infrastructure to ensure
+   all ACP message types are correctly converted to TaskEvent.
+
+   *Test Setup (LocalTaskManager)*:
+
+   The LocalTaskManager handles all command construction internally:
+
+   1. *Create LocalTaskManager*:
+      #+begin_src rust
+      let config = AgentExecutionConfig {
+          config_file: None,
+          mcp_config_path: None,
+          recording_disabled: false,  // Enable recording to socket
+      };
+      let task_manager = LocalTaskManager::new(config, multiplexer)?;
+      #+end_src
+
+   2. *Prepare TaskLaunchParams with mock-agent*:
+      #+begin_src rust
+      let params = TaskLaunchParams::builder()
+          .starting_point(StartingPoint::RepositoryBranch { ... })
+          .description("Test scenario")
+          .agents(vec![AgentChoice {
+              agent: AgentDescriptor { software: AgentSoftware::Acp, ... },
+              model: "mock-model",
+              count: 1,
+              acp_stdio_launch_command: Some(AcpLaunchCommand::from_command_string(
+                  "mock-agent --scenario scenario.yaml"
+              )),
+          }])
+          .task_id("test-task-123")
+          .record(true)
+          .build()?;
+      #+end_src
+
+   3. *Launch task and subscribe to events*:
+      #+begin_src rust
+      let result = task_manager.launch_task(params).await;
+      let session_id = result.session_ids().unwrap()[0];
+      let mut rx = task_manager.task_events_receiver(&session_id);
+      #+end_src
+
+   4. *Resulting Command Structure*:
+      LocalTaskManager internally constructs:
+      #+begin_src bash
+      ah agent record \
+        --session-id <session_id> \
+        --task-manager-socket /tmp/ah/task-manager.sock \
+        -- \
+        ah agent start --agent acp \
+          --acp-agent-cmd "mock-agent --scenario scenario.yaml" \
+          --prompt "<description>"
+      #+end_src
+
+   5. *Event Flow*:
+      #+begin_src
+      mock-agent (ACP JSON-RPC stdout)
+          ↓
+      ah agent start (ACP protocol handler)
+          ↓
+      PTY output with embedded events
+          ↓
+      ah agent record (PTY recorder)
+          ↓ TaskManagerMessage::SessionEvent
+      task-manager-socket (/tmp/ah/task-manager.sock)
+          ↓
+      LocalTaskManager.handle_recorder_connection()
+          ↓ session_event_to_task_event()
+      broadcast::Sender<TaskEvent>
+          ↓
+      task_events_receiver() → TestEvent conversion
+      #+end_src
+
+   *Event Pipeline Fixes (Potential)*:
+
+   The following areas may require fixes to pass this milestone:
+
+   1. *ACP Message → PTY Event Detection* (ah-tui record):
+      - Ensure PTY heuristics detect ACP event markers
+      - Or direct SessionEvent passing via recorder protocol
+
+   2. *SessionEvent → TaskEvent Conversion* (ah-core):
+      - File: crates/ah-core/src/local_task_manager.rs (session_event_to_task_event)
+      - Verify all SessionEvent variants are handled
+      - Check timestamp conversion accuracy
+      - Ensure tool execution IDs are preserved
+
+   3. *Recording Socket Protocol* (ah-core):
+      - File: crates/ah-core/src/task_manager_wire.rs
+      - Verify TaskManagerMessage encoding is correct
+      - Ensure message ordering is preserved
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs
+    - [ ] Implement TestHarness for LocalTaskHarness:
+          - Create LocalTaskManager with recording enabled
+          - Construct TaskLaunchParams with mock-agent as acp_stdio_launch_command
+          - Call launch_task() and subscribe to task_events_receiver()
+          - Convert TaskEvent → TestEvent
+    - [ ] Create LocalTaskHarnessBuilder:
+          - scenario_path: PathBuf
+          - working_dir: PathBuf
+          - timeout: Duration
+    - [ ] Implement TaskEvent → TestEvent conversion:
+          - TaskEvent::Status → TestEvent::Status
+          - TaskEvent::Log → (filter/skip or convert to TestEvent)
+          - TaskEvent::ToolUse → TestEvent::ToolUse
+          - TaskEvent::ToolResult → TestEvent::ToolResult
+          - TaskEvent::Thought → TestEvent::Thinking
+          - TaskEvent::FileEdit → TestEvent::FileEdit
+    - [ ] Fix any event pipeline issues discovered during testing
+    - [ ] Document pipeline fixes in this status file
+    - [ ] Add integration test using simple_text scenario
+
+*** Verification
+    - test_name: test_local_task_harness_simple_text
+      description: LocalTaskHarness runs simple_text scenario via LocalTaskManager + mock-agent
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs
+
+    - test_name: test_local_task_harness_tool_call
+      description: LocalTaskHarness handles tool call scenario with correct event ordering
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs
+
+    - test_name: test_local_task_event_parity
+      description: LocalTaskHarness produces same TestEvents as AcpClientHarness for same scenario
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/harness_parity.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs (new)
+    - crates/ah-core/src/local_task_manager.rs (launch_task, session_event_to_task_event)
+    - crates/ah-core/src/agent_executor.rs (get_agent_command, record wrapper)
+    - crates/ah-core/src/task_manager_wire.rs (TaskManagerMessage protocol)
+    - crates/ah-tui/src/record.rs (PTY recorder, socket connection)
+    - crates/ah-core/src/task_manager_wire.rs (potential fixes)
+    - crates/ah-agents/src/session_entry.rs (potential fixes)
+    - crates/mock-agent/src/executor.rs (reference for ACP output)
+
+** M3: Refactor Task Manager Socket Configuration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   After M2 confirms the direct ACP event path works, refactor the configuration
+   mechanism to follow proper CLI architecture patterns.
+
+   *Problem*: Currently, the task manager socket path is configured via the
+   `AH_TASK_MANAGER_SOCKET` environment variable, and the ACP code checks for
+   this env var directly:
+   #+begin_src rust
+   // Current approach in ah-tui/src/acp_client.rs
+   let socket_forwarder = if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+       spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
+   } else {
+       None
+   };
+   #+end_src
+
+   *Goal*: The ACP code should NOT check for environment variables. Instead:
+   1. Configuration should flow through Rust code at instantiation time
+   2. `--task-manager-socket <path>` should be a CLI parameter on every command that needs it
+   3. Environment variables like `AH_TASK_MANAGER_SOCKET` should be handled by clap
+      (or similar) as an alternative way to specify the CLI parameter
+
+   *Refactoring Steps*:
+
+   1. *Add CLI parameter* to relevant commands:
+      #+begin_src rust
+      // Example: ah agent start --agent acp --task-manager-socket /path/to/socket
+      #[derive(Parser)]
+      struct AgentStartArgs {
+          #[arg(long, env = "AH_TASK_MANAGER_SOCKET")]
+          task_manager_socket: Option<PathBuf>,
+          // ...
+      }
+      #+end_src
+
+   2. *Update AcpSessionConfig* to accept socket path:
+      #+begin_src rust
+      pub struct AcpSessionConfig {
+          // ...existing fields...
+          /// Optional path to task manager socket for direct event forwarding
+          pub task_manager_socket: Option<PathBuf>,
+      }
+      #+end_src
+
+   3. *Pass configuration through Rust code*:
+      #+begin_src rust
+      // Instead of env var check, pass config at construction
+      let config = AcpSessionConfig::builder()
+          .agent_command(command)
+          .task_manager_socket(Some(socket_path))  // Explicit configuration
+          .build();
+      let session = AcpAgentSession::new(session_id, config)?;
+      #+end_src
+
+   4. *Remove env var checks from ACP code*:
+      #+begin_src rust
+      // After refactoring in ah-tui/src/acp_client.rs or equivalent
+      let socket_forwarder = if let Some(socket_path) = config.task_manager_socket {
+          spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
+      } else {
+          None
+      };
+      #+end_src
+
+   *Benefits*:
+   - Configuration flows through type-safe Rust APIs, not implicit env vars
+   - Commands are self-documenting (`--help` shows available options)
+   - Easier to test (no global env state to manage)
+   - Library code is decoupled from CLI/env concerns
+   - Clap handles env var fallback automatically
+
+*** Deliverables
+    - name: CLI parameter --task-manager-socket on ah agent start
+      description: Add --task-manager-socket parameter with env fallback via clap
+      status: pending
+      file: crates/ah-cli/src/agent/start.rs
+
+    - name: AcpSessionConfig.task_manager_socket field
+      description: Add optional socket path field to AcpSessionConfig
+      status: pending
+      file: crates/ah-agents/src/acp_session.rs
+
+    - name: Remove env var checks from ACP library code
+      description: Use config field instead of std::env::var() in library code
+      status: pending
+      file: crates/ah-tui/src/acp_client.rs
+
+    - name: Pass socket path through agent executor
+      description: Thread socket path from CLI through to ACP session
+      status: pending
+      file: crates/ah-core/src/agent_executor.rs
+
+    - name: Update ACP.md TaskManager Event Pipeline section
+      description: Update documentation to reflect CLI parameter approach instead of env var checks
+      status: pending
+      file: specs/ACP.md
+
+*** Verification
+    - test_name: Existing tests still pass
+      description: M2 tests pass without changes (env var still works via clap)
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/
+
+    - test_name: No env var checks in library code
+      description: grep confirms no std::env::var("AH_TASK_MANAGER_SOCKET") in crates/ah-agents
+      status: pending
+
+    - test_name: CLI --help shows option
+      description: ah agent start --help shows --task-manager-socket option
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs (add --task-manager-socket parameter)
+    - crates/ah-agents/src/acp_session.rs (AcpSessionConfig field)
+    - crates/ah-tui/src/acp_client.rs (use config instead of env var)
+    - crates/ah-core/src/agent_executor.rs (pass socket path through)
+
+** M4: RestTaskManager Harness Implementation
+   :PROPERTIES:
+   :status: completed
+   :completed_on: 2026-01-17
+   :depends_on: M2
+   :limitations: Uses ScenarioPlaybackOptions (SIMULATION MODE) - does NOT spawn mock-agent or execute any tools; tests HTTP/SSE path only, not the end-to-end ACP→tool execution pipeline
+   :END:
+
+   Implement TestHarness for RestTaskManager. This tests the event pipeline by
+   using RestTaskManager.launch_task() with mock-agent specified in the AgentChoice.
+
+   *IMPORTANT*: This milestone may require fixes to the REST API event handling
+   and SSE streaming infrastructure to ensure all ACP message types are correctly
+   delivered as SessionEvent over SSE.
+
+   *Test Setup (RestTaskManager)*:
+
+   The RestTaskManager uses the same AgentChoice pattern as LocalTaskManager:
+
+   1. *Spawn REST Server*:
+      #+begin_src rust
+      // Spawn REST server (ah-rest-server) with ACP support
+      let server_config = ServerConfig {
+          rest_addr: "127.0.0.1:0".parse()?,  // Auto-allocate port
+          acp: AcpConfig { connection_limit: 10, .. },
+          ..Default::default()
+      };
+      let server = Server::with_state(server_config, deps).await?;
+      let server_addr = server.rest_addr();
+      tokio::spawn(async move { server.run().await });
+      #+end_src
+
+   2. *Create RestTaskManager with REST client*:
+      #+begin_src rust
+      let client = RestClient::new(format!("http://{}", server_addr), auth_config)?;
+      let task_manager = GenericRestTaskManager::new(client);
+      #+end_src
+
+   3. *Prepare CreateTaskRequest with mock-agent*:
+      #+begin_src rust
+      // Mock-agent CLI: mock-agent --scenario <path> [--scenario-name <name>]
+      let request = CreateTaskRequest {
+          prompt: "Test scenario".to_string(),
+          repo: RepoConfig { mode: GitMode::Clone, url: repo_url, branch: "main" },
+          runtime: RuntimeConfig::Local,
+          agents: vec![AgentChoice {
+              agent: AgentSoftwareBuild { software: "acp".into(), .. },
+              model: "mock".to_string(),
+              count: 1,
+              acp_stdio_launch_command: Some(AcpLaunchCommand::from_command_string(
+                  "mock-agent --scenario tests/scenarios/e2e/simple_text.yaml"
+              )?),
+              ..Default::default()
+          }],
+          ..Default::default()
+      };
+      #+end_src
+
+   4. *Launch task and subscribe to SSE events*:
+      #+begin_src rust
+      let response = task_manager.launch_task(params).await?;
+      let session_id = response.session_ids[0].clone();
+      let mut rx = task_manager.task_events_receiver(&session_id);
+
+      // Events arrive via SSE at GET /api/v1/sessions/{session_id}/events
+      while let Ok(task_event) = rx.recv().await {
+          let test_event = convert_task_event_to_test_event(task_event);
+          // ... validate event
+      }
+      #+end_src
+
+   5. *Event Flow*:
+      #+begin_src
+      Test Runner
+          │
+          └─▶ RestTaskManager.launch_task(params)
+                  │ POST /api/v1/tasks
+                  │   body: CreateTaskRequest { agents: [{ acp_stdio_launch_command: "mock-agent ..." }] }
+                  ▼
+          ┌──────────────────────────────────────────────────────────────┐
+          │ REST Server (ah-rest-server)                                 │
+          │   └─▶ SessionService.create_session()                        │
+          │         └─▶ spawns: ah agent start --agent acp               │
+          │               └─▶ mock-agent --scenario scenario.yaml        │
+          │                       │ ACP JSON-RPC (stdout)                │
+          │                       ▼                                      │
+          │               SessionStore.broadcast(SessionEvent)           │
+          └──────────────────────────┬───────────────────────────────────┘
+                                     │ SSE: GET /api/v1/sessions/{id}/events
+                                     ▼
+          ┌──────────────────────────────────────────────────────────────┐
+          │ RestTaskManager.task_events_receiver()                       │
+          │   └─▶ stream_session_events() via SSE                        │
+          │         └─▶ convert_session_event() → TaskEvent              │
+          │               └─▶ broadcast::Sender<TaskEvent>               │
+          └──────────────────────────────────────────────────────────────┘
+                                     │
+                                     ▼
+                        Test harness converts TaskEvent → TestEvent
+      #+end_src
+
+   *Event Pipeline Fixes (Potential)*:
+
+   The following areas may require fixes to pass this milestone:
+
+   1. *REST Server Agent Spawning*:
+      - Ensure AgentChoice.acp_stdio_launch_command is respected
+      - Verify mock-agent is spawned with correct --scenario argument
+
+   2. *REST API SessionEvent Format* (ah-rest-api-contract):
+      - File: crates/ah-rest-api-contract/src/types.rs
+      - Verify SessionEvent enum covers all event types (Status, Log, ToolUse, etc.)
+      - Ensure JSON serialization is correct for SSE transport
+
+   3. *SSE Streaming* (ah-rest-server):
+      - File: crates/ah-rest-server/src/handlers/sessions.rs
+      - Verify SSE connection includes history (backlog) then live events
+      - Check event serialization: `Event::default().event("session").data(json)`
+
+   4. *REST Client Event Reception* (ah-rest-client):
+      - File: crates/ah-rest-client/src/sse.rs
+      - Verify SessionEventStream.connect() handles all event types
+      - Check error handling and automatic reconnection
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs
+    - [ ] Implement TestHarness for RestTaskHarness:
+          - Spawn REST server with ACP support
+          - Create RestTaskManager with REST client
+          - Build CreateTaskRequest with mock-agent acp_stdio_launch_command
+          - Launch task and subscribe to SSE events via task_events_receiver()
+          - Convert TaskEvent → TestEvent
+    - [ ] Create RestTaskHarnessBuilder:
+          - scenario_path: PathBuf
+          - server_port: Option<u16> (auto-allocate if None)
+          - timeout: Duration
+    - [ ] Reuse TaskEvent → TestEvent conversion from M2
+    - [ ] Fix any REST API or SSE pipeline issues discovered during testing
+    - [ ] Document pipeline fixes in this status file
+    - [ ] Add integration test using simple_text scenario
+
+*** Verification
+    - test_name: test_rest_task_harness_simple_text
+      description: RestTaskHarness runs simple_text scenario via mock-agent + REST API
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs
+
+    - test_name: test_rest_task_harness_tool_call
+      description: RestTaskHarness handles tool call scenario with correct event ordering
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs
+
+    - test_name: test_rest_task_event_parity
+      description: RestTaskHarness produces same TestEvents as other harnesses for same scenario
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/harness_parity.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs (new)
+    - crates/ah-rest-server/src/handlers/sessions.rs (potential fixes)
+    - crates/ah-rest-api-contract/src/types.rs (potential fixes)
+    - crates/ah-rest-client/src/lib.rs (potential fixes)
+    - crates/ah-core/src/rest_task_manager.rs (reference)
+
+** M5: Matrix Test Integration with Harness Types
+   :PROPERTIES:
+   :status: completed
+   :completed_on: 2026-01-17
+   :depends_on: M4
+   :notes: Parity tests pass for LocalTask and RestTask harnesses; AcpClient skipped for MockAgent (requires real agents); run_harness_matrix_test() fully implemented
+   :END:
+
+   Extend the matrix test infrastructure to run scenarios across all three harness
+   types, creating a two-dimensional test matrix: [AgentType × HarnessType].
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs
+    - [ ] Define HarnessType enum: AcpClient, LocalTask, RestTask
+    - [ ] Create run_harness_matrix_test() function:
+          - Takes list of harness types
+          - Runs same scenario through each harness
+          - Collects and compares TestEvents
+          - Reports parity or divergence
+    - [ ] Update matrix test files to support harness dimension:
+          - matrix_simple.rs: Add harness_type parameter
+          - matrix_tools.rs: Add harness_type parameter
+          - matrix_multi_turn.rs: Add harness_type parameter
+    - [ ] Create tests/matrix_harness_parity.rs:
+          - Runs key scenarios through all harness types
+          - Asserts event parity (same TestEvents, same ordering)
+          - Reports any divergence for debugging
+
+*** Verification
+    - test_name: matrix_harness_parity_simple_text
+      description: All three harness types produce identical TestEvents for simple_text
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: matrix_harness_parity_tool_call
+      description: All three harness types produce identical TestEvents for tool_read_file
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs (new)
+
+** M6: Advanced Scenario Matrix Coverage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Convert the advanced tests (cancellation, mode updates, permissions) from hardcoded
+   OpenCode-only to run through the matrix runner across all agents. This ensures the
+   =AgentBehavior= adapter is exercised for all agents on all scenario types.
+
+   Currently, =live_advanced.rs= uses:
+   #+begin_src rust
+   let agent_type = AgentType::default(); // Hardcoded to OpenCode
+   #+end_src
+
+   After this milestone, all advanced scenarios will run through the matrix, either:
+   - Confirming spec-compliant behavior for Codex/ClaudeCode
+   - Revealing quirks that need documenting in =AgentBehavior=
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs:
+          - Matrix test for cancellation scenario across all agents
+          - Matrix test for mode_change scenario across all agents
+          - Matrix test for permission_request scenario across all agents
+    - [ ] Refactor live_advanced.rs tests to be parametrized by AgentType:
+          - Extract test logic into reusable functions
+          - Use run_matrix_test() for agent iteration
+          - Apply assert_stop_reason_for_agent() for cancellation assertions
+    - [ ] Update AgentBehavior implementations if tests reveal new quirks:
+          - Document any Codex quirks discovered
+          - Document any ClaudeCode quirks discovered
+    - [ ] Update the Quirk Status table in this file with findings
+    - [ ] Ensure all agents pass all advanced scenarios with adapter-adjusted expectations
+
+*** Verification
+    - test_name: matrix_advanced_cancellation
+      description: Cancellation scenario passes for all agents with behavior-adjusted expectations
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+    - test_name: matrix_advanced_mode_change
+      description: Mode change scenario passes for all agents (or skips non-emitting agents)
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+    - test_name: matrix_advanced_permission_request
+      description: Permission request scenario passes for all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs (refactor)
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs (potential quirk updates)
+    - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs (reference)
+
+** M7: Vendor Goose and Build Integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Vendor the Goose repository to enable local builds and modifications for
+   fixing the mock proxy integration issues.
+
+   *IMPORTANT*: This milestone requires experimentation and debugging across multiple
+   codebases. The Goose agent currently hangs when receiving prompt responses from
+   the mock LLM proxy. Fixing this may involve:
+
+   1. *LLM API Proxy fixes* (crates/llm-api-proxy):
+      - OpenAI streaming response format compatibility
+      - SSE event structure (data: prefix, event types)
+      - Response headers (Content-Type, Transfer-Encoding)
+      - Tool call response format for OpenAI function calling
+
+   2. *Goose codebase modifications* (vendor/goose):
+      - ACP message parsing and validation
+      - Response timeout handling
+      - Streaming response consumption
+      - Tool execution ID handling
+
+   3. *Debugging approach*:
+      - Enable verbose logging in both proxy and Goose
+      - Capture raw HTTP traffic for analysis
+      - Compare with known-working OpenAI API calls
+      - Test with real OpenAI API to isolate proxy vs Goose issues
+
+*** Deliverables
+    - [ ] Add Goose as git submodule in vendor/goose:
+          - git submodule add https://github.com/block/goose vendor/goose
+    - [ ] Update flake.nix to build local Goose:
+          - Add goose-local flake input from vendor/goose
+          - Create goose-local-wrapper similar to opencode-local-wrapper
+          - Add goose-local to aiCodingAgentsForSystem list
+    - [ ] Verify goose-local builds successfully in nix dev shell
+    - [ ] Debug Goose hang issue:
+          - Capture HTTP traffic between Goose and proxy
+          - Compare request/response format with working agents
+          - Identify root cause (proxy format vs Goose parsing)
+    - [ ] Apply fixes to LLM API Proxy if needed:
+          - Document what was wrong in proxy
+          - Ensure fix doesn't break other agents
+    - [ ] Apply fixes to Goose if needed:
+          - Document patches made to vendor/goose
+          - Consider upstreaming fixes to block/goose
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/goose_harness_test.rs
+    - [ ] Test goose-local with simple_text scenario via AcpClientHarness
+
+*** Verification
+    - test_name: test_goose_local_builds
+      description: goose-local binary builds successfully via nix
+      status: pending
+      file: Justfile
+
+    - test_name: test_goose_acp_simple_text
+      description: goose-local runs simple_text scenario via AcpClientHarness
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/goose_harness_test.rs
+
+*** Key Source Files
+    - vendor/goose/ (new submodule)
+    - flake.nix (goose-local input)
+    - crates/llm-api-proxy/src/test_server.rs (potential fixes)
+    - crates/llm-api-proxy/src/openai_routes.rs (potential fixes)
+
+** M8: Enable Goose in All Test Matrix Dimensions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5, M7
+   :END:
+
+   Once Goose is vendored and the unified harness is complete, enable Goose
+   in all test matrix dimensions. This milestone also includes documenting any
+   Goose-specific quirks discovered during testing.
+
+*** Deliverables
+    - [ ] Update matrix_simple.rs to include Goose in agent list
+    - [ ] Update matrix_tools.rs to include Goose (if tool calls work)
+    - [ ] Run simple_text scenario with Goose, observe and document any quirks:
+          - Cancellation stop reason behavior
+          - Mode update emission behavior
+          - Permission request timing
+          - Any other deviations from ACP spec
+    - [ ] Update AgentBehavior implementation for Goose in agent_types.rs:
+          - Implement expected_cancellation_stop_reason()
+          - Implement emits_mode_updates()
+          - Implement emits_permission_requests_proactively()
+          - Populate known_quirks() with discovered deviations
+    - [ ] Run full matrix tests with Goose across all harness types
+    - [ ] Update Quirk Status table in this status file with Goose findings
+    - [ ] Add Goose-specific test scenarios if needed (for unique behaviors)
+
+*** Verification
+    - test_name: matrix_goose_simple_text_all_harnesses
+      description: Goose runs simple_text through AcpClient, LocalTask, and RestTask harnesses
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: test_goose_behavior_documented
+      description: Goose AgentBehavior implementation matches observed behavior
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs (AgentBehavior for Goose)
+    - vendor/goose/ (potential fixes)
+
+* References
+
+  - [[file:ACP-Test-Matrix-Refactor.plan.org][ACP-Test-Matrix-Refactor.plan.org]] - Matrix test infrastructure
+  - [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]] - LLM API Proxy test setup
+  - [[file:REST-Service/REST-Service.status.md][REST-Service.status.md]] - REST API implementation
+  - crates/ah-core/src/task_manager.rs - TaskManager trait definition
+  - crates/ah-core/src/local_task_manager.rs - LocalTaskManager implementation
+  - crates/ah-core/src/rest_task_manager.rs - RestTaskManager implementation
+  - crates/mock-agent/src/executor.rs - Mock-agent ACP implementation
+  - crates/ah-agents/src/session_entry.rs - UnifiedSessionEntry for access-point
+  - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentBehavior trait and quirks
+  - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs - Behavior-aware assertions
+  - https://github.com/block/goose - Goose AI coding agent
+

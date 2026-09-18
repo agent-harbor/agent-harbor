@@ -19,7 +19,7 @@
 //!
 //! # References
 //!
-//! - Status file: specs/Public/VM-Recipes-for-Multi-OS-Testing.status.md
+//! - Status file: milestones/VM-Recipes-for-Multi-OS-Testing.status.md
 //! - M6 acceptance criteria: ah-followerd enroll succeeds, VM appears in followers list
 
 use ah_domain_types::OperatingSystem;

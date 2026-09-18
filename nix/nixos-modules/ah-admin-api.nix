@@ -6,7 +6,7 @@
 # This module secures the systemd credential boundary for ah-admin-api. It is
 # not evidence that every Admin/WebUI operation is ready for a restricted
 # production role: the remaining catalog and authority work is tracked in
-# specs/Public/Org-Team.milestones.org OT8.
+# milestones/Org-Team.milestones.org OT8.
 #
 # Features:
 # - Runtime-only request-role and narrow maintenance-resolver DSNs,
@@ -14,7 +14,7 @@
 # - Explicit bind address and port
 # - Security hardening with systemd sandboxing
 #
-# See specs/Public/Multi-Tenant-Access-Point.status.org M14-M16 for design details.
+# See specs/Multi-Tenant-Access-Point.status.org M14-M16 for design details.
 
 {
   config,

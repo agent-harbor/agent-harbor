@@ -397,7 +397,7 @@ mod tests {
     ///
     /// @tag session-sharing
     /// @tag multi-participant
-    /// @spec specs/Public/Multi-Participant-Sessions.md
+    /// @spec specs/Multi-Participant-Sessions.md
     #[test]
     fn test_prompt_from_field_authorized_and_back_compatible() {
         use ah_rest_api_contract::{ParticipantKind, PromptFrom};

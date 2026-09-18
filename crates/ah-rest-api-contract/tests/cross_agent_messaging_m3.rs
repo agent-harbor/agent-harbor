@@ -6,7 +6,7 @@
 //!
 //! @tag session-sharing
 //! @tag cross-agent-messaging
-//! @spec specs/Public/Cross-Agent-Messaging.md
+//! @spec specs/Cross-Agent-Messaging.md
 
 use std::collections::BTreeMap;
 

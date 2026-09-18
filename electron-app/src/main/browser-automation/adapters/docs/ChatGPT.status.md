@@ -909,7 +909,7 @@ M-ChatGPT-0 (Login Verification)
 
 ## Maildir Export Advanced Features
 
-The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) for detailed specifications.
+The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) for detailed specifications.
 
 ### M-ChatGPT-Export-Incr: Incremental Updates
 
@@ -1224,6 +1224,6 @@ Project metadata stored as `project-info.json` file alongside chat export.
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
-- [ChatGPT.status.md](../../../../../../specs/Public/Cloud-Providers/ChatGPT.status.md) - Status tracking
-- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) - Advanced export features
+- [ChatGPT.status.md](../../../../../../specs/Cloud-Providers/ChatGPT.status.md) - Status tracking
+- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Advanced export features
 - [OpenAI Platform](https://platform.openai.com/docs) - API documentation (for reference)

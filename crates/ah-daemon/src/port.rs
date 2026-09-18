@@ -5,7 +5,7 @@
 //! daemon on demand.
 //!
 //! This is the M2 deliverable from
-//! `specs/Public/Dev-VM-Sessions.md` §_Path-forward_: a programmatic
+//! `specs/Dev-VM-Sessions.md` §_Path-forward_: a programmatic
 //! primitive that callers (notably M4's `run_vm_task`) use to discover
 //! the local daemon's REST endpoint without each call site duplicating
 //! the spawn-and-wait logic that `acp.rs::ensure_unified_daemon` and

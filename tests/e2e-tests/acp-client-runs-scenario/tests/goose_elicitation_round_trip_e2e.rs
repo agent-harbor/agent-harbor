@@ -68,7 +68,7 @@
 //!
 //! @tag agent-question
 //! @tag ra-goose
-//! @spec specs/Public/Agent-Question-Automation.milestones.org
+//! @spec milestones/Agent-Question-Automation.milestones.org
 
 use std::path::PathBuf;
 

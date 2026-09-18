@@ -5,7 +5,7 @@
  * The smart refinement loop: the fixed rigid round with a mostly-stateless
  * Manager injecting judgement between rounds.
  *
- * This is Axis A `smart` as `specs/Public/Adaptive-Execution-Loops.milestones.org`
+ * This is Axis A `smart` as `milestones/Adaptive-Execution-Loops.milestones.org`
  * defines it — "fixed loop + a mostly-stateless Manager injecting judgment",
  * explicitly distinct from `agentic` ("a live agent session drives every step …
  * no fixed loop") — and its M4 deliverable, "run the fixed loop with Manager
