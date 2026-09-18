@@ -282,18 +282,35 @@
           =activation_script_hash= in the manifest still returns 3 with
           "tamper detected" — so the seal gained coverage rather than
           losing it.
-    - [ ] Write `repro.lock`. The bill of materials IS complete now
+    - [-] Write `repro.lock`. The bill of materials IS complete now
           (M2 closed the last of it), and the v2 committed-lock schema does
           carry what would need pinning: `packages = [{ name, version,
           source, selection }]`, the solved graph. What is missing is the
-          input side. `repro lock solve` / `refresh` resolve their inputs
-          from a `repro.solver` sidecar or a compiled recipe adjacent to
-          the lock, and this project has declared no `lockFile`, so there
-          is nothing for the verb to read. The step that closes it is a
-          `lockFile` declaration in `repro.nim` plus a decision about which
-          platform the committed lock describes — the solved graph is
-          per-platform, and this repository is built on three.
+          input side, confirmed by running it: `repro lock solve` in this
+          repository answers "no solver inputs found ... expected a
+          compiled `repro.lock`-adjacent recipe, a `repro.solver` sidecar,
+          or pass --inputs <file>".
 
+          **The platform question is settled, and not by preference.**
+          `SolvedGraphLock` carries a single `platform*: string`, so one
+          lock describes one platform and a repository built on three needs
+          three — selected by the `when` the DSL already resolves in a
+          recipe. There is no "which platform do we pick" decision to make;
+          the schema made it.
+
+          **What is genuinely gating is M1, not a decision.** Declaring the
+          lock file is safe on its own — §5.3 is explicit that an unbound
+          lock file is not an error, it falls through to the workspace lock
+          — but a lock that EXISTS governs resolution. Committing one
+          without running the full suite against it would be pinning a
+          graph nobody has verified builds, and the full suite is exactly
+          the `just test-rust` leg that needs more `target/` than this
+          workstation has. So the order is: M1's runner first, then declare
+          and solve on each platform's own runner, then commit.
+
+          Deliberately not done here for that reason rather than for want
+          of a decision: a committed lock is the one artifact where being
+          wrong is silent and affects everyone who builds afterwards.
 ** M1: Rust toolchain floor
    :PROPERTIES:
    :status: partially_completed
