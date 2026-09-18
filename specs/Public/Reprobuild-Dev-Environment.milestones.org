@@ -1063,11 +1063,38 @@
           =gemini-cli=, =qwen-code=, =amp= and =claude-code-acp= all publish
           an npm package and no release binaries. Lumping them together
           hides that ONE channel closes four agents.
-    - [ ] Define the coding-agent CLI interface taxonomy: executable, config
+    - [-] Define the coding-agent CLI interface taxonomy: executable, config
           directory, credential file, model-provider capability, and ACP/MCP
-          protocol members. The executable member is declared for all eight
-          interfaces; the config, credential, capability and protocol
-          members are not.
+          protocol members. The executable member is declared for all ten
+          interfaces; the rest are not, and the design is now SPECIFIED
+          rather than merely wanted — which was the thing missing, because
+          a member nothing consumes is a claim rather than a contract.
+
+          **The consumer exists and is hard-coded today.**
+          =crates/ah-agents= gives every agent a trait with
+          =config_dir(home)=, =credential_paths()= and =state_dir(home)=,
+          answered in Rust per agent: =amp= returns =~/.config/amp= and
+          =.local/share/amp/secrets.json=, the ACP adapter returns
+          =~/.acp=, Codex has =prepare_session_codex_home=. A sandbox that
+          isolates an agent's credentials needs exactly those paths, so
+          Agent Harbor currently has to know each agent by name.
+
+          **And the finding that shapes the member kind**: these are NOT
+          package contents. A config directory is a runtime location
+          relative to =HOME= on the machine the agent runs on — nothing in
+          the realized prefix. So the existing =files= member is the wrong
+          kind for it, and the taxonomy needs a member that describes where
+          an agent LOOKS rather than what a package CONTAINS. That is a
+          real distinction and it is why this could not be modelled by
+          reusing what the DSL already had.
+
+          What implementing it costs, so the next reader can size it: a new
+          member kind through the DSL's =partitionPackageBody= vocabulary,
+          the interface artifact envelope, and the three provisioning
+          emitters, plus moving =ah-agents='s per-agent answers to read
+          from the catalog. The value is that the catalog becomes the
+          single source of truth for "what does this agent touch", which is
+          the question a sandbox asks.
     - [ ] From-source realizations where upstream permits — Codex CLI,
           Gemini CLI, Qwen Code, Goose, OpenCode — built from canonical
           upstream source and a locked dependency graph rather than repacked
@@ -1516,8 +1543,44 @@
           only its Windows one is pinned; and the WiX payload is
           architecture-neutral but its slice qualifies itself =x86_64= and
           nothing has run it on an arm64 Windows host.
-    - [ ] A clean-machine rehearsal: a host with only =repro= installed
+    - [-] A clean-machine rehearsal: a host with only =repro= installed
           reaches a working Agent Harbor dev env by substitution alone.
+          **Run against a clean STORE rather than a clean machine, and it
+          found two defects that a green run would have hidden.**
+
+          =REPRO_STORE_ROOT= pointed at an empty directory is a clean
+          install in every respect the cache path cares about, and it needs
+          no second machine. Result: **37 packages substituted from the
+          shared cache, 3 cloned from siblings, zero downloads**, with
+          =rustc= and =node= resolving out of the clean store. The three
+          clones are =cargo=, =clippy= and =rustfmt= taking the =rustc=
+          tree, which is the reordering above reaching a fresh host exactly
+          as intended.
+
+          **What it is not.** Same OS, same ambient PATH, network never
+          denied — so it proves the cache SERVES the whole environment, not
+          that a machine without the network could bootstrap. That half
+          still needs the network-deniable worker below, and the two should
+          share it.
+
+          **Defect one, which nearly prevented the rehearsal.**
+          =REPRO_STORE_ROOT= appeared to do nothing: the store stayed at
+          zero bytes while every tool answered from =%LOCALAPPDATA%=. The
+          activation cache key hashed =REPRO_TOOL_PROVISIONING= but not
+          =REPRO_STORE_ROOT=, so the previous run's PATH was replayed and
+          nothing reported a conflict. Fixed in reprobuild; both variables
+          change the emitted PATH and both now key it.
+
+          **Defect two, which only this measurement could find.**
+          =command -v python3= answered out of the user's Scoop shims —
+          with the =python3= package realized and present. python.org's
+          embeddable distribution ships =python.exe= and nothing named
+          =python3=, while the package name, every recipe and the
+          Linux/macOS entries all say =python3=, so the declared toolchain
+          silently was not providing the command anyone invokes. Fixed with
+          =executableAlias=. Invisible in normal use, because the host's
+          python usually works — which is the argument for asking where
+          each tool CAME FROM rather than whether it ran.
 
 *** Verification
     ;; The checks that close this milestone live in reprobuild, not here, so
