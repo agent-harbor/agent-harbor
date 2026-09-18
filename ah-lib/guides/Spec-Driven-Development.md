@@ -103,8 +103,8 @@ Every non-trivial specification suite must maintain an authoritative, alphabetic
 - **Why Agents Need It (Greppable Grounding)**: LLM agents frequently grep the repository when encountering unfamiliar domain concepts, acronyms, or protocol terms. A centralized glossary provides an unambiguous grounding anchor. Without it, agents guess meanings from partial context, leading to subtle semantic drift and hallucinated invariants.
 - **Content Rules**:
   - **Single Term Per Heading**: `### Term Name` formatted for easy grep matching.
-  - **Precise Invariant Definition**: Explain what the term is, what it is *not*, and link to the canonical specification governing it.
-  - **Synonyms & Anti-Patterns**: Explicitly call out deprecated synonyms or prohibited terms (e.g. "*Do not confuse with Task Session*").
+  - **Precise Invariant Definition**: Explain what the term is, what it is _not_, and link to the canonical specification governing it.
+  - **Synonyms & Anti-Patterns**: Explicitly call out deprecated synonyms or prohibited terms (e.g. "_Do not confuse with Task Session_").
 - **Workflow Integration**: Subsystem review bundles (`ah bundle <subsystem>`) routinely include `Glossary.md` as part of the review primer so independent reviewers grade against consistent terminology.
 
 ### 2. Repository Layout & Component Architecture Docs (`Repository-Layout.md` / `Architecture.md`)
@@ -131,4 +131,3 @@ Milestones must be assigned globally unique, greppable identifiers rather than g
   - Prefix with the subsystem, initiative, or campaign acronym.
   - Keep IDs short, hyphenated, and alphanumeric.
   - Never reuse milestone IDs across different milestone files.
-

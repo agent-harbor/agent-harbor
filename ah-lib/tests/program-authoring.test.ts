@@ -170,11 +170,19 @@ describe('the authoring workspace', () => {
   it('checks out a full copy of ah-lib including workflows, review-agents, and root assets', () => {
     const ws = prepareAuthoringWorkspace(tmp);
     expect(ws.workflowFiles).toBeGreaterThan(0);
-    expect(fs.existsSync(path.join(ws.root, 'workflows', 'milestone-execution', 'implementation.md'))).toBe(true);
-    expect(fs.existsSync(path.join(ws.root, 'review-agents', 'Shared-Review-Harness.md'))).toBe(true);
-    expect(fs.existsSync(path.join(ws.root, 'agents', 'manager', 'Heartbeat-Decision.md'))).toBe(true);
+    expect(
+      fs.existsSync(path.join(ws.root, 'workflows', 'milestone-execution', 'implementation.md')),
+    ).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'review-agents', 'Shared-Review-Harness.md'))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(ws.root, 'agents', 'manager', 'Heartbeat-Decision.md'))).toBe(
+      true,
+    );
     expect(fs.existsSync(path.join(ws.root, 'agents', 'Manager-Agent.md'))).toBe(true);
-    expect(fs.existsSync(path.join(ws.root, 'roles', 'implementation', 'lite-prompt.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'roles', 'implementation', 'lite-prompt.md'))).toBe(
+      true,
+    );
     expect(fs.existsSync(path.join(ws.root, 'guides', 'AI-Development-Guide.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-lite-system-prompt.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-full-system-prompt.md'))).toBe(true);
