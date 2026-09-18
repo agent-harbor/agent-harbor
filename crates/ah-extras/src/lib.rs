@@ -30,7 +30,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod active_proxy;
 pub mod audit;
+pub mod capability;
 pub mod enablement;
 pub mod entitlement;
 pub mod floor;
@@ -39,12 +41,14 @@ pub mod manage;
 pub mod market;
 pub mod options;
 pub mod org;
+mod payload;
 pub mod provenance;
 pub mod resolver;
 pub mod revocation;
 pub mod role;
 pub mod schema;
 pub mod store;
+pub mod update_policy;
 
 pub use enablement::{
     DisabledExclusion, EntitlementRefusal, ExtraFacts, ResolvedEnablement, resolve_enablement,
@@ -58,7 +62,10 @@ pub use fragment::{
     clear_disabled, disabled_extras, effective_enabled_set, enabled_flags, has_enabled_key,
     option_value, remove_enabled,
 };
-pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
+pub use market::{
+    PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry, VerifiedArtifact,
+    VerifiedFetch,
+};
 pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
@@ -69,8 +76,8 @@ pub use role::{
     parse_role_without, resolve_role_extras,
 };
 pub use schema::{
-    Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget,
-    McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
+    ActiveProxyPlugin, Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption,
+    InjectTarget, McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
     VersionIdentity, interpolate_options, load_extra,
 };
 pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};

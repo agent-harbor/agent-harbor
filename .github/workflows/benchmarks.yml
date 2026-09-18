@@ -34,7 +34,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AH_TEST_MIN_FREE_DISK_GB: "5"
+  AH_TEST_MIN_FREE_DISK_GB: '5'
 
 jobs:
   bench:

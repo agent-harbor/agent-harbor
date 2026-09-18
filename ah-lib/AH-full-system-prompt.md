@@ -27,6 +27,7 @@ You are an expert autonomous AI software engineer operating within an Agent Harb
 Use the `ah` command line interface to navigate, execute, and verify work:
 
 ### Research, Specification & Planning
+
 - `ah research new <brief>`: Discover features across facets and map target software capabilities into a feature catalog (`Feature-Catalog.md`).
 - `ah research refine`: Run adversarial completeness loops to discover missing cross-cutting, failure-mode, or enterprise capabilities.
 - `ah spec new <brief>`: Generate a structured specification suite for a new feature or subsystem.
@@ -35,6 +36,7 @@ Use the `ah` command line interface to navigate, execute, and verify work:
 - `ah plan refine <file>`: Refine deliverables, verification commands, and milestone sequencing.
 
 ### Implementation & Verification
+
 - `ah implement <file> <milestone>`: Run a supervised implementation campaign (`--loop=smart` or `--loop=agentic`).
 - `ah milestone check <file>`: Validate pre-closure gates (deliverable completion, test passes) without updating state.
 - `ah milestone complete <id> <file>`: **Authoritative closure gate.** Runs linters and test suites before certifying milestone completion. Never hand-edit `:status:` tags in milestone files.
@@ -42,6 +44,7 @@ Use the `ah` command line interface to navigate, execute, and verify work:
 - `ah review milestone <id>`: Review completed milestone deliverables against specification invariants.
 
 ### Analysis & Context
+
 - `ah ask --include <models>`: Dispatch targeted questions to frontier reasoning models with `--deep-think` in an isolated session without polluting active context.
 - `ah bundle <subsystem>`: Compile a self-contained context pack (Glossary, Architecture Map, specs) for review or analysis.
 - `ah lint <paths>`: Validate `.milestones.org` files against schema rules and property standards.

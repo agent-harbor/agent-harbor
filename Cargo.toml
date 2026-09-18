@@ -695,6 +695,10 @@ wait-timeout = "0.2"
 # Cross-platform file locking (for cargo-test-catalog concurrency control)
 fs2 = "0.4"
 
+# Handle-relative, no-follow filesystem access for untrusted Extra payloads.
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+
 # macOS-specific dependencies (used by agentharborfs-* crates)
 core-foundation = "0.10"
 core-foundation-sys = "0.8"

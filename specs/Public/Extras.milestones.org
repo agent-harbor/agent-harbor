@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: **The Extras initiative is complete: EX0–EX7 all landed and the D1–D11 follow-up sweep is finished.** Milestone statuses: EX0/EX1/EX2/EX3/EX4/EX7 `completed`; EX5/EX6 `partially_completed`, each held open by exactly ONE genuinely cross-repo/prerequisite-gated deliverable (below). EX2 flipped to `completed` once D6 delivered its last open item (remote-executor `<agent>-setup` payload delivery); all EX2 deliverables are checked and its three verification tests pass. The follow-up sweep landed: D1 (foreground exec/exit-path Extras teardown), D2 (real file + keychain launch-time credential injectors), D3 (publisher-provenance sidecar feeding the launch trust tier), D4 (registry→local revocation propagation refused at launch), D6 (remote-executor Extra delivery, proven by a REAL docker/podman container round-trip — VM/cloud structurally wired, infra-gated), D7 (`ah credentials refresh --service` live flow), D8 (shipped the first-class `figma-wireframing` Extra in ah-lib + the vault migration, completing EX1), D9 (the SolidJS default-Extras WebUI settings panel + rest-client extras methods, Vitest-covered), and D10 (Marketplace-catalog browse endpoint + `browseMarketplace` client + the `/marketplace` browse page on `apps/agent-harbor.com`). Two items were rigorously investigated and HONESTLY DEFERRED rather than faked — D5 (EX7 fine-grained per-host egress allowlist: the local sandbox has only a coarse `allow_network` boolean and no packet/egress-filter primitive; the nearest scaffold is a DNS-to-loopback name gate, not an egress allowlist; needs the unimplemented Sandbox-Profiles brokered-egress machinery — kept OPEN with two concrete implementation paths) and D11 (optional paid Extras: the `platform/` submodule models no per-Extra entitlement and its billing model is DB-welded in a separate workspace, so an in-repo gate would be an always-allow with an unreachable deny path — recorded as cross-repo with the minimal future in-repo hook). The remaining follow-ups are all non-blocking and prerequisite-gated: the EX5 in-WebUI per-task Extras toggle + in-app Marketplace install (the default-Extras panel D9 and the marketing-site browse D10 landed; the in-GUI install/toggle spans further WebUI wiring), D5 egress allowlist, D11 paid Extras, and VM/cloud remote-executor fidelity. **EX10–EX17 (the corrective series) then renders the approved unification of the two "extras" subsystems into one workspace add-on unit:** EX10 extends `extra.toml` into the single superset (title/readme/[[ui_plugins]]/affects_sessions/[[options]]/superseded_by, folding the Plugin-Framework `ah-extra.json` ExtraBundle in); EX11 moves ALL Extras state — enablement, options, AND the admin disabled/remediation state — into the reform's `config_fragments` table as the `extras` fragment (`extras.<name>.enabled` / `extras.<name>.options.<key>` / `extras.<name>.disabled` keys at the org/team/workspace/repo scopes), so Extras adds NO bespoke tables at all, retiring the ephemeral plugin enablement file to a projection derived from the merged configuration that survives restart; EX12 rides the general merge engine + universal pins (per-extra keys yield the union of the scopes by construction; grants enforced by fragment pins; per-task/per-role overrides + entitlement + disabled-state clamps, the disabled marker being a pinned fragment key); EX13 renders the [[options]] schema into the first schema-driven form (settings scope picker + launch overrides across WebUI/TUI/CLI/REST) writing the `extras.*.options` keys; EX14 gives review roles and session sub-agents their own Extra sets; EX15 adds admin catalog management as one subsystem of the general config reload (`POST /api/v1/config/reload`); EX16 turns removal into a disabled-with-remediation state machine that fails safe; and EX17 closes the open EX5 GUI items (unified Marketplace-install + per-task/per-workspace/repo default editors) over the unified model. These are `planned`; the completed EX0–EX9 + D-sweep narrative above is unchanged. **NOTE:** EX11 and EX12 were reframed onto the Configuration-System Reform — Extras owns the `extras` config fragment (`extras.*.enabled` / `extras.*.options` / `extras.*.disabled` keys) in the reform's `config_fragments` table instead of bespoke `tenant_extras`/`workspace_extra_defaults`/`repo_extra_defaults` tables, resolution rides the general merge engine + universal pins, and Extras adds NO bespoke tables at all — the admin disabled/remediation state is a pinned fragment key too, not a side table; the reframed EX11/EX12 depend on CFG1/CFG3 (and CFG7 for file-valued fields).
-  :last_updated: 2026-07-22
-  :current_milestone: EX10
-  :executive_summary: EX0–EX7 all landed and the D1–D11 follow-up sweep is complete. Statuses: EX0/EX1/EX2/EX3/EX4/EX7 `completed`; EX5/EX6 `partially_completed`, each held open by one genuinely cross-repo/prerequisite-gated deliverable (EX5 in-WebUI Marketplace install/per-task toggle; EX6 optional paid Extras, cross-repo `platform/`). Follow-ups D1/D2/D3/D4/D6/D7/D8/D9/D10 all LANDED with real tests (D6 remote delivery proven by a real container round-trip; D8 completed EX1; D2 completed the keychain/file injectors; D9/D10 built the WebUI panel + Marketplace browse UI). D5 (fine-grained egress allowlist) and D11 (paid Extras) were rigorously investigated and HONESTLY DEFERRED as infra-/cross-repo-gated, not faked. **EX1 is now `completed`:** its two Outstanding Tasks both resolved — D7 wired the service-keyed refresh into a live `ah credentials refresh --service` flow, and D8 promoted the Figma setup off the plaintext `.mcp.json` `FIGMA_API_KEY`. D8 shipped the FIRST-CLASS `figma-wireframing` Extra in the standard library (`ah-lib/extras/figma-wireframing/`, embedded via ah-lib rust-embed — the official Figma HTTP MCP + a `figma-pat bearer_token` credential injected as `env FIGMA_API_KEY` + the `figma-wireframing` skill) plus a *Migrating the Figma setup* subsection in `specs/Public/Extras.md` documenting the `ah credentials add --service figma …` → `ah extras add figma-wireframing --from …` transition; **no real secret was migrated** (the `.mcp.json` entry held an `${FIGMA_API_KEY}` env *reference*, not a token) and the non-breaking `.mcp.json` env-reference entry was LEFT in place for current devs. Two new tests pass: `verify_shipped_figma_wireframing_extra_loads` (`load_extra` over the shipped dir) and `verify_shipped_figma_wireframing_extra_installs_via_add_from` (the real `ah extras add --from` binary). EX4 resolves & injects the effective Extra set at agent launch: EX4a wired the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single unit-testable seam in `AgentStartArgs::run` (`crates/ah-cli/src/agent/extras_launch.rs`) — resolve under the EX3 monotonic floor and FAIL CLOSED (before any vault access) on a withheld/missing/unresolvable Extra (no partial injection); materialize the per-agent artifacts on the local executor and fold skills/MCP into the launch config; inject each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); record effective-set provenance (no secret); and tear down on session end via an RAII guard. EX4b landed the FLAGSHIP `e2e_extra_live_in_real_session_via_llm_proxy`, which drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all three ran and PASSED, confirmed deterministic across 4 consecutive runs): every cell proves the launch-machinery guarantees over the real `ah` launch (effective set + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal), and the MCP-capable Claude Code cell proves the load-bearing model-facing chain — the hermetic fixture MCP tool surfaces in the proxy-captured `tools`, `.mcp.json` is materialized, the injected `figma-pat` is OBSERVED by the agent-spawned MCP (proving the secret reached the session sandbox), and `--without` removes it. The per-agent HOME-relative materialization gap that previously blocked EX4 is FIXED: `CodexAgent::prepare_launch` finalizes the isolated `CODEX_HOME` up front and materializes EVERY session artifact into it — the MCP `config.toml` (`configure_mcp_servers` targets the finalized home, not `config.home_dir/.codex`) and the Extra skills (`skills/<name>/SKILL.md` under the finalized home) — so for a host-home custom-`--llm-api` launch they land in the `codex-custom-api-homes/<uuid>` home Codex actually reads; a companion fix routes non-interactive custom-`--llm-api` launches over the plain HTTP Responses wire (auto-disabling Codex's WebSocket variant, unit-covered). The flagship's Codex cell DETERMINISTICALLY asserts the Extra skill + MCP config land in that isolated `CODEX_HOME`, that Codex CONSUMES it (Codex seeds its own `.system` skills + a `[projects]` trust entry there), AND that the skill's name + description surface in the model instruction surface of a real proxy-captured request. On Codex's current default model (`gpt-5.6-sol`) the top-level `tools` are the orchestration meta-tools (`exec`/`wait`/`request_user_input`/`collaboration`), which are MODEL-forced (chosen by `ModelInfo.multi_agent_version` + code-mode, overriding `features.multi_agent`/`multi_agent_v2` for a fresh top-level `codex exec`), so there is NO supported flat-single-agent config to pin — and none is needed: the skill catalog lives in the instruction surface (a developer block), is loaded synchronously (awaited) at session init, and surfaces deterministically. The earlier "nondeterministic omission" was an artifact of the test's first-developer-block-only extractor; `extract_system_prompt` now concatenates every system/developer/instruction block, so the later skill-catalog block is inspected and the Codex model-facing surface is a hard assertion. Background: EX0 shipped the source-format-neutral Extra model; EX1 extended the vault for named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate, and EX2b proved (proxy-captured real-agent requests) that a materialized Extra surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the monotonic policy floor. EX5a then landed the user-facing management surface — the `ah extras` CLI (list/info/add/remove/install/publish, matching CLI.md) and the `/api/v1/extras` REST endpoints — over a single shared service relocated into `ah-extras` (`floor`/`store`/`manage`) so the CLI, launch path, and REST server never diverge on the security-critical floor; add-from-file reduces to the EX0 `load_extra` primitive plus an array-aware, dedup-by-name write of `[extras] default` at the chosen scope, and both unit verifications pass. EX5b then landed the real-agent e2e `e2e_ah_extras_add_from_file_then_real_session_via_proxy`, which forks the EX4b flagship harness but drives the REAL `ah extras add --from` CLI (asserting it lands the store tree AND appends `[extras] default`) before launching a real agent through the LLM API Proxy — matrixed across Codex / Claude Code / OpenCode, all three ran and PASSED — so the CLI add-from-file is proven to share the one integration-tested add-from-file → live-session path. EX5 remains `partially_completed`: its only outstanding deliverable is the GUI/web default-Extras panel, deferred honestly (the WebUI TypeScript REST client has no extras methods and `webui/app` has no installed `node_modules` here, so a real, Vitest-covered SolidJS panel spans three packages plus a dependency install; the Marketplace-browse half depends on EX6). EX6 is `partially_completed`: EX6a landed the Marketplace BACKEND — signed, versioned, content-addressed publishing (ed25519 over `(name, version, content_hash)` under `AH/extra/publish/v1`, artifact `<registry>/<name>/<version>/{extra.toml, payload…, extra.sig, publisher.toml}` + `publishers.toml` trust anchor), a genuine `publication.approve` gate over a minimal-but-real org-context grant slice (`OrgContext` roles→grants union + `"*"` wildcard) that denies + audit-logs an unauthorized outward publish, ungated org-internal `.ah/org/extras/` distribution, and a fetch→verify→add-from-file install that reduces to the EX0 primitive — all through the shared `ah-extras::manage` into the `ah extras publish|install` CLI and the `/api/v1/extras` REST surface (golden regenerated + green); `verify_marketplace_publish_requires_publication_approve` passes. EX6b then landed the real-agent e2e roundtrip `e2e_marketplace_install_roundtrip_via_proxy`, which forks the EX5b harness and drives the REAL `ah extras publish --marketplace --as <publisher>` CLI (asserting the signed, versioned artifact + `publishers.toml` trust anchor landed in a hermetic local registry) then the REAL `ah extras install --marketplace` CLI (fetch → verify ed25519 signature → add-from-file, asserting store tree + `[extras] default`, NOT a direct `--from`) then a real `ah <agent>` launch through the LLM API Proxy over the installed Extra — matrixed across Codex / Claude Code / OpenCode, all three ran and PASSED, deterministic across two runs, needing no EX6a backend change. Both EX6 verification tests pass. D10 (this pass) then BUILT the website Marketplace browse UI deliverable and its prerequisite REST surface — a real Marketplace-catalog browse endpoint (`GET /api/v1/marketplace/extras`, `Registry::list_published`, tested contract + regenerated golden), a `browseMarketplace` TypeScript client method (Vitest), and a `/marketplace` browse/search page on `apps/agent-harbor.com` surfacing each Extra's declared capabilities + credential scopes (render-tested via the app's `node:test`/`renderToStaticMarkup` harness; the site builds static). EX6 stays `partially_completed` only because the remaining listed deliverable — optional paid Extras, cross-repo in `platform/` — is unbuilt (matching the standard where an unbuilt-but-listed deliverable keeps a milestone `partially_completed`). EX7 — the FINAL milestone — is now `completed`: it makes third-party trust explicit at the coarse-but-real level. Install-time signature verification now runs under a configurable `TrustPolicy` (`[extras.trust]`) that refuses/warns/allows an UNSIGNED source per policy while never weakening EX6a's always-verify Marketplace path; the manifest's declared MCP egress URLs + credential scopes are surfaced for review (`ah extras info` + the `ExtraInfo` REST contract) and — the load-bearing part — ENFORCED at launch by `confine_to_declared_capabilities`, which fails a launch closed (before any disk write) if the translator would materialize/inject any MCP server, credential, plugin, or skill beyond the resolved manifests; a source-trust-tier (`trust_tier_for_launch`) tags a launch third-party when any effective Extra came from an untrusted repo scope and clamps that session's `allow_network=false` at the `start.rs` sandbox sites (keeping fail-closed credential injection); and a `revocations.toml` + `ah extras revoke` is refused at both install (`Registry::fetch_verified`) and launch (`resolve_launch_extras`), fail-closed. Both EX7 verification tests pass. The single honest limitation — tracked as a non-blocking Outstanding Task, not faked — is that the coarse `allow_network` clamp turns third-party network egress entirely off rather than allowing only the declared MCP egress hosts, because the local sandbox has no per-host egress allowlist and Inbound-Agent-Policies is spec-only in Rust (the fine-grained allowlist needs the unimplemented Sandbox-Profiles machinery). With EX7 landed, EX0–EX7 are all complete and the D1–D11 follow-up sweep is finished. D11 — optional paid Extras — is the LAST deferred item and is honestly recorded as CROSS-REPO (`platform/`), NOT implemented in-repo: the platform models no per-Extra entitlement (`action_decision` gates coarse plan-tier + dunning + freshness for compute `NewPaidProvisioning`, with no product/SKU dimension; the price catalog enumerates only executor compute SKUs), and its entitlement model is DB-welded behind forced-RLS in a separate workspace, so an in-repo `EntitlementSource` gate would have no real production backing to inject — an unreachable deny path = the fake-check theater this initiative refuses. It is left as-is with a precise cross-repo boundary + minimal future in-repo hook in EX6's Outstanding Tasks. The remaining follow-ups are all genuinely cross-repo / infra-gated and non-blocking: the deferred EX5 WebUI panel, D5 the EX7 fine-grained per-host egress allowlist (needs Sandbox-Profiles brokered egress; kept OPEN with concrete paths), D11 paid Extras (above), and VM/cloud remote-executor fidelity. The EX6 website Marketplace browse UI LANDED in D10. **EX10–EX17 is the corrective series that unifies the two "extras" subsystems into ONE workspace add-on unit:** EX10 makes `extra.toml` the single superset (adds title/readme/[[ui_plugins]]/affects_sessions/[[options]]/superseded_by and folds the Plugin-Framework ExtraBundle in, one install path); EX11 moves ALL Extras state — enablement, options, AND disabled/remediation — into the reform's `config_fragments` `extras` fragment (`extras.<name>.enabled` / `extras.<name>.options.<key>` / `extras.<name>.disabled` keys at the org/team/workspace/repo scopes; depends on CFG1/CFG3), so Extras adds NO bespoke tables, retiring the ephemeral plugin enablement file to a projection derived from the merged configuration that survives restart; EX12 rides the general merge engine + universal pins (per-extra keys are a union of the scopes by construction; grants enforced by fragment pins; overrides + entitlement + disabled-state clamps; depends on CFG1); EX13 renders the [[options]] schema into the first schema-driven form with a org/team/workspace/repo scope picker + launch overrides (WebUI/TUI/CLI/REST) writing the `extras.*.options` keys; EX14 adds per-role/sub-agent Extra sets; EX15 adds admin catalog management as one subsystem of the general admin-gated config reload (`POST /api/v1/config/reload`) returning a per-subsystem catalog diff; EX16 turns admin removal into a disabled-with-remediation state machine that fails safe (no injection of a disabled session Extra; a remediation card for a disabled UI plugin); and EX17 closes the open EX5 GUI items over the unified model. All eight are `planned`; the EX0–EX9 + D-sweep record above stands unchanged.
+  :next_steps: Stop at completed EX18e as requested; EX18 itself remains open. Independent review, mutations, focused tests, standalone platform, lint and normal hooks pass at merge1c952/platform42e3; root regression failed/incomplete and full-spec qualification failed. At review completion, diagnostic bd089 is published and current integration/feature are local. Publication/latest-dev, macOS lock-open ENOENT, persisted grants, atomic installation, runtime integration and Unix/CI acceptance remain open.
+  :last_updated: 2026-09-17
+  :current_milestone: EX18
+  :executive_summary: EX18e packaging/inspection completed with parent acceptance; focused/mutation, platform, lint and normal hooks pass at 1c952. Root failed/incomplete; full-spec, Unix/CI, publication and EX18 install/runtime acceptance remain open.
   :END:
 
 * Introduction
@@ -2963,6 +2963,409 @@
     `cargo check` validated). RESIDUAL: the launch-dialog `onApply` consumers are
     still placeholders — the structured `extras` rides on `LaunchOptions` for the real
     create-call to consume unchanged.
+
+** EX18: Per-Part Capability Grants + Per-Plugin Update Authorization
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: EX10 EX11 EX12 EX17
+   :complexity: large
+   :END:
+
+   Replace the coarse =privileged= install decision with explicit, canonical,
+   per-part capability envelopes while retaining =privileged= as a compatibility
+   warning/lower-trust clamp. Add the three durable update policies requested by
+   the product design, with a package default and per-plugin overrides, and make
+   all typed runtime handlers consume the same resolved grants.
+
+*** Deliverables
+    - [ ] Add a versioned capability registry and deny-unknown-fields request /
+      grant types. Canonicalize names and structured scopes before comparison;
+      derive requests for credentials, MCP servers, agent-native plugins, UI
+      plugins, and Active Proxy plugins. Distinguish =required= from =optional=.
+    - [ ] Store approvals and update policy in the existing =extras= config
+      fragment: per =(extra, part_type, part_id, publisher)= grants, package
+      default policy, and per-plugin overrides. Apply ordinary precedence and
+      pins; repository input may narrow/select but never approve or widen.
+    - [ ] Resolve =effective = signed request ∩ owner approval ∩ admin ceiling ∩
+      runtime support=. A missing required grant yields an honest
+      =grant-blocked= installed part; optional denied facilities are absent.
+      Brokered calls re-check the revision-bound envelope and audit their use.
+    - [ ] Implement =only-manual-update= (safe default),
+      =auto-update-only-with-the-same-capabilities= (exact canonical envelope),
+      and =auto-update-always= (explicit advance consent to same-publisher
+      capability growth within hard ceilings). Publisher/key change, signature,
+      revocation, entitlement, pin, protocol/platform support, and any capability
+      the host cannot confine remain hard blockers for every policy.
+    - [ ] Preserve the Extra as one immutable signed artifact. Evaluate every
+      changed plugin override plus the package default for non-plugin content;
+      update automatically only when all affected subjects permit it. Never mix
+      files from two Extra versions or hot-swap a frozen session runtime.
+    - [ ] Extend =ah extras install/info/grants/update-policy= and the shared REST
+      service with requested/approved/effective envelopes, provenance, grant
+      approval/revocation, package/per-plugin policies, and explicit high-risk
+      consent for =auto-update-always=. Migrate existing installs to no implicit
+      optional grants and =only-manual-update= without widening authority.
+    - [ ] Every test in this milestone creates one unique full-output log and
+      prints only its path and size on failure, per the repository test contract.
+
+*** Verification
+    - test_name: capability_envelopes_are_canonical_and_fail_closed
+      file: crates/ah-extras/tests/capability_grants.rs
+      description: Semantically equal scopes with different serialization/order compare equal, scope widening/narrowing and capability removal compare different, unknown capabilities fail closed, and the test writes its complete output to a unique log.
+      status: passing
+    - test_name: install_approval_is_per_part_and_repo_cannot_grant
+      file: crates/ah-extras/tests/capability_grants.rs
+      description: A signed mixed Extra is installed with selected optional grants; a required-denied plugin is grant-blocked, other valid parts remain honest, a repository attempt to approve/widen is rejected, and owner/admin approval activates only the intended revision-bound envelope.
+      status: pending
+    - test_name: update_policy_matrix_is_atomic_across_plugin_types
+      file: crates/ah-extras/tests/update_policy.rs
+      description: Table-driven candidates exercise all three policies across unchanged, added, removed, widened, and narrowed capability envelopes; any changed part that blocks keeps the whole signed Extra pending, auto-update-always remains inside hard ceilings, and no mixed-version tree is produced.
+      status: pending
+    - test_name: every_plugin_runtime_receives_only_the_effective_grants
+      file: crates/ah-extras/tests/runtime_grant_projection.rs
+      description: Agent-native, UI, and Active Proxy fixture handlers receive only the management plane's effective grant fingerprint; the coarse privileged flag cannot authorize a broker call and revocation prevents subsequent access.
+      status: pending
+
+*** Implementation Details
+    Extend the EX10 closed part registry rather than adding capability parsing to
+    each UI/CLI caller. The =extras= config-fragment projection is the source of
+    truth; runtime-specific launch/enablement files remain derived caches. The
+    update comparator consumes canonical registry values and returns an
+    explainable decision containing every policy subject and blocker for EX19.
+
+    2026-09-16, first library slice on upstream 89dccd20: added public
+    =capability= and =update_policy= modules in =ah-extras=. Scope is the strict
+    version-1 registry, canonical equality, four-way resolution, typed publisher
+    identity, and pure atomic policy decisions. Integration tests exercise the
+    public APIs; they do not simulate a successful install or claim an actual
+    approval, signature, administrator ceiling, or sandbox was enforced.
+    Native full-package verification passed 78/78 tests, zero skipped, using the
+    real =test-rust-package-focused ah-extras --locked --retries 0 --build-jobs 1=
+    recipe and its resource/PostgreSQL wrappers. All 15 new public-library tests
+    ran. The first run's strict-parser test exposed Serde's ignored unknown fields
+    on an internally tagged unit variant; a strict empty-struct variant fixes it
+    without weakening the assertion. Unique test logs persist under the private
+    Cargo target's =test-logs/extras-capabilities= directory.
+    At author handoff, distinct review and mutation testing were pending. The atomic policy
+    matrix passes at the pure decision layer; the original installed-artifact
+    and runtime integration verification below remains pending, not substituted.
+    Scoped Clippy (=--locked -p ah-extras --all-targets -- -D warnings=),
+    Rustfmt and diff whitespace checks passed. Markdown lint passed all 444
+    configured specs after materializing 17 unchanged tracked symlink stubs in
+    this Windows checkout. Static Org lint passed with the existing older CLI
+    helper; this is not a newly built CLI or a full root/platform suite result.
+
+    Independent review at upstream =5e5361099= added metadata-only package consent,
+    same-textual-ID/different-plugin-type policy isolation, and independent
+    snapshot publisher account/key rejection tests, plus exact host/tool/digest
+    negative scope rows. All 81 package tests passed before and after 11 selected
+    production mutations; each mutant compiled and failed real assertions. Exact
+    SHA-256 restoration of both production modules was checked before the final
+    run. Review found no production defect; no tests were ignored or weakened.
+    The reproducible mutation table, logs, and current gate details are recorded
+    in [[file:Active-Proxy-Campaign.plan.org][the campaign continuation plan]].
+    Full =lint-specs= was attempted natively and fails on three diagnostics in an
+    unchanged vendored README; it is not a successful full spec gate. Current
+    root/platform suite evidence and protected-dev PR acceptance remain pending,
+    as do the original real installed-artifact and runtime verifications above.
+    Final native hooks at =2daa2e4b1= execute both-workspace Clippy and a freshly
+    built CLI Org check successfully. The native rustfmt fallback is not counted
+    as a pass; the real batch formatter reports two unchanged-upstream defects in
+    platform =7b31264=. Both baseline gate failures remain recorded in the plan.
+    Parent authorization covers a scoped unmerged candidate commit, not full EX18
+    completion or bypassing the protected branch's required CI and review.
+
+    EX18b (2026-09-16, separate author branch at =bcaf6d991=) adds the actual
+    immutable artifact prerequisite: shared bounded no-follow capture of all
+    declared bytes, authenticated portable executable markers, non-forgeable
+    point-in-time verification results, no-clobber version reservation and
+    complete-signature discovery. Skills-only v1 addresses remain stable; old
+    incompletely signed UI artifacts require a new signed release. Real signed
+    integration tests cover frozen bytes/key, tamper, stale inputs, collisions,
+    hostile paths, limits, native links and absent execution. Exact native
+    evidence (106 native passes, 24 compiled semantic mutation kills), completed
+    broad native attempt (20,478 root passes, 375 failures/timeouts, 82 nextest
+    skips; 579 platform passes, zero skips), runtime-skip distinctions and pending
+    Unix/full-suite-green/CI gates are in
+    [[file:Active-Proxy-Campaign.plan.org][the EX18b campaign ledger]].
+    This does not implement authenticated persisted grants, current activation
+    checks, or an atomic installed-store/config transaction; EX18 remains open.
+    Review also bounds generated metadata and shared revocation reads, rejects
+    duplicate publisher IDs and unknown revocation fields, and bounds declaration
+    overlap work. Legacy signatures authenticate the tuple, not the account
+    string; account-selected designations cannot become account-bound grants
+    until explicit account-authenticated evidence is implemented.
+
+    EX18c (2026-09-16) implements that explicit distinction: new publications
+    sign the account plus captured tuple in =AH/extra/publish/v2=; strict sidecar
+    selection never tries another scheme. Immutable verified evidence exposes
+    a signed account only for v2. Genuine v1 remains readable without becoming
+    account-bound approval, and both Extra schemes now use strict Ed25519
+    verification. The credential-provenance API is unchanged. Independent
+    fixed wire vectors, real shared-key relabel rejection, strict sidecar and
+    immutable staging tests are recorded in the EX18c continuation ledger.
+    Independent review, mutation results and current regression qualification
+    are not inferred from EX18b; authenticated approval/install/runtime work
+    remains open.
+    Author native results are 112/112 Extras, 14/14 crypto, one vault-provenance
+    consumer and four HTTP lifecycle/browse consumers, all with zero skips.
+    Strict all-target package Clippy, actual package formatting, scoped specs,
+    detailed campaign Org lint and normal native hooks pass. Full spec lint
+    still fails at the unchanged vendor README; optional detailed checking of
+    this older Extras plan reports 38 existing path references. A real macOS
+    concurrency failure on the preceding published head also remains open with
+    an unknown cause. Exact evidence and limitations are in the continuation
+    ledger; none is waived by these focused author passes.
+
+    Independent review (2026-09-16/17) found no production defect in EX18c and
+    killed nine distinct compiled mutants at real runtime boundaries: account
+    omission, UTF-8 framing, permissive legacy/v2 weak-key verification,
+    scheme fallback, legacy evidence promotion, advisory disagreement,
+    unknown fields and the missing-selector compatibility default. Exact
+    authored production hashes were restored. Complete restored packages pass
+    112/112 Extras and 14/14 crypto; the real vault and HTTP consumers pass
+    1/1 and 4/4 respectively, all with zero nextest/runtime skips. The existing
+    same-key test retains all assertions but now attacks the real registry
+    before checking its lower-level wrappers. The macOS concurrency assertion
+    retains its exact condition and success counts, adding only bounded
+    diagnostic context; its underlying failure is NOT declared fixed. Review
+    mutation reproduction, retained logs and JUnit hashes are in the campaign
+    ledger. Original EX18, current full-suite/Unix and protected-dev acceptance
+    remain open; no approval/grant/runtime integration is inferred.
+    Review strict package Clippy, actual package formatting, scoped specs,
+    fresh detailed campaign validation and all eleven applicable unchanged
+    native hooks pass. Eight hooks have no matching files. No hook edits source;
+    the full spec gate still reports its three unchanged vendor diagnostics.
+    Candidate commit authorization does not waive any original acceptance gate.
+
+    EX18d (2026-09-17) adds diagnostic context only for the unresolved macOS
+    concurrent-registration ENOENT. The pinned no-follow/open implementation
+    and Apple sources do not establish its cause. A real lock-path obstruction
+    tests the operation label, original I/O source and failed-generation
+    isolation, with a genuinely signed next-generation positive control.
+    Concurrency assertion conditions, no-follow/hard-link policy and signed bytes
+    are unchanged; no retries or speculative race correction are introduced.
+    The count assertion now reports bounded errors as well, after current-head
+    macOS CI failed with six successes instead of eight before individual errors
+    were visible. Final native Extras and formatting pass (113/113, zero skips);
+    strict Clippy and normal hooks passed before that assertion-message-only
+    delta. Exact author/reviewer gate provenance and the pending operation-level
+    macOS rerun are tracked in the campaign ledger. SYNC4's signed
+    =7d4bc4bdb8ad4edcdad6e07d83983a67ad349a6e= is published in PR546, not landed.
+
+    Independent EX18d review strengthens the lock-open negative control with a
+    separate real filesystem error, comparing both its kind and raw OS code.
+    Four real source mutants fail at the intended label, source-preservation,
+    error-kind and raw-code assertions; production is restored after each.
+    Restored native Extras passes 113/113 with zero skips and actual package
+    Rustfmt, strict all-target crate Clippy and final normal Windows hooks pass.
+    Full spec lint and this file's stronger test/path-reference checks retain
+    their existing errors; exact scope is recorded in the campaign ledger.
+    Operation-level macOS evidence remains pending. Diagnostic publication is followed by
+    EX18e typed Active Proxy Extra packaging while that macOS evidence is obtained;
+    the cause, actual correction and original full acceptance gates remain open.
+
+    EX18e (2026-09-17) is the bounded typed packaging prerequisite, developed at
+    local signed merge =715bbd24817bb2f8b896502337ad0cc670ab77d6= after published
+    diagnostic =bd089f9204a822ae3d6d50f4460b8a955a8559a7= and upstream
+    =5d42dfaff0f014dd3ba6a17ec23e401afe1e62c4=. Platform stays at clean
+    =85c20fd7248045480fc9f40b9ac4efe7a321459a=. Earlier gates are historical,
+    not evidence for this new merge epoch. Test-first deliverables and results
+    live in the EX18e campaign section: strict typed manifests, bounded captured
+    executable/resource bytes, account-authenticated requested envelopes,
+    rule-scoped same-capability comparison and shared inert CLI/HTTP/Marketplace
+    inspection. Dedicated runtime, owner approval, atomic store/config changes
+    and full EX18/M1/campaign qualification remain unimplemented/open.
+
+    Frozen-source native author gates pass: Extras 115, domain 188, contract 245
+    (five unchanged ignored idempotency placeholders), CLI four and HTTP four;
+    all non-contract selections have zero skips. Relevant strict four-library
+    all-target Clippy and CLI library/binary/affected integration Clippy pass.
+    The broader five-crate all-target lint retains the unchanged Windows VM
+    helper failure; native shell overrides do not establish =env.ps1= activation.
+    Normal Windows hooks pass all 24 owned paths; stronger optional reference
+    checks retain this ledger's 38 existing errors. Exact logs, schema collision
+    regression, provisional failures and remaining independent review are
+    recorded in the EX18e campaign section. Stop at EX18e after that review.
+
+    Independent EX18e review now uses local signed integration =1c952d2df=
+    and clean platform =42e3da588=, not the preceding author epoch. Current
+    focused gates pass: Extras 116, domain 188, contract 245 (five unchanged
+    ignored placeholders), real CLI four and HTTP four. Five production
+    semantic mutants and one contained CLI fixture-isolation mutant are
+    killed; the originally surviving digest mutation drove a new direct
+    unsigned-capture regression, with restoration positives. No assertions
+    or test selection were weakened. The actual unqualified root regression
+    attempt records 44 failures and three completed timeouts, plus three
+    stuck terminating tests; it is failed/incomplete with no fresh root JUnit.
+    Exact-runner cleanup allowed the ordinary standalone platform leg to run:
+    644/644 pass, zero skips, including real PostgreSQL/RLS fixtures and all five
+    platform contract tests. Both-workspace =just lint-rust= and strict
+    five-crate all-target Clippy pass. Unchanged normal hooks pass all 24 feature
+    paths, including root all-feature Clippy and a freshly built CLI's milestone
+    lint, with no source rewrites (2378-byte review hook log). The parent accepted
+    only the five EX18e packaging/inspection deliverables; the normal milestone
+    completion metadata gate passed (347-byte completion log), without claiming
+    another test execution or full-regression success. EX18e is completed.
+    Read-only
+    changed-path formatting passes; the current full spec gate still fails,
+    with different diagnostics from the historical author run. Exact logs,
+    test counts, cleanup ownership and limitations are in the EX18e campaign
+    section. EX18 itself, persisted grants, atomic installation and runtime
+    integration stay open; the user stopping boundary remains EX18e only.
+
+    Fresh diagnostic macOS job =105021428698= narrows the unresolved failure to
+    =open publisher registration lock .publishers.lock: No such file or directory
+    (os error 2)=, before held-handle metadata and locking. It reports 114 run,
+    113 pass, one failure, zero skips. This evidence does not establish the
+    filesystem cause or justify relaxing link policy/retrying publication; no
+    speculative race fix is part of EX18e.
+
+*** Key Source Files
+    - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.
+    - crates/ah-extras/src/update_policy.rs - Whole-artifact update-policy decision core.
+    - crates/ah-extras/src/payload.rs - Bounded immutable byte/mode capture and materialization.
+    - crates/ah-extras/src/market.rs - Signed verification evidence and immutable publication.
+    - crates/ah-extras/src/revocation.rs - Shared bounded fail-closed install/launch policy reads.
+    - crates/ah-extras/tests/verified_payload.rs - Real signed artifact and filesystem regressions.
+    - crates/ah-extras/tests/account_signatures.rs - Account-bound registry verification and legacy evidence separation.
+    - crates/ah-vault-crypto/src/sign.rs - Distinct legacy and account-bound Extra domains with strict verification.
+    - crates/ah-vault-crypto/tests/extra_signatures.rs - Independent wire vectors and real weak-key verification controls.
+    - crates/ah-extras/tests/capability_grants.rs - Canonicalization, isolation, and intersection tests.
+    - crates/ah-extras/tests/update_policy.rs - Policy matrix and independent hard-block oracle.
+    - crates/ah-extras/tests/support/mod.rs - Unique retained test output and panic/error logging.
+
+*** Outstanding Tasks
+    - [ ] Complete protected-dev PR acceptance and current root/platform regression gates;
+      independent mutation review and restored package tests pass, but are not
+      a full-suite claim. Resolve/qualify the unchanged full-spec-gate failure.
+    - [ ] Derive requests from each real typed manifest adapter; persist authenticated
+      approval/provenance and policy in the shared extras fragment with ordinary pins.
+    - [ ] Connect install/info/grants/update-policy CLI and REST workflows, collect
+      explicit high-risk advance consent, and migrate old installs without widening.
+    - [ ] Project revision-bound effective grants into every runtime, re-check broker
+      use, audit, and enforce revocation; then prove the signed mixed-Extra install
+      and repository-cannot-grant integration cases. These remain unimplemented.
+    - [ ] EX18 remains open until all original deliverables and verification pass;
+      this library slice does not close the milestone or its EX17 dependencies.
+
+** EX19: Marketplace Update Reconciler + Level-Triggered Notification Source
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX15 EX18
+   :external_prereqs: Notification Routing A.8
+   :complexity: large
+   :END:
+
+   Turn blocked/manual update candidates into durable standing conditions. Reuse
+   Notification Routing's generic category/generation/suppression support (A.8)
+   rather than creating an Extras inbox table or ephemeral toast path.
+
+*** Deliverables
+    - [ ] Reconcile installed identities against the highest eligible signed
+      candidate after catalog reload, at startup, periodically, and after a
+      grant/update-policy change. Produce one explainable decision per installed
+      instance with publisher/artifact identity, affected parts, capability
+      diff, policy result, hard blockers, and permitted actions.
+    - [ ] Publish =ExtraUpdateAvailable= in Inbox category =Updates= with stable
+      installed-condition correlation and canonical candidate generation
+      =version + artifact digest=. Same-generation evaluations update in place;
+      a newer candidate supersedes/retracts the old generation and alerts again.
+    - [ ] Implement candidate list, exact-candidate manual approval, suppress,
+      and unsuppress endpoints/CLI. Approval revalidates the signature, artifact,
+      publisher, capability decision, and hard blockers immediately before the
+      atomic install; stale/superseded actions return a conflict with current
+      state.
+    - [ ] Persist exact-generation suppression through Notification Routing,
+      scoped to viewer + installed instance. Suppression removes only that
+      viewer's active row/badge, remains auditable, affects no other admin, and
+      automatically stops matching when a newer version arrives.
+    - [ ] Retract a live generation after install, uninstall, revocation,
+      ineligibility, or catalog removal. Preserve the last good candidate state
+      and mark it stale when reconciliation fails rather than fabricating a
+      cleared condition.
+    - [ ] Treat changed bytes for the same publisher/name/version as an immutable
+      Marketplace trust failure; do not mint a new generation under the same
+      semantic version to evade suppression.
+    - [ ] Every test creates a unique full-output log and prints only path/size on
+      failure.
+
+*** Verification
+    - test_name: marketplace_reconciler_is_level_triggered_and_idempotent
+      file: crates/ah-rest-server/tests/extras_update_reconciliation.rs
+      description: Repeated startup/reload/periodic reconciliation of one manual candidate yields one live Updates notification whose payload updates in place; install/removal retracts it; failures retain a marked-stale last-good row; a unique log captures all server output.
+      status: pending
+    - test_name: suppressed_update_resurfaces_only_for_a_new_generation
+      file: crates/ah-rest-server/tests/extras_update_suppression.rs
+      description: User A suppresses version 1.2.0+digest across a server restart while user B still sees it; repeated 1.2.0 reconciliation stays suppressed for A; version 1.3.0 creates a fresh active row/badge for both; unsuppress restores a still-live generation.
+      status: pending
+    - test_name: manual_update_action_revalidates_exact_candidate
+      file: crates/ah-rest-server/tests/extras_update_reconciliation.rs
+      description: Approving the exact pending artifact installs it atomically, while stale digest, publisher change, revocation, new hard blocker, and same-version byte mutation are rejected without changing the installed tree or clearing the true condition.
+      status: pending
+
+*** Implementation Details
+    The reconciler is a Marketplace source that consumes EX18's pure decision
+    engine. Notification Routing owns persistence, generation-aware suppression,
+    recipient isolation, and badge eligibility; Extras owns whether a candidate
+    exists and whether approval can install it. This separation keeps notification
+    acknowledgment from accidentally changing package state.
+
+** EX20: Capability Approval UI + Inbox Updates Tab End-to-End
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX18 EX19
+   :external_prereqs: Notification Routing A.8 and A.9
+   :complexity: large
+   :END:
+
+   Deliver the user-visible capability/update lifecycle in the OSS Marketplace
+   framework and the shared tabbed Inbox, with commercial gating only where the
+   existing paid/multi-tenant boundary requires it.
+
+*** Deliverables
+    - [ ] Extend Marketplace detail/install with per-part required/optional
+      capability review, requested/approved/effective provenance, package policy
+      default and per-plugin overrides. Label the compatibility =privileged=
+      summary "Capability-bearing"; never present it as blanket trust.
+    - [ ] Require confirmation for =auto-update-always= explaining its future
+      same-publisher capability delegation and hard ceilings. Show
+      =grant-blocked= parts and remediation without pretending they loaded.
+    - [ ] Evolve the global Input Required affordance into a tabbed Inbox while
+      preserving task behavior. Add a distinct =Updates= tab, active count/badge
+      visible on every screen, split accessible counts, active/suppressed filters,
+      candidate detail, approve/install, and "Suppress this version" confirmation.
+      Update notifications change the badge but never trigger Input Required's
+      auto-open behavior.
+    - [ ] Make close/read/ack navigation presentation-only. The row persists until
+      the level clears or the exact generation is suppressed; suppression hides
+      it from the active badge for that viewer; a newer version resurfaces.
+    - [ ] Extend both REST clients/viewmodels and the TUI/CLI projections without
+      inline fetch logic. Keep OSS/local behavior available and retain billing/
+      other-org gates only for paid and multi-tenant administration.
+    - [ ] Every component/integration/e2e test writes a unique full-output log and
+      reports only path/size on failure.
+
+*** Verification
+    - test_name: marketplace_install_records_capabilities_and_plugin_update_policies
+      file: webui/app/src/routes/(app)/__tests__/marketplace.capabilities.test.tsx
+      description: The install dialog groups capabilities by typed part, supports optional narrowing, shows effective clamps, defaults to manual, records independent plugin policies, warns before auto-update-always, and renders a required-denied part grant-blocked.
+      status: pending
+    - test_name: inbox_updates_tab_is_level_triggered_and_accessible
+      file: webui/app/src/components/inbox/__tests__/updates-tab.test.tsx
+      description: Input Required behavior remains intact; an update contributes to the global split-count badge, close/read does not clear it, exact-version suppression removes only the active generation into the Suppressed filter, and a newer generation restores the active row and badge with accessible labels.
+      status: pending
+    - test_name: e2e_marketplace_update_candidate_approval_and_suppression
+      file: crates/ah-rest-server/tests/extras_update_webui_e2e.rs
+      description: Against a real in-process REST server and signed local Marketplace, install a mixed-plugin Extra with grants/policies, publish intermittent newer candidates, observe the Updates tab API, suppress one exact version across restart, publish a newer version, approve it, and verify the atomic installed tree/effective grants/notification retraction end-to-end.
+      status: pending
+
+*** Implementation Details
+    The definitive screen contract is
+    [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]] and the
+    tabbed Inbox behavior is mirrored in [[file:WebUI-PRD.md][WebUI-PRD.md]].
+    Use the shared REST client and Notification Routing state; do not fork update
+    state into component-local storage.
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.

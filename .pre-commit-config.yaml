@@ -7,7 +7,7 @@
 # It uses `language: system` hooks that rely on tools being in PATH,
 # allowing it to work on:
 #   - Linux/macOS: Tools provided by the Nix devshell
-#   - Windows: Tools installed via winget/chocolatey/scoop
+#   - Windows: Tools provided by the Reprobuild dev environment
 #
 # Installation:
 #   prek install --install-hooks
@@ -58,13 +58,10 @@ repos:
         # hook runs. Python takes argv straight from CreateProcess.
         entry: python3 scripts/hooks/check-added-large-files.py
         language: system
-        # Exclude vendored third-party files and source-controlled lockfiles that exceed the size limit.
-        # `.yarn/releases/` holds the Yarn binary `.yarnrc.yml`'s `yarnPath`
-        # points at. Committing it is how Yarn 4 pins itself -- the version
-        # every contributor and every CI runner uses is the one in the tree,
-        # not whatever `corepack` resolves that day -- so it is a lockfile
-        # that happens to be executable, and belongs beside `yarn.lock` here.
-        exclude: (^third_party/detours-rs/|^yarn\.lock$|^\.yarn/releases/)
+        # Retain vendor and exact root lockfile exclusions. The pinned Yarn
+        # executable is checked by path, size and digest in the shared hook;
+        # excluding its directory would also admit unreviewed executable bytes.
+        exclude: (^third_party/detours-rs/|^yarn\.lock$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
 

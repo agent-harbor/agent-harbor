@@ -902,12 +902,12 @@ Governs how system instructions, operational boundaries, and role personas are d
 
 Third-party agents differ in their CLI flags and protocol support for system instructions. Agent Harbor distinguishes between **dedicated system prompt delivery** (passing instructions via agent CLI flags or API system fields) and **regular prompt assembly** (prepending instructions into the initial user prompt turn):
 
-| Mode | Behavior | Target CLI Flag / Mechanism | Adapter Requirement |
-|---|---|---|---|
-| `auto` (default) | Automatically selects `lite` if the target adapter supports system prompt appending; otherwise selects `full` if system prompt replacement is supported; otherwise falls back to `assembly`. | Dynamic based on adapter capability probe. | None (always succeeds). |
-| `lite` | Appends workspace operational rules, testing policies, and closure gates to the agent's built-in system prompt. Preserves the vendor's internal tool instructions and reasoning habits. | `--append-system-prompt <file\|text>` | Requires `Capability::AppendSystemPrompt`. Falls back to `assembly` if absent. |
-| `full` | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions. | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
-| `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation. | Standard prompt stdin / argument. | None (universal fallback). |
+| Mode                       | Behavior                                                                                                                                                                                     | Target CLI Flag / Mechanism                                    | Adapter Requirement                                                             |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `auto` (default)           | Automatically selects `lite` if the target adapter supports system prompt appending; otherwise selects `full` if system prompt replacement is supported; otherwise falls back to `assembly`. | Dynamic based on adapter capability probe.                     | None (always succeeds).                                                         |
+| `lite`                     | Appends workspace operational rules, testing policies, and closure gates to the agent's built-in system prompt. Preserves the vendor's internal tool instructions and reasoning habits.      | `--append-system-prompt <file\|text>`                          | Requires `Capability::AppendSystemPrompt`. Falls back to `assembly` if absent.  |
+| `full`                     | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions.                                                                                          | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
+| `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation.                                                               | Standard prompt stdin / argument.                              | None (universal fallback).                                                      |
 
 #### Why Delivery Mode Matters
 
@@ -965,6 +965,7 @@ lite-prompt = "ah-lib://roles/planning/lite-prompt.md"
 #### Fallback Behavior
 
 When an agent adapter is invoked:
+
 1. Agent Harbor evaluates the effective `system-prompt-mode` for the active role (checking `prompts.roles.<role>.system-prompt-mode`, then `prompts.system-prompt-mode`, defaulting to `auto`).
 2. The agent adapter inspects its capability matrix (`crates/ah-agents/src/traits.rs`):
    - If `lite` is requested and the adapter supports `AppendSystemPrompt`, the resolved `lite-prompt` file path is passed via the adapter's append flag.

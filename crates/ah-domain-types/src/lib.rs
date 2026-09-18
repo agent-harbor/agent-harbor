@@ -10,6 +10,7 @@
 //! These types represent the business domain entities and should be
 //! UI-agnostic, reusable across different contexts.
 
+pub mod active_proxy;
 pub mod agent;
 pub mod browser_profile;
 pub mod cli;
@@ -23,6 +24,7 @@ pub mod desktop_requests;
 pub mod desktop_session;
 pub mod executor_features;
 pub mod experimental_features;
+pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod login_surface;
 pub mod mcp;

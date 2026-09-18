@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -373,6 +374,7 @@ class WatcherPassivityTests(unittest.TestCase):
 
         attempts: list[str] = []
         working = None
+        self.record(f"resolved ps: {shutil.which('ps')}")
         for command in watcher_module.PS_COMMANDS:
             completed = subprocess.run(
                 list(command),
@@ -383,6 +385,12 @@ class WatcherPassivityTests(unittest.TestCase):
                 check=False,
             )
             attempts.append(f"{command} -> exit {completed.returncode}")
+            # Preserve the actual native failure, not only an opaque exit code;
+            # diagnostic logging must not change the command or its assertions.
+            self.record(
+                f"{command} -> exit {completed.returncode}\n"
+                f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+            )
             if completed.returncode == 0 and completed.stdout.strip():
                 working = completed
                 break

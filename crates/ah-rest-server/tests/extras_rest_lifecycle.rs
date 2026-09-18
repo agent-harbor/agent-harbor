@@ -24,6 +24,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::task::JoinHandle;
 
+#[path = "../../ah-extras/tests/support/active_proxy_fixture.rs"]
+mod active_proxy_fixture;
+
 /// Keep the complete request/response transcript out of routine test output,
 /// while retaining it for diagnosis when an assertion fails.
 struct TestLog {
@@ -37,7 +40,12 @@ impl TestLog {
             .duration_since(UNIX_EPOCH)
             .expect("system clock after Unix epoch")
             .as_nanos();
-        let path = env::temp_dir().join(format!(
+        let root = env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .join("test-logs/extras-http");
+        std::fs::create_dir_all(&root).expect("persistent Extras HTTP log directory");
+        let path = root.join(format!(
             "ah-rest-extras-{name}-{}-{nonce}.log",
             std::process::id()
         ));
@@ -202,12 +210,24 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     std::fs::create_dir_all(&ah_home).expect("create isolated AH_HOME");
     std::fs::create_dir_all(&workspace).expect("create isolated workspace");
     write_extra_source(&source, "rest-fixture");
+    let active_manifest =
+        active_proxy_fixture::append_parts(&source).expect("mixed Active Proxy source");
 
     let _home_guard = EnvGuard::set("AH_HOME", &ah_home);
     let _cwd_guard = CurrentDirGuard::set(&workspace);
     let server = spawn_mock_server().await;
     let client = Client::new();
     let api = |path: &str| format!("{}/api/v1{path}", server.base_url);
+
+    let openapi: serde_json::Value =
+        send_json(&mut log, client.get(api("/openapi.json")), StatusCode::OK).await;
+    let schemas = &openapi["components"]["schemas"];
+    assert_eq!(
+        schemas["ActiveProxyManifest"]["properties"]["limits"]["$ref"],
+        "#/components/schemas/ActiveProxyResourceLimits"
+    );
+    assert!(schemas["ActiveProxyResourceLimits"]["properties"]["deadline_ms"].is_object());
+    assert!(schemas["ActiveProxyResourceLimits"]["properties"].get("cpu").is_none());
 
     let published: PublishExtraResponse = send_json(
         &mut log,
@@ -235,6 +255,16 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     .await;
     assert_eq!(catalog.extras.len(), 1);
     assert_eq!(catalog.extras[0].name, "rest-fixture");
+    assert!(catalog.extras[0].privileged && catalog.extras[0].affects_sessions);
+    assert_eq!(catalog.extras[0].ui_plugins, ["ui-panel"]);
+    assert_eq!(
+        catalog.extras[0].active_proxy_plugins[0].manifest,
+        active_manifest
+    );
+    assert_eq!(
+        catalog.extras[0].active_proxy_plugins[0].state,
+        ah_extras::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
+    );
 
     let installed: ExtrasMutationResponse = send_json(
         &mut log,
@@ -261,6 +291,46 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     assert_eq!(info.name, "rest-fixture");
     assert_eq!(info.version, "1.0.0");
     assert_eq!(info.skills, vec!["skills/rest-fixture.md"]);
+    assert_eq!(
+        info.active_proxy_plugins,
+        catalog.extras[0].active_proxy_plugins
+    );
+    assert_eq!(info.ui_plugins, catalog.extras[0].ui_plugins);
+    let verified = ah_extras::Registry::new(&registry)
+        .verify("rest-fixture", "1.0.0")
+        .expect("real signed registry verification");
+    assert_eq!(
+        info.active_proxy_plugins,
+        verified.info().active_proxy_plugins
+    );
+    assert_eq!(
+        verified.active_proxy_requests().expect("account-bound requests").len(),
+        1
+    );
+
+    let installed_manifest = std::fs::read(ah_home.join("extras/rest-fixture/extra.toml")).unwrap();
+    let config_before = std::fs::read(ah_home.join("config.toml")).unwrap();
+    let nested_before = std::fs::read(source.join("active/plugin.toml")).unwrap();
+    std::fs::write(source.join("active/plugin.toml"), "unknown=true").unwrap();
+    let response = client
+        .post(api("/extras/install"))
+        .json(&json!({"name":"rest-fixture", "from":source}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    log.record(format!("invalid mixed install status={status} body={text}"));
+    assert!(!status.is_success());
+    assert_eq!(
+        std::fs::read(ah_home.join("extras/rest-fixture/extra.toml")).unwrap(),
+        installed_manifest
+    );
+    assert_eq!(
+        std::fs::read(ah_home.join("config.toml")).unwrap(),
+        config_before
+    );
+    std::fs::write(source.join("active/plugin.toml"), nested_before).unwrap();
 
     let removed: ExtrasMutationResponse = send_json(
         &mut log,

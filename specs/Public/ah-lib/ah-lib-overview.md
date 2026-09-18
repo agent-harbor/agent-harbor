@@ -73,11 +73,11 @@ ah-lib/
 
 ### Resource Taxonomy
 
-| Class | Purpose | Primary Directory | Consumed By |
-|---|---|---|---|
-| **Control & Persona Assets** | Define agent operating identities, invariant rules, and ephemeral task parameters. | `roles/`, `workflows/`, `review-agents/` | LLM APIs & Agent CLI launchers |
-| **Reference & Educational Assets** | Authoritative guidelines, format schemas, and procedural instructions. | `guides/`, `skills/`, `specs/` | Agents via file-reading tools |
-| **Executable Orchestration Code** | Deterministic TypeScript loop engines and workflow routers. | `loops/`, `workflows/*.ts` | Generalized Workflow Engine (`ah exec`) |
+| Class                              | Purpose                                                                            | Primary Directory                        | Consumed By                             |
+| ---------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------- |
+| **Control & Persona Assets**       | Define agent operating identities, invariant rules, and ephemeral task parameters. | `roles/`, `workflows/`, `review-agents/` | LLM APIs & Agent CLI launchers          |
+| **Reference & Educational Assets** | Authoritative guidelines, format schemas, and procedural instructions.             | `guides/`, `skills/`, `specs/`           | Agents via file-reading tools           |
+| **Executable Orchestration Code**  | Deterministic TypeScript loop engines and workflow routers.                        | `loops/`, `workflows/*.ts`               | Generalized Workflow Engine (`ah exec`) |
 
 ---
 
@@ -92,7 +92,7 @@ Agent Harbor enforces a strict separation of concerns between static system inst
    - Remains static across turns and sub-sessions.
    - **KV-Cache Optimization**: When passed via dedicated system prompt channels, modern LLM APIs (Anthropic Prompt Caching, OpenAI Prefix Caching) achieve 90%+ cache hit rates.
    - **Instruction Hierarchy**: Instructions housed in the `system` role enjoy stronger anti-tamper and prompt-injection resistance than instructions in the `user` role.
-2. **Tier 2: Dynamic Task Turn Prompt (`workflows/**/*.md`)**:
+2. **Tier 2: Dynamic Task Turn Prompt** (`workflows/**/*.md`):
    - Contains run-specific parameters (`{{MILESTONE_ID}}`, `{{MILESTONE_FILE}}`, `{{GUIDANCE}}`, diff summaries).
    - Injected into the conversation as the ephemeral initial user turn.
 
@@ -100,12 +100,12 @@ Agent Harbor enforces a strict separation of concerns between static system inst
 
 Configured via `[prompts]` in `config.toml` (see [`specs/Public/Configuration.md`](../Configuration.md#prompts-section)):
 
-| Mode | Behavior | Mechanism / CLI Flag | Adapter Requirement |
-|---|---|---|---|
-| `auto` (default) | Probes adapter capabilities. Uses `lite` if append is supported; `full` if replace is supported; otherwise falls back to `assembly`. | Dynamic probe. | None (always succeeds). |
-| `lite` | Appends workspace operational rules to the agent's built-in system prompt. | `--append-system-prompt <file\|text>` | `Capability::AppendSystemPrompt` |
-| `full` | Replaces the agent's system prompt with Agent Harbor's autonomous engineer prompt. | `--system-prompt <file\|text>` or `--instruction <file\|text>` | `Capability::ReplaceSystemPrompt` |
-| `assembly` | Bypasses system prompt flags; prepends instructions into the initial user prompt turn inside `<system_instructions>` tags. | Stdin / Positional Arg | Universal fallback. |
+| Mode             | Behavior                                                                                                                             | Mechanism / CLI Flag                                           | Adapter Requirement               |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- | --------------------------------- |
+| `auto` (default) | Probes adapter capabilities. Uses `lite` if append is supported; `full` if replace is supported; otherwise falls back to `assembly`. | Dynamic probe.                                                 | None (always succeeds).           |
+| `lite`           | Appends workspace operational rules to the agent's built-in system prompt.                                                           | `--append-system-prompt <file\|text>`                          | `Capability::AppendSystemPrompt`  |
+| `full`           | Replaces the agent's system prompt with Agent Harbor's autonomous engineer prompt.                                                   | `--system-prompt <file\|text>` or `--instruction <file\|text>` | `Capability::ReplaceSystemPrompt` |
+| `assembly`       | Bypasses system prompt flags; prepends instructions into the initial user prompt turn inside `<system_instructions>` tags.           | Stdin / Positional Arg                                         | Universal fallback.               |
 
 ---
 
@@ -114,6 +114,7 @@ Configured via `[prompts]` in `config.toml` (see [`specs/Public/Configuration.md
 ### The Prompt-as-Index Model
 
 Rather than translating markdown documentation into fragile vendor-specific tool schemas, `ah-lib` employs the **prompt-as-index** paradigm:
+
 - The system prompt lists key standards and guides ([`ah-lib/guides/*`](../../ah-lib/guides), [`ah-lib/skills/*`](../../ah-lib/skills)).
 - The runtime materializes `ah-lib` at a known path in the workspace (e.g. `.ah/ah-lib`).
 - When an agent requires procedural details (e.g. desktop automation or writing non-vacuous tests), it consults the materialized file on demand using its native file-reading tools.
@@ -121,12 +122,14 @@ Rather than translating markdown documentation into fragile vendor-specific tool
 ### Zero-Copy Sandbox Remounting
 
 In isolated sandbox environments ([AgentHarborFS](../AgentHarborFS/AgentHarborFS.md), macOS FSKit, Linux mount namespaces, WinFsp):
+
 - The platform remounts or bind-mounts the host's active `ah-lib` directory read-only into `.ah/ah-lib` inside the sandbox root.
 - This provides instant, zero-copy, read-only access for child agent processes without polluting git tracking or copying files across disks.
 
 ### Synergy with Agent Harbor Extras ([`specs/Public/Extras.md`](../Extras.md))
 
 Agent Harbor maintains a clear distinction between standard library assets and dynamic add-ons:
+
 - **`ah-lib` Reference Assets**: Core engineering guides, schemas, and base capability instructions bundled with every distribution.
 - **Agent Harbor Extras (`[extras]`)**: Modular, project/team/tenant-scoped extensions (`extra.toml`) providing MCP servers, external tools, sealed credentials, and agent-native skill files (e.g. `figma-wireframing`).
 
@@ -158,6 +161,7 @@ In Program Mode (`ah implement --loop=program`), the Manager agent does not auth
 ### The AI Development Guide Spelled Out as Code
 
 The source files under `src/` implement the [AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md) directly as modular, richly commented TypeScript/JavaScript code:
+
 1. **Understand Patterns**: The Manager agent reads `src/` to learn how to drive Agent Harbor using `@agent-harbor/workflow-sdk`.
 2. **Execute or Augment**: The Manager can execute the default workflow immediately (`npm start`) or modify specific modules (e.g. customizing reviewer lenses or supervisor decision thresholds) before launching.
 
@@ -168,6 +172,7 @@ The source files under `src/` implement the [AI Development Guide](../../ah-lib/
 All execution of `ah implement` routes strictly through the **Generalized Workflow Engine** (`ah exec implement` / `ah-lib/workflows/implement.ts`).
 
 The legacy `--mode=transparent` flag and the ad-hoc copying of `packages/loop-driver/` into `.ah/workspace-driver/` are retired and removed:
+
 - Programmatic inspection and modification are handled by `--loop=program`.
 - Workflow and prompt customization are handled by `--ah-lib-overlay`.
 - The dual-path branching (`stays_on_the_native_driver`) in `crates/ah-cli/src/implement.rs` is eliminated.
@@ -177,6 +182,7 @@ The legacy `--mode=transparent` flag and the ad-hoc copying of `packages/loop-dr
 ## 7. Automated Testing Architecture
 
 Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributors/Designing-Automated-Tests.md):
+
 - **Only the LLM server is mocked.**
 - Filesystem operations, compiler builds, process launches, and sandbox mountings run for REAL.
 - End-to-end integration tests execute through [`crates/llm-api-proxy`](../../crates/llm-api-proxy), asserting that real agent binaries (Claude Code, Codex, OpenCode) receive static system prompts via CLI flags, fall back to `<system_instructions>` when unsupported, and successfully read materialized `ah-lib` guides.
@@ -185,13 +191,13 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 
 ## 8. Cross-Reference Table
 
-| Topic | Primary Governing Specification |
-|---|---|
-| **System Prompt Delivery & Config** | [`specs/Public/Configuration.md`](../Configuration.md#prompts-section) |
-| **Add-on Tools, MCPs, and Extras** | [`specs/Public/Extras.md`](../Extras.md) |
-| **Workflow Step Templates** | [`specs/Public/Workflows.md`](../Workflows.md) |
-| **Long-Horizon Orchestration & Roles** | [`specs/Public/Long-Horizon-Task-Execution.md`](../Long-Horizon-Task-Execution.md) |
-| **Packaging & Distribution** | [`specs/Public/Packaging.md`](../Packaging.md) |
-| **Milestone File Schema** | [`ah-lib/specs/Milestones-Files.md`](../../ah-lib/specs/Milestones-Files.md) |
-| **Testing Philosophy** | [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md) |
-| **Implementation Campaign** | [`specs/Public/AH-Lib-Prompt-Delivery.milestones.org`](../AH-Lib-Prompt-Delivery.milestones.org) |
+| Topic                                  | Primary Governing Specification                                                                          |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| **System Prompt Delivery & Config**    | [`specs/Public/Configuration.md`](../Configuration.md#prompts-section)                                   |
+| **Add-on Tools, MCPs, and Extras**     | [`specs/Public/Extras.md`](../Extras.md)                                                                 |
+| **Workflow Step Templates**            | [`specs/Public/Workflows.md`](../Workflows.md)                                                           |
+| **Long-Horizon Orchestration & Roles** | [`specs/Public/Long-Horizon-Task-Execution.md`](../Long-Horizon-Task-Execution.md)                       |
+| **Packaging & Distribution**           | [`specs/Public/Packaging.md`](../Packaging.md)                                                           |
+| **Milestone File Schema**              | [`ah-lib/specs/Milestones-Files.md`](../../ah-lib/specs/Milestones-Files.md)                             |
+| **Testing Philosophy**                 | [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md) |
+| **Implementation Campaign**            | [`specs/Public/AH-Lib-Prompt-Delivery.milestones.org`](../AH-Lib-Prompt-Delivery.milestones.org)         |
