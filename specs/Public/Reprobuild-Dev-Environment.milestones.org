@@ -572,13 +572,27 @@
     - **The scoop catalog's four pre-existing pins had all gone stale**, and
       not in a way that merely mis-reported: =reprobuild-scoop-packages=
       failed to load its own project interface, because a contribution's
-      =interfaceFingerprint= is checked when the DSL is read. The cause is
-      structural rather than a mistake — the interface artifact envelope
-      grew =executableAlias= (v16) and then =prunePaths= (v17), and every
-      tarball-provisioned interface's fingerprint moves with it. Worth
-      knowing for any future contributor repository: a schema bump is a
-      fan-out to every downstream pin. =reprobuild-packages/tools/
-      package_interface_fingerprints.nim= is what recomputes them.
+      =interfaceFingerprint= is checked when the DSL is read. All four were
+      recomputed and the catalog loads again.
+
+      An earlier revision of this entry blamed the artifact envelope
+      growing =executableAlias= (v16) and =prunePaths= (v17), and concluded
+      that a schema bump fans out to every downstream pin. That is WRONG,
+      and tested: adding a field to the tarball provisioning schema and
+      bumping the envelope to v18 moved none of the nine pins in that
+      catalog, nor any of the six in =reprobuild-llm-agent-packages=.
+
+      The reason is worth knowing in its own right. A leaf package's own
+      =provisioning:= block is not part of its interface fingerprint —
+      =canonicalPackageInterfaceFingerprint= carries provisioning only for a
+      package's =uses:= closure, and a tool package like =just= or =jq= has
+      none. The interface is what a package EXPORTS, not how it is
+      obtained, which is exactly what lets another repository contribute a
+      realization without invalidating anyone's pin. So those four drifted
+      for a different reason, and the rule to follow is "recompute after
+      changing a TARGETED PACKAGE", not "after any schema change".
+      =reprobuild-packages/tools/package_interface_fingerprints.nim= is
+      what recomputes them.
     - **Validated against real upstream data, not only fixtures.** =just=
       1.51.0's own crate was downloaded from crates.io, its =Cargo.lock=
       (format v4, 173 package entries) read by the tool, and the resulting
@@ -796,8 +810,22 @@
           policy rather than by documentation" exists to prevent, and which
           M6 records as not yet enforced mechanically.
 
-          Order of work, therefore: M6's non-redistributable declaration
-          first, then the three packages and the materialisation step here.
+          **That blocker is now gone.** =nonRedistributable = true= on a
+          tarball provisioning entry landed in reprobuild (envelope v18,
+          store-daemon protocol v3), so =winCodeSign= can be packaged and
+          realized without ever being uploaded to the shared cache. What is
+          left here is only the work itself: three packages mirroring
+          =wix.nim=, and a step that junctions the four realized prefixes
+          into =$ELECTRON_BUILDER_CACHE/{wix,nsis}/<name>-<version>=.
+
+          One thing to settle when writing them: the materialisation step
+          has no clean way to ask where a package was realized. =candle.exe=
+          and =makensis.exe= can be found with =command -v=, but
+          =nsis-resources= has no program in it at all — its anchor's
+          directory is on PATH and the step would have to search =$PATH= for
+          the anchor file. A helper that resolves a declared package to its
+          realized prefix would make this and anything like it
+          straightforward.
 
           **The modelling objection recorded here earlier was also wrong.**
           =nsis-resources-3.4.1= carries no executable, and tarball
@@ -1026,12 +1054,38 @@
           Disabling their self-update paths so upgrades happen through a
           catalog lock refresh is NOT done, and the catalog's own contract
           requires it.
-    - [-] Keep non-redistributable payloads fetch-on-user-behalf and out of
-          the shared cache. The policy is written into the catalog's
-          =AGENTS.md= and the =claude-code= recipe, and the inventory
-          records it per agent. Nothing enforces it mechanically yet, which
-          is what =test_nonredistributable_agent_is_not_published_to_cache=
-          is for.
+    - [X] Keep non-redistributable payloads fetch-on-user-behalf and out of
+          the shared cache, enforced by policy rather than by documentation.
+          =nonRedistributable = true= on a tarball provisioning entry now
+          does it, landed in reprobuild.
+
+          The gap it closes was exact: =publishToolPrefix= published every
+          freshly realized prefix, and the only things that stopped it were
+          the global =REPRO_CACHE_DISABLE= env var and the absence of
+          credentials. A package could not say "not me", so the trigger for
+          re-serving a payload whose licence forbids it was nothing more
+          deliberate than a developer having publish credentials configured.
+
+          The refusal is checked BEFORE the credential test, so it is a
+          property of the package rather than an accident of who is running.
+          Realizing is unaffected, and so is substituting from a cache
+          somebody else legitimately populated — only the upload is
+          refused. And the flag is deliberately NOT part of the prefix
+          identity: the realized bytes are the same either way, so two hosts
+          that disagree still hold the same prefix and can still share an
+          entry.
+
+          Threaded through all three =TarballProvisioningDef= emitters,
+          because a field missing from any one of them does not fail to
+          compile — it reconstructs a provisioning that says "publish
+          me". Envelope v18 and store-daemon protocol v3, both positional
+          frames, both bumped so an older peer fails the handshake rather
+          than reading the flag as the first byte of =stripComponents=.
+
+          What remains for this deliverable is applying it:
+          =test_nonredistributable_agent_is_not_published_to_cache= still
+          has to be written, and the vendor recipes that need the flag still
+          have to declare it.
     - [X] Retire the agent digest blocks from =toolchain-versions.env= as
           each agent lands — for the six that landed. What remains in that
           file is the agent VERSION LEDGER, not the digests of a
