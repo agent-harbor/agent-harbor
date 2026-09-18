@@ -3461,12 +3461,93 @@ fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
     Ok((trust_domain.to_string(), vm_id.to_string()))
 }
 
+/// How long the access point waits for an executor to acknowledge receipt of a
+/// `HelloAck` that refused its identity.
+///
+/// Refusing an identity is the one control message whose *delivery* matters: it
+/// is the executor's only signal to re-run the §2.4.2 mint rather than retry
+/// forever with material the server will never accept again. `finish()` only
+/// queues the FIN, so dropping the `quinn::Connection` on the very next line —
+/// which is what returning an error from `handle_executor_connection` does —
+/// can close the connection before the refusal is on the wire, downgrading a
+/// precise "your identity is not active" into a generic transport error. The
+/// bound is short because a peer that is not reading is not going to recover
+/// from this connection anyway.
+const SVID_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Send the shared [`HELLO_ACK_SVID_NOT_ACTIVE`] refusal and give it a bounded
+/// chance to reach the executor before the caller drops the connection.
+///
+/// [`HELLO_ACK_SVID_NOT_ACTIVE`]: ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE
+async fn deliver_svid_refusal(send: &mut quinn::SendStream, org_id: &str) {
+    let nack = HelloAck {
+        org_id: org_id.to_string(),
+        authorized: false,
+        message: Some(ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string()),
+        authorized_at: Utc::now(),
+    };
+    if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_err() {
+        return;
+    }
+    // `stopped()` resolves once the peer has acknowledged every byte of the
+    // finished stream (or stopped it); either way the refusal has been seen.
+    let _ = tokio::time::timeout(SVID_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
+}
+
+/// Refuse a presented SVID the issuance store knows is no longer active, on
+/// **every** database backend.
+///
+/// Fleet Connect M3. [`authoritative_executor_tenant`] already rejects a revoked
+/// serial, but only on PostgreSQL, because it is also the function that resolves
+/// the *tenant* and the SQLite/no-database modes deliberately keep the
+/// single-fleet tenant fallback. That left revocation unenforced on exactly the
+/// deployments a workstation runs: `revoke_executor`'s promise that "future QUIC
+/// reconnects fail the authoritative SVID lookup" held on hosted PostgreSQL and
+/// nowhere else, and §6.7.1's "the reaped executor's SVID is revoked so a stale
+/// process resurfacing on the original host can't re-attach as the same
+/// identity" was a claim with nothing behind it.
+///
+/// Splitting the liveness question out of the tenant question fixes that without
+/// disturbing the fallback: a serial the store has never heard of is left alone
+/// (local development and the pre-enrollment test fixtures mint their own
+/// material and register nothing), while a serial the store *does* know must be
+/// unrevoked, unexpired, and bound to the certificate's own `vm_id`.
+async fn ensure_presented_svid_is_active(
+    database: Option<&Database>,
+    cert: &ExecutorCertIdentity,
+) -> Result<()> {
+    let Some(database) = database else {
+        return Ok(());
+    };
+    let row = ah_local_db::IssuedSvidStore::new(database.pool())
+        .get_by_serial(&cert.serial_hex)
+        .await
+        .context("look up presented executor SVID serial")?;
+    // Not a serial this server issued: the identity provider is out of band
+    // (dev certs, fixtures). The mTLS chain check already ran; nothing here can
+    // add to it.
+    let Some(row) = row else {
+        return Ok(());
+    };
+    anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
+    anyhow::ensure!(
+        row.expires_at > Utc::now().timestamp(),
+        "executor SVID issuance row has expired"
+    );
+    anyhow::ensure!(
+        row.vm_id == cert.vm_id,
+        "executor SVID issuance vm_id does not match certificate"
+    );
+    Ok(())
+}
+
 /// Resolve the tenant authorized by the exact presented SVID issuance row.
 ///
 /// Hosted gateways use PostgreSQL as the authority and reject unknown,
 /// revoked, expired, or identity-mismatched serials. SQLite/no-database modes
 /// retain the single-fleet tenant fallback for local development and existing
-/// workstation tests.
+/// workstation tests; their revocation enforcement is
+/// [`ensure_presented_svid_is_active`], which runs first and on every backend.
 async fn authoritative_executor_tenant(
     database: Option<&Database>,
     cert: &ExecutorCertIdentity,
@@ -3607,6 +3688,22 @@ pub async fn handle_executor_connection(
         );
     }
 
+    // Fleet Connect M3: liveness of the presented identity, on every backend,
+    // before the tenant is resolved. The refusal message is the shared
+    // `HELLO_ACK_SVID_NOT_ACTIVE` marker, which is what lets the executor tell
+    // "re-run the mint" from "retry with what you have" (§2.4.1 long absence).
+    if let Err(err) = ensure_presented_svid_is_active(database.as_deref(), &cert_identity).await {
+        warn!(
+            remote = %remote_addr,
+            executor_id = %hello_data.executor_id,
+            serial = %cert_identity.serial_hex,
+            error = %err,
+            "rejecting executor connection: SVID is not active in the issuance store"
+        );
+        deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
+        return Err(err);
+    }
+
     let authoritative_tenant_id = match authoritative_executor_tenant(
         database.as_deref(),
         &cert_identity,
@@ -3623,13 +3720,7 @@ pub async fn handle_executor_connection(
                 error = %err,
                 "rejecting executor connection: SVID is not active in the hosted issuance store"
             );
-            let nack = HelloAck {
-                org_id: hello_data.authz_context.org_id.clone(),
-                authorized: false,
-                message: Some("executor SVID is unknown, expired, or revoked".to_string()),
-                authorized_at: Utc::now(),
-            };
-            let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+            deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
             return Err(err);
         }
     };
@@ -3787,7 +3878,25 @@ pub async fn handle_executor_connection(
     // the JWT scope and uses as the presence-registry key.
     if let Some(presence_registry) = presence.as_ref() {
         let now = Instant::now();
-        presence_registry.register(&executor_id, &executor_id, now).await;
+        // Fleet Connect M3 / §2.4.4: record HOW this executor joined the fleet,
+        // resolved from the issuance row behind the SVID it just presented — not
+        // from anything it claimed. An `auto` executor's later
+        // `Degraded → Lost → Reaped` walk is a closed laptop lid and must not
+        // raise the operator alert an `operator` host vanishing raises (§6.7.1).
+        let source = ah_rest_server::executor_presence::resolve_enrollment_provenance(
+            database.as_deref(),
+            &executor_id,
+            &cert_identity.serial_hex,
+        )
+        .await;
+        presence_registry
+            .register_with_source(&executor_id, &executor_id, source, now)
+            .await;
+        debug!(
+            executor_id = %executor_id,
+            source = ?source,
+            "resolved executor enrollment provenance for presence alerting"
+        );
         // SC7: stash the live `quinn::Connection` so REST handlers
         // (notably `POST /api/v1/vm-sessions/launch`) can dispatch
         // pull-RPC calls (e.g. `ExecuteAgent`) into the in-VM daemon

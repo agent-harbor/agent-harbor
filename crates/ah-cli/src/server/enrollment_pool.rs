@@ -77,6 +77,19 @@ pub struct EnrollmentRuntimeStatus {
     /// to shut down gracefully. The supervisor loop exits as soon as
     /// it sees this flag.
     pub svid_revoked: bool,
+    /// Fleet Connect M3: how many times this enrollment has asked the
+    /// self-enroll mint for replacement identity material after the
+    /// server refused the one it held (§2.4.1 "long absence"). Reset
+    /// to 0 only when the access point has actually **accepted** this
+    /// identity, so it measures the *current* recovery episode rather
+    /// than the enrollment's whole life — and so a failed handshake
+    /// between two refusals cannot restart the schedule at zero. Surfaced because it is also the rate limiter's counter:
+    /// a test that could not read it could not tell a backed-off
+    /// re-mint from one that simply had not been attempted yet.
+    pub remint_attempts: u32,
+    /// Fleet Connect M3: re-mints that actually produced a fresh
+    /// capability. Monotonic for the life of the task.
+    pub remints_succeeded: u64,
 }
 
 /// Lifecycle state of a per-enrollment task. Maps loosely to
@@ -88,8 +101,16 @@ pub struct EnrollmentRuntimeStatus {
 pub enum RuntimeState {
     /// Task started but has not yet completed its first connect.
     Connecting,
-    /// QUIC connection up; `Hello` has been sent and heartbeats are
-    /// flowing.
+    /// The connector returned a live QUIC connection for this
+    /// enrollment.
+    ///
+    /// Note what this does **not** claim: the state is published the
+    /// moment `connect` returns, which is strictly before
+    /// `drive_connection` sends the `Hello`, so a task reporting
+    /// `Available` may not yet have been authorized by the access
+    /// point — an identity refusal moves it straight to `Lost`. A
+    /// caller that needs "the server has answered" must observe the
+    /// server, not this field.
     Available,
     /// QUIC connection is up but heartbeats / streams are failing; we
     /// stay in this state during the reconnect backoff.
@@ -194,6 +215,37 @@ pub trait Connector: Send + Sync + 'static {
     fn last_error_is_revoked(&self) -> bool {
         false
     }
+}
+
+/// Fleet Connect M3: how one enrollment recovers when the server refuses the
+/// identity it holds.
+///
+/// Executor-Enrollment.md §2.4.1 "long absence": the executor was `Reaped`, so
+/// §6.7.1 revoked its SVID; the daemon "notices the revocation on reconnect,
+/// transparently re-runs the §2.4.2 self-enroll mint, and gets a fresh SVID.
+/// Because the mint is keyed by the stable `device_id`, the server binds the new
+/// SVID to the **same executor row**."
+///
+/// It is a trait rather than a direct call into `crate::fleet` for two reasons.
+/// The pool is the §2.2 multiplexer and has no business knowing about platform
+/// sessions, the login store, or `enrollments.toml`; and the authority to
+/// re-mint is **provenance-scoped** — only the per-user daemon may re-mint, and
+/// only its own `auto` rows (§2.4.4) — so "can this enrollment re-mint?" is
+/// exactly "did whoever built this pool install a recovery?". A pool built with
+/// none (the operator-installed `ah server enrollment-agent`, and every existing
+/// test fixture) keeps §6.7.1's original behaviour verbatim: mark **that**
+/// enrollment terminal and stop its reconnect loop.
+#[async_trait]
+pub trait RevocationRecovery: Send + Sync + 'static {
+    /// Obtain replacement identity material for `entry` and return the row as
+    /// it now stands.
+    ///
+    /// Implementations must leave the enrollment ready to redeem on the next
+    /// connect attempt — stale SVID removed, fresh capability staged — and must
+    /// persist whatever the registry needs to survive a daemon restart. An
+    /// `Err` is a transient failure (offline, expired login, mint refused): the
+    /// supervisor keeps the enrollment and retries on the next backoff step.
+    async fn remint(&self, entry: &EnrollmentEntry) -> Result<EnrollmentEntry>;
 }
 
 /// Backoff schedule used by the per-enrollment task between reconnect
@@ -329,6 +381,23 @@ pub struct PoolConfig {
     pub connector: Arc<dyn Connector>,
     pub backoff: BackoffPolicy,
     pub heartbeat: HeartbeatPolicy,
+    /// Fleet Connect M3: how this pool's enrollments recover from a
+    /// server-side revocation. `None` — the default, and what the
+    /// operator-installed enrollment daemon uses — keeps §6.7.1's original
+    /// behaviour: the affected enrollment goes terminal and its siblings are
+    /// untouched. See [`RevocationRecovery`].
+    pub remint: Option<Arc<dyn RevocationRecovery>>,
+    /// Fleet Connect M3: the rate limit on [`PoolConfig::remint`].
+    ///
+    /// Deliberately the same [`BackoffPolicy`] shape as the reconnect schedule
+    /// rather than a second bespoke knob — the question is identical ("how long
+    /// before the next attempt at something that just failed?") and one type
+    /// means one place for the schedule, the cap and the jitter to be right.
+    /// The **first** re-mint of an episode is not delayed: a laptop waking up
+    /// after its identity was reaped should rejoin the fleet immediately. It is
+    /// the *repeat* that is throttled, which is what keeps a persistently
+    /// revoked device from hammering the mint endpoint.
+    pub remint_backoff: BackoffPolicy,
 }
 
 impl PoolConfig {
@@ -337,6 +406,8 @@ impl PoolConfig {
             connector,
             backoff: BackoffPolicy::production(),
             heartbeat: HeartbeatPolicy::production(),
+            remint: None,
+            remint_backoff: BackoffPolicy::production(),
         }
     }
 
@@ -347,6 +418,18 @@ impl PoolConfig {
 
     pub fn with_heartbeat(mut self, heartbeat: HeartbeatPolicy) -> Self {
         self.heartbeat = heartbeat;
+        self
+    }
+
+    /// Install the §2.4.1 revocation recovery for every enrollment in this pool.
+    pub fn with_revocation_recovery(mut self, remint: Arc<dyn RevocationRecovery>) -> Self {
+        self.remint = Some(remint);
+        self
+    }
+
+    /// Override the rate limit applied to [`PoolConfig::remint`].
+    pub fn with_remint_backoff(mut self, remint_backoff: BackoffPolicy) -> Self {
+        self.remint_backoff = remint_backoff;
         self
     }
 }
@@ -716,6 +799,8 @@ impl EnrollmentPool {
             reconnect_attempts: 0,
             backoff_trace: Vec::new(),
             svid_revoked: false,
+            remint_attempts: 0,
+            remints_succeeded: 0,
         }));
         let notify_reload = Arc::new(Notify::new());
 
@@ -803,11 +888,55 @@ impl EnrollmentPool {
     }
 }
 
+/// What ended one pass through the connect/serve cycle.
+///
+/// Fleet Connect M3 exists because these two were previously indistinguishable:
+/// a refused identity came back from `drive_connection` as "the connection
+/// ended", and the supervisor answered it with the §6.7.1 reconnect schedule —
+/// an endless loop against material the server had already decided it would
+/// never accept again.
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionOutcome {
+    /// The access point **accepted** this enrollment's identity and the
+    /// connection later ended for a reason a reconnect can fix. Reaching this
+    /// state is the proof that any revocation episode in progress is over.
+    Disconnected,
+    /// The `Hello`/`HelloAck` exchange failed without the access point saying
+    /// anything about the identity — a stream error, or a rejection about this
+    /// *attempt* (wrong tenant, the gateway claim is held by another node).
+    ///
+    /// A reconnect can fix it, exactly as [`ConnectionOutcome::Disconnected`]
+    /// can, but it is deliberately a distinct answer: the identity was never
+    /// accepted, so it must NOT clear the re-mint rate limit's counter. Folding
+    /// the two together let one transport hiccup between two refusals restart
+    /// the mint schedule at zero, which is precisely the unthrottled mint loop
+    /// the limit exists to prevent.
+    HandshakeFailed,
+    /// The server refused the identity itself (§2.4.1 long absence). Carries the
+    /// refusal the peer sent, for the status surface.
+    IdentityRefused(String),
+}
+
+/// What the supervisor should do after a refused identity.
+enum RecoveryDecision {
+    /// Identity material was replaced; reconnect immediately with `entry`.
+    Reconnect(Box<EnrollmentEntry>),
+    /// This enrollment cannot recover here. §6.7.1: mark **that** enrollment
+    /// terminal and stop its reconnect loop, leaving every sibling alone.
+    Terminal,
+}
+
 /// Per-enrollment task body. Runs an unbounded
-/// `connect → hello → heartbeat → (disconnect) → backoff` loop. The
-/// loop exits cleanly when the connector reports a revoked SVID (the
-/// daemon emits a structured "svid revoked" log line and the systemd
-/// unit's `Restart=` policy takes over). Other exits — panic (handled
+/// `connect → hello → heartbeat → (disconnect) → backoff` loop.
+///
+/// The loop exits cleanly when the server refuses this enrollment's identity
+/// **and** the pool has no [`RevocationRecovery`] to replace it with (the daemon
+/// emits a structured "svid revoked" log line and the systemd unit's `Restart=`
+/// policy takes over). With a recovery installed — the per-user daemon's pool,
+/// Fleet Connect M3 — the refusal instead drives a rate-limited re-mint and the
+/// loop continues with fresh material. Either way the handling is **scoped to
+/// this task**: §6.7.1 requires the parent process and every other multiplexed
+/// enrollment to survive one server's revocation. Other exits — panic (handled
 /// in [`EnrollmentPool::spawn_task`]) and task-abort (initiated by the
 /// supervisor on tear-down) — are unchanged.
 async fn run_enrollment_task(
@@ -816,6 +945,7 @@ async fn run_enrollment_task(
     channels: TaskChannels,
     config: PoolConfig,
 ) {
+    let mut entry = entry;
     let TaskChannels {
         status,
         notify_reload,
@@ -827,6 +957,11 @@ async fn run_enrollment_task(
     // happens immediately (no delay); each failed attempt advances the
     // counter so subsequent waits walk the §6.7.1 schedule.
     let mut attempt: usize = 0;
+    // Fleet Connect M3: re-mints performed during the *current* revocation
+    // episode. Drives the mint rate limit (`config.remint_backoff`) and is
+    // cleared the moment a connection is accepted, so an enrollment that
+    // recovers does not carry a penalty into its next, unrelated outage.
+    let mut remint_attempts: usize = 0;
 
     loop {
         // If we're paused, just wait for a wake-up.
@@ -877,7 +1012,7 @@ async fn run_enrollment_task(
                     "QUIC connection up; entering heartbeat loop"
                 );
 
-                drive_connection(
+                let outcome = drive_connection(
                     &name,
                     &entry,
                     &conn,
@@ -891,47 +1026,99 @@ async fn run_enrollment_task(
                 )
                 .await;
 
-                // drive_connection returned → the connection ended
-                // (closed by peer, or the supervisor poked us). Set
-                // `attempt` so the next iteration applies the first
-                // step of the §6.7.1 backoff schedule rather than
-                // racing in with a zero-delay retry.
-                let mut s = status.write().await;
-                s.state = RuntimeState::Degraded;
-                s.stable_id = None;
-                attempt = 1;
+                match outcome {
+                    ConnectionOutcome::Disconnected => {
+                        // The connection ended (closed by peer, or the
+                        // supervisor poked us). Set `attempt` so the next
+                        // iteration applies the first step of the §6.7.1
+                        // backoff schedule rather than racing in with a
+                        // zero-delay retry.
+                        let mut s = status.write().await;
+                        s.state = RuntimeState::Degraded;
+                        s.stable_id = None;
+                        // The access point ACCEPTED this identity, so the
+                        // current revocation episode (if any) is over.
+                        s.remint_attempts = 0;
+                        drop(s);
+                        remint_attempts = 0;
+                        attempt = 1;
+                    }
+                    ConnectionOutcome::HandshakeFailed => {
+                        // Same reconnect treatment, but the episode counter
+                        // stands: nothing here says the server would accept
+                        // this identity.
+                        let mut s = status.write().await;
+                        s.state = RuntimeState::Degraded;
+                        s.stable_id = None;
+                        drop(s);
+                        attempt = 1;
+                    }
+                    ConnectionOutcome::IdentityRefused(reason) => {
+                        match recover_refused_identity(
+                            &name,
+                            &entry,
+                            &reason,
+                            &status,
+                            &notify_reload,
+                            &config,
+                            &mut remint_attempts,
+                        )
+                        .await
+                        {
+                            RecoveryDecision::Reconnect(fresh) => {
+                                entry = *fresh;
+                                // Fresh material: dial it now rather than
+                                // serving out a backoff earned by the identity
+                                // we just replaced.
+                                attempt = 0;
+                                continue;
+                            }
+                            RecoveryDecision::Terminal => return,
+                        }
+                    }
+                }
             }
             Err(err) => {
                 let err_chain = format!("{err:#}");
-                // M14: terminal SVID-revoked error → graceful shutdown.
-                let revoked = config.connector.last_error_is_revoked();
-                if revoked {
+                // The identity material itself is refused (the identity
+                // provider reports it revoked or expired). Same §2.4.1 problem
+                // the `IdentityRefused` arm handles, detected one layer lower,
+                // so it goes through the same recovery rather than a second
+                // policy: without a recovery installed this is M14's graceful
+                // shutdown, verbatim.
+                if config.connector.last_error_is_revoked() {
+                    match recover_refused_identity(
+                        &name,
+                        &entry,
+                        &err_chain,
+                        &status,
+                        &notify_reload,
+                        &config,
+                        &mut remint_attempts,
+                    )
+                    .await
+                    {
+                        RecoveryDecision::Reconnect(fresh) => {
+                            entry = *fresh;
+                            attempt = 0;
+                            continue;
+                        }
+                        RecoveryDecision::Terminal => return,
+                    }
+                } else {
                     warn!(
                         component = "ah-enrollment-pool",
                         enrollment = %name,
-                        reason = "svid revoked",
                         error = %err_chain,
-                        "shutting down: SVID has been revoked by the server"
+                        attempt = attempt + 1,
+                        "connect attempt failed; will back off"
                     );
                     let mut s = status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(format!("svid revoked: {err_chain}"));
-                    s.svid_revoked = true;
-                    return;
+                    s.last_error = Some(err_chain);
+                    s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                    attempt = attempt.saturating_add(1);
                 }
-
-                warn!(
-                    component = "ah-enrollment-pool",
-                    enrollment = %name,
-                    error = %err_chain,
-                    attempt = attempt + 1,
-                    "connect attempt failed; will back off"
-                );
-                let mut s = status.write().await;
-                s.state = RuntimeState::Lost;
-                s.last_error = Some(err_chain);
-                s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
-                attempt = attempt.saturating_add(1);
             }
         }
 
@@ -959,6 +1146,116 @@ async fn run_enrollment_task(
         tokio::select! {
             _ = tokio::time::sleep(jittered) => {}
             _ = notify_reload.notified() => {}
+        }
+    }
+}
+
+/// Fleet Connect M3: drive one revocation-recovery episode for a single
+/// enrollment (Executor-Enrollment.md §2.4.1 "long absence").
+///
+/// The episode is deliberately **contained here** rather than folded into the
+/// supervisor's reconnect loop. Once the server has refused the identity,
+/// dialing again with the same material is pointless — it is refused again, by
+/// construction — so the only thing worth retrying is the mint, and this
+/// function retries exactly that, under [`PoolConfig::remint_backoff`], until it
+/// has fresh material to hand back. §6.7.1's scoping is what the containment
+/// buys: everything this function touches belongs to one task, so a revocation
+/// on one server cannot reach the daemon process or any sibling enrollment's
+/// live connection.
+///
+/// `remint_attempts` is the caller's, not this function's, because the rate
+/// limit has to survive the episode: a device whose freshly minted SVID is
+/// refused the moment it presents it would otherwise restart the schedule at
+/// zero every round trip and mint on every retry, which is precisely what the
+/// limit exists to prevent. It is reset only when a connection is actually
+/// accepted.
+#[allow(clippy::too_many_arguments)]
+async fn recover_refused_identity(
+    name: &str,
+    entry: &EnrollmentEntry,
+    reason: &str,
+    status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
+    notify_reload: &Arc<Notify>,
+    config: &PoolConfig,
+    remint_attempts: &mut usize,
+) -> RecoveryDecision {
+    {
+        let mut s = status.write().await;
+        s.state = RuntimeState::Lost;
+        s.stable_id = None;
+        s.last_error = Some(format!("svid revoked: {reason}"));
+        s.svid_revoked = true;
+    }
+
+    let Some(recovery) = config.remint.clone() else {
+        // §6.7.1 verbatim, and the behaviour every pre-M3 caller keeps: "mark
+        // that enrollment terminal and stop its reconnect loop — but the parent
+        // daemon process keeps running to service every other multiplexed
+        // enrollment."
+        warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            reason = "svid revoked",
+            error = %reason,
+            "enrollment is terminal: the server refused this identity and this pool \
+             has no self-enroll recovery; siblings are unaffected"
+        );
+        return RecoveryDecision::Terminal;
+    };
+
+    loop {
+        // Rate limit. Attempt 0 of an episode is not delayed — a laptop waking
+        // up after its identity was reaped should rejoin at once — and every
+        // repeat walks the schedule, jittered so a fleet that lost its
+        // identities together does not re-mint in lockstep.
+        let delay = config.remint_backoff.delay_for_attempt_jittered(*remint_attempts);
+        if !delay.is_zero() {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                attempt = *remint_attempts + 1,
+                delay_ms = delay.as_millis() as u64,
+                "rate-limiting the self-enroll re-mint after a refused identity"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = notify_reload.notified() => {}
+            }
+        }
+        *remint_attempts = remint_attempts.saturating_add(1);
+        {
+            let mut s = status.write().await;
+            s.remint_attempts = (*remint_attempts).min(u32::MAX as usize) as u32;
+        }
+
+        match recovery.remint(entry).await {
+            Ok(fresh) => {
+                info!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    "re-ran the self-enroll mint after a refused identity; reconnecting \
+                     with fresh material"
+                );
+                let mut s = status.write().await;
+                s.svid_revoked = false;
+                s.last_error = None;
+                s.remints_succeeded = s.remints_succeeded.saturating_add(1);
+                drop(s);
+                return RecoveryDecision::Reconnect(Box::new(fresh));
+            }
+            Err(err) => {
+                let err_chain = format!("{err:#}");
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    error = %err_chain,
+                    "self-enroll re-mint failed; will retry under the mint rate limit"
+                );
+                let mut s = status.write().await;
+                s.last_error = Some(format!("re-mint failed: {err_chain}"));
+            }
         }
     }
 }
@@ -1063,7 +1360,7 @@ async fn drive_connection(
     conn: &quinn::Connection,
     handles: &DriveHandles<'_>,
     heartbeat: HeartbeatPolicy,
-) {
+) -> ConnectionOutcome {
     let DriveHandles {
         status,
         notify_reload,
@@ -1077,14 +1374,30 @@ async fn drive_connection(
     // that don't have a bootstrap payload on disk.
     let hello_ident = derive_hello_identity(entry).await;
 
-    if let Err(err) = send_hello_and_await_ack(name, conn, &hello_ident).await {
-        warn!(
-            component = "ah-enrollment-pool",
-            enrollment = %name,
-            error = %err,
-            "Hello/HelloAck handshake failed; treating as disconnect"
-        );
-        return;
+    match send_hello_and_await_ack(name, conn, &hello_ident).await {
+        Ok(HelloOutcome::Accepted) => {}
+        // Fleet Connect M3 / §2.4.1: the server did not refuse *this attempt*,
+        // it refused the identity. Reconnecting cannot fix that; the caller
+        // re-runs the §2.4.2 mint instead.
+        Ok(HelloOutcome::IdentityRefused(reason)) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                executor_id = %hello_ident.executor_id,
+                reason = %reason,
+                "the access point refused this enrollment's SVID"
+            );
+            return ConnectionOutcome::IdentityRefused(reason);
+        }
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %err,
+                "Hello/HelloAck handshake failed; treating as disconnect"
+            );
+            return ConnectionOutcome::HandshakeFailed;
+        }
     }
 
     info!(
@@ -1201,7 +1514,7 @@ async fn drive_connection(
                         enrollment = %name,
                         "peer closed connection; will reconnect"
                     );
-                    return;
+                    return ConnectionOutcome::Disconnected;
                 }
                 // Open a short uni stream and write a heartbeat marker.
                 // The marker is a single byte — tests count writes via
@@ -1224,7 +1537,7 @@ async fn drive_connection(
                             error = %err,
                             "heartbeat stream open failed; treating as disconnect"
                         );
-                        return;
+                        return ConnectionOutcome::Disconnected;
                     }
                 }
             }
@@ -1234,14 +1547,14 @@ async fn drive_connection(
                     enrollment = %name,
                     "connection closed by peer"
                 );
-                return;
+                return ConnectionOutcome::Disconnected;
             }
             _ = notify_reload.notified() => {
                 // Reload poke; check if the parent wants us to pause.
                 let s = status.read().await;
                 if matches!(s.state, RuntimeState::Paused) {
                     drop(s);
-                    return;
+                    return ConnectionOutcome::Disconnected;
                 }
             }
         }
@@ -1353,11 +1666,25 @@ fn persisted_org_id(value: &serde_json::Value) -> Option<&str> {
         })
 }
 
+/// How the access point answered this enrollment's `Hello`.
+///
+/// Separating "refused my identity" from "refused this attempt" is the whole
+/// point: only the former is recoverable by re-running the §2.4.2 mint, and only
+/// the latter is recoverable by retrying with what is already on disk. Getting
+/// this wrong in either direction is a real failure — a missed refusal loops
+/// forever against a revoked SVID, a spurious one burns the user's §2.4.5
+/// rate-limit budget on a certificate they already hold.
+#[derive(Debug, PartialEq, Eq)]
+enum HelloOutcome {
+    Accepted,
+    IdentityRefused(String),
+}
+
 async fn send_hello_and_await_ack(
     name: &str,
     conn: &quinn::Connection,
     ident: &HelloIdentity,
-) -> Result<()> {
+) -> Result<HelloOutcome> {
     use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
     use anyhow::Context;
 
@@ -1405,13 +1732,14 @@ async fn send_hello_and_await_ack(
                 org_id = %ack.org_id,
                 "received HelloAck (authorized)"
             );
-            Ok(())
+            Ok(HelloOutcome::Accepted)
         }
         ControlMessage::HelloAck(ack) => {
-            anyhow::bail!(
-                "HelloAck rejected enrollment: {}",
-                ack.message.unwrap_or_else(|| "no detail".to_string())
-            )
+            let detail = ack.message.unwrap_or_else(|| "no detail".to_string());
+            if ah_connectivity::control_messages::hello_ack_refused_for_svid(Some(&detail)) {
+                return Ok(HelloOutcome::IdentityRefused(detail));
+            }
+            anyhow::bail!("HelloAck rejected enrollment: {detail}")
         }
         other => anyhow::bail!(
             "expected HelloAck reply, got {:?}",

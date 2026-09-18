@@ -240,10 +240,20 @@ async fn list_executors_legacy(
             // at redemption from the signed bootstrap token's scope, and only
             // the self-enroll mint puts an owner on a token — so a bound owner
             // *is* the record that a user's own daemon enrolled this device.
+            //
+            // Fleet Connect M3 routes the derivation through
+            // `EnrollmentProvenance`, which the presence registry also uses, so
+            // the provenance a user READS here and the provenance an operator
+            // alert hangs off (§6.7.1) cannot develop two answers.
             let source = match gateway.svid_serial.as_deref() {
                 Some(serial) => match svids.get_by_serial(serial).await {
-                    Ok(Some(row)) if row.owner_user_id.is_some() => Some("auto".to_string()),
-                    Ok(Some(_)) => Some("operator".to_string()),
+                    Ok(Some(row)) => {
+                        crate::executor_presence::EnrollmentProvenance::from_owner_user_id(
+                            row.owner_user_id.as_deref(),
+                        )
+                        .as_wire_str()
+                        .map(str::to_string)
+                    }
                     // No row, or an unreadable one: report nothing rather than
                     // guessing. A wrong provenance is worse than none, because
                     // §2.4.4 hangs an alerting decision off it.

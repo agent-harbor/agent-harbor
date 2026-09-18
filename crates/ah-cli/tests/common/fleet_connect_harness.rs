@@ -1,0 +1,828 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The real end-to-end fleet harness: a real `ah server start` platform, a real
+//! per-user daemon, a real mint over real HTTP, and a real mTLS QUIC handshake.
+//!
+//! Per `Fleet-Connect.milestones.org §Testing posture`, only the LLM may be
+//! mocked. Concretely, in every suite built on this module:
+//!
+//! * The platform is a real `ah server start` **process**, hosting the real
+//!   REST listener and the real fleet QUIC service over one shared in-process
+//!   SVID CA, with a real SQLite database the assertions read from outside.
+//! * The per-user daemon is a real `ah server start` **process** too — the one
+//!   `ah login` spawns through `ensure_daemon_running`, exactly as any `ah`
+//!   command would. It runs the production `EnrollmentPool` connector.
+//! * The capability is minted by the real
+//!   `POST /api/v1/executors/self-enroll` route over real HTTP, redeemed at the
+//!   real `POST /api/v1/executors/enroll`, and the resulting SVID is used for a
+//!   real mTLS QUIC handshake against the real fleet listener.
+//! * `ah login`, `ah logout`, `ah enroll install` and `ah enroll status` are the
+//!   real binary.
+//!
+//! **The one stand-in, stated plainly.** `ah login` speaks the RFC 8628
+//! device-authorization grant, and those endpoints
+//! (`/api/v1/auth/device/{code,token}`, `/api/v1/auth/refresh`) are implemented
+//! in the hosted control plane (`platform/crates/ah-platform-api`), which is a
+//! separate Cargo workspace and is not hosted by `ah server start` at all.
+//! [`AuthProxy`] therefore answers those three routes itself and **reverse
+//! proxies every other request verbatim to the real server** — so the platform
+//! session `ah login` writes is a real session whose bearer token the daemon
+//! then presents to the real mint, and every fleet-side byte in these tests is
+//! real. The same stand-in pattern (and for the same reason) is what M1's
+//! `test_enroll_share_widens_owner_scoped_executor_to_team` used for the tenant
+//! middleware.
+//!
+//! One module, two suites (`fleet_connect_m2_e2e.rs`, `fleet_connect_m3_e2e.rs`):
+//! the harness is where "what is real in these tests" is decided, and two copies
+//! of that decision is one copy too many.
+
+#![allow(dead_code)]
+#![allow(clippy::disallowed_methods)]
+#![allow(clippy::print_stderr)]
+
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use ah_cli::daemon::DaemonPidFile;
+use ah_enroll_config::EnrollmentRegistry;
+use anyhow::{Context, Result, bail};
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+/// Generous readiness budget: the server's first start opens SQLite, runs the
+/// full migration set and binds three sockets. Matches the budget M1's
+/// `self_enroll_quic_e2e.rs` uses for the same work.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// How long to wait for the daemon's enrollment to become visible server-side:
+/// one mint, one redemption, one QUIC handshake, one gateway claim.
+pub const ENROLL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The gateway lease TTL the access point renews on
+/// (`access_point::GATEWAY_LEASE_TTL_SECS`). A Goodbye-driven release has to
+/// land well inside this, because a release that merely waited out the lease
+/// would be indistinguishable from the heartbeat timeout the milestone's
+/// deliverable exists to avoid.
+pub const GATEWAY_LEASE_TTL_SECS: u64 = 15;
+
+pub fn ah_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
+}
+
+// =============================================================================
+// Test log
+// =============================================================================
+
+pub struct TestLog {
+    pub path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    pub fn create(suite: &str, test_name: &str) -> Result<Self> {
+        let dir = PathBuf::from("target").join("test-logs").join("ah-cli").join(suite);
+        std::fs::create_dir_all(&dir).context("create test log directory")?;
+        let path = dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("create test log {}", path.display()))?;
+        Ok(Self { path, file })
+    }
+
+    pub fn record(&mut self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        let _ = writeln!(self.file, "{}", line.as_ref());
+    }
+
+    /// The one-line pointer a failing assertion prints: path plus size, never
+    /// the log body.
+    pub fn context(&self) -> String {
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", self.path.display())
+    }
+
+    pub fn stdio(&self) -> Result<Stdio> {
+        Ok(Stdio::from(
+            self.file.try_clone().context("clone test log")?,
+        ))
+    }
+}
+
+/// Kill-on-drop guard so a panicking assertion never leaves a server or daemon
+/// running against the test's temp directories.
+pub struct ChildGuard(pub Option<std::process::Child>);
+
+impl ChildGuard {
+    pub fn take(&mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Reserve an ephemeral UDP port and release it. The fleet gateway URL has to
+/// be known before the server starts (it is what the mint hands the daemon), so
+/// the port cannot be `0`.
+pub fn reserve_udp_port() -> Result<u16> {
+    let socket = UdpSocket::bind("127.0.0.1:0").context("reserve an ephemeral UDP port")?;
+    let port = socket.local_addr().context("read reserved port")?.port();
+    drop(socket);
+    Ok(port)
+}
+
+/// The temp root, with every symlink resolved.
+///
+/// On macOS the platform temp root reaches the real directory through symlinks
+/// (`/var` → `/private/var`), and the logger deliberately opens each component
+/// of its directory with `O_NOFOLLOW`. Handing an `ah` child an uncanonicalized
+/// `HOME` therefore makes it fail at startup with `Not a directory` — a failure
+/// that has nothing to do with what any of these tests are about.
+pub fn canonical_root(tmp: &tempfile::TempDir) -> Result<PathBuf> {
+    tmp.path().canonicalize().context("canonicalize the temp root")
+}
+
+/// Wait for a daemon PID file that advertises the endpoints the caller needs.
+///
+/// `require_fleet` separates the two daemons this file runs: the platform must
+/// have its QUIC listener bound before a test may assume the executor can dial
+/// it, while the per-user daemon is started `--no-access-point-loop` and never
+/// publishes one.
+pub async fn wait_for_pid_file(
+    path: &Path,
+    timeout: Duration,
+    require_fleet: bool,
+) -> Option<DaemonPidFile> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                if parsed.rest.is_some() && (!require_fleet || parsed.fleet.is_some()) {
+                    return Some(parsed);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+pub async fn wait_for_health(base_url: &str, timeout: Duration) -> Result<()> {
+    let url = format!("{base_url}/api/v1/healthz");
+    let deadline = Instant::now() + timeout;
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        match reqwest::get(&url).await {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) => last = format!("status {}", response.status()),
+            Err(error) => last = error.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("REST health never succeeded at {url}: {last}")
+}
+
+/// Open the **server's** SQLite database read-only.
+pub async fn server_db(db_path: &Path) -> Result<sqlx::AnyPool> {
+    sqlx::any::install_default_drivers();
+    sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite:{}?mode=ro", db_path.display()))
+        .await
+        .with_context(|| format!("open server database {}", db_path.display()))
+}
+
+// =============================================================================
+// The real platform: `ah server start` with REST + fleet QUIC over one database
+// =============================================================================
+
+pub struct Platform {
+    pub rest_base: String,
+    pub fleet_url: String,
+    pub db_path: PathBuf,
+    pub server: ChildGuard,
+    /// The server's structured tracing log, so a test can assert on what the
+    /// *server* observed (e.g. an executor's Goodbye). Its stdout/stderr carry
+    /// only the listener banner; everything else `ah` emits goes through the
+    /// file logger.
+    pub server_log: PathBuf,
+}
+
+impl Platform {
+    pub fn server_log(&self) -> String {
+        std::fs::read_to_string(&self.server_log).unwrap_or_default()
+    }
+}
+
+pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> {
+    let home = root.join("server-home");
+    let state = root.join("server-state");
+    let socket_dir = home.join("sockets");
+    let pid_file = home.join("server.pid");
+    let control_sock = root.join("s.sock");
+    let acp_sock = root.join("sacp.sock");
+    let db_path = home.join("server.sqlite");
+    std::fs::create_dir_all(&socket_dir).context("create server socket dir")?;
+    std::fs::create_dir_all(&state).context("create server state dir")?;
+
+    let server_log_path = log.path.with_extension("server.log");
+    let tracing_log = root.join("server-tracing.log");
+    let server_log = std::fs::OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&server_log_path)
+        .context("create server log")?;
+
+    let fleet_port = reserve_udp_port()?;
+    let fleet_url = format!("https://127.0.0.1:{fleet_port}");
+    log.record(format!("fleet_url={fleet_url}"));
+
+    let mut cmd = Command::new(ah_bin());
+    cmd
+        // The server's own tracing goes to a file, not to stdout, so the
+        // Goodbye-observation assertion needs a file it can read. Pinning the
+        // level as well: a default that filtered INFO would make the assertion
+        // silently unfalsifiable.
+        .arg("--log-file")
+        .arg(&tracing_log)
+        .arg("--log-level")
+        .arg("info")
+        .arg("server")
+        .arg("start")
+        .arg("--rest-port")
+        .arg("0")
+        .arg("--fleet-listen")
+        .arg(format!("127.0.0.1:{fleet_port}"))
+        // M1's harness note, still load-bearing: the fleet QUIC service only
+        // receives a database when one is named on the command line, while the
+        // REST side reads `AH_DAEMON_DB_PATH`. Pointing both at the same file
+        // is what makes `executor_gateways` and `issued_svids` two tables of
+        // one database — without it `claim_authorized` is never called and
+        // every assertion below would pass or fail for the wrong reason.
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--acp-standard-agents=false")
+        .arg("--acp-agent-cmd")
+        .arg("/bin/echo")
+        .arg("--acp-uds")
+        .arg(&acp_sock)
+        // The platform process must not read the developer's own state: it now
+        // runs a fleet-reconciliation pass of its own on start, and an
+        // unisolated HOME/AH_HOME would hand it the developer's login session.
+        .env("HOME", &home)
+        .env("AH_HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("AH_DAEMON_PID_FILE", &pid_file)
+        .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
+        .env("AH_DAEMON_DB_PATH", &db_path)
+        .env("AH_SOCKET_DIR", &socket_dir)
+        // Executor enrollment is opt-in; the self-enroll route is 503 without it.
+        .env("AH_BYO_EXECUTOR_ENABLED", "1")
+        .env("AH_EXECUTOR_GATEWAY_URL", &fleet_url)
+        .env("AH_PREWARM_ENABLED", "false")
+        .env_remove("AH_PLATFORM_BOT_TOKEN")
+        .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            server_log.try_clone().context("clone server log")?,
+        ))
+        .stderr(Stdio::from(server_log));
+    let server =
+        ChildGuard(Some(cmd.spawn().with_context(|| {
+            format!("spawn ah server start; {}", log.context())
+        })?));
+
+    let pid = wait_for_pid_file(&pid_file, READY_TIMEOUT, true).await.with_context(|| {
+        format!(
+            "ah server start must publish its REST and fleet endpoints; {}",
+            log.context()
+        )
+    })?;
+    let rest = pid.rest.clone().context("PID file carries a REST endpoint")?;
+    let fleet = pid.fleet.clone().context("PID file carries a fleet endpoint")?;
+    anyhow::ensure!(
+        fleet.port == fleet_port,
+        "the fleet listener must be on the port the gateway URL advertises; {}",
+        log.context()
+    );
+    let rest_base = format!("http://{}:{}", rest.host, rest.port);
+    log.record(format!("rest_base={rest_base}"));
+    wait_for_health(&rest_base, Duration::from_secs(120))
+        .await
+        .with_context(|| format!("REST must be healthy; {}", log.context()))?;
+
+    Ok(Platform {
+        rest_base,
+        fleet_url,
+        db_path,
+        server,
+        server_log: tracing_log,
+    })
+}
+
+// =============================================================================
+// The device-grant stand-in + reverse proxy
+// =============================================================================
+
+#[derive(Clone)]
+struct ProxyState {
+    upstream: String,
+    client: reqwest::Client,
+    /// How many self-enroll mints the daemon has asked for, across the whole
+    /// life of the proxy. §2.4.2 step 4 says a mint happens on first enrollment
+    /// and after a revocation, "never on every daemon start" — and a counter on
+    /// the wire is the only way to hold the daemon to that.
+    mints: Arc<AtomicUsize>,
+    tokens_issued: Arc<AtomicUsize>,
+}
+
+pub struct AuthProxy {
+    pub base: String,
+    mints: Arc<AtomicUsize>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl AuthProxy {
+    pub fn mints(&self) -> usize {
+        self.mints.load(Ordering::SeqCst)
+    }
+
+    pub fn stop(self) {
+        self.handle.abort();
+    }
+}
+
+pub async fn start_auth_proxy(upstream: &str) -> Result<AuthProxy> {
+    let state = ProxyState {
+        upstream: upstream.trim_end_matches('/').to_string(),
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .context("build proxy HTTP client")?,
+        mints: Arc::new(AtomicUsize::new(0)),
+        tokens_issued: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/api/v1/auth/device/code", post(device_code))
+        .route("/api/v1/auth/device/token", post(device_token))
+        .route("/api/v1/auth/refresh", post(refresh))
+        .fallback(proxy_to_upstream)
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind the auth proxy")?;
+    let addr: SocketAddr = listener.local_addr().context("auth proxy addr")?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(AuthProxy {
+        base: format!("http://{addr}"),
+        mints: state.mints,
+        handle,
+    })
+}
+
+async fn device_code() -> Json<Value> {
+    Json(json!({
+        "device_code": "m2-device-code",
+        "user_code": "M2-TEST",
+        "verification_uri": "https://example.invalid/device",
+        "expires_in": 120,
+        // One second: the CLI sleeps `interval` before its first poll.
+        "interval": 1,
+    }))
+}
+
+async fn device_token(State(state): State<ProxyState>) -> Json<Value> {
+    let n = state.tokens_issued.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "access_token": format!("m2-access-{n}"),
+        "refresh_token": format!("m2-refresh-{n}"),
+        "token_type": "Bearer",
+        "expires_in": 3600,
+    }))
+}
+
+async fn refresh(State(state): State<ProxyState>) -> Json<Value> {
+    let n = state.tokens_issued.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "accessToken": format!("m2-access-{n}"),
+        "refreshToken": format!("m2-refresh-{n}"),
+    }))
+}
+
+/// Forward everything else to the real server, verbatim.
+async fn proxy_to_upstream(State(state): State<ProxyState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let path_and_query =
+        parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/").to_string();
+    if parts.uri.path() == "/api/v1/executors/self-enroll" {
+        state.mints.fetch_add(1, Ordering::SeqCst);
+    }
+    let bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("proxy could not read the request body: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let url = format!("{}{path_and_query}", state.upstream);
+    let mut request = state.client.request(parts.method.clone(), &url).body(bytes);
+    for (name, value) in parts.headers.iter() {
+        if name == axum::http::header::HOST {
+            continue;
+        }
+        request = request.header(name, value);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.bytes().await.unwrap_or_default();
+            let mut out = Response::builder().status(status);
+            for (name, value) in headers.iter() {
+                if name == reqwest::header::TRANSFER_ENCODING
+                    || name == reqwest::header::CONTENT_LENGTH
+                {
+                    continue;
+                }
+                out = out.header(name, value);
+            }
+            out.body(Body::from(body)).unwrap_or_else(|err| {
+                (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    format!("proxy could not build a response: {err}"),
+                )
+                    .into_response()
+            })
+        }
+        Err(err) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            format!("proxy could not reach the platform: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+// =============================================================================
+// The user's machine
+// =============================================================================
+
+/// Everything the `ah` child processes are allowed to touch, plus an argv
+/// recorder.
+///
+/// The recorder is not incidental: `e2e_login_enrolls_machine_without_ah_enroll`
+/// has to assert that **no** `ah enroll` ran, and "the test did not type it" is
+/// not that assertion — the daemon, or any child it spawns, could. Every `ah`
+/// invocation in these tests goes through [`UserHost::shim`], a tiny script that
+/// appends its argv and `exec`s the real binary, and the daemon spawner is
+/// pointed at the same shim via `AH_BIN`, so a `ah enroll` from anywhere in the
+/// process tree lands in the log.
+pub struct UserHost {
+    pub ah_home: PathBuf,
+    pub home: PathBuf,
+    pub state: PathBuf,
+    pub runtime: PathBuf,
+    pub pid_file: PathBuf,
+    pub control_sock: PathBuf,
+    pub db_path: PathBuf,
+    pub shim: PathBuf,
+    pub invocations: PathBuf,
+}
+
+impl UserHost {
+    pub fn new(root: &Path) -> Result<Self> {
+        let ah_home = root.join("user-ah-home");
+        let home = root.join("user-home");
+        let state = root.join("user-state");
+        let runtime = root.join("user-run");
+        for dir in [&ah_home, &home, &state, &runtime] {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let shim = root.join("ah-shim");
+        let invocations = root.join("ah-invocations.log");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AH_INVOCATION_LOG\"\nexec \"{}\" \"$@\"\n",
+                ah_bin().display()
+            ),
+        )
+        .context("write the ah shim")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+                .context("chmod the ah shim")?;
+        }
+        std::fs::write(&invocations, b"").context("create the invocation log")?;
+
+        Ok(Self {
+            ah_home,
+            home,
+            state,
+            runtime,
+            pid_file: root.join("client.pid"),
+            control_sock: root.join("c.sock"),
+            db_path: root.join("client.sqlite"),
+            shim,
+            invocations,
+        })
+    }
+
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.shim);
+        cmd.env("HOME", &self.home)
+            .env("AH_HOME", &self.ah_home)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("AH_DAEMON_PID_FILE", &self.pid_file)
+            .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
+            .env("AH_DAEMON_DB_PATH", &self.db_path)
+            // Let the daemon's REST listener take an ephemeral port instead of
+            // racing the developer's own daemon for 3001.
+            .env("AH_REST_PORT", "0")
+            .env("AH_PREWARM_ENABLED", "false")
+            // The daemon spawner uses AH_BIN when set; pointing it at the shim
+            // is what makes the invocation log cover the daemon's own children.
+            .env("AH_BIN", &self.shim)
+            .env("AH_INVOCATION_LOG", &self.invocations)
+            // Redemption is plain HTTP to loopback in this harness; the fleet
+            // cert is minted by the server's own in-process CA and the daemon
+            // pins the bundle it received at redemption.
+            .env("AH_INSECURE_TLS", "1")
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_REST_BASE_URL")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    pub fn run_ah(&self, args: &[&str], log: &mut TestLog) -> Result<std::process::Output> {
+        let output = self
+            .command()
+            .args(args)
+            .output()
+            .with_context(|| format!("run ah {}", args.join(" ")))?;
+        log.record(format!(
+            "$ ah {}\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
+            args.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        Ok(output)
+    }
+
+    pub fn enroll_state_dir(&self) -> PathBuf {
+        self.state.join("agent-harbor").join("enrollment-daemon")
+    }
+
+    pub fn registry(&self) -> EnrollmentRegistry {
+        EnrollmentRegistry::load_or_default(&self.enroll_state_dir().join("enrollments.toml"))
+            .unwrap_or_default()
+    }
+
+    pub fn invocations(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.invocations)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The daemon's PID, if it is running.
+    pub fn daemon_pid(&self) -> Option<u32> {
+        let raw = std::fs::read_to_string(&self.pid_file).ok()?;
+        let parsed: DaemonPidFile = serde_json::from_str(&raw).ok()?;
+        ah_cli::daemon::is_pid_alive(parsed.pid).then_some(parsed.pid)
+    }
+}
+
+/// Assert that nothing in the process tree ran `ah enroll`.
+pub fn assert_no_enroll_invocation(user: &UserHost, log: &TestLog) {
+    let invocations = user.invocations();
+    assert!(
+        invocations.iter().any(|line| line.starts_with("login ")),
+        "the invocation recorder must have seen the login that drives this test \
+         (otherwise its negative assertion proves nothing); recorded={invocations:?}; {}",
+        log.context()
+    );
+    let enroll: Vec<&String> = invocations
+        .iter()
+        .filter(|line| line.split_whitespace().next() == Some("enroll"))
+        .collect();
+    assert!(
+        enroll.is_empty(),
+        "signing in must be the whole act: no `ah enroll` may run anywhere in the \
+         process tree, but these did: {enroll:?}; {}",
+        log.context()
+    );
+}
+
+// =============================================================================
+// Server-side observations
+// =============================================================================
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct GatewayRow {
+    pub executor_id: String,
+    pub owner_node: Option<String>,
+    pub svid_serial: Option<String>,
+}
+
+/// Wait until exactly one claimed gateway row exists, and return it.
+pub async fn wait_for_claimed_gateway(
+    pool: &sqlx::AnyPool,
+    timeout: Duration,
+    log: &TestLog,
+) -> Result<GatewayRow> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let rows: Vec<GatewayRow> = sqlx::query_as(
+            "SELECT executor_id, owner_node, svid_serial FROM executor_gateways
+              WHERE owner_node IS NOT NULL AND svid_serial IS NOT NULL
+              ORDER BY executor_id",
+        )
+        .fetch_all(pool)
+        .await
+        .context("query executor_gateways")?;
+        if let Some(row) = rows.into_iter().next() {
+            return Ok(row);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    bail!(
+        "no executor ever claimed a fleet gateway; {}",
+        log.context()
+    )
+}
+
+/// The executors the REST fleet view reports.
+pub async fn list_executors(rest_base: &str) -> Result<Vec<Value>> {
+    let body: Value = reqwest::get(format!("{rest_base}/api/v1/executors"))
+        .await
+        .context("GET /api/v1/executors")?
+        .json()
+        .await
+        .context("decode /api/v1/executors")?;
+    Ok(body.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+/// Poll `GET /api/v1/executors` until an item with `source == "auto"` appears.
+pub async fn wait_for_auto_executor(
+    rest_base: &str,
+    timeout: Duration,
+    log: &TestLog,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut last = Vec::new();
+    while Instant::now() < deadline {
+        last = list_executors(rest_base).await.unwrap_or_default();
+        if let Some(found) = last
+            .iter()
+            .find(|item| item.get("source").and_then(Value::as_str) == Some("auto"))
+        {
+            return Ok(found.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    bail!(
+        "GET /api/v1/executors never listed a source=auto executor; last={last:?}; {}",
+        log.context()
+    )
+}
+
+pub async fn wait_until<F>(timeout: Duration, mut predicate: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    predicate()
+}
+
+/// SIGTERM the per-user daemon and return its pid, without waiting for it to
+/// exit.
+///
+/// The wait is the caller's because the interesting window opens at the signal,
+/// not at the exit: the daemon announces Goodbye early in its drain and then
+/// spends several more seconds flushing recordings and joining loops. A test
+/// that waited for the process to disappear before it started watching the
+/// server would be measuring the drain, not the announcement.
+pub fn signal_daemon_stop(user: &UserHost) -> Result<u32> {
+    let pid = user.daemon_pid().context("the per-user daemon must be running")?;
+    // SAFETY: `kill(2)` with a pid this process just read from the daemon's own
+    // PID file and confirmed alive.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    Ok(pid)
+}
+
+/// Bring the per-user daemon up the way `ensure_daemon_running` does, and wait
+/// for it on the signal `ensure_daemon_running` waits on.
+///
+/// Two details are load-bearing and both were paid for by earlier suites:
+///
+/// * The argv is the production one (`rest_cli::local_daemon_ensure_options_with`):
+///   `server start --acp-uds <sock> --no-access-point-loop`. A daemon started
+///   any other way would not run the startup fleet-reconciliation pass this
+///   module's tests are about.
+/// * Readiness is observed through [`ah_ipc::ReadinessChannel`], **not** the PID
+///   file. The PID file is published before the daemon reaches the
+///   fleet-reconciliation step, so a PID-file wait returns while the fleet work
+///   is still unstarted and any assertion made against it races.
+pub async fn spawn_user_daemon(user: &UserHost, log: &mut TestLog) -> Result<ChildGuard> {
+    let readiness = ah_ipc::ReadinessChannel::new().context("create the readiness channel")?;
+    let daemon = ChildGuard(Some(
+        user.command()
+            .env(ah_daemon::client::READY_TOKEN_ENV, readiness.token())
+            .arg("server")
+            .arg("start")
+            .arg("--acp-uds")
+            .arg(user.home.join("daemon-acp.sock"))
+            .arg("--no-access-point-loop")
+            .stdout(log.stdio()?)
+            .stderr(log.stdio()?)
+            .spawn()
+            .context("spawn the per-user daemon")?,
+    ));
+
+    let mut waiter = readiness.into_waiter();
+    if let Some(child) = daemon.0.as_ref() {
+        // Turns "the daemon died during init" into an immediate error instead
+        // of a silent wait to the backstop.
+        let _ = waiter.watch_child(child);
+    }
+    let ready = tokio::task::spawn_blocking(move || waiter.wait(READY_TIMEOUT))
+        .await
+        .context("join the readiness wait")?;
+    ready.map_err(|err| anyhow::anyhow!("{err:?}")).with_context(|| {
+        format!(
+            "the per-user daemon must signal readiness; {}",
+            log.context()
+        )
+    })?;
+    Ok(daemon)
+}
+
+/// One `issued_svids` row, as the assertions need it. Ordered oldest-first by
+/// [`issued_svids_for`].
+#[derive(Debug, sqlx::FromRow)]
+pub struct IssuedSvid {
+    pub serial_hex: String,
+    pub vm_id: String,
+    pub owner_user_id: Option<String>,
+    pub revoked_at: Option<i64>,
+}
+
+/// Read `issued_svids` for one executor straight out of the server's database,
+/// from outside the server process.
+pub async fn issued_svids_for(pool: &sqlx::AnyPool, vm_id: &str) -> Result<Vec<IssuedSvid>> {
+    sqlx::query_as(
+        "SELECT serial_hex, vm_id, owner_user_id, revoked_at FROM issued_svids
+          WHERE vm_id = ? ORDER BY issued_at ASC, serial_hex ASC",
+    )
+    .bind(vm_id)
+    .fetch_all(pool)
+    .await
+    .context("query issued_svids")
+}
+
+/// Every gateway row the server holds, so a test can assert the fleet has not
+/// grown a second entry for one machine.
+pub async fn all_gateways(pool: &sqlx::AnyPool) -> Result<Vec<GatewayRow>> {
+    sqlx::query_as(
+        "SELECT executor_id, owner_node, svid_serial FROM executor_gateways ORDER BY executor_id",
+    )
+    .fetch_all(pool)
+    .await
+    .context("list executor_gateways")
+}

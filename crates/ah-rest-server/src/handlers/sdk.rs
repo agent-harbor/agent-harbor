@@ -677,8 +677,16 @@ pub(crate) async fn create_sub_session(
         &state.placements.task_requires(&task_id),
         &request.requires,
     );
-    let executor_id =
-        crate::placement::choose_executor(state.db.pool(), &required_features).await?;
+    // Fleet Connect M3: the capability match decides WHICH executors could do
+    // the work; the presence registry decides which of those may be given new
+    // work at all. §6.7.1 stops placement at `Degraded`, regardless of how the
+    // executor was enrolled.
+    let executor_id = crate::placement::choose_executor(
+        state.db.pool(),
+        &required_features,
+        Some(state.executor_presence.as_ref()),
+    )
+    .await?;
 
     let session = Session {
         id: session_id.clone(),

@@ -1807,27 +1807,6 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         _ => None,
     };
 
-    // Fleet Connect M2: the per-user daemon owns this machine's membership in
-    // the user's fleet (Auto-Daemonization.md §_Automatic fleet enrollment_).
-    // It holds one connection loop per `source = "auto"` enrollment row, in the
-    // same process — "automatic enrollment adds rows to that pool; it does not
-    // add a process, a unit, or a second transport". Operator rows stay with
-    // `ah server enrollment-agent`, the §2.3 per-host multiplexer an operator
-    // installs; this pool is only ever handed daemon-owned rows.
-    let fleet_pool: Arc<crate::server::enrollment_pool::EnrollmentPool> =
-        Arc::new(crate::server::enrollment_pool::EnrollmentPool::new(
-            crate::server::enrollment_pool::PoolConfig::new(Arc::new(
-                crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
-            )),
-        ));
-    // The pool's own idle-shutdown ticker belongs to the enrollment daemon's
-    // lifecycle, not this one: the unified daemon has its own idle timeout and
-    // a second one racing it would tear the fleet down while the daemon still
-    // serves local work.
-    fleet_pool
-        .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
-        .await;
-
     let fleet_context = match crate::config::load_config(None, None, None)
         .context("load configuration for fleet reconciliation")
         .and_then(|cfg| crate::fleet::FleetContext::for_host(&cfg))
@@ -1843,6 +1822,39 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             None
         }
     };
+
+    // Fleet Connect M2: the per-user daemon owns this machine's membership in
+    // the user's fleet (Auto-Daemonization.md §_Automatic fleet enrollment_).
+    // It holds one connection loop per `source = "auto"` enrollment row, in the
+    // same process — "automatic enrollment adds rows to that pool; it does not
+    // add a process, a unit, or a second transport". Operator rows stay with
+    // `ah server enrollment-agent`, the §2.3 per-host multiplexer an operator
+    // installs; this pool is only ever handed daemon-owned rows.
+    //
+    // Fleet Connect M3: because the rows are daemon-owned, this is also the one
+    // pool that may re-mint them. §2.4.1's "long absence" — the laptop slept
+    // long enough to be reaped, so §6.7.1 revoked its SVID — is recovered here
+    // and nowhere else: `SelfEnrollRecovery` holds the same `FleetContext` the
+    // reconciler uses, so "which session backs this row" has one answer. A
+    // daemon whose fleet inputs could not be resolved gets no recovery, exactly
+    // as it gets no reconciliation.
+    let mut fleet_pool_config = crate::server::enrollment_pool::PoolConfig::new(Arc::new(
+        crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
+    ));
+    if let Some(ctx) = fleet_context.clone() {
+        fleet_pool_config = fleet_pool_config
+            .with_revocation_recovery(Arc::new(crate::fleet::SelfEnrollRecovery::new(ctx)));
+    }
+    let fleet_pool: Arc<crate::server::enrollment_pool::EnrollmentPool> = Arc::new(
+        crate::server::enrollment_pool::EnrollmentPool::new(fleet_pool_config),
+    );
+    // The pool's own idle-shutdown ticker belongs to the enrollment daemon's
+    // lifecycle, not this one: the unified daemon has its own idle timeout and
+    // a second one racing it would tear the fleet down while the daemon still
+    // serves local work.
+    fleet_pool
+        .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
+        .await;
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();

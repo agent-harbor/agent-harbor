@@ -196,17 +196,75 @@ fn bootstrap_source_path(paths: &EnrollmentPaths, name: &str) -> PathBuf {
     paths.per_enrollment_dir(name).join("bootstrap.json")
 }
 
-/// Whether usable identity material is already on disk for `name`.
+/// An SVID this close to its `not_after` is not worth reconnecting with.
 ///
-/// This is §2.4.2 step 4's "a still-valid SVID is present, so skip the mint".
-/// It deliberately checks only for presence, not for expiry: the connector is
-/// the component that learns an SVID is no longer accepted (it is the one that
-/// presents it), and duplicating a validity judgement here would give the
-/// daemon two answers to one question. A materially-expired SVID surfaces as a
-/// connect failure and is handled by M3's revocation recovery.
+/// The margin exists so the daemon does not hand the connector a certificate
+/// that will expire during the handshake it is about to start; it is small
+/// because a generous one would re-mint certificates that still have useful
+/// life, spending the user's §2.4.5 budget for nothing.
+const SVID_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+/// Whether identity material is present on disk for `name` at all.
+///
+/// Presence only. [`identity_material_is_usable`] is the question §2.4.2 step 4
+/// actually asks; this one exists for [`row_is_connectable`], which is about
+/// whether a row has anything for the pool to work with rather than about
+/// whether that thing is still good.
 fn has_identity_material(paths: &EnrollmentPaths, name: &str) -> bool {
     let dir = identity_dir(paths, name);
     dir.join("cert.pem").is_file() && dir.join("key.pem").is_file()
+}
+
+/// Whether the SVID on disk for `name` is one the daemon can still reconnect
+/// with — present **and** not expired.
+///
+/// This is §2.4.2 step 4's "a **still-valid** SVID is present, so skip the
+/// mint". M2 deliberately implemented only the presence half and left the
+/// expiry half to M3, on the reasoning that the connector is the component that
+/// learns an SVID is no longer accepted. That reasoning holds for *revocation*,
+/// which is a server-side decision this host cannot observe without asking —
+/// and M3's revocation recovery is exactly the "ask" path. It does **not** hold
+/// for expiry, which is written on the certificate the daemon is holding: an
+/// expired SVID is refused by the TLS stack itself, so treating it as "identity
+/// present, skip the mint" left an enrollment that could never recover on its
+/// own. A machine that slept past its SVID's lifetime would come back, skip the
+/// mint because two files existed, fail the handshake, and back off forever.
+///
+/// An unreadable or unparseable certificate is treated as unusable, which fails
+/// toward minting a fresh, usable one: the cost of being wrong that way is one
+/// rate-limited mint, and the cost of being wrong the other way is a machine
+/// that never rejoins the fleet.
+fn identity_material_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
+    if !has_identity_material(paths, name) {
+        return false;
+    }
+    let cert_path = identity_dir(paths, name).join("cert.pem");
+    match svid_not_after(&cert_path) {
+        Some(not_after) => not_after > chrono::Utc::now() + SVID_EXPIRY_MARGIN,
+        None => {
+            warn!(
+                component = "ah-fleet-reconcile",
+                enrollment = %name,
+                path = %cert_path.display(),
+                "could not read this enrollment's SVID validity; treating it as unusable \
+                 so the next pass mints a replacement"
+            );
+            false
+        }
+    }
+}
+
+/// `not_after` of the leaf certificate in a PEM file, or `None` when the file
+/// cannot be read or does not begin with a parseable certificate.
+///
+/// The leaf is the first PEM block: `redeem_bootstrap_jwt` writes the issued
+/// SVID first and any intermediates after it, which is also the order rustls
+/// requires of a client certificate chain (RFC 8446 §4.4.2).
+fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = std::fs::read(cert_path).ok()?;
+    let (_rest, pem) = x509_parser::pem::parse_x509_pem(&raw).ok()?;
+    let cert = pem.parse_x509().ok()?;
+    chrono::DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0)
 }
 
 /// Whether a row can be handed to the connection pool at all.
@@ -411,7 +469,9 @@ async fn ensure_auto_row(
     // reconnects with the stored identity and skips the mint entirely. A mint
     // happens on first enrollment and after a revocation, never on every
     // daemon start.
-    if has_identity_material(&ctx.paths, name) || staged_capability_is_usable(&ctx.paths, name) {
+    if identity_material_is_usable(&ctx.paths, name)
+        || staged_capability_is_usable(&ctx.paths, name)
+    {
         let mut row = existing.clone().unwrap_or_else(|| auto_row_skeleton(name, &session.server));
         // Repair the narrow window where a previous pass staged the payload and
         // then died before saving the registry: the capability is on disk and
@@ -744,6 +804,156 @@ pub async fn reconcile_never_failing(
     }
 }
 
+// =============================================================================
+// M3: revocation recovery (Executor-Enrollment.md §2.4.1 "long absence")
+// =============================================================================
+
+/// The per-user daemon's implementation of the connection pool's
+/// [`RevocationRecovery`] hook.
+///
+/// It is installed on exactly one pool — the per-user daemon's, which owns the
+/// `auto` rows (§2.4.4) — because re-minting requires the two things only that
+/// process has: the user's platform session, and the authority over the row.
+/// `ah server enrollment-agent` installs none, so an operator row whose SVID an
+/// administrator revoked stays revoked, which is what revoking it meant.
+///
+/// [`RevocationRecovery`]: crate::server::enrollment_pool::RevocationRecovery
+pub struct SelfEnrollRecovery {
+    ctx: FleetContext,
+}
+
+impl SelfEnrollRecovery {
+    pub fn new(ctx: FleetContext) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::server::enrollment_pool::RevocationRecovery for SelfEnrollRecovery {
+    async fn remint(&self, entry: &EnrollmentEntry) -> Result<EnrollmentEntry> {
+        remint_auto_enrollment(&self.ctx, &entry.name).await
+    }
+}
+
+/// Re-run the §2.4.2 self-enroll mint for one daemon-owned row whose SVID the
+/// server has refused, and leave the enrollment ready to redeem.
+///
+/// §2.4.1: "the daemon notices the revocation on reconnect, transparently
+/// re-runs the §2.4.2 self-enroll mint, and gets a fresh SVID. Because the mint
+/// is keyed by the stable `device_id`, the server binds the new SVID to the
+/// **same executor row** — the machine reappears as itself, not as a second
+/// fleet entry, and its history is continuous."
+///
+/// Everything that makes the executor id stable already exists: the device id is
+/// derived from the host (§2.4.3) and the mint derives the executor id from it,
+/// so this function does not choose an identity — it asks for the same one
+/// again. That is why it reuses [`mint_self_enroll_token`] and
+/// [`stage_bootstrap_payload`] rather than a parallel path: a second staging
+/// routine could drift from the connector's expectations, and then "the machine
+/// reappears as itself" would hold only on the path that happened to be tested.
+///
+/// The order is chosen so a failure cannot leave the host worse off than it
+/// started: the mint runs **first**, and the refused identity material is
+/// deleted only once a replacement capability is in hand. A crash between the
+/// two leaves a staged, unredeemed capability, which the next reconciliation
+/// pass recognizes (`staged_capability_is_usable`) rather than minting over.
+async fn remint_auto_enrollment(ctx: &FleetContext, name: &str) -> Result<EnrollmentEntry> {
+    let registry_path = ctx.paths.registry_path();
+
+    // Same lock the reconciler and `ah enroll install` take: a re-mint is a
+    // read-modify-write of the whole registry and must not interleave with one.
+    let lock_path = registry_path.clone();
+    let _lock = tokio::task::spawn_blocking(move || RegistryLock::acquire(&lock_path))
+        .await
+        .context("join enrollment-registry lock acquisition")?
+        .context("acquire the enrollment-registry lock")?;
+
+    let mut registry = EnrollmentRegistry::load_or_default(&registry_path)
+        .with_context(|| format!("load {}", registry_path.display()))?;
+
+    let row = registry
+        .get(name)
+        .cloned()
+        .with_context(|| format!("enrollment '{name}' is no longer in the registry"))?;
+    // §2.4.4, restated where it can actually be violated: the daemon has no
+    // authority over a row a human asserted, and that includes re-minting its
+    // identity. An operator row reaching here would mean the ownership split
+    // leaked, so it is refused rather than repaired.
+    anyhow::ensure!(
+        row.is_daemon_owned(),
+        "enrollment '{name}' is operator-owned; the daemon must not re-mint its identity"
+    );
+
+    let store = SessionStore::load(&ctx.session_path)
+        .with_context(|| format!("load platform session store {}", ctx.session_path.display()))?;
+    let session = store
+        .entries()
+        .find(|session| {
+            derive_name_from_server(&session.server).is_ok_and(|derived| derived == name)
+        })
+        .cloned()
+        .with_context(|| {
+            format!(
+                "no platform session for enrollment '{name}'; sign in again before this host \
+                 can re-enroll"
+            )
+        })?;
+
+    let device_id = ah_device_id::DeviceIdentity::for_host(&ctx.paths.state_dir)
+        .context("derive this host's device identity")?
+        .resolve()
+        .context("resolve this host's device id")?;
+    let device_name = session
+        .device_name
+        .clone()
+        .unwrap_or_else(|| ah_device_id::resolve_device_name(None));
+
+    let mint = mint_self_enroll_token(&session, device_id.as_str(), &device_name)
+        .await
+        .context("re-run the self-enroll mint after a refused SVID")?;
+
+    // The replacement capability is in hand, so the refused material can go.
+    // Only the identity directory: the staged `bootstrap.json` written below is
+    // a sibling of it, and the row's diagnostics live in the registry.
+    let identity = identity_dir(&ctx.paths, name);
+    if identity.exists() {
+        std::fs::remove_dir_all(&identity).with_context(|| {
+            format!(
+                "remove the refused identity material {}",
+                identity.display()
+            )
+        })?;
+    }
+
+    let bootstrap_path =
+        stage_bootstrap_payload(ctx, name, &mint.executor_id, &mint.bootstrap_token)
+            .context("stage the replacement self-enroll bootstrap payload")?;
+
+    let updated = EnrollmentEntry {
+        remote_server: session.server.clone(),
+        fleet_url: Some(mint.fleet_url.clone()),
+        identity_provider: IdentityProviderKind::Spiffe,
+        bootstrap_source: Some(bootstrap_path),
+        state: EnrollmentState::Active,
+        source: EnrollmentSource::Auto,
+        last_error: None,
+        ..row
+    };
+    registry.upsert(updated.clone());
+    registry
+        .save_atomic(&registry_path)
+        .with_context(|| format!("save {}", registry_path.display()))?;
+
+    info!(
+        component = "ah-fleet-reconcile",
+        enrollment = %name,
+        executor_id = %mint.executor_id,
+        fleet_url = %mint.fleet_url,
+        "re-minted this device's self-enroll capability after the server refused its SVID"
+    );
+    Ok(updated)
+}
+
 /// Wipe one server's auto enrollment without consulting the login store.
 ///
 /// `ah logout` removes the session and then runs a normal pass, which is what
@@ -868,6 +1078,7 @@ mod tests {
     };
 
     use super::FleetContext;
+    use crate::enroll::paths::EnrollmentPaths;
 
     /// Per-test log file. Project testing guideline: each test captures its full
     /// output to a unique file and prints only the path on failure, so a failing
@@ -894,6 +1105,13 @@ mod tests {
         fn record(&mut self, message: impl AsRef<str>) {
             writeln!(self.file, "{}", message.as_ref()).expect("write fleet test log");
         }
+
+        /// Path + size, for quoting in an assertion message so a failure is one
+        /// `cat` away without flooding the console.
+        fn context(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", self.path.display())
+        }
     }
 
     impl Drop for TestLog {
@@ -909,6 +1127,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Write a leaf certificate expiring on `not_after` (`(year, month, day)`,
+    /// midnight UTC) into the directory the production connector writes a
+    /// redeemed SVID to.
+    ///
+    /// Real rcgen output rather than a placeholder, because the function under
+    /// test parses the certificate: a stub would be rejected for being
+    /// unparseable and the test would pass for the wrong reason.
+    ///
+    /// Day granularity because that is what `rcgen::date_time_ymd` offers
+    /// without pulling `time` into this crate, and it is enough: the contract
+    /// being pinned is "expired material is not usable", not the exact width of
+    /// [`super::SVID_EXPIRY_MARGIN`].
+    fn stage_svid(paths: &EnrollmentPaths, name: &str, not_after: (i32, u8, u8)) {
+        use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+
+        let dir = super::identity_dir(paths, name);
+        std::fs::create_dir_all(&dir).expect("create identity dir");
+
+        let (year, month, day) = not_after;
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(year, month, day);
+        let key = KeyPair::generate().expect("leaf key");
+        let cert = params.self_signed(&key).expect("self-signed leaf");
+
+        std::fs::write(dir.join("cert.pem"), cert.pem()).expect("write cert.pem");
+        std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("write key.pem");
+    }
+
+    /// Fleet Connect M3 regression test for the SVID-expiry half of §2.4.2
+    /// step 4 ("a **still-valid** SVID is present, so skip the mint").
+    ///
+    /// M2 answered this question by counting files, which left a machine that
+    /// slept past its SVID's lifetime unable to recover on its own: it would
+    /// wake, skip the mint because two files existed, fail the TLS handshake
+    /// with an expired certificate, and back off forever. The presence-only
+    /// answer is still right for *revocation* — that is a server-side decision
+    /// this host cannot observe without asking — which is why
+    /// [`super::has_identity_material`] survives as its own function; it is
+    /// wrong for expiry, which is written on the certificate the daemon holds.
+    ///
+    /// The three cases below are the whole contract: a live certificate is
+    /// usable, one inside (or past) the [`super::SVID_EXPIRY_MARGIN`] is not,
+    /// and one that cannot be parsed at all is not — the last failing *toward*
+    /// minting a replacement, because the cost of being wrong that way is one
+    /// rate-limited mint and the cost of being wrong the other way is a machine
+    /// that never rejoins the fleet.
+    #[test]
+    fn identity_material_is_usable_reads_the_certificate_rather_than_counting_files() {
+        let mut log = TestLog::new("identity_material_is_usable_reads_the_certificate");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = EnrollmentPaths {
+            state_dir: tmp.path().join("state"),
+            control_socket: tmp.path().join("enroll.sock"),
+        };
+
+        // A certificate with years of life left: present, valid, skip the mint.
+        stage_svid(&paths, "live", (2400, 1, 1));
+        log.record("staged a certificate valid until 2400-01-01");
+        assert!(
+            super::identity_material_is_usable(&paths, "live"),
+            "a certificate with useful life left must be reconnected with rather \
+             than re-minted over; {}",
+            log.context()
+        );
+
+        // Expired years ago. `has_identity_material` still says yes — that is
+        // exactly the M2 behaviour this test exists to keep from coming back.
+        stage_svid(&paths, "expired", (2021, 1, 1));
+        log.record("staged a certificate that expired on 2021-01-01");
+        assert!(
+            super::has_identity_material(&paths, "expired"),
+            "premise: both files are on disk, so a presence-only check would skip \
+             the mint here; {}",
+            log.context()
+        );
+        assert!(
+            !super::identity_material_is_usable(&paths, "expired"),
+            "an expired SVID is refused by the TLS stack itself, so treating it as \
+             'identity present, skip the mint' strands the machine; {}",
+            log.context()
+        );
+
+        // The margin is what keeps the daemon from handing the connector a
+        // certificate that expires during the handshake it is about to start.
+        // Small enough not to re-mint over useful life, large enough to cover
+        // one connect attempt.
+        assert!(
+            super::SVID_EXPIRY_MARGIN >= chrono::TimeDelta::seconds(30)
+                && super::SVID_EXPIRY_MARGIN <= chrono::TimeDelta::minutes(5),
+            "the expiry margin ({:?}) must cover a handshake without re-minting \
+             over useful life; {}",
+            super::SVID_EXPIRY_MARGIN,
+            log.context()
+        );
+
+        // Unparseable: fail toward minting a fresh, usable one.
+        let garbage = super::identity_dir(&paths, "garbage");
+        std::fs::create_dir_all(&garbage).expect("create identity dir");
+        std::fs::write(
+            garbage.join("cert.pem"),
+            b"-----BEGIN CERTIFICATE-----\nnope\n",
+        )
+        .expect("write cert.pem");
+        std::fs::write(garbage.join("key.pem"), b"nope").expect("write key.pem");
+        log.record("staged an unparseable certificate");
+        assert!(
+            !super::identity_material_is_usable(&paths, "garbage"),
+            "an unreadable certificate must be treated as unusable, not as usable; {}",
+            log.context()
+        );
     }
 
     fn operator_row(name: &str, server: &str) -> EnrollmentEntry {

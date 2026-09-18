@@ -283,26 +283,57 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         .map(|token| write_bootstrap_source(paths, &name, token))
         .transpose()?;
 
+    // Executor-Enrollment.md §2.4.4: "`ah enroll install --remote-server <url>`
+    // against a server that already has an `auto` row **promotes** that row to
+    // `operator` in place, **keeping the existing SVID**."
+    //
+    // Keeping the SVID is not automatic, and before Fleet Connect M3 it did not
+    // happen: the row written below is assembled entirely from the arguments, so
+    // an install with no `--bootstrap-token` cleared `bootstrap_source` — the
+    // only pointer to the identity directory the daemon's redemption wrote — and
+    // an install with no `--fleet-url` cleared the QUIC target the mint had
+    // handed back. The promoted row would have kept its name and lost its
+    // identity, and the escape hatch would have cost the user a re-enrollment
+    // ceremony, which is the opposite of what it is for.
+    //
+    // So a daemon-owned row's identity is carried forward field by field,
+    // wherever the operator did not state a replacement. Only `auto` rows are
+    // treated this way: an operator re-installing over their own row is
+    // restating a configuration they hold, and silently keeping fields they
+    // omitted would make `ah enroll install` un-idempotent for the flow it was
+    // written for.
+    let promoted_from_auto = registry.get(&name).is_some_and(|row| row.is_daemon_owned());
+    let inherited = promoted_from_auto.then(|| registry.get(&name).cloned()).flatten();
+
     let entry = EnrollmentEntry {
         name: name.clone(),
         remote_server: args.remote_server.clone(),
-        fleet_url: args.fleet_url.clone(),
+        fleet_url: args
+            .fleet_url
+            .clone()
+            .or_else(|| inherited.as_ref().and_then(|row| row.fleet_url.clone())),
         identity_provider: args.identity_provider.into(),
         identity_spiffe_socket: args.identity_spiffe_socket.clone(),
-        identity_cert: args.identity_cert.clone(),
-        identity_key: args.identity_key.clone(),
+        identity_cert: args
+            .identity_cert
+            .clone()
+            .or_else(|| inherited.as_ref().and_then(|row| row.identity_cert.clone())),
+        identity_key: args
+            .identity_key
+            .clone()
+            .or_else(|| inherited.as_ref().and_then(|row| row.identity_key.clone())),
         identity_vault_addr: args.identity_vault_addr.clone(),
         identity_vault_mount: args.identity_vault_mount.clone(),
         identity_vault_role: args.identity_vault_role.clone(),
         identity_vault_token: args.identity_vault_token.clone(),
         identity_exec_command: args.identity_exec_command.clone(),
-        bootstrap_source,
+        bootstrap_source: bootstrap_source
+            .or_else(|| inherited.as_ref().and_then(|row| row.bootstrap_source.clone())),
         state: EnrollmentState::Active,
-        // Executor-Enrollment.md §2.4.4: `ah enroll install` is the operator
-        // flow, so the row it writes is operator-owned. When it lands on top
-        // of an existing `auto` row this is the spec's documented escape
-        // hatch — the row is *promoted* to operator in place, and the daemon
-        // stops reconciling it away.
+        // §2.4.4: `ah enroll install` is the operator flow, so the row it writes
+        // is operator-owned. When it lands on top of an existing `auto` row this
+        // is the spec's documented escape hatch — the row is *promoted* to
+        // operator in place, and the daemon stops reconciling it away.
         source: EnrollmentSource::Operator,
         // An operator install is an assertion, not a reconciliation outcome;
         // clear any diagnostic a previous auto row left behind.
@@ -322,7 +353,13 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
     )
     .await;
 
-    let action = if replaced { "updated" } else { "installed" };
+    let action = if promoted_from_auto {
+        "promoted to operator"
+    } else if replaced {
+        "updated"
+    } else {
+        "installed"
+    };
     println_line(&format!(
         "enrollment '{}' {} (remote-server={})",
         name, action, args.remote_server

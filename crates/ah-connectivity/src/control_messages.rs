@@ -261,6 +261,40 @@ pub struct HelloAck {
     pub authorized_at: DateTime<Utc>,
 }
 
+/// The exact [`HelloAck::message`] an access point returns when the presented
+/// SVID is not active in its issuance store — unknown serial, expired issuance,
+/// or revoked identity (Executor-Enrollment.md §6.7.1, "the reaped executor's
+/// SVID is revoked").
+///
+/// This is a **contract between the two sides**, not a log string. The executor
+/// has to tell "the server refused my identity" (which is recoverable only by
+/// re-running the §2.4.2 mint) from "the handshake failed" (which is recoverable
+/// by retrying with the same identity), and the only channel the `HelloAck`
+/// carries that information on is its message. Both sides therefore go through
+/// this constant and [`hello_ack_refused_for_svid`] rather than spelling the
+/// sentence out twice, so a reworded refusal cannot silently turn revocation
+/// recovery into an endless reconnect loop.
+pub const HELLO_ACK_SVID_NOT_ACTIVE: &str = "executor SVID is unknown, expired, or revoked";
+
+/// Whether a rejecting [`HelloAck`] refused the executor's **identity** rather
+/// than something about this particular connection attempt.
+///
+/// Matching is on the [`HELLO_ACK_SVID_NOT_ACTIVE`] marker, with a lower-cased
+/// "revoked" fallback so an access point running an older or a differently
+/// worded build is still classified correctly — erring toward recovery, because
+/// a spurious re-mint costs one rate-limited round trip while a missed one
+/// leaves the machine out of the fleet until a human intervenes.
+pub fn hello_ack_refused_for_svid(message: Option<&str>) -> bool {
+    let Some(message) = message else {
+        return false;
+    };
+    if message.contains(HELLO_ACK_SVID_NOT_ACTIVE) {
+        return true;
+    }
+    let lowered = message.to_ascii_lowercase();
+    lowered.contains("revoked") || lowered.contains("svid is unknown")
+}
+
 /// Periodic heartbeat sent by executor to maintain connection liveness.
 ///
 /// The authz_context is included to continuously validate tenant binding
@@ -1276,5 +1310,36 @@ mod tests {
         );
         assert_eq!(resp.org_id(), None);
         assert!(resp.validate_tenant("any-tenant").is_ok());
+    }
+
+    /// Fleet Connect M3: the executor's whole revocation-recovery decision
+    /// hangs off this classifier, so it must say "re-run the mint" for the
+    /// refusal the access point actually sends and for the older/differently
+    /// worded variants it might meet across a version skew — and must NOT say
+    /// it for an ordinary per-attempt rejection.
+    #[test]
+    fn hello_ack_svid_refusal_is_told_apart_from_a_transient_rejection() {
+        assert!(hello_ack_refused_for_svid(Some(HELLO_ACK_SVID_NOT_ACTIVE)));
+        assert!(hello_ack_refused_for_svid(Some(&format!(
+            "rejecting executor: {HELLO_ACK_SVID_NOT_ACTIVE} (serial 00ff)"
+        ))));
+        // Version skew: an access point wording it differently still has to be
+        // classified as an identity refusal, because a missed one leaves the
+        // machine out of the fleet until a human intervenes.
+        assert!(hello_ack_refused_for_svid(Some(
+            "executor SVID has been REVOKED"
+        )));
+        assert!(hello_ack_refused_for_svid(Some("SVID is unknown here")));
+
+        // …and the things that are not identity refusals must not trigger a
+        // mint: a spurious re-mint burns the user's §2.4.5 rate-limit budget.
+        assert!(!hello_ack_refused_for_svid(None));
+        assert!(!hello_ack_refused_for_svid(Some("")));
+        assert!(!hello_ack_refused_for_svid(Some(
+            "executor tenant mismatch: expected org-a"
+        )));
+        assert!(!hello_ack_refused_for_svid(Some(
+            "gateway claim is held by another node"
+        )));
     }
 }

@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 is landed and its one open decision is resolved: the per-user daemon reconciles this host's fleet membership on start and on a `ReconcileFleet` poke from `ah login` / `ah logout`, minting a self-enroll capability only when no SVID is on disk, wiping identity material when the session goes away, never touching an operator row, and saying a real on-wire `Goodbye` at shutdown. Enrollment ownership is split by provenance across two processes by design — `auto` rows in the per-user daemon, `operator` rows in `ah server enrollment-agent`, exactly one dialler per `executor_id` — and Executor-Enrollment.md §2.2, Auto-Daemonization.md §_Automatic fleet enrollment_ and REST-Service/API.md §_Single-topology architecture_ now say so; see M2 §_Deviations: which process holds the `auto` connection loops_ for the reasoning and the convergence target. Next is M3 — revocation recovery: noticing a revoked SVID on reconnect, transparently re-running the §2.4.2 mint, and giving an `auto` executor's disappearance the presence semantics of a closed laptop rather than an operator alert.
+  :next_steps: M3 is landed. A refused identity is now a contract rather than a guess — `HELLO_ACK_SVID_NOT_ACTIVE` with one classifier both sides go through — revocation is enforced on every database backend rather than only on hosted PostgreSQL, and the per-user daemon recovers from it by re-running the §2.4.2 mint under a rate limit, scoped to the affected connection loop so the process and every sibling enrollment survive. M2's knowingly-deferred SVID-expiry gap is closed with it: the mint-skip test now parses the certificate instead of counting files. `ah enroll install` over an `auto` row promotes it in place and keeps the identity, and an `auto` executor's `Degraded → Lost → Reaped` walk stops placements exactly as an operator host's does while raising no operator alert. Next is M4 — the two resident modes (`ah daemon autostart`, `ah daemon remote-tasks`) and the per-user login registration behind the first checkbox.
   :last_updated: 2026-09-18
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
   :END:
 
@@ -920,7 +920,7 @@
 
 ** M3: Revocation recovery and desktop presence semantics
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -931,41 +931,268 @@
     lid as an incident.
 
 *** Deliverables
-    - [ ] On reconnect refused for a revoked SVID, the daemon re-runs the
+    - [X] On reconnect refused for a revoked SVID, the daemon re-runs the
       self-enroll mint transparently and binds the new SVID to the same
       executor row via the stable `device_id`
-    - [ ] Revocation handling stays scoped to the affected connection loop; the
+    - [X] Revocation handling stays scoped to the affected connection loop; the
       daemon process and every other enrollment survive
-    - [ ] `auto` executors walking `Degraded → Lost → Reaped` do not raise the
+    - [X] `auto` executors walking `Degraded → Lost → Reaped` do not raise the
       operator alert an `operator` executor's disappearance raises; the UI says
       "this machine is offline"
-    - [ ] Placement stops immediately on `Degraded` regardless of source; only
+    - [X] Placement stops immediately on `Degraded` regardless of source; only
       the alerting differs
-    - [ ] `ah enroll install` against a server that already has an `auto` row
+    - [X] `ah enroll install` against a server that already has an `auto` row
       promotes it to `operator` in place, keeping the existing SVID
-    - [ ] Re-mint attempts are rate-limited and backed off so a persistently
+    - [X] Re-mint attempts are rate-limited and backed off so a persistently
       revoked device cannot hammer the mint endpoint
 
 *** Verification
     - test_name: e2e_revoked_auto_executor_re_enrolls_as_same_row
       description: Revoking a self-enrolled executor's SVID server-side and reconnecting yields a fresh SVID bound to the same executor_id, with continuous history and no human step
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3_e2e.rs
 
     - test_name: test_revocation_of_one_enrollment_spares_the_others
       description: A revoked auto enrollment goes terminal while the same daemon's second enrollment keeps its connection and its running session
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
 
     - test_name: test_auto_executor_loss_does_not_raise_operator_alert
       description: An auto executor reaching Lost emits no operator alert while an operator executor reaching Lost does; both stop receiving placements at Degraded
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/fleet_connect_m3_presence.rs
 
     - test_name: test_enroll_install_promotes_auto_row_in_place
       description: `ah enroll install` over an auto row flips source to operator, preserves the SVID and executor_id, and makes the row immune to subsequent reconciliation
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
 
     - test_name: test_remint_is_rate_limited_after_repeated_revocation
       description: A device whose SVID is revoked on every connect backs off exponentially instead of minting on every retry
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m3.rs
+
+*** Out of scope
+    - The `ah daemon remote-tasks` CLI surface and the two resident-mode
+      checkboxes (M4)
+    - Rendering the "this machine is offline" phrasing in the tray and the
+      WebUI; M3 fixes the decision and the constant, M8 renders the fleet
+
+*** Implementation Details
+
+    **The refusal had to become a contract before it could become a recovery.**
+    Before M3 an access point that would not accept an identity and one that
+    could not complete a handshake were indistinguishable to the executor: both
+    arrived as an error out of `send_hello_and_await_ack`, and the supervisor
+    answered both with the §6.7.1 reconnect schedule — an endless loop against
+    material the server had already decided it would never accept again. So the
+    refusal is now a shared constant, `HELLO_ACK_SVID_NOT_ACTIVE`, with one
+    classifier (`hello_ack_refused_for_svid`) both sides go through. The
+    classifier errs toward recovery, matching a lower-cased "revoked" as well as
+    the exact marker, because a spurious re-mint costs one rate-limited round
+    trip while a missed one leaves the machine out of the fleet until a human
+    intervenes.
+
+    **Revocation is enforced on every database backend, not only on PostgreSQL.**
+    `authoritative_executor_tenant` already rejected a revoked serial, but it is
+    also the function that resolves the tenant, and the SQLite and no-database
+    modes deliberately keep the single-fleet tenant fallback. That left
+    revocation unenforced on exactly the deployments a workstation runs:
+    `revoke_executor`'s promise that "future QUIC reconnects fail the
+    authoritative SVID lookup" held on hosted PostgreSQL and nowhere else.
+    Splitting the liveness question out of the tenant question
+    (`ensure_presented_svid_is_active`) fixes that without disturbing the
+    fallback: a serial the store has never heard of is left alone, while a serial
+    it does know must be unrevoked, unexpired and bound to the certificate's own
+    `vm_id`.
+
+    **A refusal nobody reads is a transport error.** `SendStream::finish` only
+    queues the FIN, and returning an error from `handle_executor_connection`
+    drops the `quinn::Connection` on the next line, which can close it before the
+    refusal is on the wire. The access point now waits, bounded at two seconds,
+    for the peer to acknowledge the refusal stream. Without that wait the whole
+    recovery path degrades to a race that happens to win on loopback.
+
+    **Recovery is a pool capability, injected, not a call into the CLI.** The
+    connection pool is the §2.2 multiplexer and has no business knowing about
+    platform sessions or `enrollments.toml`, and the authority to re-mint is
+    provenance-scoped: only the per-user daemon may re-mint, and only its own
+    `auto` rows (§2.4.4). Both facts are served by one design —
+    `PoolConfig::remint`, an optional `RevocationRecovery`. The per-user daemon
+    installs `fleet::SelfEnrollRecovery`, holding the same `FleetContext` the
+    reconciler uses so "which session backs this row" has exactly one answer.
+    `ah server enrollment-agent` installs none, and therefore keeps §6.7.1's
+    original behaviour verbatim: mark that enrollment terminal, stop its
+    reconnect loop, leave the process and every sibling alone.
+
+    **The re-mint asks for the same identity rather than choosing one.** It
+    reuses `mint_self_enroll_token` and `stage_bootstrap_payload` — the same two
+    functions first enrollment uses — because the executor id is derived
+    server-side from the §2.4.3 device id, so re-running the mint on the same
+    host necessarily returns the same `executor_id`. A parallel staging routine
+    could drift from what the connector expects, and then "the machine reappears
+    as itself" would hold only on the path that happened to be tested. The order
+    is chosen so a failure cannot leave the host worse off than it started: the
+    mint runs first, and the refused identity material is deleted only once a
+    replacement capability is in hand. A crash between the two leaves a staged,
+    unredeemed capability, which the next reconciliation pass recognizes rather
+    than minting over.
+
+    **The rate limit is the reconnect backoff type, reused.** The question is
+    identical — how long before the next attempt at something that just failed —
+    so `PoolConfig::remint_backoff` is a `BackoffPolicy`, with the same schedule
+    shape, the same cap and the same full jitter. The first re-mint of an episode
+    is deliberately not delayed: a laptop waking up after its identity was reaped
+    should rejoin at once. It is the repeat that is throttled, and the counter
+    survives the episode rather than resetting per refusal — a device whose fresh
+    SVID is refused the moment it presents it would otherwise restart the
+    schedule at zero every round trip and mint on every retry, which is exactly
+    the behaviour the limit exists to prevent. The counter is cleared only when
+    the access point has actually **accepted** the identity, which is why
+    `ConnectionOutcome` distinguishes three answers rather than two: a
+    `Hello`/`HelloAck` exchange that fails *without* the server saying anything
+    about the identity — a torn control stream, or a rejection about this attempt
+    such as "the gateway claim is held by another node" — is
+    `HandshakeFailed`, and reconnects exactly as a disconnect does while leaving
+    the episode counter alone. Folding those two together let one transport
+    hiccup between two refusals restart the schedule at zero, producing the flat
+    ~17 ms mint loop that
+    `test_a_failed_handshake_does_not_reset_the_mint_rate_limit` now pins.
+
+    **Why the recovery episode is a loop of its own.** Once the server has
+    refused an identity, dialing again with the same material is pointless by
+    construction, so the only thing worth retrying is the mint.
+    `recover_refused_identity` therefore owns the retry rather than returning to
+    the supervisor's connect loop — which, after a failed mint, would have dialed
+    with no identity material at all, failed for a different reason, and never
+    reached the mint again. Everything the function touches belongs to one task,
+    which is what keeps §6.7.1's scoping true.
+
+    **M2's knowingly-deferred SVID-expiry gap is closed.** M2's mint-skip test
+    was presence-only (`has_identity_material`), on the reasoning that the
+    connector is the component that learns an SVID is no longer accepted. That
+    reasoning holds for revocation, which is a server-side decision this host
+    cannot observe without asking, and M3's recovery is the ask. It does not hold
+    for expiry, which is written on the certificate the daemon is holding: an
+    expired SVID is refused by the TLS stack itself, so "identity present, skip
+    the mint" left an enrollment that could never recover on its own — a machine
+    that slept past its SVID's lifetime would wake, skip the mint because two
+    files existed, fail the handshake and back off forever.
+    `identity_material_is_usable` now parses the leaf certificate and requires
+    `not_after` to be at least a minute away. An unreadable or unparseable
+    certificate is treated as unusable, which fails toward minting a fresh one.
+    `has_identity_material` survives as its own function because the
+    presence-only question is still the right one for `row_is_connectable`, and
+    the unit test in the same module pins the difference: the same two files on
+    disk are usable with a live certificate and not usable with an expired one.
+
+    **Promotion in place had to keep the identity, not just the name.** §2.4.4's
+    escape hatch says `ah enroll install` over an `auto` row "promotes that row
+    to `operator` in place, keeping the existing SVID". The row `run_install`
+    writes is assembled entirely from its arguments, so an install with no
+    `--bootstrap-token` cleared `bootstrap_source` — the only pointer to the
+    identity directory the daemon's redemption wrote — and an install with no
+    `--fleet-url` cleared the QUIC target the mint had handed back. The promoted
+    row kept its name and lost its identity, charging the user the
+    re-enrollment ceremony the hatch exists to avoid. A daemon-owned row's
+    identity is now carried forward field by field wherever the operator did not
+    state a replacement. Only `auto` rows are treated this way: an operator
+    re-installing over their own row is restating a configuration they hold, and
+    silently keeping omitted fields would make `ah enroll install`
+    un-idempotent for the flow it was written for.
+
+    **Presence alerting is a function of provenance and state, and of nothing
+    else.** `EnrollmentProvenance` is derived from `issued_svids.owner_user_id` —
+    only the self-enroll mint binds an owner onto a bootstrap token, so a bound
+    owner is the durable record that a user's own daemon enrolled this device —
+    and the same derivation now feeds both the fleet view a user reads and the
+    alert an operator gets, so the two cannot develop two answers. `Unknown`
+    provenance alerts: failing toward "tell somebody" is the safe direction when
+    the evidence for "this is a laptop" is missing. The decision is reported on
+    `TransitionOutcome` as a value rather than left implicit in a log level, so
+    the UI, the alert sink and the tests read the same thing.
+
+    **Placement stops at `Degraded` by construction.** `accepts_new_placements`
+    takes a presence and nothing else, which is what makes "regardless of source"
+    a property of the signature rather than of a matching rule someone has to
+    keep correct. `choose_executor` applies it over the capability match, and
+    distinguishes three outcomes that were previously two: no executor advertises
+    the feature (unchanged), some do but none is accepting placements (a new
+    `ServiceUnavailable`, because `Ok(None)` would have landed the work on the
+    degraded host the filter just excluded), and a placement. An executor with no
+    presence row is kept — the registry only holds executors that completed a
+    fleet QUIC `Hello` against this process, and treating "absent" as "degraded"
+    would refuse every placement in a deployment whose work runs on
+    locally-configured hosts.
+
+    **The e2e is the §2.4.1 story end to end, with nothing on the fleet path
+    stood in for.** A real `ah server start` platform, a real per-user daemon
+    process running the production connector, a real mint, a real redemption, a
+    real mTLS QUIC handshake, and a real `POST /api/v1/executors/{id}/revoke`.
+    The wake-up is not a second sign-in: the daemon is brought up with the exact
+    argv `ensure_daemon_running` uses, and readiness is taken from
+    `ah_ipc::ReadinessChannel` rather than from the PID file, which is published
+    before the daemon reaches the fleet-reconciliation step. Assertions are read
+    from the server's own SQLite database from outside both processes: the
+    executor id is identical before and after, the SVID serial is different, the
+    old issuance row is still on record and still revoked, the new one is live
+    and bound to the same owner, `executor_gateways` still holds exactly one row,
+    and the proxy counted exactly one additional mint with no `ah enroll`
+    anywhere in the process tree.
+
+    **Three fixtures were shared rather than copied.** The mock fleet access
+    point (now able to refuse one named executor's identity), the dialing test
+    connector and the small pool fixtures moved to
+    `tests/common/mock_fleet_access_point.rs`, and M2's end-to-end harness moved
+    to `tests/common/fleet_connect_harness.rs`. Two copies of "what is real in
+    these tests" is one copy too many, and a second mock access point could have
+    left one suite testing against a handshake the other does not speak.
+
+*** Deviations
+
+    **A revoked enrollment is terminal only where it cannot recover.** §6.7.1
+    states the executor-side rule as "if reconnect fails because the SVID was
+    revoked the daemon marks that specific enrollment terminal and stops its
+    reconnect loop". §2.4.1 states the daemon-side rule as "the daemon notices
+    the revocation on reconnect, transparently re-runs the §2.4.2 self-enroll
+    mint, and gets a fresh SVID". Both are implemented, and which one applies is
+    decided by provenance rather than by a mode: an enrollment whose owner can
+    re-mint it recovers, and one whose owner cannot goes terminal. The per-user
+    daemon can re-mint its own `auto` rows because it holds the platform session
+    the mint is authorized by; `ah server enrollment-agent` cannot re-mint an
+    operator row, because an administrator revoking an operator-enrolled host's
+    identity meant it, and a daemon that minted its way back would be defeating
+    the revocation rather than recovering from it. §6.7.1's scoping rule — the
+    parent process and every sibling enrollment survive — holds in both cases,
+    and is what `test_revocation_of_one_enrollment_spares_the_others` pins.
+
+    **`choose_executor` can now fail where it previously returned "no
+    placement".** A capability match that finds executors, all of which are
+    `Degraded` or worse, is a `503` naming §6.7.1 rather than `Ok(None)`. This is
+    a new failure mode for a caller that previously always got an answer, and it
+    is deliberate: `Ok(None)` means "place it anywhere" to `create_sub_session`,
+    which would have landed the work on the very host the presence filter
+    excluded, and `NoMatchingExecutor` would have sent an operator hunting for a
+    capability that is installed and simply unreachable right now.
+
+*** Key Source Files
+    - crates/ah-connectivity/src/control_messages.rs - HELLO_ACK_SVID_NOT_ACTIVE and hello_ack_refused_for_svid, the two-sided contract that lets an executor tell a refused identity from a failed attempt.
+    - crates/ah-cli/src/agent/access_point.rs - ensure_presented_svid_is_active on every database backend, the bounded wait for the refusal to reach the peer, and the presence registration that carries enrollment provenance.
+    - crates/ah-cli/src/server/enrollment_pool.rs - The RevocationRecovery hook, the rate-limited recovery episode, the ConnectionOutcome split, and the HelloOutcome that distinguishes a refused identity from a refused attempt.
+    - crates/ah-cli/src/fleet/mod.rs - SelfEnrollRecovery and remint_auto_enrollment, plus identity_material_is_usable, which closes M2's presence-only SVID-expiry gap.
+    - crates/ah-cli/src/daemon/runtime.rs - Installs the self-enroll recovery on the per-user daemon's fleet pool, and only there.
+    - crates/ah-cli/src/enroll/mod.rs - Promotion in place: a daemon-owned row's identity is carried forward wherever the operator did not state a replacement.
+    - crates/ah-rest-server/src/executor_presence.rs - EnrollmentProvenance, raises_operator_alert, accepts_new_placements, and the transition outcome that reports the alert decision as a value.
+    - crates/ah-rest-server/src/placement.rs - The placement gate that reads presence and never reads provenance, and the distinct answer for "matched but none available".
+    - crates/ah-rest-server/src/handlers/sdk.rs - Sub-session placement consults the presence registry.
+    - crates/ah-rest-server/src/handlers/capabilities.rs - The fleet view derives Executor.source through the same EnrollmentProvenance the alerting uses.
+    - crates/ah-cli/tests/fleet_connect_m3.rs - The three lower-layer verification tests, plus test_a_failed_handshake_does_not_reset_the_mint_rate_limit, the regression test for the episode counter.
+    - crates/ah-cli/tests/fleet_connect_m3_e2e.rs - The end-to-end revocation-recovery verification test.
+    - crates/ah-rest-server/tests/fleet_connect_m3_presence.rs - The presence-semantics verification test and the full alert matrix.
+    - crates/ah-cli/tests/common/mock_fleet_access_point.rs - The shared mock access point, now able to refuse one named executor's SVID, plus the dialing test connector and pool fixtures.
+    - crates/ah-cli/tests/common/fleet_connect_harness.rs - M2's end-to-end harness, extracted so M3's e2e suite runs against the same real platform, daemon and device-grant stand-in.
+    - crates/ah-cli/tests/enrollment_daemon_reconnect.rs - Rewired onto the shared mock access point; its two M14 entries are unchanged.
+    - crates/ah-cli/tests/fleet_connect_m2_e2e.rs - Rewired onto the shared harness; its three M2 entries are unchanged.
 
 ** M4: Resident modes — start at startup and accept remote tasks
    :PROPERTIES:

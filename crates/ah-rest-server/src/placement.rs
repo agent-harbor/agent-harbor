@@ -250,9 +250,15 @@ pub fn effective_requirements(
 /// existing task changes behaviour. Running the matcher's identity filter here
 /// would instead make every session in a deployment with no enrolled executors
 /// fail, which is a behaviour change charged to a feature nobody used.
+///
+/// `presence`, when supplied, applies Executor-Enrollment.md §6.7.1's placement
+/// rule on top of the capability match: an executor that is **not** `Available`
+/// receives no new placements. See [`drop_executors_not_accepting_placements`]
+/// for why a *missing* presence row is not a refusal.
 pub async fn choose_executor(
     pool: &sqlx::AnyPool,
     required_features: &[RequiredFeature],
+    presence: Option<&crate::executor_presence::ExecutorPresenceRegistry>,
 ) -> ServerResult<Option<String>> {
     if required_features.is_empty() {
         return Ok(None);
@@ -261,7 +267,25 @@ pub async fn choose_executor(
     match matcher.find_candidates(required_features).await {
         // The candidate list is already sorted score-desc then id-asc, so the
         // head is the placement and the order is stable across runs.
-        Ok(candidates) => Ok(candidates.into_iter().next().map(|c| c.executor_id)),
+        Ok(candidates) => {
+            let matched = candidates.len();
+            let eligible = drop_executors_not_accepting_placements(candidates, presence).await;
+            if eligible.is_empty() && matched > 0 {
+                // Every executor that COULD do this work is degraded or worse.
+                // That is not "no executor advertises the feature" — saying so
+                // would send an operator hunting for a capability that is
+                // installed and simply unreachable right now — and it is not
+                // `Ok(None)` either, which the caller reads as "place it
+                // anywhere" and would land the work on the degraded host the
+                // filter just excluded.
+                return Err(ServerError::ServiceUnavailable(format!(
+                    "{matched} executor(s) satisfy this work's requirements but none is \
+                     currently accepting placements (Executor-Enrollment.md §6.7.1: new \
+                     placements stop at `Degraded`)"
+                )));
+            }
+            Ok(eligible.into_iter().next().map(|c| c.executor_id))
+        }
         Err(PlacementError::NoMatchingExecutor { unmet }) => {
             Err(ServerError::NoMatchingExecutor { unmet })
         }
@@ -269,6 +293,43 @@ pub async fn choose_executor(
             "placement store error: {detail}"
         ))),
     }
+}
+
+/// Drop every candidate the presence registry says is not accepting new work.
+///
+/// Executor-Enrollment.md §6.7.1 makes `Degraded` the point at which new
+/// placements stop — "existing sessions continue to be billed; no new
+/// placements" — and says nothing about how the executor was enrolled, which is
+/// Fleet Connect M3's "placement stops immediately on `Degraded` regardless of
+/// source; only the alerting differs". The filter therefore reads presence and
+/// never reads provenance.
+///
+/// An executor with **no** presence row is kept. The registry only ever holds
+/// executors that completed a fleet QUIC `Hello` against this process; a
+/// deployment whose work runs on locally-configured hosts has an empty registry,
+/// and treating "absent" as "degraded" there would refuse every placement in the
+/// name of a liveness signal nobody is producing.
+pub async fn drop_executors_not_accepting_placements(
+    candidates: Vec<ah_local_db::placement::PlacementCandidate>,
+    presence: Option<&crate::executor_presence::ExecutorPresenceRegistry>,
+) -> Vec<ah_local_db::placement::PlacementCandidate> {
+    let Some(presence) = presence else {
+        return candidates;
+    };
+    let mut kept = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        match presence.accepts_new_placements(&candidate.executor_id).await {
+            Some(false) => {
+                tracing::info!(
+                    component = "placement",
+                    executor_id = %candidate.executor_id,
+                    "executor is not `Available`; withholding new placements (§6.7.1)"
+                );
+            }
+            _ => kept.push(candidate),
+        }
+    }
+    kept
 }
 
 /// Blank the reported agent when a session's agent came from a tier.
