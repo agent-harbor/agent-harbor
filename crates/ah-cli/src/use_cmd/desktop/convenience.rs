@@ -229,13 +229,23 @@ impl ListAppsArgs {
             let _ = &self;
             #[cfg(target_os = "macos")]
             {
-                let apps = super::macos_substrate::list_running_apps()?;
+                // Computer-Use M3.c. `lsappinfo` answers for the *caller's*
+                // Launch Services session, so on the managed image an SSH child
+                // enumerates its own (empty) session rather than the isolated
+                // one — a silently impoverished answer rather than a refusal,
+                // which is precisely why this verb has to be dispatched too.
+                let apps: Vec<super::macos_substrate::MacAppSummary> =
+                    match super::macos_isolated::active()? {
+                        Some(isolated) if !isolated.running_inside() => {
+                            isolated.list_apps().await?
+                        }
+                        _ => super::macos_substrate::list_running_apps()?
+                            .iter()
+                            .map(Into::into)
+                            .collect(),
+                    };
                 if self.json {
-                    let payload: Vec<_> = apps
-                        .iter()
-                        .map(|app| serde_json::json!({ "name": app.name, "pid": app.pid }))
-                        .collect();
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    println!("{}", serde_json::to_string_pretty(&apps)?);
                 } else {
                     for app in &apps {
                         println!("{} (pid {})", app.name, app.pid);

@@ -2695,12 +2695,17 @@
 
 *** Deliverables
     - [X] Prove macOS isolated execution using the long-lived `agent-harbor` Aqua session on the managed executor image with `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>`. *Proven, and the session is now a property of the image rather than of a test.* M0.d staged the session-creation method but deliberately created no session, and M0.c Stage B configured console auto-login itself; the provisioner now does it (=isolatedSession= in =image.json=, step 9 of =provision-macos-executor-image.sh=), so a freshly built guest boots with =kCGSSessionUserNameKey = agent-harbor=, =kCGSessionLoginDoneKey = TRUE= and =gui/502= up before anything connects. Work is dispatched into it with =launchctl bootstrap gui/<uid>= and observed with =launchctl asuser <uid>=; both entry points are exercised end to end by the M3.c suite.
-    - [X] Route the macOS feature set through the proven isolated session. *Routed for the six verbs below, and measured end to end on both legs.* (=windows=, =list-apps=, =screenshot= and =record= are not routed yet -- see Outstanding Tasks.) =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= puts =tree=, =action=, =focus=, =type=, =key= and =click= on the isolated route, and =provider.rs= dispatches to it whenever the backend is selected. The read path is measured: =ah desktop tree --app Fixture --json= returns a real 52-node tree of the fixture from inside the session, down to the golden contract's controls. The write path is measured too, through the same route: =ah desktop action /Fixture/frame[0]/push_button[4] click= drives the fixture's Login button and a follow-up read observes its label change from =Status: Ready= to =Status: Logged in=.
+    - [X] Route the macOS feature set through the proven isolated session. *Routed for every macOS verb that has an isolated meaning, and measured end to end on both legs.* =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= owns the route; ten verbs are on it, in three batches. M3.c put =tree=, =action=, =focus=, =type=, =key= and =click= there, dispatched from =provider.rs= whenever the backend is selected. M3.d added =screenshot= and =record=, dispatched from =capture.rs=. The last two, =windows= and =list-apps=, are dispatched from =windows.rs= and =convenience.rs= (see Outstanding Tasks and Implementation Details for what was measured). The read path is measured: =ah desktop tree --app Fixture --json= returns a real 52-node tree of the fixture from inside the session, down to the golden contract's controls. The write path is measured too, through the same route: =ah desktop action /Fixture/frame[0]/push_button[4] click= drives the fixture's Login button and a follow-up read observes its label change from =Status: Ready= to =Status: Logged in=.
     - [X] Expose macOS isolated-session automation through the CLI and MCP server. *Both, and they agree byte for byte.* The MCP server previously answered every =tools/call= by echoing the parsed =DesktopRequest=; =mcp_exec.rs= now *executes* it through the same =provider= functions the CLI verbs call whenever an isolated route is selected. Measured: =ah desktop tree --json= and =desktop_get_tree= produce 24 440 bytes of identical normalized JSON over a 52-node tree, with a one-node perturbation control proving the comparison can fail.
 
 *** Verification
     - test_name: just computer-use-macos-isolated-session-contract
       description: Integration test (=tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh=; =just computer-use-macos-isolated-session= runs it with the two below, and all three share =tests/computer-use/support/macos_executor_lib.sh=). Launch the AppKit fixture into the managed image's long-lived =agent-harbor= Aqua session, fetch its tree through *both* =ah desktop tree --json= and the MCP server's =desktop_get_tree=, normalize both with =tests/computer-use/support/normalize_tree.py= and require them to be identical. The *instrument* half runs everywhere, including Linux CI: =image.json= must still give the executor account a console auto-login session, the provisioner must still write both halves of it, the dispatcher must still run the *signed bundle executable* under launchctl (a wrapper script would move TCC's responsible process onto =/bin/sh= and silently lose the grant), and the MCP server must still execute through the shared provider rather than echoing. The *live* half carries three controls, because "two payloads are identical" is trivially true of two empty ones: the same command with the isolated backend *not* selected must fail (the current-user path is Appium Mac2, and the image ships no full Xcode); the MCP payload must have =role= and =children= and no =type=, so a reverted describe-only server is named rather than inferred; and a one-node perturbation of the CLI payload must make the same normalize-and-diff report a difference. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. The CLI read *polls until the tree settles* (two consecutive reads that normalize identically) rather than reading once: an AppKit application answers accessibility queries before its view hierarchy is finished, so an unsettled first read is a node short of the MCP read taken after it, and the comparison would report that one-node difference every run. The poll never converts a *comparison* failure into a pass: it only ever compares CLI reads against each other, never against the MCP payload, so a genuinely divergent tree still fails (verified by clicking the fixture after the poll settled — the run failed on =Status: Ready= vs =Status: Logged in=), and a tree that never settles is reported as a failure with its last payload on disk. It is, however, more permissive than a single read in one respect: an unparseable read is retried rather than failing immediately. Measured on a freshly built image (macOS 26.5 / 25F71, arm64): *15 passed, 0 failed*, 52 nodes, 24 440 bytes identical byte for byte.
+      status: passing
+      file: Justfile
+
+    - test_name: just computer-use-macos-isolated-listings
+      description: Integration test (=tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh=), for the last two verbs to be routed. The *source* half runs everywhere, including Linux CI: each verb's macOS arm must consult =macos_isolated::active()= *and* call the dispatching method (consulting it without calling through compiles and reads locally anyway), both arms must guard on =!running_inside()= so the dispatched job cannot dispatch a job, =windows_argv= and =list_apps_argv= must spell out =--json=, =windows_argv= must forward all three filters, the boundary must re-parse through =parse_window_listing= / =parse_app_listing=, both listing types must carry =deny_unknown_fields=, and no listing schema may have appeared in =ah-domain-types=. The *live* half runs both routes for both verbs against a provisioned image (=AH_MACOS_EXECUTOR_VM=). Its controls are deliberately *different per verb*, because the two verbs degrade differently and one control would have been vacuous for the other: =windows= is compared root-to-root, because it walks =AXUIElement= and the unrouted leg is refused; =list-apps= is compared against an *unprivileged* SSH child, because =lsappinfo= answers for privilege rather than for TCC identity and a root-to-root comparison coincides. That coincidence is itself asserted, so the day it stops holding this test says so rather than quietly weakening the check next to it. Routing is additionally evidenced without reference to the payload: =/var/tmp/agent-harbor/isolated= is pre-created by the provisioner at image-build time, but at *run time* nothing recreates it except =IsolatedSession::dispatch=, so the test removes it before each verb and requires the verb to bring it back. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Measured on a freshly built image (macOS 26.5 / 25F71, arm64): *18 passed, 0 failed, 0 skipped*. *That live count is so far single-sourced*: review reproduced the whole source half and every mutation, but could not build a guest to re-run the live half (the base image is 31 GB against ~26 GB free), so the three =list-apps= legs and the root-to-root coincidence are recorded from one measurement rather than two. Re-run it on the next guest that is built for any reason -- in this milestone's own history a single-sourced live count of 26/0/0 later reproduced as 11/1/14.
       status: passing
       file: Justfile
 
@@ -2745,9 +2750,11 @@
     a decision to the *responsible process*. A process spawned from SSH is
     attributed to =sshd=, whose blanket grants M0.d deliberately revokes, so an
     =ah= started over SSH is refused Accessibility however it is signed —
-    measured here: =ah desktop windows=, which is *not* on the isolated route,
-    fails with "macOS Accessibility permission is not granted to this binary"
-    while the routed =ah desktop tree= succeeds in the same shell. A launchd job
+    measured here with =ah desktop windows=, which fails with "macOS
+    Accessibility permission is not granted to this binary" when the isolated
+    backend is *not* selected while succeeding on the route in the same shell.
+    (That verb is on the route now; it was the last unrouted one, and its
+    unrouted behaviour is still what the suite compares against.) A launchd job
     is its own responsible process, so =IsolatedSession::dispatch= writes a
     per-invocation LaunchAgent whose =ProgramArguments[0]= is the *signed bundle
     executable itself* and bootstraps it into =gui/<uid>=. Wrapping it in a shell
@@ -2817,6 +2824,70 @@
     it logs the session out (=kCGSessionIsLoggingOutKey= turns TRUE and
     =gui/<uid>= disappears).
 
+    *The last two verbs, and why they needed two different controls.*
+    =windows= and =list-apps= were the remainder after M3.d, and measuring them
+    turned up an asymmetry worth recording, because it changes what a control
+    for this kind of verb is allowed to be.
+
+    =windows= behaves as the milestone's SSH-attribution argument predicts. It
+    walks =AXUIElement=, so the unrouted leg hits =ensure_trusted()= and is
+    refused: =sudo ah desktop windows --json= in an SSH child on the managed
+    image exits *1* with "macOS Accessibility permission is not granted to this
+    binary" and writes nothing to stdout, while the same binary with the same
+    =sudo= on the isolated route returns five windows — three Notification
+    Center widgets, Finder's desktop window, and the fixture's own
+    =Agent Harbor Test Fixture= window at =[272, 101, 480, 392]=. Privilege is
+    held constant across that pair, so the route is the only variable.
+
+    =list-apps= does not, and the reason is that =lsappinfo= is Launch Services
+    rather than TCC: *it answers for the caller's privilege, not for its code
+    identity*. An unprivileged SSH child — which is what an agent over SSH
+    actually is — gets =[]= and *exit 0*. Not an error, not a partial answer: a
+    well-formed empty listing that is indistinguishable from "nothing is
+    running", which is the same shape of false pass as M0.d's NULL-=csreq=
+    trap. But the *same* command under =sudo= returns all 23 applications,
+    identical to what the isolated route returns, because root reads the console
+    session's Launch Services database directly. So for this verb a root-to-root
+    comparison is not a control at all, and the suite uses the unprivileged leg
+    — while asserting the root coincidence explicitly, so that a future image on
+    which it stops holding fails rather than silently turning the neighbouring
+    check into a weaker claim than it reads as.
+
+    Because =list-apps='s payload cannot by itself distinguish "dispatched" from
+    "ran here as root", routing is evidenced independently of the payload:
+    =/var/tmp/agent-harbor/isolated= is pre-created by the provisioner when the image is built, but at run time nothing in the tree recreates it except
+    =IsolatedSession::dispatch=, so the suite removes it before each verb and
+    requires the verb to recreate it. (The job is directly observable too — a
+    poll of =launchctl print gui/502= during a =list-apps= run catches
+    =dev.agentharbor.desktop-isolated.<uuid>= in the domain — but a dispatch
+    completes in about 0.4 s, so that is a race and is not what the suite
+    asserts.)
+
+    *There is no shared cross-platform type to re-parse at this boundary, and
+    none was invented.* M3.d could reuse M1.c's =ArtifactManifest= unchanged
+    because both platforms' captures genuinely describe the same thing. These
+    two verbs do not: =windows= has no Linux implementation at all (it directs
+    the caller to =ah desktop find --role frame=), and the two =list-apps=
+    implementations describe different things — Linux emits an AT-SPI-shaped
+    =AppInfo= (=role=, =states=, =childCount=) read out of an accessibility
+    tree, macOS a Launch Services =(name, pid)=. Promoting either shape into
+    =ah-domain-types= would assert a contract nothing on the other platform
+    produces. So the macOS shapes are *named* instead —
+    =macos_substrate::WindowInfo= and =macos_substrate::MacAppSummary= — giving
+    the two legs of the dispatch one definition to agree on without claiming
+    more than that. Being macOS-local they can carry =deny_unknown_fields=,
+    which the shared manifest deliberately cannot, so this boundary rejects an
+    *added* field as well as a renamed, dropped or mistyped one — closing, for
+    these two verbs, the one gap M3.d documents at the capture boundary.
+
+    Two smaller decisions. The =windows= filters (=--app=, =--focused=,
+    =--workspace=) travel *with* the dispatch rather than being reapplied to the
+    result: both give the same answer today, and only the first keeps the inner
+    leg the single authority on what a filter means. And both arms guard on
+    =!running_inside()=, without which the dispatched job would dispatch a job
+    and the recursion would surface as the 180 s dispatch timeout — reported as
+    "the verb did not complete", which reads like a broken guest.
+
     *The write path is measured, not merely routed.* Through the same isolated
     route, =ah desktop action /Fixture/frame[0]/push_button[4] click= presses the
     fixture's Login button and a follow-up =ah desktop tree= read observes the
@@ -2829,10 +2900,14 @@
     - =crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs= — MCP =tools/call= execution through the same provider the CLI verbs use
     - =crates/ah-cli/src/use_cmd/desktop/mcp_server.rs= — the =tools/call= wiring, and the =--stdio= flag every caller already spelled
     - =crates/ah-cli/src/use_cmd/desktop/provider.rs= — platform dispatch, with the macOS isolated row
+    - =crates/ah-cli/src/use_cmd/desktop/windows.rs= — =ah desktop windows=, dispatched into the session when the backend is selected
+    - =crates/ah-cli/src/use_cmd/desktop/convenience.rs= — =ah desktop list-apps=, same
+    - =crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs= — =WindowInfo= and =MacAppSummary=, the macOS listing shapes the dispatch boundary re-parses through
     - =nix/vm-recipes/macos-executor/image.json= — the =isolatedSession= block: mechanism, auto-login user, dispatch entry points, and why there is only one Aqua session
     - =nix/vm-recipes/macos-executor/provision-macos-executor-image.sh= — establishes the session (auto-login), suppresses Setup Assistant, installs =/usr/local/bin/ah-isolated=
     - =tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh= — the CLI/MCP contract test
     - =tests/computer-use/e2e_macos_primary_control_session_is_not_perturbed.sh= — the control-session test
+    - =tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh= — the =windows= / =list-apps= routing test, with a per-verb control
     - =tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh= — the RustDesk blocker, asserted rather than asserted-about
     - =tests/computer-use/support/macos_executor_lib.sh= — shared guest plumbing for the three
     - =tests/computer-use/support/normalize_tree.py= — the normalization the CLI/MCP comparison is defined by
@@ -2851,10 +2926,29 @@
       the status label change observed by a separate read. =focus=/=type=/=key=
       remain covered only by the dispatched-argv unit test against the real =ah=
       parser.
-    - [ ] Route the remaining macOS verbs. =ah desktop windows= and =list-apps=
-      still run in the caller's context, which on the managed image means an SSH
-      child with no Accessibility grant. =screenshot= and =record= belonged to
-      M3.d and are done: both are on the isolated route now.
+    - [X] Route the remaining macOS verbs. =ah desktop windows= and =list-apps=
+      are on the isolated route now, so every macOS verb with an isolated
+      meaning is (=screenshot= and =record= belonged to M3.d and were done
+      there). Both were measured on a freshly built guest, on both routes, and
+      the two degrade differently enough that the suite needs a different
+      control for each — see Implementation Details. In short: unrouted
+      =windows= exits *1* with "macOS Accessibility permission is not granted to
+      this binary", while routed it returns five windows including the
+      fixture's; unrouted =list-apps= in an unprivileged SSH child returns =[]=
+      with *exit 0* — a false pass with no error to notice — while routed it
+      returns all 23 applications in the session. =list-apps= under =sudo=
+      returns the same 23 unrouted, because =lsappinfo= answers for privilege
+      rather than for TCC identity, so routing is additionally evidenced by the
+      dispatch directory that only =IsolatedSession::dispatch= creates. There is
+      no shared cross-platform type to re-parse at this boundary the way M1.c's
+      =ArtifactManifest= serves the captures, and none was invented; the macOS
+      shapes are named locally and, being local, are strict about added fields
+      in a way the shared manifest cannot be.
+      *Still open, and deliberately out of scope here:* the MCP server does not
+      execute =desktop_list_apps= — =mcp_exec.rs= lists it among the variants it
+      names rather than runs, alongside every other unexecuted request — and
+      there is no =desktop_windows= MCP tool at all. Routing the CLI verbs does
+      not change either, and M3.c's MCP deliverable was scoped to the tree read.
     - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1. *Now measured rather than assumed:* a macOS guest admits exactly one Aqua session, so isolation from an operator's session requires a separate machine.
 
 ** M3.d: macOS isolated screenshot/recording and RustDesk

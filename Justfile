@@ -6886,6 +6886,22 @@ computer-use-macos-isolated-session-control:
 computer-use-macos-isolated-session-rustdesk:
     tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh
 
+# E2E (M3.c): `ah desktop windows` and `ah desktop list-apps` on the isolated
+# route. The source half runs everywhere, including Linux CI: each verb's macOS
+# arm must dispatch into `gui/<uid>` rather than read in the caller's context,
+# the dispatched argv must ask for JSON and carry its filters, and the boundary
+# must re-parse through the macOS listing types — which, being macOS-local, are
+# strict about added fields in a way the shared M1.c manifest cannot be. The
+# live half runs against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>)
+# and runs *both routes for both verbs*: the fixture must be visible on the
+# isolated route and absent from the SSH-context one. That control is what
+# makes the result non-vacuous — `list-apps` in an SSH child succeeds and
+# returns a well-formed listing of the wrong session, with no error anywhere.
+# It stages a fixture app into the guest, so point it only at a disposable
+# image.
+computer-use-macos-isolated-listings:
+    tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh
+
 # E2E (M3.d): macOS isolated screenshot and recording — a screenshot and a
 # three-second recording captured inside the managed image's `agent-harbor` Aqua
 # session through `screencapture(1)`, described by the M1.c artifact manifest,

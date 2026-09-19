@@ -12,6 +12,17 @@
 //! Titles alone are not sufficient for verification — two branches of the same
 //! repository produce windows with identical basenames — which is why
 //! `document` is surfaced alongside.
+//!
+//! # Why this verb is routed through the isolated session (M3.c)
+//!
+//! Window enumeration goes through `AXUIElement`, which TCC gates on the
+//! *responsible process*. On the managed executor image a caller arriving over
+//! SSH is attributed to `sshd`, whose blanket grants the image deliberately
+//! revokes (M0.d), so running the read in the caller's context there answers
+//! for a context that holds no grant rather than for the isolated session the
+//! caller asked about. So when the isolated backend is selected, the read is
+//! dispatched into `gui/<uid>` exactly as `tree` and the captures are, and the
+//! listing is re-parsed through [`WindowInfo`] at the boundary.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
 
@@ -41,22 +52,37 @@ impl WindowsArgs {
     pub async fn run(self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            let app = self.app.clone();
-            let mut windows = tokio::task::spawn_blocking(move || {
-                super::macos_substrate::list_windows(app.as_deref())
-            })
-            .await??;
+            // Computer-Use M3.c. Outside the session the enumeration is
+            // dispatched into `gui/<uid>`, filters and all, and what comes back
+            // is already filtered — see `macos_isolated::windows_argv` for why
+            // the filters travel with the dispatch rather than being reapplied
+            // here.
+            let windows = match super::macos_isolated::active()? {
+                Some(isolated) if !isolated.running_inside() => {
+                    isolated
+                        .list_windows(self.app.as_deref(), self.focused, self.workspace.as_deref())
+                        .await?
+                }
+                _ => {
+                    let app = self.app.clone();
+                    let mut windows = tokio::task::spawn_blocking(move || {
+                        super::macos_substrate::list_windows(app.as_deref())
+                    })
+                    .await??;
 
-            if self.focused {
-                windows.retain(|window| window.focused);
-            }
+                    if self.focused {
+                        windows.retain(|window| window.focused);
+                    }
 
-            if let Some(workspace) = self.workspace.as_deref() {
-                windows.retain(|window| {
-                    window.document.as_deref().is_some_and(|doc| doc.contains(workspace))
-                        || window.title.contains(workspace)
-                });
-            }
+                    if let Some(workspace) = self.workspace.as_deref() {
+                        windows.retain(|window| {
+                            window.document.as_deref().is_some_and(|doc| doc.contains(workspace))
+                                || window.title.contains(workspace)
+                        });
+                    }
+                    windows
+                }
+            };
 
             if self.json {
                 println!("{}", serde_json::to_string_pretty(&windows)?);

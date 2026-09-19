@@ -90,6 +90,8 @@ use ah_domain_types::desktop_artifacts::ArtifactManifest;
 use ah_domain_types::desktop_protocol::AccessibilityNode;
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::macos_substrate::{MacAppSummary, WindowInfo};
+
 /// Set in the dispatched LaunchAgent's environment. Its presence means "this
 /// process *is* the in-session leg"; it is what stops a dispatch from
 /// dispatching again.
@@ -602,6 +604,51 @@ pub(crate) fn record_argv(output: &Path, duration_secs: f64) -> Vec<String> {
     ]
 }
 
+/// `ah desktop windows`.
+///
+/// The *filters travel with the dispatch* rather than being applied to the
+/// result on the way back. Both spellings would give the same answer, but only
+/// this one keeps the inner leg the single authority on what a filter means —
+/// an outer leg that re-implemented `--workspace` would be a second matcher
+/// that could drift from the first, and the drift would show up as a window
+/// list that is subtly wrong rather than as a failure.
+///
+/// `--json` is spelled out whatever the outer leg was asked for, exactly as for
+/// the captures: what crosses the boundary is a typed listing, and the outer
+/// leg decides separately how to render it.
+pub(crate) fn windows_argv(
+    app: Option<&str>,
+    focused: bool,
+    workspace: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "desktop".to_string(),
+        "windows".to_string(),
+        "--json".to_string(),
+    ];
+    if let Some(app) = app {
+        args.push("--app".to_string());
+        args.push(app.to_string());
+    }
+    if focused {
+        args.push("--focused".to_string());
+    }
+    if let Some(workspace) = workspace {
+        args.push("--workspace".to_string());
+        args.push(workspace.to_string());
+    }
+    args
+}
+
+/// `ah desktop list-apps`.
+pub(crate) fn list_apps_argv() -> Vec<String> {
+    vec![
+        "desktop".to_string(),
+        "list-apps".to_string(),
+        "--json".to_string(),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // The routed verbs
 // ---------------------------------------------------------------------------
@@ -702,6 +749,29 @@ impl IsolatedSession {
         parse_capture_manifest(&stdout, "screenshot")
     }
 
+    /// List the isolated session's windows.
+    ///
+    /// Like the captures and unlike the input verbs, there is no in-session
+    /// shortcut here: the caller ([`super::windows::WindowsArgs`]) only reaches
+    /// this from the dispatching leg, because the in-session leg *is* the
+    /// ordinary `ah desktop windows` code path and routing it back through here
+    /// would dispatch a job from inside a job.
+    pub async fn list_windows(
+        &self,
+        app: Option<&str>,
+        focused: bool,
+        workspace: Option<&str>,
+    ) -> Result<Vec<WindowInfo>> {
+        let stdout = self.dispatch(&windows_argv(app, focused, workspace))?;
+        parse_window_listing(&stdout)
+    }
+
+    /// List the applications with a GUI presence in the isolated session.
+    pub async fn list_apps(&self) -> Result<Vec<MacAppSummary>> {
+        let stdout = self.dispatch(&list_apps_argv())?;
+        parse_app_listing(&stdout)
+    }
+
     /// Record the isolated session's display for `duration_secs` (M3.d).
     pub async fn record(&self, output: &Path, duration_secs: f64) -> Result<ArtifactManifest> {
         // Refuse here rather than after a 3-second round trip into the guest:
@@ -711,6 +781,47 @@ impl IsolatedSession {
         let stdout = self.dispatch(&record_argv(output, duration_secs))?;
         parse_capture_manifest(&stdout, "recording")
     }
+}
+
+/// Re-parse the window listing the in-session leg printed.
+///
+/// Same discipline as [`parse_capture_manifest`], and strictly stronger:
+/// [`WindowInfo`] is a macOS-local type rather than a shared cross-platform one,
+/// so it carries `deny_unknown_fields` and the boundary therefore rejects an
+/// *added* field too — the one drift the capture boundary documents that it
+/// cannot catch.
+fn parse_window_listing(stdout: &str) -> Result<Vec<WindowInfo>> {
+    serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "parse the window listing the isolated session produced ({} bytes): {}",
+            stdout.len(),
+            first_line(stdout),
+        )
+    })
+}
+
+/// Re-parse the application listing the in-session leg printed.
+fn parse_app_listing(stdout: &str) -> Result<Vec<MacAppSummary>> {
+    let apps: Vec<MacAppSummary> = serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "parse the application listing the isolated session produced ({} bytes): {}",
+            stdout.len(),
+            first_line(stdout),
+        )
+    })?;
+    // Launch Services never names a process without a pid. A zero or negative
+    // one means the listing was assembled from something other than the
+    // enumeration this verb is defined by, and a caller that went on to address
+    // that "application" would be addressing nothing.
+    if let Some(bad) = apps.iter().find(|app| app.pid <= 0) {
+        bail!(
+            "the application listing the isolated session produced is invalid: \
+             `{}` has pid {}",
+            bad.name,
+            bad.pid,
+        );
+    }
+    Ok(apps)
 }
 
 /// Re-parse the manifest the in-session leg printed.
@@ -916,6 +1027,9 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
                 Some("0,0,320,240"),
             ),
             record_argv(Path::new("/var/tmp/agent-harbor/isolated/clip.mov"), 3.0),
+            windows_argv(None, false, None),
+            windows_argv(Some("Fixture"), true, Some("/Users/agent-harbor/work")),
+            list_apps_argv(),
         ] {
             let mut command = vec!["ah".to_string()];
             command.extend(argv.iter().cloned());
@@ -982,6 +1096,141 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
             .unwrap_err()
             .to_string();
         assert!(err.contains("parse the screenshot manifest"), "{err}");
+    }
+
+    /// The dispatched listings must ask for JSON and must carry their filters
+    /// into the guest. Either omission is silent: without `--json` the outer leg
+    /// parses "3 window(s) found." as a listing, and without the filters it
+    /// reports the *whole* session's windows to a caller who asked for one
+    /// application's focused window — an answer that is wrong rather than
+    /// missing, which is the failure shape this route exists to prevent.
+    #[test]
+    fn a_dispatched_listing_always_asks_for_json_and_carries_its_filters() {
+        for argv in [windows_argv(None, false, None), list_apps_argv()] {
+            assert!(
+                argv.contains(&"--json".to_string()),
+                "{} must carry --json",
+                argv.join(" ")
+            );
+        }
+
+        let filtered = windows_argv(Some("Fixture"), true, Some("/work/branch-a"));
+        for expected in [
+            "--app",
+            "Fixture",
+            "--focused",
+            "--workspace",
+            "/work/branch-a",
+        ] {
+            assert!(
+                filtered.contains(&expected.to_string()),
+                "{} lost {expected}",
+                filtered.join(" ")
+            );
+        }
+        // ... and a flag that was not asked for must not appear: `--focused`
+        // takes no value, so a dispatcher that always passed it would narrow
+        // every listing to one window and look like an empty desktop.
+        assert!(
+            !windows_argv(Some("Fixture"), false, None).contains(&"--focused".to_string()),
+            "--focused was invented"
+        );
+    }
+
+    /// A window listing that is not [`WindowInfo`] must not cross the dispatch
+    /// boundary. The `deny_unknown_fields` clause is the half the capture
+    /// boundary cannot have: `ArtifactManifest` is shared cross-platform, so an
+    /// inner leg that merely *added* a field deserializes there silently. These
+    /// types are macOS-local, so an added field fails here.
+    #[test]
+    fn a_window_listing_that_is_not_the_shared_shape_does_not_cross_the_boundary() {
+        let good = r#"[{
+          "app": "Fixture",
+          "title": "Agent Harbor Fixture",
+          "document": null,
+          "focused": true,
+          "bounds": [0.0, 0.0, 480.0, 320.0]
+        }]"#;
+        let windows = parse_window_listing(good).unwrap();
+        assert_eq!(windows[0].app, "Fixture");
+        assert!(windows[0].focused);
+        assert_eq!(windows[0].bounds, Some([0.0, 0.0, 480.0, 320.0]));
+
+        // Prose instead of JSON — what an inner leg that stopped honouring
+        // `--json` prints. This is the same shape as the human rendering the
+        // verb emits without the flag, so it is not a hypothetical.
+        let err = parse_window_listing(
+            "Fixture: \"Agent Harbor Fixture\" *focused*\n\n1 window(s) found.\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("parse the window listing"), "{err}");
+
+        // A renamed field: `app` is not optional, so this cannot pass as an
+        // entry with a default.
+        let renamed = good.replace("\"app\"", "\"application\"");
+        assert!(
+            parse_window_listing(&renamed).is_err(),
+            "a renamed field crossed"
+        );
+
+        // A mistyped field: bounds as strings is what a leg that stringified
+        // its geometry would emit, and the numbers would then be unusable.
+        let mistyped = good.replace(
+            "[0.0, 0.0, 480.0, 320.0]",
+            "[\"0\", \"0\", \"480\", \"320\"]",
+        );
+        assert!(
+            parse_window_listing(&mistyped).is_err(),
+            "a mistyped field crossed"
+        );
+
+        // An added field: caught here, unlike at the capture boundary.
+        let extended = good.replace(
+            "\"focused\": true",
+            "\"focused\": true, \"axSubrole\": \"AXStandardWindow\"",
+        );
+        assert!(
+            parse_window_listing(&extended).is_err(),
+            "an added field crossed"
+        );
+    }
+
+    /// The same, for `list-apps`, plus the one semantic clause: Launch Services
+    /// never names a process without a pid, so a listing that carries one is
+    /// not the enumeration this verb is defined by.
+    #[test]
+    fn an_application_listing_that_is_not_the_shared_shape_does_not_cross_the_boundary() {
+        let good = r#"[{ "name": "Fixture", "pid": 1234 }]"#;
+        let apps = parse_app_listing(good).unwrap();
+        assert_eq!(
+            apps,
+            vec![MacAppSummary {
+                name: "Fixture".into(),
+                pid: 1234
+            }]
+        );
+
+        let err = parse_app_listing("Fixture (pid 1234)\n\n1 application(s).\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("parse the application listing"), "{err}");
+
+        let err = parse_app_listing(r#"[{ "name": "Fixture", "pid": 0 }]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has pid 0"), "{err}");
+
+        // The Linux `AppInfo` shape, which is what a leg that reached for the
+        // cross-platform-looking type would print. There is no shared schema
+        // here, and silently accepting the other one would invent the claim
+        // that there is.
+        let linux_shape =
+            r#"[{ "name": "Fixture", "role": "application", "states": [], "childCount": 1 }]"#;
+        assert!(
+            parse_app_listing(linux_shape).is_err(),
+            "the Linux shape crossed"
+        );
     }
 
     #[test]
