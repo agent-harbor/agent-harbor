@@ -82,7 +82,7 @@ on:
 # Only one release pipeline should run at a time for a given tag.
 # Do not cancel in-progress runs — a half-published release is worse than waiting.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-dispatch-{0}', github.run_id) || '' }}
   # Cancel stale/stuck runs when a new commit is pushed to the same ref.
   cancel-in-progress: true
 
@@ -1976,6 +1976,7 @@ jobs:
       && inputs.dry_run
       && needs.build-linux.result == 'success'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
