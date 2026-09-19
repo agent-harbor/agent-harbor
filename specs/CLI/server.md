@@ -4,7 +4,7 @@
 
 ---
 
-### 10) Server & Executor
+## 10) Server & Executor
 
 The `ah server` command group hosts the single per-host long-lived Agent
 Harbor server. As of SC2 (see [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolidation.plan.org)),
@@ -30,7 +30,7 @@ See also: [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolid
 [Project-VM-Recipes.md](../Project-VM-Recipes.md),
 [Auto-Daemonization.md](../Auto-Daemonization.md).
 
-### Package Hooks and Version Activation
+## Package Hooks and Version Activation
 
 Package managers and installers use a daemon activation command to publish a
 newly installed Agent Harbor version for future invocations and, when a daemon
@@ -40,7 +40,7 @@ directories, activation-store metadata, daemon PID/socket discovery, and daemon
 handoff. It does **not** understand how a package manager stages, pins, or
 garbage-collects those installed files.
 
-#### ah server activate-installed-version
+### ah server activate-installed-version
 
 ```text
 ah server activate-installed-version [OPTIONS]
@@ -132,7 +132,7 @@ directory is complete and validated. The command may probe executable bits and
 code-signing identities, Nix GC roots, Homebrew cleanup policy, LaunchDaemon
 installation, or MSI file-lock behavior remain the installer's responsibility.
 
-#### ah server cleanup-installed-version
+### ah server cleanup-installed-version
 
 ```text
 ah server cleanup-installed-version [OPTIONS]
@@ -185,7 +185,7 @@ ah server cleanup-installed-version \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 
-#### ah server start
+### ah server start
 
 ```text
 ah server start [OPTIONS]
@@ -369,7 +369,7 @@ ENVIRONMENT (set on the client side):
 - `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
-#### ah server status
+### ah server status
 
 ```text
 ah server status [--pid-file <PATH>] [--json]
@@ -388,7 +388,7 @@ OPTIONS
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
 
-#### ah server footprint
+### ah server footprint
 
 ```text
 ah server footprint [OPTIONS]
@@ -405,7 +405,7 @@ OPTIONS
 
 - `--json`: Format footprint metrics as structured JSON (default true).
 
-#### ah server autostart / ah server remote-tasks
+### ah server autostart / ah server remote-tasks
 
 ```text
 ah server autostart    <enable|disable|status> [--json]
@@ -478,7 +478,7 @@ SHARED NOTES
     the daemon at login and still let it idle out.
 ```
 
-#### ah server enrollment-agent
+### ah server enrollment-agent
 
 ```text
 ah server enrollment-agent [OPTIONS]
@@ -510,7 +510,7 @@ BEHAVIOR (M9 skeleton):
 - M9 logs `"would connect to <url>"` per entry; the real per-enrollment
   QUIC multiplexer lands in M10.
 
-#### ah server install (macOS only)
+### ah server install (macOS only)
 
 ```text
 ah server install [--launch-at-login | --system] [--dry-run]
@@ -554,7 +554,7 @@ bootstrap` target differ. The plist's `ProgramArguments` invoke
   `packaging/linux/`; `ah server install` is currently a macOS-only
   helper.
 
-#### ah enroll
+### ah enroll
 
 ```text
 ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
@@ -633,7 +633,7 @@ BEHAVIOR:
 - See `Executor-Enrollment.md` §2.3 for the full semantics and the
   underlying control-socket protocol.
 
-#### ah executor enroll
+### ah executor enroll
 
 > **Deprecated since M9.** Prefer `ah enroll install` for declarative
 > management and `ah server enrollment-agent` for the long-running
@@ -703,7 +703,7 @@ ACP TRANSPORT OPTIONS (access-point path):
 - `--acp-ws <yes|no>`: Enable ACP over WebSocket at `/acp/v1/connect` (default: yes).
 - All ACP transports share identical JSON-RPC framing; enabling multiple transports is supported concurrently.
 
-#### ah agent get-task — Provisional
+### ah agent get-task — Provisional
 
 ```text
 ah agent get-task [OPTIONS]
@@ -720,7 +720,7 @@ OPTIONS
 
 Status: documented for agent-only task context retrieval, but not implemented as `ah agent get-task` in the current CLI. Related user-facing surface: `ah task get`; setup environment extraction is exposed through task-oriented compatibility behavior rather than this agent namespace.
 
-#### ah agent get-setup-env — Provisional
+### ah agent get-setup-env — Provisional
 
 ```text
 ah agent get-setup-env [OPTIONS]
@@ -734,14 +734,14 @@ OPTIONS
 
 Status: documented for agent-only setup-env extraction, but not implemented as an `ah agent` subcommand in the current CLI.
 
-#### ah agent command — agent-invoked in-session commands
+### ah agent command — agent-invoked in-session commands
 
 `ah agent command <subcommand>` groups commands that an **agent invokes during its own
 session** (distinct from operator/launcher commands such as `ah agent start`). Each command
 assumes an active session context and resolves the current session id and executor from the
 environment the agent runs in. It is the home for agent-driven session-control verbs.
 
-##### ah agent command switch-os
+#### ah agent command switch-os
 
 ```text
 ah agent command switch-os <OS> [OPTIONS]
@@ -775,7 +775,7 @@ migrated.
 Status: provisional; the orchestration is new, but it composes existing primitives (durable
 leases, the AHR append/ack pipeline, the VCS workspace-delta transfer, and session resume).
 
-##### ah agent command message
+#### ah agent command message
 
 ```text
 ah agent command message <RECIPIENT> --message <TEXT> [OPTIONS]
@@ -819,7 +819,7 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
-#### ah agent sandbox
+### ah agent sandbox
 
 ```text
 ah agent sandbox [OPTIONS] -- <CMD> [ARGS...]
@@ -918,7 +918,7 @@ TODO: Verify that these align with everything described in [Sandbox-Profiles.md]
 
 See also: Local-Sandboxing-on-Linux.md for detailed semantics.
 
-#### ah agent inject-into-parent — **Provisional**
+### ah agent inject-into-parent — **Provisional**
 
 > **Status: provisional / unverified.** This command exists in the
 > spec only. The injection mechanisms it relies on (`ptrace`
@@ -1006,7 +1006,7 @@ applies. Per-stage usage in
 implementation notes in
 [Managed-Agent-Sandbox-Executor.md §8](../Managed-Agent-Sandbox-Executor.md#8-implementation-surface).
 
-#### ah agent start
+### ah agent start
 
 ```text
 ah agent start [OPTIONS]
@@ -1473,7 +1473,7 @@ ah agent start --agent codex --llm-api-proxy-url http://localhost:18081 --prompt
 ah agent start --agent claude --llm-api-proxy-url http://localhost:18081 --llm-api-key sk-custom-key-123 --prompt "Review the code changes"
 ```
 
-#### ah agent models
+### ah agent models
 
 ```text
 ah agent models [--agent <TYPE>] [--output-format <text|json>] [--acp-agent-cmd <CMD>]
@@ -1509,12 +1509,12 @@ BEHAVIOR
   listing.
 ```
 
-#### ah agent workspace prepare
+### ah agent workspace prepare
 
-> **Removed — use [`ah branch create`](#ah-branch).**
+> **Removed — use [`ah branch create`](snapshot.md#ah-branch).**
 
 `ah agent workspace prepare` has been superseded by the provider-agnostic
-[`ah branch create`](#ah-branch), which offers every capability the old command
+[`ah branch create`](snapshot.md#ah-branch), which offers every capability the old command
 did (provider selection, working-copy mode, `--cwd`, `--task-id`, `--json`, and
 the `exec_path` + `cleanup_token` output contract). All former callers — task
 managers, and the daemon's `PrepareWorkspace` control-plane RPC — migrate to
@@ -1543,7 +1543,7 @@ interrupted prepare cannot leak — see
 See also: [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md) for
 provider directory layouts and cleanup-token semantics.
 
-#### ah agent instructions — Provisional
+### ah agent instructions — Provisional
 
 ```text
 ah agent instructions [OPTIONS] [SOURCE-FILE]
@@ -1580,7 +1580,7 @@ Notes:
 - Linking per‑agent instruction file paths is handled by `ah repo instructions link`.
 - Status: spec-only in the current CLI. Repo instruction creation/linking is also provisional until the `ah repo instructions` command group is implemented.
 
-#### ah agent starting-cloud-task — Provisional
+### ah agent starting-cloud-task — Provisional
 
 ```text
 ah agent starting-cloud-task [OPTIONS]
@@ -1595,7 +1595,7 @@ OPTIONS
 
 Status: documented for cloud-agent bootstrap, but not implemented in the current CLI.
 
-#### ah agent network get-keys — Provisional
+### ah agent network get-keys — Provisional
 
 ```text
 ah agent network get-keys [OPTIONS]
@@ -1610,7 +1610,7 @@ OPTIONS
 
 Status: documented for session connectivity diagnostics, but not implemented in the current CLI.
 
-#### ah agent relay tail — Provisional
+### ah agent relay tail — Provisional
 
 ```text
 ah agent relay tail --session <ID> --host <NAME> [OPTIONS]
@@ -1625,7 +1625,7 @@ OPTIONS
                                  Stream to tail (default: stdout)
 ```
 
-#### ah agent relay send — Provisional
+### ah agent relay send — Provisional
 
 ```text
 ah agent relay send --session <ID> --host <NAME> --control <JSON>
@@ -1636,7 +1636,7 @@ DESCRIPTION
 
 Status: relay tail/send are documented fallback diagnostics, but not implemented in the current CLI.
 
-#### ah agent fs status
+### ah agent fs status
 
 ```text
 ah agent fs status [OPTIONS]
@@ -1701,7 +1701,7 @@ ah agent fs init-session [OPTIONS]
 The `init-session` command was present in earlier versions of the CLI, but it was removed.
 All remaining references to it in the code or elsewhere in this spec should be removed.
 
-#### ah agent followers accept-connections
+### ah agent followers accept-connections
 
 ```text
 ah agent followers accept-connections --session <ID> [OPTIONS]
@@ -1714,7 +1714,7 @@ OPTIONS
   --timeout <sec>           Timeout in seconds
 ```
 
-#### ah agent followers list
+### ah agent followers list
 
 ```text
 ah agent followers list
@@ -1723,7 +1723,7 @@ DESCRIPTION
   List configured follower hosts and tags (diagnostics; same data as GET /api/v1/followers when in REST mode).
 ```
 
-#### ah agent followers sync-fence
+### ah agent followers sync-fence
 
 ```text
 ah agent followers sync-fence [OPTIONS]
@@ -1738,7 +1738,7 @@ OPTIONS
   --all                       Apply to all followers
 ```
 
-#### ah agent followers run
+### ah agent followers run
 
 ```text
 ah agent followers run [OPTIONS] [--] <COMMAND> [ARGS...]
@@ -1761,7 +1761,7 @@ Execution model:
 - These `ah agent` subcommands execute on the leader for the session and fan out to followers over SSH (via HTTP CONNECT, with optional client‑side relay in hybrid fleets). The REST service never connects to followers; it only receives events for observability.
 - For remote sessions, prefer: `ssh <leader> -- ah agent ...` so execution remains leader‑local.
 
-#### ah agent record
+### ah agent record
 
 ```text
 ah agent record [OPTIONS] [--] <COMMAND> [ARGS...]
@@ -1824,7 +1824,7 @@ BEHAVIOR:
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
 
-#### ah show-sandbox-execution
+### ah show-sandbox-execution
 
 ```text
 ah show-sandbox-execution <COMMAND> [--id <EXECUTION_ID>] [--session <SESSION_ID|AHR>]
@@ -1849,7 +1849,7 @@ NOTES
 - The tool expects an already running recorder session socket; it does not start or manage the recorded command. Use `ah agent record --passthrough --session-socket …` or the ACP gateway’s standard `terminal/create` follower request (which carries the socket path) to obtain it.
 - The follower prints terminal output verbatim (UTF-8) and ignores resize hints unless a session socket provides them. If the socket closes, the follower exits after flushing any remaining backlog.
 
-#### ah agent follow-cloud-task
+### ah agent follow-cloud-task
 
 ```text
 ah agent follow-cloud-task [OPTIONS] <TASK_ID>
@@ -1866,7 +1866,7 @@ ARGUMENTS
   TASK_ID                     Cloud task ID to monitor
 ```
 
-#### ah agent follow-remote-task — Provisional
+### ah agent follow-remote-task — Provisional
 
 ```text
 ah agent follow-remote-task [OPTIONS] <TASK_ID>
@@ -1885,7 +1885,7 @@ ARGUMENTS
 
 Status: spec-only in the current CLI. Use REST-backed task/session monitoring commands or `ah agent follow-cloud-task` for the implemented cloud-browser monitor.
 
-#### ah agent ask-expert
+### ah agent ask-expert
 
 ```text
 ah agent ask-expert [OPTIONS]
@@ -1987,9 +1987,9 @@ NOTES
   - Deep research mode is only supported by ChatGPT and Gemini
 ```
 
-#### ah agent branch
+### ah agent branch
 
-> **`ah branch` vs `ah agent branch`.** [`ah branch`](#ah-branch) is the
+> **`ah branch` vs `ah agent branch`.** [`ah branch`](snapshot.md#ah-branch) is the
 > provider-agnostic, script-first surface for provisioning and managing branches
 > across **any** snapshot provider (and, with `--remote-server`, on a server) —
 > prefer it for task-manager/automation use and for non-AgentHarborFS providers.
@@ -2021,7 +2021,7 @@ GLOBAL OPTIONS
   --mount <PATH>     AgentHarborFS mount point (default: $XDG_RUNTIME_DIR/agentharborfs)
 ```
 
-##### ah agent branch create
+#### ah agent branch create
 
 ```text
 ah agent branch create [SNAPSHOT_ID] [OPTIONS]
@@ -2060,7 +2060,7 @@ Exit codes:
 
 - 0 success (or dry-run report); non-zero on creation errors or missing snapshots.
 
-##### ah agent branch enter
+#### ah agent branch enter
 
 ```text
 ah agent branch enter [BRANCH] [--] [COMMAND...]
@@ -2093,7 +2093,7 @@ Exit codes:
 
 - 0 success; non-zero on branch lookup failure or command exit code propagation.
 
-##### ah agent branch list
+#### ah agent branch list
 
 ```text
 ah agent branch list [OPTIONS]
@@ -2116,7 +2116,7 @@ Exit codes:
 
 - 0 success; non-zero on communication errors with the AgentHarborFS daemon.
 
-##### ah agent branch delete
+#### ah agent branch delete
 
 ```text
 ah agent branch delete [BRANCH] [OPTIONS]
@@ -2148,7 +2148,7 @@ Exit codes:
 
 - 0 success; non-zero on deletion errors.
 
-##### Stacking with ah agent sandbox
+#### Stacking with ah agent sandbox
 
 Branches and sandboxes are designed to be stackable. The recommended workflow is:
 
@@ -2169,7 +2169,7 @@ The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.
   - `ah agent fs snapshot [--recorder-socket <PATH>]` — Create a snapshot of the enclosing repository session.
 
-#### ah agent fs snapshot
+### ah agent fs snapshot
 
 ```text
 ah agent fs snapshot [OPTIONS]
@@ -2213,7 +2213,6 @@ Exit codes:
 
 TODO: Use the consistent style used in the rest of the document when describing the commands above.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
