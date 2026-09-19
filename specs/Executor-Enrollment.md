@@ -1951,4 +1951,3 @@ That’s the blueprint. Next step: pick the framing (tarpc vs protobuf), then st
 - [`crates/ah-cli/tests/enrollment_daemon_control_socket.rs`](../crates/ah-cli/tests/enrollment_daemon_control_socket.rs): Enrollment agent control socket interactions and state propagation
 - [`crates/ah-cli/tests/enrollment_daemon_perms.rs`](../crates/ah-cli/tests/enrollment_daemon_perms.rs): Permission validation and access boundaries for enrolled workers
 - [`crates/ah-cli/tests/enrollment_daemon_reconnect.rs`](../crates/ah-cli/tests/enrollment_daemon_reconnect.rs): Reconnection resilience and backoff during transient network drops
-

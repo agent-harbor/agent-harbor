@@ -28,6 +28,7 @@ Milestone and plan files track implementation progress and coordinate work betwe
 When starting a new initiative or milestone tracking effort, create a `.plan.org` file in `milestones/` following the template and structure defined in [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md). Use `.milestones.org` for documents following the milestone-file spec format.
 
 **Full specification:** See [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) for the complete milestone file specification, including:
+
 - Document structure and mandatory properties
 - Session update patterns (agents MUST update milestone/plan files at session end)
 - Test name requirements (greppable, unique, prefixed)
