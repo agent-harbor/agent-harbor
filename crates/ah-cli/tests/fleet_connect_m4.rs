@@ -446,6 +446,14 @@ const NFPM_MANIFESTS: &[&str] = &[
 /// profile is untouched afterwards. Grep alone would pass for a script that
 /// activated a mode through a variable.
 ///
+/// Both scripts' `if systemd is running` branches are entered rather than
+/// skipped: the runtime marker directory and the unit file the scripts probe for
+/// are staged, and each branch's own harmless call (`daemon-reload` on install,
+/// `stop`/`disable` of the system unit on removal) is asserted as a tripwire. An
+/// earlier version aimed the marker at a directory that did not exist, so the
+/// whole branch was dead in the executed half and everything inside it was
+/// covered by the static grep alone — which this docstring did not say.
+///
 /// The uninstall half is executed too, against a profile that really does hold a
 /// registration written by the production engine — so a `preremove` that removed
 /// the wrong path fails here.
@@ -481,6 +489,21 @@ fn test_package_postinstall_activates_no_resident_mode() {
         }
     }
 
+    // The systemd branch has to actually run. `postinstall.sh` takes it only
+    // when the runtime marker directory exists AND the unit file is on disk, so
+    // both are staged here rather than pointed at paths that are not there.
+    // Aiming the marker at a nonexistent directory — which this test used to do
+    // — skipped the entire branch, leaving everything inside it covered by the
+    // static grep alone while the docstring claimed the script had been run.
+    let systemd_runtime = root.join("systemd-runtime");
+    let systemd_unit = root.join("ah-fs-snapshots-daemon.service");
+    fs::create_dir_all(&systemd_runtime).expect("stage the systemd runtime marker");
+    fs::write(
+        &systemd_unit,
+        b"[Unit]\nDescription=Agent Harbor snapshots daemon\n",
+    )
+    .expect("stage the systemd unit file");
+
     let postinstall = repo_root().join("packaging/nfpm/scripts/postinstall.sh");
     let output = Command::new("sh")
         .arg(&postinstall)
@@ -489,7 +512,8 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_STATE_HOME", &state)
         // The script probes this marker to decide whether systemd is running.
-        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", root.join("systemd-runtime"))
+        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
+        .env("AH_NFPM_SYSTEMD_SERVICE_FILE", &systemd_unit)
         .env_remove("SUDO_USER")
         .output()
         .expect("run postinstall.sh");
@@ -502,6 +526,17 @@ fn test_package_postinstall_activates_no_resident_mode() {
 
     let supervisor_calls = fs::read_to_string(&supervisor_log).unwrap_or_default();
     log.record(format!("supervisor calls:\n{supervisor_calls}"));
+    // The tripwire for the branch above. `systemctl daemon-reload` is the one
+    // thing postinstall is allowed to do when systemd is running, so seeing it
+    // is how this test knows the `if systemd is running` body executed at all —
+    // and therefore that the forbidden-call assertions below cover what is
+    // inside it, rather than passing because nothing ran.
+    assert!(
+        supervisor_calls.contains("systemctl daemon-reload"),
+        "the executed guard must really enter postinstall's systemd branch, or every \
+         assertion about what that branch does is vacuous; calls:\n{supervisor_calls}\n{}",
+        log.hint()
+    );
     for forbidden in [
         "--user",
         "--global",
@@ -591,7 +626,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .arg("remove")
         .env("PATH", format!("{}:/usr/bin:/bin", bin_shims.display()))
         .env("AH_UNINSTALL_HOME", &uninstall_home)
-        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", root.join("systemd-runtime"))
+        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("SUDO_USER")
         .output()
@@ -607,6 +642,47 @@ fn test_package_postinstall_activates_no_resident_mode() {
         "preremove must succeed; {}",
         log.hint()
     );
+
+    // The uninstall half's own systemd branch, executed for the same reason: it
+    // is gated on the runtime marker, which is staged above. `stop` and
+    // `disable` of the *system* unit the package installed are what it is for,
+    // and seeing them is the tripwire that the branch ran; a `--user` verb or an
+    // enrollment-daemon enable appearing anywhere in it would be this script
+    // activating a mode on the way out.
+    let uninstall_calls = fs::read_to_string(&supervisor_log).unwrap_or_default();
+    let uninstall_calls = uninstall_calls
+        .strip_prefix(supervisor_calls.as_str())
+        .unwrap_or(&uninstall_calls)
+        .to_owned();
+    log.record(format!("preremove supervisor calls:\n{uninstall_calls}"));
+    for expected in [
+        "systemctl stop ah-fs-snapshots-daemon",
+        "systemctl disable ah-fs-snapshots-daemon",
+    ] {
+        assert!(
+            uninstall_calls.contains(expected),
+            "the executed guard must really enter preremove's systemd branch ({expected:?}); \
+             calls:\n{uninstall_calls}\n{}",
+            log.hint()
+        );
+    }
+    for forbidden in [
+        "--user",
+        "--global",
+        "bootstrap gui/",
+        "load -w",
+        "enable-linger",
+        "enable ah-enrollment-daemon",
+        "enable ah-server-enrollment-agent",
+    ] {
+        assert!(
+            !uninstall_calls.contains(forbidden),
+            "uninstall must not activate anything ({forbidden:?}); calls:\n\
+             {uninstall_calls}\n{}",
+            log.hint()
+        );
+    }
+
     for path in &staged {
         assert!(
             !path.exists(),
@@ -645,7 +721,7 @@ fn test_package_postinstall_activates_no_resident_mode() {
         .arg("upgrade")
         .env("PATH", format!("{}:/usr/bin:/bin", bin_shims.display()))
         .env("AH_UNINSTALL_HOME", &uninstall_home)
-        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", root.join("systemd-runtime"))
+        .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", &systemd_runtime)
         .env_remove("SUDO_USER")
         .output()
         .expect("run preremove.sh upgrade");

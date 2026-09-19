@@ -928,3 +928,106 @@ fn daemon_identity_environment_captures_what_pins_the_daemon() {
         log.hint()
     );
 }
+
+/// The identity allowlist is partitioned into "which profile" and "which
+/// build", exhaustively and without overlap.
+///
+/// The daemon-start self-heal decides whether a registration belongs to the
+/// daemon that is running by comparing the profile half
+/// (`autostart_self_heal_targets_this_daemon` in `ah-cli`'s daemon runtime), and
+/// it heals the build half. A variable that belonged to neither list would be
+/// silently ignored by that decision: a registration naming a different
+/// `AH_SOMETHING_NEW` would compare equal to this daemon's and be rewritten
+/// under it. So the partition is the invariant, not either list on its own.
+#[test]
+fn daemon_identity_env_is_partitioned_into_profile_and_healable() {
+    use ah_core::resident::autostart::{
+        AUTOSTART_HEALABLE_ENV, DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, daemon_profile_environment,
+    };
+
+    let mut log = TestLog::create("daemon_identity_env_is_partitioned_into_profile_and_healable");
+    log.record(format!(
+        "identity={DAEMON_IDENTITY_ENV:?}\nprofile={DAEMON_PROFILE_ENV:?}\nhealable={AUTOSTART_HEALABLE_ENV:?}"
+    ));
+
+    for name in DAEMON_IDENTITY_ENV {
+        let in_profile = DAEMON_PROFILE_ENV.contains(name);
+        let in_healable = AUTOSTART_HEALABLE_ENV.contains(name);
+        assert!(
+            in_profile ^ in_healable,
+            "{name} is part of a daemon's identity but is classified as \
+             profile={in_profile} healable={in_healable}; every identity variable must be \
+             exactly one of the two, or the self-heal's ownership check silently ignores \
+             it; {}",
+            log.hint()
+        );
+    }
+    for name in DAEMON_PROFILE_ENV.iter().chain(AUTOSTART_HEALABLE_ENV) {
+        assert!(
+            DAEMON_IDENTITY_ENV.contains(name),
+            "{name} is classified but is not captured into a registration at all; {}",
+            log.hint()
+        );
+    }
+    // `AH_BIN` is the one that must be healable: a new Nix generation exports a
+    // new `/nix/store/…/bin/ah` and garbage-collects the old one, which is
+    // precisely the staleness the self-heal exists to repair. Pinning it by name
+    // keeps a future edit from "simplifying" the partition into "everything is
+    // profile", which would make the self-heal a no-op on its own motivating
+    // case.
+    assert_eq!(
+        AUTOSTART_HEALABLE_ENV,
+        ["AH_BIN"],
+        "the upgrade case is exactly AH_BIN moving; {}",
+        log.hint()
+    );
+
+    // The filter normalizes: declaration order on both sides, absent means
+    // absent. Two registrations that name the same profile in a different order
+    // must compare equal, or every daemon start would rewrite the login item.
+    let scoped = vec![
+        ("AH_HOME".to_owned(), "/scratch/agent/ah".to_owned()),
+        ("HOME".to_owned(), "/home/a".to_owned()),
+        ("AH_BIN".to_owned(), "/nix/store/new/bin/ah".to_owned()),
+    ];
+    let real = vec![
+        ("HOME".to_owned(), "/home/a".to_owned()),
+        (
+            "AH_HOME".to_owned(),
+            "/home/a/.config/agent-harbor".to_owned(),
+        ),
+        ("AH_BIN".to_owned(), "/nix/store/old/bin/ah".to_owned()),
+    ];
+    let reordered_real = vec![
+        ("AH_BIN".to_owned(), "/nix/store/old/bin/ah".to_owned()),
+        (
+            "AH_HOME".to_owned(),
+            "/home/a/.config/agent-harbor".to_owned(),
+        ),
+        ("HOME".to_owned(), "/home/a".to_owned()),
+    ];
+    assert_eq!(
+        daemon_profile_environment(&real),
+        daemon_profile_environment(&reordered_real),
+        "order must not decide ownership; {}",
+        log.hint()
+    );
+    assert_ne!(
+        daemon_profile_environment(&real),
+        daemon_profile_environment(&scoped),
+        "a scoped AH_HOME names a different daemon; {}",
+        log.hint()
+    );
+    assert_ne!(
+        daemon_profile_environment(&real),
+        daemon_profile_environment(&[]),
+        "a registration carrying no profile at all is not the same daemon as one that \
+         names a profile; {}",
+        log.hint()
+    );
+    assert!(
+        daemon_profile_environment(&real).iter().all(|(key, _)| key != "AH_BIN"),
+        "AH_BIN must not participate in the ownership decision; {}",
+        log.hint()
+    );
+}

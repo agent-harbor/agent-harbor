@@ -364,7 +364,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
                 log.context()
             )
         })?;
-    let summary = ah_daemon::rpc::client::reconcile_fleet_on_stream(&mut stream)
+    let summary = ah_server::rpc::client::reconcile_fleet_on_stream(&mut stream)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))
         .with_context(|| {
@@ -1243,5 +1243,401 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+// =============================================================================
+// The daemon-start half of the self-heal
+// =============================================================================
+
+/// Record the user's intent in the profile `AH_HOME` points at.
+///
+/// `daemon.autostart` is the key the daemon-start self-heal consults, and M4
+/// deliberately never writes it (`ah daemon autostart` writes the registration,
+/// because the supervisor's own registration is that mode's source of truth).
+/// M5's onboarding step is what writes it in production, so a test that wants
+/// the daemon-start path has to stand in for onboarding here. Written as TOML
+/// rather than through `ah config set`, which renders every value as a string —
+/// `autostart = "true"` is not a boolean and the gate would read it as "not
+/// asked for", which is exactly the reading
+/// `autostart_self_heal_acts_only_on_an_existing_stale_registration` pins.
+fn record_autostart_intent(ah_home: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(ah_home)
+        .with_context(|| format!("create the profile at {}", ah_home.display()))?;
+    let path = ah_home.join("config.toml");
+    std::fs::write(&path, "[daemon]\nautostart = true\n")
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// The same registration, naming a program that is no longer there.
+///
+/// Rendered through the production renderer from the artifact's *own* parsed
+/// argv and environment, so the only difference from the pristine bytes is the
+/// program path. That matters twice over: the artifact stays well-formed (a
+/// hand-patched plist would test the parser, not the heal), and the profile the
+/// registration names is byte-identical to the running daemon's — so the heal's
+/// ownership gate has nothing to object to and the *only* thing left for it to
+/// act on is the moved binary.
+fn registration_with_program(
+    argv: &[String],
+    environment: &[(String, String)],
+    program: &Path,
+) -> Result<String> {
+    let spec = ah_core::resident::AutostartSpec::new(DAEMON_APP, program)
+        .with_args(argv.iter().skip(1).cloned())
+        .with_environment(environment.iter().cloned());
+    #[cfg(target_os = "macos")]
+    {
+        ah_core::resident::render_macos_launchd_plist(&spec)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ah_core::resident::render_linux_systemd_unit(&spec)
+    }
+}
+
+/// Fleet Connect M4 verification entry.
+///
+/// A daemon that starts while its own login registration points at a program
+/// that is gone rewrites the registration in place.
+///
+/// Auto-Daemonization.md §_Resident modes_ puts the self-healing rewrite on "the
+/// next `enable` **or daemon start**", and until this test the daemon-start half
+/// was unverified: deleting the whole body of
+/// `heal_stale_autostart_registration` left every other M4 entry green. The
+/// scenario is the one the feature exists for — an upgrade or a new Nix
+/// generation moved `ah`, so the registration that would run at the next login
+/// names a path that no longer resolves, and nothing else on the machine will
+/// ever notice. The daemon running now was spawned on demand from the *current*
+/// binary, which is why it is in a position to fix it.
+///
+/// The assertion is byte equality against what `ah daemon autostart enable`
+/// writes, not merely "the program looks right": a heal that produced a
+/// different-but-plausible artifact would leave the next `enable` rewriting it
+/// again forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_daemon_start_heals_a_stale_autostart_registration() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_daemon_start_heals_a_stale_autostart_registration",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let user = UserHost::new(&root)?;
+
+    // Onboarding's half of the contract: the user asked for this.
+    let config_file = record_autostart_intent(&user.ah_home)?;
+    log.record(format!("intent recorded at {}", config_file.display()));
+
+    // The registration, written by the real command.
+    let report = run_ah_json(
+        &user,
+        &["daemon", "autostart", "enable", "--json"],
+        &mut log,
+    )?;
+    assert_eq!(
+        report["state"].as_str(),
+        Some("enabled"),
+        "the fixture needs a real registration to heal; {}",
+        log.context()
+    );
+    let documented = documented_registration_path(&user);
+    let pristine = std::fs::read_to_string(&documented).context("read the registration")?;
+    let (argv, environment) = registration_launch_plan(&pristine)
+        .with_context(|| format!("the registration names a program; {}", log.context()))?;
+    log.record(format!("pristine argv={argv:?} env={environment:?}"));
+
+    // --- Go stale, the way an upgrade does -------------------------------
+    let moved = root.join("old-generation").join("bin").join("ah");
+    let stale = registration_with_program(&argv, &environment, &moved)?;
+    anyhow::ensure!(
+        stale != pristine,
+        "the fixture must actually change the artifact; {}",
+        log.context()
+    );
+    std::fs::write(&documented, &stale).context("plant the stale registration")?;
+    log.record(format!("--- stale artifact ---\n{stale}"));
+
+    // The supervisor's own answer, so the precondition is a fact rather than an
+    // assumption: there IS a registration, and it IS stale.
+    let stale_status = run_ah_json(
+        &user,
+        &["daemon", "autostart", "status", "--json"],
+        &mut log,
+    )?;
+    assert_eq!(
+        stale_status["stale"].as_bool(),
+        Some(true),
+        "the planted registration must read as stale, or the heal has nothing to do; {}",
+        log.context()
+    );
+    assert_eq!(
+        stale_status["program"].as_str().map(PathBuf::from),
+        Some(moved.clone()),
+        "and it must name the moved program; {}",
+        log.context()
+    );
+    assert!(
+        !moved.exists(),
+        "the moved program must really be gone, or 'stale' is a claim about nothing; {}",
+        log.context()
+    );
+
+    // --- Start the daemon -------------------------------------------------
+    //
+    // Exactly the argv the registration held before it went stale, which is the
+    // production spawn recipe `ensure_daemon_running` uses — this is the daemon
+    // a user's next `ah` command would bring up after the upgrade, and the one
+    // in a position to notice.
+    let mut launch = user_command(&user);
+    let daemon = ChildGuard(Some(
+        launch
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(log.stdio()?)
+            .stderr(log.stdio()?)
+            .spawn()
+            .context("start the per-user daemon")?,
+    ));
+    let pid_file =
+        wait_for_pid_file(&user.pid_file, READY_TIMEOUT, false).await.with_context(|| {
+            format!(
+                "the daemon must publish its PID file at {}; {}",
+                user.pid_file.display(),
+                log.context()
+            )
+        })?;
+    log.record(format!("daemon pid={}", pid_file.pid));
+
+    // --- …and it heals the registration ------------------------------------
+    let healed = wait_until(Duration::from_secs(120), || {
+        std::fs::read_to_string(&documented)
+            .map(|found| found == pristine)
+            .unwrap_or(false)
+    })
+    .await;
+    let after = std::fs::read_to_string(&documented).unwrap_or_default();
+    log.record(format!("--- artifact after the daemon start ---\n{after}"));
+    assert!(
+        healed,
+        "the daemon must rewrite the stale login registration at {} back to the bytes \
+         `ah daemon autostart enable` writes, or this machine silently stops starting at \
+         startup after an upgrade; found:\n{after}\nexpected:\n{pristine}\n{}",
+        documented.display(),
+        log.context()
+    );
+
+    // In place, not alongside: one registration, at the documented path.
+    let siblings: Vec<PathBuf> =
+        std::fs::read_dir(documented.parent().context("the registration has a parent directory")?)
+            .map(|dir| {
+                dir.filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                            name.contains(DAEMON_APP.app_id) || name.contains("agent-harbor")
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    log.record(format!("registrations on disk: {siblings:?}"));
+    assert_eq!(
+        siblings,
+        vec![documented.clone()],
+        "the heal must rewrite the one registration rather than add a second; {}",
+        log.context()
+    );
+
+    drop(daemon);
+    Ok(())
+}
+
+/// Fleet Connect M4 verification entry.
+///
+/// A daemon running under a scoped profile never rewrites the real user's login
+/// registration, however stale that registration looks from where it stands.
+///
+/// This is the hazard the ownership gate exists for, and it is structural rather
+/// than hypothetical. `AutostartPaths::from_env` resolves the **real** OS user's
+/// home out of the passwd database, deliberately looking past `$HOME` so that an
+/// agent sandbox cannot file a login item where the desktop session will never
+/// read it. `daemon_autostart_spec()` does the opposite — it captures *this
+/// process's* identity environment. So a daemon running under an AH-managed
+/// `AH_HOME` reads the human's registration, finds that it names a different
+/// profile, and would conclude it is stale.
+///
+/// The fixture is therefore not an artificial one: the registration here is
+/// exactly what `ah daemon autostart enable` writes for the human, untouched,
+/// and the scoped daemon is a plain per-user daemon whose `AH_HOME` points
+/// somewhere else. The test asserts the bytes do not move — and, before that,
+/// asserts through the supervisor's own status probe that the scoped daemon
+/// *does* see the registration as stale, so "nothing happened" cannot be
+/// mistaken for "there was nothing to do".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_a_scoped_daemon_never_rewrites_the_real_users_registration() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_a_scoped_daemon_never_rewrites_the_real_users_registration",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    // `user` stands in for the human who owns the machine: `_AH_TEST_HOME`
+    // redirects the real-user-home resolver at `user.home`, so `user.home` is
+    // "~" for everything below — including for the scoped daemon, which is the
+    // whole point.
+    let user = UserHost::new(&root)?;
+
+    let report = run_ah_json(
+        &user,
+        &["daemon", "autostart", "enable", "--json"],
+        &mut log,
+    )?;
+    assert_eq!(
+        report["state"].as_str(),
+        Some("enabled"),
+        "the human's registration must exist before a scoped daemon can endanger it; {}",
+        log.context()
+    );
+    let documented = documented_registration_path(&user);
+    let human = std::fs::read_to_string(&documented).context("read the human's registration")?;
+    log.record(format!("--- the human's registration ---\n{human}"));
+
+    // --- A daemon that is not the human's ---------------------------------
+    //
+    // An AH-managed profile: its own `AH_HOME`, its own PID file, control
+    // socket and database. Auto-Daemonization.md §_Sockets and ports_
+    // anticipates exactly these. Nothing about it is malformed; it simply is
+    // not the daemon the registration above names.
+    let scoped_home = root.join("scoped-ah-home");
+    let scoped_pid = root.join("scoped.pid");
+    let scoped_sock = root.join("scoped.sock");
+    let scoped_acp = root.join("scoped-acp.sock");
+    let scoped_db = root.join("scoped.sqlite");
+    let scoped_config = record_autostart_intent(&scoped_home)?;
+    log.record(format!(
+        "scoped profile AH_HOME={} intent={}",
+        scoped_home.display(),
+        scoped_config.display()
+    ));
+    let scoped_env: Vec<(&str, PathBuf)> = vec![
+        ("AH_HOME", scoped_home.clone()),
+        ("AH_DAEMON_PID_FILE", scoped_pid.clone()),
+        ("AH_DAEMON_CONTROL_SOCK", scoped_sock.clone()),
+        ("AH_DAEMON_DB_PATH", scoped_db.clone()),
+    ];
+    let scoped_command = || {
+        let mut cmd = user_command(&user);
+        for (key, value) in &scoped_env {
+            cmd.env(key, value);
+        }
+        cmd
+    };
+
+    // The tripwire. Asked from inside the scoped profile, the supervisor's own
+    // status probe reports the human's registration as present and stale — so
+    // `autostart_self_heal_applies` is satisfied and the ownership gate is the
+    // only thing between this daemon and a rewrite. Without this, a heal that
+    // never ran for some unrelated reason would pass the test below.
+    let seen_from_the_sandbox: Value = {
+        let output = scoped_command()
+            .args(["daemon", "autostart", "status", "--json"])
+            .output()
+            .context("ask the scoped profile what it sees")?;
+        log.record(format!(
+            "scoped `ah daemon autostart status` status={:?}\n{}\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        serde_json::from_slice(&output.stdout).context("decode the scoped status")?
+    };
+    assert_eq!(
+        seen_from_the_sandbox["registration"].as_str().map(PathBuf::from),
+        Some(documented.clone()),
+        "a scoped daemon resolves the REAL user's login item — that is the hazard, and \
+         if it stopped doing so this test would be guarding nothing; {}",
+        log.context()
+    );
+    assert_eq!(
+        seen_from_the_sandbox["stale"].as_bool(),
+        Some(true),
+        "and it must consider it stale, or the gate under test is never reached; {}",
+        log.context()
+    );
+
+    // --- Start the scoped daemon ------------------------------------------
+    let daemon = ChildGuard(Some(
+        scoped_command()
+            // `--acp-uds` is spelled out because the default lands under the
+            // profile's cache directory, and a temp-rooted one overruns
+            // `sun_path`. The production spawn recipe passes it for the same
+            // reason.
+            .args([
+                "server".as_ref(),
+                "start".as_ref(),
+                "--acp-uds".as_ref(),
+                scoped_acp.as_os_str(),
+                "--no-access-point-loop".as_ref(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(log.stdio()?)
+            .stderr(log.stdio()?)
+            .spawn()
+            .context("start the scoped daemon")?,
+    ));
+    let pid_file =
+        wait_for_pid_file(&scoped_pid, READY_TIMEOUT, false).await.with_context(|| {
+            format!(
+                "the scoped daemon must come up — a daemon that failed to start proves \
+                 nothing about what a running one leaves alone; expected {}; {}",
+                scoped_pid.display(),
+                log.context()
+            )
+        })?;
+    log.record(format!("scoped daemon pid={}", pid_file.pid));
+
+    // The daemon has run its startup self-heal by the time it serves; give a
+    // rewrite every chance to land before declaring that it did not.
+    let disturbed = wait_until(Duration::from_secs(20), || {
+        std::fs::read_to_string(&documented).map(|found| found != human).unwrap_or(true)
+    })
+    .await;
+    let after = std::fs::read_to_string(&documented).unwrap_or_default();
+    log.record(format!("--- after the scoped daemon started ---\n{after}"));
+    assert!(
+        !disturbed,
+        "a daemon running under {} rewrote the real user's login registration at {}; a \
+         self-heal that repoints a human's login item at a sandbox profile is worse than \
+         no self-heal at all. found:\n{after}\nexpected:\n{human}\n{}",
+        scoped_home.display(),
+        documented.display(),
+        log.context()
+    );
+
+    // It must not have filed one under the scoped profile either: the self-heal
+    // never *creates* a registration, and `AutostartPaths::from_env` would not
+    // have put it there in any case.
+    let scoped_registrations: Vec<PathBuf> = std::fs::read_dir(&scoped_home)
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().and_then(|ext| ext.to_str()) == Some("plist")
+                        || path.extension().and_then(|ext| ext.to_str()) == Some("service")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        scoped_registrations.is_empty(),
+        "the self-heal must never create a registration: {scoped_registrations:?}; {}",
+        log.context()
+    );
+
+    drop(daemon);
     Ok(())
 }

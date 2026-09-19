@@ -2443,14 +2443,19 @@ fn resolve_operations_worker_orchestrators_blocking()
 
 /// Rewrite a stale login registration in place, once, at daemon start.
 ///
-/// Only when the user actually asked for autostart (`daemon.autostart`) **and**
-/// a registration already exists and is stale. Three deliberate non-actions:
+/// Only when the user actually asked for autostart (`daemon.autostart`), **and**
+/// a registration already exists and is stale, **and** that registration names
+/// this daemon's own profile. Four deliberate non-actions:
 ///
 /// * It never *creates* a registration. `daemon.autostart = true` with no
 ///   registration means the user's intent was recorded and the activation
 ///   failed, or was removed on purpose; writing a login item on the strength of
 ///   a config key alone would be the product deciding for the user.
 /// * It never removes one.
+/// * It never touches a registration that belongs to a *different* daemon. See
+///   [`autostart_self_heal_targets_this_daemon`] — this is the one non-action
+///   that is not merely conservative but load-bearing, because the paths this
+///   function writes to are the **real OS user's** by design.
 /// * It never fails the daemon. A daemon that refused to serve local work
 ///   because it could not touch a login item would be trading the floor for a
 ///   convenience.
@@ -2484,6 +2489,27 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
 
     let status = engine.status(&spec);
     if !autostart_self_heal_applies(&status) {
+        return;
+    }
+    // The registration exists and is stale — but "stale" only means it differs
+    // from what *this* process would write, and this process may not be the
+    // daemon it starts. `AutostartEngine::for_current_host` resolved the real OS
+    // user's login items on purpose; the spec above captured this process's
+    // environment, which an AH-managed `AH_HOME` or an agent sandbox's `$HOME`
+    // may have scoped elsewhere. Writing here on a profile mismatch would
+    // silently repoint the human's login item at a sandbox profile.
+    //
+    // A `None` here means the artifact went away between the status probe and
+    // now. It is treated as "carries no profile", which fails the check for any
+    // daemon that has one — the safe direction for a race.
+    let registered_environment = engine.registration_environment().unwrap_or_default();
+    if !autostart_self_heal_targets_this_daemon(&registered_environment, &spec.environment) {
+        warn!(
+            registration = ?status.registration,
+            "the login registration on this machine names a different profile than the \
+             daemon that is running; leaving it alone. `ah daemon autostart enable` from \
+             the profile that owns it is what rewrites it"
+        );
         return;
     }
     match engine.enable(&spec) {
@@ -2534,6 +2560,45 @@ fn autostart_self_heal_intended(resolved_json: &serde_json::Value) -> bool {
 ///   returns on every error path.)
 fn autostart_self_heal_applies(status: &ah_core::resident::AutostartStatus) -> bool {
     status.registration.is_some() && status.stale
+}
+
+/// Whether the registration on disk is the one **this** daemon was registered
+/// as — the rule that keeps a scoped daemon away from the human's login item.
+///
+/// The hazard is structural rather than hypothetical.
+/// [`ah_core::resident::AutostartPaths::from_env`] resolves the *real* OS user's
+/// home out of the passwd database, deliberately looking past `$HOME` so that an
+/// agent sandbox cannot file a login item where the desktop session will never
+/// read it. `daemon_autostart_spec()` does the opposite: it captures *this
+/// process's* identity environment. A daemon running under an AH-managed
+/// `AH_HOME` therefore reads the human's registration, finds that it names a
+/// different `AH_HOME`, and — with no gate — concludes it is stale and rewrites
+/// it to start a daemon against the sandbox profile. `ah daemon autostart
+/// enable` is safe from this by construction: a person running it from a scoped
+/// shell is asking for the scoped registration. An unattended self-heal is not
+/// asking anybody.
+///
+/// **The rule: the self-heal is a no-op unless the registration names this
+/// daemon's profile.** "Profile" is [`ah_core::resident::DAEMON_PROFILE_ENV`] —
+/// every identity variable that names a *location* (the home, the XDG roots, the
+/// PID file, the control socket, the database, the REST endpoint). What a
+/// self-heal is allowed to change is [`ah_core::resident::AUTOSTART_HEALABLE_ENV`]
+/// (`AH_BIN`) and the program path, which is exactly the drift the feature
+/// exists for: a new Nix generation moves the binary and its `AH_BIN` while the
+/// profile stays put.
+///
+/// The comparison is normalized in both directions, so "unset" equals "unset"
+/// and a registration that lists the same variables in a different order still
+/// matches. A backend whose artifact cannot carry an environment at all (the
+/// `HKCU\…\Run` key) therefore heals only for a daemon that is itself running
+/// with no profile scoping — the only daemon such a registration can be said to
+/// name.
+fn autostart_self_heal_targets_this_daemon(
+    registered_environment: &[(String, String)],
+    running_environment: &[(String, String)],
+) -> bool {
+    ah_core::resident::daemon_profile_environment(registered_environment)
+        == ah_core::resident::daemon_profile_environment(running_environment)
 }
 
 #[cfg(test)]

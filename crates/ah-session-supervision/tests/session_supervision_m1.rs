@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use tokio::sync::Mutex;
 
 use ah_activation_store::{
     ActivationStore, ActivationStoreError, AuthorizedSessionObligationPayloadRelease,
@@ -202,10 +203,7 @@ fn canonical_development_intent(
 async fn test_session_supervision_development_runtime_needs_no_activation_pins() -> Result<()> {
     let log = TestLog::new("test_session_supervision_development_runtime_needs_no_activation_pins");
     let result: Result<()> = async {
-        let _lock = RUNTIME_ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("runtime environment lock");
+        let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
         let _restore = RuntimeEnvironmentRestore::clear();
         let runtime = resolve_current_managed_runtime("development-session", "ah-runtime")?;
         assert!(runtime.store().is_none());
@@ -246,10 +244,7 @@ async fn test_session_supervision_delegated_handoff_is_nonce_bound_and_one_shot(
     let log =
         TestLog::new("test_session_supervision_delegated_handoff_is_nonce_bound_and_one_shot");
     let result: Result<()> = async {
-        let _lock = RUNTIME_ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("runtime environment lock");
+        let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
         let _restore = RuntimeEnvironmentRestore::clear();
         let session_id = "delegated-development-session";
         let runtime = resolve_current_managed_runtime(session_id, "ah-runtime")?;
@@ -310,10 +305,10 @@ async fn test_session_supervision_delegated_handoff_is_nonce_bound_and_one_shot(
 fn test_session_supervision_installed_runtime_marker_omission_fails_closed() -> Result<()> {
     let log =
         TestLog::new("test_session_supervision_installed_runtime_marker_omission_fails_closed");
-    let _lock = RUNTIME_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("runtime environment lock");
+    // Synchronous test: no runtime is active, so `blocking_lock` is the correct
+    // accessor for the async-aware mutex the `#[tokio::test]` cases above hold
+    // across their awaits.
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
     let _restore = RuntimeEnvironmentRestore::clear();
     RuntimeEnvironmentRestore::set("AH_RUNTIME_VERSION", "installed-v1");
     let error = resolve_current_managed_runtime("partial-installed-session", "ah-runtime")
@@ -327,10 +322,10 @@ fn test_session_supervision_installed_runtime_marker_omission_fails_closed() -> 
 fn test_session_supervision_installed_runtime_requires_current_activation() -> Result<()> {
     let log =
         TestLog::new("test_session_supervision_installed_runtime_requires_current_activation");
-    let _lock = RUNTIME_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("runtime environment lock");
+    // Synchronous test: no runtime is active, so `blocking_lock` is the correct
+    // accessor for the async-aware mutex the `#[tokio::test]` cases above hold
+    // across their awaits.
+    let _lock = RUNTIME_ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
     let _restore = RuntimeEnvironmentRestore::clear();
     let directory = tempfile::tempdir()?;
     RuntimeEnvironmentRestore::set("AH_ACTIVATION_STORE", directory.path());

@@ -31,13 +31,13 @@ pub mod autostart;
 use serde::{Deserialize, Serialize};
 
 pub use autostart::{
-    AUTOSTART_ENV_DENYLIST, AutostartAction, AutostartApp, AutostartEngine, AutostartError,
-    AutostartOutcome, AutostartPaths, AutostartPlatform, AutostartSpec, AutostartState,
-    AutostartStatus, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP, DAEMON_IDENTITY_ENV,
-    LingerState, SYSTEM_COMMAND_RUNNER, StartScope, SystemCommandRunner, TIER1_APP,
-    WINDOWS_RUN_KEY_PATH, daemon_identity_environment, daemon_identity_environment_from,
-    elevation_reason, render_linux_systemd_unit, render_macos_launchd_plist,
-    render_windows_run_value,
+    AUTOSTART_ENV_DENYLIST, AUTOSTART_HEALABLE_ENV, AutostartAction, AutostartApp, AutostartEngine,
+    AutostartError, AutostartOutcome, AutostartPaths, AutostartPlatform, AutostartSpec,
+    AutostartState, AutostartStatus, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP,
+    DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, LingerState, SYSTEM_COMMAND_RUNNER, StartScope,
+    SystemCommandRunner, TIER1_APP, WINDOWS_RUN_KEY_PATH, daemon_identity_environment,
+    daemon_identity_environment_from, daemon_profile_environment, elevation_reason,
+    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
 };
 
 /// The four user-facing resident modes.

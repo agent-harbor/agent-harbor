@@ -261,6 +261,72 @@ pub const DAEMON_IDENTITY_ENV: &[&str] = &[
     "AH_REST_PORT",
 ];
 
+/// The identity variables that decide **whose** daemon a registration starts.
+///
+/// [`DAEMON_IDENTITY_ENV`] minus [`AUTOSTART_HEALABLE_ENV`]: every variable that
+/// names a *location* — the home, the XDG roots, the PID file, the control
+/// socket, the database, the REST endpoint. Two registrations that agree on all
+/// of these start the same daemon; two that disagree on any of them start two
+/// different daemons against two different profiles.
+///
+/// This exists for the daemon-start self-heal, which must be able to ask "is the
+/// registration I am looking at the one *I* was started from?" before it
+/// rewrites it. The user's own `ah daemon autostart enable` needs no such
+/// question — a user running that command in a scoped shell is asking for the
+/// scoped registration on purpose — but a *daemon* resolves the login items of
+/// the real OS user (see [`AutostartPaths::from_env`]) while capturing its own,
+/// possibly `AH_HOME`-scoped, environment. Without this partition a daemon
+/// running under an AH-managed profile would read the human's login item, decide
+/// it was stale, and repoint it at the sandbox.
+///
+/// See [`AUTOSTART_HEALABLE_ENV`] for the other half, and
+/// `daemon_identity_env_is_partitioned_into_profile_and_healable` in
+/// `tests/resident_autostart.rs` for the invariant that keeps the two lists
+/// exhaustive — a variable belonging to neither would be silently ignored by
+/// the ownership check.
+pub const DAEMON_PROFILE_ENV: &[&str] = &[
+    "HOME",
+    "AH_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "AH_DAEMON_PID_FILE",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_SOCKET_DIR",
+    "AH_REST_HOST",
+    "AH_REST_PORT",
+];
+
+/// The identity variables a self-heal is allowed to *change*.
+///
+/// `AH_BIN` names which build of Agent Harbor the registration starts, and it
+/// moves for exactly the reason the self-heal exists: a new Nix generation
+/// exports a new `/nix/store/…/bin/ah` and the old path is garbage-collected.
+/// It says nothing about *which profile* the daemon serves, so a mismatch here
+/// is a stale registration rather than somebody else's registration.
+pub const AUTOSTART_HEALABLE_ENV: &[&str] = &["AH_BIN"];
+
+/// The [`DAEMON_PROFILE_ENV`] subset of `environment`, in declaration order.
+///
+/// Normalizing the order is what makes this a usable comparison: a registration
+/// written by an older release, or parsed out of an artifact a human edited, may
+/// list the same variables in a different order without naming a different
+/// daemon. Variables that are absent on one side are absent from its answer, so
+/// "unset" compares equal to "unset" and unequal to any value.
+pub fn daemon_profile_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
+    DAEMON_PROFILE_ENV
+        .iter()
+        .filter_map(|name| {
+            environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| ((*name).to_owned(), value.clone()))
+        })
+        .collect()
+}
+
 /// Per-invocation variables that must never be frozen into a registration.
 ///
 /// `AH_DAEMON_PAYLOAD_VERSION` is derived from the executable at spawn time and
@@ -1284,7 +1350,11 @@ impl<'r> AutostartEngine<'r> {
         }
     }
 
-    fn status_windows(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
+    /// The `HKCU\…\Run` command line this app is registered under, if any.
+    ///
+    /// Shared by the status probe and [`Self::registration_environment`] so the
+    /// two cannot disagree about whether a registration exists.
+    fn windows_run_value(&self) -> anyhow::Result<Option<String>> {
         let query = CommandSpec::new(
             "reg",
             [
@@ -1294,26 +1364,53 @@ impl<'r> AutostartEngine<'r> {
                 self.app.display_name.to_owned(),
             ],
         );
-        match self.capture(&query) {
-            Ok(output) if output.success() => {
-                match parse_reg_query_value(&output.stdout, self.app.display_name) {
-                    Some(value) => {
-                        status.registration = self.registration_id();
-                        let argv = parse_windows_run_argv(&value).unwrap_or_default();
-                        status.program = argv.first().map(PathBuf::from);
-                        // The Run key cannot carry an environment, so only the
-                        // argv participates in the staleness comparison.
-                        status.stale = !argv_matches(desired, &argv);
-                        status.state = AutostartState::Enabled;
-                        status.start_scope = Some(StartScope::Login);
-                    }
-                    None => status.state = AutostartState::Disabled,
-                }
-            }
+        let output = self.capture(&query)?;
+        if !output.success() {
             // `reg query` exits non-zero when the value is absent. That is the
-            // registry telling us there is no registration, which is exactly
+            // registry telling us there is no registration.
+            return Ok(None);
+        }
+        Ok(parse_reg_query_value(&output.stdout, self.app.display_name))
+    }
+
+    /// The environment the registration the supervisor currently holds carries.
+    ///
+    /// `None` when there is no registration at all, which is a different answer
+    /// from `Some(vec![])` — "a registration that carries no environment". The
+    /// distinction matters to the daemon-start self-heal: the `HKCU\…\Run` key
+    /// holds a command line and *cannot* carry an environment, so on Windows the
+    /// answer for an existing registration is always the empty set, and only a
+    /// daemon that is itself running with no profile scoping can claim it.
+    pub fn registration_environment(&self) -> Option<Vec<(String, String)>> {
+        match self.platform {
+            AutostartPlatform::Linux => fs::read_to_string(self.paths.linux_unit_path(&self.app))
+                .ok()
+                .map(|unit| parse_linux_unit_environment(&unit)),
+            AutostartPlatform::Macos => fs::read_to_string(self.paths.macos_plist_path(&self.app))
+                .ok()
+                .map(|plist| parse_macos_plist_environment(&plist)),
+            AutostartPlatform::Windows => {
+                self.windows_run_value().ok().flatten().map(|_| Vec::new())
+            }
+            AutostartPlatform::Unsupported => None,
+        }
+    }
+
+    fn status_windows(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
+        match self.windows_run_value() {
+            Ok(Some(value)) => {
+                status.registration = self.registration_id();
+                let argv = parse_windows_run_argv(&value).unwrap_or_default();
+                status.program = argv.first().map(PathBuf::from);
+                // The Run key cannot carry an environment, so only the argv
+                // participates in the staleness comparison.
+                status.stale = !argv_matches(desired, &argv);
+                status.state = AutostartState::Enabled;
+                status.start_scope = Some(StartScope::Login);
+            }
+            // The registry says there is no such value, which is exactly
             // `disabled`.
-            Ok(_) => status.state = AutostartState::Disabled,
+            Ok(None) => status.state = AutostartState::Disabled,
             Err(err) => {
                 status.notes.push(format!(
                     "could not read {WINDOWS_RUN_KEY_PATH} ({err:#}); reporting disabled"

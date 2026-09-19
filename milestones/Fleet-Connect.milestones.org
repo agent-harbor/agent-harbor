@@ -944,8 +944,8 @@
     - crates/ah-cli/src/enroll/paths.rs - resolve_for_host and the enrollment.state-dir key both owners resolve the shared registry through.
     - crates/ah-enroll-config/src/lib.rs - RegistryLock and EnrollmentEntry.last_error.
     - crates/ah-core/src/control_plane_wire.rs - ReconcileFleet request and response on the daemon control protocol.
-    - crates/ah-daemon/src/rpc/server.rs - The injected FleetReconciler hook and the ReconcileFleet dispatch arm.
-    - crates/ah-daemon/src/rpc/client.rs - reconcile_fleet_on_stream, the one-shot poke login and logout send.
+    - crates/ah-server/src/rpc/server.rs - The injected FleetReconciler hook and the ReconcileFleet dispatch arm.
+    - crates/ah-server/src/rpc/client.rs - reconcile_fleet_on_stream, the one-shot poke login and logout send.
     - crates/ah-rest-api-contract/src/types.rs - Executor.source, the fleet view's enrollment provenance.
     - crates/ah-rest-server/src/handlers/capabilities.rs - Gateway-backed executors are listed wherever BYO enrollment is enabled, with provenance read off the issued SVID.
     - crates/ah-cli/tests/fleet_reconcile.rs - The three lower-layer verification tests.
@@ -1139,6 +1139,25 @@
     variant rather than a `Terminal`: a paused enrollment is not finished, it is
     parked, and it re-enters recovery on its next refusal after `ah enroll
     resume`.
+
+    **Pinning that needed the pause to be *placed*, not merely timed.**
+    `test_pausing_an_enrollment_stops_its_remint_episode` first paused at an
+    arbitrary moment and sampled the mint counter after a fixed ~600 ms settle
+    window. That is a race against the supervisor rather than a test of the
+    episode: the connect loop republishes `Connecting` at its head and
+    `Available` on every accepted dial, so a pause landing mid-dial is
+    overwritten before the episode can read it, and under parallel load the
+    window caught exactly that — 4 mints at the sample, 10 two seconds later,
+    while the same test passed run alone. It now waits on the enrollment's own
+    published status (`Lost`, `svid_revoked`, three attempts made and three
+    succeeded — reachable only in the rate-limited wait before the fourth mint,
+    and held for the whole of it), pauses there, and asserts on an event from the
+    mint hook rather than on a counter read after a sleep. The hook is also
+    gated, so a regression announces one mint it was not allowed to finish
+    instead of piling up however many a starved runner allows, and the test
+    closes by resuming and requiring the same task to reach the mint again — the
+    quiet has to be a decision rather than a stalled task. Removing the
+    post-wait state re-read now fails it in under a second.
 
     **A refusal the tenant meant is not a refusal to retry.** §2.4.5 ends with a
     requirement the backoff alone cannot meet — an organization that revokes
@@ -1403,9 +1422,24 @@
       file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
 
     - test_name: test_package_postinstall_activates_no_resident_mode
-      description: Installing every package format leaves no per-user login registration, no login item, and no enrollment row; uninstall removes the uninstalling user's registration
+      description: Installing every package format leaves no per-user login registration, no login item, and no enrollment row; uninstall removes the uninstalling user's registration. Both maintainer scripts' systemd branches are entered rather than skipped, each proved by its own tripwire call, so the executed half covers what is inside them
       status: passing
       file: crates/ah-cli/tests/fleet_connect_m4.rs
+
+    - test_name: test_daemon_start_heals_a_stale_autostart_registration
+      description: A daemon that starts while its own login registration names a program that is gone rewrites it in place, back to the bytes `ah daemon autostart enable` writes, leaving one registration rather than two
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
+
+    - test_name: test_a_scoped_daemon_never_rewrites_the_real_users_registration
+      description: A daemon whose identity environment is scoped elsewhere leaves the real user's login registration byte-identical, even though its own status probe reports that registration as present and stale
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
+
+    - test_name: daemon_identity_env_is_partitioned_into_profile_and_healable
+      description: Every variable a registration carries is classified either as naming the profile (which decides whose daemon a registration is) or as healable (`AH_BIN`, which an upgrade moves), exhaustively and without overlap, so the self-heal's ownership check cannot silently ignore one
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
 
 *** Out of scope
     - The onboarding presentation of the two checkboxes: the TUI step (M5) and
@@ -1524,11 +1558,13 @@
     **The daemon heals a stale registration at start.** Auto-Daemonization's
     self-healing rule says "on the next `enable` **or daemon start**".
     `heal_stale_autostart_registration` runs during daemon startup, and does
-    three things deliberately not at all: it never creates a registration (a
+    four things deliberately not at all: it never creates a registration (a
     config key alone is not consent to write a login item), it never removes one,
-    and it never fails the daemon — a daemon that refused to serve local work
-    because it could not touch a login item would be trading the floor for a
-    convenience.
+    it never touches a registration that names a different daemon's profile (see
+    the ownership rule under Deviations — this one is load-bearing, because the
+    paths it writes to are the real OS user's by design), and it never fails the
+    daemon — a daemon that refused to serve local work because it could not touch
+    a login item would be trading the floor for a convenience.
 
     **Uninstall now removes what activation wrote.** Nothing did, on any format.
     `packaging/nfpm/scripts/preremove.sh` removes the uninstalling user's systemd
@@ -1615,29 +1651,42 @@
     it asserts the *alias* is absent from the nfpm manifests and from what the
     nfpm postinstall runs.
 
-    **The daemon-start half of the self-heal has no test.**
-    `heal_stale_autostart_registration` runs only when `daemon.autostart` is
-    true, and no test sets that key — deleting the function's whole body leaves
-    every M4 test green (verified by mutation). Its *decision* is now pinned by
-    `autostart_self_heal_acts_only_on_an_existing_stale_registration`, which
-    covers the intent gate and two of the three non-actions; what remains
-    unproven is the I/O: that a daemon starting from a stale registration
-    actually rewrites it. Closing that needs a daemon-start e2e with
-    `daemon.autostart = true`, and it cannot be written safely until the heal
-    stops resolving the *real* user's login items from a process whose
-    `AH_HOME` may be test- or sandbox-scoped (see below).
+    **The daemon-start self-heal acts only on its own registration, and that
+    rule is the fix for a real footgun.** The hazard was structural rather than
+    hypothetical: `heal_stale_autostart_registration` compares the registration
+    against `daemon_autostart_spec()`, which captures *this process's* identity
+    environment, while `AutostartPaths::from_env` resolves the **real** OS
+    user's home from the passwd database by design — precisely so an agent
+    sandbox's `$HOME` cannot file a login item where the desktop session will
+    never read it. A daemon running under an AH-managed `AH_HOME`
+    (Auto-Daemonization.md §_Sockets and ports_ anticipates these) therefore
+    read the human's login item, found that it named a different profile, and
+    would have concluded it was stale and repointed it at the sandbox.
 
-    **The self-heal can rewrite the real user's login item from an
-    `AH_HOME`-scoped daemon.** `heal_stale_autostart_registration` compares the
-    registration against `daemon_autostart_spec()`, which captures *this
-    process's* identity environment, while `AutostartPaths::from_env` resolves
-    the *real* user home by design. A daemon running under an AH-managed
-    `AH_HOME` (Auto-Daemonization.md §_Sockets and ports_ anticipates these)
-    would therefore see the real registration as stale and rewrite it to point
-    at the scoped profile. It is unreachable today because nothing writes
-    `daemon.autostart`; M5's onboarding step is what makes it reachable, and
-    M5 must gate the heal on the daemon being the registered one before it
-    writes the key.
+    The rule chosen, and the reason it is the safe direction: **the self-heal is
+    a no-op unless the registration names the daemon that is running.** The
+    identity allowlist is partitioned into the variables that name a *location*
+    — `HOME`, `AH_HOME`, the XDG roots, the PID file, the control socket, the
+    database, the REST endpoint (`DAEMON_PROFILE_ENV`) — and the one variable an
+    upgrade legitimately moves, `AH_BIN` (`AUTOSTART_HEALABLE_ENV`). The heal
+    proceeds only when the registration's recorded profile equals the running
+    daemon's, and then rewrites the program path and `AH_BIN`, which is exactly
+    the drift a new Nix generation produces. `ah daemon autostart enable` is
+    deliberately *not* gated this way: a person running it from a scoped shell is
+    asking for the scoped registration, and an unattended self-heal is not asking
+    anybody. A backend whose artifact cannot carry an environment at all (the
+    `HKCU\…\Run` key) heals only for a daemon that is itself unscoped — the only
+    daemon such a registration can be said to name — which costs daemon-start
+    healing on a Windows profile that exports `AH_HOME` and keeps `enable`
+    healing it.
+
+    The partition is what makes the rule exhaustive, so it is pinned by
+    `daemon_identity_env_is_partitioned_into_profile_and_healable`: a variable
+    belonging to neither list would be ignored by the ownership check. Both
+    directions of the gate are pinned end to end —
+    `test_daemon_start_heals_a_stale_autostart_registration` fails if the gate is
+    too strict, `test_a_scoped_daemon_never_rewrites_the_real_users_registration`
+    fails if it is removed, and each was confirmed by mutation.
 
     **`daemon.autostart` is read but never written by this milestone.** The key
     records the user's intent and is what the daemon-start self-heal consults;
@@ -1648,20 +1697,20 @@
 
 *** Key Source Files
     - crates/ah-core/src/resident/mod.rs - The ResidentMode surface: ResidentMode, ResidentModes, ModeStatus and ModeUnavailable in the shapes User-Onboarding.md specifies, plus the one conversion from an autostart status into a mode status.
-    - crates/ah-core/src/resident/autostart.rs - The generalized login-registration engine: one renderer and one parser per platform keyed by AutostartApp, the supervisor-backed status probe, the idempotent self-healing enable, linger detection, and elevation_reason with the guard every command goes through.
+    - crates/ah-core/src/resident/autostart.rs - The generalized login-registration engine: one renderer and one parser per platform keyed by AutostartApp, the supervisor-backed status probe, the idempotent self-healing enable, linger detection, elevation_reason with the guard every command goes through, and the DAEMON_PROFILE_ENV / AUTOSTART_HEALABLE_ENV partition plus registration_environment that the daemon-start ownership gate is built on.
     - crates/ah-tier1/src/autostart.rs - Reduced to the Tier-1 launcher's identity applied to that engine, re-exporting the types it used to own.
     - crates/ah-tier1/src/lib.rs - Re-exports follow the generalized types; install and uninstall report the action alongside the status.
     - crates/ah-cli/src/daemon/modes.rs - ah daemon autostart and ah daemon remote-tasks: the verbs, the JSON and text reports, daemon_autostart_spec built from the production daemon spawn recipe, and the remote-tasks state machine including not-signed-in and policy-denied.
     - crates/ah-cli/src/daemon/mod.rs - The two new subcommands, and the config threading they need.
     - crates/ah-cli/src/main.rs - ah daemon receives the merged configuration, as ah login and ah logout already did.
-    - crates/ah-cli/src/daemon/runtime.rs - heal_stale_autostart_registration at daemon start, and the ReconcileFleet RPC re-reading daemon.accept-remote-tasks on every pass instead of using the value the daemon started with.
+    - crates/ah-cli/src/daemon/runtime.rs - heal_stale_autostart_registration at daemon start, its ownership gate (autostart_self_heal_targets_this_daemon) so a scoped daemon never touches the real user's login item, and the ReconcileFleet RPC re-reading daemon.accept-remote-tasks on every pass instead of using the value the daemon started with.
     - crates/ah-cli/src/config_commands.rs - write_config_key, a typed and atomic single-key writer that the string-only ah config set path now delegates to.
     - crates/ah-cli/src/server/enrollment_pool.rs - POLICY_DENIED_MARKER, so the writer of a policy-denied diagnostic and the reader of it cannot drift into two sentences.
     - packaging/nfpm/scripts/preremove.sh - Final removal deletes the uninstalling user's systemd user units, their enable symlinks and their LaunchAgents; an upgrade leaves them alone.
     - packaging/homebrew/agent-harbor.rb.cask - zap removes the three LaunchAgents Agent Harbor can write and boots out their labels.
-    - crates/ah-core/tests/resident_autostart.rs - The four lowest-layer verification tests, plus the renderer/parser round trip and the environment-capture rule.
+    - crates/ah-core/tests/resident_autostart.rs - The four lowest-layer verification tests, plus the renderer/parser round trip, the environment-capture rule, and the profile/healable partition the self-heal's ownership check depends on.
     - crates/ah-cli/tests/fleet_connect_m4.rs - test_resident_mode_toggles_never_elevate across all three backends and the real binary, and the executed packaging guard.
-    - crates/ah-cli/tests/fleet_connect_m4_e2e.rs - The three end-to-end entries plus the operator-row guard, on M2's shared fleet harness.
+    - crates/ah-cli/tests/fleet_connect_m4_e2e.rs - The three end-to-end entries plus the operator-row guard, on M2's shared fleet harness, and the two daemon-start self-heal entries: the rewrite it must perform, and the real user's registration it must never touch.
     - crates/ah-tier1/tests/m12g_autostart_tray.rs - Rewired onto the generalized API; its Tier-1 entries are unchanged.
 
 ** M5: Onboarding backend and TUI sign-in / run-modes steps

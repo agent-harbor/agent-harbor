@@ -1044,12 +1044,32 @@ async fn test_enroll_install_promotes_auto_row_in_place() -> Result<()> {
 // =============================================================================
 
 /// A [`RevocationRecovery`] that counts its calls and always succeeds, issuing a
-/// genuinely new SVID each time so the executor re-dials with fresh material.
+/// genuinely new SVID each time so the executor re-dials with fresh material —
+/// and that reports every ask and can refuse to let one finish.
+///
+/// Two things the plain counter could not do, both needed by
+/// `test_pausing_an_enrollment_stops_its_remint_episode`:
+///
+/// * **Every ask is an event.** `announced` carries the ordinal of each call the
+///   moment it is made, so "the episode asked the mint again" is something the
+///   test waits on rather than something it infers from a counter read after a
+///   sleep. That is what let a fixed settle window go away.
+/// * **An ask need not be allowed to finish.** A call parks on `permits` until
+///   the test grants one. With the gate empty, an episode that ignored a pause
+///   announces exactly one unauthorized mint and stops there instead of
+///   completing it, reconnecting and starting the cycle again — so a regression
+///   reads as one crisp event rather than as however many mints a starved
+///   runner happened to allow (the failure that made the old version flaky
+///   reported 4 mints, then 10).
 struct CountingRemint {
     ca: Arc<mock_fleet_access_point::TestCa>,
     connector: Arc<TestConnector>,
     target: std::net::SocketAddr,
     calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// One permit per mint the test is willing to let finish.
+    permits: Arc<tokio::sync::Semaphore>,
+    /// The ordinal of each mint, sent as the call parks for permission.
+    announced: tokio::sync::mpsc::UnboundedSender<usize>,
 }
 
 impl CountingRemint {
@@ -1057,17 +1077,45 @@ impl CountingRemint {
         ca: Arc<mock_fleet_access_point::TestCa>,
         connector: Arc<TestConnector>,
         target: std::net::SocketAddr,
+        announced: tokio::sync::mpsc::UnboundedSender<usize>,
+        initial_permits: usize,
     ) -> Self {
         Self {
             ca,
             connector,
             target,
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            permits: Arc::new(tokio::sync::Semaphore::new(initial_permits)),
+            announced,
         }
+    }
+
+    /// The same recovery with the gate wide open, for the entries that only
+    /// care how many times the mint ran.
+    fn ungated(
+        ca: Arc<mock_fleet_access_point::TestCa>,
+        connector: Arc<TestConnector>,
+        target: std::net::SocketAddr,
+    ) -> Self {
+        // The receiver is dropped immediately; `send` on a closed channel is an
+        // ignored `Err`, which is exactly "nobody is watching the gate".
+        let (announced, _) = tokio::sync::mpsc::unbounded_channel();
+        Self::new(
+            ca,
+            connector,
+            target,
+            announced,
+            tokio::sync::Semaphore::MAX_PERMITS,
+        )
     }
 
     fn calls(&self) -> usize {
         self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let `count` more mints finish.
+    fn allow(&self, count: usize) {
+        self.permits.add_permits(count);
     }
 }
 
@@ -1077,7 +1125,16 @@ impl RevocationRecovery for CountingRemint {
         &self,
         entry: &EnrollmentEntry,
     ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Counted and announced BEFORE the gate: an episode that asked for a
+        // mint it was not allowed to finish still asked, and that is the thing
+        // a paused enrollment must never do.
+        let ordinal = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let _ = self.announced.send(ordinal);
+        let permit = self.permits.acquire().await.map_err(|err| {
+            RemintRefusal::Transient(anyhow::anyhow!("the test's mint gate closed: {err}"))
+        })?;
+        permit.forget();
+
         let (cert_der, key_der) = issue_leaf(
             &self.ca,
             &format!("spiffe://example.org/ah/executor/{}", entry.name),
@@ -1111,10 +1168,28 @@ impl RevocationRecovery for CountingRemint {
 /// just told it to leave alone.
 ///
 /// The fixture is built so that failure is visible. The mock refuses this
-/// identity on every `Hello`, so the episode never ends on its own; the schedule
-/// is short enough that several steps fit inside the observation window; and the
-/// count is sampled AFTER a settle period, so the one in-flight mint a pause can
-/// legitimately race is not mistaken for the loop continuing.
+/// identity on every `Hello`, so the episode never ends on its own.
+///
+/// **The pause is placed by observation, not by a clock.** The previous version
+/// paused at an arbitrary moment and then sampled the mint counter after a fixed
+/// ~600 ms "settle" window; under parallel load that window caught the episode
+/// mid-dial, where the supervisor's own `Connecting` / `Available` writes
+/// republish the state and a pause can be lost, and the test read 4 → 10 mints.
+/// Here the schedule's third step is deliberately long, and the pause is
+/// published only once the enrollment's own runtime status says the episode is
+/// sitting in that step — `Lost`, `svid_revoked`, three attempts made and three
+/// succeeded, which is reachable in exactly one place: after the third mint's
+/// fresh identity was refused in turn. That state is a *level* held for the
+/// whole backoff, not an edge, so polling for it cannot miss it however starved
+/// the runtime is, and it puts the pause exactly where the defect lives — in the
+/// `notify_reload` wait that `set_state`'s own poke cuts short.
+///
+/// The mint hook is gated too, so the blast radius of a regression is one
+/// announcement rather than a load-dependent pile of them: a fourth mint can
+/// say it was asked for, and cannot finish and start another cycle. The closing
+/// resume is what makes the quiet mean something — the same task reaches the
+/// mint again as soon as it is allowed to, so the silence was a decision and not
+/// a stalled task.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
     ah_connectivity::install_default_crypto_provider();
@@ -1145,15 +1220,29 @@ async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
     // episode runs for as long as the process does.
     server.revoke_svid_for(NAME).await;
 
+    // Three mints run to completion on their own; a fourth is the regression, and
+    // the gate holds it so it can announce itself exactly once instead of
+    // running away.
+    const FREE_MINTS: usize = 3;
+    let (announced_tx, mut announced) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let recovery = Arc::new(CountingRemint::new(
         ca.clone(),
         connector.clone(),
         server.addr(),
+        announced_tx,
+        FREE_MINTS,
     ));
+    // `delay_for_attempt(n)` is the wait before mint `n + 1`, so the first three
+    // mints are quick and the *fourth* waits out `BACKOFF_STEP`. That long step
+    // is the window the pause has to land in: it is where §6.7.1's rate limit
+    // actually sleeps, and it is the one the pause's own `notify_reload` poke
+    // cuts short. Jitter spreads it over [0.5, 1.5) of the base, so even the
+    // shortest draw leaves seconds of margin for the poll below.
+    const BACKOFF_STEP: Duration = Duration::from_secs(10);
     let schedule = vec![
         Duration::from_millis(100),
         Duration::from_millis(200),
-        Duration::from_millis(300),
+        BACKOFF_STEP,
     ];
     let config = pool_config(connector.clone())
         .with_revocation_recovery(recovery.clone())
@@ -1166,53 +1255,110 @@ async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
     pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
 
     // The episode is genuinely running before the pause — otherwise "it stopped"
-    // would be indistinguishable from "it never started".
-    let running = wait_until(Duration::from_secs(20), || {
-        let recovery = recovery.clone();
-        async move { recovery.calls() >= 2 }
+    // would be indistinguishable from "it never started". Each mint announces
+    // itself, so this waits on the episode's own progress rather than on a
+    // clock.
+    //
+    // `EPISODE_TIMEOUT` is generous on purpose. It bounds a *positive* event
+    // that a correct implementation always produces, so a slow runner only makes
+    // the test slower; it can never make it pass or fail for the wrong reason.
+    const EPISODE_TIMEOUT: Duration = Duration::from_secs(60);
+    let mut minted = 0usize;
+    while minted < FREE_MINTS {
+        minted = tokio::time::timeout(EPISODE_TIMEOUT, announced.recv())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "the recovery episode must reach its mint {FREE_MINTS} times before the \
+                     pause, or this test proves nothing; it got to {}; {}",
+                    recovery.calls(),
+                    log.context()
+                )
+            })?
+            .context("the mint gate's channel must stay open while the pool runs")?;
+        log.record(format!("mint {minted} asked for"));
+    }
+
+    // --- Wait for the episode to be sitting in its rate limit ---------------
+    //
+    // This is where the pause has to land, and it is identified by the
+    // enrollment's own published status rather than by elapsed time:
+    //
+    // * `Lost` + `svid_revoked` — a refusal has been recorded and the episode
+    //   owns the task.
+    // * `remints_succeeded == 3` — the third mint has *returned*, so this is not
+    //   the window inside it.
+    // * `remint_attempts == 3` — and the fourth has not been counted yet, so the
+    //   task is before the mint and after the refusal.
+    //
+    // Those three together are reachable in exactly one place: the
+    // `BACKOFF_STEP` wait before the fourth mint. It is a level held for the
+    // whole step, so a poll cannot miss it, and pausing there is what exercises
+    // the re-read *after* the wait — `set_state`'s poke wakes that wait early,
+    // which is the counter-intuitive part of the defect.
+    let handles = pool.handles();
+    let in_the_rate_limit = wait_until(EPISODE_TIMEOUT, || {
+        let handles = handles.clone();
+        async move {
+            let map = handles.read().await;
+            let Some(handle) = map.get(NAME) else {
+                return false;
+            };
+            let status = handle.current_status().await;
+            status.state == RuntimeState::Lost
+                && status.svid_revoked
+                && status.remints_succeeded == FREE_MINTS as u64
+                && status.remint_attempts == FREE_MINTS as u32
+        }
     })
     .await;
-    log.record(format!("re-mints before the pause: {}", recovery.calls()));
     assert!(
-        running,
-        "the recovery episode must be under way before the pause, or this test proves \
-         nothing; observed {} re-mints; {}",
-        recovery.calls(),
+        in_the_rate_limit,
+        "the episode must reach the rate-limited wait before its fourth mint, or the \
+         pause below lands somewhere this test did not choose; {}",
         log.context()
     );
 
-    // --- The pause -----------------------------------------------------------
+    // --- The pause ----------------------------------------------------------
     pool.set_state(NAME, ah_enroll_config::EnrollmentState::Paused)
         .await
         .context("pause the enrollment")?;
-
-    // Settle: a mint already in flight when the pause landed is allowed to
-    // finish. What must not happen is another one after it.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let after_pause = recovery.calls();
-    let refusals_after_pause = server.observations(NAME).await.refusals;
+    let at_pause = recovery.calls();
+    let refusals_at_pause = server.observations(NAME).await.refusals;
     log.record(format!(
-        "after the pause settled: re-mints={after_pause} refusals={refusals_after_pause}"
+        "paused during the rate limit after mint {at_pause}; refusals={refusals_at_pause}"
     ));
-
-    // Several scheduled steps' worth of quiet. An episode that ignored the pause
-    // would have minted at least twice more inside this window — and, because
-    // the pause pokes the same `Notify` the backoff sleeps on, sooner than the
-    // schedule would otherwise have allowed.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let calls_now = recovery.calls();
-    log.record(format!("two seconds later: re-mints={calls_now}"));
     assert_eq!(
-        calls_now,
-        after_pause,
-        "a paused enrollment must mint nothing: the episode kept asking the \
-         self-enroll mint for a new identity after the operator stopped it \
-         ({after_pause} → {calls_now}); {}",
+        at_pause,
+        FREE_MINTS,
+        "the baseline must be exact — a fourth mint that had already slipped through \
+         would make every count below ambiguous; {}",
+        log.context()
+    );
+
+    // The pause woke the backoff wait, so a regression asks the mint again
+    // almost immediately — far inside this window and far sooner than
+    // `BACKOFF_STEP` would otherwise have allowed. The gate is empty, so at most
+    // one such ask can happen: a regression is one crisp announcement rather
+    // than the load-dependent pile of them a starved runner used to produce.
+    const QUIET: Duration = Duration::from_secs(2);
+    if let Ok(extra) = tokio::time::timeout(QUIET, announced.recv()).await {
+        panic!(
+            "a paused enrollment must mint nothing: the episode asked the self-enroll \
+             mint again (attempt {extra:?}) after the operator stopped it; {}",
+            log.context()
+        );
+    }
+    log.record(format!("quiet held: re-mints={}", recovery.calls()));
+    assert_eq!(
+        recovery.calls(),
+        at_pause,
+        "and the counter must agree with the gate; {}",
         log.context()
     );
     assert_eq!(
         server.observations(NAME).await.refusals,
-        refusals_after_pause,
+        refusals_at_pause,
         "a paused enrollment must also stop dialling the access point; {}",
         log.context()
     );
@@ -1229,6 +1375,33 @@ async fn test_pausing_an_enrollment_stops_its_remint_episode() -> Result<()> {
         "the enrollment must REPORT itself paused — a recovery episode that \
          overwrote the state with `Lost` would leave `ah enroll status` telling \
          the user their pause did not take; {}",
+        log.context()
+    );
+
+    // --- The quiet was a decision, not a stall -------------------------------
+    //
+    // Without this, a task that had died, deadlocked or been starved off the
+    // runtime would pass the assertions above for the wrong reason. Resuming
+    // must bring the very same task back to the mint, and it does so through the
+    // same parked loop head the pause sent it to.
+    recovery.allow(64);
+    pool.set_state(NAME, ah_enroll_config::EnrollmentState::Active)
+        .await
+        .context("resume the enrollment")?;
+    let resumed = tokio::time::timeout(EPISODE_TIMEOUT, announced.recv())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "a resumed enrollment must go back to the mint, or the quiet above was a \
+                 stopped task rather than an honoured pause; {}",
+                log.context()
+            )
+        })?
+        .context("the mint gate's channel must stay open across the resume")?;
+    log.record(format!("resumed and reached mint {resumed}"));
+    assert!(
+        resumed > at_pause,
+        "the resumed mint must be a NEW one ({resumed} vs {at_pause}); {}",
         log.context()
     );
 
@@ -1467,7 +1640,7 @@ async fn test_enroll_status_reports_remint_activity() -> Result<()> {
         .await;
     server.revoke_svid_for(NAME).await;
 
-    let recovery = Arc::new(CountingRemint::new(
+    let recovery = Arc::new(CountingRemint::ungated(
         ca.clone(),
         connector.clone(),
         server.addr(),
@@ -1599,7 +1772,7 @@ async fn test_remint_episode_does_not_disturb_a_sibling_enrollment() -> Result<(
             .await;
     }
 
-    let recovery = Arc::new(CountingRemint::new(
+    let recovery = Arc::new(CountingRemint::ungated(
         ca.clone(),
         connector.clone(),
         server.addr(),
