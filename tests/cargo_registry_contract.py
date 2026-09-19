@@ -45,20 +45,42 @@ EXPECTED_GIT_HASHES = {
     "agent-client-protocol-0.4.7": "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=",
     "detours-rs-0.2.0": "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=",
     "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
-    "sqlx-core-0.8.0": "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=",
+    "sqlx-core-0.8.0": "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=",
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
     "vt100-0.16.2": "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
 }
+SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (
     "git+https://github.com/agent-harbor/sqlx?"
-    "branch=v0.8.0-numidle-fix-3645#166dbaa99d0609daa94982d5d775de5bad6f4aab"
+    f"branch=v0.8.0-numidle-fix-3645#{SQLX_CORE_REV}"
 )
-OLD_SQLX_CORE_SOURCE = SQLX_CORE_SOURCE.replace(
-    "166dbaa99d0609daa94982d5d775de5bad6f4aab",
+# The fork branch name never changes across repins, so the revision and the Nix
+# fixed-output hash are the ONLY things that distinguish an accepted pin from a
+# silent revert. Every superseded pin therefore stays an explicit negative case;
+# a newer repin adds to this list, it never replaces an entry.
+#
+# 228b8d33 -- the pre-166 revision, kept from the original OT8 control.
+# 166dbaa9 -- the revision this repin replaces. It still carries the
+#             `Pool::close()` late-return defect that
+#             crates/ah-admin-api/tests/pool_close_pg.rs reproduces against a
+#             real PostgreSQL, so restoring it is a correctness regression and
+#             must never satisfy this contract.
+OLD_SQLX_CORE_REVS = (
     "228b8d33549011d98ccbf1358617d68791efff17",
+    "166dbaa99d0609daa94982d5d775de5bad6f4aab",
 )
-OLD_SQLX_CORE_HASH = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM="
+OLD_SQLX_CORE_SOURCES = tuple(
+    SQLX_CORE_SOURCE.replace(SQLX_CORE_REV, revision)
+    for revision in OLD_SQLX_CORE_REVS
+)
+# The Nix fixed-output hash each superseded revision was pinned with, in the
+# same order. Each was the accepted value for its own revision, which is exactly
+# why a stale one must be rejected rather than tolerated.
+OLD_SQLX_CORE_HASHES = (
+    "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=",
+    "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=",
+)
 
 
 class ContractError(RuntimeError):
@@ -299,18 +321,62 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         "        run: true\n",
         "CI disconnection",
     )
-    old_sqlx_hash = replace_once(
-        sources.packages,
-        f'"sqlx-core-0.8.0" = "{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
-        f'"sqlx-core-0.8.0" = "{OLD_SQLX_CORE_HASH}";',
-        "old SQLx Nix hash",
+    # One mutant per superseded pin, so a repin can never quietly drop the
+    # negative case for the revision it just replaced. `replace_once` already
+    # refuses a fixture that is not unique; the guards below additionally refuse
+    # a no-op fixture, which is what a forgotten `SQLX_CORE_REV` bump would
+    # silently produce.
+    require(
+        SQLX_CORE_REV not in OLD_SQLX_CORE_REVS,
+        "the accepted SQLx revision is also listed as a superseded one",
     )
-    old_sqlx_lock = replace_once(
-        sources.cargo_lock,
-        f'source = "{SQLX_CORE_SOURCE}"',
-        f'source = "{OLD_SQLX_CORE_SOURCE}"',
-        "old SQLx Cargo.lock revision",
+    require(
+        EXPECTED_GIT_HASHES["sqlx-core-0.8.0"] not in OLD_SQLX_CORE_HASHES,
+        "the accepted SQLx Nix hash is also listed as a superseded one",
     )
+    require(
+        len(OLD_SQLX_CORE_REVS)
+        == len(OLD_SQLX_CORE_SOURCES)
+        == len(OLD_SQLX_CORE_HASHES),
+        "every superseded SQLx revision needs its own source and Nix hash",
+    )
+    sqlx_mutants: list[tuple[SourceFiles, str]] = []
+    for old_source, old_hash in zip(
+        OLD_SQLX_CORE_SOURCES, OLD_SQLX_CORE_HASHES, strict=True
+    ):
+        sqlx_mutants.append(
+            (
+                SourceFiles(
+                    **{
+                        **sources.__dict__,
+                        "packages": replace_once(
+                            sources.packages,
+                            f'"sqlx-core-0.8.0" = '
+                            f'"{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
+                            f'"sqlx-core-0.8.0" = "{old_hash}";',
+                            f"superseded SQLx Nix hash {old_hash}",
+                        ),
+                    }
+                ),
+                "the exact seven workspace git output hashes changed",
+            )
+        )
+        sqlx_mutants.append(
+            (
+                SourceFiles(
+                    **{
+                        **sources.__dict__,
+                        "cargo_lock": replace_once(
+                            sources.cargo_lock,
+                            f'source = "{SQLX_CORE_SOURCE}"',
+                            f'source = "{old_source}"',
+                            f"superseded SQLx Cargo.lock revision {old_source}",
+                        ),
+                    }
+                ),
+                "Cargo.lock SQLx core must use the exact accepted Git revision",
+            )
+        )
     mutants = (
         (
             SourceFiles(**{**sources.__dict__, "lock_policy": old_registry}),
@@ -336,14 +402,7 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
             SourceFiles(**{**sources.__dict__, "workflow": ci_disconnected}),
             "required lint CI must run the Cargo registry contract exactly once",
         ),
-        (
-            SourceFiles(**{**sources.__dict__, "packages": old_sqlx_hash}),
-            "the exact seven workspace git output hashes changed",
-        ),
-        (
-            SourceFiles(**{**sources.__dict__, "cargo_lock": old_sqlx_lock}),
-            "Cargo.lock SQLx core must use the exact accepted Git revision",
-        ),
+        *sqlx_mutants,
     )
     for index, (mutant, expected_error) in enumerate(mutants):
         try:
