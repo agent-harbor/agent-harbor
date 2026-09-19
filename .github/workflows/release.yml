@@ -1749,7 +1749,18 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
