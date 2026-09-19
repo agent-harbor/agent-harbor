@@ -6472,7 +6472,7 @@ build-cli-linux-arm64:
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application

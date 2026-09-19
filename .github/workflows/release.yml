@@ -1322,6 +1322,7 @@ jobs:
     # from a step's own `if:` against its own `env:` block.
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1358,6 +1359,16 @@ jobs:
           }
           Write-Host "Free disk space after cleanup:"
           Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
+
+          # Configure paging file on D: (70+ GB free) to prevent rustc-LLVM OOM on 7GB GitHub-hosted runners
+          try {
+            Write-Host "Configuring paging file on D:..."
+            Set-CimInstance -Query "Select * from Win32_ComputerSystem" -Property @{AutomaticManagedPagefile = $False} -ErrorAction SilentlyContinue
+            New-CimInstance -ClassName Win32_PageFileSetting -Property @{Name = "D:\pagefile.sys"; InitialSize = 8192; MaximumSize = 24576} -ErrorAction SilentlyContinue
+            Write-Host "Paging file configured on D: (8GB-24GB)."
+          } catch {
+            Write-Warning "Could not configure pagefile: $_"
+          }
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
