@@ -33,7 +33,9 @@ PLATFORM_IDENTITY_ORACLES = (
 
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
-EXPECTED_SETUP_CALLS = 50
+# Kept in step with tests/attic_workflow_contract.py's EXPECTED_CALLERS, which
+# owns the reviewed per-workflow breakdown of these calls.
+EXPECTED_SETUP_CALLS = 53
 EXPECTED_PLATFORM_REV = "aaea6ac4a30b2eb9743973334fb4b52c93f62a20"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
     "lastModified": 1789816970,
@@ -62,6 +64,16 @@ EXPECTED_ORIGINAL_IDENTITY = {
     "repo": "devops-modules",
     "type": "github",
 }
+# The benchmark workflow must route every toolchain call through a Just recipe
+# instead of invoking Cargo or Python itself. The token may not be PRECEDED by a
+# word character or a hyphen, so a hyphenated *recipe name* such as
+# `just sweep-cargo-target` -- which is the routing this contract demands -- is
+# not mistaken for a bare invocation, while `cargo`, `cargo build`,
+# `cargo-nextest`, `./cargo`, `/usr/bin/python3`, `python` and `python3` all
+# still match and are still rejected. The trailing `\b` is what keeps
+# `cargo-nextest` caught: a command may END in a hyphenated suffix, it may not
+# BEGIN with one.
+BARE_TOOLCHAIN_INVOCATION = re.compile(r"(?<![\w-])(?:cargo|python3?)\b")
 EXPECTED_SETUP_INPUTS = {
     "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
     "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
@@ -408,7 +420,7 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         "workflow input expression reached benchmark command text",
     )
     require(
-        re.search(r"\b(?:cargo|python3?)\b", benchmark) is None,
+        BARE_TOOLCHAIN_INVOCATION.search(benchmark) is None,
         "benchmark workflow must not invoke bare Cargo or Python",
     )
     require(
@@ -636,6 +648,43 @@ def source_mutation_tests() -> int:
     ):
         expect_rejected(
             {BENCHMARK_WORKFLOW: benchmark.replace(needle, replacement, 1)}, label
+        )
+        mutations += 1
+
+    # Pin the exact boundary semantics of BARE_TOOLCHAIN_INVOCATION. The
+    # reclaim step is free-form shell, so these mutants are caught by the
+    # bare-toolchain oracle itself rather than by a neighbouring structural
+    # assertion. The unmutated line -- `just sweep-cargo-target ...` -- is the
+    # positive control: validate_sources() above accepts it.
+    sweep_line = "          just sweep-cargo-target --max-age-hours=0 --orphans || true"
+    require(
+        benchmark.count(sweep_line) == 1,
+        "benchmark reclaim-step fixture missing",
+    )
+    for replacement, label in (
+        (
+            "          cargo sweep --max-age-hours=0 --orphans || true",
+            "bare Cargo in the reclaim step",
+        ),
+        (
+            "          cargo-nextest sweep --orphans || true",
+            "hyphen-SUFFIXED Cargo wrapper in the reclaim step",
+        ),
+        (
+            "          ./cargo sweep --orphans || true",
+            "path-qualified Cargo in the reclaim step",
+        ),
+        (
+            "          /usr/bin/python3 scripts/sweep.py || true",
+            "absolute-path Python in the reclaim step",
+        ),
+        (
+            "          python scripts/sweep.py || true",
+            "bare Python 2-style invocation in the reclaim step",
+        ),
+    ):
+        expect_rejected(
+            {BENCHMARK_WORKFLOW: benchmark.replace(sweep_line, replacement, 1)}, label
         )
         mutations += 1
 
