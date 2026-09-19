@@ -1,12 +1,16 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah desktop {screenshot,record,record-start,record-stop}` — Linux
-//! screenshot and recording using `grim`/`ffmpeg` (screenshot) and
-//! `wf-recorder` (video).
+//! `ah desktop {screenshot,record,record-start,record-stop}`.
+//!
+//! Linux screenshot and recording use `grim`/`ffmpeg` (screenshot) and
+//! `wf-recorder` (video). macOS uses `screencapture(1)`, Apple's own front-end
+//! to ScreenCaptureKit, run inside the managed image's isolated Aqua session —
+//! see [`super::macos_capture`] for why that combination and no other.
 //!
 //! Captured files are registered in an [`ArtifactManifest`] from
-//! `ah_domain_types::desktop_artifacts`.
+//! `ah_domain_types::desktop_artifacts` — the M1.c schema, unchanged, so a
+//! macOS capture and a Linux one describe themselves in the same vocabulary.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
@@ -103,8 +107,9 @@ fn resolve_output(user: &Option<String>, prefix: &str, ext: &str) -> std::path::
     }
 }
 
-/// Parse a region string "x1,y1,x2,y2" into `(x, y, width, height)` for grim.
-fn parse_region(s: &str) -> Result<(i64, i64, i64, i64)> {
+/// Parse a region string "x1,y1,x2,y2" into `(x, y, width, height)` for grim
+/// (and, on macOS, for `screencapture -R`).
+pub(crate) fn parse_region(s: &str) -> Result<(i64, i64, i64, i64)> {
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 4 {
         anyhow::bail!("Expected region as 'x1,y1,x2,y2', got '{s}'");
@@ -154,6 +159,36 @@ pub fn build_video_artifact(
         dimensions,
         duration_secs: Some(duration_secs),
         frame_count: Some(frame_count),
+        size_bytes: meta.len(),
+    })
+}
+
+/// Build a video `ArtifactEntry` for a capture whose frame count was not
+/// measured.
+///
+/// `frame_count` is optional in the M1.c schema, and macOS leaves it out on
+/// purpose. `screencapture(1)` reports no frame count and records at the
+/// display's own refresh rate rather than a rate we chose, so the
+/// `duration * 30` the Linux path uses would be a number this code invented —
+/// indistinguishable, to a consumer of the manifest, from one it measured. The
+/// duration and dimensions here *are* measured: they come out of the movie
+/// container the capture wrote (see [`super::macos_capture::quicktime_properties`]).
+pub fn build_video_artifact_measured(
+    path: &std::path::Path,
+    mime_type: &str,
+    dimensions: [u32; 2],
+    duration_secs: f64,
+) -> Result<ArtifactEntry> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| anyhow::anyhow!("cannot stat recording file: {e}"))?;
+    Ok(ArtifactEntry {
+        artifact_type: ArtifactType::Video,
+        path: path.display().to_string(),
+        mime_type: mime_type.to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        dimensions: Some(dimensions),
+        duration_secs: Some(duration_secs),
+        frame_count: None,
         size_bytes: meta.len(),
     })
 }
@@ -318,16 +353,71 @@ fn recorder_output_path_file() -> std::path::PathBuf {
 
 impl ScreenshotArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop screenshot is only implemented for Linux");
+            anyhow::bail!("desktop screenshot is implemented for Linux and macOS");
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            return self.run_macos().await;
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
         }
+    }
+
+    /// macOS — Computer-Use **M3.d**.
+    ///
+    /// Two legs, exactly as the tree read has since M3.c. Outside the session,
+    /// the capture is dispatched into `gui/<uid>` as a LaunchAgent and what
+    /// comes back is the *manifest the inner leg produced*, re-parsed here
+    /// through [`ArtifactManifest`]. That re-parse is not ceremony: it is what
+    /// makes the schema the contract across the dispatch boundary, so an inner
+    /// leg that emitted a macOS-shaped manifest would fail to deserialize
+    /// rather than pass through — the same discipline M3.b1 applies to
+    /// `SpeechEvent` and M3.c to `AccessibilityNode`.
+    #[cfg(target_os = "macos")]
+    async fn run_macos(&self) -> Result<()> {
+        let region = self.region.as_deref().map(parse_region).transpose()?;
+
+        let manifest = match super::macos_isolated::active()? {
+            Some(isolated) if !isolated.running_inside() => {
+                let output = super::macos_capture::dispatch_output_path(self.output.as_deref())?;
+                isolated.screenshot(&output, self.region.as_deref()).await?
+            }
+            isolated => {
+                // The in-session leg, or a current-user macOS caller. Either
+                // way the capture happens right here, in this process, whose
+                // code identity is what TCC will consult.
+                let output = match &isolated {
+                    Some(_) => super::macos_capture::dispatch_output_path(self.output.as_deref())?,
+                    None => resolve_output(&self.output, "screenshot", "png"),
+                };
+                let session_id = isolated
+                    .as_ref()
+                    .map(|s| format!("macos-isolated-{}", s.account))
+                    .unwrap_or_else(|| {
+                        format!("capture-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"))
+                    });
+                let path = output.clone();
+                let dimensions = tokio::task::spawn_blocking(move || {
+                    super::macos_capture::capture_still(&path, region)
+                })
+                .await??;
+                let entry = build_screenshot_artifact(&output, Some(dimensions))?;
+                single_artifact_manifest_for_session(session_id, entry)
+            }
+        };
+
+        manifest
+            .validate()
+            .map_err(|e| anyhow::anyhow!("the capture manifest is invalid: {e}"))?;
+        print_capture_manifest(&manifest, self.json, "Screenshot");
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -514,18 +604,97 @@ pub(crate) fn write_mock_png(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Render a capture manifest the way the rest of `ah desktop` renders results.
+///
+/// The human rendering reports the *measured* properties rather than what was
+/// asked for, because those are the two numbers a caller checking "did this
+/// work" actually needs.
+fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
+    if json {
+        match serde_json::to_string_pretty(manifest) {
+            Ok(text) => println!("{text}"),
+            Err(e) => eprintln!("could not render the capture manifest: {e}"),
+        }
+        return;
+    }
+    let Some(entry) = manifest.artifacts.first() else {
+        println!("{noun} produced no artifact.");
+        return;
+    };
+    println!("{noun} saved to {}", entry.path);
+    if let Some(d) = entry.dimensions {
+        println!("Dimensions: {}x{}", d[0], d[1]);
+    }
+    if let Some(duration) = entry.duration_secs {
+        println!("Duration: {duration:.2}s");
+    }
+    println!("Size: {} bytes", entry.size_bytes);
+}
+
 impl RecordArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
-            anyhow::bail!("desktop recording is only implemented for Linux");
+            anyhow::bail!("desktop recording is implemented for Linux and macOS");
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            return self.run_macos().await;
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
         }
+    }
+
+    /// macOS — Computer-Use **M3.d**. Mirrors [`ScreenshotArgs::run_macos`].
+    ///
+    /// The duration and dimensions in the manifest are read back out of the
+    /// movie that was written, never echoed from `--duration`. A capture that
+    /// was cut short reports how long it really is, and one that produced a
+    /// header with no movie in it fails instead of reporting success.
+    #[cfg(target_os = "macos")]
+    async fn run_macos(&self) -> Result<()> {
+        let manifest = match super::macos_isolated::active()? {
+            Some(isolated) if !isolated.running_inside() => {
+                let output = super::macos_capture::dispatch_output_path(self.output.as_deref())?;
+                isolated.record(&output, self.duration).await?
+            }
+            isolated => {
+                let output = match &isolated {
+                    Some(_) => super::macos_capture::dispatch_output_path(self.output.as_deref())?,
+                    None => resolve_output(&self.output, "recording", "mov"),
+                };
+                let session_id = isolated
+                    .as_ref()
+                    .map(|s| format!("macos-isolated-{}", s.account))
+                    .unwrap_or_else(|| {
+                        format!("capture-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S"))
+                    });
+                let path = output.clone();
+                let duration = self.duration;
+                let properties = tokio::task::spawn_blocking(move || {
+                    super::macos_capture::capture_video(&path, duration)
+                })
+                .await??;
+                let entry = build_video_artifact_measured(
+                    &output,
+                    super::macos_capture::video_mime_for(&output),
+                    properties.dimensions,
+                    properties.duration_secs,
+                )?;
+                single_artifact_manifest_for_session(session_id, entry)
+            }
+        };
+
+        manifest
+            .validate()
+            .map_err(|e| anyhow::anyhow!("the capture manifest is invalid: {e}"))?;
+        print_capture_manifest(&manifest, self.json, "Recording");
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -589,7 +758,17 @@ impl RecordStartArgs {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
-            anyhow::bail!("desktop recording is only implemented for Linux");
+            // Deliberately not implemented for macOS. Each isolated-session
+            // dispatch is a one-shot LaunchAgent that is booted out when it
+            // exits, so a recorder started by one `ah` invocation has no
+            // process for a later one to stop. M3.d implements the bounded
+            // form — `ah desktop record --duration` — which is what the
+            // milestone's three-second capture needs; an asynchronous pair
+            // would need a resident agent in the session first.
+            anyhow::bail!(
+                "`ah desktop record-start`/`record-stop` are implemented for Linux only; \
+                 on macOS use `ah desktop record --duration <seconds>`"
+            );
         }
 
         #[cfg(target_os = "linux")]
@@ -660,7 +839,17 @@ impl RecordStopArgs {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
-            anyhow::bail!("desktop recording is only implemented for Linux");
+            // Deliberately not implemented for macOS. Each isolated-session
+            // dispatch is a one-shot LaunchAgent that is booted out when it
+            // exits, so a recorder started by one `ah` invocation has no
+            // process for a later one to stop. M3.d implements the bounded
+            // form — `ah desktop record --duration` — which is what the
+            // milestone's three-second capture needs; an asynchronous pair
+            // would need a resident agent in the session first.
+            anyhow::bail!(
+                "`ah desktop record-start`/`record-stop` are implemented for Linux only; \
+                 on macOS use `ah desktop record --duration <seconds>`"
+            );
         }
 
         #[cfg(target_os = "linux")]

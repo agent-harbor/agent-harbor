@@ -86,6 +86,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ah_domain_types::desktop_artifacts::ArtifactManifest;
 use ah_domain_types::desktop_protocol::AccessibilityNode;
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -567,6 +568,40 @@ pub(crate) fn click_argv(x: f64, y: f64, button: &str) -> Vec<String> {
     ]
 }
 
+/// `ah desktop screenshot` (M3.d).
+///
+/// `--json` is always spelled out, whatever the outer leg was asked for: the
+/// dispatch boundary carries an [`ArtifactManifest`], and the outer leg decides
+/// separately how to render it. A human-formatted inner leg would make the
+/// outer one scrape prose for a path.
+pub(crate) fn screenshot_argv(output: &Path, region: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "desktop".to_string(),
+        "screenshot".to_string(),
+        "--json".to_string(),
+        "--output".to_string(),
+        output.to_string_lossy().into_owned(),
+    ];
+    if let Some(region) = region {
+        args.push("--region".to_string());
+        args.push(region.to_string());
+    }
+    args
+}
+
+/// `ah desktop record` (M3.d).
+pub(crate) fn record_argv(output: &Path, duration_secs: f64) -> Vec<String> {
+    vec![
+        "desktop".to_string(),
+        "record".to_string(),
+        "--json".to_string(),
+        "--duration".to_string(),
+        duration_secs.to_string(),
+        "--output".to_string(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // The routed verbs
 // ---------------------------------------------------------------------------
@@ -650,6 +685,52 @@ impl IsolatedSession {
         }
         self.dispatch(&click_argv(x, y, button)).map(|_| ())
     }
+
+    /// Capture a screenshot of the isolated session's display (M3.d).
+    ///
+    /// Unlike the input verbs, this one has *no* in-session shortcut: it is
+    /// only ever called from the dispatching leg, because the capture the
+    /// in-session leg performs is the ordinary `ah desktop screenshot` code
+    /// path in [`super::capture`] and routing back through here would dispatch
+    /// a job from inside a job.
+    pub async fn screenshot(
+        &self,
+        output: &Path,
+        region: Option<&str>,
+    ) -> Result<ArtifactManifest> {
+        let stdout = self.dispatch(&screenshot_argv(output, region))?;
+        parse_capture_manifest(&stdout, "screenshot")
+    }
+
+    /// Record the isolated session's display for `duration_secs` (M3.d).
+    pub async fn record(&self, output: &Path, duration_secs: f64) -> Result<ArtifactManifest> {
+        // Refuse here rather than after a 3-second round trip into the guest:
+        // the inner leg would reject it too, but as an exit code and a line in
+        // a log file inside a VM.
+        let _ = super::macos_capture::video_argv(output, duration_secs)?;
+        let stdout = self.dispatch(&record_argv(output, duration_secs))?;
+        parse_capture_manifest(&stdout, "recording")
+    }
+}
+
+/// Re-parse the manifest the in-session leg printed.
+///
+/// The dispatch boundary is where a schema drifts silently, so what crosses it
+/// is deserialized through the shared M1.c type rather than read as JSON: an
+/// inner leg that grew a macOS-only field shape fails here, loudly, instead of
+/// being handed to a caller who assumed the common one.
+fn parse_capture_manifest(stdout: &str, what: &str) -> Result<ArtifactManifest> {
+    let manifest: ArtifactManifest = serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "parse the {what} manifest the isolated session produced ({} bytes): {}",
+            stdout.len(),
+            first_line(stdout),
+        )
+    })?;
+    manifest.validate().map_err(|e| {
+        anyhow!("the {what} manifest the isolated session produced is invalid: {e}")
+    })?;
+    Ok(manifest)
 }
 
 /// Translate the provider-neutral action vocabulary into `AXUIElement` action
@@ -823,12 +904,78 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
             type_argv("hello world"),
             key_argv("cmd+c"),
             click_argv(12.0, 34.5, "left"),
+            screenshot_argv(Path::new("/var/tmp/agent-harbor/isolated/shot.png"), None),
+            screenshot_argv(
+                Path::new("/var/tmp/agent-harbor/isolated/shot.png"),
+                Some("0,0,320,240"),
+            ),
+            record_argv(Path::new("/var/tmp/agent-harbor/isolated/clip.mov"), 3.0),
         ] {
             let mut command = vec!["ah".to_string()];
             command.extend(argv.iter().cloned());
             crate::Cli::try_parse_from(&command)
                 .unwrap_or_else(|e| panic!("`ah {}` is not valid: {e}", argv.join(" ")));
         }
+    }
+
+    /// The dispatched capture must always ask the inner leg for JSON,
+    /// regardless of how the outer leg was invoked. If it ever stopped, the
+    /// outer leg would be parsing "Screenshot saved to ..." as a manifest.
+    #[test]
+    fn a_dispatched_capture_always_asks_for_json() {
+        for argv in [
+            screenshot_argv(Path::new("/var/tmp/shot.png"), None),
+            record_argv(Path::new("/var/tmp/clip.mov"), 3.0),
+        ] {
+            assert!(
+                argv.contains(&"--json".to_string()),
+                "{} must carry --json",
+                argv.join(" ")
+            );
+            // And the output path must survive verbatim: the outer leg tells
+            // the caller where the file is, and it learns that from here.
+            assert!(
+                argv.iter().any(|a| a.starts_with("/var/tmp/")),
+                "{} lost its --output",
+                argv.join(" ")
+            );
+        }
+    }
+
+    /// A manifest that does not satisfy the shared M1.c schema must not cross
+    /// the dispatch boundary. This is the check that keeps `ah desktop
+    /// screenshot` on macOS describing its artifacts in the same vocabulary
+    /// Linux does.
+    #[test]
+    fn a_manifest_that_is_not_the_shared_schema_does_not_cross_the_boundary() {
+        let good = r#"{
+          "sessionId": "macos-isolated-agent-harbor",
+          "hostId": "guest",
+          "artifactsDir": "/var/tmp/agent-harbor/isolated",
+          "artifacts": [{
+            "type": "screenshot",
+            "path": "/var/tmp/agent-harbor/isolated/shot.png",
+            "mimeType": "image/png",
+            "createdAt": "2026-09-19T00:00:00Z",
+            "dimensions": [1024, 768],
+            "sizeBytes": 65536
+          }]
+        }"#;
+        let manifest = parse_capture_manifest(good, "screenshot").unwrap();
+        assert_eq!(manifest.artifacts[0].dimensions, Some([1024, 768]));
+
+        // A screenshot with no dimensions is exactly what a capture that never
+        // decoded would report, and the schema says it is not a screenshot.
+        let dimensionless = good.replace("\"dimensions\": [1024, 768],", "");
+        let err = parse_capture_manifest(&dimensionless, "screenshot").unwrap_err().to_string();
+        assert!(err.contains("must have dimensions"), "{err}");
+
+        // Prose instead of JSON — what a dispatched leg that stopped honouring
+        // `--json` would print.
+        let err = parse_capture_manifest("Screenshot saved to /var/tmp/shot.png\n", "screenshot")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("parse the screenshot manifest"), "{err}");
     }
 
     #[test]

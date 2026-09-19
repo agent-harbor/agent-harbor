@@ -86,6 +86,12 @@
         "note": "Exercised end to end by M0.c Stage B: a binary signed with this image's identity, run as a LaunchAgent inside the executor account's Aqua session, captures a real 1024x768 PNG -- in a --no-graphics guest. M0.d's earlier reading of screencapture(1) was wrong: that CLI prints 'could not create image from display' for ANY failure to obtain a frame, a plain TCC refusal included, so the message never meant a display was missing. It was not. CGGetActiveDisplayList reports one 1024x768 display in a --no-graphics guest, and ScreenCaptureKit enumerates it as an SCDisplay; booting with tart --vnc-experimental or with a real window changes nothing. What capture needs is two things at once: attribution to an identity holding this grant, AND execution inside an Aqua session. Outside a session ScreenCaptureKit does not refuse, it never calls back -- which is the anti-vacuity control the Stage B test asserts. Verified by: just computer-use-macos-stage-b-session-viability."
       },
       {
+        "service": "kTCCServiceScreenCaptureBypass",
+        "exercised": true,
+        "doctorFeature": null,
+        "note": "Computer-Use M3.d. kTCCServiceScreenCapture alone is enough for the capture itself to SUCCEED, and that is what M0.c Stage B measured -- but Stage B only checked that a PNG was written, never what was in it. On macOS 26.5 a capture that does not go through SCContentSharingPicker also posts a consent sheet reading 'AgentHarbor is requesting to bypass the system private window picker and directly access your screen and audio'. It does not block or refuse anything: the frame is complete and full-screen either way. What it does is sit on the desktop from the first capture onwards, so every subsequent screenshot and every frame of every recording carries a modal panel over the content the artifact was supposed to show. Granting the bypass service to the same identity suppresses it. Measured by inserting this row into a built guest, rebooting, and re-capturing: the sheet is gone and the desktop is clean. The service name is not in any SDK header and no longer appears in an on-disk binary (TCC lives in the dyld shared cache on 26.5); it was confirmed the only way left, by granting it and observing the effect."
+      },
+      {
         "service": "kTCCServicePostEvent",
         "exercised": false,
         "doctorFeature": null,

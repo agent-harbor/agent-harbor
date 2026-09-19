@@ -22,6 +22,12 @@ pub mod login_surface_registry;
 pub mod macos_announcements;
 #[cfg(target_os = "macos")]
 pub mod macos_appium;
+// Deliberately not gated to macOS, for the same reason as
+// `macos_announcements`: the container and argv halves are pure, and running
+// their anti-vacuity controls (a zero-byte screenshot, a recording with no
+// `moov`) on every platform's CI is what keeps "the artifact is valid" from
+// decaying into "the artifact exists". Only the capture itself is gated.
+pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_isolated;
 pub mod macos_substrate;

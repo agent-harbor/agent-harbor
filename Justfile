@@ -6886,6 +6886,19 @@ computer-use-macos-isolated-session-control:
 computer-use-macos-isolated-session-rustdesk:
     tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh
 
+# E2E (M3.d): macOS isolated screenshot and recording — a screenshot and a
+# three-second recording captured inside the managed image's `agent-harbor` Aqua
+# session through `screencapture(1)`, described by the M1.c artifact manifest,
+# and re-decoded on the host to check the manifest was telling the truth. The
+# source half runs everywhere, including Linux CI, and also asserts the four
+# clauses of the RustDesk blocker so the day any of them lifts this test fails
+# rather than staying blocked by inertia. The live half runs against a
+# provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>), stages the AppKit fixture
+# into it and launches it with `--animate`, so point it only at a disposable
+# image — never at a workstation.
+computer-use-macos-isolated-screenshot-recording:
+    tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh
+
 # E2E (M3.b1): the macOS custom speech synthesis provider — an
 # AVSpeechSynthesisProviderAudioUnit app extension built with the Command Line
 # Tools alone, registered under com.apple.AudioUnit-Speech, published as a

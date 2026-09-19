@@ -197,9 +197,17 @@ GUEST
 # LaunchServices so the app gets a real activation rather than a headless
 # process with no window. The fixture needs no TCC grant, which is why it can
 # take this path while automation has to go through a launchd job instead.
+#
+# Any arguments are forwarded to the fixture through `open --args` — M3.d uses
+# this to ask for the animation. `--args` rather than an environment variable
+# because `open` forwards the former and not the latter.
 launch_fixture() {
+  local fixture_args=""
+  if (($# > 0)); then
+    fixture_args=" --args $*"
+  fi
   vm "sudo pkill -f '$fixture_app' >/dev/null 2>&1; true" >/dev/null 2>&1
-  vm "sudo launchctl asuser $account_uid sudo -u $account open -a '$fixture_app'" >/dev/null 2>&1
+  vm "sudo launchctl asuser $account_uid sudo -u $account open -a '$fixture_app'$fixture_args" >/dev/null 2>&1
   # An AppKit app answers accessibility queries with kAXErrorCannotComplete
   # until its UI is up, so wait for the process rather than racing it.
   local i

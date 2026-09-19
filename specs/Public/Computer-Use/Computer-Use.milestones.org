@@ -2851,30 +2851,180 @@
       the status label change observed by a separate read. =focus=/=type=/=key=
       remain covered only by the dispatched-argv unit test against the real =ah=
       parser.
-    - [ ] Route the remaining macOS verbs. =ah desktop windows=, =list-apps=,
-      =screenshot= and =record= still run in the caller's context, which on the
-      managed image means an SSH child with no Accessibility grant. =screenshot=
-      and =record= belong to M3.d.
+    - [ ] Route the remaining macOS verbs. =ah desktop windows= and =list-apps=
+      still run in the caller's context, which on the managed image means an SSH
+      child with no Accessibility grant. =screenshot= and =record= belonged to
+      M3.d and are done: both are on the isolated route now.
     - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1. *Now measured rather than assumed:* a macOS guest admits exactly one Aqua session, so isolation from an operator's session requires a separate machine.
 
 ** M3.d: macOS isolated screenshot/recording and RustDesk
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3.c
    :END:
 
 *** Deliverables
-    - [ ] Implement screenshot and recording for the managed-permission macOS image.
-    - [ ] Reuse upstream RustDesk as the intervention path through the provider-neutral contract.
+    - [X] Implement screenshot and recording for the managed-permission macOS image. *Implemented, routed through the isolated session, and measured on a freshly built guest.* =ah desktop screenshot= and =ah desktop record --duration= were =bail!("only implemented for Linux")= on every non-Linux platform before this milestone; they now capture through =screencapture(1)= — Apple's own front-end to ScreenCaptureKit — dispatched into the managed image's long-lived =agent-harbor= Aqua session as the same signed-bundle LaunchAgent M3.c established, and they describe what they captured with the M1.c artifact manifest, reused unchanged. Measured on a freshly built guest (macOS 26.5 / 25F71, arm64, =--no-graphics=): a *2048x1536 PNG* of the isolated session's desktop, and a *2048x1536 H.264 recording of 2.97 s* in a QuickTime container. M3.c's outstanding task "=screenshot= and =record= still run in the caller's context" is closed by this.
+    - [-] Reuse upstream RustDesk as the intervention path through the provider-neutral contract. *Blocked, on four clauses that are asserted rather than described.* M3.c named three; this milestone adds the fourth, which is the one that matters most to the milestone's own wording ("connect through the RustDesk web client"): there is no =ah desktop remote-view= command at all. =RustdeskProvider= is declared as a module in =mod.rs= and called from nowhere, so even a Darwin-buildable RustDesk driven by a real (non-stub) provider would have no public entry point a web client could be pointed at. See Implementation Details for the full list and what unblocking it costs.
 
 *** Verification
-    - test_name: e2e_macos_isolated_screenshot_recording_and_remote_click
-      description: Integration test. In the macOS isolated executor session, capture a screenshot, record three seconds of fixture animation, connect through the RustDesk web client, click a known button, and assert that the screenshot exists, the recording is valid, and the button state changes. Construct by using the real remote-view path and validating image and video artifacts after the click.
-      status: pending
+    - test_name: just computer-use-macos-isolated-screenshot-recording
+      description: Integration test (=tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh=; shares =tests/computer-use/support/macos_executor_lib.sh= with the three M3.c suites). Capture a screenshot and a three-second recording of an animating AppKit fixture inside the managed image's isolated Aqua session, pull both artifacts back to the host, and require the bytes to agree with the manifest that described them. The *source* half runs everywhere, including Linux CI, and pins eight things a future edit could silently undo: that both verbs still have a macOS arm rather than a =bail!=; that the capture re-reads and decodes the file it wrote instead of trusting =screencapture='s exit status; that a dispatched capture still refuses a relative =--output= (the inner leg is a LaunchAgent whose working directory is =/=); that the dispatched argv still spells out =--json=, because the dispatch boundary carries an =ArtifactManifest= and not prose; that the M1.c manifest is still the only artifact schema in =crates/=; that macOS still leaves =frameCount= *absent* rather than copying Linux's assumed 30 fps; that the fixture's animation is still opt-in and still outside the accessibility tree; and the four RustDesk clauses. The *live* half measures the chain on a provisioned guest and carries four controls, because "a file exists" is trivially true of a capture that measured nothing: the same capture with the isolated backend *not* selected must fail (it is attributed to =sshd=, whose blanket grants this image revokes, so it is the isolated route that is the discriminator); a click driven through the automation path must change *both* the tree and the screenshot bytes, so the capture is provably of the live session rather than a cached or synthetic frame; two frames extracted 0.5 s and 2.5 s into the recording must *differ*, because a three-second video of a frozen screen is a perfectly valid movie and a worthless recording; and a zero-byte file plus a real pre-=moov= prefix of the very recording that passed must both be *rejected* by the same probe. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Measured on a freshly built image (macOS 26.5 / 25F71, arm64, =--no-graphics=): *24 passed, 0 failed, 1 skipped* — the one skip being the blocked roundtrip itself, whose stated reason is each of the four clauses measured above it. The screenshot was *2048x1536, 3 531 377 bytes*; the recording was *H.264 Main, 2048x1536, 2.986667 s, 75 frames at 25 fps, 2 500 455 bytes* in a QuickTime container, and =ffprobe='s duration and dimensions matched the manifest's to six decimal places because both are the same =mvhd= and =tkhd=.
+      status: passing
+      file: Justfile
 
 *** Implementation Details
 
+    *=screencapture(1)=, and why the thing M0.d blamed was never the problem.*
+    The capture is Apple's own CLI, spawned in-process by the dispatched
+    LaunchAgent. That choice reverses M0.d's reading of it, and the reversal is
+    the point: M0.d saw =could not create image from display= and concluded the
+    =--no-graphics= guest had no display. It has one. That CLI prints the same
+    string for *any* failure to obtain a frame, a plain TCC refusal included, so
+    the message never meant what it was read to mean — M0.c Stage B established
+    this with ScreenCaptureKit's own error codes. Using the CLI rather than a
+    hand-rolled ScreenCaptureKit binding also keeps the capture on a path Apple
+    maintains across OS releases, and it needs no grant of its own: TCC
+    attributes a decision to the *responsible* process, a launchd job is its
+    own, and a child inherits that responsibility. That is measured here rather
+    than assumed — the same command run as an ordinary SSH child on the same
+    guest *fails*, which is the suite's discriminator control.
+
+    *A zero exit status is never evidence of a capture.* =screencapture= exits 0
+    having written nothing when it cannot obtain a frame, and exits 0 having
+    written a header with no movie in it when a recording is cut short. So every
+    capture path re-reads the file it just wrote and parses it: a screenshot
+    must carry a PNG signature and an =IHDR= with non-zero dimensions, and a
+    recording must be a container whose =mvhd= yields a positive duration and
+    whose first *visual* =tkhd= yields non-zero dimensions. The parsers are
+    hand-rolled in =macos_capture.rs= precisely because the job is to *refuse*
+    malformed input; a decoder that repairs what it can is the wrong instrument
+    for "did a real frame reach this file". Their anti-vacuity controls are unit
+    tests and run on every platform, Linux CI included: a zero-byte PNG, a PNG
+    truncated after its signature, a PNG truncated inside =IHDR=, a well-formed
+    header claiming a 0x768 image, a JPEG renamed to =.png=; a zero-byte movie,
+    a movie with no =ftyp= or =moov=, a real pre-=moov= prefix of a good movie,
+    a finalised container that plays for no time, and a movie whose only track
+    has no dimensions.
+
+    *What the manifest says is what was measured, not what was asked for.* The
+    duration and dimensions in the =ArtifactEntry= are read back out of the
+    movie the capture wrote. =--duration 3= that produced 0.4 s of video reports
+    0.4. And =frameCount= is left *absent* rather than computed, which is a
+    deliberate divergence from the Linux path's =duration * 30=: =screencapture=
+    reports no frame count and records at the display's own rate, so any number
+    here would be one this code invented and a consumer of the manifest could
+    not tell it from a measured one. The divergence is not academic, and the
+    rate is not even stable across guests: =ffprobe= reported *75 frames over
+    2.986667 s* (25 fps) on the measured guest and *150 frames over 2.971667 s*
+    (about 50 fps) on an earlier one, where the Linux assumption would have
+    claimed 90 and 89. A fabricated frame count would have been 20% high on one
+    guest and 40% low on the next, and nothing in the manifest would have said
+    so.
+
+    *A new TCC row, found by measurement rather than from a header.* This is the
+    milestone's most surprising finding, and it was invisible to every earlier
+    measurement because nobody had looked at what was *in* a capture. On macOS
+    26.5, =kTCCServiceScreenCapture= alone is enough for the capture to succeed —
+    Stage B was right about that — but a capture that does not go through
+    =SCContentSharingPicker= also posts a consent sheet: "AgentHarbor is
+    requesting to bypass the system private window picker and directly access
+    your screen and audio". It refuses nothing; the frame is complete and
+    full-screen either way. What it does is *sit on the desktop from the first
+    capture onwards*, so every later screenshot and every frame of every
+    recording carries a modal panel over the content the artifact was supposed
+    to show. The image now pre-grants =kTCCServiceScreenCaptureBypass= to the
+    same bundle identity and the sheet is gone. The service name appears in no
+    SDK header and no longer in any on-disk binary (TCC lives in the dyld shared
+    cache on 26.5), so it was confirmed the only way left: granted into a built
+    guest, rebooted, re-captured, and the desktop came back clean.
+
+    *The RustDesk blocker, in full.* Four clauses, each asserted at the source so
+    the suite *fails* the day one stops holding rather than staying blocked by
+    inertia:
+    1. =pkgs.rustdesk= in the pinned nixpkgs (rustdesk 1.4.6) declares
+       =meta.badPlatforms= for both Darwin arches, so
+       =nix/package-sets/computer-use.nix= confines it to =lib.optionals
+       isLinux= and the Darwin runtime set has neither it nor =rustdesk-server=.
+    2. The confinement records =badPlatforms= as its reason, in the file.
+    3. =rustdesk_provider.rs= is a state-tracking stub on *every* platform: it
+       transitions to =Connected= and reports a placeholder PID without
+       launching a host process.
+    4. *New here:* there is no =ah desktop remote-view= subcommand. The
+       provider-neutral remote-view contract has a type in =ah_domain_types= and
+       two provider implementations, and no public CLI or MCP surface reaches
+       either — =rustdesk_provider= is referenced only by =mod.rs='s module
+       declaration.
+    Unblocking, in order: a Darwin-buildable =rustdesk= (upstream's macOS build
+    is a signed =.dmg= with a system extension, which is why nixpkgs marks it
+    bad rather than merely untested); adding it to the Darwin half of the
+    package set; installing it into the managed image as an =/Applications=
+    bundle with =kTCCServiceScreenCapture=, =kTCCServiceScreenCaptureBypass= and
+    =kTCCServiceAccessibility= granted to *its* identity too; replacing the
+    provider stub with real process management; and wiring a =remote-view=
+    subcommand. Only the last is cheap.
+
+    *What the click in the test does prove.* The milestone's sentence asks for a
+    click through the RustDesk web client, and that is blocked. The suite still
+    clicks — through the provider-neutral automation path M3.c established — and
+    what that proves is narrower but real and worth having: the two screenshots
+    taken either side of the click *differ*, and the tree moves from
+    =Status: Ready= to =Status: Logged in=. A capture that returned identical
+    bytes across a state change would be indistinguishable from a stub, and no
+    amount of ffprobing a single artifact would catch it.
+
+    *The fixture animates only when asked.* =--animate= adds an =NSView= that
+    sweeps a block across a strip and redraws a frame counter at 20 Hz, so a
+    recording of it cannot contain two identical frames a second apart. It is
+    off by default and the view answers =isAccessibilityElement= =NO=, because
+    four other suites compare this fixture against its golden contract;
+    =computer-use-fixtures-smoke= is unchanged at 28 passed.
+
+    *=record-start= / =record-stop= are deliberately still Linux-only.* Each
+    isolated dispatch is a one-shot LaunchAgent that launchd boots out when it
+    exits, so a recorder started by one =ah= invocation has no process for a
+    later one to stop. The bounded form is what the milestone needs and what is
+    implemented; the asynchronous pair needs a resident agent in the session
+    first, and the refusal now says so instead of "only implemented for Linux".
+
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/macos_capture.rs= — the capture itself: argv, the PNG and QuickTime parsers, and the output-path rule
+    - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — =ah desktop screenshot= / =record=, with the macOS arms and =build_video_artifact_measured=
+    - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= — =screenshot_argv= / =record_argv= and the manifest re-parse at the dispatch boundary
+    - =crates/ah-domain-types/src/desktop_artifacts.rs= — the M1.c manifest, reused unchanged (zero diff)
+    - =nix/vm-recipes/macos-executor/image.json= — the =kTCCServiceScreenCaptureBypass= grant and the measurement behind it
+    - =fixtures/computer-use/appkit/fixture.m= — the opt-in =--animate= strip
+    - =tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh= — the M3.d end-to-end test
+    - =tests/computer-use/support/macos_executor_lib.sh= — shared guest plumbing; =launch_fixture= now forwards arguments through =open --args=
+
+*** Outstanding Tasks
+    - [ ] Decide who may read a capture. =screencapture -v= creates its movie
+      mode =0600= owned by the executor account, so nothing outside that account
+      can read a recording — the suite's own artifact pull needs =sudo=, and a
+      pull without it yields a silent zero-byte file that looks exactly like a
+      failed capture. Screenshots are =0644= and do not have the problem, which
+      makes the inconsistency worse rather than better. M6.b (remote artifact
+      return) has to settle this; the options are a mode on the artifact, a
+      group, or a staging directory the session writes through.
+    - [ ] Report =screenshot= as =supported= rather than =available= on an image
+      that holds the grant. =ah desktop doctor= still reports it as
+      "available-but-unverified" on every macOS host, which was the honest answer
+      before this milestone and is now understated on the managed image. Probing
+      it properly means attempting a capture, which must never happen on an
+      operator's workstation, so the fix is a probe gated on the isolated backend
+      rather than a change to the generic macOS report. This is M7.a1 territory.
+    - [ ] Implement =record-start= / =record-stop= for macOS. Needs a resident
+      agent in the isolated session rather than the one-shot dispatch; see
+      Implementation Details.
+    - [ ] Measure capture in *current-user* macOS mode. Everything above is
+      isolated mode on the managed executor image. The current-user path would
+      run the same =macos_capture= code in the caller's own session, where the
+      grant belongs to the terminal rather than to the Agent Harbor bundle — a
+      different TCC story that this milestone did not measure.
+    - [-] Reuse upstream RustDesk as the intervention path. Blocked on four
+      clauses; see Implementation Details for each and for the unblocking order.
+      The clauses are asserted by this milestone's suite, so the block is
+      re-checked on every run rather than on every re-reading of a comment.
 
 ** M4.a: Windows current-user read/write
    :PROPERTIES:
