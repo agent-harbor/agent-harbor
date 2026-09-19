@@ -43,9 +43,38 @@ static INSTALL_DRIVERS: Once = Once::new();
 
 const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 240;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
-const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 3] = [
+/// Durability policy for every physical SQLite connection this crate opens.
+///
+/// `synchronous = FULL`, not `NORMAL`. A session supervision obligation that
+/// this process has acknowledged must still be there after the *machine* dies,
+/// not merely after this process exits. Under WAL, `NORMAL` does not fsync the
+/// WAL on each commit, so an OS crash or power loss can lose transactions that
+/// were already reported as committed — the documentation states this outright
+/// ("a transaction committed in WAL mode with synchronous=NORMAL might roll
+/// back following a power loss or system crash"). `FULL` syncs the WAL on every
+/// commit, which is the guarantee the supervision ledger is built on. The cost
+/// is one fsync per write transaction, paid by every SQLite user of this crate;
+/// that is accepted deliberately, because a supervision obligation that can
+/// vanish is worse than a slower one. Batch writes into fewer transactions
+/// rather than relaxing this.
+///
+/// `fullfsync = ON` escalates those syncs to macOS `F_FULLFSYNC`, which asks the
+/// drive to flush its own write cache rather than only the OS page cache. It is
+/// effective on macOS/HFS+/APFS only; on Windows and Linux the pragma is
+/// accepted and reads back as enabled but has no effect. It is set
+/// unconditionally so the policy is one value everywhere and is readable as
+/// such, instead of being platform-conditional configuration.
+///
+/// `journal_mode` is deliberately absent: file databases inherit the persistent
+/// WAL mode established once under the migration lock, and in-memory databases
+/// must keep their native MEMORY journal.
+///
+/// <https://www.sqlite.org/pragma.html#pragma_synchronous>
+/// <https://www.sqlite.org/pragma.html#pragma_fullfsync>
+const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
     ("busy_timeout", "PRAGMA busy_timeout = 60000"),
-    ("synchronous", "PRAGMA synchronous = NORMAL"),
+    ("synchronous", "PRAGMA synchronous = FULL"),
+    ("fullfsync", "PRAGMA fullfsync = ON"),
     ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
 ];
 
@@ -1990,10 +2019,21 @@ impl Database {
                 //   migrations. One hundred default-sized pages is roughly
                 //   400 KiB: frequent enough to avoid a large migration WAL,
                 //   without paying a checkpoint cost for every statement.
+                //
+                // - `synchronous = FULL` and `fullfsync = ON` are the same
+                //   durability policy the runtime pool applies; see
+                //   `SQLITE_RUNTIME_CONNECTION_PRAGMAS`. Migrations are the one
+                //   place that rewrites schema, so a torn upgrade is the worst
+                //   thing a crash here can leave behind; the policy must not
+                //   start only once migrations are done. `busy_timeout` stays
+                //   the native builder call so SQLite installs the busy handler
+                //   before SQLx executes any of these PRAGMAs.
                 let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
                     .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
                     .create_if_missing(true)
                     .busy_timeout(SQLITE_BUSY_TIMEOUT)
+                    .pragma("synchronous", "FULL")
+                    .pragma("fullfsync", "ON")
                     .pragma("wal_autocheckpoint", "100");
 
                 // Keep a 240s floor above sqlx's default 30s budget when
@@ -2095,8 +2135,12 @@ impl Database {
 
             // SQLite per-connection PRAGMA hook.
             //
-            // `busy_timeout`, `synchronous`, and `wal_autocheckpoint` are
-            // per-connection settings. WAL itself is deliberately absent here:
+            // `busy_timeout`, `synchronous`, `fullfsync` and `wal_autocheckpoint`
+            // are per-connection settings, so the durability policy has to be
+            // reapplied on every physical connection the pool establishes — the
+            // migration keeper's copy does not carry over, and a connection
+            // opened later to satisfy `min_connections`/growth would otherwise
+            // run on SQLite's defaults. WAL itself is deliberately absent here:
             // file databases inherit the persistent mode established under the
             // migration lock, while in-memory databases retain MEMORY mode.
             //
@@ -2690,6 +2734,7 @@ mod tests {
     struct RuntimeSqlitePragmas {
         journal_mode: String,
         synchronous: i64,
+        fullfsync: i64,
         busy_timeout: i64,
         wal_autocheckpoint: i64,
     }
@@ -2706,6 +2751,10 @@ mod tests {
                 .fetch_one(&mut *connection)
                 .await
                 .expect("read runtime synchronous setting"),
+            fullfsync: sqlx::query_scalar("PRAGMA fullfsync")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("read runtime fullfsync setting"),
             busy_timeout: sqlx::query_scalar("PRAGMA busy_timeout")
                 .fetch_one(&mut *connection)
                 .await
@@ -2723,7 +2772,11 @@ mod tests {
             expected_journal_mode,
             "runtime connection must inherit the expected journal mode"
         );
-        assert_eq!(actual.synchronous, 1, "synchronous must be NORMAL");
+        assert_eq!(actual.synchronous, 2, "synchronous must be FULL");
+        assert_eq!(
+            actual.fullfsync, 1,
+            "fullfsync must be requested (policy, not a hardware guarantee off macOS)"
+        );
         assert_eq!(
             actual.busy_timeout, 60_000,
             "busy timeout must be 60 seconds"
@@ -2907,7 +2960,8 @@ mod tests {
             SQLITE_RUNTIME_CONNECTION_PRAGMAS,
             [
                 ("busy_timeout", "PRAGMA busy_timeout = 60000"),
-                ("synchronous", "PRAGMA synchronous = NORMAL"),
+                ("synchronous", "PRAGMA synchronous = FULL"),
+                ("fullfsync", "PRAGMA fullfsync = ON"),
                 ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
             ],
             "runtime SQLite configuration must stay ordered and must not reassert persistent WAL mode"
