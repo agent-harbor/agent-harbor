@@ -1132,8 +1132,29 @@ jobs:
           # process ("no identity found"), even though `security find-identity`
           # sees it. rcodesign reads the PEM directly and is unaffected. (Verified
           # on the runner that rcodesign 0.29 signs the ExtensionKit .appex.)
+          sign_with_retry() {
+            local max_attempts=4
+            local delay=10
+            local attempt=1
+            while true; do
+              echo "Attempt $attempt of $max_attempts: signing..."
+              if "$@"; then
+                echo "Signing succeeded on attempt $attempt."
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Signing failed after $max_attempts attempts."
+                return 1
+              fi
+              echo "Signing failed (likely transient network or Apple timestamp server error). Retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
           echo "🔐 Signing app bundle (inside-out, rcodesign)..."
-          nix develop --accept-flake-config -c rcodesign sign \
+          sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
@@ -1190,7 +1211,28 @@ jobs:
               "$DMG_FILENAME"
 
           echo "🔐 Signing DMG..."
-          nix develop --accept-flake-config -c rcodesign sign \
+          sign_with_retry() {
+            local max_attempts=4
+            local delay=10
+            local attempt=1
+            while true; do
+              echo "Attempt $attempt of $max_attempts: signing..."
+              if "$@"; then
+                echo "Signing succeeded on attempt $attempt."
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Signing failed after $max_attempts attempts."
+                return 1
+              fi
+              echo "Signing failed (likely transient network or Apple timestamp server error). Retrying in ${delay}s..."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          sign_with_retry nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
               "$DMG_FILENAME"
