@@ -9479,9 +9479,31 @@ tags = ["latest"]
         const EXPECTED_OVERLAY2_MAX_DEPTH: u64 = 128;
         const EXPECTED_LAYER2_5_FILESYSTEM_LAYERS: u64 = 17;
         const EXPECTED_LAYER3_FILESYSTEM_LAYERS: u64 = 6;
-        // The checkout marker carrier adds a private host-file mkdir/COPY/chmod
-        // sequence while retaining 25 layers of future image-depth headroom.
+        // Depth of the Layer-4 stages once only their MANDATORY host-file
+        // carriers are rendered. This part of the measurement is identical on
+        // every host, so it is the half that can act as a drift sentinel.
+        const EXPECTED_LAYER4_MANDATORY_FILESYSTEM_LAYERS: u64 = 26;
+        // `.ah/devcontainer-recipe.toml` declares exactly one `optional = true`
+        // carrier -- the locally built `ah` binary at
+        // `${CARGO_TARGET_DIR:-target}/debug/ah`. Pin the count so a new
+        // optional carrier cannot enter the image without its worst-case COPY
+        // budget being reviewed.
+        const EXPECTED_LAYER4_OPTIONAL_HOST_FILES: u64 = 1;
+        // `append_stage_host_files` in crates/ah-vm-recipe/src/docker.rs emits
+        // exactly `RUN mkdir -p`, `COPY` and `RUN chmod` for every carrier that
+        // materializes, and all three are counted as filesystem layers.
+        const LAYERS_PER_MATERIALIZED_HOST_FILE: u64 = 3;
+        // The budget must bound the WORST case, i.e. the checkout marker
+        // carrier's private mkdir/COPY/chmod sequence plus every optional
+        // carrier present, while retaining 25 layers of future image-depth
+        // headroom.
         const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 29;
+        const _: () = assert!(
+            EXPECTED_LAYER4_FILESYSTEM_LAYERS
+                == EXPECTED_LAYER4_MANDATORY_FILESYSTEM_LAYERS
+                    + LAYERS_PER_MATERIALIZED_HOST_FILE * EXPECTED_LAYER4_OPTIONAL_HOST_FILES,
+            "the reviewed worst-case Layer-4 depth must equal the mandatory depth plus its optional carriers"
+        );
         const EXPECTED_LAYER4_HOST_FILES: usize = 6;
         const MINIMUM_FUTURE_HEADROOM: u64 = 24;
 
@@ -9493,6 +9515,8 @@ tags = ["latest"]
             layer2_5: u64,
             layer3: u64,
             layer4: u64,
+            layer4_mandatory: u64,
+            layer4_optional_host_files: u64,
             layer4_host_files: usize,
             known_chain_depth: u64,
             future_headroom: u64,
@@ -9658,9 +9682,33 @@ in
             )?;
             let host_file_count = layer4_recipe.stages[0].host_files.len();
 
+            // `.ah/devcontainer-recipe.toml` declares the locally built `ah`
+            // binary as an `optional = true` carrier, and
+            // `materialize_stage_host_files` silently skips an optional carrier
+            // whose source is absent. Rendering the recipe exactly as declared
+            // would therefore measure a depth that depends on whether this
+            // workspace happens to have built `ah`: the `just test-rust*`
+            // recipes build it through their `build-rust-test-binaries`
+            // prerequisite, while the CI `test-rust-unit-shard` recipe
+            // deliberately does not, "because library-unit tests must not
+            // depend on it". A `--lib` unit test must not silently depend on it
+            // either, so render only the mandatory carriers -- identical on
+            // every host -- and account for the optional carriers explicitly
+            // against the reviewed worst case.
+            let optional_host_files = layer4_recipe
+                .stages
+                .iter()
+                .flat_map(|stage| stage.host_files.iter())
+                .filter(|host_file| host_file.optional)
+                .count() as u64;
+            let mut mandatory_recipe = layer4_recipe.clone();
+            for stage in &mut mandatory_recipe.stages {
+                stage.host_files.retain(|host_file| !host_file.optional);
+            }
+
             let context = tempfile::tempdir().context("create Layer-4 render context")?;
             let outcome = ah_vm_recipe::build_devcontainer_image(
-                &layer4_recipe,
+                &mandatory_recipe,
                 &root,
                 "ah-layer4-budget-test:latest",
                 &ah_vm_recipe::DockerBuildOptions {
@@ -9670,10 +9718,12 @@ in
                 },
             )
             .context("render production-derived Layer-4 Dockerfile")?;
-            let filesystem_layers =
+            let mandatory_filesystem_layers =
                 generated_dockerfile_final_stage_filesystem_layers(&outcome.dockerfile)?;
+            let filesystem_layers = mandatory_filesystem_layers
+                + LAYERS_PER_MATERIALIZED_HOST_FILE * optional_host_files;
             evidence.push_str(&format!(
-                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\nfilesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}",
+                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\noptional-host-file-count={optional_host_files}\nmandatory-filesystem-layer-count={mandatory_filesystem_layers}\nworst-case-filesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}",
                 root.display(),
                 outcome.dockerfile
             ));
@@ -9697,6 +9747,8 @@ in
                 layer2_5,
                 layer3,
                 layer4: filesystem_layers,
+                layer4_mandatory: mandatory_filesystem_layers,
+                layer4_optional_host_files: optional_host_files,
                 layer4_host_files: host_file_count,
                 known_chain_depth,
                 future_headroom,
@@ -9759,6 +9811,18 @@ in
             measured.layer4_host_files,
             EXPECTED_LAYER4_HOST_FILES,
             "the production Layer-4 host-file plan changed and its COPY budget must be reviewed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer4_optional_host_files,
+            EXPECTED_LAYER4_OPTIONAL_HOST_FILES,
+            "the production Layer-4 optional-carrier plan changed and its worst-case COPY budget must be reviewed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer4_mandatory,
+            EXPECTED_LAYER4_MANDATORY_FILESYSTEM_LAYERS,
+            "the mandatory production-derived Layer-4 Dockerfile changed from its reviewed drift sentinel; {}",
             m66_log_context(&log_path)
         );
         assert_eq!(
