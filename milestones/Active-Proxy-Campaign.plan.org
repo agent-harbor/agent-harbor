@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Proceed with normal signed publication of the accepted Attic contract correction and required CI/protected dev landing through PR554. Independent complete contract/mutation review, final frozen applicable hooks and personal acceptance are complete. Published publisher-lock repair e258201 passes all 124 macOS Extras tests, including the Unix security regressions; the separate broader library step has 20 failures and remains blocking. Preserve original PR546/signed da363 history and platform50a2. Other required CI failures and the inherited Unix-only enroll-share coverage gap remain separate. No new milestone; persisted grants, atomic installation and runtime integration remain open.
-  :last_updated: 2026-09-18
+  :next_steps: Read D:/Active-Proxy-Dev-Landing-Handoff-2026-09-18.md. The SQLx pool-close repair has now been through four independent reviews. rev3 executed four surgical mutants and one SURVIVED — deleting the closed-parent donation refusal changed nothing observable — so that load-bearing branch was unpinned. A test-only injectable barrier behind the NON-DEFAULT sqlx-core feature =_test-pool-donation-barrier=, plus the new regression =parent_close_refuses_a_donation_that_races_its_mark_closed=, closed the gap. rev4 then qualified the whole thing through the REAL Just/Repro gate with real ephemeral PostgreSQL 16.14 (25 run, 25 passed, 0 skipped; the PG listener actually ran; all four mutants killed; 12/12 real-gate stability; root =ah-admin-api= 64/64 zero skipped under a restored temporary local-core override; zero new strict-Clippy diagnostics with the seam OFF and ON against rev4's own base-166 export; and the seam provably absent when the feature is off) and returned two required findings: the fork's own =sqlite-pool-close= workspace test target no longer compiled, and this ledger was stale. Both are now repaired by an author epoch (fix4): the barrier material is =cfg=-gated on a non-default forwarding feature declared by each registering package, so =cargo test --features sqlite,runtime-tokio= builds again at the fork's pinned 1.78 and runs 23 of 24 SQLite cases while our own gate still runs all 25 (=ex18e-sqlx-fix4-f1-build-final-20260918.log=, =ex18e-sqlx-fix4-green-retry-20260918.log=); the two =debug_assert!= calls were removed from =Drop for PoolInner=; and lint is unchanged (=ex18e-sqlx-fix4-native-strict-20260918.log=). fix4 is AUTHORED work and still needs independent review before acceptance or fork publication; do not relabel author passes as review qualification. Production manifests/locks remain byte-exact. Product dev has advanced to1c1d877135b480c821834fa37d2bb18f056286ba; PR554's head is still828a7e5 and is therefore behind dev under the strict up-to-date policy. PR554's current required-check status was NOT re-verified in this epoch. Preserve original PR546/signed da363 history and platform50a2. No new milestone or general repair queue. Persisted grants, atomic installation and runtime integration remain open.
+  :last_updated: 2026-09-19
   :current_milestone: EX18e
-  :executive_summary: EX18e is implemented, not yet landed in product dev. The signed linear branch and reviewed publisher-lock repair e258201 are published in rebaseable PR554 under unchanged protections; macOS Extras passed 124/124 with zero skips, while the broader library step failed 20 tests. Original PR546 is closed with obsolete auto-merge disabled; its signed da363 history remains preserved. The bounded Attic lint-blocker correction is independently accepted after the complete real contract, meaningful runtime mutations and final applicable hooks pass, preserving upstream three-attempt uploads, 5/10-second backoff and strict authenticated narinfo handling. Signed publication, remaining CI repairs and protected landing remain pending.
+  :executive_summary: EX18e is implemented, not yet landed in product dev. Reviewed publisher-lock and Attic repairs are published through828a7e5 in rebaseable PR554 under unchanged protections; latest macOS Extras passed124/124, while the broader library step failed19 tests. Original PR546 is closed with its signed history preserved. The bounded SQLx166 repair has author18/64 passes and a proven-red real-PG late-return regression, and the independent runtime review has now COMPLETED: fresh18/18 zero skipped in18.486s, three complementary mutants killed semantically with restored positive controls, restored18/18 zero skipped in11.409s, root =ah-admin-api=64/64 zero skipped in20.817s under a temporary local-core override whose four production dependency files were then restored byte-exact and hash-proven, strict lint attribution established BY EXECUTION (base166 and the repaired source both exit101 with the identical16 diagnostics at identical locations, so the repair adds none), and all applicable hooks passing. That review returned one required finding: because a donation never reduced the parent's owned-permit count, a repaired parent pool's close() blocked until every borrowing child HANDLE was dropped, even when the child was closed, fully drained and holding no connection. A bounded author correction makes the accounting symmetric and adds six regressions that fail on the pre-correction source and pass after it. A third review (rev3) then found a SURVIVING mutant: the closed-parent donation refusal was load-bearing but pinned by no test. A test-only injectable barrier behind the NON-DEFAULT sqlx-core feature =_test-pool-donation-barrier= plus a SEVENTH regression closed that gap, bringing the consumer suite to twenty-five cases. A fourth review (rev4) qualified that follow-up through the REAL Just/Repro gate with real ephemeral PostgreSQL 16.14 — 25 run, 25 passed, 0 skipped; the PostgreSQL listener test actually ran and passed; all four mutants killed; 12/12 consecutive real-gate stability; root =ah-admin-api= 64/64 zero skipped with a temporary local-core override afterwards restored byte-exact; zero new strict-Clippy diagnostics with the seam OFF and ON against rev4's own pristine base-166 export; and the seam provably absent from the compiled artifact when the feature is off — but rejected it on two required findings: the fork's own =sqlite-pool-close= workspace test target no longer compiled (three =E0433= at the fork's pinned rustc 1.78), and this ledger was stale. An author epoch (fix4) repaired both, =cfg=-gating only the barrier-dependent material behind a non-default forwarding feature declared by each registering package so the plain root suite builds again and runs 23 of 24 SQLite cases while the regression gate still runs all 25, and removing two =debug_assert!= calls from =Drop for PoolInner= where a panic during unwinding would abort the process. No quota bypass or foreign-process stop was used; one Repro provider crash (0xC0000005) and the =cargo test= entrypoint's own resource guard are recorded as NON-VERDICTS. fix4 is not yet independently reviewed; fork acceptance/landing, final dependency/source identities and remaining required CI stay pending, and production dependency bytes remain unchanged.
   :END:
 
 * Introduction
@@ -13,6 +13,24 @@
   :initiative_goals: Deliver opt-in programmable Active Proxy with per-plugin processes, capability grants, update approvals, level-triggered Inbox health/update notifications, one daemon-owned tray, and production-MITM real-agent integration coverage.
   :related_specs: [[file:Extras.md][Extras]], [[file:Extras.milestones.org][EX18–EX20]]
   :END:
+
+  Fresh-session handoff (2026-09-18,06:13UTC):
+  =D:/Active-Proxy-Dev-Landing-Handoff-2026-09-18.md= is the consolidated resume
+  document; =D:/ah/repro-support/ex18e-dev-landing-current-20260918.json= is
+  its machine-readable checkpoint. Both author and reviewer released ownership;
+  no owned processes remain. All nine fork files, the root regression and all
+  four production dependency files still match the retained evidence inventory.
+  The prior independent review stopped before compilation/tests, not on a
+  software failure. A later independent review was admitted on a bounded retry
+  and completed every required gate; see the executive summary and the
+  2026-09-18 review/correction checkpoints below. PR554 remains open at828a7e5,
+  while product dev has advanced to
+  =1c1d877135b480c821834fa37d2bb18f056286ba= (seven commits ahead), so PR554 is
+  behind dev under the strict up-to-date policy. The handoff-epoch statement that
+  eight required checks passed while lint and Rust remained unresolved has NOT
+  been re-verified since; no network or GitHub query was made in the review or
+  correction epochs, so no current required-check claim is made here.
+  No new commit, publication or next-milestone work was performed.
 
   Development moved to the upstream-synced =active-proxy-campaign-20260916=
   branch/worktree initially at =89dccd20dfcadddcdaafcc0d2d98e473fb33dc45=.
@@ -117,6 +135,650 @@
       status: passing
 
 *** Implementation Details
+    Independent current166 review checkpoint (2026-09-18): source review found
+    no defect so far, and all root-two/fork-nine file hashes matched the author
+    inventory. The fresh normal native Just consumer invocation, with two
+    compile workers, =--locked --retries 0 --no-fail-fast= and unchanged guards,
+    never reached compilation or PostgreSQL/tests. Its first cleanup prerequisite
+    remained at79 bytes for6m40s. Actual read-only RunQuota diagnostics identify
+    queued provider-compile lease/session642 requesting6028584960 bytes and
+    1000 CPU milli, denied for =pressureWarning= from Windows
+    =GlobalMemoryStatusEx= (2084-byte
+    =ex18e-sqlx-review-quota-20260918.log=). This is host-resource admission,
+    not a SQLx test failure or an inferred lock problem.
+
+    After parent approval and exact PID/creation-time/command/parent/child/log
+    revalidation, only owned Repro37268 was stopped; Just35656 and its wrapper
+    exited normally (614-byte =ex18e-sqlx-review-owned-stop-20260918.log=).
+    The recipe ended with prerequisite exit-1 (156-byte
+    =ex18e-sqlx-review-initial18-20260918.log=), no test verdict or fresh JUnit.
+    The subsequent read-only snapshot shows session642 gone, zero active
+    sessions/queued leases, and the same three historical supervisor-lost
+    entries (1512-byte =ex18e-sqlx-review-quota-after-stop-20260918.log=).
+    Foreign processes, the shared quota daemon, limits and test requirements
+    remain untouched. No reviewer mutation, temporary dependency override,
+    runtime/lint/hook qualification or commit occurred. That blocked epoch is
+    history, not the current verdict.
+    Checkpoint: =ex18e-sqlx-current166-review-evidence-20260918.json=.
+
+    Second independent current166 review checkpoint (2026-09-18, COMPLETED).
+    Admission was granted on the first bounded retry and every required gate ran:
+    fresh18/18 zero skipped in18.486 seconds
+    (=ex18e-sqlx-review2-fresh18-20260918.log=, 20152 bytes); three complementary
+    compiled mutants — excess parent credit, uncancelled capped parent
+    reservation and omitted donor rearming — each killed by a semantic assertion
+    failure with its restored positive control passing again after a verified
+    byte-exact restore; restored18/18 zero skipped in11.409 seconds
+    (=ex18e-sqlx-review2-restored18-20260918.log=); root =ah-admin-api=64/64 zero
+    skipped in20.817 seconds under a temporary local-core override
+    (=ex18e-sqlx-review2-root64-20260918.log=), after which all four production
+    dependency files were restored byte-exact and proven by SHA256; scoped
+    rustfmt plus strict all-target consumer Clippy at exit zero; and the single
+    cross-platform hook configuration passing on rerun. Strict primary-core
+    Clippy attribution was established by EXECUTION, not by source comparison:
+    unmodified base166 and the repaired source both exit101 with the identical
+    sixteen diagnostics at identical locations, so the repair adds none. One
+    first-run hook log recorded two exit-127 build interruptions with no lint
+    diagnostic anywhere; those are environment artifacts, not lint failures, and
+    the clean rerun is authoritative. Checkpoint:
+    =ex18e-sqlx-review2-evidence-20260918.json=.
+
+    Required finding and bounded parent-close correction (2026-09-18).
+    That review found one real, untested behavioural change. =num_permits= was
+    written in exactly two places and never decremented, so a parent's owned
+    count was not reduced when a child borrowed capacity; the borrowed permit
+    returns only when the CHILD POOL IS DROPPED, not when it is closed. A
+    repaired parent's =close()= therefore blocked until every borrowing child
+    handle was dropped — including the worst case where the child was closed,
+    fully drained and holding no connection anywhere, which the pre-repair loop
+    returned from immediately. A matched probe pair settled this by execution:
+    base166 recorded =parent_close_completed_with_live_child=true=, the repaired
+    source recorded =false= within a ten-second bound and =true= only after the
+    child handle was dropped. No existing control pinned it.
+
+    The bounded correction makes the accounting symmetric. A donation now
+    decrements the parent's count in the SAME critical section that increments
+    the child's, under a documented total lock order (a pool may lock its own
+    permit count and then an ancestor's, never the reverse; the ancestor chain is
+    finite and acyclic because =PoolOptions::parent= can only name an already
+    constructed pool). A donation is refused, and the permit handed straight
+    back, when the parent has already frozen its count by closing, so no transfer
+    can escape a parent =close()= that is already waiting. On drop a child credits
+    its ancestor with exactly the number of permits it actually releases into the
+    ancestor's semaphore — never the number once donated, because
+    =PoolConnection::leak= removes a permit for good and crediting the donated
+    total would convert a bounded block into an unconditional hang. Nothing is
+    awaited, no semaphore is polled, dropped or released and no listener is woken
+    while a bookkeeping lock is held; the deterministic166 migration ordering and
+    the earlier num-idle correction are untouched.
+
+    Six new SQLite regressions pinned this AT THAT EPOCH: a parent closing with
+    a live child holding a donated permit; with a closed, fully drained child
+    handle; with a dropped child handle whose live checkout still keeps the
+    child's inner pool alive; exact capacity across a returned donation and one
+    lost for good through =leak=; and two negative controls proving a parent
+    still blocks on its OWN held checkout and still drains its own late return.
+    A SEVENTH was added later by the donation-barrier follow-up recorded below,
+    so the current tree has seven, not six; the SQLite file now holds
+    twenty-four cases and the consumer suite twenty-five, not twenty-four.
+    Red/green ran on the same recipe with =--no-fail-fast=: against the
+    pre-correction source
+    24 run,18 passed,6 failed,0 skipped in201.973 seconds (26907-byte
+    =ex18e-sqlx-fix2-red-retry-20260918.log=; JUnit15761 bytes), every new
+    failure a real bounded-wait timeout with its own inner log rather than a
+    setup or compile error; after the correction 24 run,24 passed,0 skipped in
+    14.799 seconds (21563-byte =ex18e-sqlx-fix2-green-20260918.log=; JUnit6571
+    bytes). A preceding 71-byte invocation failed PowerShell argument binding
+    before Just ran and is not a test verdict. No assertion was weakened, no test
+    ignored or skipped. This correction is authored work; independent review and
+    parent acceptance remain required before any commit or fork publication.
+
+    Third independent review (rev3, 2026-09-18) — a SURVIVING mutant. That
+    review executed four surgical mutants against the corrected source. Three
+    died. Mutant 3 — deleting the =parent.0.is_closed()= refusal inside the
+    donation critical section, so a transfer out of an already-closed parent is
+    served instead of refused — SURVIVED the entire 24-case suite. The ledger
+    sentence above ("a donation is refused ... so no transfer can escape a
+    parent =close()= that is already waiting") was therefore true of the code
+    but pinned by no test: the refusal is load-bearing, yet the store that
+    publishes =is_closed= lands inside a window with no await point, which no
+    deterministic single-threaded schedule can reach. rev3 rejected the
+    correction on that required finding.
+
+    Donation-barrier follow-up (fix3) closing that gap. A test-only injectable
+    barrier was added behind the NON-DEFAULT sqlx-core feature
+    =_test-pool-donation-barrier=: a new module
+    =sqlx-core/src/pool/donation_barrier.rs= plus one =cfg=-gated call site in
+    =pool::inner=, placed after the parent permit is in hand and before any
+    bookkeeping lock is taken. =#[cfg(test)]= was not usable because the
+    regressions live in an external consumer crate where sqlx-core is a
+    dependency. The new regression
+    =parent_close_refuses_a_donation_that_races_its_mark_closed= parks a real
+    donation inside that window, closes the parent, polls the close exactly once
+    so it has already read its frozen target, then resumes the donation and
+    requires the refusal, a completed parent close, an =Err(PoolClosed)=
+    borrower and a child left with no borrowed capacity. Three accuracy fixes to
+    existing comments and docs went with it. The fork's staged path count went
+    from nine to eleven.
+
+    Fourth independent review (rev4, 2026-09-18/19) through the REAL Just/Repro
+    gate with real ephemeral PostgreSQL 16.14. 25 tests run, 25 passed, 0
+    skipped in 15.990 seconds; the real-PostgreSQL
+    =listener_stream_holds_checkout_until_dropped_pg= actually ran and passed,
+    which no previous verification of the barrier work had achieved. ALL FOUR
+    mutants were killed through that same real gate, mutant 3 included, with its
+    inner log showing identical pre-conditions to the correct source and
+    =barrier_timed_out=false=. Twelve further consecutive real-gate runs of the
+    new regression passed, 12 of 12. Root =ah-admin-api= ran 64/64, zero
+    skipped, in 44.686 seconds under a temporary local-core override whose four
+    production dependency files were then restored byte-exact and hash-proven.
+    Strict primary-core Clippy exits 101 with 16 diagnostics against rev4's own
+    pristine =git archive= export of base 166 AND against the repaired source
+    with the barrier feature both OFF and ON — zero new, zero missing, compared
+    as sets of (message, file). With the feature off the seam provably vanishes:
+    the compiler never even READS =donation_barrier.rs= (dep-info), and the
+    rlib contains zero occurrences of its symbols. Its prek hook leg is recorded
+    INCOMPLETE, not failed: 23 of 24 hooks ran and passed and none failed, and
+    the last one could not be reached because =repro exec= crashed host-wide in
+    its Nim provider compile (0xC0000005) five times, which is an environment
+    instability and never a verdict. Checkpoint:
+    =ex18e-sqlx-rev4-evidence-20260918.json=.
+
+    rev4 returned two required findings. F1: the same change that registers
+    =tests/sqlite/pool_close.rs= as the main workspace's =sqlite-pool-close=
+    test target made that target reference the =cfg=-gated
+    =sqlx_core::pool::donation_barrier=, which the root =sqlx= package never
+    enabled — so =cargo test --features sqlite,runtime-tokio= no longer BUILT,
+    proven by execution at the fork's own pinned rustc 1.78 with three =E0433=
+    errors that rustc itself attributed to the gating feature. No impact on
+    Agent Harbor, which builds only sqlx-core, without the feature, and never
+    builds that package's test targets — but a blocker for the fork's stated
+    upstream-contribution intent. F2: this ledger was stale, stopping at the
+    fix2 epoch.
+
+    Author repair of both findings (fix4, 2026-09-19). F1 was fixed by gating
+    ONLY the barrier-dependent material — the two helper types and the one test
+    — on a feature of the same name declared by each package that registers the
+    file, rather than by making the whole target conditional. The root =sqlx=
+    package now declares a NON-DEFAULT forwarding feature
+    =_test-pool-donation-barrier = ["sqlx-core/_test-pool-donation-barrier"]=
+    referenced by no other feature, so a production build of =sqlx= still never
+    sees it. The consumer declares the same feature as a DEFAULT feature AND
+    lists it in the =sqlite-pool-close= target's =required-features=, so the
+    case cannot quietly go missing from a green regression run: with the seam
+    off cargo declines to build that target at all and the whole SQLite file
+    leaves the count, rather than one case vanishing from an otherwise green
+    suite. Gating is per item, not by a wrapping module, so no test name
+    changed. The trade is explicit and is the one that keeps the most coverage
+    running: the plain =cargo test --features sqlite,runtime-tokio= exercises 23
+    of the 24 SQLite cases and omits exactly
+    =parent_close_refuses_a_donation_that_races_its_mark_closed=, which
+    =--features sqlite,runtime-tokio,_test-pool-donation-barrier= runs, and
+    which our own regression gate runs unconditionally. Proven by execution at
+    the pinned cargo/rustc 1.78: the repaired tree builds all test targets in
+    both shapes at exit 0, a pristine base-166 export builds identically as the
+    control, and the two produced test binaries enumerate 23 and 24 cases
+    respectively. No assertion was weakened and no test was deleted.
+
+    Two further fix4 items. The two =debug_assert!= calls the follow-up had put
+    inside =Drop for PoolInner= were REMOVED, and that block's comment amended
+    to say why. =debug_assert!= does panic, in exactly the debug configuration
+    every test run uses, and a panic in a =Drop= running during unwinding aborts
+    the process and destroys the original panic's report; both conditions are
+    unreachable and both clamps already err in the safe direction, so the
+    assertions could only ever convert a survivable accounting fault into an
+    abort. The clamped =unwrap_or(u32::MAX)= / =saturating_add= fallbacks and
+    the regression suite remain the real protection. The comment no longer
+    claims the block cannot panic at all: the pre-existing =.expect(..)= calls
+    on a POISONED mutex remain, and are now described for what they are. The
+    stale test name in the consumer manifest comment was also corrected.
+
+    fix4 gate results, all through the REAL mandated Just/Repro gate unless
+    stated. The consumer suite is 25 tests run, 25 passed, 0 skipped in 14.556
+    seconds against real ephemeral PostgreSQL 16.14, with both
+    =parent_close_refuses_a_donation_that_races_its_mark_closed= and
+    =listener_stream_holds_checkout_until_dropped_pg= reported =ok=
+    (=ex18e-sqlx-fix4-green-retry-20260918.log=). The first attempt at that gate
+    died in the same host-wide Nim provider crash (0xC0000005) rev4 documented
+    and is retained as an explicit NON-VERDICT
+    (=ex18e-sqlx-fix4-green-20260918.log=). Scoped rustfmt over the fork's six
+    changed Rust files and the product regression passes; strict consumer Clippy
+    =--all-targets --no-deps -D warnings= exits 0; strict primary-core Clippy
+    exits 101 with the same 16 raw diagnostics and the same 11 unique
+    (message, file) pairs for base 166, for the repair with the barrier OFF and
+    for the repair with it ON — zero new and zero missing in both directions
+    (=ex18e-sqlx-fix4-native-strict-20260918.log=). These lint legs are the same
+    NATIVE substitute rev4 used, not the =repro exec= form. This remains
+    authored work: no fork, root or platform commit or publication was made, no
+    dependency pin was changed, and independent review plus parent acceptance
+    are still required.
+
+    Fifth independent review (rev5, 2026-09-19) — ACCEPTED, COMMITTED and
+    PUBLISHED. rev5 re-ran the whole qualification against the post-fix4 bytes
+    rather than trusting fix4's author passes: 25/25 through the REAL Just/Repro
+    gate with real ephemeral PostgreSQL 16.14, all FOUR mutants re-killed against
+    the current source (the two drop-path mutants are killed by named regression
+    assertions, not by the removed =debug_assert!= calls), F1 proven fixed by
+    execution with a reconstructed pre-fix4 positive control that still produces
+    the three original =E0433=, the anti-success-by-skip seam proven by switching
+    it off and watching the count collapse from 25 across 2 binaries to 1 across
+    1, zero new strict-Clippy diagnostics with the feature OFF and ON against
+    rev5's own pristine base-166 export, and a COMPLETE =prek= run in which the
+    Clippy hook actually started and passed. Evidence:
+    =D:/ah/repro-support/ex18e-sqlx-rev5-evidence-20260918.json=. The accepted
+    fix is now signed commit =9227e4d9665a4975121b578a5ed4cb981a1e2c04= on the
+    already consumed fork branch =v0.8.0-numidle-fix-3645=
+    (https://github.com/agent-harbor/sqlx), a clean fast-forward from parent
+    =166dbaa99d0609daa94982d5d775de5bad6f4aab= signed by
+    =C1391CBCE9E13BAA2BA18BC2CC0B191AD66EA820=, verified reachable on the remote.
+    The preserved older candidate branch
+    =v0.8.0-numidle-close-fix-3217-20260913= (=d41a6af5=) is untouched.
+
+    Dependency repin epoch (2026-09-19, AUTHORED — not committed). Because the
+    accepted fix is now reachable remotely, the product and the platform
+    workspace are repinned from =166dbaa9= to =9227e4d9=. The BRANCH NAME does
+    not change; only the revision and the Nix fixed-output hash do. A scoped
+    exact-string search for the old revision, the branch name and the old hash
+    over both repositories found exactly nine references, and all nine are
+    updated: root =Cargo.toml= (patch comment only — the patch entry names the
+    branch, not the revision), root =Cargo.lock= source, =nix/packages.nix=
+    =gitDepHashes."sqlx-core-0.8.0"=, =platform/Cargo.toml= patch comment,
+    =platform/Cargo.lock= source, =tests/cargo_registry_contract.py=,
+    =tests/ah_migrate_reproducibility_contract.py=, this ledger, and
+    =specs/Public/Org-Team.milestones.org=. Both lockfile edits are proven to be
+    exactly what Cargo itself resolves: =cargo metadata --locked= exits 0 in both
+    workspaces at the new revision.
+
+    The new Nix fixed-output hash is
+    =sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM==. It was COMPUTED by
+    Nix, not guessed, not taken from a local tree and not taken from a GitHub
+    archive. The probe instantiates the production code path — the flake-locked
+    nixpkgs =549bd84d= resolved exactly as =tests/cargo_registry_contract.py=
+    resolves it, the repository's own =nix/workspace-rust-platform.nix=
+    (=rustPlatform.importCargoLock.override { fetchurl = workspaceFetchurl; }=),
+    the real repinned root =Cargo.lock= and the real =gitDepHashes= set — with a
+    deliberately wrong hash for =sqlx-core-0.8.0= only. Nixpkgs'
+    =import-cargo-lock.nix= maps that entry to =fetchgit { url; rev; sha256; }=,
+    and the realized derivation =sqlx-9227e4d= records
+    =rev=9227e4d9665a4975121b578a5ed4cb981a1e2c04=,
+    =url=https://github.com/agent-harbor/sqlx=, =fetchSubmodules=true=,
+    =leaveDotGit=false=, =deepClone=false=, =outputHashMode=recursive= — i.e. the
+    untouched Cargo-git fetcher semantics. Nix reported the real hash in a
+    fixed-output mismatch; rebuilding with it exits 0 and survives =--rebuild=,
+    which re-fetches and compares. As a negative control the SUPERSEDED hash
+    =sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk== is REJECTED at the new
+    revision with the same =got:= value. Logs
+    =ex18e-repin-fod-step1-20260919.log= and =ex18e-repin-fod-step2-20260919.log=.
+    This is the ONLY work done under WSL; every ordinary test ran natively.
+
+    No oracle was relaxed to accommodate the new values. The old-pin mutation
+    controls in =tests/cargo_registry_contract.py= were STRENGTHENED instead: the
+    superseded revision/hash pair is now a list, the previously superseded
+    =228b8d33= / =sha256-HRYwLdNf...= control is retained verbatim, and
+    =166dbaa9= / =sha256-GmLTMuzy...= is ADDED as a second pair, so a silent
+    revert to the defective pool-close revision is now itself a rejected mutant.
+    The contract's source-mutant count therefore rises from 8 to 10, and new
+    guards refuse a no-op fixture — i.e. a future repin that forgets to move
+    =SQLX_CORE_REV= fails loudly instead of degenerating into an accepted
+    self-mutation. On Linux the whole non-Nix half of that contract passes:
+    =validate_source_contract=, 10 rejected source mutants, the
+    derivation-schema gate and the locked-nixpkgs resolver
+    (=ex18e-repin-oracles-linux-20260919.log=).
+
+    Ordering constraint, deliberately NOT bypassed. =platform= is a separate
+    repository, so its =Cargo.toml= / =Cargo.lock= change must be reviewed,
+    committed and landed on platform =dev= FIRST. Until it is, the platform
+    checkout is dirty and
+    =tests/ah_migrate_reproducibility_contract.py= correctly fails its
+    =source identity: platform checkout is dirty= assertion — the gate is working
+    as designed and was not touched. Every other assertion of that contract
+    passes, including its 12 source-identity mutants, its 31 script/workflow
+    mutants, and the three SQLx pin assertions run directly. The root gitlink and
+    =flake.lock= were deliberately left at platform =50a2ed5=: they can only be
+    reconciled against the platform commit that actually lands, which is the
+    reviewer's step, together with =tests/devops_modules_ci_contract.py=,
+    =tests/nix_flake_output_contract.py=, the platform identity tuple in
+    =tests/ah_migrate_reproducibility_contract.py= and the
+    =specs/Public/Org-Team.milestones.org= platform markers.
+
+    Repin gate results, all through the REAL native Just/Repro entrypoint with
+    real ephemeral PostgreSQL 16.14 and the resource guard passing on merit.
+    The DECISIVE gate is root =ah-admin-api= against the REPINNED published
+    dependency with NO local-core override: 64 tests run, 64 passed, 0 skipped
+    in 20.068 s, exit 0 (=ex18e-repin-root64-retry-20260919.log=; JUnit
+    =…log.root-single.junit.xml=, 13791 bytes, parsed as 65 testcases = 64 real
+    + 1 resource-guard setup script, 0 failures, 0 errors, 0 skipped). The build
+    log proves which dependency was resolved:
+    =Compiling sqlx-core v0.8.0 (https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#9227e4d9)=
+    — the published git source at the NEW revision, not =166dbaa9= and not a
+    path override. =postgres_pool_close_drains_late_return_while_alias_lives=
+    RAN and passed in 0.060 s, and its own unique inner log records exactly the
+    required sequence: =close_pending_before_release=true; held_backend_pid=34668=
+    then =after_awaited_close: closed=true size=0 idle=0 exact_server_backends=0=,
+    with =cleanup: pool=Ok(()); backend=Ok(()); observer=Ok(()); primary=Ok(())=
+    and =test_result=Ok(())=. The same test is intentionally RED against the old
+    pin, so this is the red-to-green transition the repin exists to produce.
+
+    Platform against the repinned platform lock: 689 tests run, 689 passed, 0
+    skipped in 120.286 s, exit 0 (=ex18e-repin-platform689-20260919.log=; JUnit
+    =…log.platform-default.junit.xml=, 141100 bytes, 690 testcases = 689 real +
+    1 setup script, 0 failures/errors/skips), again compiling sqlx-core at
+    =#9227e4d9=. HONEST LIMIT: CI at published head =828= reported 20 of 689
+    failing, first
+    =prepared_serving_rejects_reused_request_login_for_maintenance_pg=. Both
+    that test and =isolated_fixture_cleanup_preserves_singleton_crypto_authority_pg=
+    ran and PASSED here (0.652 s and 0.540 s). That does NOT establish that the
+    repin fixes the CI failures: the native platform suite was already green
+    before the repin in earlier epochs, so this run reproduces neither the CI
+    schedule nor the failure. Whether the repin changes the GitHub outcome can
+    only be decided by a fresh CI run. No zero-backend or crypto
+    privilege/membership assertion was touched.
+
+    Both gates had exactly one preceding NON-VERDICT attempt each, recorded and
+    retained rather than discarded: =ex18e-repin-root64-20260918.log= (203428
+    bytes) and =ex18e-repin-hooks-retry-20260919.log= (203273 bytes) both died
+    in the documented host-wide =nim.exe= =0xC0000005= Repro provider crash
+    before any build or test, and =ex18e-repin-hooks-20260919.log= (60 bytes) was
+    a PowerShell argument-binding error that swallowed the =--= separator. None
+    is a verdict of any kind.
+
+    Lint and hooks. No Rust source was touched by this repin, so there is no
+    scoped rustfmt delta to report; the dependency change is nevertheless
+    compiled and linted. The single cross-platform hook configuration ran
+    through =repro exec -- prek run --files= over all ten changed and staged
+    paths (no consumer-helper =CARGO_TARGET_DIR= override) and exited 0: 12
+    hooks passed, 15 skipped for having no matching file, 0 failed
+    (=ex18e-repin-hooks-retry2-20260919.log=). The passing ones include
+    =cargo metadata --locked (all supported targets)= — the real guard on the
+    hand-edited lockfiles — plus =clippy=, =cargo fmt=, =cargo-sort=, =nixfmt=,
+    =taplo fmt=, =prettier=, SPDX and =Lint milestone and plan files=. No hook
+    rewrote a file: every SHA256 is byte-identical before and after.
+
+    Independent repin review (2026-09-19) ACCEPTED the repin on gates X1-X6 —
+    inventory, an independently executed Nix FOD verification, root =ah-admin-api=
+    64/64, platform 689/689, oracle-strength bite tests and =prek= exit 0 — but
+    did NOT land, on finding F-REV-1: platform =dev= had moved from =50a2ed5= to
+    =3d4ad758fa980868cd2cbe772dbb41765445f8d5= (+28389/-286 over 43 files: TPWI
+    M6/M7 third-party OAuth grant/transport work, an enterprise OIDC auth fix,
+    and an =ah-activation-store= lock entry). Its 689/689 therefore qualified a
+    stale base. Evidence:
+    =D:/ah/repro-support/ex18e-repin-rev-evidence-20260919.json=.
+
+    Upstream-integration landing epoch (2026-09-19). The campaign ledger's
+    standing authorization to integrate unrelated upstream changes between
+    stable test epochs and revalidate the affected gates was applied: the
+    two-file platform repin was REBASED onto the actual current platform =dev=
+    tip, re-verified as =3d4ad758fa980868cd2cbe772dbb41765445f8d5= immediately
+    before the rebase and again immediately before the push. The M6/M7 platform
+    work was NOT reviewed, re-qualified feature-by-feature, reverted or altered
+    by this campaign; it landed through platform's own process. Only THE
+    COMBINATION was re-qualified.
+
+    The rebase used =git checkout -m -b= onto the new tip, so the local branch
+    =fix/platform-local-db-lock-20260918= keeps its history at =50a2ed5= and
+    nothing was reset, discarded or forced. The lock conflict was resolved by
+    taking UPSTREAM's =Cargo.lock= and re-applying only the =sqlx-core= source
+    revision: =git diff origin/dev -- Cargo.lock= is exactly one changed line,
+    and =Cargo.toml= is byte-identical to the pre-rebase repin
+    (=b5f42cffe5f5811131a4117ef8d0ab2659b79ab6fdc60b582aa1d6b991ea66e7=). The
+    =ah-activation-store= entry that upstream =85d5282= added is preserved
+    verbatim. Cargo itself agrees: =cargo metadata --locked= exits 0 in BOTH
+    workspaces and resolves =sqlx-core= to
+    =git+https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#9227e4d9665a4975121b578a5ed4cb981a1e2c04=
+    (=ex18e-repin-land-cargo-metadata-20260919.log=).
+
+    Re-qualification of the COMBINATION at the new base, through the REAL native
+    Just/Repro =test-platform= recipe with real ephemeral PostgreSQL 16.14 and
+    the resource guard passing on merit: 830 tests run, 830 passed, 0 skipped in
+    134.244 s across 65 binaries, exit 0
+    (=ex18e-repin-land-platform-20260919.log=; JUnit
+    =…log.platform-default.junit.xml=, 171661 bytes, parsed independently as 831
+    testcases = 830 real + 1 resource-guard setup script, 0 failures, 0 errors,
+    0 skipped). The count rose from 689 because the new tip adds the =tpwi_m0=
+    … =tpwi_m7= suites and rewrites =m15_sso_pg=; every one of those new cases
+    passes. The dependency actually consumed is the published fork at the new
+    revision: all ten =sqlx_core= dep-info files in the gate's Cargo target
+    directory resolve exclusively to the Cargo git checkout keyed =9227e4d=,
+    none references =166dbaa=, that checkout's =sqlx-core/src/pool/inner.rs= is
+    the accepted repaired source
+    (=2f2d346aef6219fda0ceb184eae9ffd34e658396f305caf6e8c4d7965179a218=), and
+    Cargo's own object database resolves =9227e4d= to
+    =9227e4d9665a4975121b578a5ed4cb981a1e2c04= with a GOOD signature from
+    =C1391CBCE9E13BAA2BA18BC2CC0B191AD66EA820=. This run reused the cached
+    =sqlx-core= compilation, so it has no fresh =Compiling sqlx-core= line of
+    its own; the resolution proof above is first-hand instead.
+
+    HONEST LIMIT, unchanged. CI at published head =828= reported 20 of 689
+    platform PG tests failing, first
+    =prepared_serving_rejects_reused_request_login_for_maintenance_pg=, with one
+    owned request-login backend left alive. That test RAN and PASSED here in
+    0.697 s, as did
+    =isolated_fixture_cleanup_preserves_singleton_crypto_authority_pg= in
+    0.558 s. A native pass does NOT prove the CI failures are fixed: the native
+    platform suite was already green before the repin, so this reproduces
+    neither the CI schedule nor the failure. Only a fresh protected CI run on a
+    head carrying this repin can decide it. No zero-backend assertion and no
+    crypto privilege/membership assertion was touched.
+
+    Platform landing. =dev= was rechecked immediately before the push and was
+    still =3d4ad75=, still unprotected (HTTP 404 on the protection endpoint) with
+    an empty ruleset list; nothing was weakened, no force and no admin merge was
+    used. The signed commit
+    =aaea6ac4a30b2eb9743973334fb4b52c93f62a20= contains ONLY =Cargo.toml= and
+    =Cargo.lock= and landed by normal fast-forward =3d4ad75..aaea6ac= on platform
+    =dev=. GitHub reports the branch tip as that commit with
+    =verification.verified=true= and =reason=valid=. The platform repository has
+    no installed Git hooks and no Repro dev-env module of its own, so its
+    =.pre-commit-config.yaml= is not runnable standalone
+    (=ex18e-repin-land-platform-hooks-retry-20260919.log= records that
+    =repro exec= refuses for a missing =reprobuild.nim=); the parent's single
+    cross-platform hook configuration, which covers =platform/Cargo.toml= and
+    =platform/Cargo.lock= including the =cargo metadata --locked (all supported
+    targets)= lock guard, passed over the exact committed bytes beforehand
+    (=ex18e-repin-land-prehooks-20260919.log=, exit 0, 12 passed / 15 skipped /
+    0 failed, no file rewritten).
+
+    Root identity reconciliation against the ACTUALLY landed platform. The
+    superproject gitlink advanced =50a2ed5= -> =aaea6ac=, and the =flake.lock=
+    platform node was rewritten with the REAL retrieved identity — rev
+    =aaea6ac4a30b2eb9743973334fb4b52c93f62a20=, narHash
+    =sha256-MUrc6PySOVUhHKd2znv7GTIvb9fZqeAd6r0BwtsFSoY==, lastModified
+    =1789816970=. Nothing here was guessed: the retained attestation helper ran
+    an actual GitHub-type =builtins.fetchTree= and then independently re-hashed
+    the resulting store path with =nix hash path --type sha256 --sri=, and the
+    two agree (458-byte
+    =ex18e-github-pin-landed-platform-aaea6ac-20260919-20260918.log=;
+    =sourcePath=/nix/store/qw9q8p4dl1nknc8ld57b1msl83wmha81-source=). The
+    credential went only into a child environment and was restored afterwards;
+    no token appears in argv, logs or files. =lastModified= equals the commit's
+    own committer timestamp =1789816970=. This is the ONLY work done under WSL.
+    =platform.original= stays ={owner: agent-harbor, ref: dev, repo: platform,
+    type: github}= and the frozen legacy =ahpr-legacy-platform= identity and
+    =LEGACY_PLATFORM_*= constants are untouched. The three identity oracles
+    (=tests/ah_migrate_reproducibility_contract.py=,
+    =tests/devops_modules_ci_contract.py=,
+    =tests/nix_flake_output_contract.py=) and the Org-Team platform markers were
+    reconciled to the same tuple; no oracle was relaxed.
+
+    Root gate after the gitlink advance. Root =ah-admin-api= through the REAL
+    native Just/Repro entrypoint with real ephemeral PostgreSQL 16.14: 64 tests
+    run, 64 passed, 0 skipped in 21.192 s, exit 0
+    (=ex18e-repin-land-root64-20260919.log=; JUnit
+    =…log.root-single.junit.xml=, 13791 bytes, parsed independently as 65
+    testcases = 64 real + 1 resource-guard setup script, 0 failures, 0 errors,
+    0 skipped). Because the gitlink advance changed the cross-workspace path
+    dependencies, this run recompiled the dependency from scratch and its own
+    log carries
+    =Compiling sqlx-core v0.8.0 (https://github.com/agent-harbor/sqlx?branch=v0.8.0-numidle-fix-3645#9227e4d9)=.
+    =postgres_pool_close_drains_late_return_while_alias_lives= RAN and passed in
+    0.070 s; its fresh unique inner log records
+    =close_pending_before_release=true; held_backend_pid=38256= and then
+    =after_awaited_close: closed=true size=0 idle=0 exact_server_backends=0=,
+    with all four explicit cleanups =Ok(())=.
+
+    Identity-oracle results. The runnable halves of all four contracts were
+    executed against the reconciled sources inside the development environment.
+    =cargo_registry_contract= passes =validate_source_contract= and rejects all
+    10 hostile source mutants, and its locked-nixpkgs resolver returns
+    =549bd84d=. =ah_migrate_reproducibility_contract= passes =validate_script=,
+    =validate_workflow=, =validate_justfile=, the gitlink-only-advance
+    regression, 12 release-identity mutants and 31 script/workflow/Justfile
+    mutants. =devops_modules_ci_contract= rejects 51 source mutants and passes
+    7 platform Git-binding and 3 argv cases. =nix_flake_output_contract=
+    rejects 109 source mutants, 22 exact-platform-shim mutants and 42 private-
+    URL mutants. The two committed-HEAD assertions —
+    =amr.validate_source_identity= and =dmc.validate_sources= — necessarily
+    still report the OLD committed gitlink until the root commit exists; that
+    mandated ordering was NOT bypassed, and the earlier
+    =source identity: platform checkout is dirty= failure is gone now that the
+    platform checkout is clean and matches its landed revision
+    (=ex18e-repin-land-contracts-precommit-retry-20260919.log=). Their
+    post-commit verdicts are recorded in
+    =D:/ah/repro-support/ex18e-repin-land-evidence-20260919.json=.
+
+    Two =nix_flake_output_contract= runtime fixtures
+    (=assert_local_platform_override=, =assert_reviewer_platform_bypass_runtime=)
+    are Windows NON-VERDICTS, not failures of this change: the production
+    =scripts/nix-override-shim.sh= compares =dirname "$(pwd -P)"= with
+    =git rev-parse --show-toplevel=, which on this host yields
+    =/d/ah/repro-support/active-proxy-campaign-20260916= versus
+    =D:/ah/repro-support/active-proxy-campaign-20260916=, so the shim reports
+    =platform checkout is not adjacent to the superproject= before it reads any
+    revision, NAR or lastModified. This is the same class of artefact as the
+    Linux-only =require_derivation_schema_mutation_rejected= gate and is
+    independent of the platform identity. They are reported as NOT-RUN
+    natively, never as passes.
+
+    Hooks. The single cross-platform hook configuration ran through
+    =repro exec -- prek run --files= over every changed path, with no
+    consumer-helper =CARGO_TARGET_DIR= override, and exited 0: 12 hooks passed,
+    15 skipped for having no matching file, 0 failed. The load-bearing
+    =cargo metadata --locked (all supported targets)= hook — the real guard on
+    both hand-edited lockfiles — passed, as did =clippy=, =cargo fmt=,
+    =cargo-sort=, =nixfmt=, =taplo fmt=, =prettier=, SPDX and
+    =Lint milestone and plan files=. No hook rewrote a file.
+
+    Not claimed by this epoch: product =dev= does NOT contain EX18e; the full
+    root, platform and SQLx suites are NOT clean; no PR554 required-check status
+    is asserted; and inert typed inspection remains inert inspection, not
+    permission enforcement or runtime execution. The M6/M7 third-party OAuth
+    work that arrived with the upstream platform tip was not reviewed by this
+    campaign and no claim is made about it beyond the combined 830/830 run.
+
+    Bounded dependency repair authorized after the real-PG red result below:
+    new SQLx topic =v0.8.0-pool-close-landing-20260918= starts at production
+    =166dbaa99d0609daa94982d5d775de5bad6f4aab=, not the preserved older d41
+    candidate. All three migration-order source files remain identical to166.
+    Close freezes total owned capacity, waits for that capacity, then holds it
+    through actual idle-connection closure. Owned capacity includes a pool's own
+    retained spare permits and EXCLUDES capacity donated to a child, which the
+    child owns until it is dropped; a parent therefore does not wait for a
+    borrowing child, and does not close or drain the child's connections. See the
+    parent-close correction checkpoint below, which added that exclusion after
+    independent review found the parent's count was never decremented.
+    Parent-to-child transfers retain original waiter ownership, bounded capacity,
+    cancellation and donor progress; no application retry/extra-close workaround
+    was introduced. The historical18-case consumer was reviewed and brought onto
+    this new base, retaining actual SQLite workers and PostgreSQL LISTEN/NOTIFY.
+
+    Fresh native test-first consumer execution failed its first listener test
+    on166; default fail-fast left17 unrun (17867-byte
+    =ex18e-sqlx-consumer-production166-red-20260918.log=; JUnit2504 bytes).
+    Corrected full execution used =--locked --retries 0 --no-fail-fast= and
+    passed18/18, zero skipped, in11.368 seconds (20266-byte
+    =ex18e-sqlx-consumer-current166-green-after-clean-20260918.log=;
+    fresh JUnit5189 bytes). Normal root Just supplied real ephemeral PostgreSQL
+    and the unchanged resource guard; the external consumer profile preserves
+    the normal single-profile bounds. An earlier corrected attempt stopped at
+    the20GiB disk guard with exit78 before tests. Scoped Cargo cleanup reclaimed
+    roughly6GiB of this task's rebuildable CLI artifacts, then refused one locked
+    executable owned by an unrelated live test; that process was left untouched.
+    Neither setup failure is a test verdict or a successful full cleanup.
+
+    A temporary root-only local core path and single lock-source adjustment then
+    passed all64 =ah-admin-api= tests, zero skipped, in20.349 seconds
+    (47191-byte =ex18e-admin-pg-local-sqlx166-green-20260918.log=;
+    fresh JUnit13791 bytes). The deterministic regression now records
+    =closed=true size=0 idle=0 exact_server_backends=0= after awaited close,
+    while its alias remains live; all explicit fixture cleanup succeeds.
+    Both historical hosted failures also passed this schedule. Root/platform
+    manifest and lock SHA256 values were checked against their pre-override
+    values and restored byte-exact. This is causal local red/green evidence,
+    not fork publication, final-pin acceptance, the exact old CI interleaving,
+    or whole hosted-serving/full-workspace qualification.
+
+    Fresh runtime mutations reject live-size-based closure while an actual
+    child checkout remains held (one selected test fails;16 filtered) and
+    omitted raw-close awaiting (both selected worker/alias controls fail;15
+    filtered). Their saved semantic failures survive successful fixture cleanup.
+    Evidence: =ex18e-sqlx-mutant-live-size-positional-20260918.log=
+    (22203 bytes; JUnit2569) and
+    =ex18e-sqlx-mutant-unawaited-raw-close-20260918.log=
+    (18418 bytes; JUnit4274). A preceding disk-guard stop and a shell-filter
+    invocation error ran no tests and are not mutation kills. Remaining consumer
+    builds use the approved dedicated =D:/ah-sqlx-close-build-20260918= target
+    with unchanged native entrypoint, two workers and resource guards; the
+    completed root64 build cache remains preserved onC.
+
+    Scoped rustfmt and strict all-target consumer Clippy pass
+    (=ex18e-sqlx-strict-current166-20260918.log=,28512 bytes). Actual primary-core
+    strict Clippy fails with16 unchanged166 diagnostics: driver cfgs, existing
+    query-builder doc spacing, two existing map-or helpers, runtime return and
+    lifetime spellings (=ex18e-sqlx-core-workspace-strict-20260918.log=,15513
+    bytes). No suppression or unrelated repair was added. Earlier dependency-
+    selected exit-zero Clippy invocations do not prove primary-core strict
+    acceptance. Independent review and eventual normal commit hooks remain
+    pending; no fork, root or platform commit/publication was made by this author.
+
+    The final same-byte restored consumer replay did not reach tests: native
+    Repro stalled inside the initial cleanup prerequisite for more than six
+    minutes, with no child/provider/compiler/PostgreSQL process and an unchanged
+    79-byte log. After rechecking exact ownership, only Repro15008 was stopped
+    with parent approval; Just25712/helper23760 unwound and all three exited.
+    =ex18e-sqlx-consumer-final-restored-20260918.log= ends at156 bytes with
+    prerequisite exit-1. This is no test verdict, not a renamed final pass.
+    Restored core SHA256 =989990B7E80BF62AE0EAA5359EB47BB085A2BF902D79D4C631E5F36A1486DA63=
+    matches both earlier passing suites; independent review must rerun restored18
+    and root64. Detailed inventory/logs and the bounded stop snapshot are in
+    =ex18e-sqlx-current166-author-evidence-20260918.json=. All owned processes
+    were released; foreign processes and both published dependency pins remain
+    untouched.
+
+    Bounded hosted cleanup diagnosis (2026-09-18), published base
+    =828a7e5d89eb3696c255452c652d2c932f619920=: untouched native
+    =just test-rust-package-focused ah-admin-api --locked --retries 0= passed
+    all 63 tests, zero skipped (24.658 seconds; 24721-byte
+    =ex18e-admin-pg-baseline-20260918.log=; fresh JUnit 13478 bytes).
+    Both historical CI failures passed in this schedule: wrong-database
+    resolver cleanup and hosted-portal migration. This does not reproduce their
+    exact old CI interleaving or establish that either issue is resolved.
+
+    New =postgres_pool_close_drains_late_return_while_alias_lives= uses real
+    PostgreSQL and the shipped AnyPool/SQLx166, with a retained alias and an
+    independent raw observer. It arms =after_release= only after the actual
+    checkout/query, polls close to Pending, then releases the callback without
+    sleep-driven ordering. The real focused run failed in 0.062 seconds:
+    =closed=true size=1 idle=1 exact_server_backends=1= after close completed.
+    The positive observer saw the exact owned backend before closure; saved
+    primary failure survived successful second-close fixture cleanup and
+    observed backend retirement. Evidence: 4953-byte
+    =ex18e-admin-pg-late-return-red-20260918.log=, fresh JUnit 2772 bytes, and
+    unique 345-byte inner log. This is an intentional regression-red result,
+    not an ignored test or a passing fix. Original authority/zero-backend and
+    credential-redaction assertions remain unchanged.
+
+    Source inspection matches this deterministic defect: current SQLx closes
+    the idle queue before each permit wait but not after the final wait;
+    a return may pass its closed check, await callback/ping and then insert
+    into that queue. Application attachment already awaits closure of both
+    consumed pools. A correct dependency-level repair must preserve current166's
+    migration-order correction and review alias/raw-close/child-capacity
+    behavior; preserved d41a6af5 is a lead based on older228b8d33, not an accepted
+    transplant. Dependency-scope approval was obtained before the bounded
+    new-base repair described above. Canonical hosted-serving/full integration
+    qualification remains pending; no permanent production dependency or
+    platform source pin changed.
+
     Bounded Attic contract integration (2026-09-18): actual required lint job
     =105440757604= failed the contract after upstream =cdce8713cf= added three
     upload attempts with 5/10-second backoff. The production helper remains
