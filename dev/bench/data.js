@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789805375946,
+  "lastUpdate": 1789822562081,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -5858,6 +5858,190 @@ window.BENCHMARK_DATA = {
             "value": 401.59,
             "unit": "ms",
             "extra": "402 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Zahary Karadjov",
+            "username": "zah",
+            "email": "zahary@agent-harbor.com"
+          },
+          "committer": {
+            "name": "Zahary Karadjov",
+            "username": "zah",
+            "email": "zahary@agent-harbor.com"
+          },
+          "id": "b1c0098f7461b41e32e805d7662963cda155e6b9",
+          "message": "fix(db): restore immutable bytes of 16 already-issued migrations\n\nCommit 401c94800 (\"refactor(specs): restructure specs directory\") rewrote\n`-- Related spec:` / `-- See specs/...` comment lines inside migration\n`.sql` files that had already been issued. Even a comment-only edit to an\nalready-issued migration is a real defect, not cosmetic: sqlx records the\nSHA-384 of each migration's bytes in `_sqlx_migrations` at apply time, and\nvalidates the recorded checksum against the on-disk file on every\nsubsequent open. Changing one byte makes every deployed database mismatch,\n`Database::open` fails closed, and the installation is bricked. The only\ncorrect response to spec renames is a forward migration, never an edit.\n\nThis restores the exact pre-401c94800 bytes of the 16 affected files.\nEach restored file's blob hash equals `401c94800^:<path>`.\n\nThe two checksum manifests were deliberately NOT edited:\n\n  crates/ah-local-db/tests/fixtures/pre_e7_migration_checksums.sha384\n  crates/ah-local-db/tests/fixtures/pre_agentharborfs_rebrand_migration_checksums.sha384\n\nThey are the release contract that records what deployed databases hold.\nEditing them would delete the protection rather than honour it, and would\nsilently bless the broken bytes. Both manifests additionally pin their own\nSHA-384 in the tests, so an edit could not have been made quietly.\n\nThe restoration is provably the byte state the manifests pin: for all 68\nmanifest entries (56 + 12, one path listed in both), the SHA-384 of the\n`401c94800^` blob equals the recorded checksum. 16 of those entries\nmismatched at 401c94800 and later -- 15 in the 56-entry manifest and 1 in\nthe 12-entry manifest -- and are exactly the files restored here. Because\nthe pre-401c94800 bytes are the manifest-recorded bytes, restoring is the\nwhole fix and no manifest change is justified.\n\n401c94800 touched 49 migration `.sql` files in total. The 33 that are not\nmanifest-covered deliberately keep upstream's new comment text; only\nmanifest-covered bytes are immutable, so there is nothing to restore for\nthe rest. The resulting mixed state -- 16 files citing `specs/Public/...`\nand 33 citing `specs/...` -- is the intended consequence of immutability,\nnot an inconsistency to tidy up.\n\nThe restored comment paths are not stale in general: `specs/Public` is\ntracked as mode 120000, a symlink to `.`, so `specs/Public/<Spec>.md`\nresolves to `specs/<Spec>.md` on platforms with symlink support. It appears\nas a 1-byte text file only where `core.symlinks` is false, as on Windows.\nSix of the eight referenced targets resolve today; the other two\n(`Multi-Repository-Support.md` and `Task-Resource-Management.milestones.org`,\nnow under `milestones/`) moved on, which is expected for frozen comment text\nand is not a reason to touch the bytes.\n\nCollateral checks: `ah-notification-routing`'s `include_str!` of\n`0001_notifications.sql` is executed as DDL and never hashed, and the\nrestored line contains no `tenant_id` substring that the tenant-to-org\ntests rewrite (121/121 pass). The `MigrationChecksumRewrite` entries for\n20260616000001 / 20260616000002 derive `current_*_checksum()` from\n`include_bytes!`, so those values move with the restored bytes; the\nreleased `legacy_*_checksum_hex` constants name distinct earlier byte\nstates and still map forward correctly, and the tests assert against the\nderived value rather than a literal. The `e7d62955a-*.sha384`\ncompatibility manifests compare against database-recorded checksums, not\nfile bytes, and their pinned self-hashes are unchanged.\n\nTarget tests pass:\n  restored_historical_migrations_match_immutable_checksum_manifest\n  test_pre_agentharborfs_rebrand_migrations_are_byte_immutable\n\nSweep (ah-local-db, ah-domain-types, ah-credentials, ah-activation-store,\nah-migrate, ah-session-supervision): 778 run, 771 passed, 7 failed. The 7\nfailures are pre-existing and owned by other work:\n  ah-credentials claude::tests::concurrent_refreshes_exchange_a_rotating_token_once\n  ah-local-db::session_supervision_m1 effect_namespace_upgrade::test_session_supervision_effect_namespace_upgrade_preserves_legacy_effects\n  ah-local-db::session_supervision_m1 test_session_supervision_legacy_migration_fail_closed\n  ah-session-supervision::m0_baseline test_session_supervision_current_behavior_characterizations\n  ah-session-supervision::m0_baseline test_session_supervision_spec_traceability_complete\n  ah-session-supervision::m0_baseline test_session_supervision_tlc_model_and_negative_controls\n  ah-session-supervision::m0_baseline test_session_supervision_windows_atomic_tool_cache_publication\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-19T11:31:54Z",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/b1c0098f7461b41e32e805d7662963cda155e6b9"
+        },
+        "date": 1789822560297,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2771.71,
+            "unit": "ms",
+            "extra": "2772 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2771.71,
+            "unit": "ms",
+            "extra": "2772 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2349.15,
+            "unit": "ms",
+            "extra": "2349 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 11.4,
+            "unit": "ms",
+            "extra": "11 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2323.32,
+            "unit": "ms",
+            "extra": "2323 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.18,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.46,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.46,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 558.57,
+            "unit": "ms",
+            "extra": "559 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 95.51,
+            "unit": "ms",
+            "extra": "96 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 139.41,
+            "unit": "ms",
+            "extra": "139 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 303.72,
+            "unit": "ms",
+            "extra": "304 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 114,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 114,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 653.04,
+            "unit": "ms",
+            "extra": "653 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 91.5,
+            "unit": "ms",
+            "extra": "92 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 252.88,
+            "unit": "ms",
+            "extra": "253 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 319.35,
+            "unit": "ms",
+            "extra": "319 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
