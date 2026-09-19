@@ -4,11 +4,11 @@
 
 ---
 
-### 19) Workspace (`ah workspace`)
+## 19) Workspace (`ah workspace`)
 
 Commands for managing [Workspaces](../Workspaces.md). Workspaces are typically auto-detected, but these commands allow explicit management.
 
-#### ah workspace list
+### ah workspace list
 
 ```text
 ah workspace list [OPTIONS]
@@ -20,7 +20,7 @@ OPTIONS
   --format <text|json>       Output format (default: text)
 ```
 
-#### ah workspace show
+### ah workspace show
 
 ```text
 ah workspace show [NAME]
@@ -29,7 +29,7 @@ DESCRIPTION
   Show details about a workspace (repos, manager status, memory files).
 ```
 
-#### ah workspace create
+### ah workspace create
 
 ```text
 ah workspace create <PATH> [OPTIONS]
@@ -41,7 +41,7 @@ OPTIONS
   --name <NAME>              Friendly name for the workspace
 ```
 
-#### ah workspace delta apply
+### ah workspace delta apply
 
 ```text
 ah workspace delta apply --workspace <PATH> --file <DELTA_JSON>
@@ -53,7 +53,6 @@ DESCRIPTION
   provisioning.
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

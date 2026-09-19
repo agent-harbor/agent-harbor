@@ -4,12 +4,12 @@
 
 ---
 
-### 9b) Cloud LLM Chat & Agent (`ah chat`, `ah cloud-agent`)
+## 9b) Cloud LLM Chat & Agent (`ah chat`, `ah cloud-agent`)
 
 Commands for interactive chat sessions and cloud LLM agent integration using
 the browser automation infrastructure.
 
-#### ah chat
+### ah chat
 
 ```text
 ah chat [OPTIONS]
@@ -52,7 +52,7 @@ ah chat --service claude
 ah chat --service chatgpt --model gpt-4o
 ```
 
-#### ah cloud-agent
+### ah cloud-agent
 
 ```text
 ah cloud-agent [OPTIONS]
@@ -115,7 +115,6 @@ ah cloud-agent --service gemini --harness delegating --task-file task.md
 ah cloud-agent --service claude | ah acp --stdin
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

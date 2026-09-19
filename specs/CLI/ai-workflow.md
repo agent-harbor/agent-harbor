@@ -4,7 +4,7 @@
 
 ---
 
-### 9a) AI Ask & Research (`ah bundle`, `ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
+## 9a) AI Ask & Research (`ah bundle`, `ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
 
 Top-level commands for querying AI services and driving phase-oriented workflows from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented). See [Long-Horizon-Task-Execution.md SS Phase-Oriented CLI Commands](../Long-Horizon-Task-Execution.md#phase-oriented-cli-commands) for how these commands map to execution phases.
 
@@ -19,7 +19,7 @@ is the artifact and its convergence criterion: features → completeness, spec �
 plan → milestone-graph coherence, and (for `ah implement`) code → milestone completion.
 `ah task`/`ah implement` share the same `--loop` spectrum and `--auto-answer` boundary.
 
-#### ah bundle
+### ah bundle
 
 ```text
 ah bundle [OPTIONS] <NAME>
@@ -69,7 +69,7 @@ ah ask --attach-bundle commercial-model "Review the seat-charge model for contra
 ah bundle --list
 ```
 
-#### ah ask
+### ah ask
 
 ```text
 ah ask [OPTIONS] [QUESTION]
@@ -172,7 +172,7 @@ ah ask --deep-research "Latest advances in quantum error correction"
 ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ```
 
-#### ah research (feature-discovery lifecycle)
+### ah research (feature-discovery lifecycle)
 
 `ah research` mirrors `ah spec`: **discovery** is a rigid fan-out, **completeness
 refinement** is a first-class agentic campaign. Completeness is the research
@@ -278,7 +278,7 @@ ah research status
 ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ```
 
-#### ah spec (specification lifecycle)
+### ah spec (specification lifecycle)
 
 `ah spec` is a lifecycle command: **generation** is a rigid pipeline, **refinement**
 is a first-class agentic campaign. See [Spec-Writing.md](../Spec-Writing.md#ah-spec--command-architecture)
@@ -391,7 +391,7 @@ CONFIGURATION
   # Subsystems are named bundles — see [bundles.*] and `ah bundle`.
 ```
 
-> **This `--delivery` is not [`ah task`'s](#ah-task).**
+> **This `--delivery` is not [`ah task`'s](task.md#ah-task).**
 > The flag names collide; the vocabularies are disjoint and stay that way. A
 > refinement campaign's `--delivery` is a **per-round checkpoint policy inside a
 > campaign that is still running** — it answers "where do the edits round 3 just
@@ -418,7 +418,7 @@ ah spec refine commercial-model --reviewers chatgpt,gemini
 ah spec status
 ```
 
-#### ah plan (milestone plan lifecycle)
+### ah plan (milestone plan lifecycle)
 
 `ah plan` follows the same lifecycle shape as `ah spec` and `ah research`:
 **generation** (`new`) is a rigid/quick pass, **refinement** (`refine`) is a first-class
@@ -504,7 +504,7 @@ Manager's context is assembled on demand at that point and the boundary is appli
 > Implementation note: the `ah plan` clap surface currently exposes the single-command form;
 > the `new`/`refine` split above is the target shape shared with `ah spec`/`ah research`.
 
-#### ah implement (milestone execution)
+### ah implement (milestone execution)
 
 ```text
 ah implement [OPTIONS] [FILE] [MILESTONE_RANGE] [GUIDANCE]
@@ -725,8 +725,8 @@ it is invoked either by the planning workflow's implementation phase or directly
 by a user. `--loop` selects a point on the rigid↔dynamic spectrum (Axis A) and
 `--milestone-strategy` selects the inner per-milestone strategy (Axis B).
 Milestone closure is performed by
-[`ah review milestone`](#ah-review-milestone) — which delegates to the same
-check-then-close logic as [`ah milestone complete`](#ah-milestone-complete) —
+[`ah review milestone`](review.md#ah-review-milestone) — which delegates to the same
+check-then-close logic as [`ah milestone complete`](milestone.md#ah-milestone-complete) —
 not by editing `:status:` directly.
 
 ```bash
@@ -746,7 +746,7 @@ ah implement --dry-run
 ah implement --agent codex --file specs/MVP.milestones.org
 ```
 
-#### Multi-provider output format
+### Multi-provider output format
 
 **Single provider**: Stream directly to stdout (same as ask-expert).
 
@@ -786,7 +786,6 @@ ah implement --agent codex --file specs/MVP.milestones.org
 }
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
