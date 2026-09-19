@@ -2339,11 +2339,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1789799591,
-        "narHash": "sha256-wD2IWp/26Ofa91Oo7p7N9D2dXTLPmS8Ycwo4IqZ+OT0=",
+        "lastModified": 1789808120,
+        "narHash": "sha256-A73N5MQlAVI75Hx8tPe+1+yYePuEoic9dW0dRWsKRbQ=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "85d528270856fb389c3e17754dca6f906b620a7e",
+        "rev": "3d4ad758fa980868cd2cbe772dbb41765445f8d5",
         "type": "github"
       },
       "original": {
