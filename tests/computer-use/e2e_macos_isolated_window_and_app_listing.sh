@@ -851,17 +851,67 @@ fi
 # the `list-apps` control is the unprivileged leg — and pinning it here means a
 # future image on which root's view stops coinciding fails this check rather
 # than quietly turning that control into a weaker claim than it reads as.
+#
+# Bracketed, for the same reason the MCP comparisons above are. The isolated
+# count this used to be compared against was taken much earlier in the run, and
+# a live desktop launches and quits applications in between: the check flaked
+# once at root 26 against an isolated 22 read minutes before, and passed at
+# 26/26 on the retry. So the triple is isolated → root → isolated, and the
+# comparison is believed only when the two isolated reads agree; they close
+# exactly the interval the root read lands in. Settling a pair *before* the root
+# read would not close it. Retries are bounded and exhausting them is a `ko`
+# with both disagreeing reads left on disk, never a pass.
 
-vm "sudo $bundle_exec desktop list-apps --json" \
-  >"$work_dir/list-apps-ssh-root.json" 2>"$work_dir/list-apps-ssh-root.err"
-read -r app_root_kind app_root_total app_root_match <<<"$(count_named "$work_dir/list-apps-ssh-root.json" name)"
-if [[ "$app_root_kind" == "json" ]] &&
-  ((app_root_total == app_iso_total && app_root_match == app_iso_match)); then
+# `count_named`'s own exit status is kept, not just its output: it is a python3
+# heredoc, and a python3 that dies before printing leaves an empty substitution
+# whose fields read as 0 — which would compare equal to another 0 and certify a
+# comparison that never ran.
+counted() { # file key -> "<kind> <total> <matching>"
+  local out
+  if out="$(count_named "$1" "$2")" && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+  else
+    printf 'unreadable 0 0\n'
+  fi
+}
+
+root_bracket=1
+app_root_kind=unreadable app_root_total=0 app_root_match=0
+iso_before_total=0 iso_before_match=0 iso_after_total=0 iso_after_match=0
+for _ in $(seq 1 12); do
+  vm "sudo env $isolated_env $bundle_exec desktop list-apps --json" \
+    >"$work_dir/list-apps-bracket-before.json" 2>"$work_dir/list-apps-bracket-before.err"
+  read -r iso_before_kind iso_before_total iso_before_match \
+    <<<"$(counted "$work_dir/list-apps-bracket-before.json" name)"
+
+  vm "sudo $bundle_exec desktop list-apps --json" \
+    >"$work_dir/list-apps-ssh-root.json" 2>"$work_dir/list-apps-ssh-root.err"
+  read -r app_root_kind app_root_total app_root_match \
+    <<<"$(counted "$work_dir/list-apps-ssh-root.json" name)"
+
+  vm "sudo env $isolated_env $bundle_exec desktop list-apps --json" \
+    >"$work_dir/list-apps-bracket-after.json" 2>"$work_dir/list-apps-bracket-after.err"
+  read -r iso_after_kind iso_after_total iso_after_match \
+    <<<"$(counted "$work_dir/list-apps-bracket-after.json" name)"
+
+  if [[ "$iso_before_kind" == "json" && "$iso_after_kind" == "json" ]] &&
+    ((iso_before_total == iso_after_total && iso_before_match == iso_after_match)); then
+    root_bracket=0
+    break
+  fi
+  sleep 3
+done
+
+if ((root_bracket != 0)); then
+  ko "lsappinfo answers for privilege, not for the route" \
+    "the isolated application list never held still across a root read; last bracket ${iso_before_kind} $iso_before_total/$iso_before_match then ${iso_after_kind} $iso_after_total/$iso_after_match — see ${work_dir#"$repo_root"/}/list-apps-bracket-before.json and list-apps-bracket-after.json"
+elif [[ "$app_root_kind" == "json" ]] &&
+  ((app_root_total == iso_before_total && app_root_match == iso_before_match)); then
   ok "lsappinfo answers for privilege, not for the route" \
-    "root over SSH sees the same $app_root_total application(s) the isolated route does, so root-vs-root cannot be the control here"
+    "root over SSH sees the same $app_root_total application(s) the isolated route does, bracketed by two agreeing isolated reads, so root-vs-root cannot be the control here"
 else
   ko "lsappinfo answers for privilege, not for the route" \
-    "root: $app_root_kind $app_root_total/$app_root_match; isolated: $app_iso_total/$app_iso_match — the coincidence this file documents no longer holds"
+    "root: $app_root_kind $app_root_total/$app_root_match; isolated (bracketed): $iso_before_total/$iso_before_match — the coincidence this file documents no longer holds"
 fi
 
 results

@@ -2700,9 +2700,14 @@
 
 *** Verification
     - test_name: just computer-use-macos-isolated-session-contract
-      description: Integration test (=tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh=; =just computer-use-macos-isolated-session= runs it with the two below, and all three share =tests/computer-use/support/macos_executor_lib.sh=). Launch the AppKit fixture into the managed image's long-lived =agent-harbor= Aqua session, fetch its tree through *both* =ah desktop tree --json= and the MCP server's =desktop_get_tree=, normalize both with =tests/computer-use/support/normalize_tree.py= and require them to be identical. The *instrument* half runs everywhere, including Linux CI: =image.json= must still give the executor account a console auto-login session, the provisioner must still write both halves of it, the dispatcher must still run the *signed bundle executable* under launchctl (a wrapper script would move TCC's responsible process onto =/bin/sh= and silently lose the grant), and the MCP server must still execute through the shared provider rather than echoing. The *live* half carries three controls, because "two payloads are identical" is trivially true of two empty ones: the same command with the isolated backend *not* selected must fail (the current-user path is Appium Mac2, and the image ships no full Xcode); the MCP payload must have =role= and =children= and no =type=, so a reverted describe-only server is named rather than inferred; and a one-node perturbation of the CLI payload must make the same normalize-and-diff report a difference. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. The CLI read *polls until the tree settles* (two consecutive reads that normalize identically) rather than reading once: an AppKit application answers accessibility queries before its view hierarchy is finished, so an unsettled first read is a node short of the MCP read taken after it, and the comparison would report that one-node difference every run. The poll never converts a *comparison* failure into a pass: it only ever compares CLI reads against each other, never against the MCP payload, so a genuinely divergent tree still fails (verified by clicking the fixture after the poll settled — the run failed on =Status: Ready= vs =Status: Logged in=), and a tree that never settles is reported as a failure with its last payload on disk. It is, however, more permissive than a single read in one respect: an unparseable read is retried rather than failing immediately. Measured on a freshly built image (macOS 26.5 / 25F71, arm64): *15 passed, 0 failed*, 52 nodes, 24 440 bytes identical byte for byte.
+      description: Integration test (=tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh=; =just computer-use-macos-isolated-session= runs it with the two below, and all three share =tests/computer-use/support/macos_executor_lib.sh=). Launch the AppKit fixture into the managed image's long-lived =agent-harbor= Aqua session, fetch its tree through *both* =ah desktop tree --json= and the MCP server's =desktop_get_tree=, normalize both with =tests/computer-use/support/normalize_tree.py= and require them to be identical. The *instrument* half runs everywhere, including Linux CI: =image.json= must still give the executor account a console auto-login session, the provisioner must still write both halves of it, the dispatcher must still run the *signed bundle executable* under launchctl (a wrapper script would move TCC's responsible process onto =/bin/sh= and silently lose the grant), and the MCP server must still execute through the shared provider rather than echoing. The *live* half carries three controls, because "two payloads are identical" is trivially true of two empty ones: the same command with the isolated backend *not* selected must fail (the current-user path is Appium Mac2, and the image ships no full Xcode); the MCP payload must have =role= and =children= and no =type=, so a reverted describe-only server is named rather than inferred; and a one-node perturbation of the CLI payload must make the same normalize-and-diff report a difference. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. The CLI read *polls until the tree settles* (two consecutive reads that normalize identically) rather than reading once: an AppKit application answers accessibility queries before its view hierarchy is finished, so an unsettled first read is a node short of the MCP read taken after it, and the comparison would report that one-node difference every run. The poll never converts a *comparison* failure into a pass: it only ever compares CLI reads against each other, never against the MCP payload, so a genuinely divergent tree still fails (verified by clicking the fixture after the poll settled — the run failed on =Status: Ready= vs =Status: Logged in=), and a tree that never settles is reported as a failure with its last payload on disk. It is, however, more permissive than a single read in one respect: an unparseable read is retried rather than failing immediately. Measured on a freshly built image (macOS 26.5 / 25F71, arm64): *15 passed, 0 failed*, 52 nodes, 24 440 bytes identical byte for byte. *Two source checks have been added since that run*, for the image-family gate, which is a three-file contract each of whose files can be deleted alone while the other two still look intact: =image.json= declares the identity (=id=, =schemaVersion=, =isolatedSession.mechanism=), the provisioner stamps all three into the manifest it writes on the guest, and =macos_isolated.rs= refuses without them. The first check requires the provisioner to read the identity *from* =image.json= rather than retype it, to put it in the manifest, to pass the mechanism through as a variable rather than as a literal it need not live up to, and to =die= if =image.json= names a mechanism step 9 does not establish. The second requires =IMAGE_FAMILY=, =SUPPORTED_SCHEMA_VERSIONS=, =SUPPORTED_MECHANISM=, =BUNDLE_IDENTIFIER= and =DESIGNATED_REQUIREMENT_PREFIX= to equal =image.json='s own values, the gate to weigh the first three, =resolve()= to run the gate *and* =verify_installed_bundle()=, that function to actually *compare against* the last two and against the bundle's real cdhash (naming a constant in the refusal message it prints is not using it -- a looser spelling of this check passed a mutation that swapped the comparison for a weaker literal while leaving the message intact, which is why it is written as three expression patterns rather than three names), =ProvisionedHost= to obtain that answer from =codesign --verify -R=identifier= and to read =CDHash== and =designated => = back, the provisioner to record both of those in the manifest (or a freshly built guest would fail its own gate), and =active()= to go through =resolve= rather than round it into =from_manifest_value=. Both keep python3's exit status alongside its output (=|| flag=0=), the way checks 5 and 6 of the listings suite do, because the pass condition is empty output and a python3 that dies before printing would otherwise read as "found no problems"; that guard was itself exercised by moving =image.json= away, which turns both checks red with "the check could not run" rather than green. Each check was separately shown failing under a mutation of what it asserts — unstamping the manifest, reverting the mechanism to a literal, removing the step-9 guard, deleting the gate call from =resolve()=, drifting =IMAGE_FAMILY= from =image.json=, making =active()= parse the manifest directly, and dropping the bundle-verification clause — and passing again once restored. *Re-measured after the bundle clause was made a signature check*, with seven further mutations each shown red and then green again: drifting =BUNDLE_IDENTIFIER= from =image.json=; drifting =image.json='s =designatedRequirementPrefix= from the constant; weakening the anti-ad-hoc comparison to a literal while leaving its message intact; deleting the cdhash cross-check; reverting =ProvisionedHost= to a =codesign -dv= read with no =--verify -R=; and removing =cdhash= and then =designatedRequirement= from what the provisioner stamps. Source half re-measured on the host (macOS 26.5, arm64, no guest): *6 passed, 0 failed, 11 skipped*, up from 4/0/11. The *full-suite guest count has not been re-taken since*, so the 15/0 above remains the last live measurement and does not yet include these two.
       status: passing
       file: Justfile
+
+    - test_name: the_gate_refuses_a_host_that_is_not_the_managed_image
+      description: Unit tests for the image-family gate — the enforcement half of "macOS isolated mode is supported only on the managed executor image family". Both directions are asserted, because a gate is only meaningful if it can do each: the companion =the_gate_engages_on_the_managed_executor_image= requires =resolve()= to *accept* the exact document =provision-macos-executor-image.sh= step 10 writes (=uid= a string, because it comes out of =dscl=) and to hand back the session's real coordinates, and this one requires it to refuse *twelve* hosts that are not that image. Five are properties of the host: no manifest at all (an operator's laptop, where the backend would otherwise drive the operator's own Aqua session); a manifest path holding something that is not JSON; a manifest whose every declarative clause passes but at whose bundle path nothing is signed, which is what a manifest lifted off a guest looks like; a bundle sealed with an *ad-hoc* signature, which is the cheapest forgery escalation and needs no certificate, no keychain and no privileges; and a bundle whose cdhash is not the one the manifest recorded. The other seven are properties of the document, and live in a shared =refused_manifests()= list so the companion test below covers exactly the same set: no =image= block, which is what a guest built before the stamp existed has and what any other well-formed JSON at that path looks like; another image family's =image.id=; a schema version this build does not read; an =isolatedSession.mechanism= of =skylight-private-api=, the method M0.c Stage B measured to yield a uid-0 =loginwindow= session with no =gui/<uid>= for anybody; a recorded =designatedRequirement= that is not the bundle's; a =bundle.identifier= this build is not defined for; and a manifest that records no cdhash at all. Each refusal must name its own reason *and* carry the why and the remedy (the image-family rule, "the session this backend would drive is the operator's own", =build-macos-executor-image.sh=, =AH_MACOS_ISOLATED_MANIFEST=), so a bare =false= or a blanket refusal cannot pass. The identity source is injectable — an =ImageEvidence= trait with a =FakeHost= — rather than a hardcoded absolute path, so the whole *policy* is measurable on a host with no guest. =the_hand_written_manifest_and_a_touched_file_are_refused= is the regression test for the specific forgery that made this rewrite necessary: it builds the ten-line document a forger writes — every declarative clause correct, =account.uid= their own, =bundle.path= a path they chose — and requires refusal at each of the three rungs a forger would climb: nothing signed there, then an ad-hoc signature, then a certificate signature under a manifest that still declines to say which bundle it describes. =the_unvetted_parse_would_have_accepted_every_refused_manifest= closes the remaining hole and now earns its name: it iterates the whole shared list rather than one case, asserting for each that =IsolatedSession::from_manifest_value= (which knows nothing about image families) *does* accept the document =resolve()= rejects, so the gate is demonstrably strictly stronger than the parse and cannot be quietly replaced by it; it also asserts the list has not shrunk, since the test is only as strong as that list. *Four* tests exercise the *real* =ProvisionedHost= rather than the fake, because every test above would still pass if the real host reported the same thing for every path — which is precisely the defect this work fixed, one layer down, and then a second time: =the_real_host_does_not_mistake_a_touched_file_for_a_signed_bundle= stages a real =.app= with a =touch=ed executable in it and requires the real implementation to say "not signed" (asserting afterwards that the file the *old* check looked at really is there, so this is the check having changed rather than the fixture being wrong); =the_real_host_refuses_a_plain_ad_hoc_signature= ad-hoc-signs that same bundle with the real =codesign=, shows it does verify as the right identifier, and requires refusal naming the =# designated => = comment form — =codesign='s own signal that it *derived* the requirement rather than reading it out of the signature, which is why that marker is rejected rather than stripped; =the_real_host_refuses_an_ad_hoc_signature_that_claims_a_certificate_leaf= seals a certificate-leaf requirement into an ad-hoc signature with =-r=, asserts as its premise that =codesign -d -r-= really does print it back *uncommented and in the exact certificate shape*, and then requires refusal — the measurement that makes the anchor a =--verify -R= evaluation rather than a string comparison; and =the_real_host_refuses_a_bundle_whose_path_writes_its_own_requirement= stages an ad-hoc-signed bundle at a path whose *name* carries =\ndesignated => ...\n= and requires refusal, which is the regression test for the newline-injection bypass. All four use a real =.app= on disk and the real =/usr/bin/codesign=; none needs a certificate, a keychain or any privilege, which is exactly why the forgeries they model were cheap. Non-vacuous, thirteen ways, each shown failing and then passing again: skipping =verify_installed_bundle= entirely (three tests red); reverting =ProvisionedHost= to the pre-fix existence check that echoed the manifest's own values back (exactly the *four* real-host tests red, and nothing else — the sharpest single demonstration that the fake-host tests alone were not enough); dropping the bundle-path vetting and merging the two streams again (only the newline-injection test red); dropping the =--verify -R= proof step, i.e. trusting the printed requirement (only the sealed-claim test red); stripping the =# = marker instead of rejecting it (the plain-ad-hoc test and the parser test); weakening =certificate_leaf_hash= to a prefix match (the parser test and the forgery test); and letting =bundle.executable= escape the bundle (its own test); dropping the certificate-leaf clause (the ad-hoc case and the forgery test); dropping the cdhash cross-check (three tests); dropping the =BUNDLE_IDENTIFIER= clause (two); dropping the recorded-requirement cross-check (two); shrinking the shared refusal list (the "every refused manifest" test, by name); and making the gate refuse everything, which fails the *engage* test as well as two refusal tests, since a blanket "no" does not name the right reason. Measured on macOS 26.5 / arm64: the =use_cmd::desktop= unit suite runs *269 passed, 0 failed* (264 before the newline-injection follow-up, 261 before the signature check).
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs
 
     - test_name: just computer-use-macos-isolated-listings
       description: Integration test (=tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh=), for the last two verbs to be routed and, since the MCP wiring below, for both of their public entry points. The *source* half runs everywhere, including Linux CI, and has eleven checks: each verb's route must consult =macos_isolated::active()= *and* call the dispatching method (consulting it without calling through compiles and reads locally anyway), both routes must guard on =!running_inside()= so the dispatched job cannot dispatch a job, the CLI verb and the MCP tool must both go through =provider::list_windows= / =provider::list_apps= (two entry points that each read Launch Services or walk =AXUIElement= themselves agree on the day they are written and drift silently afterwards), both verbs must be *declared, mapped and executed* by the MCP server with every filter the CLI verb takes, the catch-all arm that names the still-unexecuted verbs must still =bail!= rather than answer =Ok(...)= -- read by bracket-matching the arm out of =execute_routed= and blanking its string literals, rather than by grepping the file, since a bare =grep -q 'anyhow::bail!'= is satisfied by unrelated =bail!=s elsewhere in =mcp_exec.rs= and a grep for the literal =other => Ok(= misses the identical =other => { ...; Ok(...) }=; note this is a *source shape* check and the behaviour itself is held by the Rust test =unimplemented_variants_still_fail_closed=, which asserts on the error an unexecuted verb actually returns -- =windows_argv= and =list_apps_argv= must spell out =--json=, =windows_argv= must forward all three filters, the boundary must re-parse through =parse_window_listing= / =parse_app_listing=, both listing types must carry =deny_unknown_fields=, and neither a listing schema nor a =DesktopRequest::Windows= variant may have appeared in =ah-domain-types=. The *live* half runs both routes for both verbs against a provisioned image (=AH_MACOS_EXECUTOR_VM=). Its controls are deliberately *different per verb*, because the two verbs degrade differently and one control would have been vacuous for the other: =windows= is compared root-to-root, because it walks =AXUIElement= and the unrouted leg is refused; =list-apps= is compared against an *unprivileged* SSH child, because =lsappinfo= answers for privilege rather than for TCC identity and a root-to-root comparison coincides. That coincidence is itself asserted, so the day it stops holding this test says so rather than quietly weakening the check next to it. Routing is additionally evidenced without reference to the payload: =/var/tmp/agent-harbor/isolated= is pre-created by the provisioner at image-build time, but at *run time* nothing recreates it except =IsolatedSession::dispatch=, so the test removes it before each verb and requires the verb to bring it back. The live half then reads both listings through the MCP server as well and requires the payloads to be *identical* to the CLI's, with each MCP read *bracketed* by two CLI reads -- CLI, then MCP, then CLI -- and the comparison believed only when the bracketing pair is byte-identical, the whole triple retried when it is not and the exhausted retry reported as a failure. Applications launch and windows move in a live session, so the equality is only ever true of a moment; settling a pair of CLI reads *before* the MCP read would leave the interval the MCP read lands in unchecked, which is exactly where the spurious difference comes from (see the unit-test entry below, where that mistake was caught and reproduced). The window comparison is filtered to the fixture on both sides, since an unfiltered pair would compare equal just as well with =--app= quietly dropped on one side, and a one-entry perturbation control proves the comparison can fail. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Source half measured on macOS 26.5 / arm64: *11 passed, 0 failed, 15 skipped*, with each of the eleven checks separately shown failing under a mutation of the condition it asserts. The fail-closed check was re-measured after it was tightened: it fails for both =other => Ok(json!({}))= and the multi-line =other => { ...; Ok(json!({})) }= that its previous grep spelling let through, and does *not* fail when the word =Ok(= appears inside the =bail!= message itself. *The live half has now been measured on a guest built fresh for it, and the five checks the MCP wiring added are measured for the first time.* Full-suite result on a freshly built managed image (macOS 26.5 / 25F71, arm64, =--no-graphics=): *26 passed, 0 failed, 0 skipped* -- the eleven source checks plus all fifteen live ones. The pre-MCP count on a freshly built image was *18 passed, 0 failed, 0 skipped*; the difference is exactly the eight checks the wiring added (three source, five live), and nothing that passed before regressed. The five new ones all pass: the MCP server *runs* =desktop_list_apps= and =desktop_windows= rather than describing them, each listing matches the CLI's byte for byte (1262 bytes for applications, 210 bytes for the fixture-filtered windows) with every MCP read bracketed by two agreeing CLI reads, and the perturbation control still fails the comparison on a single renamed entry. The guest was cloned from the pinned base by =build-macos-executor-image.sh= and rebooted once before the run; it was *never* re-provisioned onto an existing guest, which is the distinction that matters here -- in this milestone's own history a single-sourced live count of 26/0/0 on =just computer-use-macos-sr-tools= later reproduced as 11/1/14 precisely because the first run had been taken on a redeployed guest. The 26/0/0 above is a different suite that happens to have the same number of checks, and it too is still *single-sourced*: one guest, one party.
@@ -2749,10 +2754,93 @@
     mechanism that produces a working Aqua session headlessly, and a guest
     admits exactly one. So the managed image gives that single session to
     =agent-harbor=, and *isolation from the operator comes from the VM boundary
-    rather than from a second session on the same machine*. M3.c's outstanding
-    task — "macOS isolated mode is supported only on the managed executor image
-    family in version 1" — is a consequence of that measurement, not a policy
-    choice, and it is why the control-session test probes the host.
+    rather than from a second session on the same machine*. M3.c's requirement —
+    "macOS isolated mode is supported only on the managed executor image family
+    in version 1" — is a consequence of that measurement, not a policy choice,
+    and it is why the control-session test probes the host.
+
+    *And it is enforced rather than documented.* The consequence above reads
+    like a caveat, and for a long time it was treated as one: nothing gated
+    =AH_DESKTOP_SESSION_BACKEND=macos-isolated= on the image, so it engaged
+    anywhere. The reason that matters is the same single-session measurement
+    read the other way round. On an operator's own Mac the backend does *not*
+    fail to find an Aqua session — there is exactly one and it is theirs — so an
+    ungated backend types into their windows and captures their screen while
+    reporting that it is isolated. There is no error to notice, which is the
+    M0.d failure shape in a new place. =macos_isolated::active()= therefore
+    resolves through =ensure_managed_executor_image=, which requires the host's
+    provisioned-state manifest to assert the image family, a schema version the
+    binary reads, and the console-auto-login mechanism — and then through
+    =verify_installed_bundle=, which requires the bundle that manifest names to
+    be *really code-signed on this host*, as =image.json='s
+    =bundle.identifier=, with a designated requirement that is exactly
+    =image.json='s =bundle.designatedRequirementPrefix= followed by a
+    certificate hash and nothing further — and which the code is then made to
+    *satisfy* rather than merely print — and with the cdhash and requirement the
+    manifest recorded.
+
+    *That split is the whole point, and the first attempt got it wrong.* The
+    declarative clauses are the manifest describing itself, so a document plus
+    a =touch= satisfies all of them — the bundle clause was originally
+    =executable.is_file()= against a path *the manifest chose*, and a reviewer
+    duly forged a passing manifest in ten lines of JSON, pointed
+    =AH_MACOS_ISOLATED_MANIFEST= at it, and got their own Mac's running
+    applications back out of their own Aqua session. The fix is to anchor the
+    bundle clause in something the document does not get a vote in: the
+    identity and the requirement *shape* are compiled into =ah= from
+    =image.json=.
+
+    *The second attempt got it wrong too, in two ways that are worth recording
+    because both were measured, not argued.* First, the check read =codesign='s
+    stdout and stderr *merged* and scraped the first =designated => = line out
+    of them — and =codesign -d= prints =Executable=<bundle.path>= into that
+    stream, where =bundle.path= comes out of the manifest and macOS filenames
+    may contain newlines. An ad-hoc-signed bundle staged at a path named
+    =X\ndesignated => identifier "dev.agentharbor.ah" and certificate leaf =
+    H"..."\nY.app= therefore wrote its own designated requirement into the
+    output being parsed; on an ordinary workstation, with no certificate, no
+    keychain, no privileges and no =sudo=, the gate engaged and returned the
+    operator's own Aqua session (Chrome, Safari, Terminal). Second — and this
+    one survives merely splitting the streams — =codesign --sign -= accepts
+    =-r=, so an ad-hoc signature can *seal* a requirement naming a certificate
+    leaf it has no certificate for, and =codesign -d -r-= then prints it
+    **uncommented**, indistinguishable from a real one. No amount of reading the
+    printed requirement separates those.
+
+    So the anchor is no longer a string comparison. The requirement must be
+    exactly =identifier "dev.agentharbor.ah" and certificate leaf = H"<hash>"=
+    and nothing further (a prefix test accepts =... or cdhash H"<mine>"=, which
+    an ad-hoc signature satisfies); =ah= then rebuilds that sentence from the
+    compiled-in prefix plus the hash it has validated as hex, and has =codesign=
+    *evaluate it against the code*. An ad-hoc signature has no certificate chain
+    for that to succeed against. The =# designated => = comment form is rejected
+    outright rather than stripped — it is precisely how =codesign= says it
+    derived the requirement instead of reading it out of the signature — the
+    requirement is read from stdout alone, which =bundle.path= never reaches,
+    and the path itself is canonicalized and refused if it carries control
+    characters. =bundle.executable= is likewise required to be a plain relative
+    path inside the bundle the signature covers, since it names the program
+    launched in the executor's session. Passing now means having performed steps
+    2, 3 and 10 of the provisioner.
+
+    *It is not, and is not claimed to be, a boundary against the host's own
+    administrator.* Somebody willing to mint a code-signing identity and make it
+    trusted — which takes their own authentication rather than root as such,
+    since =codesign= will not sign with an identity that is not valid for code
+    signing — can sign a bundle as =dev.agentharbor.ah= and describe it
+    truthfully, and can equally patch the check out. No purely local check can
+    do better. The property defended is
+    narrower and worth stating exactly, because the decision below rests on it:
+    isolated mode engages neither *by accident* nor *on the strength of an
+    assertion*, only on a host where the signing work was really done. The
+    three files that make up the contract (=image.json= declares, steps 2/3/9/10
+    of the provisioner establish and stamp, the routing code refuses) are pinned
+    against each other by two source checks in the session-contract suite,
+    because any one of them can be deleted while the other two still look
+    intact. The manifest override =AH_MACOS_ISOLATED_MANIFEST= is kept as the
+    *only* way past the gate: it lets an operator on a genuinely
+    hand-provisioned host point at that host's manifest, and everything the gate
+    checks is then true of it.
 
     *The session is now an image property.* =image.json= gained an
     =isolatedSession= block (mechanism, auto-login user, the =gui/<uid>= and
@@ -2817,6 +2905,27 @@
     =CFEqual= to the *application* and returns
     =kAXErrorAttributeUnsupported (-25205)= for =AXPosition=, =AXSize= and
     =AXSubrole=, so nothing below the window is reachable.
+
+    *Exactly one reboot, and the symptom does not always come with a MiniBuddy.*
+    A second way into the same =-25205= shape was measured afterwards, and it is
+    not a stale guest: the provisioner contains no =reboot= and no =shutdown
+    -r=, console auto-login takes effect on the *next* boot, so exactly *one*
+    reboot belongs between provisioning and measuring. A guest booted twice
+    reaches the executor account's *second* post-provisioning console login and
+    comes back with the contract suite at *15 passed / 2 failed*, the screenshot
+    suite at *19 / 2 / 4*, and none of the fixture's golden controls anywhere in
+    a 7738-node tree — with *no =Setup Assistant= process running at all*. The
+    contract suite's diagnostic used to attribute this failure shape to Setup
+    Assistant and now does not: it says "this is not the executor account's
+    first post-provisioning console login", which both causes share, and names
+    the same remedy for both. *And the second boot is not always one somebody
+    performed.* A guest built to verify the image-family gate auto-rebooted
+    roughly six minutes into first boot with nothing having asked it to, which
+    put the same =-25205= shape under a suite mid-run (see M3.d's screenshot
+    verification entry for that measurement). So "exactly one reboot" is a
+    property to *check* before trusting a measurement — the run has to complete
+    inside the first login window — and not merely a rule for the operator to
+    follow.
 
     That symptom reads exactly like a broken accessibility reader or a
     macOS-version regression, and it is neither. An intermediate M3.c note
@@ -2916,7 +3025,7 @@
     in-process channel that could fake it.
 
 *** Key Source Files
-    - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= — the isolated-session route: manifest discovery, the =launchctl bootstrap gui/<uid>= dispatcher, the in-session/out-of-session split, and the argv each verb dispatches
+    - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= — the isolated-session route: the image-family gate (=resolve= / =ensure_managed_executor_image=), manifest discovery, the =launchctl bootstrap gui/<uid>= dispatcher, the in-session/out-of-session split, and the argv each verb dispatches
     - =crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs= — MCP =tools/call= execution through the same provider the CLI verbs use
     - =crates/ah-cli/src/use_cmd/desktop/mcp_server.rs= — the =tools/call= wiring, and the =--stdio= flag every caller already spelled
     - =crates/ah-cli/src/use_cmd/desktop/provider.rs= — platform dispatch, with the macOS isolated row
@@ -2924,7 +3033,7 @@
     - =crates/ah-cli/src/use_cmd/desktop/convenience.rs= — =ah desktop list-apps=, same
     - =crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs= — =WindowInfo= and =MacAppSummary=, the macOS listing shapes the dispatch boundary re-parses through
     - =nix/vm-recipes/macos-executor/image.json= — the =isolatedSession= block: mechanism, auto-login user, dispatch entry points, and why there is only one Aqua session
-    - =nix/vm-recipes/macos-executor/provision-macos-executor-image.sh= — establishes the session (auto-login), suppresses Setup Assistant, installs =/usr/local/bin/ah-isolated=
+    - =nix/vm-recipes/macos-executor/provision-macos-executor-image.sh= — establishes the session (auto-login), suppresses Setup Assistant, installs =/usr/local/bin/ah-isolated=, and stamps the image-family identity the gate keys on into the manifest
     - =tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh= — the CLI/MCP contract test
     - =tests/computer-use/e2e_macos_primary_control_session_is_not_perturbed.sh= — the control-session test
     - =tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh= — the =windows= / =list-apps= routing test, with a per-verb control
@@ -2990,7 +3099,138 @@
       =tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh= pin all
       of this down; *the live half of that wiring is now measured on a guest*,
       and all five new live checks pass — see the verification entry.
-    - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1. *Now measured rather than assumed:* a macOS guest admits exactly one Aqua session, so isolation from an operator's session requires a separate machine.
+    - [X] Treat macOS isolated mode as supported only on the managed executor
+      image family in version 1. *Enforced in code now, not merely recorded.*
+      M0.c Stage B measured *why* the restriction exists — a macOS host admits
+      exactly one Aqua session, so isolation from an operator's session requires
+      a separate machine — and that made this task read as un-actionable, since
+      no further measurement satisfies it. It is not a measurement, it is an
+      enforcement gate, and nothing in the tree held it: until now
+      =AH_DESKTOP_SESSION_BACKEND=macos-isolated= engaged on *any* macOS host.
+      That is worse than a plain failure, because on an operator's own Mac the
+      backend does not fail to find a session — it finds *theirs*, and would
+      type into their windows and capture their screen while reporting that it
+      was isolated.
+      =macos_isolated::active()= now resolves through a gate (=resolve= →
+      =ensure_managed_executor_image= → =verify_installed_bundle=) that refuses
+      unless the host carries the managed image's provisioned-state manifest
+      *and* that manifest asserts three things the provisioner genuinely
+      establishes — =image.id= equal to =image.json='s own =id=; an
+      =image.schemaVersion= this build reads; =isolatedSession.mechanism= =
+      =console-auto-login=, the only mechanism measured to put the host's single
+      Aqua session in the executor account's hands (step 9 of the provisioner
+      now refuses to run if =image.json= names any other, so the stamp cannot
+      outrun what the script does) — *and* unless the bundle it names is really
+      signed on this host. The refusal names the reason and the remedy rather
+      than being a bare =false=.
+      *The bundle clause is the one worth being exact about, because two
+      attempts at it were wrong and four files said otherwise each time.* It was
+      first =executable.is_file()=, against a path *the manifest itself
+      supplied*, so the whole gate reduced to a document that describes itself
+      plus a =touch=; a reviewer forged a passing manifest in ten lines of JSON
+      and got their own Mac's running applications back out of their own Aqua
+      session, which is precisely the outcome the gate exists to prevent. The
+      second attempt made it a signature check but read the answer by scraping
+      =codesign='s stdout and stderr *merged* — and =codesign -d= prints
+      =Executable=<bundle.path>= there, with =bundle.path= out of the manifest
+      and macOS filenames free to contain newlines, so an ad-hoc-signed bundle
+      at a path named =X\ndesignated => ...\nY.app= wrote the requirement it
+      wanted into the stream being parsed and the same bypass came back. Both
+      were reproduced on an ordinary workstation with no certificate, no
+      keychain, no privileges and no =sudo=.
+      It is now: =codesign --verify --strict -R=identifier
+      "dev.agentharbor.ah"= against the bundle directory; the designated
+      requirement read from *stdout alone* (which the path never reaches), with
+      the =# designated => = comment form — =codesign='s own way of saying it
+      *derived* the requirement rather than reading it out of the signature —
+      rejected outright rather than stripped; that requirement required to be
+      exactly =identifier "dev.agentharbor.ah" and certificate leaf = H"<hash>"=
+      and nothing further; and then the load-bearing step, a second =codesign
+      --verify -R= against that requirement *rebuilt by =ah= from the compiled-in
+      prefix plus the validated hash*. That last step is what a string
+      comparison cannot do: =codesign --sign -= accepts =-r=, so an ad-hoc
+      signature can seal — and print back uncommented — a requirement naming a
+      certificate leaf it has no certificate for. It cannot *satisfy* one, there
+      being no certificate chain behind it. The cdhash and requirement are still
+      required to be the ones the manifest recorded, the =bundle.path= is
+      canonicalized and refused if it carries control characters, and
+      =bundle.executable= must be a plain relative path inside the signed
+      bundle. *The anchors are compiled in from =image.json=, not read from the
+      document being judged*, which is what the manifest cannot move. Passing
+      the gate therefore requires having performed steps 2, 3 and 10 of the
+      provisioner.
+      *What that does not claim.* It is not a boundary against the machine's own
+      administrator: somebody willing to mint a code-signing identity and make
+      it trusted — which takes their own authentication rather than root as
+      such — can sign a bundle as
+      =dev.agentharbor.ah= and describe it truthfully, and can equally patch the
+      check out of =ah=. No purely local check can do better, and pretending
+      otherwise is what the previous wording did. The property defended is that
+      isolated mode engages neither *by accident* — a stray export in a shell
+      profile, an environment inherited from a CI job — nor *on the strength of
+      an assertion*: only on a host where the signing work was really done.
+      *No boolean override was added, deliberately*, and that decision rests on
+      the narrower claim above rather than on the disproven one.
+      =AH_MACOS_ISOLATED_MANIFEST= is already the override surface, and somebody
+      running a hand-provisioned executor gets through it because everything the
+      gate checks is true of their host. A force flag would be strictly weaker:
+      its only possible use is to engage isolated mode on a host where those
+      things are *not* true, which is the accident above. An escape hatch whose
+      sole function is to reproduce the failure is not an escape hatch.
+      The in-session leg is unaffected: it runs on the image by definition, and
+      the dispatched LaunchAgent already carries =AH_MACOS_ISOLATED_MANIFEST=.
+      Both directions are unit-tested off a guest through an injectable
+      =ImageEvidence= seam, and the three-file contract (=image.json= declares,
+      the provisioner stamps, =macos_isolated.rs= refuses) is pinned by two new
+      source checks in the session-contract suite — see the two verification
+      entries.
+      *One consequence to know before running anything on an existing guest:*
+      a guest provisioned before this change has a manifest with no =image=
+      block, so =ah= now *refuses* isolated mode on it and says so by name. The
+      recipe's standing rule already is to build fresh rather than
+      re-provision, and a fresh build stamps the identity; but any guest still
+      lying around from an earlier run has to be rebuilt before the M3.c and
+      M3.d live halves will run against it again. *The signature check needs no
+      further rebuild beyond that:* =bundle.cdhash= and
+      =bundle.designatedRequirement= have been in the manifest since step 10 was
+      written, and step 3 has always signed the bundle with a real code-signing
+      certificate, so the guest that was measured passing this gate satisfies
+      the tightened bundle clause with no change to the provisioner. The one new
+      run-time dependency is =/usr/bin/codesign=, which the provisioner itself
+      already uses in steps 2–4 and 10; a host where it cannot run is refused
+      with a message saying so rather than being reported as a failed signature.
+      *The live legs have since been exercised on a guest, but not cleanly
+      enough to close the task* — see the outstanding task below and M3.c's
+      status.
+    - [ ] Re-measure the three M3.c suites on a *freshly built* guest now that
+      the image-family gate exists. What is unmeasured is narrow and specific:
+      the gate's *positive* leg on a real image — that the manifest
+      =provision-macos-executor-image.sh= actually writes carries the =image=
+      block, and that isolated mode therefore still engages on a guest built by
+      the documented procedure. The manifest writer was dry-run with the
+      provisioner's own argv and produces exactly the document the gate's unit
+      test accepts, and the source checks hold the three files together, but
+      neither of those is a guest. Nothing else about this milestone changed, so
+      the expectation is that the live halves reproduce unchanged (15/0 for the
+      contract suite, 26/0/0 for the listings suite); this milestone's own
+      history — a single-sourced live 26/0/0 that later reproduced as 11/1/14 —
+      is why that expectation is written down as a task rather than assumed.
+      *A guest was built for exactly this and the positive leg did engage on
+      it*, with the live halves reported at =17/0/0= for the contract suite (the
+      expected 15 plus the two source checks this change adds), =26/0/0= for the
+      listings suite, =21/0/0= for image verification and =10/0/0= for session
+      control. That is the result the task asked for, and it is deliberately
+      *not* being taken as closing it: the same guest is now known to have
+      auto-rebooted about six minutes into first boot, which put the M3.d
+      screenshot suite into the executor account's second console login mid-run
+      (=23/0/1= plus a failure — see M3.d's verification entry). The counts
+      above are internally consistent with having been taken before that reboot,
+      since the second-login pathology produces failures rather than clean
+      sweeps, but "consistent with" is inference and the milestone's own history
+      above is what that inference costs when it is wrong. What remains is one
+      clean guest — one whose run demonstrably completes inside the first login
+      window — reproducing those four counts. This is what holds =:status:= at
+      =partially_completed=.
 
 ** M3.d: macOS isolated screenshot/recording and RustDesk
    :PROPERTIES:
@@ -3004,7 +3244,7 @@
 
 *** Verification
     - test_name: just computer-use-macos-isolated-screenshot-recording
-      description: Integration test (=tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh=; shares =tests/computer-use/support/macos_executor_lib.sh= with the three M3.c suites). Capture a screenshot and a three-second recording of an animating AppKit fixture inside the managed image's isolated Aqua session, pull both artifacts back to the host, and require the bytes to agree with the manifest that described them. The *source* half runs everywhere, including Linux CI, and pins eight things a future edit could silently undo: that both verbs still have a macOS arm rather than a =bail!=; that the capture re-reads and decodes the file it wrote instead of trusting =screencapture='s exit status; that a dispatched capture still refuses a relative =--output= (the inner leg is a LaunchAgent whose working directory is =/=); that the dispatched argv still spells out =--json=, because the dispatch boundary carries an =ArtifactManifest= and not prose; that the M1.c manifest is still the only artifact schema in =crates/=; that macOS still leaves =frameCount= *absent* rather than copying Linux's assumed 30 fps; that the fixture's animation is still opt-in and still outside the accessibility tree; and the four RustDesk clauses. The *live* half measures the chain on a provisioned guest and carries four controls, because "a file exists" is trivially true of a capture that measured nothing: the same capture with the isolated backend *not* selected must fail (it is attributed to =sshd=, whose blanket grants this image revokes, so it is the isolated route that is the discriminator); a click driven through the automation path must change *both* the tree and the screenshot bytes, so the capture is provably of the live session rather than a cached or synthetic frame; two frames extracted 0.5 s and 2.5 s into the recording must *differ*, because a three-second video of a frozen screen is a perfectly valid movie and a worthless recording; and a zero-byte file plus a real pre-=moov= prefix of the very recording that passed must both be *rejected* by the same probe. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Measured on a freshly built image (macOS 26.5 / 25F71, arm64, =--no-graphics=): *24 passed, 0 failed, 1 skipped* — the one skip being the blocked roundtrip itself, whose stated reason is each of the four clauses measured above it. The screenshot was *2048x1536, 3 531 377 bytes*; the recording was *H.264 Main, 2048x1536, 2.986667 s, 75 frames at 25 fps, 2 500 455 bytes* in a QuickTime container, and =ffprobe='s duration and dimensions matched the manifest's to six decimal places because both are the same =mvhd= and =tkhd=. *That count was single-sourced; it has since been re-measured on a second, independently built guest, and it reproduced.* Same suite, same image recipe, a guest cloned fresh from the pinned base rather than redeployed: *24 passed, 0 failed, 1 skipped* again, with the same skip and the same stated reason. The screenshot was *2048x1536, 3 531 124 bytes*; the recording was *2048x1536, 2.986667 s, 2 514 060 bytes*. Dimensions reproduce exactly; nothing else about the bytes does, and the milestone deliberately does not claim it should. A *third* independently built guest measured the same suite at =24 passed, 0 failed, 1 skipped= with a *3.003333 s* recording of *91 frames at ~29.84 fps* — so duration (which quantizes at 1/600 s), frame count and frame rate all vary run to run. That third guest was measured twice, and the variation is not even between guests: its own two runs differed by ~5.7% in screenshot bytes and ~57% in recording bytes. Treating the first pair's identical duration and its 0.01%/0.5% byte agreement as corroboration would have been reading coincidence as evidence. What is load-bearing is only this: no two captures are byte-identical, because a byte-identical repeat is what a cached or synthetic frame would produce. Motion itself is asserted directly rather than inferred from size — the suite requires two frames 0.5 s and 2.5 s apart to differ, and the third guest tracked the fixture's animated block by green-channel centroid across the clip (*305 -> 426 -> 543 -> 672 -> 770 px*, then wrapping to *123 -> 230 -> 350 -> 465 -> 582*), which is the =--animate= sweep and not a still frame.
+      description: Integration test (=tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh=; shares =tests/computer-use/support/macos_executor_lib.sh= with the three M3.c suites). Capture a screenshot and a three-second recording of an animating AppKit fixture inside the managed image's isolated Aqua session, pull both artifacts back to the host, and require the bytes to agree with the manifest that described them. The *source* half runs everywhere, including Linux CI, and pins eight things a future edit could silently undo: that both verbs still have a macOS arm rather than a =bail!=; that the capture re-reads and decodes the file it wrote instead of trusting =screencapture='s exit status; that a dispatched capture still refuses a relative =--output= (the inner leg is a LaunchAgent whose working directory is =/=); that the dispatched argv still spells out =--json=, because the dispatch boundary carries an =ArtifactManifest= and not prose; that the M1.c manifest is still the only artifact schema in =crates/=; that macOS still leaves =frameCount= *absent* rather than copying Linux's assumed 30 fps; that the fixture's animation is still opt-in and still outside the accessibility tree; and the four RustDesk clauses. The *live* half measures the chain on a provisioned guest and carries four controls, because "a file exists" is trivially true of a capture that measured nothing: the same capture with the isolated backend *not* selected must fail (it is attributed to =sshd=, whose blanket grants this image revokes, so it is the isolated route that is the discriminator); a click driven through the automation path must change *both* the tree and the screenshot bytes, so the capture is provably of the live session rather than a cached or synthetic frame; two frames extracted 0.5 s and 2.5 s into the recording must *differ*, because a three-second video of a frozen screen is a perfectly valid movie and a worthless recording; and a zero-byte file plus a real pre-=moov= prefix of the very recording that passed must both be *rejected* by the same probe. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Measured on a freshly built image (macOS 26.5 / 25F71, arm64, =--no-graphics=): *24 passed, 0 failed, 1 skipped* — the one skip being the blocked roundtrip itself, whose stated reason is each of the four clauses measured above it. The screenshot was *2048x1536, 3 531 377 bytes*; the recording was *H.264 Main, 2048x1536, 2.986667 s, 75 frames at 25 fps, 2 500 455 bytes* in a QuickTime container, and =ffprobe='s duration and dimensions matched the manifest's to six decimal places because both are the same =mvhd= and =tkhd=. *That count was single-sourced; it has since been re-measured on a second, independently built guest, and it reproduced.* Same suite, same image recipe, a guest cloned fresh from the pinned base rather than redeployed: *24 passed, 0 failed, 1 skipped* again, with the same skip and the same stated reason. The screenshot was *2048x1536, 3 531 124 bytes*; the recording was *2048x1536, 2.986667 s, 2 514 060 bytes*. Dimensions reproduce exactly; nothing else about the bytes does, and the milestone deliberately does not claim it should. A *third* independently built guest measured the same suite at =24 passed, 0 failed, 1 skipped= with a *3.003333 s* recording of *91 frames at ~29.84 fps* — so duration (which quantizes at 1/600 s), frame count and frame rate all vary run to run. That third guest was measured twice, and the variation is not even between guests: its own two runs differed by ~5.7% in screenshot bytes and ~57% in recording bytes. Treating the first pair's identical duration and its 0.01%/0.5% byte agreement as corroboration would have been reading coincidence as evidence. What is load-bearing is only this: no two captures are byte-identical, because a byte-identical repeat is what a cached or synthetic frame would produce. Motion itself is asserted directly rather than inferred from size — the suite requires two frames 0.5 s and 2.5 s apart to differ, and the third guest tracked the fixture's animated block by green-channel centroid across the clip (*305 -> 426 -> 543 -> 672 -> 770 px*, then wrapping to *123 -> 230 -> 350 -> 465 -> 582*), which is the =--animate= sweep and not a still frame. *A fourth guest — the one built to verify M3.c's image-family gate — did not measure this suite clean, and that is recorded here rather than rounded away:* it came back *23 passed, 0 failed, 1 skipped plus 1 failure*, not the 24/0/1 above. The cause was found and it is not the capture path: the base image *auto-rebooted roughly six minutes into first boot*, so the suite's later checks ran against the executor account's *second* console login and hit exactly the =-25205= broken-AX shape documented under M3.c ("Exactly one reboot") — the fixture window present with =bounds:null=, the AX tree self-recursive with no controls reachable. The other 23 checks, taken before the reboot, passed. This *corroborates* the reboot diagnostic that M3.c's change adds rather than contradicting it, but it is not a clean measurement of this suite and is not claimed as one. The three 24/0/1 runs above stand on their own guests; what this fourth guest establishes is the operational precondition, which the earlier three met implicitly and this one did not: *a clean run requires the suite to complete inside the first login window*. Note the failure mode the reboot exposes is not only an operator rebooting twice — a freshly built guest can reach its second console login on its own, with nobody having rebooted it.
       status: passing
       file: Justfile
 

@@ -17,9 +17,80 @@
 //!   image's `agent-harbor` account, established at boot and outliving every
 //!   SSH connection (Stage B proved the persistence), and
 //! * isolation from the operator is provided by the **VM boundary**, not by a
-//!   second session on the same machine. M3.c's outstanding task — "macOS
-//!   isolated mode is supported only on the managed executor image family" —
-//!   is a consequence of that, not a policy choice.
+//!   second session on the same machine. M3.c's requirement — "macOS isolated
+//!   mode is supported only on the managed executor image family" — is a
+//!   consequence of that, not a policy choice.
+//!
+//! # Why that requirement is enforced here rather than documented
+//!
+//! It is not a caveat, it is a safety property, and the failure it prevents is
+//! silent. `AH_DESKTOP_SESSION_BACKEND=macos-isolated` on an operator's own Mac
+//! does not fail to find an isolated session — there *is* exactly one Aqua
+//! session on a Mac, and it is the operator's. A backend that engaged anyway
+//! would type into the operator's windows and screenshot the operator's screen
+//! while reporting that it was isolated. So [`active`] *refuses* unless the host
+//! it is running on carries the managed image's own provisioned-state manifest:
+//! see [`resolve`] for what the manifest has to assert, and [`refuse`] for what
+//! the operator is told.
+//!
+//! # What the gate proves, and what it does not
+//!
+//! Be precise about this, because the strength of the claim is what the next
+//! two sections rest on.
+//!
+//! Three of the gate's clauses are the manifest describing itself — image
+//! family, schema version, isolation mechanism — and a document that describes
+//! itself can be written. (`bundle.identifier` reads like a fourth, but it is
+//! checked against `BUNDLE_IDENTIFIER`, compiled in from `image.json`, so the
+//! manifest gets no say in it.) The load-bearing clause is not: the bundle
+//! the manifest names has to be **really signed, with a code-signing
+//! certificate, as `dev.agentharbor.ah`**, and its cdhash and designated
+//! requirement have to be the ones the manifest recorded. That expectation is
+//! compiled into this binary from `image.json`, not read out of the document
+//! being judged, so the document cannot relax it. See
+//! [`verify_installed_bundle`] for the clause-by-clause argument.
+//!
+//! An *ad-hoc* signature — the one anybody can make, with no certificate, no
+//! keychain and no privileges — is refused, and it is worth being exact about
+//! *why*, because the obvious reason is not quite the true one. Left to itself
+//! an ad-hoc signature designates `cdhash H"…"`, which is not the shape. But
+//! `codesign --sign -` also accepts `-r=…`, and will happily seal a sentence
+//! naming a certificate leaf it does not have; that sentence then prints back
+//! exactly like a real one. What an ad-hoc signature cannot do is *satisfy* it.
+//! So the check does not compare the printed requirement — it rebuilds the
+//! requirement from the compiled-in prefix and asks the system's own
+//! code-signing machinery to evaluate it against the code. There is no
+//! certificate chain behind an ad-hoc signature for that evaluation to succeed
+//! against.
+//!
+//! Two further things a forger controls are therefore treated as hostile rather
+//! than as data: `bundle.path`, which is a *filename* and so may contain
+//! newlines that write extra lines into the output of the tool being asked
+//! about it (see [`vetted_bundle_path`] — this was a working bypass), and
+//! `bundle.executable`, which names the program that gets launched inside the
+//! session and is required to stay inside the bundle the signature covers.
+//!
+//! So passing the gate means having done steps 2, 3 and 10 of
+//! `provision-macos-executor-image.sh`: mint the identity, sign the bundle,
+//! stamp the manifest. What it does **not** mean is that the host's own
+//! administrator could not arrange all of that deliberately. They could, and no
+//! purely local check can say otherwise — the same person can patch this file.
+//! The property defended here is that isolated mode never engages by *accident*
+//! and never on the strength of an *assertion*: only on a host where the
+//! signing work was actually done.
+//!
+//! # Why there is no `AH_MACOS_ISOLATED_FORCE`
+//!
+//! There already is an override, and it is the honest one: [`MANIFEST_ENV`]
+//! points the gate at a manifest of the operator's choosing. Somebody running a
+//! hand-provisioned executor — one with the signed bundle really installed —
+//! can point the gate at its manifest and be let through, because everything
+//! the gate checks is true of that host. A one-word boolean would be strictly
+//! weaker: its entire purpose would be to engage isolated mode on a host where
+//! those things are *not* true, which is precisely the accident — a stray
+//! export in a shell profile, an environment inherited from a CI job — that the
+//! gate exists to stop. An escape hatch whose only use is to reproduce the
+//! failure is not an escape hatch.
 //!
 //! # Why work is dispatched through launchd rather than just run
 //!
@@ -104,6 +175,56 @@ pub const MANIFEST_ENV: &str = "AH_MACOS_ISOLATED_MANIFEST";
 /// Where `provision-macos-executor-image.sh` writes the manifest.
 pub const DEFAULT_MANIFEST: &str = "/opt/agent-harbor/image-manifest.json";
 
+/// The one image family macOS isolated mode is supported on in version 1.
+///
+/// Mirrors `id` in `nix/vm-recipes/macos-executor/image.json`, which is where
+/// the provisioner reads it from when it stamps the manifest. The two spellings
+/// are held together by the M3.c session-contract suite rather than by hand.
+pub const IMAGE_FAMILY: &str = "macos-executor";
+
+/// Manifest schema versions this build knows how to read.
+///
+/// Mirrors `schemaVersion` in `image.json`. A future image that changes what
+/// the manifest asserts bumps it, and an `ah` that predates the change refuses
+/// rather than interpreting the new document with the old rules.
+const SUPPORTED_SCHEMA_VERSIONS: &[u64] = &[1];
+
+/// The isolation mechanism M0.c Stage B measured and M3.c is scoped to.
+///
+/// This is the clause that makes the gate mean "isolated" rather than merely
+/// "provisioned": console auto-login for the executor account is what puts the
+/// single Aqua session in *its* hands instead of the operator's. A manifest
+/// claiming some other mechanism describes an arrangement nobody has measured.
+const SUPPORTED_MECHANISM: &str = "console-auto-login";
+
+/// The code identity the managed image signs its bundle with, and that its TCC
+/// rows are keyed to.
+///
+/// Mirrors `bundle.identifier` in `image.json`. Compiled in **on purpose**: it
+/// is the one clause of the bundle check that is not read out of the manifest,
+/// so a hand-written manifest cannot move the target to an identity its author
+/// happens to be able to produce. See [`verify_installed_bundle`].
+pub const BUNDLE_IDENTIFIER: &str = "dev.agentharbor.ah";
+
+/// What the designated requirement of a bundle signed the way step 3 of
+/// `provision-macos-executor-image.sh` signs it begins with.
+///
+/// Mirrors `bundle.designatedRequirementPrefix` in `image.json`. The
+/// `certificate leaf = H"…"` clause is the load-bearing half, but note what
+/// carries the weight: not that a bundle *prints* this sentence, but that it
+/// **satisfies** it. A designated requirement is a sentence the signer chose,
+/// and `codesign --sign - -r=…` lets an ad-hoc signature choose this one; what
+/// no ad-hoc signature has is a certificate chain for the system to evaluate it
+/// against. So this constant is used twice — to recognise the shape, and to
+/// rebuild the requirement that [`ProvisionedHost::bundle_code_identity`] makes
+/// the code prove.
+const DESIGNATED_REQUIREMENT_PREFIX: &str =
+    "identifier \"dev.agentharbor.ah\" and certificate leaf = H\"";
+
+/// The tool the bundle check consults. Absolute: this runs inside a LaunchAgent
+/// whose `PATH` is launchd's, not a login shell's.
+const CODESIGN: &str = "/usr/bin/codesign";
+
 /// Scratch directory for dispatched jobs' plists and captured output.
 const DISPATCH_DIR: &str = "/var/tmp/agent-harbor/isolated";
 
@@ -124,6 +245,10 @@ pub struct IsolatedSession {
     pub account: String,
     /// Its uid — the `<uid>` in `gui/<uid>` and `launchctl asuser <uid>`.
     pub uid: u32,
+    /// The bundle directory itself — what `codesign` sealed, and therefore what
+    /// the gate verifies. The executable inside it is what gets *run*; the
+    /// signature covers the bundle.
+    pub bundle_path: PathBuf,
     /// The signed bundle executable. Dispatched jobs run *this* path, because
     /// it is the code identity TCC holds the grant for.
     pub bundle_executable: PathBuf,
@@ -139,21 +264,11 @@ pub fn manifest_path() -> PathBuf {
 }
 
 impl IsolatedSession {
-    /// Parse the manifest `provision-macos-executor-image.sh` wrote.
-    pub fn from_manifest(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("read the executor image manifest at {}", path.display()))?;
-        let doc: serde_json::Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse the executor image manifest at {}", path.display()))?;
-        Self::from_manifest_value(&doc).with_context(|| {
-            format!(
-                "interpret the executor image manifest at {}",
-                path.display()
-            )
-        })
-    }
-
-    /// Split out from [`Self::from_manifest`] so the shape can be unit-tested
+    /// Read the session out of an already-vetted manifest document.
+    ///
+    /// Deliberately *not* the gate: [`resolve`] decides whether the document is
+    /// the managed image's at all, and only then asks this for the session's
+    /// coordinates. Keeping the two apart is what lets the gate be unit-tested
     /// without a provisioned image on disk.
     pub fn from_manifest_value(doc: &serde_json::Value) -> Result<Self> {
         let account = doc["account"]["name"]
@@ -178,14 +293,34 @@ impl IsolatedSession {
             .to_string();
         // The manifest records the bundle directory; the executable inside it
         // is the stable `Contents/MacOS/ah` the provisioner installs.
-        let bundle_executable = doc["bundle"]["executable"]
-            .as_str()
-            .map(|rel| PathBuf::from(bundle_path).join(rel))
-            .unwrap_or_else(|| PathBuf::from(bundle_path).join("Contents/MacOS/ah"));
+        //
+        // The gate verifies the signature of the bundle *directory*, so the
+        // program that is dispatched has to be a file that signature covers.
+        // `bundle.executable` is a manifest field, and a manifest field is
+        // something a forger writes: `"../../../../bin/sh"` would have the gate
+        // vouch for the signed bundle and then launch a shell in the executor's
+        // Aqua session. Only a plain relative path descending into the bundle
+        // is accepted.
+        let bundle_executable = match doc["bundle"]["executable"].as_str() {
+            Some(rel) => {
+                let rel = Path::new(rel);
+                if rel.as_os_str().is_empty()
+                    || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(anyhow!(
+                        "manifest bundle.executable '{}' is not a plain path inside the bundle",
+                        rel.display()
+                    ));
+                }
+                PathBuf::from(bundle_path).join(rel)
+            }
+            None => PathBuf::from(bundle_path).join("Contents/MacOS/ah"),
+        };
 
         Ok(Self {
             account,
             uid,
+            bundle_path: PathBuf::from(bundle_path),
             bundle_executable,
             identifier,
         })
@@ -236,12 +371,535 @@ pub fn selected() -> bool {
     )
 }
 
+// ---------------------------------------------------------------------------
+// The image-family gate
+// ---------------------------------------------------------------------------
+
+/// The host facts the gate consults.
+///
+/// Behind a trait rather than read straight out of `std::fs`, for one reason:
+/// a gate whose only proof is "run it on a guest" is a gate nobody ever sees
+/// refuse, and a refusal that is never exercised is indistinguishable from a
+/// `true`. With this, both directions are a unit test — see
+/// `the_gate_refuses_a_host_that_is_not_the_managed_image`.
+pub(crate) trait ImageEvidence {
+    /// The manifest's bytes, or the io error that explains their absence.
+    fn read_manifest(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+
+    /// The code identity of the bundle installed at `bundle` **on this host**,
+    /// as the system's own code-signing machinery reads it — or the reason
+    /// there is none.
+    ///
+    /// Not "does a file exist there". A manifest copied off a guest still
+    /// parses and still names a path; so does a manifest somebody wrote from
+    /// scratch, and `touch` will satisfy a path either way. What cannot be
+    /// satisfied that cheaply is a *signature*, which is why this returns the
+    /// signature rather than a boolean — [`verify_installed_bundle`] then
+    /// weighs it against an expectation the manifest does not get a vote in.
+    ///
+    /// An implementation returns an identity only when the code at `bundle`
+    /// has been made to **satisfy** whatever certificate its designated
+    /// requirement names — not merely to print it. A designated requirement is
+    /// a sentence the signer chose, and an ad-hoc signature can choose one that
+    /// names a certificate it does not have; see
+    /// [`ProvisionedHost::bundle_code_identity`] for the measurement.
+    fn bundle_code_identity(&self, bundle: &Path) -> Result<BundleCodeIdentity, String>;
+}
+
+/// What `codesign` says about the bundle that is really on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BundleCodeIdentity {
+    /// `CDHash=` — the hash of the code directory, i.e. of the sealed contents.
+    pub cdhash: String,
+    /// `designated => …` — the requirement the signature designates for itself.
+    /// A certificate-signed bundle names its leaf certificate. An ad-hoc one
+    /// *left to itself* names its cdhash, but `codesign --sign -` accepts
+    /// `-r=`, so an ad-hoc signature can seal any sentence it likes — including
+    /// one naming a leaf it holds no certificate for — and print it back
+    /// uncommented. So this string is what the signature **claims**, never
+    /// evidence for the claim: see [`verify_installed_bundle`], which makes the
+    /// bundle *satisfy* a requirement rebuilt from the compiled-in prefix.
+    pub designated_requirement: String,
+}
+
+/// The real host.
+pub(crate) struct ProvisionedHost;
+
+impl ImageEvidence for ProvisionedHost {
+    fn read_manifest(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
+    fn bundle_code_identity(&self, bundle: &Path) -> Result<BundleCodeIdentity, String> {
+        // Step 0. Everything below runs `codesign` on a path that came out of
+        // `bundle.path` in the document being judged, and then reads what
+        // `codesign` printed. That makes the *path* an input channel into the
+        // output, and macOS filenames may contain newlines — so a path is
+        // vetted before it is ever passed to the tool. See
+        // [`vetted_bundle_path`] for the attack this closes.
+        let bundle = vetted_bundle_path(bundle)?;
+        let bundle_arg = bundle.to_string_lossy().into_owned();
+
+        // Step 1 is a *verification* rather than a read: the seal has to be
+        // intact (`--verify`), it has to cover everything in the bundle
+        // (`--strict`, so extra unsealed content is not "valid"), and the code
+        // has to satisfy the identity this build is compiled against (`-R`).
+        // Note what is *not* in that requirement string: any value read out of
+        // the manifest.
+        let verify = run_codesign(&[
+            "--verify".into(),
+            "--strict".into(),
+            format!("-R=identifier \"{BUNDLE_IDENTIFIER}\""),
+            bundle_arg.clone(),
+        ])?;
+        if !verify.ok {
+            return Err(first_line(verify.diagnostic()));
+        }
+
+        // Step 2 reads back what that now-verified signature actually is.
+        // `-r-` writes the requirement to **stdout** and `-d` writes its
+        // descriptive fields — including `Executable=<the path>` — to
+        // **stderr**. The two are kept apart on purpose: the requirement is
+        // parsed out of the stream the caller-supplied path never reaches.
+        let shown = run_codesign(&[
+            "-d".into(),
+            "-r-".into(),
+            "--verbose=4".into(),
+            bundle_arg.clone(),
+        ])?;
+        let designated_requirement = sealed_designated_requirement(&shown.stdout)?;
+
+        // Step 3 is the anchor, and it is a verification rather than a string
+        // comparison for a reason measured on macOS 26.5: an **ad-hoc**
+        // signature can *claim* any designated requirement it likes.
+        // `codesign --sign - -r='designated => identifier "dev.agentharbor.ah"
+        // and certificate leaf = H"<anything>"'` seals that sentence into the
+        // signature, and `codesign -d -r-` then prints it with no `#` marker,
+        // indistinguishable from a real one. What it cannot do is *satisfy* it:
+        // there is no certificate chain behind an ad-hoc signature, so asking
+        // the system to evaluate the requirement against the code fails.
+        //
+        // The requirement evaluated here is rebuilt by this binary out of
+        // [`DESIGNATED_REQUIREMENT_PREFIX`] and the 40 or 64 hex digits
+        // [`certificate_leaf_hash`] validated — never the requirement string as
+        // printed, which would let a forger append `or cdhash H"<mine>"` and
+        // have the system agree.
+        if let Some(leaf) = certificate_leaf_hash(&designated_requirement) {
+            let proof = run_codesign(&[
+                "--verify".into(),
+                "--strict".into(),
+                format!("-R={DESIGNATED_REQUIREMENT_PREFIX}{leaf}\""),
+                bundle_arg.clone(),
+            ])?;
+            if !proof.ok {
+                return Err(format!(
+                    "it designates `{designated_requirement}` and does not satisfy that \
+                     requirement ({}) — a signature that names a certificate leaf it has no \
+                     certificate for is an ad-hoc signature wearing the requirement as a costume",
+                    first_line(proof.diagnostic()),
+                ));
+            }
+        }
+
+        // The cdhash is read from the descriptive stream, which is now safe to
+        // scrape because step 0 established that the only caller-supplied text
+        // in it is a path with no control characters in it. It is still
+        // validated as hex: it is about to be compared against a manifest
+        // field, and a comparison between two pieces of junk succeeds as
+        // readily as one between two hashes.
+        let cdhash = shown
+            .stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("CDHash="))
+            .map(|v| v.trim().to_string())
+            .ok_or_else(|| format!("{CODESIGN} reported no CDHash for it"))?;
+        if !is_hash_literal(&cdhash) {
+            return Err(format!(
+                "{CODESIGN} reported `CDHash={cdhash}` for it, which is not a hash"
+            ));
+        }
+
+        Ok(BundleCodeIdentity {
+            cdhash,
+            designated_requirement,
+        })
+    }
+}
+
+/// The bundle path, canonicalized, with the shapes that would let the *path*
+/// speak through the output of the tool being asked about it refused.
+///
+/// This is the fix for a forgery that worked: `bundle.path` is a string out of
+/// the manifest — the document the gate is judging — and `codesign -d` prints
+/// `Executable=<that path>` on the first line of its output. A path containing
+/// a newline therefore writes whatever the forger likes onto its own line of
+/// that output. A bundle ad-hoc-signed at a path named
+/// `X\ndesignated => identifier "…" and certificate leaf = H"…"\nY.app`
+/// made the old line-scraping check read the injected sentence as the bundle's
+/// designated requirement, and isolated mode engaged on an ordinary
+/// workstation — returning the operator's own Aqua session.
+///
+/// Both halves matter. Canonicalizing means the path handed to `codesign` is
+/// absolute (so it can never be read as an option) and is the one the
+/// filesystem agrees exists; the control-character refusal is what keeps the
+/// path from being a second channel into anything parsed downstream. The
+/// canonical form is re-checked because a symlink can resolve to a name the
+/// first check never saw.
+fn vetted_bundle_path(bundle: &Path) -> Result<PathBuf, String> {
+    reject_control_characters(bundle)?;
+    let canonical = std::fs::canonicalize(bundle)
+        .map_err(|e| format!("{} does not resolve on this host ({e})", bundle.display()))?;
+    reject_control_characters(&canonical)?;
+    Ok(canonical)
+}
+
+fn reject_control_characters(path: &Path) -> Result<(), String> {
+    if path.to_string_lossy().contains(|c: char| c.is_control()) {
+        return Err(format!(
+            "its path contains a control character, which is not a path this image installs \
+             anything at — and a name carrying a newline writes extra lines into the output of \
+             the very tool being asked about it (the path is {path:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// The designated requirement `codesign` read **out of the signature**, from
+/// the stdout of `codesign -d -r-`.
+///
+/// Rejects the comment form outright rather than stripping it. `# designated
+/// => …` is precisely how `codesign` says it *derived* a requirement instead
+/// of finding one sealed in, and every ad-hoc signature that was not given an
+/// explicit `-r` says it. Stripping the marker throws away the one signal in
+/// the output that distinguishes the two.
+fn sealed_designated_requirement(stdout: &str) -> Result<String, String> {
+    let mut sealed: Option<String> = None;
+    for line in stdout.lines() {
+        if let Some(derived) = line.strip_prefix("# designated => ") {
+            return Err(format!(
+                "{CODESIGN} *derived* its designated requirement (`{}`) rather than reading one \
+                 out of the signature — the leading `#` is how it says so, and it says so for \
+                 every ad-hoc signature. Step 3 of the provisioner seals a requirement in",
+                derived.trim(),
+            ));
+        }
+        if let Some(requirement) = line.strip_prefix("designated => ") {
+            if sealed.is_some() {
+                return Err(format!(
+                    "{CODESIGN} printed more than one designated requirement for it"
+                ));
+            }
+            sealed = Some(requirement.trim().to_string());
+        }
+    }
+    sealed.ok_or_else(|| format!("{CODESIGN} reported no designated requirement for it"))
+}
+
+/// The leaf-certificate hash a designated requirement names — if the
+/// requirement is *exactly* the sentence step 3 of the provisioner produces and
+/// nothing else.
+///
+/// A whole-string match rather than a prefix test, and that is the point: a
+/// requirement of the form `…certificate leaf = H"<junk>" or cdhash H"<mine>"`
+/// begins with the prefix, so a prefix test accepts it, and the trailing clause
+/// is one an ad-hoc signature satisfies. The returned hash is the only text
+/// from the signature this module ever splices back into a requirement
+/// expression, which is why its alphabet is checked here and not trusted from
+/// `codesign`.
+pub(crate) fn certificate_leaf_hash(requirement: &str) -> Option<&str> {
+    let hash = requirement.strip_prefix(DESIGNATED_REQUIREMENT_PREFIX)?.strip_suffix('"')?;
+    is_hash_literal(hash).then_some(hash)
+}
+
+/// SHA-1 or SHA-256, spelled in hex and nothing else.
+fn is_hash_literal(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A `codesign` run: whether it succeeded, and what it printed on each stream.
+///
+/// The two streams are kept apart rather than concatenated. `codesign -d`
+/// writes its descriptive fields (including the *path it was given*) to stderr
+/// and `-r-` writes the requirement to stdout, so merging them puts
+/// caller-supplied text into the stream the requirement is parsed from — which
+/// is exactly the injection [`vetted_bundle_path`] describes.
+struct CodesignRun {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl CodesignRun {
+    /// What to quote back to a human when the run failed. `codesign` reports
+    /// failures on stderr; stdout is the fallback for the rare tool that does
+    /// not.
+    fn diagnostic(&self) -> &str {
+        if self.stderr.trim().is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        }
+    }
+}
+
+/// Run `codesign`, distinguishing "the tool said no" from "the tool did not
+/// run".
+///
+/// The two must not collapse into each other. `codesign` missing is an image
+/// that cannot be checked, not an image that failed the check, and a refusal
+/// that says the wrong one of those sends whoever reads it to rebuild a guest
+/// that was fine.
+fn run_codesign(args: &[String]) -> Result<CodesignRun, String> {
+    let output = std::process::Command::new(CODESIGN)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{CODESIGN} could not be run ({e}) — this host cannot verify it"))?;
+    Ok(CodesignRun {
+        ok: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// One refusal, so every way of failing the gate explains the same thing.
+///
+/// The `why` half is not decoration. "No manifest found" reads like a missing
+/// file to go and create; what has actually happened is that isolated mode was
+/// asked for on a machine where the only Aqua session belongs to the person
+/// asking, and engaging would have driven *their* desktop while calling it
+/// isolated.
+fn refuse(what: &str) -> anyhow::Error {
+    anyhow!(
+        "refusing AH_DESKTOP_SESSION_BACKEND=macos-isolated: {what}.\n\
+         macOS isolated mode is supported only on the managed executor image family \
+         ('{IMAGE_FAMILY}') in version 1. A macOS host admits exactly one Aqua session, so \
+         off that image family the session this backend would drive is the operator's own — \
+         it would type into your windows and capture your screen while reporting that it was \
+         isolated. Build a guest with \
+         nix/vm-recipes/macos-executor/build-macos-executor-image.sh and run there, or set \
+         {MANIFEST_ENV} to the provisioned-state manifest of a host that really is one \
+         (the image writes it to {DEFAULT_MANIFEST})."
+    )
+}
+
+/// Whether `doc` is the managed executor image's own provisioned-state manifest.
+///
+/// Every clause keys on something `provision-macos-executor-image.sh` actually
+/// establishes and records, rather than on a hostname or a guess:
+///
+/// * `image.id` / `image.schemaVersion` — stamped from `image.json`'s own `id`
+///   and `schemaVersion` by step 10 of the provisioner.
+/// * `isolatedSession.mechanism` — the console auto-login the provisioner
+///   configures in step 9, which is *why* the single session is the executor's.
+///
+/// All three are the document describing itself, which is why they are not the
+/// whole gate: [`verify_installed_bundle`] adds the clause whose expectation
+/// this binary carries rather than reads.
+fn ensure_managed_executor_image(doc: &serde_json::Value, path: &Path) -> Result<()> {
+    let image = &doc["image"];
+    match image["id"].as_str() {
+        Some(IMAGE_FAMILY) => {}
+        Some(other) => {
+            return Err(refuse(&format!(
+                "the manifest at {} describes image family '{other}'",
+                path.display()
+            )));
+        }
+        None => {
+            return Err(refuse(&format!(
+                "the manifest at {} names no image family at all (no image.id) — either it is \
+                 not a managed executor image's manifest, or it is a guest provisioned before \
+                 the identity was stamped and needs rebuilding",
+                path.display()
+            )));
+        }
+    }
+
+    match image["schemaVersion"].as_u64() {
+        Some(version) if SUPPORTED_SCHEMA_VERSIONS.contains(&version) => {}
+        Some(version) => {
+            return Err(refuse(&format!(
+                "the manifest at {} declares schema version {version}, which this build does \
+                 not read (it understands {SUPPORTED_SCHEMA_VERSIONS:?})",
+                path.display()
+            )));
+        }
+        None => {
+            return Err(refuse(&format!(
+                "the manifest at {} declares no image.schemaVersion",
+                path.display()
+            )));
+        }
+    }
+
+    match doc["isolatedSession"]["mechanism"].as_str() {
+        Some(SUPPORTED_MECHANISM) => {}
+        other => {
+            return Err(refuse(&format!(
+                "the manifest at {} says its isolated session is established by {}, not \
+                 '{SUPPORTED_MECHANISM}' — which is the only mechanism measured to put the \
+                 host's single Aqua session in the executor account's hands",
+                path.display(),
+                other.map(|m| format!("'{m}'")).unwrap_or_else(|| "nothing".to_string()),
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// The gate: the isolated session this host offers, or a refusal that says why
+/// it offers none.
+///
+/// Split from [`active`] on the [`ImageEvidence`] seam so both directions are
+/// testable off a guest.
+pub(crate) fn resolve(evidence: &dyn ImageEvidence, path: &Path) -> Result<IsolatedSession> {
+    let bytes = evidence.read_manifest(path).map_err(|e| {
+        refuse(&format!(
+            "no managed executor image manifest could be read at {} ({e})",
+            path.display()
+        ))
+    })?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        refuse(&format!(
+            "the manifest at {} is not JSON ({e})",
+            path.display()
+        ))
+    })?;
+
+    ensure_managed_executor_image(&doc, path)?;
+
+    let session = IsolatedSession::from_manifest_value(&doc).map_err(|e| {
+        refuse(&format!(
+            "the manifest at {} could not be interpreted: {e:#}",
+            path.display()
+        ))
+    })?;
+
+    // The last clause, and the only one that is not the manifest agreeing with
+    // itself: the signed bundle it names has to be really installed, really
+    // signed, and really Agent Harbor's identity.
+    verify_installed_bundle(evidence, &doc, &session, path)?;
+
+    Ok(session)
+}
+
+/// The non-declarative half of the gate: what is on the disk of *this* host.
+///
+/// # What the manifest is allowed to decide, and what it is not
+///
+/// Everything [`ensure_managed_executor_image`] weighs is a claim the manifest
+/// makes about itself, so a manifest and a `touch` could satisfy all of it —
+/// the file the manifest names is a path the manifest chose. The two clauses
+/// below are the ones whose expectation is **compiled into this binary** from
+/// `image.json` rather than read out of the document being judged:
+///
+/// * [`BUNDLE_IDENTIFIER`] — the code identity, passed to `codesign -R` and
+///   compared against `bundle.identifier`. A manifest naming some other
+///   identity is refused rather than checked against itself.
+/// * [`DESIGNATED_REQUIREMENT_PREFIX`] — the shape of a signature made with a
+///   code-signing *certificate*. [`certificate_leaf_hash`] requires the whole
+///   requirement to be that sentence and nothing further, and
+///   [`ProvisionedHost::bundle_code_identity`] has already made the code
+///   *satisfy* the rebuilt requirement rather than merely print it. An ad-hoc
+///   signature — the cheap way to make `codesign --verify` succeed on a bundle
+///   anybody assembled — can claim a certificate leaf via `-r=…`, but has no
+///   certificate chain for that evaluation to succeed against.
+///
+/// The manifest's own `bundle.cdhash` and `bundle.designatedRequirement` are
+/// then required to match what is on disk. Those two *are* forger-chosen
+/// values, and they are not load-bearing on their own — they are here so a
+/// manifest cannot be paired with a bundle it does not describe (a stale
+/// manifest beside a re-signed bundle, or a real manifest beside a different
+/// app), which is a mismatch a real host never has.
+///
+/// # What this is and is not
+///
+/// It is proof that the bundle Agent Harbor would dispatch into the session is
+/// the one the image signs — so passing the gate now requires doing steps 2, 3
+/// and 10 of `provision-macos-executor-image.sh`, not writing ten lines of
+/// JSON. It is **not** a boundary against the machine's own administrator:
+/// somebody willing to mint a code-signing identity and make it trusted — which
+/// needs their own authentication rather than root as such — can sign a bundle
+/// as `dev.agentharbor.ah` and describe it truthfully, and there is no local check
+/// that could say otherwise — they can also just patch this function out. The
+/// property being defended is that isolated mode cannot engage by *accident* or
+/// by *assertion*, only by provisioning.
+fn verify_installed_bundle(
+    evidence: &dyn ImageEvidence,
+    doc: &serde_json::Value,
+    session: &IsolatedSession,
+    path: &Path,
+) -> Result<()> {
+    if session.identifier != BUNDLE_IDENTIFIER {
+        return Err(refuse(&format!(
+            "the manifest at {} names bundle identity '{}', and macOS isolated mode is only \
+             defined for '{BUNDLE_IDENTIFIER}' — the identity this image signs and its TCC rows \
+             are keyed to",
+            path.display(),
+            session.identifier,
+        )));
+    }
+
+    let identity = evidence.bundle_code_identity(&session.bundle_path).map_err(|why| {
+        refuse(&format!(
+            "the manifest at {} describes a signed Agent Harbor bundle at {}, and this host \
+                 has no such thing: {why}",
+            path.display(),
+            session.bundle_path.display(),
+        ))
+    })?;
+
+    if certificate_leaf_hash(&identity.designated_requirement).is_none() {
+        return Err(refuse(&format!(
+            "the bundle at {} designates itself `{}`, which is not a signature made with a \
+             code-signing certificate — such a signature designates exactly \
+             `{DESIGNATED_REQUIREMENT_PREFIX}<hash>\"` and nothing further. An ad-hoc signature \
+             seals whatever it is pointed at and brings no certificate with it, so it is not \
+             evidence of a provisioned executor image",
+            session.bundle_path.display(),
+            identity.designated_requirement,
+        )));
+    }
+
+    let recorded_cdhash = doc["bundle"]["cdhash"].as_str().unwrap_or_default().trim();
+    if !recorded_cdhash.eq_ignore_ascii_case(&identity.cdhash) {
+        return Err(refuse(&format!(
+            "the manifest at {} records cdhash {} for the bundle at {}, which is really {} — the \
+             manifest and the bundle on this host are not describing each other",
+            path.display(),
+            if recorded_cdhash.is_empty() {
+                "nothing"
+            } else {
+                recorded_cdhash
+            },
+            session.bundle_path.display(),
+            identity.cdhash,
+        )));
+    }
+
+    let recorded_requirement =
+        doc["bundle"]["designatedRequirement"].as_str().unwrap_or_default().trim();
+    if recorded_requirement != identity.designated_requirement {
+        return Err(refuse(&format!(
+            "the manifest at {} records designated requirement `{recorded_requirement}` for the \
+             bundle at {}, which really designates `{}`",
+            path.display(),
+            session.bundle_path.display(),
+            identity.designated_requirement,
+        )));
+    }
+
+    Ok(())
+}
+
 /// The isolated session to route through, or `None` when the caller did not ask
 /// for one.
 ///
 /// Errors — rather than returning `None` — when the backend *was* selected but
-/// the image is not there, because silently falling back to the operator's own
-/// desktop is the one outcome an isolated-mode caller must never get.
+/// this host is not a managed executor image, because silently falling back to
+/// the operator's own desktop is the one outcome an isolated-mode caller must
+/// never get.
 pub fn active() -> Result<Option<IsolatedSession>> {
     if !selected() {
         return Ok(None);
@@ -249,18 +907,7 @@ pub fn active() -> Result<Option<IsolatedSession>> {
     if !cfg!(target_os = "macos") {
         bail!("AH_DESKTOP_SESSION_BACKEND=macos-isolated is a macOS-only backend");
     }
-    let path = manifest_path();
-    if !path.exists() {
-        bail!(
-            "AH_DESKTOP_SESSION_BACKEND=macos-isolated needs a managed executor image, but \
-             no image manifest exists at {}. Build one with \
-             nix/vm-recipes/macos-executor/build-macos-executor-image.sh, or set {} to its \
-             manifest.",
-            path.display(),
-            MANIFEST_ENV,
-        );
-    }
-    Ok(Some(IsolatedSession::from_manifest(&path)?))
+    Ok(Some(resolve(&ProvisionedHost, &manifest_path())?))
 }
 
 // ---------------------------------------------------------------------------
@@ -896,6 +1543,741 @@ mod tests {
         assert_eq!(from_number.uid, 502);
     }
 
+    // -----------------------------------------------------------------------
+    // The image-family gate
+    // -----------------------------------------------------------------------
+
+    /// A host that is whatever the test says it is.
+    struct FakeHost {
+        manifest: Option<Vec<u8>>,
+        /// What `codesign` would report for each bundle directory. A path that
+        /// is not listed has nothing signed at it — which is what a `touch`ed
+        /// file, or a path nobody ever installed anything at, looks like.
+        signed: Vec<(PathBuf, BundleCodeIdentity)>,
+    }
+
+    impl ImageEvidence for FakeHost {
+        fn read_manifest(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.manifest.clone().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{}: No such file or directory", path.display()),
+                )
+            })
+        }
+
+        fn bundle_code_identity(&self, bundle: &Path) -> Result<BundleCodeIdentity, String> {
+            self.signed
+                .iter()
+                .find(|(p, _)| p == bundle)
+                .map(|(_, identity)| identity.clone())
+                .ok_or_else(|| "code object is not signed at all".to_string())
+        }
+    }
+
+    const MANIFEST_AT: &str = "/opt/agent-harbor/image-manifest.json";
+    const BUNDLE_APP: &str = "/opt/agent-harbor/AgentHarbor.app";
+    const BUNDLE_EXE: &str = "/opt/agent-harbor/AgentHarbor.app/Contents/MacOS/ah";
+
+    /// The cdhash and designated requirement of a bundle signed the way step 3
+    /// of the provisioner signs it. Both are real values, read back off a
+    /// bundle signed with a freshly minted self-signed code-signing identity —
+    /// the shape, including the `certificate leaf` clause, is what makes this a
+    /// certificate signature rather than an ad-hoc one.
+    const PROVISIONED_CDHASH: &str = "951be43ad895fd3db14f559d3deec3c9ea58e565";
+    const PROVISIONED_REQUIREMENT: &str = concat!(
+        "identifier \"dev.agentharbor.ah\" and certificate leaf = ",
+        "H\"d96852dab44adc20235a7acaf6700b16cb2c98bd\""
+    );
+
+    /// The document `provision-macos-executor-image.sh` step 10 writes, in the
+    /// shape it writes it — `uid` a string because it comes out of `dscl`, and
+    /// the `image` block stamped from `image.json`'s own `id`/`schemaVersion`.
+    fn provisioned_manifest() -> serde_json::Value {
+        serde_json::json!({
+            "image": { "id": "macos-executor", "schemaVersion": 1 },
+            "provisionedAt": "2026-09-19T00:00:00Z",
+            "productVersion": "26.5",
+            "buildVersion": "25F71",
+            "account": { "name": "agent-harbor", "uid": "502" },
+            "bundle": {
+                "path": BUNDLE_APP,
+                "executable": "Contents/MacOS/ah",
+                "identifier": "dev.agentharbor.ah",
+                "designatedRequirement": PROVISIONED_REQUIREMENT,
+                "cdhash": PROVISIONED_CDHASH
+            },
+            "isolatedSession": {
+                "mechanism": "console-auto-login",
+                "autoLoginUser": "agent-harbor",
+                "guiDomain": "gui/502",
+                "dispatchDirectory": "/var/tmp/agent-harbor/isolated",
+                "runner": "/usr/local/bin/ah-isolated"
+            }
+        })
+    }
+
+    /// A managed executor image: it has that manifest, and the bundle the
+    /// manifest describes is really signed, with the identity and cdhash it
+    /// records, at the path it names.
+    fn managed_image(manifest: &serde_json::Value) -> FakeHost {
+        FakeHost {
+            manifest: Some(serde_json::to_vec(manifest).unwrap()),
+            signed: vec![(
+                PathBuf::from(BUNDLE_APP),
+                BundleCodeIdentity {
+                    cdhash: PROVISIONED_CDHASH.to_string(),
+                    designated_requirement: PROVISIONED_REQUIREMENT.to_string(),
+                },
+            )],
+        }
+    }
+
+    /// On the managed executor image the gate *engages*, and hands back the
+    /// session's real coordinates.
+    ///
+    /// This half is what keeps the refusals below from being vacuous: a gate
+    /// that said no to everything would pass every one of them.
+    #[test]
+    fn the_gate_engages_on_the_managed_executor_image() {
+        let session = resolve(
+            &managed_image(&provisioned_manifest()),
+            Path::new(MANIFEST_AT),
+        )
+        .expect("the managed image's own manifest must be accepted");
+
+        assert_eq!(session.account, "agent-harbor");
+        assert_eq!(session.uid, 502);
+        assert_eq!(session.identifier, "dev.agentharbor.ah");
+        assert_eq!(session.bundle_executable, PathBuf::from(BUNDLE_EXE));
+    }
+
+    /// Every *document* the gate refuses, as `(what it is, the manifest, the
+    /// fragment of the refusal that has to name it)`.
+    ///
+    /// Shared by the two tests below, and that is the point: the second one
+    /// claims to cover *every* refused manifest, and the only way that claim
+    /// survives a case being added here is for both to read the same list.
+    fn refused_manifests() -> Vec<(&'static str, serde_json::Value, &'static str)> {
+        // A guest built before the identity was stamped, or any other JSON
+        // document that happens to sit at the manifest path. It parses, it has
+        // an account and a bundle, and it is still not this image family.
+        let mut unstamped = provisioned_manifest();
+        unstamped.as_object_mut().unwrap().remove("image");
+
+        // Some other image recipe's manifest.
+        let mut other_family = provisioned_manifest();
+        other_family["image"]["id"] = serde_json::json!("macos-ci-runner");
+
+        // A future image whose manifest asserts things this build does not know
+        // how to read. Refusing beats interpreting it with the old rules.
+        let mut future_schema = provisioned_manifest();
+        future_schema["image"]["schemaVersion"] = serde_json::json!(2);
+
+        // The clause that makes the gate mean "isolated" and not merely
+        // "provisioned". M0.c Stage B measured this method: it yields a uid-0
+        // `loginwindow` session with no `gui/<uid>` for anybody, so an image
+        // built on it has no session to dispatch into.
+        let mut unmeasured_mechanism = provisioned_manifest();
+        unmeasured_mechanism["isolatedSession"]["mechanism"] =
+            serde_json::json!("skylight-private-api");
+
+        // The bundle on disk is the one the manifest names, but the requirement
+        // the manifest recorded for it is not the one it really carries, so the
+        // two were not made from each other.
+        let mut rewritten_requirement = provisioned_manifest();
+        rewritten_requirement["bundle"]["designatedRequirement"] =
+            serde_json::json!("identifier \"dev.agentharbor.ah\" and certificate leaf = H\"aaaa\"");
+
+        // An identity this build is not defined for. The gate does not check
+        // the manifest against itself here: `dev.agentharbor.ah` reaches it
+        // from `image.json` by way of BUNDLE_IDENTIFIER, so renaming both
+        // halves of the manifest in step does not help.
+        let mut other_identity = provisioned_manifest();
+        other_identity["bundle"]["identifier"] = serde_json::json!("com.example.notah");
+
+        // The manifest with no bundle evidence in it at all: the shape a forger
+        // reaches for, because every clause above it is a sentence anybody can
+        // type. Recording no cdhash is not a lenient case to be waved through —
+        // it is a manifest that declines to say which bundle it describes.
+        let mut no_bundle_evidence = provisioned_manifest();
+        no_bundle_evidence["bundle"].as_object_mut().unwrap().remove("cdhash");
+
+        vec![
+            (
+                "a manifest carrying no image-family identity",
+                unstamped,
+                "names no image family at all",
+            ),
+            (
+                "another image family's manifest",
+                other_family,
+                "describes image family 'macos-ci-runner'",
+            ),
+            (
+                "a manifest schema this build cannot read",
+                future_schema,
+                "declares schema version 2",
+            ),
+            (
+                "an isolation mechanism nothing has measured",
+                unmeasured_mechanism,
+                "'skylight-private-api', not 'console-auto-login'",
+            ),
+            (
+                "a manifest whose recorded requirement is not the bundle's",
+                rewritten_requirement,
+                "which really designates",
+            ),
+            (
+                "a manifest naming an identity this build is not defined for",
+                other_identity,
+                "macOS isolated mode is only defined for 'dev.agentharbor.ah'",
+            ),
+            (
+                "a manifest that records no cdhash for the bundle it names",
+                no_bundle_evidence,
+                "records cdhash nothing",
+            ),
+        ]
+    }
+
+    /// Everything that is *not* the managed executor image is refused, and the
+    /// refusal says why and what to do about it.
+    ///
+    /// The case that matters most is the first: an operator's own Mac, where
+    /// `AH_DESKTOP_SESSION_BACKEND=macos-isolated` does not fail to find a
+    /// session — there is exactly one Aqua session on a Mac, and it is theirs.
+    /// Without this gate the backend engages and drives it while reporting that
+    /// it is isolated.
+    #[test]
+    fn the_gate_refuses_a_host_that_is_not_the_managed_image() {
+        // An operator's laptop: no manifest at all.
+        let mut no_image = managed_image(&provisioned_manifest());
+        no_image.manifest = None;
+
+        // Not JSON at all.
+        let mut corrupt = managed_image(&provisioned_manifest());
+        corrupt.manifest = Some(b"<!DOCTYPE html>\n".to_vec());
+
+        // A manifest lifted off a guest and dropped onto a machine that is not
+        // one. Every declarative clause passes; the bundle it describes is not
+        // there, because a file does not follow the JSON that names it.
+        let mut copied_off_a_guest = managed_image(&provisioned_manifest());
+        copied_off_a_guest.signed = vec![];
+
+        // The escalation from that: the bundle path is not merely present, it
+        // is *sealed* — with an ad-hoc signature, which is the cheapest way to
+        // make `codesign --verify` succeed on a directory anybody assembled. It
+        // needs no certificate, no keychain and no privileges. What it cannot
+        // do is *satisfy* a certificate-leaf requirement — it can seal one, via
+        // `codesign --sign - -r=`, and print it back uncommented, which is why
+        // this refusal keys on the anchor evaluation rather than on the text.
+        // The prefix that evaluation rebuilds from is compiled in from
+        // `image.json`, not read from the manifest, so the manifest cannot
+        // relax it.
+        let mut ad_hoc = managed_image(&provisioned_manifest());
+        ad_hoc.signed[0].1.designated_requirement = format!("cdhash H\"{PROVISIONED_CDHASH}\"");
+
+        // A real manifest sitting beside a bundle it does not describe: a
+        // manifest kept while the bundle was re-signed, or a genuine manifest
+        // copied onto a host that has some other Agent Harbor build installed.
+        let mut different_bundle = managed_image(&provisioned_manifest());
+        different_bundle.signed[0].1.cdhash = "0".repeat(40);
+
+        let mut cases: Vec<(&str, FakeHost, &str)> = vec![
+            (
+                "an operator's Mac with no managed image on it",
+                no_image,
+                "no managed executor image manifest could be read",
+            ),
+            (
+                "a manifest path holding something that is not JSON",
+                corrupt,
+                "is not JSON",
+            ),
+            (
+                "a manifest copied off a guest onto a machine that is not one",
+                copied_off_a_guest,
+                "code object is not signed at all",
+            ),
+            (
+                "a bundle assembled by hand and sealed with an ad-hoc signature",
+                ad_hoc,
+                "is not a signature made with a code-signing certificate",
+            ),
+            (
+                "a manifest sitting beside a bundle it does not describe",
+                different_bundle,
+                "are not describing each other",
+            ),
+        ];
+        // ... plus every document-level refusal, on a host that is otherwise a
+        // perfectly good managed image. Those are the cases where the *only*
+        // thing wrong is what the manifest says.
+        for (what, manifest, expected) in refused_manifests() {
+            cases.push((what, managed_image(&manifest), expected));
+        }
+
+        for (what, host, expected) in cases {
+            let err = resolve(&host, Path::new(MANIFEST_AT))
+                .expect_err(&format!("isolated mode engaged on {what}"));
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(expected),
+                "the refusal for {what} does not say why:\n{text}"
+            );
+            // A bare "no" is not an acceptable refusal. Every one of them has
+            // to carry the reason the rule exists and the way out of it,
+            // because the operator reading this is looking at a backend that
+            // "should" work on any Mac.
+            for clause in [
+                "macOS isolated mode is supported only on the managed executor image family",
+                "the session this backend would drive is the operator's own",
+                "build-macos-executor-image.sh",
+                MANIFEST_ENV,
+            ] {
+                assert!(
+                    text.contains(clause),
+                    "the refusal for {what} is missing `{clause}`:\n{text}"
+                );
+            }
+        }
+    }
+
+    /// The gate is the *only* way into the route, so a caller cannot reach a
+    /// session by going round it.
+    ///
+    /// `active()` itself cannot be unit-tested without setting process
+    /// environment, but what it delegates to can be, and the one thing that
+    /// must never regress is that it delegates at all — that the manifest is
+    /// read through [`resolve`] rather than straight into
+    /// [`IsolatedSession::from_manifest_value`], which knows nothing about
+    /// image families and would accept every document above.
+    #[test]
+    fn the_unvetted_parse_would_have_accepted_every_refused_manifest() {
+        let refused = refused_manifests();
+        assert!(
+            refused.len() >= 7,
+            "the shared refusal list has shrunk to {} cases; this test is only as \
+             strong as that list",
+            refused.len()
+        );
+        for (what, manifest, _) in refused {
+            // The parser on its own is perfectly happy with every one of them —
+            // which is the point: it is not, and must not be mistaken for, the
+            // gate.
+            assert!(
+                IsolatedSession::from_manifest_value(&manifest).is_ok(),
+                "{what} is not a document from_manifest_value accepts, so it does not \
+                 demonstrate anything about the difference between the two"
+            );
+            assert!(
+                resolve(&managed_image(&manifest), Path::new(MANIFEST_AT)).is_err(),
+                "resolve() must be strictly stronger than from_manifest_value(), and is not \
+                 for {what}"
+            );
+        }
+    }
+
+    /// The forgery this gate was rewritten for: ten lines of JSON, a `touch`ed
+    /// file at the path they name, and `account.uid` set to the caller's own.
+    ///
+    /// Before the bundle check became a *signature* check this passed — on an
+    /// operator's own Mac it returned that operator's own running applications,
+    /// out of that operator's own Aqua session, while reporting that it was
+    /// isolated. Nothing in the document is false about the file it names; the
+    /// document simply chose the file.
+    #[test]
+    fn the_hand_written_manifest_and_a_touched_file_are_refused() {
+        // Exactly the shape a forger writes: every declarative clause correct,
+        // because every one of them is a sentence anybody can type.
+        let forged = serde_json::json!({
+            "image": { "id": IMAGE_FAMILY, "schemaVersion": 1 },
+            "account": { "name": "operator", "uid": 501 },
+            "bundle": {
+                "path": "/tmp/forge/AgentHarbor.app",
+                "executable": "Contents/MacOS/ah",
+                "identifier": BUNDLE_IDENTIFIER
+            },
+            "isolatedSession": { "mechanism": SUPPORTED_MECHANISM }
+        });
+
+        // A `touch`ed file is not a signed bundle, and that is the whole of the
+        // difference: `codesign` has nothing to report for the path.
+        let touched = FakeHost {
+            manifest: Some(serde_json::to_vec(&forged).unwrap()),
+            signed: vec![],
+        };
+        let err = format!(
+            "{:#}",
+            resolve(&touched, Path::new("/tmp/forge/manifest2.json"))
+                .expect_err("the forged manifest engaged isolated mode")
+        );
+        assert!(err.contains("code object is not signed at all"), "{err}");
+
+        // The next thing a forger tries, and the reason the check is not merely
+        // "does codesign verify": ad-hoc signing needs no certificate, no
+        // keychain and no privileges, so it would otherwise turn the forgery
+        // back into a pass. It can *designate* a certificate leaf — `-r=` seals
+        // whatever sentence it is handed — but it cannot satisfy one.
+        let ad_hoc_forgery = FakeHost {
+            manifest: Some(serde_json::to_vec(&forged).unwrap()),
+            signed: vec![(
+                PathBuf::from("/tmp/forge/AgentHarbor.app"),
+                BundleCodeIdentity {
+                    cdhash: PROVISIONED_CDHASH.to_string(),
+                    designated_requirement: format!("cdhash H\"{PROVISIONED_CDHASH}\""),
+                },
+            )],
+        };
+        let err = format!(
+            "{:#}",
+            resolve(&ad_hoc_forgery, Path::new("/tmp/forge/manifest2.json"))
+                .expect_err("an ad-hoc signature engaged isolated mode")
+        );
+        assert!(
+            err.contains("is not a signature made with a code-signing certificate"),
+            "{err}"
+        );
+
+        // And even a certificate signature does not rescue a manifest that
+        // declines to say which bundle it describes: the forged document above
+        // records no cdhash, so there is nothing for the on-disk one to match.
+        let certificate_signed = FakeHost {
+            manifest: Some(serde_json::to_vec(&forged).unwrap()),
+            signed: vec![(
+                PathBuf::from("/tmp/forge/AgentHarbor.app"),
+                BundleCodeIdentity {
+                    cdhash: PROVISIONED_CDHASH.to_string(),
+                    designated_requirement: PROVISIONED_REQUIREMENT.to_string(),
+                },
+            )],
+        };
+        let err = format!(
+            "{:#}",
+            resolve(&certificate_signed, Path::new("/tmp/forge/manifest2.json"))
+                .expect_err("a manifest recording no cdhash engaged isolated mode")
+        );
+        assert!(err.contains("records cdhash nothing"), "{err}");
+
+        // And the shape a *prefix* test would let through: the sentence the
+        // provisioner produces, with one more clause bolted on that an ad-hoc
+        // signature satisfies. The requirement has to be that sentence and
+        // nothing further.
+        let widened = FakeHost {
+            manifest: Some(serde_json::to_vec(&forged).unwrap()),
+            signed: vec![(
+                PathBuf::from("/tmp/forge/AgentHarbor.app"),
+                BundleCodeIdentity {
+                    cdhash: PROVISIONED_CDHASH.to_string(),
+                    designated_requirement: format!(
+                        "{PROVISIONED_REQUIREMENT} or cdhash H\"{PROVISIONED_CDHASH}\""
+                    ),
+                },
+            )],
+        };
+        let err = format!(
+            "{:#}",
+            resolve(&widened, Path::new("/tmp/forge/manifest2.json"))
+                .expect_err("a widened designated requirement engaged isolated mode")
+        );
+        assert!(
+            err.contains("and nothing further")
+                && err.contains(&format!("or cdhash H\"{PROVISIONED_CDHASH}\"")),
+            "the refusal should quote the extra clause it objects to:\n{err}"
+        );
+    }
+
+    /// The requirement parser, at the two boundaries that matter.
+    ///
+    /// The hash it returns is the only text out of a signature that is ever
+    /// spliced back into a requirement expression, so "exactly this sentence"
+    /// and "hex, of a hash's length" are both load-bearing.
+    #[test]
+    fn only_the_provisioners_own_requirement_names_a_certificate_leaf() {
+        assert_eq!(
+            certificate_leaf_hash(PROVISIONED_REQUIREMENT),
+            Some("d96852dab44adc20235a7acaf6700b16cb2c98bd")
+        );
+        for rejected in [
+            // An ad-hoc signature left to itself.
+            "cdhash H\"951be43ad895fd3db14f559d3deec3c9ea58e565\"",
+            // The sentence with a clause an ad-hoc signature satisfies.
+            concat!(
+                "identifier \"dev.agentharbor.ah\" and certificate leaf = ",
+                "H\"d96852dab44adc20235a7acaf6700b16cb2c98bd\" or cdhash H\"aa\""
+            ),
+            // Some other identity's certificate.
+            "identifier \"com.example.app\" and certificate leaf = H\"d96852da\"",
+            // Not hex, and not a hash's length.
+            "identifier \"dev.agentharbor.ah\" and certificate leaf = H\"zzzz\"",
+            "identifier \"dev.agentharbor.ah\" and certificate leaf = H\"\"",
+        ] {
+            assert_eq!(
+                certificate_leaf_hash(rejected),
+                None,
+                "accepted {rejected:?}"
+            );
+        }
+    }
+
+    /// `codesign` comments out a requirement it derived rather than read out of
+    /// the signature, and every ad-hoc signature that was not handed an
+    /// explicit `-r` gets one. That marker is the signal, not noise.
+    #[test]
+    fn a_derived_designated_requirement_is_refused_rather_than_uncommented() {
+        let sealed = sealed_designated_requirement(&format!(
+            "host => identifier \"com.apple.sh\" and anchor apple\n\
+             designated => {PROVISIONED_REQUIREMENT}\n"
+        ))
+        .expect("a sealed requirement beside a host requirement");
+        assert_eq!(sealed, PROVISIONED_REQUIREMENT);
+
+        let why = sealed_designated_requirement(&format!(
+            "# designated => cdhash H\"{PROVISIONED_CDHASH}\"\n"
+        ))
+        .expect_err("a derived requirement was read as if it had been sealed");
+        assert!(
+            why.contains("rather than reading one out of the signature"),
+            "{why}"
+        );
+
+        let why = sealed_designated_requirement(&format!(
+            "designated => {PROVISIONED_REQUIREMENT}\ndesignated => cdhash H\"aa\"\n"
+        ))
+        .expect_err("two designated requirements were read as one");
+        assert!(
+            why.contains("more than one designated requirement"),
+            "{why}"
+        );
+
+        let why = sealed_designated_requirement("Executable=/opt/agent-harbor/AgentHarbor.app\n")
+            .expect_err("a stream with no requirement in it produced one");
+        assert!(why.contains("no designated requirement"), "{why}");
+    }
+
+    /// `bundle.executable` names the program that is launched *inside* the
+    /// executor's Aqua session, and it is a manifest field like any other. The
+    /// gate vouches for the signature of the bundle directory, so the program
+    /// has to be a file that signature covers.
+    #[test]
+    fn the_dispatched_program_cannot_be_pointed_outside_the_signed_bundle() {
+        for escape in ["../../../../bin/sh", "/bin/sh", "Contents/../../../sh", ""] {
+            let err = IsolatedSession::from_manifest_value(&serde_json::json!({
+                "account": { "name": "agent-harbor", "uid": 502 },
+                "bundle": {
+                    "path": BUNDLE_APP,
+                    "executable": escape,
+                    "identifier": BUNDLE_IDENTIFIER
+                }
+            }))
+            .map(|s| s.bundle_executable)
+            .expect_err(&format!("bundle.executable {escape:?} was accepted"));
+            assert!(
+                format!("{err:#}").contains("not a plain path inside the bundle"),
+                "{err:#}"
+            );
+        }
+
+        // The shape the provisioner records still works, and still resolves to
+        // the signed executable.
+        let session = IsolatedSession::from_manifest_value(&provisioned_manifest()).unwrap();
+        assert_eq!(session.bundle_executable, PathBuf::from(BUNDLE_EXE));
+    }
+
+    // -----------------------------------------------------------------------
+    // The same gate, against the real host rather than a fake one
+    //
+    // The tests above are about the *policy*: given what codesign reports, what
+    // does `resolve` do. They would all still pass if `ProvisionedHost` reported
+    // the same thing for every path — which is precisely the bug the policy was
+    // rewritten for, one layer down. These two close that: they build real
+    // bundles on disk and ask the real implementation.
+    // -----------------------------------------------------------------------
+
+    /// A directory laid out like a bundle, with a `touch`ed executable in it,
+    /// is not a signed bundle — and the real host says so rather than saying
+    /// "yes, a file is there".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_host_does_not_mistake_a_touched_file_for_a_signed_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = stage_unsigned_bundle(dir.path());
+
+        let why = ProvisionedHost
+            .bundle_code_identity(&bundle)
+            .expect_err("an unsigned directory was accepted as a signed bundle");
+        assert!(
+            why.contains("not signed"),
+            "the refusal should say the bundle is unsigned, not {why:?}"
+        );
+
+        // And the file the old check looked at is really there, so this is the
+        // check having changed rather than the fixture being wrong.
+        assert!(bundle.join("Contents/MacOS/ah").is_file());
+    }
+
+    /// An ad-hoc signature — `codesign --sign -`, which needs no certificate,
+    /// no keychain and no privileges — verifies, and is still refused.
+    ///
+    /// Left to itself it designates its own cdhash, and `codesign` prints that
+    /// requirement **commented out** because it derived it rather than reading
+    /// it out of the signature. The comment marker is the signal, so the check
+    /// rejects the comment form outright instead of stripping it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_host_refuses_a_plain_ad_hoc_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = stage_unsigned_bundle(dir.path());
+        ad_hoc_sign(&bundle, None);
+
+        // It really is a valid signature of the right identifier — this is the
+        // check having a reason to refuse it, not the bundle being broken.
+        let verified = std::process::Command::new(CODESIGN)
+            .args(["--verify", "--strict"])
+            .arg(format!("-R=identifier \"{BUNDLE_IDENTIFIER}\""))
+            .arg(&bundle)
+            .output()
+            .expect("run codesign");
+        assert!(
+            verified.status.success(),
+            "the ad-hoc fixture does not even verify: {}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+
+        let why = ProvisionedHost
+            .bundle_code_identity(&bundle)
+            .expect_err("an ad-hoc signature was accepted as a provisioned bundle");
+        assert!(
+            why.contains("rather than reading one out of the signature") && why.contains("cdhash"),
+            "the refusal should name the derived requirement, not {why:?}"
+        );
+    }
+
+    /// The forgery the `# ` marker alone does not stop: `codesign --sign -`
+    /// also takes `-r=…`, so an ad-hoc signature can **seal** a designated
+    /// requirement naming a certificate leaf it has no certificate for.
+    /// `codesign -d -r-` then prints it with no marker, indistinguishable from
+    /// a real one — so the check makes the code *satisfy* the requirement
+    /// rather than merely print it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_host_refuses_an_ad_hoc_signature_that_claims_a_certificate_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = stage_unsigned_bundle(dir.path());
+        let claimed = format!("{DESIGNATED_REQUIREMENT_PREFIX}{PROVISIONED_CDHASH}\"");
+        ad_hoc_sign(&bundle, Some(&format!("designated => {claimed}")));
+
+        // The premise: the claim really is sealed in and really does print
+        // back uncommented, in exactly the shape a certificate signature has.
+        let shown = std::process::Command::new(CODESIGN)
+            .args(["-d", "-r-", "--verbose=4"])
+            .arg(&bundle)
+            .output()
+            .expect("run codesign");
+        let printed = String::from_utf8_lossy(&shown.stdout).into_owned();
+        assert!(
+            printed.lines().any(|l| l == format!("designated => {claimed}")),
+            "the ad-hoc bundle did not seal the claimed requirement; stdout was {printed:?}"
+        );
+        assert_eq!(
+            certificate_leaf_hash(&claimed),
+            Some(PROVISIONED_CDHASH),
+            "the claimed requirement is meant to be the exact certificate shape"
+        );
+
+        let why = ProvisionedHost
+            .bundle_code_identity(&bundle)
+            .expect_err("an ad-hoc signature claiming a certificate leaf was accepted");
+        assert!(
+            why.contains("does not satisfy that requirement"),
+            "the refusal should say the code cannot satisfy its own claim, not {why:?}"
+        );
+    }
+
+    /// The bypass this check was rewritten for, as a regression test.
+    ///
+    /// `bundle.path` comes out of the manifest — the document being judged —
+    /// and macOS filenames may contain newlines. `codesign -d` prints
+    /// `Executable=<that path>` among its output, so a bundle staged at a path
+    /// whose *name* contains `\ndesignated => …\n` used to have the check read
+    /// the forger's sentence as the bundle's own requirement. With nothing but
+    /// an ad-hoc signature — no certificate, no keychain, no privileges — that
+    /// engaged isolated mode on an ordinary workstation and returned the
+    /// operator's own Aqua session.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_host_refuses_a_bundle_whose_path_writes_its_own_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let injection =
+            format!("X\ndesignated => {DESIGNATED_REQUIREMENT_PREFIX}{PROVISIONED_CDHASH}\"\nY");
+        let nest = dir.path().join(&injection);
+        std::fs::create_dir_all(&nest).unwrap();
+        let bundle = stage_unsigned_bundle(&nest);
+        ad_hoc_sign(&bundle, None);
+
+        // The fixture is the attack: the path really does carry the sentence.
+        assert!(bundle.to_string_lossy().contains("\ndesignated => "));
+
+        let why = ProvisionedHost
+            .bundle_code_identity(&bundle)
+            .expect_err("a bundle path carrying a newline was accepted");
+        assert!(
+            why.contains("control character"),
+            "the refusal should name the path, not {why:?}"
+        );
+    }
+
+    /// `codesign --sign -`, optionally with a designated requirement of the
+    /// caller's choosing. Needs no certificate, no keychain and no privileges —
+    /// which is the whole reason the three tests above exist.
+    #[cfg(target_os = "macos")]
+    fn ad_hoc_sign(bundle: &Path, requirement: Option<&str>) {
+        let mut cmd = std::process::Command::new(CODESIGN);
+        cmd.args(["--force", "--sign", "-", "--identifier", BUNDLE_IDENTIFIER])
+            .arg("--timestamp=none");
+        if let Some(requirement) = requirement {
+            cmd.arg(format!("-r={requirement}"));
+        }
+        let signed = cmd.arg(bundle).output().expect("run codesign");
+        assert!(
+            signed.status.success(),
+            "ad-hoc signing failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+    }
+
+    /// A minimal `.app` with an unsigned executable in it.
+    #[cfg(target_os = "macos")]
+    fn stage_unsigned_bundle(root: &Path) -> PathBuf {
+        let bundle = root.join("AgentHarbor.app");
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(bundle.join("Contents/MacOS/ah"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{BUNDLE_IDENTIFIER}</string>
+<key>CFBundleName</key><string>AgentHarbor</string>
+<key>CFBundleExecutable</key><string>ah</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+"#
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            bundle.join("Contents/MacOS/ah"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        bundle
+    }
+
     #[test]
     fn manifest_without_an_account_is_an_error_not_a_default() {
         let err = IsolatedSession::from_manifest_value(&serde_json::json!({
@@ -909,7 +2291,8 @@ mod tests {
         IsolatedSession {
             account: "agent-harbor".into(),
             uid: 502,
-            bundle_executable: PathBuf::from("/opt/agent-harbor/AgentHarbor.app/Contents/MacOS/ah"),
+            bundle_path: PathBuf::from(BUNDLE_APP),
+            bundle_executable: PathBuf::from(BUNDLE_EXE),
             identifier: "dev.agentharbor.ah".into(),
         }
     }

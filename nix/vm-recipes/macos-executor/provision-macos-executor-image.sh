@@ -121,6 +121,11 @@ doctor_stdout="$(jq_get doctorJob.stdout)"
 doctor_stderr="$(jq_get doctorJob.stderr)"
 session_dir="$(jq_get sessionCreation.installedAt)"
 manifest_path="$(jq_get manifestPath)"
+# The image-family identity the manifest is stamped with, and that
+# `macos_isolated::active()` gates macOS isolated mode on. Read from the same
+# `image.json` that defines everything else here so the two cannot drift.
+image_id="$(jq_get id)"
+image_schema_version="$(jq_get schemaVersion)"
 log_dir="$(dirname "$doctor_stdout")"
 
 step() { echo "==> $*"; }
@@ -385,9 +390,17 @@ kcpassword_path="$(jq_get isolatedSession.kcpasswordPath)"
 loginwindow_prefs="$(jq_get isolatedSession.loginwindowPreferences)"
 dispatch_dir="$(jq_get isolatedSession.dispatchDirectory)"
 isolated_runner="$(jq_get isolatedSession.runner)"
+isolated_mechanism="$(jq_get isolatedSession.mechanism)"
 
 [[ "$auto_login_user" == "$account_name" ]] ||
   die "isolatedSession.autoLoginUser ($auto_login_user) must be the executor account ($account_name)"
+
+# What this step *does* is console auto-login, and the manifest below publishes
+# the mechanism as the clause `ah` gates isolated mode on. If image.json ever
+# claims a different one, the manifest would assert something this script has
+# not established - so stop here rather than stamp it.
+[[ "$isolated_mechanism" == "console-auto-login" ]] ||
+  die "isolatedSession.mechanism ($isolated_mechanism) is not the console-auto-login this step establishes"
 
 # The account's password is its own name (set in step 1), so the obfuscation
 # below encodes exactly that.
@@ -487,8 +500,17 @@ cdhash="$(codesign -dv --verbose=4 "$bundle_path" 2>&1 | sed -n 's/^CDHash=//p')
 # terminate whatever literal it was embedded in.
 /usr/bin/python3 -c '
 import json, subprocess, sys, time
-name, uid, path, executable, identifier, requirement, cdhash, auto_login, dispatch_dir, runner = sys.argv[1:11]
+(name, uid, path, executable, identifier, requirement, cdhash, auto_login,
+ dispatch_dir, runner, image_id, schema_version, mechanism) = sys.argv[1:14]
 print(json.dumps({
+    # The image-family identity. `macos_isolated::active()` refuses to engage
+    # macOS isolated mode unless it finds this block, with this id, a schema
+    # version it understands, and the console-auto-login mechanism below --
+    # because a macOS host admits exactly one Aqua session, so anywhere but on
+    # this image family the "isolated" session belongs to whoever is at the
+    # keyboard. Note: no apostrophes in this block. It is a single-quoted shell
+    # string, and one would end it.
+    "image": {"id": image_id, "schemaVersion": int(schema_version)},
     "provisionedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "productVersion": subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip(),
     "buildVersion": subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip(),
@@ -504,7 +526,10 @@ print(json.dumps({
         "cdhash": cdhash,
     },
     "isolatedSession": {
-        "mechanism": "console-auto-login",
+        # Not a literal: this is a gated clause, and it must say what step 9
+        # actually established. Step 9 refuses to run if image.json names any
+        # other mechanism, so passing it through here cannot launder a claim.
+        "mechanism": mechanism,
         "autoLoginUser": auto_login,
         "guiDomain": "gui/" + uid,
         "dispatchDirectory": dispatch_dir,
@@ -512,7 +537,8 @@ print(json.dumps({
     },
 }, indent=2))
 ' "$account_name" "$account_uid" "$bundle_path" "$bundle_exec" "$bundle_id" "$designated_requirement" \
-  "$cdhash" "$auto_login_user" "$dispatch_dir" "$isolated_runner" |
+  "$cdhash" "$auto_login_user" "$dispatch_dir" "$isolated_runner" \
+  "$image_id" "$image_schema_version" "$isolated_mechanism" |
   sudo tee "$manifest_path" >/dev/null
 sudo chmod 644 "$manifest_path"
 

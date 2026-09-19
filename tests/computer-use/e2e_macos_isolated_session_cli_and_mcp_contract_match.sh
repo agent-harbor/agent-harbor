@@ -107,6 +107,338 @@ else
     "${routing_src#"$repo_root"/} does not dispatch the bundle executable"
 fi
 
+# --- the image-family gate ---------------------------------------------------
+#
+# M3.c supports macOS isolated mode *only* on this image family, and that is an
+# enforcement gate rather than a caveat. On an operator's own Mac
+# `AH_DESKTOP_SESSION_BACKEND=macos-isolated` does not fail to find a session —
+# a macOS host admits exactly one Aqua session and it is theirs — so a backend
+# that engaged anyway would type into their windows and capture their screen
+# while reporting that it was isolated.
+#
+# The gate is a three-file contract and each file is checked, because any one of
+# them can be deleted on its own and leave the other two looking intact:
+#
+#   image.json      declares the family identity (`id`, `schemaVersion`), the
+#                   measured isolation mechanism, and the signed bundle's
+#                   identity and requirement shape
+#   the provisioner stamps the declarative clauses into the manifest it writes
+#                   on the guest, and records the bundle's cdhash and designated
+#                   requirement alongside them
+#   macos_isolated.rs refuses unless the manifest asserts the declarative
+#                   clauses AND the bundle it names is really signed, with a
+#                   certificate, as image.json's identity
+#
+# That last conjunct is the one worth being exact about. The four declarative
+# clauses are the manifest describing itself, so a document plus a `touch` used
+# to satisfy the lot — the bundle check was `executable.is_file()`, against a
+# path the manifest chose. The checks below pin the two expectations that do not
+# come from the manifest: the code identity, and the fact that the signature was
+# made with a code-signing certificate rather than ad-hoc.
+#
+# Both checks keep python3's exit status alongside its output, the way checks 5
+# and 6 of the listings suite do: the pass condition is empty output, so a
+# python3 that dies before printing — a moved file, a regex that stopped
+# matching against a rewritten source — would otherwise be indistinguishable
+# from "found no problems" and reported as a pass.
+
+gate_provisioner_read=1
+gate_provisioner_problems="$(
+  python3 - "$provisioner" "$image_json" <<'PY'
+import json, re, sys
+text = open(sys.argv[1]).read()
+image = json.load(open(sys.argv[2]))
+problems = []
+
+# The identity must come *from* image.json rather than be retyped here, or the
+# two drift and the gate starts asserting a family nothing declares.
+for var, key in (("image_id", "id"), ("image_schema_version", "schemaVersion")):
+    if not re.search(rf'^{var}="\$\(jq_get {key}\)"$', text, re.M):
+        problems.append(f"{var} is not read from image.json's {key}")
+
+# ... and it must actually reach the manifest the provisioner writes.
+if '"image": {"id": image_id, "schemaVersion": int(schema_version)}' not in text:
+    problems.append("the manifest carries no image-family block")
+
+# The mechanism is the clause that makes the gate mean "isolated" rather than
+# merely "provisioned", so it must be passed through from image.json, not
+# written as a literal that no step of this script has to live up to.
+if '"mechanism": mechanism,' not in text:
+    problems.append("the manifest's isolatedSession.mechanism is a literal, not the established one")
+if not re.search(r'\[\[ "\$isolated_mechanism" == "console-auto-login" \]\] \|\|\s*\n\s*die ', text):
+    problems.append("nothing stops image.json naming a mechanism this script does not establish")
+
+# The three argv slots the manifest writer now needs.
+if not re.search(r'"\$image_id" "\$image_schema_version" "\$isolated_mechanism"', text):
+    problems.append("the identity is never passed to the manifest writer")
+
+# And image.json has to declare what is being stamped.
+if not image.get("id"):
+    problems.append("image.json declares no id")
+if not isinstance(image.get("schemaVersion"), int):
+    problems.append("image.json declares no integer schemaVersion")
+if image.get("isolatedSession", {}).get("mechanism") != "console-auto-login":
+    problems.append("image.json no longer names console-auto-login")
+
+print("; ".join(problems))
+PY
+)" || gate_provisioner_read=0
+if ((gate_provisioner_read == 0)); then
+  ko "the provisioner stamps the image-family identity into the manifest" \
+    "the check could not run: python3 exited non-zero reading ${provisioner#"$repo_root"/} — a check that never ran has not found the identity intact"
+elif [[ -z "$gate_provisioner_problems" ]]; then
+  ok "the provisioner stamps the image-family identity into the manifest" \
+    "image.id, image.schemaVersion and the established mechanism, all read from ${image_json#"$repo_root"/}"
+else
+  ko "the provisioner stamps the image-family identity into the manifest" \
+    "$gate_provisioner_problems — an unstamped manifest is one \`ah\` must refuse, so this would take isolated mode off the image family with it"
+fi
+
+gate_routing_read=1
+gate_routing_problems="$(
+  python3 - "$routing_src" "$image_json" "$provisioner" <<'PY'
+import json, re, sys
+text = open(sys.argv[1]).read()
+image = json.load(open(sys.argv[2]))
+provisioner = open(sys.argv[3]).read()
+problems = []
+
+
+def body(pattern):
+    """The source of the first item matching `pattern`, to its closing brace."""
+    match = re.search(pattern + r"[\s\S]*?\n\}", text)
+    return match.group(0) if match else None
+
+
+# The constants the gate compares against must be image.json's own values.
+family = re.search(r'pub const IMAGE_FAMILY: &str = "([^"]*)";', text)
+if not family:
+    problems.append("there is no IMAGE_FAMILY constant to gate on")
+elif family.group(1) != image["id"]:
+    problems.append(f"IMAGE_FAMILY is {family.group(1)!r}, image.json's id is {image['id']!r}")
+
+versions = re.search(r"SUPPORTED_SCHEMA_VERSIONS: &\[u64\] = &\[([^\]]*)\];", text)
+if not versions:
+    problems.append("no SUPPORTED_SCHEMA_VERSIONS")
+else:
+    declared = [int(v) for v in re.findall(r"\d+", versions.group(1))]
+    if image["schemaVersion"] not in declared:
+        problems.append(
+            f"the gate reads schema versions {declared}, image.json declares {image['schemaVersion']}"
+        )
+
+mechanism = re.search(r'SUPPORTED_MECHANISM: &str = "([^"]*)";', text)
+declared_mechanism = image["isolatedSession"]["mechanism"]
+if not mechanism:
+    problems.append("no SUPPORTED_MECHANISM")
+elif mechanism.group(1) != declared_mechanism:
+    problems.append(
+        f"SUPPORTED_MECHANISM is {mechanism.group(1)!r}, image.json's is {declared_mechanism!r}"
+    )
+
+# The bundle clause is the one the manifest does not get a vote in, so its two
+# expectations must likewise be image.json's own and not retyped guesses. Every
+# clause above this point is the manifest describing itself, and a document that
+# describes itself can be written by anybody -- which is what made the earlier
+# `executable.is_file()` check forgeable with ten lines of JSON and a `touch`.
+identifier = re.search(r'BUNDLE_IDENTIFIER: &str = "([^"]*)";', text)
+declared_identifier = image["bundle"]["identifier"]
+if not identifier:
+    problems.append("there is no BUNDLE_IDENTIFIER constant to pin the code identity to")
+elif identifier.group(1) != declared_identifier:
+    problems.append(
+        f"BUNDLE_IDENTIFIER is {identifier.group(1)!r}, image.json's is {declared_identifier!r}"
+    )
+
+requirement = re.search(
+    r"DESIGNATED_REQUIREMENT_PREFIX: &str =\s*(.*?);", text, re.S
+)
+declared_requirement = image["bundle"]["designatedRequirementPrefix"]
+if not requirement:
+    problems.append("no DESIGNATED_REQUIREMENT_PREFIX, so an ad-hoc signature would pass")
+else:
+    # The literal is Rust-escaped; unescape the one escape it uses.
+    literal = requirement.group(1).strip()
+    if not (literal.startswith('"') and literal.endswith('"')):
+        problems.append("DESIGNATED_REQUIREMENT_PREFIX is not a plain string literal")
+    elif literal[1:-1].replace('\\"', '"') != declared_requirement:
+        problems.append(
+            f"DESIGNATED_REQUIREMENT_PREFIX is {literal!r}, "
+            f"image.json's designatedRequirementPrefix is {declared_requirement!r}"
+        )
+
+# ... and the provisioner has to actually record the two values the gate then
+# holds the manifest to, or a freshly built guest fails its own gate.
+if '"cdhash": cdhash,' not in provisioner:
+    problems.append("the provisioner records no cdhash, so a fresh guest cannot pass the gate")
+if '"designatedRequirement": requirement,' not in provisioner:
+    problems.append(
+        "the provisioner records no designatedRequirement, so a fresh guest cannot pass the gate"
+    )
+
+# The gate itself must weigh all three, or a constant is decoration.
+gate = body(r"fn ensure_managed_executor_image\(")
+if not gate:
+    problems.append("ensure_managed_executor_image is gone")
+else:
+    for const in ("IMAGE_FAMILY", "SUPPORTED_SCHEMA_VERSIONS", "SUPPORTED_MECHANISM"):
+        if const not in gate:
+            problems.append(f"the gate ignores {const}")
+
+# `resolve` must run the gate AND must verify the bundle: every declarative
+# clause above is the manifest describing itself, so all of them together are
+# satisfied by a document somebody wrote and a path they chose.
+resolve = body(r"pub\(crate\) fn resolve\(")
+if not resolve:
+    problems.append("resolve() is gone")
+else:
+    if "ensure_managed_executor_image(" not in resolve:
+        problems.append("resolve() never runs the gate")
+    if "verify_installed_bundle(" not in resolve:
+        problems.append("resolve() accepts a manifest describing a bundle it never verifies")
+
+# ... and that verification must be a *signature* check, keyed to the two
+# expectations this binary carries rather than reads. This is the specific
+# regression being pinned: the clause used to be `executable.is_file()`, which
+# a manifest and a `touch` satisfy, and four files claimed otherwise.
+verify = body(r"fn verify_installed_bundle\(")
+if not verify:
+    problems.append("verify_installed_bundle() is gone")
+else:
+    # Each constant has to be *compared against*, not merely mentioned. Naming
+    # one in the refusal message it prints is not using it -- a check written
+    # that loosely passed a mutation that replaced the comparison with a
+    # weaker literal while leaving the message intact.
+    for pattern, label, why in (
+        (
+            r"session\.identifier\s*!=\s*BUNDLE_IDENTIFIER",
+            "identifier != BUNDLE_IDENTIFIER",
+            "the code identity the manifest names is not held to image.json's",
+        ),
+        (
+            r"certificate_leaf_hash\(&identity\.designated_requirement\)\.is_none\(\)",
+            "certificate_leaf_hash(&identity.designated_requirement).is_none()",
+            "an ad-hoc signature -- no certificate, no keychain, no privileges -- would pass",
+        ),
+        (
+            r"eq_ignore_ascii_case\(&identity\.cdhash\)",
+            "eq_ignore_ascii_case(&identity.cdhash)",
+            "the manifest is never held to the bundle actually on this host",
+        ),
+    ):
+        if not re.search(pattern, verify):
+            problems.append(f"the bundle check no longer compares `{label}`: {why}")
+    if "bundle_code_identity(" not in verify:
+        problems.append("the bundle check never asks what is actually signed on this host")
+    if ".is_file()" in verify:
+        problems.append("the bundle check is back to an existence test")
+
+# The real host's answer has to come from the system's code-signing machinery.
+# A ProvisionedHost that re-implemented "is a file there" would satisfy every
+# check above while making all of them vacuous.
+host = body(r"impl ImageEvidence for ProvisionedHost")
+if not host:
+    problems.append("ProvisionedHost no longer supplies the evidence")
+else:
+    if "--verify" not in host or "-R=identifier" not in host:
+        problems.append("ProvisionedHost does not verify the signature against the pinned identity")
+    if "CDHash=" not in host:
+        problems.append("ProvisionedHost does not read the bundle's cdhash back")
+    if "sealed_designated_requirement(" not in host:
+        problems.append("ProvisionedHost does not read the bundle's designated requirement back")
+    # Where it reads that requirement from is the whole of a bypass that
+    # worked. `codesign -d` prints `Executable=<bundle.path>` on stderr and
+    # `-r-` prints the requirement on stdout; `bundle.path` is a manifest
+    # field, and macOS filenames may contain newlines. A merged stream lets a
+    # bundle staged at a path named `X\ndesignated => ...\nY.app` write its own
+    # requirement into the output being parsed -- ad-hoc signed, no
+    # certificate, no keychain, no privileges -- and the gate engaged on an
+    # operator's own Mac.
+    if "sealed_designated_requirement(&shown.stdout)" not in host:
+        problems.append(
+            "ProvisionedHost reads the designated requirement from a stream that also carries the "
+            "manifest-supplied bundle path: a newline in that path forges the requirement"
+        )
+    if "vetted_bundle_path(" not in host:
+        problems.append("ProvisionedHost hands the manifest's bundle path to codesign unvetted")
+    # And the certificate clause has to be an *evaluation*, not a comparison:
+    # `codesign --sign -` accepts `-r=`, so an ad-hoc signature can seal -- and
+    # print back uncommented -- a requirement naming a certificate leaf it has
+    # no certificate for. What it cannot do is satisfy one.
+    if not re.search(r"-R=\{DESIGNATED_REQUIREMENT_PREFIX\}", host):
+        problems.append(
+            "ProvisionedHost never makes the code *satisfy* a requirement rebuilt from "
+            "DESIGNATED_REQUIREMENT_PREFIX, only print one -- an ad-hoc signature prints anything"
+        )
+
+vetted = body(r"fn vetted_bundle_path\(")
+if not vetted:
+    problems.append("vetted_bundle_path() is gone")
+elif "canonicalize" not in vetted or "reject_control_characters(" not in vetted:
+    problems.append(
+        "vetted_bundle_path() no longer canonicalizes the bundle path and refuses control "
+        "characters in it"
+    )
+
+sealed = body(r"fn sealed_designated_requirement\(")
+if not sealed:
+    problems.append("sealed_designated_requirement() is gone")
+elif '"# designated => "' not in sealed or "return Err" not in sealed:
+    problems.append(
+        "the `# designated => ` comment form is no longer refused outright -- that marker is how "
+        "codesign says it *derived* the requirement instead of reading it out of the signature"
+    )
+
+leaf = body(r"pub\(crate\) fn certificate_leaf_hash\(")
+if not leaf:
+    problems.append("certificate_leaf_hash() is gone")
+else:
+    if "strip_prefix(DESIGNATED_REQUIREMENT_PREFIX)" not in leaf or "strip_suffix" not in leaf:
+        problems.append(
+            "certificate_leaf_hash() no longer requires the whole requirement to be image.json's "
+            "sentence -- a prefix test accepts a trailing `or cdhash H\"...\"`, which an ad-hoc "
+            "signature satisfies"
+        )
+    if "is_hash_literal(" not in leaf:
+        problems.append(
+            "certificate_leaf_hash() does not validate the hash it hands back into a requirement"
+        )
+
+# `bundle.executable` names the program launched inside the executor's session,
+# and it is a manifest field like any other. The gate vouches for the signature
+# of the bundle *directory*, so the field has to stay inside it.
+if not re.search(r"components\(\)[\s\S]{0,120}Component::Normal", text):
+    problems.append(
+        "bundle.executable is joined onto the bundle path unchecked, so the manifest can point "
+        "the dispatched program outside the signature the gate vouched for"
+    )
+
+# And `active()` — the single entry point every routed verb consults — must go
+# through `resolve`, not round it. `from_manifest_value` knows nothing about
+# image families and would accept any well-formed document.
+active = body(r"pub fn active\(")
+if not active:
+    problems.append("active() is gone")
+else:
+    if "resolve(" not in active:
+        problems.append("active() does not go through the gate")
+    if "from_manifest_value(" in active:
+        problems.append("active() parses the manifest directly, bypassing the gate")
+
+print("; ".join(problems))
+PY
+)" || gate_routing_read=0
+if ((gate_routing_read == 0)); then
+  ko "\`ah\` refuses isolated mode off the managed executor image family" \
+    "the check could not run: python3 exited non-zero reading ${routing_src#"$repo_root"/} — the gate was never judged, which is not the same as judging it present"
+elif [[ -z "$gate_routing_problems" ]]; then
+  ok "\`ah\` refuses isolated mode off the managed executor image family" \
+    "active() resolves through ensure_managed_executor_image + verify_installed_bundle, against ${image_json#"$repo_root"/}'s own id/schemaVersion/mechanism/bundle identity"
+else
+  ko "\`ah\` refuses isolated mode off the managed executor image family" \
+    "$gate_routing_problems — without the gate, macos-isolated engages on an operator's own Mac and drives their one Aqua session while reporting that it is isolated"
+fi
+
 # The MCP server must execute rather than echo, or "CLI and MCP agree" is a
 # statement about two different kinds of object.
 mcp_exec_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs"
@@ -306,14 +638,25 @@ fi
 #
 # "The entry points disagree" is a contract regression in this repository. "The
 # application has no AXWindow" is not: on a *freshly built* image it does have
-# one, and the whole contract is reachable beneath it. That check fails only on a
-# guest whose executor account had already logged in before it was provisioned —
-# Setup Assistant's full-screen loginwindow window is then already up, and every
-# application's AXWindows answers `count = 1` with an element CFEqual to the
-# application itself, returning kAXErrorAttributeUnsupported (-25205) for
-# position, size and subrole. The fix is to delete that guest and build a fresh
-# one with build-macos-executor-image.sh; it is never a reason to debug the
-# AXUIElement reader. See M3.c's Implementation Details.
+# one, and the whole contract is reachable beneath it. When this check fails,
+# every application's AXWindows answers `count = 1` with an element CFEqual to
+# the application itself, returning kAXErrorAttributeUnsupported (-25205) for
+# position, size and subrole. That shape means the executor account's Aqua
+# session is not its **first** post-provisioning console login, and there are
+# two ways to get there:
+#
+#   * the guest was provisioned after that account had already reached the login
+#     window, so Setup Assistant suppression never landed; or
+#   * the guest was booted more than once after provisioning. The provisioner
+#     contains no `reboot` and no `shutdown -r`, so exactly *one* reboot belongs
+#     between provisioning and measuring. A second console login reproduces this
+#     failure shape.
+#
+# Do not diagnose it by looking for a `Setup Assistant`/`MiniBuddy` process: in
+# the second case there is none, and an earlier version of this message said
+# there was. The fix is the same either way — delete the guest and build a fresh
+# one with build-macos-executor-image.sh, then reboot it once. It is never a
+# reason to debug the AXUIElement reader. See M3.c's Implementation Details.
 if python3 -c '
 import json, sys
 doc = json.load(open(sys.argv[1]))
@@ -326,7 +669,7 @@ raise SystemExit(1)
     "a window child with bounds is present"
 else
   ko "the fixture's window has an accessibility element" \
-    "no window child with bounds; on a guest provisioned after its executor account had already logged in, Setup Assistant owns the session and AXWindows[0] is CFEqual to the application element (-25205 for position/size). Delete this guest and build a fresh one with build-macos-executor-image.sh"
+    "no window child with bounds; AXWindows[0] is CFEqual to the application element (-25205 for position/size), which means this is not the executor account's first post-provisioning console login — either the guest was provisioned after that account had already logged in, or it has been booted more than once since (the provisioner never reboots, so exactly one reboot belongs between provisioning and measuring). A Setup Assistant process need not be present. Delete this guest and build a fresh one with build-macos-executor-image.sh, then reboot it once"
 fi
 
 golden_missing=""

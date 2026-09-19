@@ -31,7 +31,12 @@ nix/vm-recipes/macos-executor/build-macos-executor-image.sh \
 # Console auto-login only takes effect on the NEXT boot, and the builder does
 # not reboot. Without this the console user is still `admin`, and the M3.c
 # contract test correctly fails at "the executor account holds a long-lived
-# Aqua session". Reboot once, then wait for the guest to come back.
+# Aqua session". Reboot ONCE, then wait for the guest to come back.
+#
+# Once, exactly. The provisioner has no reboot of its own, and a SECOND boot
+# reaches the executor account's second console login, which breaks the
+# accessibility tree the same way a stale guest does -- with no Setup Assistant
+# process to explain it. See "Exactly one reboot" below.
 sshpass -p admin ssh admin@"$(tart ip ah-macos-executor)" sudo shutdown -r now
 
 AH_MACOS_EXECUTOR_VM=ah-macos-executor just computer-use-macos-managed-executor-image
@@ -329,6 +334,97 @@ ah-isolated desktop tree --app Fixture --json
 
 Verified by `just computer-use-macos-isolated-session`.
 
+### Isolated mode only runs on this image family, and `ah` enforces it
+
+A macOS host admits exactly one Aqua session. On this image that session belongs
+to `agent-harbor`; anywhere else it belongs to the person at the keyboard. So
+`AH_DESKTOP_SESSION_BACKEND=macos-isolated` on an operator's own Mac would not
+fail to find a session — it would find _theirs_, and drive it while reporting
+that it was isolated. `macos_isolated::active()` therefore **refuses** unless the
+host carries this image's provisioned-state manifest and that manifest asserts:
+
+| Clause                                                                                                                                                                                                                                                                                                                                     | Written by                                                     | Compared against                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- | ------------------------------------------------- |
+| `image.id` = this recipe's `id`                                                                                                                                                                                                                                                                                                            | step 10, from `image.json`                                     | the manifest's own claim                          |
+| `image.schemaVersion`, one `ah` reads                                                                                                                                                                                                                                                                                                      | step 10, from `image.json`                                     | the manifest's own claim                          |
+| `isolatedSession.mechanism` = `console-auto-login`                                                                                                                                                                                                                                                                                         | step 10; step 9 refuses to run if `image.json` names any other | the manifest's own claim                          |
+| `bundle.identifier` = `dev.agentharbor.ah`                                                                                                                                                                                                                                                                                                 | step 3                                                         | **`image.json`, compiled into `ah`**              |
+| the bundle at `bundle.path` verifies as that identity; its designated requirement is _exactly_ `identifier "dev.agentharbor.ah" and certificate leaf = H"<hex>"` with nothing appended; and the bundle then **satisfies** that sentence rebuilt from the compiled-in prefix plus that hex, under a second `codesign --verify --strict -R=` | step 3                                                         | **`image.json`, compiled into `ah`**              |
+| `bundle.cdhash` and `bundle.designatedRequirement`                                                                                                                                                                                                                                                                                         | step 10                                                        | what `codesign` reads off the bundle on this host |
+
+#### What that proves, exactly
+
+The first three clauses are the manifest describing itself, and a document that
+describes itself can be written by anybody. They were, until this was tightened,
+the whole of the gate in practice: the bundle clause was an existence check
+against a path _the manifest chose_, so ten lines of JSON and a `touch` passed
+it, and on an operator's Mac that returned the operator's own running
+applications out of the operator's own Aqua session.
+
+The bundle clauses are not like that. Their expectation — the identity, and the
+fact that the designated requirement names a **certificate leaf** — is compiled
+into `ah` from this file, not read from the document being judged, so the
+document cannot relax it.
+
+An _ad-hoc_ signature (`codesign --sign -`, which needs no certificate, no
+keychain and no privileges) is refused — and it is worth being exact about why,
+because the obvious reason is not the whole one:
+
+- Left to itself an ad-hoc signature designates `cdhash H"…"`, and `codesign`
+  prints that requirement **commented out** (`# designated => …`) because it
+  _derived_ it rather than reading one out of the signature. `ah` rejects the
+  comment form outright; the marker is the signal, not noise to be stripped.
+- But `codesign --sign -` also accepts `-r=`, and will happily **seal** a
+  requirement naming a certificate leaf it has no certificate for. That one
+  prints back uncommented, in exactly the shape a real signature has, so no
+  amount of reading the printed requirement can tell them apart.
+
+So `ah` does not compare the printed requirement. It requires it to be
+`identifier "dev.agentharbor.ah" and certificate leaf = H"<hash>"` and nothing
+further, rebuilds that sentence from the compiled-in prefix plus the hash it has
+validated as hex, and asks `codesign` to **evaluate it against the code**. There
+is no certificate chain behind an ad-hoc signature for that evaluation to
+succeed against.
+
+Two manifest fields are treated as hostile input rather than as data, because a
+forger writes both:
+
+- `bundle.path` is a _filename_, and macOS filenames may contain newlines.
+  `codesign -d` prints `Executable=<that path>`, so a bundle staged at a path
+  named `X\ndesignated => …\nY.app` used to write the forger's own requirement
+  into the output `ah` was parsing. That was a working bypass on an ordinary
+  workstation, with nothing but an ad-hoc signature. The path is now
+  canonicalized and refused if it contains control characters, and the
+  requirement is read from `codesign`'s **stdout**, which the path never
+  reaches, rather than from stdout and stderr merged.
+- `bundle.executable` names the program launched inside the executor's Aqua
+  session. The gate vouches for the signature of the bundle _directory_, so the
+  field has to be a plain relative path descending into it; `"../../../bin/sh"`
+  is refused.
+
+Passing the gate therefore means having done steps 2, 3 and 10 of the
+provisioner: mint the identity, sign the bundle, stamp the manifest.
+
+It does **not** mean the machine's own administrator could not arrange all of
+that deliberately. They could — and they could equally patch the check out of
+`ah`. No purely local check can do better. The property being defended is
+narrower and worth stating plainly: isolated mode engages neither **by
+accident** (a stray `export` in a shell profile, an environment inherited from a
+CI job) nor **on the strength of an assertion** — only on a host where the
+signing work was really done.
+
+There is no boolean override, deliberately. `AH_MACOS_ISOLATED_MANIFEST` already
+lets an operator point the gate at a manifest of their own, and somebody running
+a hand-provisioned executor — one with the signed bundle really installed — gets
+through it, because everything the gate checks is true of that host. A one-word
+force flag would be strictly weaker: its only use is to engage isolated mode on
+a host where those things are _not_ true, which is the accident above. An escape
+hatch whose sole function is to reproduce the failure is not an escape hatch.
+
+The check shells out to `/usr/bin/codesign`, which the provisioner already
+depends on (steps 2–4 and 10). A host where `codesign` cannot run is refused
+with a message that says so, rather than being reported as a failed signature.
+
 ### Build fresh. Never re-provision a guest that has already logged in
 
 This is the one operational rule that is easy to violate and expensive to
@@ -368,6 +464,30 @@ AXWindows err=0 count=1
 nothing below the window is reachable. That symptom reads exactly like a broken
 accessibility reader or a macOS-version regression, and it is neither — it is a
 stale guest. **Delete it and build a fresh one; do not debug the reader.**
+
+#### Exactly one reboot, and the symptom does not always come with a MiniBuddy
+
+The provisioner contains no `reboot` and no `shutdown -r`. Console auto-login
+takes effect on the **next** boot, so exactly **one** reboot belongs between
+provisioning and measuring — the `sudo shutdown -r now` in [Build it](#build-it),
+and no other. A guest that is rebooted a second time reaches the executor
+account's _second_ post-provisioning console login, and that reproduces the same
+`-25205` shape above: the M3.c contract suite came back **15 passed / 2 failed**,
+the screenshot suite **19/2/4**, and none of the fixture's golden controls were
+present anywhere in a 7738-node tree.
+
+In that case **no `Setup Assistant` process is running at all**, so do not
+diagnose by looking for one. The failure shape means "this is not the executor
+account's first post-provisioning console login", which a stale guest and an
+extra reboot both produce; the remedy is the same for both. The suite's own
+diagnostic says this, having previously misattributed it to Setup Assistant.
+
+And the second boot is not always one you performed. A guest has been observed
+**auto-rebooting about six minutes into first boot** with nothing having asked
+it to, dropping a suite that was already running into the second login window
+mid-run. So treat "still in the first login window" as something to **check**
+before trusting a measurement, not just a rule to follow: a run that spans the
+reboot reports failures that look like reader bugs and are not.
 
 Two related notes, both measured while chasing this:
 
