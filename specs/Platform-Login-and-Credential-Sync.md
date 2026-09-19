@@ -67,12 +67,12 @@ that can decrypt a secret.
 Agent Harbor has three pre-existing, deliberately separate credential surfaces.
 This initiative adds a fourth and wires it to the first.
 
-| Surface                                                                       | Scope                                                                                                                                  | Owner                                            | This doc                             |
-| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------ |
+| Surface                                                                     | Scope                                                                                                                                  | Owner                                            | This doc                             |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------ |
 | `ah credentials …` ([Credentials-Management.md](Credentials-Management.md)) | Third-party **agent** tokens (Codex, Claude, Cursor, Gemini…), stored locally, optionally AES‑256‑GCM + Argon2id encrypted per account | `ah-credentials`, `ah-cli`                       | **Extended** into a synced E2E vault |
 | Platform user auth ([Platform-Commercial.md](Platform-Commercial.md))       | Human identity for `agent-harbor.com` (email/passkey/OAuth/SSO → JWT)                                                                  | `ah-auth` (platform submodule)                   | **Consumed** by `ah login`           |
 | Executor enrollment ([Executor-Enrollment.md](Executor-Enrollment.md))      | Machine ↔ control-plane mTLS identity (SPIFFE/Vault/Files/Exec)                                                                       | `ah-identity-provider`, `ah-enroll-config`       | **Unrelated** (kept separate)        |
-| **Credential vault** (this doc)                                               | E2E-encrypted sync + team sharing of the agent tokens above                                                                            | new `ah-vault` crates + platform `ah-vault-sync` | **New**                              |
+| **Credential vault** (this doc)                                             | E2E-encrypted sync + team sharing of the agent tokens above                                                                            | new `ah-vault` crates + platform `ah-vault-sync` | **New**                              |
 
 The vault is a **superset of the local registry**. When the user is not logged
 in, `ah credentials` behaves exactly as today (local-only). After `ah login`,

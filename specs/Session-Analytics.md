@@ -405,4 +405,3 @@ lifecycle events, `manager_reply`, and session-leadership migration.
 
 - [`crates/ah-analytics/tests/prevented_halts.rs`](../crates/ah-analytics/tests/prevented_halts.rs): Verification of prevented-halts metric calculation and telemetry emissions
 - [`crates/ah-analytics/tests/verification.rs`](../crates/ah-analytics/tests/verification.rs): Statistical accuracy and aggregation validation across recorded sessions
-

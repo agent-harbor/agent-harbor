@@ -97,9 +97,7 @@ describe('Plan page', () => {
     // output path; the goal text follows on the next line.
     expect(prompt.startsWith('/plan ')).toBe(true);
     expect(prompt).toContain('iterations=auto');
-    expect(prompt).toContain(
-      'output=specs/per-tenant-postgres-sharding-billing.milestones.org',
-    );
+    expect(prompt).toContain('output=specs/per-tenant-postgres-sharding-billing.milestones.org');
     expect(prompt).toContain('Add per-tenant Postgres sharding to billing');
 
     const executor = body['taskExecutor'] as Record<string, unknown>;

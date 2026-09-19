@@ -337,4 +337,3 @@ is CI-verified `0 DT_NEEDED`. macOS behaviour is documented, not regressed.
 - [`crates/ah-static-inject/tests/inject_static_target.rs`](../crates/ah-static-inject/tests/inject_static_target.rs): Ptrace injection and execution monitoring on statically linked binaries
 - [`crates/ah-static-inject/tests/hybrid_notifier_fu1_aarch64.rs`](../crates/ah-static-inject/tests/hybrid_notifier_fu1_aarch64.rs): Hybrid notification and body patch verification on aarch64 architectures
 - [`crates/ah-static-inject/tests/hybrid_backstop_aarch64.rs`](../crates/ah-static-inject/tests/hybrid_backstop_aarch64.rs): Seccomp backstop triggering when patched execve path fails
-
