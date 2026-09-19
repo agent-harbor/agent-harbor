@@ -1,6 +1,6 @@
 {
   "name": "@agent-harbor/milestones-file",
-  "version": "0.2.0",
+  "version": "0.6.0",
   "description": "Org-mode milestone file parser and writer for Agent Harbor",
   "type": "module",
   "main": "dist/index.js",

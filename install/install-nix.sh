@@ -56,7 +56,7 @@ run_nix_install_internal() {
     error ""
     error "The installer requires pre-built binaries from the Attic binary cache."
     error "To build from source instead, clone the repository:"
-    error "  git clone https://github.com/agent-harbor/agent-harbor"
+    error "  git clone https://github.com/agent-harbor/agent-harbor-public"
     error "  cd agent-harbor && nix build .#ah"
     return 1
   fi

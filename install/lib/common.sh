@@ -1345,7 +1345,7 @@ setup_snapshot_daemon_systemd_unit_for_nix_profile() {
   cat >"$tmp_unit" <<EOF
 [Unit]
 Description=Agent Harbor Filesystem Snapshots Daemon
-Documentation=https://github.com/agent-harbor/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor-public
 Documentation=man:ah-fs-snapshots-daemon(1)
 After=network.target local-fs.target
 Wants=zfs.target
@@ -1498,5 +1498,5 @@ setup_snapshot_daemon_launchd_for_macos() {
 # The installer only supports binary cache installation via nix-store.
 # This ensures fast, reproducible installs without requiring source builds.
 # To install from source, clone the repository and build manually:
-#   git clone https://github.com/agent-harbor/agent-harbor
+#   git clone https://github.com/agent-harbor/agent-harbor-public
 #   cd agent-harbor && nix build .#ah
