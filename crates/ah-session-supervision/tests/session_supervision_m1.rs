@@ -505,7 +505,7 @@ async fn test_session_supervision_runtime_payload_pinned_while_dormant() -> Resu
             LiveReferenceKind::External,
             None,
             replacement_version.clone(),
-            replacement_root,
+            replacement_root.clone(),
         );
         activations.write_live_reference(&ordinary)?;
         activations.remove_live_reference(&ordinary.reference_id)?;
@@ -515,7 +515,11 @@ async fn test_session_supervision_runtime_payload_pinned_while_dormant() -> Resu
             (
                 "substituted",
                 vec![
-                    payload("agent", replacement_version.as_str(), &agent_root),
+                    // A genuinely consistent agent-v2 payload: the substitution
+                    // must be rejected because it is not the payload the
+                    // persisted capsule committed to, not because the pair is
+                    // internally malformed.
+                    payload("agent", replacement_version.as_str(), &replacement_root),
                     expected[1].clone(),
                 ],
             ),
@@ -595,7 +599,15 @@ async fn test_session_supervision_runtime_payload_pinned_while_dormant() -> Resu
         )?;
         let conflict_admission = admission(conflict_id, conflict_state.clone(), expected.clone());
         obligations.admit_start(&conflict_admission).await?;
-        let conflicting_payload = vec![payload("agent", replacement_version.as_str(), &agent_root)];
+        // An out-of-band pin of a valid, committed, but different agent payload
+        // (agent-v2 at agent-v2's own root) occupies this obligation's `agent`
+        // reference. The pin itself must be legitimate so that the subsequent
+        // admission failure can only be attributed to the pin conflict.
+        let conflicting_payload = vec![payload(
+            "agent",
+            replacement_version.as_str(),
+            &replacement_root,
+        )];
         activations.pin_session_obligation_payloads(SessionObligationPayloadPinRequest::new(
             &conflict_admission.obligation_id,
             &conflict_admission.launch_capsule.revision,
