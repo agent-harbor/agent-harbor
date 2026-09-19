@@ -55,7 +55,7 @@
 ## once would make the provisioning change impossible to review. M0 provides
 ## the environment; the Justfile keeps driving the work inside it.
 
-import std/[os, strutils]
+import std/[os, osproc, strutils]
 import repro_project_dsl
 
 # Every package this recipe names in ``uses:`` is imported here, one module
@@ -657,41 +657,84 @@ package agentHarbor:
         # discriminates it, so probing the documented locations answers the
         # same question without running anything.
         var vcRoot = ""
-        for programFiles in ["C:/Program Files", "C:/Program Files (x86)"]:
-          for edition in ["Enterprise", "Professional", "Community",
-                          "BuildTools", "Preview"]:
-            let candidate = programFiles / "Microsoft Visual Studio" /
-              "2022" / edition / "VC" / "Tools" / "MSVC" / vcToolsVersion
-            if dirExists(candidate / "bin" / ("Host" & TargetArch) /
-                TargetArch):
-              vcRoot = candidate
-              break
+        for programFiles in ["C:/Program Files", "C:/Program Files (x86)",
+                            "D:/Program Files", "D:/Program Files (x86)"]:
+          let vsBase = programFiles / "Microsoft Visual Studio"
+          if dirExists(vsBase):
+            for kindYear, yearPath in walkDir(vsBase):
+              if kindYear == pcDir:
+                for kindEdition, editionPath in walkDir(yearPath):
+                  if kindEdition == pcDir:
+                    let candidate = editionPath / "VC" / "Tools" / "MSVC" / vcToolsVersion
+                    if dirExists(candidate / "bin" / ("Host" & TargetArch) / TargetArch):
+                      vcRoot = candidate
+                      break
+                if vcRoot.len > 0:
+                  break
           if vcRoot.len > 0:
             break
 
         if vcRoot.len == 0:
           # If the exact pinned version is not found (e.g. runner image has an
-          # updated patch version of MSVC Tools), probe for the newest MSVC toolset
-          # installed under Visual Studio 2022.
-          for programFiles in ["C:/Program Files", "C:/Program Files (x86)"]:
-            for edition in ["Enterprise", "Professional", "Community",
-                            "BuildTools", "Preview"]:
-              let msvcBase = programFiles / "Microsoft Visual Studio" /
-                "2022" / edition / "VC" / "Tools" / "MSVC"
-              if dirExists(msvcBase):
-                var bestCandidate = ""
-                for kind, path in walkDir(msvcBase):
-                  if kind == pcDir and dirExists(path / "bin" / ("Host" & TargetArch) / TargetArch):
-                    let candidateVer = splitPath(path).tail
-                    if bestCandidate.len == 0 or cmp(candidateVer, splitPath(bestCandidate).tail) > 0:
-                      bestCandidate = path
-                if bestCandidate.len > 0:
-                  vcRoot = bestCandidate
-                  break
-            if vcRoot.len > 0:
+          # updated patch version of MSVC Tools, or VS 2026 / other VS release),
+          # probe for the newest MSVC toolset installed under any Visual Studio.
+          var bestCandidate = ""
+          for programFiles in ["C:/Program Files", "C:/Program Files (x86)",
+                              "D:/Program Files", "D:/Program Files (x86)"]:
+            let vsBase = programFiles / "Microsoft Visual Studio"
+            if dirExists(vsBase):
+              for kindYear, yearPath in walkDir(vsBase):
+                if kindYear == pcDir:
+                  for kindEdition, editionPath in walkDir(yearPath):
+                    if kindEdition == pcDir:
+                      let msvcBase = editionPath / "VC" / "Tools" / "MSVC"
+                      if dirExists(msvcBase):
+                        for kindTool, toolsetPath in walkDir(msvcBase):
+                          if kindTool == pcDir and dirExists(toolsetPath / "bin" / ("Host" & TargetArch) / TargetArch):
+                            let candidateVer = splitPath(toolsetPath).tail
+                            if bestCandidate.len == 0 or cmp(candidateVer, splitPath(bestCandidate).tail) > 0:
+                              bestCandidate = toolsetPath
+          if bestCandidate.len > 0:
+            vcRoot = bestCandidate
+
+        if vcRoot.len == 0:
+          # As an ultimate fallback, query vswhere if present to find any non-standard install root.
+          for vswhereExe in [
+            "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe",
+            "C:/Program Files/Microsoft Visual Studio/Installer/vswhere.exe",
+            "D:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe",
+            "D:/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"
+          ]:
+            if fileExists(vswhereExe):
+              try:
+                let (output, exitCode) = execCmdEx(quoteShell(vswhereExe) &
+                  " -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath")
+                if exitCode == 0 and output.strip.len > 0:
+                  let vsInstall = output.strip
+                  let msvcBase = vsInstall / "VC" / "Tools" / "MSVC"
+                  if dirExists(msvcBase):
+                    var bestCandidate = ""
+                    for kindTool, toolsetPath in walkDir(msvcBase):
+                      if kindTool == pcDir and dirExists(toolsetPath / "bin" / ("Host" & TargetArch) / TargetArch):
+                        let candidateVer = splitPath(toolsetPath).tail
+                        if bestCandidate.len == 0 or cmp(candidateVer, splitPath(bestCandidate).tail) > 0:
+                          bestCandidate = toolsetPath
+                    if bestCandidate.len > 0:
+                      vcRoot = bestCandidate
+                      break
+              except CatchableError:
+                discard
+
+        var sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
+        if not dirExists(sdkRoot):
+          for pf in ["C:/Program Files (x86)", "C:/Program Files", "D:/Program Files (x86)", "D:/Program Files"]:
+            for kitVer in ["10", "11"]:
+              if dirExists(pf / "Windows Kits" / kitVer):
+                sdkRoot = pf / "Windows Kits" / kitVer
+                break
+            if dirExists(sdkRoot):
               break
 
-        let sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
         var sdkInclude = sdkRoot / "Include" / sdkVersion
         var sdkLib = sdkRoot / "Lib" / sdkVersion
 
@@ -712,7 +755,7 @@ package agentHarbor:
 
         if vcRoot.len == 0:
           diagnostic(
-            "no Visual Studio 2022 installation carries MSVC tools (looked for " &
+            "no Visual Studio installation carries MSVC tools (looked for " &
             vcToolsVersion & " or any valid MSVC toolset), so `cargo build` will fail at the link " &
             "step. Install the \"Desktop development with C++\" workload " &
             "(or the standalone Build Tools). " &

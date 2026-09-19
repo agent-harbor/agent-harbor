@@ -1348,6 +1348,14 @@ jobs:
         shell: bash
         run: dev-exec yarn install --immutable
 
+      - name: Verify MSVC and Windows SDK tools
+        shell: bash
+        run: |
+          echo "=== Verifying MSVC toolchain in dev-exec ==="
+          dev-exec which cl.exe || echo "cl.exe not in PATH"
+          dev-exec which nmake || echo "nmake not in PATH"
+          dev-exec which link.exe || echo "link.exe not in PATH"
+
       - name: Build Windows Electron installers (NSIS + MSI)
         shell: bash
         run: dev-exec just build-electron-windows-x64
