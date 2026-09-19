@@ -4,7 +4,7 @@
 
 ---
 
-### 1) TUI
+## 1) TUI
 
 - `ah` — Launches the preferred UI selected by config key `ui` (`tui` by default, `webui` when configured).
 - `ah tui [--multiplexer <auto|tmux|zellij|screen|ah>] [--name <NAME>] [--remote-server <NAME|URL>]` — Auto-attaches to or launches the configured multiplexer session, then starts the TUI dashboard within it. See [TUI-PRD](../TUI-PRD.md) for full UI details and flows.
@@ -17,7 +17,7 @@ The default value of the `tui.multiplexer` configuration value is `auto` which a
 
 When multiplexer is set to a specific value, `ah tui` attaches to an existing AH session of the specified multiplexer or launches a new one. When the default session already exists and no `--name` is given, a new isolated instance is auto-generated (named "2", "3", etc.) so multiple dashboards can run side-by-side.
 
-#### `--name <NAME>` (Multi-Dashboard Isolation)
+### `--name <NAME>` (Multi-Dashboard Isolation)
 
 The `--name` flag creates a fully isolated dashboard instance. Each named instance derives:
 
@@ -31,7 +31,7 @@ For example, `ah tui --name dev` starts a "dev" dashboard that runs alongside th
 
 **Auto-naming**: when no `--name` is given and a default dashboard session already exists, the next available numeric name ("2", "3", ..., "99") is chosen automatically, falling back to `pid-<PID>` if all slots are occupied.
 
-#### Multiplexer window references
+### Multiplexer window references
 
 A session's window and pane references are recorded when the session is created
 and used for its whole lifetime — to attach to it, to send it input, and to tear
@@ -51,7 +51,7 @@ them at an index that shifts existing windows. Where a backend can only express
 positional insertion, it must resolve and store an identifier that later
 positional changes cannot invalidate.
 
-#### Arena Mode (TUI Feature)
+### Arena Mode (TUI Feature)
 
 **Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Arena mode is a TUI-level feature activated from draft cards in the dashboard. It has no dedicated CLI subcommand; instead, it is controlled via the dashboard UI and configuration keys.
 
@@ -75,7 +75,6 @@ CLI equivalent (config key mapping): `--agent-arena-non-interactive <true|false>
 
 ⏳ **Planned**: A direct CLI launch path (`ah task --arena`) for scripted/CI arena comparisons is not yet implemented. Currently arena launches are only available through the TUI dashboard.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

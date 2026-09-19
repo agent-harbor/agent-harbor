@@ -4,13 +4,13 @@
 
 ---
 
-### 24) System Configuration (`ah system`)
+## 24) System Configuration (`ah system`)
 
 Platform-level system configuration. These commands operate on the host
 operating system and the AgentHarborFS FSKit extension; on non-macOS platforms
 the FSKit-related subcommands return an error.
 
-#### ah system enable-extensions
+### ah system enable-extensions
 
 ```text
 ah system enable-extensions
@@ -25,7 +25,7 @@ EXIT CODES
   1   Failed to enable the extension.
 ```
 
-#### ah system create-fskit-image
+### ah system create-fskit-image
 
 ```text
 ah system create-fskit-image [OPTIONS] --capacity-mb <MB> <PATH>
@@ -63,7 +63,7 @@ PLATFORM
   macOS only.
 ```
 
-#### ah system mount-fskit-image
+### ah system mount-fskit-image
 
 ```text
 ah system mount-fskit-image [OPTIONS] --image <PATH> --mount-point <PATH>
@@ -90,7 +90,7 @@ PLATFORM
   macOS only.
 ```
 
-#### ah system unmount-fskit
+### ah system unmount-fskit
 
 ```text
 ah system unmount-fskit [OPTIONS] --mount-point <PATH>
@@ -113,7 +113,7 @@ PLATFORM
   macOS only.
 ```
 
-#### ah system configure-fskit-backstore
+### ah system configure-fskit-backstore
 
 ```text
 ah system configure-fskit-backstore [OPTIONS] --capacity-mb <MB> <MOUNT_POINT>
@@ -136,7 +136,7 @@ PLATFORM
   macOS only.
 ```
 
-#### Test-filesystem orchestration
+### Test-filesystem orchestration
 
 `scripts/create-test-filesystems.sh` and `scripts/cleanup-test-filesystems.sh`
 use these commands exclusively to set up and tear down the persistent
@@ -146,7 +146,6 @@ directly — every FSKit-format detail (the magic marker, the xattr
 schema, the `mount -F` retry on stale extension cache) lives behind the
 `ah system` subcommands so the same logic ships to end users.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

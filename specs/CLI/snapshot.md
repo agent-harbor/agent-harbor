@@ -4,9 +4,9 @@
 
 ---
 
-### 4) Snapshots, Branches, Feedback, and Manager Channels
+## 4) Snapshots, Branches, Feedback, and Manager Channels
 
-#### ah snapshot
+### ah snapshot
 
 ```text
 ah snapshot list [--workspace-path <PATH> | --session <SESSION_ID> | --branch <BRANCH_ID>] [--remote-server <URL>]
@@ -16,7 +16,7 @@ ah snapshot delete <SNAPSHOT_ID> [--remote-server <URL>]
 ah snapshot diff <SNAPSHOT_ID> <AGAINST_SNAPSHOT_ID> [--remote-server <URL>]
 ```
 
-#### ah branch
+### ah branch
 
 `ah branch` is the **provider-agnostic** entry point for creating, inspecting,
 and reclaiming isolated branches/workspaces. `create` provisions an isolated
@@ -32,7 +32,7 @@ machine-readable output.
 > use case of the former `ah agent workspace prepare` (provider selection,
 > working-copy mode, `--cwd`, `--task-id`, `--json`, and the `exec_path` +
 > `cleanup_token` output contract). `ah agent workspace prepare` has been
-> **removed** — see [its migration note](#ah-agent-workspace-prepare).
+> **removed** — see [its migration note](server.md#ah-agent-workspace-prepare).
 
 ```text
 ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
@@ -118,7 +118,7 @@ tests.
 `file` previews bytes from the branch head snapshot and includes a `text` field
 in JSON output when the content is valid UTF-8.
 
-#### ah feedback
+### ah feedback
 
 ```text
 ah feedback list --task <TASK_ID> [--status <STATUS>] [--type <TYPE>] [--session <SESSION_ID>] [--remote-server <URL>]
@@ -133,9 +133,7 @@ ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID> [--remote-serve
 
 These commands use the M17 feedback request, response, and content endpoints.
 
-
-
-#### CLI/REST parity table
+### CLI/REST parity table
 
 This table is parsed by `verify_cli_rest_parity`. Commands marked `planned`
 must include a note and are not treated as implemented mappings.
@@ -253,7 +251,6 @@ must include a note and are not treated as implemented mappings.
 
 <!-- CLI_REST_PARITY:END -->
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

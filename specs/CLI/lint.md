@@ -4,11 +4,11 @@
 
 ---
 
-### 15) Linting (`ah lint`)
+## 15) Linting (`ah lint`)
 
 Unified linting for AH-specific file formats. Dispatches to the appropriate linter based on file extension. When invoked without arguments, discovers and lints all known AH file types in the current project.
 
-#### ah lint
+### ah lint
 
 ```text
 ah lint [OPTIONS] [FILE...]
@@ -58,7 +58,6 @@ ah lint --fix specs/MVP.milestones.org
 ah lint specs/MVP.milestones.org specs/TUI.milestones.org
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

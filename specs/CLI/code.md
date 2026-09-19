@@ -4,7 +4,7 @@
 
 ---
 
-### 21) Code (`ah code`)
+## 21) Code (`ah code`)
 
 ```text
 ah code [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
@@ -26,7 +26,6 @@ EXAMPLES
   ah code --agent codex "Fix the build" --non-interactive
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

@@ -1,39 +1,39 @@
 # AH CLI Specification
 
 > **Notice:** The Agent Harbor CLI specification has been modularized into dedicated command documents under [`specs/CLI/`](CLI/README.md), modeled after our standard multi-file CLI specification architecture.
-
+>
 > For the complete CLI overview, global options, runtime architecture, multiplexer integration, and configuration conventions, see:
 > 👉 **[specs/CLI/README.md](CLI/README.md)**
 
 ## Command Specifications
 
-| Command Group | Specification | Summary |
-| --- | --- | --- |
-| `ah server` | [server.md](CLI/server.md) | Long-lived server, package activation hooks, enrollment agent, worker daemons, and fleet orchestration |
-| `ah` / `ah tui` | [tui.md](CLI/tui.md) | Interactive terminal dashboard, Arena mode, multiplexer integration |
-| `ah task` | [task.md](CLI/task.md) | Task creation, execution locations, scheduled tasks, and remote runs |
-| `ah session` | [session.md](CLI/session.md) | Session lifecycle, interactive driving, sharing, viewing, diffs, and timeline |
-| `ah snapshot` / `ah branch` | [snapshot.md](CLI/snapshot.md) | Filesystem snapshots, branching, feedback, and REST parity matrix |
-| `ah manager` | [manager.md](CLI/manager.md) | Manager agent channels and chat network onboarding |
-| `ah repo` / `ah project` | [repo.md](CLI/repo.md) | Repository discovery, instructions, health checks, and browser profiles |
-| `ah runtime` | [runtime.md](CLI/runtime.md) | Runtime agent and host capability inspection |
-| `ah config` | [config.md](CLI/config.md) | Layered configuration inspection and editing |
-| `ah service` / `ah webui` | [webui.md](CLI/webui.md) | Local service and WebUI launcher convenience commands |
-| `ah shell-completion` | [completion.md](CLI/completion.md) | Shell autocompletion script generation and installation |
-| `ah bundle` / `ah ask` / `ah research` / `ah spec` / `ah plan` / `ah implement` | [ai-workflow.md](CLI/ai-workflow.md) | AI research campaigns, bundle creation, and spec/plan workflows |
-| `ah chat` / `ah cloud-agent` | [chat.md](CLI/chat.md) | Cloud LLM chat and ephemeral agent sessions |
-| `ah vm` | [vm.md](CLI/vm.md) | VM management, lifecycle, recipes, and virtualization drivers |
-| `ah executor` | [executor.md](CLI/executor.md) | Remote executor management, status, and draining |
-| `ah gc` | [gc.md](CLI/gc.md) | Garbage collection of workspaces, sessions, and snapshots |
-| `ah search` | [search.md](CLI/search.md) | Semantic indexing and repository search |
-| `ah lint` | [lint.md](CLI/lint.md) | Specification and milestone linting gates |
-| `ah milestone` | [milestone.md](CLI/milestone.md) | Milestone tracking, status queries, and verification gates |
-| `ah voice` | [voice.md](CLI/voice.md) | Voice interface and transcription channels |
-| `ah workspace` | [workspace.md](CLI/workspace.md) | Workspace allocation, isolation modes, and path management |
-| `ah <agent>` (direct launchers) | [direct-launchers.md](CLI/direct-launchers.md) | Direct launchers for Claude, Codex, Gemini, Copilot, Cursor, Goose |
-| `ah code` | [code.md](CLI/code.md) | Direct coding agent launcher |
-| `ah review` | [review.md](CLI/review.md) | Automated code review workflows |
-| `ah system` | [system.md](CLI/system.md) | System-level configuration and hardware inspection |
+| Command Group                                                                   | Specification                                  | Summary                                                                                                |
+| ------------------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `ah server`                                                                     | [server.md](CLI/server.md)                     | Long-lived server, package activation hooks, enrollment agent, worker daemons, and fleet orchestration |
+| `ah` / `ah tui`                                                                 | [tui.md](CLI/tui.md)                           | Interactive terminal dashboard, Arena mode, multiplexer integration                                    |
+| `ah task`                                                                       | [task.md](CLI/task.md)                         | Task creation, execution locations, scheduled tasks, and remote runs                                   |
+| `ah session`                                                                    | [session.md](CLI/session.md)                   | Session lifecycle, interactive driving, sharing, viewing, diffs, and timeline                          |
+| `ah snapshot` / `ah branch`                                                     | [snapshot.md](CLI/snapshot.md)                 | Filesystem snapshots, branching, feedback, and REST parity matrix                                      |
+| `ah manager`                                                                    | [manager.md](CLI/manager.md)                   | Manager agent channels and chat network onboarding                                                     |
+| `ah repo` / `ah project`                                                        | [repo.md](CLI/repo.md)                         | Repository discovery, instructions, health checks, and browser profiles                                |
+| `ah runtime`                                                                    | [runtime.md](CLI/runtime.md)                   | Runtime agent and host capability inspection                                                           |
+| `ah config`                                                                     | [config.md](CLI/config.md)                     | Layered configuration inspection and editing                                                           |
+| `ah service` / `ah webui`                                                       | [webui.md](CLI/webui.md)                       | Local service and WebUI launcher convenience commands                                                  |
+| `ah shell-completion`                                                           | [completion.md](CLI/completion.md)             | Shell autocompletion script generation and installation                                                |
+| `ah bundle` / `ah ask` / `ah research` / `ah spec` / `ah plan` / `ah implement` | [ai-workflow.md](CLI/ai-workflow.md)           | AI research campaigns, bundle creation, and spec/plan workflows                                        |
+| `ah chat` / `ah cloud-agent`                                                    | [chat.md](CLI/chat.md)                         | Cloud LLM chat and ephemeral agent sessions                                                            |
+| `ah vm`                                                                         | [vm.md](CLI/vm.md)                             | VM management, lifecycle, recipes, and virtualization drivers                                          |
+| `ah executor`                                                                   | [executor.md](CLI/executor.md)                 | Remote executor management, status, and draining                                                       |
+| `ah gc`                                                                         | [gc.md](CLI/gc.md)                             | Garbage collection of workspaces, sessions, and snapshots                                              |
+| `ah search`                                                                     | [search.md](CLI/search.md)                     | Semantic indexing and repository search                                                                |
+| `ah lint`                                                                       | [lint.md](CLI/lint.md)                         | Specification and milestone linting gates                                                              |
+| `ah milestone`                                                                  | [milestone.md](CLI/milestone.md)               | Milestone tracking, status queries, and verification gates                                             |
+| `ah voice`                                                                      | [voice.md](CLI/voice.md)                       | Voice interface and transcription channels                                                             |
+| `ah workspace`                                                                  | [workspace.md](CLI/workspace.md)               | Workspace allocation, isolation modes, and path management                                             |
+| `ah <agent>` (direct launchers)                                                 | [direct-launchers.md](CLI/direct-launchers.md) | Direct launchers for Claude, Codex, Gemini, Copilot, Cursor, Goose                                     |
+| `ah code`                                                                       | [code.md](CLI/code.md)                         | Direct coding agent launcher                                                                           |
+| `ah review`                                                                     | [review.md](CLI/review.md)                     | Automated code review workflows                                                                        |
+| `ah system`                                                                     | [system.md](CLI/system.md)                     | System-level configuration and hardware inspection                                                     |
 
 ## Backward Compatibility Anchors
 

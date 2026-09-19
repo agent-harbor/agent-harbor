@@ -4,11 +4,11 @@
 
 ---
 
-### 12) Executor Management (`ah executor ...`)
+## 12) Executor Management (`ah executor ...`)
 
 Commands for provisioning and managing remote executor machines. The primary subcommand is `ah executor provision`, which installs Agent Harbor on a remote machine via SSH or WinRM and optionally enrolls it as an executor.
 
-#### ah executor provision
+### ah executor provision
 
 ```text
 ah executor provision [OPTIONS]
@@ -78,7 +78,6 @@ ah executor provision --host user@host --setup-btrfs --enroll --access-point htt
 ah executor provision --host user@host --skip-verify
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

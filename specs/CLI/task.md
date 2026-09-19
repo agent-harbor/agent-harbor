@@ -4,7 +4,7 @@
 
 ---
 
-### 2) Tasks
+## 2) Tasks
 
 The M18 REST CLI model is task-contained: a task owns one or more sessions, and
 session/branch/snapshot operations are addressed by stable server IDs returned
@@ -15,7 +15,7 @@ All REST-backed commands accept `--remote-server <URL>` or use the configured
 remote server/base URL. `--json` is a global flag and returns the server payload
 with stable field names.
 
-#### ah task create
+### ah task create
 
 ```text
 ah task create [OPTIONS] [BRANCH_NAME]
@@ -24,7 +24,7 @@ ah task create [OPTIONS] [BRANCH_NAME]
 
 Local task creation preserves the existing repository/task-file workflow.
 
-##### Where the task runs
+#### Where the task runs
 
 `ah task create` either launches the task through this machine's local task
 manager or submits it to the Agent Harbor REST server (`POST /api/v1/tasks`).
@@ -58,14 +58,14 @@ failing tests"`, `"repeated focused passes"`, …). Any other prompt ran locally
 and `--remote-server` was silently ignored. That heuristic has been removed
 rather than extended.
 
-##### The task branch
+#### The task branch
 
 `BRANCH_NAME` names the branch the task's work is **delivered on**. It is the
 name the caller will look for afterwards, and the name `--push-to-remote`
 publishes.
 
 Internally a task's agent works on a session branch named after the session id,
-allocated by [`ah branch create --task-id`](#ah-branch). That name is an
+allocated by [`ah branch create --task-id`](snapshot.md#ah-branch). That name is an
 implementation detail: callers are not expected to discover it, and it is not
 the contract.
 
@@ -99,7 +99,7 @@ Invariants:
 >
 > Until this is settled, `--push-to-remote` is unreliable for `ah task create`.
 
-##### Workspace allocation
+#### Workspace allocation
 
 Creating a task allocates **exactly one** workspace.
 
@@ -118,7 +118,7 @@ therefore impossible to reclaim by construction.
 `--fs-snapshots disable` resolves to in-place mode and keeps the caller's own
 working copy — the single case in which no workspace is allocated at all.
 
-#### ah ssh / ah winrm (SSH Remote Sessions)
+### ah ssh / ah winrm (SSH Remote Sessions)
 
 ```text
 ah ssh <user@host[:port]> \
@@ -181,7 +181,7 @@ deferred with a typed unsupported error that tells the user to omit the selector
 or use local/VM/devcontainer managed starting points until remote AgentHarborFS
 provider support is wired.
 
-#### ah task --remote (alias)
+### ah task --remote (alias)
 
 `ah task --remote <user@host[:port]>` is retained as an **alias** for `ah ssh`:
 it resolves to the same remote config (transport, host/auth, and the same
@@ -228,7 +228,7 @@ session socket, the dashboard TUI, `ah show-sandbox-execution`, and ACP follower
 [`docs/guides/remote-sessions.md`](../../docs/guides/remote-sessions.md) and the
 design in [`SSH-Remote-Sessions.md`](../SSH-Remote-Sessions.md).
 
-#### ah task get/sessions
+### ah task get/sessions
 
 ```text
 ah task get [TASK_ID] [--remote-server <URL>]
@@ -239,7 +239,7 @@ With `TASK_ID`, `get` calls `GET /api/v1/tasks/{id}`. Without a task ID, it
 retains the legacy local prompt/workflow rendering behavior. `sessions` lists
 the session DAG contained by a task.
 
-#### ah task pause/resume/stop/cancel/diff
+### ah task pause/resume/stop/cancel/diff
 
 ```text
 ah task pause <TASK_ID> [--reason <TEXT>] [--remote-server <URL>]
@@ -254,9 +254,7 @@ skipped, and failed sessions. `diff` is supported only for the deprecated
 task-level diff endpoint; prefer `ah snapshot diff`, `ah branch diff`, or
 `ah session diff`.
 
-
-
-### 2.1) Scheduled Tasks
+## 2.1) Scheduled Tasks
 
 Scheduled Tasks are regular Agent Harbor tasks whose execution is triggered
 automatically on a schedule (cron expression, ISO 8601 interval, or RRULE
@@ -267,7 +265,7 @@ See [Scheduled-Tasks.md](../Scheduled-Tasks.md) for the full semantics
 (timezone handling, jitter, concurrency policy, misfire policy, history
 retention) and the run-history data model.
 
-#### ah task --schedule
+### ah task --schedule
 
 ```text
 ah task --schedule <SPEC> [SCHEDULING_OPTIONS] [TASK_OPTIONS] [BRANCH_NAME]
@@ -333,7 +331,7 @@ $ ah task --schedule "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9" --timezone "Europe/London" 
     --name weekly-status-monday
 ```
 
-#### ah scheduled-task
+### ah scheduled-task
 
 ```text
 ah scheduled-task list   [--workspace <NAME>] [--paused <BOOL>] [--include-disabled] [--remote-server <URL>]
@@ -360,11 +358,9 @@ ah scheduled-task cancel-run <ID> <RUN_ID> [--remote-server <URL>]
 - `runs` returns the persistent run history.
 - `cancel-run` cancels an in-flight run via the regular task-cancel path.
 
+## 4.1) Legacy Local Task Creation Details
 
-
-### 4.1) Legacy Local Task Creation Details
-
-#### ah task
+### ah task
 
 ```text
 ah task [OPTIONS] [BRANCH_NAME]
@@ -442,10 +438,10 @@ Notes:
   [Agent-Question-Automation.md](../Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 - Alias: `--crate-metadata-commits` is accepted as a synonym for `--create-metadata-commits` for convenience.
 - Workspace selection flows through `prepare_workspace_with_fallback`, persisting the chosen provider and working-copy mode alongside session metadata. Cloud agents and any browser-automation flags (including `--browser-profile`, `--workspace`, and `--codex-workspace`) are disabled for this release and will return a clear error.
-- Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided. This flag's vocabulary is `pr|branch|patch` and nothing else: it decides how a **finished** task's result is handed back. The refinement campaigns spell their own `--delivery` `commit|no-commit|branch|pr`, because a per-round checkpoint inside a running campaign is a different decision — see [`ah spec`](#ah-spec-specification-lifecycle). Same flag name, disjoint value sets, on purpose.
+- Delivery: `--delivery pr` requires `--target-branch` and an explicit push to a configured remote (non-interactive requires `--push-to-remote true`). `--delivery patch` never pushes; branch delivery prompts unless push intent is provided. This flag's vocabulary is `pr|branch|patch` and nothing else: it decides how a **finished** task's result is handed back. The refinement campaigns spell their own `--delivery` `commit|no-commit|branch|pr`, because a per-round checkpoint inside a running campaign is a different decision — see [`ah spec`](ai-workflow.md#ah-spec-specification-lifecycle). Same flag name, disjoint value sets, on purpose.
 - Notifications default to `yes` and propagate to spawned task managers. `--follow` triggers a monitoring hand-off (TUI/WebUI per `ui` config) focused on the newly created session.
 
-##### Multiple Agent Support
+#### Multiple Agent Support
 
 The `--agent` flag can be supplied more than once to launch multiple agents working in parallel in isolated FS branches (see [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md)). Each `--agent` parameter specifies a different agent type that will run concurrently on the same task.
 
@@ -464,7 +460,7 @@ The `--agent` flag can be supplied more than once to launch multiple agents work
 
 This enables sophisticated workflows where different AI agents can collaborate on the same task, each bringing their unique strengths to different aspects of the work.
 
-##### Cloud Agent Support
+#### Cloud Agent Support
 
 See [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for the dedicated implementation roadmap covering browser automation workers, secure tunnels, and provider-specific adapters.
 
@@ -516,7 +512,7 @@ Behavior overview:
 - Sandbox/runtime: Local runs honor `--sandbox`: `devcontainer` (when available), `local` (default, process sandbox/profile using namespaces/seccomp on Linux or Seatbelt profiles on macOS), or `disabled` (policy‑gated, direct host process execution). See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
 - Target branch: `--target-branch` specifies the branch where agent results should be delivered/pushed (used with `--delivery branch` or `--delivery pr` modes).
 
-##### Preserved `agent-task` Behaviors
+#### Preserved `agent-task` Behaviors
 
 The `ah task` command preserves and extends the core functionality of the existing `agent-task` command. The preserved behavior is implemented in the following Ruby modules:
 
@@ -774,7 +770,7 @@ Push to default remote? [Y/n]:
   - Any interactive confirmation (e.g., push prompt) MUST abort with exit code 10 unless the corresponding flag (`--push-to-remote` or `--yes`) is provided.
   - Editor launch is disallowed; the user MUST provide `--prompt` or `--prompt-file`. Otherwise, exit code 10.
 
-##### Exit Codes
+#### Exit Codes
 
 The `ah task` command returns the following exit codes:
 
@@ -792,16 +788,16 @@ The `ah task` command returns the following exit codes:
 | 9         | Browser automation error | Browser unavailable, automation script failure  |
 | 10        | Interactive required     | `--non-interactive` used but user input needed  |
 
-##### Notifications System
+#### Notifications System
 
 The `--notifications` option (default: "yes") controls whether OS-level notifications are emitted when tasks complete.
 The behavior is defined in the [Handling-AH-URL-Scheme](../Handling-AH-URL-Scheme.md) document.
 
-##### Agent Execution Architecture
+#### Agent Execution Architecture
 
 When agents are spawned, the execution follows this detailed process:
 
-###### Local Agent Execution
+##### Local Agent Execution
 
 1. **SQLite Recording**: Agent spawn details are immediately recorded in the local SQLite database with session metadata
 2. **Thin Wrapper Process**: Local agents are executed via `ah agent record` command that:
@@ -814,7 +810,7 @@ When agents are spawned, the execution follows this detailed process:
    - Agent-specific completion signals
 4. **Result Storage**: All outputs, logs, and artifacts are stored in the SQLite database
 
-###### Cloud Agent Execution
+##### Cloud Agent Execution
 
 See the implementation roadmap in [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for detailed milestones covering browser automation workers, access-point tunnels, and CLI integration.
 
@@ -828,7 +824,7 @@ See the implementation roadmap in [Cloud-Automation.status.md](../../milestones/
    - **TUI Integration**: Launch `ah tui` interface to monitor cloud agent progress alongside local activities
 3. **Unified Recording**: Cloud monitoring processes are recorded using the same `ah agent record` mechanism as local agents
 
-###### Notification and Result Delivery
+##### Notification and Result Delivery
 
 When tasks complete:
 
@@ -845,7 +841,6 @@ When tasks complete:
 
 3. **Cross-Platform Support**: The notification system works across all supported platforms with appropriate fallbacks for systems without native notification support.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
