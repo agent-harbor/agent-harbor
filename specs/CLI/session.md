@@ -4,9 +4,9 @@
 
 ---
 
-### 3) Sessions
+## 3) Sessions
 
-#### ah session list
+### ah session list
 
 ```text
 ah session list [OPTIONS]
@@ -45,7 +45,7 @@ SESSION IDENTIFIERS:
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
 - `ah session list` includes repo name and creation time; output is sorted by creation time (most recent first).
 
-#### ah session attach
+### ah session attach
 
 ```text
 ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
@@ -99,7 +99,7 @@ SEE ALSO
   capability token, for people outside your organization.
 ```
 
-#### ah session run
+### ah session run
 
 ```text
 ah session run <SESSION_ID> <PROCESS> [ARGS...]
@@ -113,7 +113,7 @@ ARGS
   ARGS      Arguments to pass to the process
 ```
 
-#### ah session logs
+### ah session logs
 
 ```text
 ah session logs <SESSION_ID> [OPTIONS]
@@ -126,7 +126,7 @@ OPTIONS
   --tail <N>     Show last N lines
 ```
 
-#### ah session pause
+### ah session pause
 
 ```text
 ah session pause <SESSION_ID>
@@ -135,7 +135,7 @@ DESCRIPTION
   Pause a running session.
 ```
 
-#### ah session resume
+### ah session resume
 
 ```text
 ah session resume <SESSION_ID> [PROMPT]
@@ -144,7 +144,7 @@ DESCRIPTION
   Resume a paused session; if PROMPT is omitted, uses "Please continue".
 ```
 
-#### ah session cancel
+### ah session cancel
 
 ```text
 ah session cancel <SESSION_ID>
@@ -153,7 +153,7 @@ DESCRIPTION
   Cancel a running session.
 ```
 
-#### ah session files
+### ah session files
 
 ```text
 ah session files <SESSION_ID> [OPTIONS]
@@ -176,7 +176,7 @@ BEHAVIOR:
 - Shows file status, lines added/removed, and modification timestamps
 - Supports filtering and JSON output for scripting
 
-#### ah session diff
+### ah session diff
 
 ```text
 ah session diff <SESSION_ID> [FILE_PATH] [OPTIONS]
@@ -203,7 +203,7 @@ BEHAVIOR:
 - Can display full file content when --full is specified
 - Supports HTML format for web integration
 
-#### ah session snapshots
+### ah session snapshots
 
 ```text
 ah session snapshots <SESSION_ID> [OPTIONS]
@@ -222,7 +222,7 @@ BEHAVIOR:
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
 
-#### ah session-file
+### ah session-file
 
 ```text
 ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--json]
@@ -268,9 +268,7 @@ Remote sessions:
 - When a session runs on another machine (VM or remote host), `ah session attach` does **not** shell out to SSH. The server mediates: it opens a terminal stream over the target executor's existing enrollment channel (`AttachSessionTerminal`, [Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern)) and pipes it to the client over `WS /api/v1/sessions/{id}/terminal`. The remote host needs no public address, no inbound port, and no reachable `sshd` — it already dials out to the server. This is the same stream the WebUI's terminal panel consumes, so CLI and browser attachment cannot diverge.
 - SSH remains available for _shell_ access to an executor host (as opposed to attaching to a session's terminal) via HTTP CONNECT through the access point, with optional client‑side relay in hybrid fleets. See [Multi‑OS Testing](../Multi-OS-Testing.md) and [Can SSH work over HTTPS?](../../docs/research/Can-SSH-work-over-HTTPS.md).
 
-
-
-### 4.2) Legacy Local Session Notes
+## 4.2) Legacy Local Session Notes
 
 The following historical notes describe local session ideas and older command
 shapes. They are not the REST containment model. The implemented M18 REST
@@ -281,7 +279,7 @@ Sessions are contained by tasks. The CLI requires explicit server session IDs
 for REST operations and does not default to the "most recent local session" for
 remote commands.
 
-#### ah session list/show/logs/prompt
+### ah session list/show/logs/prompt
 
 ```text
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
@@ -310,7 +308,7 @@ capability grant or the caller's own identity); it is the CLI form of the REST
 `ah session participants` lists the live roster (viewers, suggesters, drivers,
 agents) via `GET /api/v1/sessions/{id}/participants`.
 
-#### ah session share
+### ah session share
 
 ```text
 ah session share <SESSION_ID> [--mode view|suggest|drive] [--scope anyone-with-link|signed-in|org-members] [--ttl <DURATION>] [--copy] [--yes] [--remote-server <URL>]
@@ -336,7 +334,7 @@ Minting posts to `POST /api/v1/sessions/{id}/shares`; `list` reads
 `GET /api/v1/sessions/{id}/shares`; `revoke` calls
 `DELETE /api/v1/sessions/{id}/shares/{link}`.
 
-#### ah session view
+### ah session view
 
 ```text
 ah session view <SESSION_ID>
@@ -380,7 +378,7 @@ popup** seam, so the in-TUI Share control
 links live against the server for this session — the TUI counterpart of
 `ah session share` (see [Session Sharing](../Session-Sharing.md#sharing-from-the-cli-and-tui)).
 
-#### ah session audit
+### ah session audit
 
 ```bash
 ah session audit <SESSION_ID> [--format <text|json>] [--tail <N>] [--follow]
@@ -389,13 +387,14 @@ ah session audit <SESSION_ID> [--format <text|json>] [--tail <N>] [--follow]
 **DESCRIPTION:** Print the sandbox audit log for a session. The log includes filesystem approval prompts, network access decisions, and resource usage deltas captured by the sandbox supervisor. For remote sessions the CLI streams the same audit events exposed by the REST service so results match the WebUI/TUI.
 
 **OPTIONS:**
+
 - `--format <text|json>` Output format (default: text)
 - `--tail <N>` Return only the most recent N entries
 - `--follow` Stream live audit events until interrupted
 
 See [`Sandboxing/Local-Sandboxing-on-Linux.md`](../Sandboxing/Local-Sandboxing-on-Linux.md) for policy configuration and event schema details.
 
-#### ah session pause/resume/stop/cancel
+### ah session pause/resume/stop/cancel
 
 ```text
 ah session pause <SESSION_ID> [--reason <TEXT>] [--remote-server <URL>]
@@ -407,7 +406,7 @@ ah session cancel <SESSION_ID> [--reason <TEXT>] [--remote-server <URL>]
 `resume --message` is explicitly planned, not implemented: the current REST
 resume endpoint has no message body. Resume first, then use `ah session prompt`.
 
-#### ah session files/file/diff
+### ah session files/file/diff
 
 ```text
 ah session files <SESSION_ID> [--status <STATUS>] [--path <PATTERN>] [--snapshot <SNAPSHOT_ID>] [--remote-server <URL>]
@@ -418,7 +417,7 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
 
-#### ah session timeline/time travel/branching
+### ah session timeline/time travel/branching
 
 ```text
 ah session timeline <SESSION_ID> [--remote-server <URL>]
@@ -441,7 +440,6 @@ older PR #420 local-session shapes.
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

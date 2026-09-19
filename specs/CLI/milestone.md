@@ -4,11 +4,11 @@
 
 ---
 
-### 16) Milestone Files (`ah milestone`)
+## 16) Milestone Files (`ah milestone`)
 
 Commands for creating `.milestones.org` files. Validation is handled by `ah lint`. See [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md).
 
-#### ah milestone create
+### ah milestone create
 
 ```text
 ah milestone create [OPTIONS] <NAME>
@@ -32,13 +32,11 @@ ah milestone create My-Feature
 ah milestone create --dir specs/AgentHarborFS --milestones 5 Branch-Support
 ```
 
-
-
-### 23) Milestone Verification (`ah milestone`)
+## 23) Milestone Verification (`ah milestone`)
 
 Extended milestone management with automated verification gates.
 
-#### ah milestone create
+### ah milestone create
 
 ```text
 ah milestone create <NAME> [OPTIONS]
@@ -51,7 +49,7 @@ OPTIONS
   --milestones <N>      Number of initial milestone stubs (default: 3)
 ```
 
-#### ah milestone check
+### ah milestone check
 
 ```text
 ah milestone check [FILE] [OPTIONS]
@@ -78,7 +76,7 @@ EXAMPLES
   ah milestone check specs/MVP.milestones.org --run-tests
 ```
 
-#### ah milestone complete
+### ah milestone complete
 
 ```text
 ah milestone complete <ID> [FILE] [OPTIONS]
@@ -116,7 +114,7 @@ EXAMPLES
   ah milestone complete M2 specs/MVP.milestones.org --run-tests
 ```
 
-#### ah milestone list
+### ah milestone list
 
 ```text
 ah milestone list [FILE]
@@ -130,7 +128,7 @@ EXAMPLES
   ah milestone list specs/MVP.milestones.org
 ```
 
-#### ah milestone status
+### ah milestone status
 
 ```text
 ah milestone status [FILE]
@@ -144,7 +142,6 @@ EXAMPLES
   ah milestone status
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

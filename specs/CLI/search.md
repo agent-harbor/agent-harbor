@@ -4,11 +4,11 @@
 
 ---
 
-### 14) Search (`ah search`)
+## 14) Search (`ah search`)
 
 Unified access to the [Semantic Index](../Semantic-Index.md). Searches across specs, documentation, memory files, and dependency docs using hybrid BM25 + vector search.
 
-#### ah search
+### ah search
 
 ```text
 ah search [OPTIONS] <QUERY>
@@ -49,7 +49,7 @@ ah search --specs --memory "sandbox filesystem isolation"
 ah search --limit 5 --format json "workspace detection"
 ```
 
-#### ah search reindex
+### ah search reindex
 
 ```text
 ah search reindex [OPTIONS]
@@ -61,7 +61,7 @@ OPTIONS
   --stats                    Show index statistics after reindex
 ```
 
-#### ah search refs
+### ah search refs
 
 ```text
 ah search refs <FILE>
@@ -70,7 +70,7 @@ DESCRIPTION
   Show the cross-reference graph for a document.
 ```
 
-#### ah search orphans
+### ah search orphans
 
 ```text
 ah search orphans
@@ -79,7 +79,6 @@ DESCRIPTION
   Find indexed documents with no incoming cross-references.
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
