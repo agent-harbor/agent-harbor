@@ -133,6 +133,26 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --older-than 2d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
+            nix-collect-garbage --older-than 12h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+
       # Build + git-add the WebUI CSR bundle BEFORE any package build. Every `ah`
       # that ships in a Linux package (lightweight nfpm cli/unified, the Nix
       # bundler deb/rpm/AppImage, the portable + musl tarballs, and the Homebrew
@@ -787,6 +807,25 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --older-than 2d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
+            nix-collect-garbage --older-than 12h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Prepare the Developer ID Application certificate in two forms:
       #   - a PEM bundle for rcodesign (used for the host app and DMG)

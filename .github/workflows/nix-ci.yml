@@ -131,6 +131,27 @@ jobs:
             exit 1
           fi
 
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --older-than 2d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
+            nix-collect-garbage --older-than 12h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          rm -rf /tmp/build-metadata /tmp/nix-build-* 2>/dev/null || true
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
       - name: Build and push devshell to Attic
@@ -244,6 +265,27 @@ jobs:
             echo "Private-source Nix token escaped setup" >&2
             exit 1
           fi
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --older-than 2d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
+            nix-collect-garbage --older-than 12h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          rm -rf /tmp/build-metadata /tmp/nix-build-* 2>/dev/null || true
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Verify ah-migrate reproducibility
         if: matrix.system == 'x86_64-linux'
