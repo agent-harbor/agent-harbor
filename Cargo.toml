@@ -745,6 +745,21 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # (launchbadge/sqlx#3645). Patching sqlx-core covers all sqlx/sqlx-sqlite/sqlx-postgres
 # crates without a version bump. Drop this once #4289 lands upstream.
 #
+# The branch now also carries a second, independent repair on top of that
+# backport: `Pool::close()` drained the idle queue BEFORE each widening permit
+# wait, so a connection returning concurrently could pass its `is_closed` check,
+# await `after_release`/ping, and then insert itself into the idle queue after
+# the final drain. `close()` completed while a retained pool alias still owned a
+# live server backend. The repair tracks owned capacity separately from live
+# size, freezes parent-to-child permit transfer when the pool is marked closed,
+# and awaits the raw close of every idle entry before resetting counters.
+# `crates/ah-admin-api/tests/pool_close_pg.rs` is the real-PostgreSQL regression
+# and FAILS against the previous pin 166dbaa9; the pinned revision is therefore
+# a correctness floor, not a convenience. Any move back down this branch must
+# re-run that test. Branch head at the last repin:
+# 9227e4d9665a4975121b578a5ed4cb981a1e2c04 (see `Cargo.lock` for the exact
+# locked revision and `nix/packages.nix` for its fixed-output hash).
+#
 # MUST stay in lockstep with `platform/Cargo.toml`'s identical patch. The
 # `platform/` submodule is its own Cargo workspace, but the two share code by
 # cross-workspace `path` dependency in BOTH directions: this workspace consumes

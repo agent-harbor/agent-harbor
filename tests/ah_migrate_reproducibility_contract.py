@@ -28,18 +28,18 @@ OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "3d4ad758fa980868cd2cbe772dbb41765445f8d5"
-PLATFORM_NAR = "sha256-A73N5MQlAVI75Hx8tPe+1+yYePuEoic9dW0dRWsKRbQ="
-PLATFORM_LAST_MODIFIED = 1789808120
+PLATFORM_REV = "aaea6ac4a30b2eb9743973334fb4b52c93f62a20"
+PLATFORM_NAR = "sha256-MUrc6PySOVUhHKd2znv7GTIvb9fZqeAd6r0BwtsFSoY="
+PLATFORM_LAST_MODIFIED = 1789816970
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
-SQLX_REV = "166dbaa99d0609daa94982d5d775de5bad6f4aab"
+SQLX_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_SOURCE = (
     "git+https://github.com/agent-harbor/sqlx?"
     f"branch=v0.8.0-numidle-fix-3645#{SQLX_REV}"
 )
-SQLX_FOD = "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk="
+SQLX_FOD = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM="
 
 
 class ContractError(AssertionError):
