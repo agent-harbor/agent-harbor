@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Populate ELECTRON_BUILDER_CACHE from the Reprobuild store.
 #
 # electron-builder does not look at PATH. Its MSI and NSIS targets resolve
@@ -71,10 +74,10 @@ try_link() {
 }
 
 echo "materializing ${cache}"
-try_link wix         wix-4.0.0.5512.2    REPRO_PREFIX_WIX
-try_link nsis        nsis-3.0.4.1        REPRO_PREFIX_ELECTRON_BUILDER_NSIS
-try_link nsis        nsis-resources-3.4.1 \
+try_link wix wix-4.0.0.5512.2 REPRO_PREFIX_WIX
+try_link nsis nsis-3.0.4.1 REPRO_PREFIX_ELECTRON_BUILDER_NSIS
+try_link nsis nsis-resources-3.4.1 \
   REPRO_PREFIX_ELECTRON_BUILDER_NSIS_RESOURCES
-try_link winCodeSign winCodeSign-2.6.0   REPRO_PREFIX_ELECTRON_BUILDER_WIN_CODE_SIGN
+try_link winCodeSign winCodeSign-2.6.0 REPRO_PREFIX_ELECTRON_BUILDER_WIN_CODE_SIGN
 
 exit "${missing}"
