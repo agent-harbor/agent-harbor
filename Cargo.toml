@@ -81,7 +81,6 @@ members = [
   # Credentials management
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
-  "crates/ah-server",
   # Session lifecycle orchestration for delegated agents (Phase F.4)
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
@@ -212,6 +211,7 @@ members = [
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
   "crates/ah-semantic-index",
+  "crates/ah-server",
   "crates/ah-session-supervision",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
@@ -393,7 +393,6 @@ ah-container-runtime = { path = "./crates/ah-container-runtime" }
 ah-core = { path = "./crates/ah-core" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
-ah-server = { path = "./crates/ah-server" }
 ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
@@ -462,6 +461,7 @@ ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
+ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
