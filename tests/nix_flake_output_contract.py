@@ -3166,7 +3166,7 @@ def require_exact_local_platform_calls(call_log: str, expected_command: str, lab
 def assert_private_platform_url_oracle() -> int:
     """Exercise legitimate runner paths and hostile remote refs in both calls."""
 
-    revision = "3d4ad758fa980868cd2cbe772dbb41765445f8d5"
+    revision = "55b67b8b044674901494e97295d6e1ece244b281"
     runner_path = "/var/lib/github-runner-work/agent-harbor/_work/agent-harbor/platform"
     command = (
         "build -L .#agent-harbor --no-link --print-out-paths "
@@ -3246,9 +3246,9 @@ def assert_local_platform_override() -> int:
                 "PATH": f"{fake_bin}:{os.environ['PATH']}",
                 "NIX_CALL_LOG": str(call_log),
                 "EXPECTED_PLATFORM_DIR": str(platform),
-                "EXPECTED_PLATFORM_REV": "3d4ad758fa980868cd2cbe772dbb41765445f8d5",
-                "EXPECTED_PLATFORM_NAR": "sha256-A73N5MQlAVI75Hx8tPe+1+yYePuEoic9dW0dRWsKRbQ=",
-                "EXPECTED_PLATFORM_LAST_MODIFIED": "1789808120",
+                "EXPECTED_PLATFORM_REV": "55b67b8b044674901494e97295d6e1ece244b281",
+                "EXPECTED_PLATFORM_NAR": "sha256-10ePTXbuhVwXAsGFkKvwCd39qKiy7N9Tddd26MjVVS4=",
+                "EXPECTED_PLATFORM_LAST_MODIFIED": "1789857836",
                 "AH_PLATFORM_DIR": str(platform),
             }
         )
@@ -3260,7 +3260,7 @@ def assert_local_platform_override() -> int:
         require(result.returncode == 0, f"local-platform build failed: {result.stderr}")
         expected_build = (
             "build -L .#agent-harbor --no-link --print-out-paths "
-            f"--override-input platform git+file:{platform}?rev=3d4ad758fa980868cd2cbe772dbb41765445f8d5&shallow=1"
+            f"--override-input platform git+file:{platform}?rev=55b67b8b044674901494e97295d6e1ece244b281&shallow=1"
         )
         require_exact_local_platform_calls(
             call_log.read_text(encoding="utf-8"), expected_build, "publisher build"
@@ -3284,7 +3284,7 @@ def assert_local_platform_override() -> int:
         require(result.returncode == 0, f"local-platform eval failed: {result.stderr}")
         expected_eval = (
             "eval --raw .#packages.x86_64-linux.agent-harbor.outPath "
-            f"--override-input platform git+file:{platform}?rev=3d4ad758fa980868cd2cbe772dbb41765445f8d5&shallow=1"
+            f"--override-input platform git+file:{platform}?rev=55b67b8b044674901494e97295d6e1ece244b281&shallow=1"
         )
         require_exact_local_platform_calls(
             call_log.read_text(encoding="utf-8"), expected_eval, "installer eval"
@@ -3303,7 +3303,7 @@ def assert_local_platform_override() -> int:
         require(result.returncode == 0, f"local-platform derivation failed: {result.stderr}")
         expected_derivation = (
             "derivation show .#webui-csr-deps "
-            f"--override-input platform git+file:{platform}?rev=3d4ad758fa980868cd2cbe772dbb41765445f8d5&shallow=1"
+            f"--override-input platform git+file:{platform}?rev=55b67b8b044674901494e97295d6e1ece244b281&shallow=1"
         )
         require_exact_local_platform_calls(
             call_log.read_text(encoding="utf-8"), expected_derivation, "lint derivation"
@@ -3561,9 +3561,9 @@ def assert_reviewer_platform_bypass_runtime() -> int:
                 "AH_TEST_REAL_GIT": real_git,
                 "AH_PLATFORM_DIR": str(platform),
                 "EXPECTED_PLATFORM_DIR": str(platform),
-                "EXPECTED_PLATFORM_REV": "3d4ad758fa980868cd2cbe772dbb41765445f8d5",
-                "EXPECTED_PLATFORM_NAR": "sha256-A73N5MQlAVI75Hx8tPe+1+yYePuEoic9dW0dRWsKRbQ=",
-                "EXPECTED_PLATFORM_LAST_MODIFIED": "1789808120",
+                "EXPECTED_PLATFORM_REV": "55b67b8b044674901494e97295d6e1ece244b281",
+                "EXPECTED_PLATFORM_NAR": "sha256-10ePTXbuhVwXAsGFkKvwCd39qKiy7N9Tddd26MjVVS4=",
+                "EXPECTED_PLATFORM_LAST_MODIFIED": "1789857836",
             }
         )
         mutants = dict(reviewed_platform_bypass_mutants(read(OVERRIDE_SHIM)))
@@ -3584,7 +3584,7 @@ def assert_reviewer_platform_bypass_runtime() -> int:
 
         publisher = (
             "derivation show .#webui-csr-deps --override-input platform "
-            f"git+file:{platform}?rev=3d4ad758fa980868cd2cbe772dbb41765445f8d5&shallow=1"
+            f"git+file:{platform}?rev=55b67b8b044674901494e97295d6e1ece244b281&shallow=1"
         )
         scenarios = (
             ("early-checkout-return", {"AH_TEST_GIT_STATUS_DIRTY": "1"}, 0),
@@ -3621,7 +3621,7 @@ def assert_reviewer_platform_bypass_runtime() -> int:
         # sealed gitlink revision. The reviewed code uses its stored gitlink.
         for label, source_path, expected_status, expected_rev in (
             ("reviewed-head-stable", OVERRIDE_SHIM, 0,
-             "3d4ad758fa980868cd2cbe772dbb41765445f8d5"),
+             "55b67b8b044674901494e97295d6e1ece244b281"),
             ("second-moving-head", mutant_paths["second-moving-override-after-NAR"],
               94, "78b084a7a85c651dc0c85d5496bab895e844c7c1"),
         ):
@@ -3645,7 +3645,7 @@ def assert_reviewer_platform_bypass_runtime() -> int:
 def assert_real_platform_nar_parity() -> int:
     """Prove Nix itself resolves the Git override to the exact locked NAR."""
 
-    revision = "3d4ad758fa980868cd2cbe772dbb41765445f8d5"
+    revision = "55b67b8b044674901494e97295d6e1ece244b281"
     reference = f"git+file:{ROOT / 'platform'}?rev={revision}&shallow=1"
     result = run(
         ["nix", "flake", "metadata", "--json", ".", "--override-input", "platform", reference],
