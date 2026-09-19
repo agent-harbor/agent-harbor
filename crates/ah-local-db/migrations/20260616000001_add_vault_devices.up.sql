@@ -2,7 +2,7 @@
 --
 -- Backs the platform-side blind-relay device-enrollment endpoint
 -- (`POST /api/v1/vault/devices`) specified in
--- specs/Platform-Login-and-Credential-Sync.md ("Sync Protocol" and
+-- specs/Public/Platform-Login-and-Credential-Sync.md ("Sync Protocol" and
 -- "Device Enrollment and Trust"), milestone M3. The platform is a blind relay
 -- and metadata authority: it stores ONLY public keys, opaque ciphertext
 -- (the UMK wrapped to the device's X25519 public key) and non-secret metadata.

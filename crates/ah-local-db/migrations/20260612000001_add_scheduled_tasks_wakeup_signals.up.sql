@@ -32,7 +32,7 @@
 --     been consumed; consumed rows are kept that long as a debugging
 --     trail for support.
 --
--- See specs/Scheduled-Tasks.md §"Multi-host coordination" for
+-- See specs/Public/Scheduled-Tasks.md §"Multi-host coordination" for
 -- the design rationale.
 
 CREATE TABLE scheduled_tasks_wakeup_signals (

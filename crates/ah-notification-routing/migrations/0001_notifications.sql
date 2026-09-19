@@ -1,6 +1,6 @@
 -- Milestone A.1 of the Notification-Routing initiative.
 --
--- See specs/Notification-Routing.md §"Database Schema" for the
+-- See specs/Public/Notification-Routing.md §"Database Schema" for the
 -- authoritative shape.  Three tables land together:
 --
 --   notifications          — one row per notification flowing through the

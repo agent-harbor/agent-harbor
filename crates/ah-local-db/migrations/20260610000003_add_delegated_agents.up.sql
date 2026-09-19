@@ -1,6 +1,6 @@
 -- Delegated Agent Layer F.1: persistence schema.
 --
--- See specs/Delegated-Agent-Layer.md §"Database schema".
+-- See specs/Public/Delegated-Agent-Layer.md §"Database schema".
 --
 -- Five tables compose the layer:
 --

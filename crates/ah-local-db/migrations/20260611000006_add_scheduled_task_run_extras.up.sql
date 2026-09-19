@@ -16,7 +16,7 @@
 --   * Cleaned up via `ON DELETE CASCADE` from the parent run row when
 --     the history-retention reaper (S.5) deletes the run.
 --
--- See specs/Scheduled-Tasks.md §"Lifecycle controls" + the S.6
+-- See specs/Public/Scheduled-Tasks.md §"Lifecycle controls" + the S.6
 -- milestone entry in Scheduled-Tasks.milestones.org for the design
 -- rationale.
 

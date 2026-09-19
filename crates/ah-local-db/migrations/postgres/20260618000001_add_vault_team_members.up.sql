@@ -1,7 +1,7 @@
 -- E2E-encrypted credential vault: team membership directory (PostgreSQL).
 --
 -- PostgreSQL equivalent of the SQLite `vault_team_members` migration. See
--- specs/Platform-Login-and-Credential-Sync.md (milestone M15) and the
+-- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M15) and the
 -- SQLite up-migration for the full rationale. The platform is a blind relay: it
 -- stores only members' PUBLISHED public keys (X25519 + Ed25519) plus non-secret
 -- membership metadata; it never holds a private key and never decrypts anything.

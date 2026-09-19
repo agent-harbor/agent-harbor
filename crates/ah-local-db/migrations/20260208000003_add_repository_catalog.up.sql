@@ -1,5 +1,5 @@
 -- Migration: Add repository catalog for multi-repository support
--- Related spec: specs/Multi-Repository-Support.md
+-- Related spec: specs/Public/Multi-Repository-Support.md
 
 -- Repository catalog table
 -- Stores discovered repositories from various sources (filesystem, config, etc.)
