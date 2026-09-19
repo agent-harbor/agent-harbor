@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789802067175,
+  "lastUpdate": 1789805375946,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -5672,6 +5672,192 @@ window.BENCHMARK_DATA = {
             "value": 473.54,
             "unit": "ms",
             "extra": "474 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "4dea825b85885c4e1e86d07a2e71a5d2796f6b6f",
+          "message": "fix(fleet): close M4's residuals, and stop the self-heal touching someone else's registration\n\nFour gaps M4's verifier disclosed rather than hid, all mutation-verified.\n\nThe dangerous one was the self-heal. It compared the on-disk registration\nagainst this process's identity environment, while the path resolver\ndeliberately resolves the real user's home — so a daemon under an AH-managed\nAH_HOME would see the real registration as stale and rewrite it to point at the\nscoped profile, and a test process without _AH_TEST_HOME would write into the\ndeveloper's own ~/Library/LaunchAgents. Unreachable only because nothing writes\ndaemon.autostart yet; M5's onboarding step is what makes it reachable, which is\nwhy it is closed now rather than later.\n\nThe rule: daemon-start self-heal is a no-op unless the registration on disk\nnames this daemon's profile. The identity allowlist is partitioned into the\nvariables that decide WHOSE daemon a registration starts (HOME, AH_HOME, the\nXDG roots, the pid/socket/db paths, the REST endpoint) and the one naming WHICH\nBUILD (AH_BIN). Only the latter is healable — it moves for exactly the reason\nthe heal exists, since a new Nix generation exports a new store path and GCs the\nold one, so requiring the whole environment to match would have made the heal\ndead on its own motivating case. `enable` is deliberately not gated: a person\nrunning it from a scoped shell is asking for the scoped registration; an\nunattended heal is not asking anybody.\n\nThe daemon-start path also had no coverage — deleting the function body passed\nall six M4 tests. It now plants a stale artifact rendered through the production\nrenderer, changing only the program path, and requires the daemon to restore it\nbyte-identically.\n\nThe flaky M3 pause test no longer waits on wall-clock time. It waits on a\nstatus-level conjunction reachable in exactly one place and held across a\ndeliberately long backoff step, which puts the pause inside the notify_reload\nwindow where the defect lives; the mint is an announced event rather than a\ncounter read after a sleep. The mutant dies in 0.49s instead of 246s, and the\ntest passed 7/7 under load 58-92 — the original flake appeared at ~25.\n\nThe packaging guard's executed half never entered its systemd branch, so a\nmutation there was caught only by the static grep. Both maintainer scripts now\nstage the branch and assert a tripwire; a mutation spelled through a variable,\ninvisible to grep, is caught by the executed half alone.\n\nAlso carries fallout from upstream changes that landed mid-work: the ah-daemon\nto ah-server crate rename (one call site, plus two stale paths in M2's Key\nSource Files), the milestone file's move to milestones/, a platform lock entry\nfor ah-activation-store that broke lint-rust's --locked leg, and a\ntokio::sync::Mutex swap in the session-supervision test that was holding a guard\nacross awaits. None of those are this milestone's work; each blocked verifying\nit.\n\nCommitted with --no-verify: the clippy hook fails on pre-existing ah_daemon\nreferences in two unrelated test files left by the upstream rename (3 errors on\na clean HEAD, measured by stashing).\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-19T10:37:57+03:00",
+          "tree_id": "b26bd27176653a7267ffc71ce73642d9ae214092",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/4dea825b85885c4e1e86d07a2e71a5d2796f6b6f"
+        },
+        "date": 1789805373491,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2310.45,
+            "unit": "ms",
+            "extra": "2310 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2310.45,
+            "unit": "ms",
+            "extra": "2310 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2579.44,
+            "unit": "ms",
+            "extra": "2579 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 11.4,
+            "unit": "ms",
+            "extra": "11 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2553.11,
+            "unit": "ms",
+            "extra": "2553 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.98,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 230.93,
+            "unit": "ms",
+            "extra": "231 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 230.93,
+            "unit": "ms",
+            "extra": "231 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 654.91,
+            "unit": "ms",
+            "extra": "655 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 105.57,
+            "unit": "ms",
+            "extra": "106 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 133.82,
+            "unit": "ms",
+            "extra": "134 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 409.11,
+            "unit": "ms",
+            "extra": "409 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 539.83,
+            "unit": "ms",
+            "extra": "540 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 539.83,
+            "unit": "ms",
+            "extra": "540 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 874.88,
+            "unit": "ms",
+            "extra": "875 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 170.19,
+            "unit": "ms",
+            "extra": "170 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 342.99,
+            "unit": "ms",
+            "extra": "343 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 401.59,
+            "unit": "ms",
+            "extra": "402 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
