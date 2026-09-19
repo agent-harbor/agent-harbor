@@ -303,7 +303,7 @@ A higher-level crate that understands Agent Harbor's **document conventions**: M
 | Link extraction          | "Must-read" links (direct `[spec](path)` references) vs "suggested reads" (mentioned in text) |
 | Cross-reference graph    | Builds a directed graph of spec relationships from extracted links                            |
 | `DocType` classification | `spec`, `plan`, `code_doc`, `dependency_doc`, `memory`                                        |
-| Dependency doc ingestion | Consumes docsets from [Local-Docs](../milestones/Local-Docs.milestones.org)                                 |
+| Dependency doc ingestion | Consumes docsets from [Local-Docs](../milestones/Local-Docs.milestones.org)                   |
 
 ```rust
 // crates/ah-doc-index/src/lib.rs

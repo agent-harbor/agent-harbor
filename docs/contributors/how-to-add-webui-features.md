@@ -8,9 +8,9 @@ one, and skipping layers leads to gaps that are expensive to backfill.
 
 The WebUI codebase is split between two repositories:
 
-| Repository                 | Visibility                      | Purpose                                                                                                                                       |
-| -------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent-harbor` (this repo) | Will be open-sourced            | Core dashboard — powers a locally running Agent Harbor server for end users                                                                   |
+| Repository                 | Visibility                      | Purpose                                                                                                                                |
+| -------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent-harbor` (this repo) | Will be open-sourced            | Core dashboard — powers a locally running Agent Harbor server for end users                                                            |
 | `platform` (git submodule) | Private, Agent Harbor team only | Commercial features — auth, billing, team management, managed executors ([Platform-Commercial.md](../../specs/Platform-Commercial.md)) |
 
 The `platform/` directory is a **git submodule** (`git@github.com:agent-harbor/platform.git`).

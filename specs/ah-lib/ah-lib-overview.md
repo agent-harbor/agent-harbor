@@ -191,14 +191,13 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 
 ## 8. Cross-Reference Table
 
-| Topic                                  | Primary Governing Specification                                                                          |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| **System Prompt Delivery & Config**    | [`specs/Configuration.md`](../Configuration.md#prompts-section)                                           |
-| **Add-on Tools, MCPs, and Extras**     | [`specs/Extras.md`](../Extras.md)                                                                         |
-| **Workflow Step Templates**            | [`specs/Workflows.md`](../Workflows.md)                                                                   |
-| **Long-Horizon Orchestration & Roles** | [`specs/Long-Horizon-Task-Execution.md`](../Long-Horizon-Task-Execution.md)                               |
-| **Packaging & Distribution**           | [`specs/Packaging.md`](../Packaging.md)                                                                   |
-| **Milestone File Schema**              | [`ah-lib/specs/Milestones-Files.md`](../../ah-lib/specs/Milestones-Files.md)                             |
-| **Testing Philosophy**                 | [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md) |
+| Topic                                  | Primary Governing Specification                                                                              |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| **System Prompt Delivery & Config**    | [`specs/Configuration.md`](../Configuration.md#prompts-section)                                              |
+| **Add-on Tools, MCPs, and Extras**     | [`specs/Extras.md`](../Extras.md)                                                                            |
+| **Workflow Step Templates**            | [`specs/Workflows.md`](../Workflows.md)                                                                      |
+| **Long-Horizon Orchestration & Roles** | [`specs/Long-Horizon-Task-Execution.md`](../Long-Horizon-Task-Execution.md)                                  |
+| **Packaging & Distribution**           | [`specs/Packaging.md`](../Packaging.md)                                                                      |
+| **Milestone File Schema**              | [`ah-lib/specs/Milestones-Files.md`](../../ah-lib/specs/Milestones-Files.md)                                 |
+| **Testing Philosophy**                 | [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md)     |
 | **Implementation Campaign**            | [`milestones/AH-Lib-Prompt-Delivery.milestones.org`](../../milestones/AH-Lib-Prompt-Delivery.milestones.org) |
-

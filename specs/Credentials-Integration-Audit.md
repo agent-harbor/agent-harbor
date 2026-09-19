@@ -335,7 +335,7 @@ deployments but needs a retention policy for enterprise.
 | `IdentityProviderKind::Vault` dispatched to live impl   | E     | `crates/ah-cli/src/server/enrollment_pool.rs:1310` |
 | `IdentityProviderKind::Exec` dispatched to live impl    | F     | same as above                                      |
 | Auth + authz events emitted into audit log from auth.rs | G     | `crates/ah-rest-server/src/auth.rs:284`            |
-| Docs reflect shipped vs planned                         | H     | `specs/Executor-Enrollment.md §3.5`         |
+| Docs reflect shipped vs planned                         | H     | `specs/Executor-Enrollment.md §3.5`                |
 | Server logs WARN when `requires_auth()` is false        | minor | `crates/ah-rest-server/src/auth.rs:103`            |
 | K8s adapter drops `danger_accept_invalid_certs(true)`   | minor | `crates/ah-cloud-vm/src/kubernetes.rs:87`          |
 | Audit-log retention / off-host shipping                 | minor | `crates/ah-local-db/src/models.rs`                 |

@@ -171,14 +171,14 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 
 ### What the daemon owns
 
-| Responsibility           | Today                                                                                                                                    | Under auto-daemonization                                                   |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| TaskManager hosting      | CLI/TUI process owns it directly (`tui.rs:2475–2607`)                                                                                    | Daemon owns it; CLI talks to it via thin RPC                               |
-| REST + SSE               | `ah webui` foreground process                                                                                                            | Daemon process                                                             |
-| ACP gateway (UDS bridge) | `ah acp server` daemon (separate process)                                                                                                | Same daemon process                                                        |
+| Responsibility           | Today                                                                                                                             | Under auto-daemonization                                                   |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| TaskManager hosting      | CLI/TUI process owns it directly (`tui.rs:2475–2607`)                                                                             | Daemon owns it; CLI talks to it via thin RPC                               |
+| REST + SSE               | `ah webui` foreground process                                                                                                     | Daemon process                                                             |
+| ACP gateway (UDS bridge) | `ah acp server` daemon (separate process)                                                                                         | Same daemon process                                                        |
 | Recording event sink     | Recorder writes to recorder-owned `events.ahr`; REST server keeps a parallel registry (`crates/ah-rest-server/src/ahr_events.rs`) | Daemon is the single sink; recorder streams to it via `TaskManagerMessage` |
-| Tray data aggregation    | Not implemented (today the tray spec assumes a future `/api/v1/metrics/tokens` endpoint)                                                 | Daemon owns the aggregation                                                |
-| Local DB writes          | CLI writes directly                                                                                                                      | Daemon writes; CLI requests are RPCs                                       |
+| Tray data aggregation    | Not implemented (today the tray spec assumes a future `/api/v1/metrics/tokens` endpoint)                                          | Daemon owns the aggregation                                                |
+| Local DB writes          | CLI writes directly                                                                                                               | Daemon writes; CLI requests are RPCs                                       |
 
 ### What the daemon does _not_ own
 
@@ -392,14 +392,14 @@ On `SIGTERM` / `SIGINT` (or idle-timeout expiry):
 The central architectural insight: a foreground agent is to the local
 daemon what an enrolled executor is to a remote server.
 
-| Concept                                    | Remote (`ah executor enroll`)                                                | Local (under auto-daemonization)                                                                                                          |
-| ------------------------------------------ | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Long-lived coordinator                     | `ah serve` on a remote host                                                  | `ah server` on the user's machine                                                                                                         |
-| Foreground worker                          | Executor process; runs jobs the server dispatches                            | Foreground agent (`ah claude`, `ah codex`, …) running in the user's terminal                                                              |
+| Concept                                    | Remote (`ah executor enroll`)                                                | Local (under auto-daemonization)                                                                                                       |
+| ------------------------------------------ | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Long-lived coordinator                     | `ah serve` on a remote host                                                  | `ah server` on the user's machine                                                                                                      |
+| Foreground worker                          | Executor process; runs jobs the server dispatches                            | Foreground agent (`ah claude`, `ah codex`, …) running in the user's terminal                                                           |
 | Coordinator → worker control               | QUIC streams ([Multi-OS Testing](Multi-OS-Testing.md) §_Connectivity Layer_) | `TaskManagerMessage::InjectInput`, `Signal`, … (already in [`task_manager_wire.rs:23–47`](../crates/ah-core/src/task_manager_wire.rs)) |
-| Worker → coordinator events                | Heartbeats + RPC ([Executor-Enrollment.md](Executor-Enrollment.md))          | `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` / `ExitStatus`                                                               |
-| Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                           |
-| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                                  |
+| Worker → coordinator events                | Heartbeats + RPC ([Executor-Enrollment.md](Executor-Enrollment.md))          | `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` / `ExitStatus`                                                            |
+| Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                        |
+| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                               |
 
 The wire format already exists. ACP's "TaskManager Event Pipeline"
 ([ACP.md](ACP.md):101–148) describes exactly this flow for ACP-aware
@@ -1221,4 +1221,3 @@ inherits. The new spec inherits and extends those tests:
 - [`crates/ah-cli/tests/daemon_discovery.rs`](../crates/ah-cli/tests/daemon_discovery.rs): Automatic daemon spawning upon stale or missing socket discovery
 - [`crates/ah-server/tests/readiness_handshake.rs`](../crates/ah-server/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
 - [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
-
