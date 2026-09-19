@@ -23,8 +23,16 @@ WORKFLOW_DIR = ROOT / ".github" / "workflows"
 HELPER_PATH = ROOT / "scripts" / "nix-pkg-build.sh"
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 
+# Every workflow that legitimately calls the shared setup-nix action, with its
+# exact call count. The inventory is deliberately explicit rather than derived
+# so that an UNREVIEWED new caller fails this contract and has to be justified.
+# Each entry below was reviewed against the least-privilege shape enforced by
+# READ_INPUTS / FORBIDDEN_SETUP_WRITE_INPUTS / DEPRECATED_WORKFLOW_MARKERS:
+# read-only `trusted-public-keys` + `substituters`, no Attic write credential,
+# and no retired Cachix marker.
 EXPECTED_CALLERS = {
     "agent-version-matrix.yml": 2,
+    "backstore-macos.yml": 1,
     "benchmarks.yml": 1,
     "ci.yml": 14,
     "cloud-adapter-mocks.yml": 1,
@@ -37,6 +45,8 @@ EXPECTED_CALLERS = {
     "release.yml": 9,
     "reusable-deploy-site.yml": 1,
     "sync-openapi.yml": 1,
+    "update-agent-versions.yml": 1,
+    "vscode-extension-publish.yml": 1,
     "webui-tests.yml": 6,
 }
 
@@ -357,8 +367,11 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         actual_callers == EXPECTED_CALLERS,
         f"setup-nix caller inventory changed: {actual_callers}",
     )
+    # Deliberately a literal rather than sum(EXPECTED_CALLERS.values()): the two
+    # numbers are independent transcriptions of the same reviewed inventory, so
+    # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 50, f"expected 50 active setup-nix calls, found {total_calls}"
+        total_calls == 53, f"expected 53 active setup-nix calls, found {total_calls}"
     )
 
     nix_ci = workflows["nix-ci.yml"]
