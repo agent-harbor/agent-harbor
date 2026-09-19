@@ -1424,6 +1424,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Reclaim runner disk space
+        run: |
+          nix-collect-garbage --older-than 2d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans || true
+
       - name: Download Linux artifacts
         uses: actions/download-artifact@v4
         with:
@@ -1973,6 +1978,11 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
+
+      - name: Reclaim runner disk space
+        run: |
+          nix-collect-garbage --older-than 2d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4

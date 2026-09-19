@@ -62,15 +62,19 @@ jobs:
 
       - name: Sync REST client
         run: |
-          if ! command -v rsync >/dev/null 2>&1; then
-            rsync() { nix-shell -p rsync --run "rsync $(printf '%q ' "$@")"; }
+          if command -v rsync >/dev/null 2>&1; then
+            mkdir -p public/packages/rest-client
+            rsync -av --delete \
+              --exclude='node_modules' \
+              --exclude='dist' \
+              --exclude='.yarn' \
+              private/js-libs/rest-client/ public/packages/rest-client/
+          else
+            rm -rf public/packages/rest-client
+            mkdir -p public/packages/rest-client
+            cp -a private/js-libs/rest-client/. public/packages/rest-client/
+            rm -rf public/packages/rest-client/node_modules public/packages/rest-client/dist public/packages/rest-client/.yarn
           fi
-          mkdir -p public/packages/rest-client
-          rsync -av --delete \
-            --exclude='node_modules' \
-            --exclude='dist' \
-            --exclude='.yarn' \
-            private/js-libs/rest-client/ public/packages/rest-client/
 
           cd public
           if git diff --quiet && git diff --cached --quiet; then
