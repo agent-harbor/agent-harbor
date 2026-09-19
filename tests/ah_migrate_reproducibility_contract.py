@@ -24,7 +24,7 @@ FLAKE_LOCK = ROOT / "flake.lock"
 FLAKE_NIX = ROOT / "flake.nix"
 PACKAGES_NIX = ROOT / "nix" / "packages.nix"
 LEGACY_BRIDGE_NIX = ROOT / "nix" / "legacy-signed-context-bridge.nix"
-OT8_MILESTONE = ROOT / "specs" / "Public" / "Org-Team.milestones.org"
+OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"

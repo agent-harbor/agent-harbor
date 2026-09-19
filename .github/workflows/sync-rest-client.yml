@@ -62,6 +62,9 @@ jobs:
 
       - name: Sync REST client
         run: |
+          if ! command -v rsync >/dev/null 2>&1; then
+            rsync() { nix-shell -p rsync --run "rsync $(printf '%q ' "$@")"; }
+          fi
           mkdir -p public/packages/rest-client
           rsync -av --delete \
             --exclude='node_modules' \

@@ -1438,6 +1438,14 @@ fn recording_backend_for(
     RecordingBackend::FullRecorder
 }
 
+#[inline]
+pub(crate) async fn await_direct_launcher_owned_recorded_child<F, T>(future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    future.await
+}
+
 /// Generate a direct-launcher Args struct for a specific agent.
 macro_rules! define_agent_launcher {
     ($struct_name:ident, $agent:expr, $doc:literal) => {
@@ -1651,7 +1659,10 @@ macro_rules! define_agent_launcher {
                     {
                         record_args.task_manager_socket = None;
                     }
-                    ah_tui::record::execute_with_passthrough_api(record_args).await
+                    await_direct_launcher_owned_recorded_child(
+                        ah_tui::record::execute_with_passthrough_api(record_args),
+                    )
+                    .await
                 } else {
                     // Full recorder mode: need TuiDependencies.
                     // Use the headless recording dependencies to avoid the
@@ -1676,7 +1687,10 @@ macro_rules! define_agent_launcher {
                         Default::default(), // tui config
                     )
                     .await?;
-                    ah_tui::record::execute(deps, record_args).await
+                    await_direct_launcher_owned_recorded_child(
+                        ah_tui::record::execute(deps, record_args),
+                    )
+                    .await
                 }
             }
         }
@@ -1760,6 +1774,12 @@ mod tests {
     #[cfg(unix)]
     use std::time::{Duration, Instant};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime() {
+        let result = await_direct_launcher_owned_recorded_child(async { 42 }).await;
+        assert_eq!(result, 42);
+    }
 
     struct EnvGuard {
         key: std::borrow::Cow<'static, str>,

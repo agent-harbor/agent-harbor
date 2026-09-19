@@ -55,10 +55,9 @@ use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
     resolve_active_threshold, resolve_webui_shim_path,
 };
-use super::upgrade::signal_readiness_if_requested;
-#[cfg(unix)]
 use super::upgrade::{
-    request_upgrade_drain, should_fail_upgrade_before_drain, validate_upgrade_before_drain,
+    request_upgrade_drain, should_fail_upgrade_before_drain, signal_readiness_if_requested,
+    validate_upgrade_before_drain,
 };
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,

@@ -63,6 +63,9 @@ jobs:
         run: |
           # Sync Nextra site content (pages, components, config) to docs/ in public repo.
           # Exclude build artifacts and dependencies.
+          if ! command -v rsync >/dev/null 2>&1; then
+            rsync() { nix-shell -p rsync --run "rsync $(printf '%q ' "$@")"; }
+          fi
           mkdir -p public/docs
           rsync -av --delete \
             --exclude='.git' \

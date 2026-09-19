@@ -75,6 +75,12 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
 
+      - name: Reclaim runner disk space
+        run: |
+          nix-collect-garbage --older-than 2d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans || true
+          df -h
+
       - name: Build ah
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
