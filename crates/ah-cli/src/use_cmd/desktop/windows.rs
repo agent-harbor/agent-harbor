@@ -52,37 +52,20 @@ impl WindowsArgs {
     pub async fn run(self) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            // Computer-Use M3.c. Outside the session the enumeration is
-            // dispatched into `gui/<uid>`, filters and all, and what comes back
-            // is already filtered — see `macos_isolated::windows_argv` for why
-            // the filters travel with the dispatch rather than being reapplied
-            // here.
-            let windows = match super::macos_isolated::active()? {
-                Some(isolated) if !isolated.running_inside() => {
-                    isolated
-                        .list_windows(self.app.as_deref(), self.focused, self.workspace.as_deref())
-                        .await?
-                }
-                _ => {
-                    let app = self.app.clone();
-                    let mut windows = tokio::task::spawn_blocking(move || {
-                        super::macos_substrate::list_windows(app.as_deref())
-                    })
-                    .await??;
-
-                    if self.focused {
-                        windows.retain(|window| window.focused);
-                    }
-
-                    if let Some(workspace) = self.workspace.as_deref() {
-                        windows.retain(|window| {
-                            window.document.as_deref().is_some_and(|doc| doc.contains(workspace))
-                                || window.title.contains(workspace)
-                        });
-                    }
-                    windows
-                }
-            };
+            // Computer-Use M3.c. The routing lives in `provider.rs`, not here:
+            // the MCP server's `desktop_windows` tool must reach the same code
+            // path this verb does, or "the CLI and the MCP server agree" would
+            // be a statement about two implementations kept in step by hand.
+            // Outside the session the enumeration is dispatched into
+            // `gui/<uid>`, filters and all — see `macos_isolated::windows_argv`
+            // for why the filters travel with the dispatch rather than being
+            // reapplied on the way back.
+            let windows = super::provider::list_windows(
+                self.app.as_deref(),
+                self.focused,
+                self.workspace.as_deref(),
+            )
+            .await?;
 
             if self.json {
                 println!("{}", serde_json::to_string_pretty(&windows)?);

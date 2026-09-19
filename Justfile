@@ -6887,18 +6887,25 @@ computer-use-macos-isolated-session-rustdesk:
     tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh
 
 # E2E (M3.c): `ah desktop windows` and `ah desktop list-apps` on the isolated
-# route. The source half runs everywhere, including Linux CI: each verb's macOS
-# arm must dispatch into `gui/<uid>` rather than read in the caller's context,
-# the dispatched argv must ask for JSON and carry its filters, and the boundary
-# must re-parse through the macOS listing types — which, being macOS-local, are
-# strict about added fields in a way the shared M1.c manifest cannot be. The
-# live half runs against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>)
-# and runs *both routes for both verbs*: the fixture must be visible on the
-# isolated route and absent from the SSH-context one. That control is what
-# makes the result non-vacuous — `list-apps` in an SSH child succeeds and
-# returns a well-formed listing of the wrong session, with no error anywhere.
-# It stages a fixture app into the guest, so point it only at a disposable
-# image.
+# route, through *both* public entry points. The source half runs everywhere,
+# including Linux CI: each verb's route must dispatch into `gui/<uid>` rather
+# than read in the caller's context, the CLI verb and the MCP tool must go
+# through the same `provider` call, both verbs must be declared, mapped and
+# executed by the MCP server with every filter the CLI takes, the arm that
+# names the still-unexecuted verbs must still refuse rather than answer with an
+# empty success, the dispatched argv must ask for JSON and carry its filters,
+# and the boundary must re-parse through the macOS listing types — which, being
+# macOS-local, are strict about added fields in a way the shared M1.c manifest
+# cannot be. The live half runs against a provisioned image
+# (AH_MACOS_EXECUTOR_VM=<tart vm>) and runs *both routes for both verbs*: the
+# fixture must be visible on the isolated route and absent from the SSH-context
+# one. That control is what makes the result non-vacuous — `list-apps` in an
+# SSH child succeeds and returns a well-formed listing of the wrong session,
+# with no error anywhere. It then reads each listing through the MCP server too
+# and requires the payloads to be identical, bracketing each MCP read between
+# two CLI reads that must agree — a live desktop makes that equality true only
+# of a moment, and the bracket is what shows the moment held. It stages a
+# fixture app into the guest, so point it only at a disposable image.
 computer-use-macos-isolated-listings:
     tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh
 

@@ -136,16 +136,17 @@ impl McpServerArgs {
             .cloned()
             .unwrap_or(serde_json::Value::Object(Default::default()));
 
-        let desktop_request = match super::mcp_tools::mcp_input_to_request(tool_name, &arguments) {
-            Ok(req) => req,
-            Err(e) => {
-                return json_rpc_error(
-                    request.id.clone(),
-                    -32602,
-                    &format!("Invalid params: {}", e),
-                );
-            }
-        };
+        let desktop_request =
+            match super::mcp_tools::mcp_input_to_tool_request(tool_name, &arguments) {
+                Ok(req) => req,
+                Err(e) => {
+                    return json_rpc_error(
+                        request.id.clone(),
+                        -32602,
+                        &format!("Invalid params: {}", e),
+                    );
+                }
+            };
 
         // Computer-Use M3.c: when an isolated executor session is selected the
         // request is *executed*, through the same `provider` functions the CLI
@@ -153,7 +154,7 @@ impl McpServerArgs {
         // construction rather than by hand. Without such a route the server
         // keeps its describe-only behaviour (the Appium executor integration for
         // current-user mode is tracked separately). See `super::mcp_exec`.
-        let result_text = match super::mcp_exec::execute(
+        let result_text = match super::mcp_exec::execute_tool(
             &desktop_request,
             self.session.as_deref(),
             &self.endpoint,

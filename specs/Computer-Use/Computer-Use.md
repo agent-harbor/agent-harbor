@@ -288,14 +288,15 @@ The [idle pacing helper](../Browser-Automation/README.md#human-like-interaction-
 
 #### Session Management
 
-| Tool                | Parameters                              | Description                                                                              |
-| ------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `desktop_launch`    | `command: string`, `args?: string[]`    | Launch an application and wait for it to appear in the accessibility tree.               |
-| `desktop_list_apps` | —                                       | List running applications with accessibility support status.                             |
-| `desktop_wait`      | `condition: string`, `timeout?: number` | Wait for an accessibility tree condition (element appears, state changes, text matches). |
-| `with_desktop_new`  | `name?: string`                         | Create a new desktop session. Returns session ID and connection details.                 |
-| `with_desktop_list` | —                                       | List all active desktop sessions with their state and resource usage.                    |
-| `with_desktop_kill` | `session: string`                       | Destroy a desktop session and release its resources.                                     |
+| Tool                | Parameters                                                | Description                                                                                                                                     |
+| ------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desktop_launch`    | `command: string`, `args?: string[]`                      | Launch an application and wait for it to appear in the accessibility tree.                                                                      |
+| `desktop_list_apps` | —                                                         | List running applications with accessibility support status.                                                                                    |
+| `desktop_windows`   | `app?: string`, `focused?: boolean`, `workspace?: string` | List top-level windows with title, `AXDocument`, focus state and bounds (macOS). Mirrors `ah desktop windows` and takes the same three filters. |
+| `desktop_wait`      | `condition: string`, `timeout?: number`                   | Wait for an accessibility tree condition (element appears, state changes, text matches).                                                        |
+| `with_desktop_new`  | `name?: string`                                           | Create a new desktop session. Returns session ID and connection details.                                                                        |
+| `with_desktop_list` | —                                                         | List all active desktop sessions with their state and resource usage.                                                                           |
+| `with_desktop_kill` | `session: string`                                         | Destroy a desktop session and release its resources.                                                                                            |
 
 All tools in Tiers 1–3 and Script Execution accept an optional `session?: string` parameter to target a specific desktop session. When omitted, the default session is used.
 

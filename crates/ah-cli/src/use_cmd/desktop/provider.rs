@@ -232,6 +232,93 @@ pub async fn drag(from: (f64, f64), to: (f64, f64)) -> Result<()> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The two macOS listings
+// ---------------------------------------------------------------------------
+//
+// These two have no cross-platform signature, and inventing one would be a
+// lie rather than an abstraction: `ah desktop windows` has no Linux
+// implementation at all, and the two `list-apps` implementations describe
+// different things (AT-SPI `role`/`states`/`childCount` read out of an
+// accessibility tree, versus a Launch Services `{name, pid}`). M3.c therefore
+// named the macOS shapes locally — [`super::macos_substrate::WindowInfo`] and
+// [`super::macos_substrate::MacAppSummary`] — rather than promoting either
+// into `ah-domain-types`, and that decision is asserted by the M3.c listings
+// suite.
+//
+// What they *do* share with the rest of this module is the routing rule, and
+// that is why they live here rather than in the two command files: the CLI
+// verbs ([`super::windows::WindowsArgs`], [`super::convenience::ListAppsArgs`])
+// and the MCP server ([`super::mcp_exec`]) must be the *same code path*, not
+// two implementations kept in step by hand. That is the invariant
+// `e2e_macos_isolated_session_cli_and_mcp_contract_match` measures for the
+// tree, and the listings suite now measures for these two.
+
+/// List the applications with a GUI presence, as the CLI's `ah desktop
+/// list-apps` and the MCP server's `desktop_list_apps` both see them.
+///
+/// Computer-Use M3.c: `lsappinfo` answers for the *caller's* Launch Services
+/// session, so on the managed image an SSH child enumerates its own (empty)
+/// session rather than the isolated one — a silently impoverished answer rather
+/// than a refusal, which is precisely why this verb has to be dispatched too.
+#[cfg(target_os = "macos")]
+pub async fn list_apps() -> Result<Vec<super::macos_substrate::MacAppSummary>> {
+    // `!running_inside()`: the dispatched job *is* the ordinary code path, so
+    // routing it back through here would dispatch a job from inside a job.
+    if let Some(isolated) = super::macos_isolated::active()? {
+        if !isolated.running_inside() {
+            return isolated.list_apps().await;
+        }
+    }
+
+    Ok(super::macos_substrate::list_running_apps()?.iter().map(Into::into).collect())
+}
+
+/// List top-level windows, as the CLI's `ah desktop windows` and the MCP
+/// server's `desktop_windows` both see them.
+///
+/// Computer-Use M3.c: window enumeration goes through `AXUIElement`, which TCC
+/// gates on the *responsible process*; over SSH on the managed image that is
+/// `sshd`, whose blanket grants the image deliberately revokes.
+///
+/// When the read is dispatched, the filters travel *with* the dispatch and what
+/// comes back is already filtered — see [`super::macos_isolated::windows_argv`]
+/// for why the inner leg is kept the single authority on what a filter means.
+/// The local branch below is therefore the only place the same three filters are
+/// spelled out a second time, and it is the branch the dispatched job itself
+/// runs.
+#[cfg(target_os = "macos")]
+pub async fn list_windows(
+    app: Option<&str>,
+    focused: bool,
+    workspace: Option<&str>,
+) -> Result<Vec<super::macos_substrate::WindowInfo>> {
+    if let Some(isolated) = super::macos_isolated::active()? {
+        if !isolated.running_inside() {
+            return isolated.list_windows(app, focused, workspace).await;
+        }
+    }
+
+    let owned_app = app.map(str::to_string);
+    let mut windows = tokio::task::spawn_blocking(move || {
+        super::macos_substrate::list_windows(owned_app.as_deref())
+    })
+    .await??;
+
+    if focused {
+        windows.retain(|window| window.focused);
+    }
+
+    if let Some(workspace) = workspace {
+        windows.retain(|window| {
+            window.document.as_deref().is_some_and(|doc| doc.contains(workspace))
+                || window.title.contains(workspace)
+        });
+    }
+
+    Ok(windows)
+}
+
 /// Whether this platform drives the user's real, already-running desktop.
 ///
 /// Callers surface this so an operator understands that automation is about to

@@ -229,21 +229,16 @@ impl ListAppsArgs {
             let _ = &self;
             #[cfg(target_os = "macos")]
             {
-                // Computer-Use M3.c. `lsappinfo` answers for the *caller's*
+                // Computer-Use M3.c. The routing lives in `provider.rs`, not
+                // here, so the MCP server's `desktop_list_apps` tool executes
+                // the *same* code path this verb does rather than a second
+                // implementation of it. `lsappinfo` answers for the *caller's*
                 // Launch Services session, so on the managed image an SSH child
                 // enumerates its own (empty) session rather than the isolated
                 // one — a silently impoverished answer rather than a refusal,
                 // which is precisely why this verb has to be dispatched too.
                 let apps: Vec<super::macos_substrate::MacAppSummary> =
-                    match super::macos_isolated::active()? {
-                        Some(isolated) if !isolated.running_inside() => {
-                            isolated.list_apps().await?
-                        }
-                        _ => super::macos_substrate::list_running_apps()?
-                            .iter()
-                            .map(Into::into)
-                            .collect(),
-                    };
+                    super::provider::list_apps().await?;
                 if self.json {
                     println!("{}", serde_json::to_string_pretty(&apps)?);
                 } else {

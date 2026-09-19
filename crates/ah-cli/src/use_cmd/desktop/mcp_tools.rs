@@ -271,6 +271,20 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
             }),
         },
         McpToolDef {
+            name: "desktop_windows".into(),
+            description: "List top-level windows with their title, AXDocument, focus state and \
+                          bounds (macOS)."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Restrict the listing to one application" },
+                    "focused": { "type": "boolean", "description": "Only list the focused window" },
+                    "workspace": { "type": "string", "description": "Only list windows whose document or title contains this path" }
+                }
+            }),
+        },
+        McpToolDef {
             name: "desktop_wait".into(),
             description:
                 "Wait for a condition to be met in the accessibility tree (polls until match)."
@@ -417,10 +431,87 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// The one tool whose request is not in the shared vocabulary
+// ---------------------------------------------------------------------------
+
+/// `desktop_windows`' arguments — the same three filters `ah desktop windows`
+/// takes, forwarded verbatim.
+///
+/// # Why this is not a `DesktopRequest` variant
+///
+/// [`DesktopRequest`] is the *cross-platform* vocabulary: every variant in it
+/// is a verb both the Linux and the macOS substrates implement, which is what
+/// makes "the CLI and the MCP server accept the same parameters" a contract
+/// rather than a coincidence. `ah desktop windows` has no Linux implementation
+/// at all — its own `bail!` sends a Linux caller to
+/// `ah desktop find --role frame` — and the payload it returns
+/// ([`super::macos_substrate::WindowInfo`]) is deliberately macOS-local so that
+/// it can carry `deny_unknown_fields` at the M3.c dispatch boundary, which a
+/// shared type could not.
+///
+/// Promoting a `Windows` variant into `ah-domain-types` to reach the MCP server
+/// would therefore claim a cross-platform contract nothing on Linux produces —
+/// the exact decision M3.c already took for these two listings and the M3.c
+/// listings suite already asserts. So the macOS-local verb gets a macOS-local
+/// request, and [`DesktopToolRequest`] is the seam that lets the MCP server
+/// carry both kinds without the shared enum growing a platform-specific arm.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(tag = "command", rename = "windows", rename_all = "camelCase")]
+pub struct WindowsToolRequest {
+    /// Restrict the listing to one application (`--app`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Only list the focused window (`--focused`).
+    pub focused: bool,
+    /// Only list windows whose document or title contains this path
+    /// (`--workspace`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// Everything an MCP `tools/call` can ask for: the shared vocabulary, plus the
+/// macOS-local verbs that have no place in it.
+///
+/// `untagged` because each arm already serializes with its own `command` tag,
+/// so the describe-only fallback in [`super::mcp_server`] prints the same shape
+/// it always did.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum DesktopToolRequest {
+    /// A verb in the shared cross-platform vocabulary.
+    Shared(DesktopRequest),
+    /// `desktop_windows`. See [`WindowsToolRequest`] for why it is not in it.
+    Windows(WindowsToolRequest),
+}
+
+/// Convert MCP tool input JSON to a [`DesktopToolRequest`].
+///
+/// This is the mapping the MCP server uses. It delegates to
+/// [`mcp_input_to_request`] for every tool in the shared vocabulary, so a tool
+/// that belongs there cannot be handled here by accident, and an unknown tool
+/// is still an error rather than a silently empty request.
+pub fn mcp_input_to_tool_request(
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> Result<DesktopToolRequest, String> {
+    if tool_name == "desktop_windows" {
+        return Ok(DesktopToolRequest::Windows(WindowsToolRequest {
+            app: input["app"].as_str().map(|s| s.to_string()),
+            focused: input["focused"].as_bool().unwrap_or(false),
+            workspace: input["workspace"].as_str().map(|s| s.to_string()),
+        }));
+    }
+
+    mcp_input_to_request(tool_name, input).map(DesktopToolRequest::Shared)
+}
+
 /// Convert MCP tool input JSON to a [`DesktopRequest`].
 ///
 /// The `tool_name` is the MCP tool name (e.g., `"desktop_get_tree"`),
-/// and `input` is the JSON object passed by the MCP client.
+/// and `input` is the JSON object passed by the MCP client. Tools outside the
+/// shared vocabulary are rejected here and handled by
+/// [`mcp_input_to_tool_request`].
 pub fn mcp_input_to_request(
     tool_name: &str,
     input: &serde_json::Value,
@@ -671,6 +762,7 @@ mod tests {
             "desktop_ocr",
             "desktop_launch",
             "desktop_list_apps",
+            "desktop_windows",
             "desktop_wait",
             "desktop_record",
             "desktop_sr_start",
@@ -798,6 +890,116 @@ mod tests {
                 to: [300.0, 400.0],
                 motion: None,
             }
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Computer-Use M3.c — `desktop_windows`, the macOS-local tool.
+    // -----------------------------------------------------------------
+
+    /// The tool has to be *declared*, or an MCP client never learns it exists
+    /// however well the execution path works — and it has to declare all three
+    /// filters, or a client can only ask for the unfiltered listing.
+    #[test]
+    fn desktop_windows_is_declared_with_every_cli_filter() {
+        let tool = desktop_mcp_tools()
+            .into_iter()
+            .find(|t| t.name == "desktop_windows")
+            .expect("desktop_windows must appear in tools/list");
+
+        let properties = tool.input_schema["properties"]
+            .as_object()
+            .expect("desktop_windows must declare an object schema");
+        for filter in ["app", "focused", "workspace"] {
+            assert!(
+                properties.contains_key(filter),
+                "desktop_windows drops the CLI's --{filter} filter: {properties:?}"
+            );
+        }
+        // Nothing may be required: `ah desktop windows` with no filters is the
+        // whole listing, and the tool must be callable the same way.
+        assert!(
+            tool.input_schema.get("required").is_none(),
+            "desktop_windows must be callable with no arguments, like the CLI verb"
+        );
+    }
+
+    /// The filters must survive the mapping, not only the declaration. A schema
+    /// that advertises `--workspace` while the mapping drops it is worse than
+    /// not offering it: the client's filter silently does nothing.
+    #[test]
+    fn desktop_windows_forwards_every_cli_filter() {
+        let input = serde_json::json!({
+            "app": "Fixture",
+            "focused": true,
+            "workspace": "/Users/agent/work/branch"
+        });
+        let req = mcp_input_to_tool_request("desktop_windows", &input).unwrap();
+        assert_eq!(
+            req,
+            DesktopToolRequest::Windows(WindowsToolRequest {
+                app: Some("Fixture".into()),
+                focused: true,
+                workspace: Some("/Users/agent/work/branch".into()),
+            })
+        );
+    }
+
+    /// The unfiltered call is the common one, and `focused` must default to
+    /// *false* rather than to "whatever `as_bool` did with a missing key".
+    #[test]
+    fn desktop_windows_defaults_to_the_unfiltered_listing() {
+        let req = mcp_input_to_tool_request("desktop_windows", &serde_json::json!({})).unwrap();
+        assert_eq!(
+            req,
+            DesktopToolRequest::Windows(WindowsToolRequest {
+                app: None,
+                focused: false,
+                workspace: None,
+            })
+        );
+    }
+
+    /// The seam must not become a catch-all. `mcp_input_to_tool_request`
+    /// delegates everything it does not own, so an unknown tool still has to be
+    /// an error — otherwise a typo'd tool name would arrive at the executor as
+    /// some plausible request.
+    #[test]
+    fn the_tool_request_seam_still_rejects_an_unknown_tool() {
+        let err = mcp_input_to_tool_request("desktop_teleport", &serde_json::json!({}))
+            .expect_err("an unknown tool must not map to a request");
+        assert!(
+            err.contains("desktop_teleport"),
+            "the error must name the tool it rejected, got {err}"
+        );
+    }
+
+    /// Everything in the shared vocabulary must still go through
+    /// [`mcp_input_to_request`] unchanged, so the seam adds a tool rather than
+    /// forking the mapping.
+    #[test]
+    fn the_tool_request_seam_delegates_the_shared_vocabulary() {
+        let input = serde_json::json!({"app": "firefox", "max_depth": 3});
+        assert_eq!(
+            mcp_input_to_tool_request("desktop_get_tree", &input).unwrap(),
+            DesktopToolRequest::Shared(mcp_input_to_request("desktop_get_tree", &input).unwrap()),
+        );
+    }
+
+    /// The describe-only fallback prints the request it parsed, so
+    /// `desktop_windows` has to serialize with the same `command`-tagged shape
+    /// every other request has — an untagged blob would read as a different
+    /// kind of object in the one place both appear.
+    #[test]
+    fn the_windows_request_serializes_with_a_command_tag() {
+        let req = mcp_input_to_tool_request(
+            "desktop_windows",
+            &serde_json::json!({"app": "Fixture", "focused": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"command": "windows", "app": "Fixture", "focused": true})
         );
     }
 

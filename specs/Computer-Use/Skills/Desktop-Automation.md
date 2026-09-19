@@ -61,12 +61,13 @@ When automating desktop applications, follow this priority order:
 
 ### Session Management
 
-| Tool                 | Usage                                        |
-| -------------------- | -------------------------------------------- |
-| `desktop_launch`     | Start an app and wait for it in the tree.    |
-| `desktop_list_apps`  | List running apps with accessibility status. |
-| `desktop_wait`       | Wait for a UI condition to be met.           |
-| `desktop_run_script` | Execute a JS/TS automation script.           |
+| Tool                 | Usage                                                        |
+| -------------------- | ------------------------------------------------------------ |
+| `desktop_launch`     | Start an app and wait for it in the tree.                    |
+| `desktop_list_apps`  | List running apps with accessibility status.                 |
+| `desktop_windows`    | List top-level windows and their workspace identity (macOS). |
+| `desktop_wait`       | Wait for a UI condition to be met.                           |
+| `desktop_run_script` | Execute a JS/TS automation script.                           |
 
 ## Workflow Example
 
