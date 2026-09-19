@@ -441,13 +441,13 @@ files (acceptance criteria, owning crates, exact existing tests
 to extend and new tests to add per milestone) live alongside the
 relevant spec docs:
 
-| Track | Plan file                                                                                                                                       |
-| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Track | Plan file                                                                                                                                                     |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | CB    | [Executor-Enrollment.plan.org](../../milestones/Executor-Enrollment.plan.org) M13 — server-side =POST /api/v1/executors/enroll= + bootstrap-pickup            |
 | BI    | [Cloud-VM-Bootstrap-Wire.plan.org](../../milestones/Cloud-VM-Bootstrap-Wire.plan.org) — per-platform renderer + in-image services + IMDS guards + Packer gate |
 | QC    | [Executor-Enrollment.plan.org](../../milestones/Executor-Enrollment.plan.org) M15 — push + pull RPCs over the enrollment channel                              |
-| LS    | (track plan deferred — minor scope; covered ad-hoc inside QC)                                                                                   |
-| LR    | (track plan deferred — purely deletion work after CB+BI+QC+LS)                                                                                  |
+| LS    | (track plan deferred — minor scope; covered ad-hoc inside QC)                                                                                                 |
+| LR    | (track plan deferred — purely deletion work after CB+BI+QC+LS)                                                                                                |
 | MS    | [Managed-Agent-Sandbox-Executor.plan.org](../../milestones/Managed-Agent-Sandbox-Executor.plan.org) — Class-3, gated on per-provider PoC                      |
 
 Track summaries:

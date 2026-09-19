@@ -219,12 +219,12 @@ describe('output path resolution', () => {
     const { deps } = scripted(milestoneFile('Replacement', ['M0']));
     await executeLoop(deps, ['--directory=specs/Public', '--force', 'Add sharding']);
 
-    expect(
-      fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org.bak'), 'utf8'),
-    ).toBe('ORIGINAL');
-    expect(
-      fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'utf8'),
-    ).toContain('#+TITLE: Replacement');
+    expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org.bak'), 'utf8')).toBe(
+      'ORIGINAL',
+    );
+    expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'utf8')).toContain(
+      '#+TITLE: Replacement',
+    );
   });
 });
 
