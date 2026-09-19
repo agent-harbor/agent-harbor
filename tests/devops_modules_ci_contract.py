@@ -34,10 +34,10 @@ PLATFORM_IDENTITY_ORACLES = (
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 EXPECTED_SETUP_CALLS = 50
-EXPECTED_PLATFORM_REV = "3d4ad758fa980868cd2cbe772dbb41765445f8d5"
+EXPECTED_PLATFORM_REV = "74fc4916a518fdd87d9f40780de4510ac3442777"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1789808120,
-    "narHash": "sha256-A73N5MQlAVI75Hx8tPe+1+yYePuEoic9dW0dRWsKRbQ=",
+    "lastModified": 1789858854,
+    "narHash": "sha256-zb++dTH9foMwCnb+w9nzvxSCKfGZmhXrHfBHJhlEEN0=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
