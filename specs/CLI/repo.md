@@ -4,9 +4,9 @@
 
 ---
 
-### 5) Repositories and Projects
+## 5) Repositories and Projects
 
-#### ah repo list
+### ah repo list
 
 ```text
 ah repo list [OPTIONS]
@@ -36,7 +36,7 @@ The list shows repositories with visual indicators:
 - `!` (inaccessible) - Repository cannot be accessed (red)
 - `?` (unknown) - Repository state cannot be determined (dim)
 
-#### ah repo scan
+### ah repo scan
 
 ```text
 ah repo scan --path <PATH> [OPTIONS]
@@ -60,7 +60,7 @@ EXAMPLES
 
 Default exclusions: `node_modules`, `.git`, `target`, `build`, `dist`, `vendor`, `.cache`
 
-#### ah repo show
+### ah repo show
 
 ```text
 ah repo show <PATH> [OPTIONS]
@@ -83,7 +83,7 @@ EXAMPLES
 
 Shows: ID, path, VCS type, state, remote URL, current branch, and optionally all branches.
 
-#### ah repo add
+### ah repo add
 
 ```text
 ah repo add <PATH> [OPTIONS]
@@ -105,7 +105,7 @@ EXAMPLES
 
 Generates a unique ID from the repository's path hash and adds metadata to the catalog.
 
-#### ah repo remove
+### ah repo remove
 
 ```text
 ah repo remove [PATH] [OPTIONS]
@@ -130,11 +130,11 @@ EXAMPLES
 
 Only removes the catalog entry; does not delete the repository from disk.
 
-#### ah repo branch
+### ah repo branch
 
 The `ah repo branch` command group provides comprehensive branch management capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
 
-##### ah repo branch list
+#### ah repo branch list
 
 ```text
 ah repo branch list [OPTIONS]
@@ -169,7 +169,7 @@ Branch state icons in the output:
 - `!` Stale branch (yellow)
 - `[protected]` Protected branch indicator
 
-##### ah repo branch show
+#### ah repo branch show
 
 ```text
 ah repo branch show [BRANCH] [OPTIONS]
@@ -191,7 +191,7 @@ EXAMPLES
   ah repo branch show feature/auth --json
 ```
 
-##### ah repo branch create
+#### ah repo branch create
 
 ```text
 ah repo branch create <NAME> [OPTIONS]
@@ -215,7 +215,7 @@ EXAMPLES
   ah repo branch create experiment --from v1.2.0
 ```
 
-##### ah repo branch delete
+#### ah repo branch delete
 
 ```text
 ah repo branch delete <BRANCH>... [OPTIONS]
@@ -240,7 +240,7 @@ EXAMPLES
   ah repo branch delete main --force  # Delete protected branch
 ```
 
-#### ah workspace list
+### ah workspace list
 
 ```text
 ah workspace list
@@ -249,7 +249,7 @@ DESCRIPTION
   List workspaces. Local mode lists local workspace groups; remote mode lists server-defined workspaces. When `--agent codex-cloud` is specified, the list returns workspaces from the Codex Cloud service.
 ```
 
-#### ah workspace create
+### ah workspace create
 
 ```text
 ah workspace create [OPTIONS] <DIR_OR_URL>...
@@ -270,9 +270,9 @@ Behavior:
 - Local mode: creates/updates a named workspace in local state with the provided repositories; directories are validated; git URLs are recorded for future cloning.
 - Server mode: proxies to REST to create a workspace; repository URLs must be reachable by the server.
 
-### 5a) Repo Init & Instructions
+## 5a) Repo Init & Instructions
 
-#### ah repo init
+### ah repo init
 
 ```text
 ah repo init [OPTIONS] [PROJECT-DESCRIPTION]
@@ -313,7 +313,7 @@ Behavior and defaults:
 
 The whole repo initialization is performed as an agentic task. The `ah repo` tool combines automated steps with prompt engineering to adapt to the specifics of the user project.
 
-#### Repo init templates — Provisional
+### Repo init templates — Provisional
 
 Template loading and arbitrary template-declared flag expansion are not implemented in the current CLI. The accepted behavior today is ah-lib workflow prompt composition as described above. The following template model is retained as provisional design material:
 
@@ -341,7 +341,7 @@ ah repo init --vcs hg --devenv none --devcontainer no --direnv no  # no dev env 
 ah repo init --dry-run --agent codex "Rust CLI for repository automation"
 ```
 
-#### ah repo instructions create — Provisional
+### ah repo instructions create — Provisional
 
 ```text
 ah repo instructions create [OPTIONS]
@@ -365,7 +365,7 @@ Output and exit codes:
 
 - Mirrors `repo init` keys where applicable; adds `reviewFindings` list in `--json` mode.
 
-#### ah repo instructions link — Provisional
+### ah repo instructions link — Provisional
 
 ```text
 ah repo instructions link [OPTIONS] [SOURCE-FILE]
@@ -453,7 +453,7 @@ See also:
 
 ````
 
-#### ah health
+### ah health
 
 ```text
 ah health [OPTIONS]
@@ -510,7 +510,7 @@ Output and exit codes:
 
 - The command also prints the detected shell, terminal environment, and the availability of supported terminal multiplexers.
 
-#### ah extras
+### ah extras
 
 ```text
 ah extras [--json] <SUBCOMMAND>
@@ -583,10 +583,10 @@ EXAMPLES
 ```
 
 The offered Marketplace catalog is refreshed as **one subsystem** of the general
-server-configuration reload (`ah config reload`, in the [`ah config`](#ah-config)
+server-configuration reload (`ah config reload`, in the [`ah config`](config.md#ah-config)
 section), not through a marketplace-specific command.
 
-#### ah credentials
+### ah credentials
 
 ```text
 ah credentials [--json] [--compact] <SUBCOMMAND>
@@ -599,7 +599,7 @@ GLOBAL OPTIONS
  --compact                      Use dense human output (affects list/encrypt-status).
 ```
 
-##### ah credentials add
+#### ah credentials add
 
 ```text
 ah credentials add <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
@@ -620,7 +620,7 @@ EXAMPLES
   ah credentials import grok work-grok
 ```
 
-##### ah credentials list
+#### ah credentials list
 
 ```text
 ah credentials list [--json] [--compact]
@@ -629,7 +629,7 @@ DESCRIPTION
   Display accounts grouped by agent with status indicators; JSON includes `name`, `agent`, `aliases`, `encrypted`, `status`, `created`, `last_used`.
 ```
 
-##### ah credentials remove
+#### ah credentials remove
 
 ```text
 ah credentials remove <ACCOUNT> [--json]
@@ -638,7 +638,7 @@ DESCRIPTION
   Remove an account and delete both plaintext and encrypted credential files. Errors on unknown accounts.
 ```
 
-##### ah credentials verify
+#### ah credentials verify
 
 ```text
 ah credentials verify <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
@@ -647,7 +647,7 @@ DESCRIPTION
   Decrypts if needed and validates the stored credential payload. On success updates `last_used` and sets status to `active`.
 ```
 
-##### ah credentials reauth
+#### ah credentials reauth
 
 ```text
 ah credentials reauth <ACCOUNT> [--passphrase <P>] [--method <native|web>] [--browser-profile <PROFILE>] [--timeout-seconds <SECONDS>] [--json]
@@ -668,7 +668,7 @@ EXAMPLES
   ah credentials refresh codex-work --mode web --browser-profile work-chatgpt
 ```
 
-##### ah credentials encrypt
+#### ah credentials encrypt
 
 ```text
 ah credentials encrypt <ACCOUNT> [--passphrase <P>] [--json]
@@ -677,7 +677,7 @@ DESCRIPTION
   Convert a plaintext account to AES-256-GCM using Argon2id-derived key (tunables from `credentials.crypto`). Removes the plaintext file after writing encrypted payload.
 ```
 
-##### ah credentials decrypt
+#### ah credentials decrypt
 
 ```text
 ah credentials decrypt <ACCOUNT> [--passphrase <P>] [--json]
@@ -686,7 +686,7 @@ DESCRIPTION
   Decrypt an encrypted account back to plaintext and remove the encrypted file.
 ```
 
-##### ah credentials encrypt-status
+#### ah credentials encrypt-status
 
 ```text
 ah credentials encrypt-status [ACCOUNT] [--json] [--compact]
@@ -695,7 +695,7 @@ DESCRIPTION
   Report encryption state (`encrypted`/`plaintext`) for all accounts or a specific one.
 ```
 
-##### ah credentials device
+#### ah credentials device
 
 ```text
 ah credentials device list
@@ -706,7 +706,7 @@ DESCRIPTION
   Manage enrolled vault devices. `revoke` removes the device's wrapped UMK and rotates the UMK, requiring a passphrase.
 ```
 
-##### ah credentials unlock-method
+#### ah credentials unlock-method
 
 ```text
 ah credentials unlock-method show
@@ -717,7 +717,7 @@ DESCRIPTION
   Inspect or change the vault unlock methods. Multiple backends may be co-enrolled so any one can unlock the UMK.
 ```
 
-##### ah credentials unlock/lock
+#### ah credentials unlock/lock
 
 ```text
 ah credentials unlock [--method <auto|password|os-keychain|tpm|passkey>] [--passphrase <P>] [--remember <DURATION>]
@@ -727,7 +727,7 @@ DESCRIPTION
   Unlock or lock the local vault session.
 ```
 
-##### ah credentials recovery
+#### ah credentials recovery
 
 ```text
 ah credentials recovery export [--passphrase <P>]
@@ -741,7 +741,7 @@ DESCRIPTION
   Manage zero-knowledge recovery paths: Emergency Kit export/rotation, Shamir shards, and opt-in organizational escrow.
 ```
 
-##### ah credentials share/sync
+#### ah credentials share/sync
 
 ```text
 ah credentials share <ACCOUNT> --team <TEAM> [--refresher <MEMBER>] [--server <SERVER>] [--passphrase <P>]
@@ -758,7 +758,7 @@ NOTES
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
 
-#### ah browser-profiles
+### ah browser-profiles
 
 ```text
 ah browser-profiles [--json] <SUBCOMMAND>
@@ -772,7 +772,7 @@ GLOBAL OPTIONS
   --json    Emit machine-readable JSON for any subcommand output.
 ```
 
-##### ah browser-profiles list
+#### ah browser-profiles list
 
 ```text
 ah browser-profiles list [--json]
@@ -782,7 +782,7 @@ DESCRIPTION
   creation date.
 ```
 
-##### ah browser-profiles show
+#### ah browser-profiles show
 
 ```text
 ah browser-profiles show <NAME> [--json]
@@ -795,7 +795,7 @@ ARGUMENTS
   NAME    Profile name (default: "default")
 ```
 
-##### ah browser-profiles create
+#### ah browser-profiles create
 
 ```text
 ah browser-profiles create <NAME> [--import-from <BROWSER:PROFILE>]
@@ -812,7 +812,7 @@ OPTIONS
                                     (e.g. "Chrome:Default", "Firefox:default-release")
 ```
 
-##### ah browser-profiles delete
+#### ah browser-profiles delete
 
 ```text
 ah browser-profiles delete <NAME> [--force]
@@ -827,7 +827,7 @@ OPTIONS
   --force, -f    Skip confirmation prompt
 ```
 
-##### ah browser-profiles login
+#### ah browser-profiles login
 
 ```text
 ah browser-profiles login [--profile <NAME>] [--url <URL>] [--services <LIST>]
@@ -856,7 +856,7 @@ OPTIONS
                         chatgpt, claude, gemini, grok)
 ```
 
-##### ah browser-profiles import-cookies
+#### ah browser-profiles import-cookies
 
 ```text
 ah browser-profiles import-cookies [--profile <NAME>] [--from <BROWSER:PROFILE>]
@@ -884,7 +884,7 @@ EXAMPLES
   ah browser-profiles import-cookies --services chatgpt,claude
 ```
 
-##### ah browser-profiles copy-cookies
+#### ah browser-profiles copy-cookies
 
 ```text
 ah browser-profiles copy-cookies --from <PROFILE> --to <PROFILE>
@@ -901,7 +901,7 @@ OPTIONS
   --dry-run            Show what would be copied without writing
 ```
 
-##### ah browser-profiles discover
+#### ah browser-profiles discover
 
 ```text
 ah browser-profiles discover [--json]
@@ -917,7 +917,7 @@ DESCRIPTION
   login-acquisition workflow in Linux M6/macOS M8.
 ```
 
-#### ah login/logout
+### ah login/logout
 
 ```text
 ah login [--server <NAME|URL>] [--device-name <NAME>] [--unlock <auto|password|os-keychain|tpm|passkey>] [--no-sync] [--browser | --device-code] [--passphrase-file <PATH>] [--json]
@@ -948,7 +948,7 @@ is what turns a single machine into a fleet:
   whichever machine can run them.
 - **Attach to any session from any terminal.** `ah session attach` works across
   machines once a server mediates — see
-  [`ah session attach`](#ah-session-attach).
+  [`ah session attach`](session.md#ah-session-attach).
 - **A fleet-wide tray icon.** The menu-bar indicator switches from "agents on
   this laptop" to "agents I am running anywhere"
   ([Agent-Harbor-GUI.md](../Agent-Harbor-GUI.md) §_Fleet scope_).
@@ -973,7 +973,7 @@ best-effort remote sign-out, `--wipe` deletes local synced ciphertext objects,
 and `--forget-device` is currently a scaffold for platform device
 de-enrollment.
 
-#### ah desktop
+### ah desktop
 
 ```text
 ah desktop <SUBCOMMAND> [OPTIONS]
@@ -1003,7 +1003,7 @@ remote-view stack. When AH is remote-managed, REST-backed, or otherwise
 headless/non-interactive, it uses the existing WebUI `/remote-view` flow
 backed by wayvnc + noVNC.
 
-#### ah desktop login-session
+### ah desktop login-session
 
 ```text
 ah desktop login-session [--profile <NAME>] [--service <chatgpt|claude|gemini|grok>] [--novnc <HOST:PORT>] [--vnc <HOST:PORT>]
@@ -1135,7 +1135,6 @@ ah tui
 
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

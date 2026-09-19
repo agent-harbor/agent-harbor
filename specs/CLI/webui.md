@@ -4,9 +4,9 @@
 
 ---
 
-### 8) Service and WebUI (local developer convenience)
+## 8) Service and WebUI (local developer convenience)
 
-#### ah webui
+### ah webui
 
 ```text
 ah webui [OPTIONS]
@@ -25,7 +25,6 @@ BEHAVIOR:
 - If `--remote-server` is not provided, `ah webui` starts a local server daemon
   in‑process (same code path as `ah server`) and points the WebUI at it.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

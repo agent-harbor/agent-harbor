@@ -4,7 +4,7 @@
 
 ---
 
-### 6) Runtimes, Agents, Hosts (capabilities)
+## 6) Runtimes, Agents, Hosts (capabilities)
 
 ```
 
@@ -28,7 +28,6 @@ REST-backed: proxies to `/api/v1/agents`, `/api/v1/runtimes` and `/api/v1/execut
 
 Useful for inspecting the capabilities of the remote server.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

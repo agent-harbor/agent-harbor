@@ -4,9 +4,9 @@
 
 ---
 
-### 9) Shell Completion
+## 9) Shell Completion
 
-#### ah shell-completion install
+### ah shell-completion install
 
 ```text
 ah shell-completion install [--shell <bash|zsh|fish|powershell|elvish>] [--dest <DIR>] [--force]
@@ -32,7 +32,7 @@ NOTES:
 - Creates parent directories when needed.
 - Refuses to overwrite an existing completion file unless `--force` is supplied.
 
-#### ah shell-completion script
+### ah shell-completion script
 
 ```text
 ah shell-completion script [SHELL]
@@ -68,7 +68,7 @@ NOTES:
 
 - Scripts are generated from the CLI definition (`clap_complete`).
 
-#### ah shell-completion complete — Provisional
+### ah shell-completion complete — Provisional
 
 ```text
 ah shell-completion complete [--shell <SHELL>] [--line <LINE>] [--cursor <N>]
@@ -91,7 +91,7 @@ NOTES:
 
 - The exact dynamic sources (e.g., listing branches or workspaces) are described in the relevant sections of this spec (see Branch autocompletion under Tasks).
 
-#### ah acp
+### ah acp
 
 ```text
 ah acp [OPTIONS]
@@ -136,7 +136,6 @@ ah acp --remote-server https://ah.example.com --daemonize=disabled
 ah acp --remote-server staging --daemonize=disabled
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
