@@ -45,17 +45,105 @@ vo_ah() {
   vm "sudo /usr/local/bin/ah-isolated desktop $*"
 }
 
-# Print "<x> <y>": the centre of the first element in <app>'s tree whose role
-# and name match. `name` is matched as a substring so that a control whose
-# label carries its current value ("Voice, Samantha") can be found by its
-# stable prefix.
+# How long `vo_tree` waits for an application's accessibility tree to become
+# readable, and how often it re-reads. 45s is far outside anything measured
+# (a cold `open -a 'VoiceOver Utility'` settles in ~5s on an idle guest) and
+# still bounded, so a genuinely unreachable application fails the suite rather
+# than hanging it.
+vo_tree_timeout="${VO_TREE_TIMEOUT:-45}"
+vo_tree_interval="${VO_TREE_INTERVAL:-3}"
+
+# Print the accessibility tree of <app>, waiting for it to become readable.
+#
+# Why this is a wait rather than a single read
+# --------------------------------------------
+# A process is answerable by `--app` the moment it is launched, but its
+# `AXUIElement` vends nothing until it has built its UI. Measured on a freshly
+# booted managed guest: for the first ~3s after `open -a 'VoiceOver Utility'`
+# the read returns, with exit status 0, the 120-byte document
+#
+#     {"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
+#      "actions":[],"children":[]}
+#
+# and from ~5s on it returns the real 177 KB tree. The callers below used a
+# fixed `sleep 12` and one read; when the guest was loaded enough for that
+# window to stretch past 12s, every subsequent lookup failed at once. That is
+# the flake that failed `voiceover_select_voice` on two independently built
+# guests while a replay against a settled VoiceOver found every element.
+#
+# `ah desktop tree` now *reports* that state instead of returning it as a
+# success, so this loop retries a loud, named condition rather than papering
+# over silence. On exhaustion the last attempt's exit status and captured
+# stderr are printed, so a real "VoiceOver Utility is not reachable" — which
+# looks identical from the caller's side — cannot be mistaken for the race.
+vo_tree() { # app [max-depth]
+  local app="$1" depth="${2:-14}"
+  local deadline=$((SECONDS + vo_tree_timeout))
+  local json rc attempts=0
+  local err_file="$work_dir/vo-tree.err"
+
+  while :; do
+    attempts=$((attempts + 1))
+    json="$(vo_ah "tree --app '$app' --max-depth $depth --json" 2>"$err_file")"
+    rc=$?
+    if ((rc == 0)) && [[ -n "$json" ]]; then
+      printf '%s' "$json"
+      return 0
+    fi
+    ((SECONDS >= deadline)) && break
+    sleep "$vo_tree_interval"
+  done
+
+  {
+    echo "vo_tree: '$app' did not become readable within ${vo_tree_timeout}s" \
+      "($attempts attempts, last exit $rc)"
+    echo "vo_tree: last stderr:"
+    sed 's/^/    /' "$err_file"
+  } >&2
+  return 1
+}
+
+# Print "<x> <y>" for the first element of <app> matching <role> and a
+# <name-substring>, waiting for it to appear.
+#
+# Separate from `vo_tree`'s wait because a tree can be readable before the
+# particular control exists — a sheet animates in, a category's pane is built
+# when it is first selected. Both waits share one budget per call.
+vo_wait_for() { # app role name-substring
+  local app="$1" role="$2" needle="$3"
+  local deadline=$((SECONDS + vo_tree_timeout))
+  local json point attempts=0
+
+  while :; do
+    attempts=$((attempts + 1))
+    if json="$(vo_tree "$app")"; then
+      if point="$(printf '%s' "$json" | vo_find_point "$role" "$needle")"; then
+        printf '%s' "$point"
+        return 0
+      fi
+    fi
+    ((SECONDS >= deadline)) && break
+    sleep "$vo_tree_interval"
+  done
+
+  {
+    echo "vo_wait_for: no '$role' whose name contains '$needle' appeared in" \
+      "'$app' within ${vo_tree_timeout}s ($attempts attempts)"
+    echo "vo_wait_for: the roles and names that *were* present:"
+    printf '%s' "${json:-}" | vo_dump_elements | sed 's/^/    /'
+  } >&2
+  return 1
+}
+
+# Read a tree on stdin and print "<x> <y>": the centre of the first element
+# whose role matches and whose name contains <name-substring>. The substring
+# match lets a control whose label carries its current value ("Voice,
+# Samantha") be found by its stable prefix.
 #
 # Prints nothing and returns non-zero when there is no match, which every
 # caller treats as a failure rather than clicking a default.
-vo_locate() { # app role name-substring
-  local app="$1" role="$2" needle="$3" json
-  json="$(vo_ah "tree --app '$app' --max-depth 14 --json" 2>/dev/null)"
-  printf '%s' "$json" | python3 -c '
+vo_find_point() { # role name-substring  (tree on stdin)
+  python3 -c '
 import json, sys
 app_role, needle = sys.argv[1], sys.argv[2]
 raw = sys.stdin.read()
@@ -84,13 +172,49 @@ b = walk(root)
 if not b:
     raise SystemExit(1)
 print(int(b[0] + b[2] / 2), int(b[1] + b[3] / 2))
-' "$role" "$needle"
+' "$1" "$2"
+}
+
+# Read a tree on stdin and print every "<role>  <name>" in it, for the failure
+# message of a lookup that found nothing. Without this a missing control and a
+# renamed one produce the same report.
+vo_dump_elements() {
+  python3 -c '
+import json, sys
+raw = sys.stdin.read()
+start = raw.find("{")
+if start < 0:
+    print("(no tree was read)")
+    raise SystemExit(0)
+try:
+    doc = json.loads(raw[start:])
+except Exception as e:
+    print("(unparseable tree: %s)" % e)
+    raise SystemExit(0)
+root = doc.get("data") or doc
+root = root.get("tree") or root
+seen = []
+def walk(node):
+    name = node.get("name") or ""
+    if name:
+        seen.append("%s  %s" % (node.get("role"), name))
+    for child in node.get("children", []):
+        walk(child)
+walk(root)
+print("\n".join(seen[:60]) if seen else "(no named elements)")
+'
+}
+
+# Print "<x> <y>" for a control, waiting for it to appear. Thin wrapper kept
+# for the callers that read as "locate this".
+vo_locate() { # app role name-substring
+  vo_wait_for "$@"
 }
 
 # Click the centre of a located element. Returns non-zero if it is not there.
 vo_click() { # app role name-substring
   local point
-  point="$(vo_locate "$@")" || return 1
+  point="$(vo_wait_for "$@")" || return 1
   # shellcheck disable=SC2086
   vo_ah "click $point" >/dev/null 2>&1
 }
@@ -143,13 +267,14 @@ voiceover_select_voice() { # voice-name
 
   vm "sudo launchctl asuser $account_uid sudo -u $account open -a '$voiceover_utility'" \
     >/dev/null 2>&1
-  sleep 12
 
-  # The sidebar rows carry no names, so the Speech category is reached by the
-  # row's position inside its table rather than by label. The table is
-  # "Utility Categories" and Speech is its third row.
+  # No `sleep` here: the window is waited for, by name, with a deadline. A
+  # fixed sleep is what made this step flaky — see `vo_tree`. The tree can also
+  # be readable a moment before the sidebar table is built, so the table itself
+  # is what is waited for, not merely a readable tree.
   local table_json speech_point
-  table_json="$(vo_ah "tree --app 'VoiceOver Utility' --max-depth 14 --json" 2>/dev/null)"
+  vo_wait_for 'VoiceOver Utility' 'table' 'Utility Categories' >/dev/null || return 1
+  table_json="$(vo_tree 'VoiceOver Utility')" || return 1
   speech_point="$(printf '%s' "$table_json" | python3 -c '
 import json, sys
 raw = sys.stdin.read()

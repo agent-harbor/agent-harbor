@@ -1947,7 +1947,7 @@
 
 *** Verification
     - test_name: just computer-use-macos-speech-provider
-      description: Integration test (=tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh=). Build the Agent Harbor speech synthesis provider inside the managed macOS executor guest, register it, point VoiceOver at it, navigate the AppKit accessibility fixture, and require the captured event stream to carry normalized =text=, =kind= and =source= with the expected values. The *source* half runs everywhere, including Linux CI, and pins the values a future edit could silently break: the =com.apple.AudioUnit-Speech= extension point identifier (which appears in no SDK header -- it was read off Apple's own =MacinTalkAUSP.appex=), the =ausp= component type and =Synthesizer= tag, the App Sandbox entitlement pkd insists on, the absence of any =xcodebuild= in the build script, the byte-for-byte agreement between the Linux and macOS kind classifiers, and the compiled-in socket/config paths the extension and the CLI must spell identically. The *live* half measures the whole chain on a provisioned guest: the image has no Xcode; the provider builds there with clang and codesign alone; the sandboxed extension registers under =com.apple.AudioUnit-Speech=; the system publishes the voice both in =AVSpeechSynthesisVoice.speechVoices()= and in =say -v '?'=; a real synthesis request reaches =-synthesizeSpeechRequest:= and produces NDJSON; the events carry the expected fields; =ah desktop sr-get-speech --json= reads them back through =ah_domain_types::speech_events::SpeechEvent=, so a macOS-specific event shape would fail to parse rather than pass through; VoiceOver starts headlessly; its primary voice becomes the provider's; and tabbing through the fixture under VoiceOver captures VoiceOver's own reading of the golden contract's controls. Three anti-vacuity controls, because "an extension registered and some JSON appeared" is trivially true of a test that measures nothing: the same bundle re-signed *without* the sandbox entitlement must be refused by pkd (it is -- "plug-ins must be sandboxed"), a phrase that was never synthesised must not be found by =sr-assert-speech= (it is not -- =ASSERT_TIMEOUT=), and the three probe phrases are chosen to land in three *different* kinds, so a tap that hardcoded one kind would fail. Verified non-vacuous by changing the provider's =source= field from =voiceover= to =orca=: 3 of the 21 checks fail, naming the wrong value. Measured on a freshly built image: *21 passed, 0 failed, 0 skipped*, with VoiceOver naming =Username=, =Password= and =Login= across 16 captured utterances.
+      description: Integration test (=tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh=). Build the Agent Harbor speech synthesis provider inside the managed macOS executor guest, register it, point VoiceOver at it, navigate the AppKit accessibility fixture, and require the captured event stream to carry normalized =text=, =kind= and =source= with the expected values. The *source* half runs everywhere, including Linux CI, and pins the values a future edit could silently break: the =com.apple.AudioUnit-Speech= extension point identifier (which appears in no SDK header -- it was read off Apple's own =MacinTalkAUSP.appex=), the =ausp= component type and =Synthesizer= tag, the App Sandbox entitlement pkd insists on, the absence of any =xcodebuild= in the build script, the byte-for-byte agreement between the Linux and macOS kind classifiers, and the compiled-in socket/config paths the extension and the CLI must spell identically. The *live* half measures the whole chain on a provisioned guest: the image has no Xcode; the provider builds there with clang and codesign alone; the sandboxed extension registers under =com.apple.AudioUnit-Speech=; the system publishes the voice both in =AVSpeechSynthesisVoice.speechVoices()= and in =say -v '?'=; a real synthesis request reaches =-synthesizeSpeechRequest:= and produces NDJSON; the events carry the expected fields; =ah desktop sr-get-speech --json= reads them back through =ah_domain_types::speech_events::SpeechEvent=, so a macOS-specific event shape would fail to parse rather than pass through; VoiceOver starts headlessly; its primary voice becomes the provider's; and tabbing through the fixture under VoiceOver captures VoiceOver's own reading of the golden contract's controls. Three anti-vacuity controls, because "an extension registered and some JSON appeared" is trivially true of a test that measures nothing: the same bundle re-signed *without* the sandbox entitlement must be refused by pkd (it is -- "plug-ins must be sandboxed"), a phrase that was never synthesised must not be found by =sr-assert-speech= (it is not -- =ASSERT_TIMEOUT=), and the three probe phrases are chosen to land in three *different* kinds, so a tap that hardcoded one kind would fail. Verified non-vacuous by changing the provider's =source= field from =voiceover= to =orca=: 3 of the 21 checks fail, naming the wrong value. Measured on a freshly built image: *21 passed, 0 failed, 0 skipped*, with VoiceOver naming =Username=, =Password= and =Login= across 16 captured utterances. /Re-measured/ on a freshly built image after M3.b3 changed the shared =voiceover_select_voice= helper this live half also depends on (see M3.b3, "A still-launching application was reported as a readable, empty tree"): *21 passed, 0 failed, 0 skipped*, unchanged.
       status: passing
       file: Justfile
 
@@ -2162,9 +2162,11 @@
 
       *And the deliverable's premise deserves one correction, because it changes what the fallback can ever be asked to do.* =NSAccessibilityAnnouncementRequestedNotification= is not a general screen-reader speech tap and cannot be made into one. It is, in the SDK's own words (=AppKit.framework/Headers/NSAccessibilityConstants.h=), how "an application ... request[s] that an announcement be made to the user by an assistive application such as VoiceOver" — a string an application *posts on purpose*. VoiceOver's own readout is composed by VoiceOver from an element's role, title and value and is never posted anywhere, so no observer of this notification can see it. The fallback recovers *what the application chose to say*, not *what the user heard*. That is a strict subset of what M3.b1 captures, and it is exactly the subset this milestone's test asks for ("trigger an announcement in the fixture").
 
+      /Since confirmed by measurement rather than left as an inference./ The "strict subset" claim has two halves, and only one of them was measured here: that the notification observer sees *just* application-posted announcements. The other half — that the provider tap sees those announcements *as well as* VoiceOver's composed readout, which is what makes the containment strict rather than merely a different view — was inferred. M3.b3 measured it directly: driving the same fixture through the provider path captures both VoiceOver's own readout of each control and the application-posted =Alert: changes were saved= announcement in one log. See M3.b3, "A correction to something M3.b2 assumed rather than measured".
+
 *** Verification
     - test_name: just computer-use-macos-notification-fallback
-      description: Integration test (=tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh=). The *source* half runs everywhere, including Linux CI, and pins what a future edit could silently break: that the observer is created with =AXObserverCreateWithInfoCallback= and not the plain =AXObserverCreate= (only the info variant delivers a =userInfo= dictionary, and therefore the announcement string at all); that the =kAXAnnouncementRequestedNotification= and =kAXAnnouncementKey= literals are the SDK's spelling, which matters because both are =CFSTR= macros rather than exported symbols, so a typo would link fine and simply never fire; that all *three* taps — the Linux speech-dispatcher module, the macOS provider, and this one — classify kinds with the same word lists in the same precedence; that the fixture posts on the application element with both required =userInfo= keys; that the dispatched argv spells out =--backend notification= rather than =auto=, which on a 26.5 guest would re-resolve to the M3.b1 path and turn this into a retest of M3.b1; and, against the pinned SDK headers, that =AVSpeechSynthesisProviderAudioUnit= is =macos(13.0)= while =NSAccessibilityAnnouncementRequestedNotification= is =macos(10.7)= and that =MACOS_PROVIDER_MIN_VERSION= agrees with the former. The *live* half measures the whole chain on a provisioned guest: it records the guest's =sw_vers= and says outright that at 26.5 the fallback is *not* needed and is being forced; it asserts the M3.b1 provider bundle, extension registration and voice are all absent, so a capture here cannot be the provider path's; it builds and runs the AppKit fixture; it triggers the announcements; and it requires the normalized utterance, the shared schema and a second kind. Four anti-vacuity controls, because "some JSON appeared" is trivially true of a test that measures nothing: the same triggers fired with *no observer attached* must capture nothing (they do); the same capture run with the observer attached to a *different application* while the fixture announces must capture nothing (0 events — AX notification delivery is per-process, and this is what makes the capture provably the observer's); the asserted text is the *normalized* one, so a tap that passed bytes through fails (the fixture posts =Alert:\001  changes  were saved= and the schema must carry =Alert: changes were saved=); and a phrase nobody announced must not be found by =sr-assert-speech= (=ASSERT_TIMEOUT=). Verified non-vacuous by changing what the fixture announces: 2 of the 21 checks fail, naming the texts actually captured. Measured on a freshly built image: *21 passed, 0 failed, 0 skipped*, with six captured events across three kinds and VoiceOver never started.
+      description: Integration test (=tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh=). The *source* half runs everywhere, including Linux CI, and pins what a future edit could silently break: that the observer is created with =AXObserverCreateWithInfoCallback= and not the plain =AXObserverCreate= (only the info variant delivers a =userInfo= dictionary, and therefore the announcement string at all); that the =kAXAnnouncementRequestedNotification= and =kAXAnnouncementKey= literals are the SDK's spelling, which matters because both are =CFSTR= macros rather than exported symbols, so a typo would link fine and simply never fire; that all *three* taps — the Linux speech-dispatcher module, the macOS provider, and this one — classify kinds with the same word lists in the same precedence; that the fixture posts on the application element with both required =userInfo= keys; that the dispatched argv spells out =--backend notification= rather than =auto=, which on a 26.5 guest would re-resolve to the M3.b1 path and turn this into a retest of M3.b1; and, against the pinned SDK headers, that =AVSpeechSynthesisProviderAudioUnit= is =macos(13.0)= while =NSAccessibilityAnnouncementRequestedNotification= is =macos(10.7)= and that =MACOS_PROVIDER_MIN_VERSION= agrees with the former. The *live* half measures the whole chain on a provisioned guest: it records the guest's =sw_vers= and says outright that at 26.5 the fallback is *not* needed and is being forced; it asserts the M3.b1 provider bundle, extension registration and voice are all absent, so a capture here cannot be the provider path's; it builds and runs the AppKit fixture; it triggers the announcements; and it requires the normalized utterance, the shared schema and a second kind. Four anti-vacuity controls, because "some JSON appeared" is trivially true of a test that measures nothing: the same triggers fired with *no observer attached* must capture nothing (they do); the same capture run with the observer attached to a *different application* while the fixture announces must capture nothing (0 events — AX notification delivery is per-process, and this is what makes the capture provably the observer's); the asserted text is the *normalized* one, so a tap that passed bytes through fails (the fixture posts =Alert:\001  changes  were saved= and the schema must carry =Alert: changes were saved=); and a phrase nobody announced must not be found by =sr-assert-speech= (=ASSERT_TIMEOUT=). Verified non-vacuous by changing what the fixture announces: 2 of the 21 checks fail, naming the texts actually captured. Measured on a freshly built image: *21 passed, 0 failed, 0 skipped*, with six captured events across three kinds and VoiceOver never started. /Re-measured/ on a freshly built image after the M3.b3 fixes to =ah desktop tree --app= and the shared VoiceOver helper: *21 passed, 0 failed, 0 skipped*, unchanged. This suite must run before the other two on any given guest — it requires the M3.b1 provider to be *absent* and VoiceOver never to have started, and both of the other suites install the one and start the other.
       status: passing
       file: Justfile
 
@@ -2223,6 +2225,16 @@
 
     So the fallback is a fallback in the strict sense: it recovers a subset,
     and the subset is "what the application chose to say".
+
+    That the subset is a *proper* one was, at the time this was written, an
+    inference from the two taps' mechanisms rather than a measurement: it
+    requires the provider path to carry application-posted announcements *in
+    addition to* VoiceOver's composed readout, and M3.b1's capture had only
+    ever been exercised against the readout. M3.b3 measured the missing half
+    on the provider path — one capture log containing both VoiceOver's readout
+    of each control and the fixture's posted =Alert: changes were saved= — so
+    the containment is now established rather than assumed. See M3.b3, "A
+    correction to something M3.b2 assumed rather than measured".
 
     *=AXObserverCreateWithInfoCallback= is the load-bearing choice.* The older
     =AXObserverCreate= hands its callback the observer, the element and the
@@ -2336,25 +2348,344 @@
 
 ** M3.b3: macOS desktop_sr_* tools and schema conformance
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3.b2
    :END:
 
 *** Deliverables
-    - [ ] Implement the macOS `desktop_sr_*` tools with the same normalized event schema as Linux.
-    - [ ] Verify the macOS speech event output conforms to the unified schema.
+    - [-] Implement the macOS `desktop_sr_*` tools with the same normalized event schema as Linux. *Six of the seven verbs are demonstrated end to end against a real VoiceOver; the seventh is implemented and dispatches correctly, but the thing it depends on is not reliably available.* Two verbs did not exist on macOS at all before this milestone — =sr-navigate= and =sr-speak-element= both began with =anyhow::bail!("... is only supported on Linux")= — and a third, =sr-stop=, *ran* but killed =orca= on every platform and therefore left VoiceOver speaking. All three are fixed. What is not settled is =sr-navigate='s *effect*: VoiceOver acts on a synthetic Control-Option keystroke on some guests and on none at all on others, measured rather than guessed (see below). The deliverable is =[-]= for that one reason.
+    - [X] Verify the macOS speech event output conforms to the unified schema. *Verified by comparison, not by inspection.* Deserializing a captured line through =SpeechEvent= proves almost nothing: =serde= accepts unknown fields silently, so a macOS tap that grew a key would round-trip happily, and a *missing* key surfaces only if something happens to read it. So the emitted field set is extracted from all four places that define it — the Linux speech-dispatcher module, the macOS provider, the macOS notification path and the shared Rust struct — and the four sets are required to be equal; the live half then requires every captured event's key set to be *exactly* those five. The comparator is itself controlled: re-run against a copy of the macOS tap carrying one extra key, it must report divergence.
 
 *** Verification
-    - test_name: e2e_macos_voiceover_alert_assertion_after_submit
-      description: Integration test. Submit the AppKit accessibility fixture form through the desktop automation API and assert `desktop_sr_assert_speech` succeeds for the expected alert announcement. Construct by running the real automation stack and real VoiceOver capture concurrently in either current-user or isolated mode depending on the runner image.
-      status: pending
+    - test_name: just computer-use-macos-sr-tools
+      description: Integration test (=tests/computer-use/e2e_macos_voiceover_alert_assertion_after_submit.sh=). The *source* half runs everywhere, including Linux CI: it extracts the event envelope from the Linux tap, the macOS provider, the macOS notification path and =SpeechEvent= and requires all four to agree (with a mutated copy of one tap as the comparator's own control); it pins the macOS navigation table to VoiceOver's Control-Option vocabulary and requires it to be *disjoint* from Orca's Tab vocabulary; it requires =sr-speak-element= to focus on macOS while it clicks on Linux; and it requires that no =desktop_sr_*= verb still refuses to run on macOS. The *live* half drives a real VoiceOver on a provisioned image. Its centre is a concurrency interleaving that a sequential run cannot fake: =sr-assert-speech= is started *first*, against a deleted capture log, and is required to still be blocked with zero events captured at the moment automation begins; only then is the AppKit fixture's form submitted through the desktop automation API (=ah desktop action <path> click= for the submit button, =ah desktop key cmd+s= for the alert-raising Save); the assertion then succeeds, and the guest-clock timestamps of the assertion, the automation and the matched utterance are required to interleave. Five anti-vacuity controls: the assertion must be provably pending when automation starts; the automation's effect is read back through the *tree* (=Status: Saved=) rather than through the speech, so "the submit happened" and "the speech was captured" are not the same observation; =sr-speak-element='s effect is likewise read back through the tree (the button reports =focused=) rather than inferred from what VoiceOver said; a phrase nobody said must not be found (=ASSERT_TIMEOUT=); and the identical automation with VoiceOver *stopped* must capture nothing, which is what makes every capture above provably VoiceOver's readout rather than an echo of the automation. VoiceOver's willingness to act on VO-modified keystrokes is *measured* with a speech-free probe (VO-F8 opens VoiceOver Utility, or does not) and =sr-navigate='s captured readout is then required to *agree* with that measurement in both directions — so a VoiceOver that accepts VO commands while =sr-navigate= stays silent, or the reverse, fails. Measured on a freshly built image: *28 passed, 0 failed, 0 skipped* (10 source checks, 18 live). /An earlier revision of this entry recorded 26 passed. That figure is superseded twice over and should not be cited:/ the suite has since grown two source checks (the two call-site guards described below), and, more importantly, the 26 was not reproducible — on two independently built guests the same suite gave *11 passed, 1 failed, 14 skipped*, the failure being "VoiceOver starts headlessly and speaks through the provider voice" and the 14 skips being everything gated behind it, including every check that substantiates the concurrency interleaving and the live schema. The cause was a launch race in =voiceover_select_voice=, diagnosed and fixed as described under "A still-launching application was reported as a readable, empty tree"; the 28 above is from the first run after that fix, on a guest built and rebooted for it.
+      status: passing
+      file: Justfile
+    - test_name: every_macos_navigation_combo_is_voiceovers_own_and_the_substrate_can_press_it
+      description: Unit test. Each combination =sr-navigate= emits on macOS is re-parsed by the macOS key substrate's *own* parser and required to carry Control-Option — VoiceOver's modifier — and nothing else, across three distinct keycodes. This is the guard the e2e cannot be: =press_key= rejects an unknown key name only at the moment of pressing, inside a guest, inside a dispatched launchd job, where it surfaces as a non-zero exit in a log file. Verified non-vacuous three ways: Orca's =Tab= fails the modifier assertion (=left: 0, right: 786432=); VoiceOver Utility's written form =VO-A= fails to parse at all (=unknown key `VO-A` in combination `VO-A`=); and =ctrl+right= — a plausible typo that presses a *real* key and so would never fail at run time, it would just move the cursor somewhere else — fails with =left: 262144, right: 786432=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/speech.rs
+    - test_name: sr_stop_stops_voiceover_rather_than_hunting_for_orca
+      description: Unit test. =sr-stop= must stop the screen reader *this* platform runs, and the pattern must match the process =voiceover_is_running= looks for, or the verb reports success against a VoiceOver that is still speaking. Verified non-vacuous by restoring the literal it replaced: with =SCREEN_READER_KILL_PATTERN = "orca"= it fails on macOS with =left: "orca"=, which is precisely the state in which =sr-stop= left VoiceOver running.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/speech.rs
+    - test_name: the_capture_manager_stops_voiceover_by_signal_not_by_the_starter
+      description: Unit test. =SpeechCaptureManager::stop= is a *different* teardown path from =sr-stop= — it runs when a capture is allowed to finish rather than killed by signal — and the =sr-stop= fix did not reach it: it re-ran =VoiceOverStarter=, which does not turn a running VoiceOver off (measured on macOS 26.5 across three consecutive invocations; the same finding =voiceover_stop= in =macos_voiceover_lib.sh= is built on). =stop()= talks to the process table and cannot run under =cargo test=, so the command it runs is =voiceover_teardown_argv=, which this test holds; the call site is held by the e2e source check "the capture manager stops VoiceOver by signal, not by the starter". Verified non-vacuous by restoring the starter: it fails with =left: "/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter", right: "pkill"=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/speech.rs
+    - test_name: a_launching_application_is_not_a_readable_tree
+      description: Unit test. =ah desktop tree --app <app>= must not report "the application is still launching" as a *successful* empty document — the defect behind the M3.b1/M3.b2/M3.b3 live-half blocker. The desktop-wide branch of =desktop_tree= has always skipped processes that answer no =AXRole=; the single-application branch returned one as a success. =desktop_tree= talks to the accessibility server and cannot run under =cargo test=, so the decision is =application_tree_is_unreadable=, exactly as =press_key='s decision is =key_event_plan=; the call site is held by the e2e source check "a single-application read rejects a still-launching application". The rejected case is the *verbatim* 120-byte document measured on a freshly booted guest, deserialized rather than hand-built. Verified non-vacuous by making the predicate return =None=: it fails with =the launching-application tree must be rejected=. Two further cases pin the predicate's shape — an application with a real role and no windows, and a role-less element that does vend children, must both stay readable.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs
 
 *** Implementation Details
 
+    *Which verbs worked on macOS, and which did not.* This was the first thing
+    to establish, because the deliverable names a surface rather than a
+    mechanism, and the surface turned out to be two-thirds finished, one-third
+    absent, and one verb quietly broken:
+
+    | Verb | Before M3.b3 | After | Demonstrated live |
+    |------+--------------+-------+-------------------|
+    | =sr-start= | works (M3.b1 provider, M3.b2 notification) | unchanged, plus it now *names the backend it started* | yes |
+    | =sr-stop= | runs, but =pkill -f orca= — a no-op against VoiceOver | stops VoiceOver | unit test |
+    | =sr-get-speech= | works | unchanged | yes |
+    | =sr-last-utterance= | works | unchanged | shares =read_events_from_log= with =sr-get-speech= |
+    | =sr-assert-speech= | works | unchanged | yes, including the concurrent case |
+    | =sr-navigate= | =bail!("only supported on Linux")= | VoiceOver's Control-Option cursor | dispatch yes; VoiceOver's response guest-dependent |
+    | =sr-speak-element= | =bail!("only supported on Linux")= | AX focus, which VoiceOver follows | yes — focus *and* readout |
+
+    *The honest macOS analogue of =sr-navigate= is not Tab.* On Linux the verb
+    is Orca riding ordinary keyboard focus, so it presses =Tab=, =shift+Tab= and
+    the numeric-keypad =+=. VoiceOver has a cursor *of its own*, moved with the
+    VoiceOver modifier — Control-Option — and the arrow keys. The two look
+    interchangeable only because VoiceOver's default "cursor tracks keyboard
+    focus" makes them coincide, and they come apart the moment the VoiceOver
+    cursor reaches somewhere keyboard focus cannot: a Tab-driven macOS
+    =sr-navigate= would then move something else and report success. That is not
+    hypothetical — when VO-Right *did* work it read out
+    =Password Password Label= and =You are currently on a text element=, a
+    static-text label that is not in the keyboard focus chain at all and that no
+    number of Tabs can reach. So the macOS table is VO-Right / VO-Left / VO-A,
+    and the e2e requires it to be *disjoint* from the Linux one rather than
+    merely non-empty.
+
+    Both new verbs route through =provider::press_key= and
+    =provider::focus_element= — the same entry points =ah desktop key= and
+    =ah desktop focus= take — so they reach the isolated session's launchd job
+    when the macOS isolated backend is selected and the =CGEvent= /
+    =AXUIElement= substrate otherwise. =sr-navigate= therefore cannot drift away
+    from the automation stack the rest of the desktop verbs drive, which is also
+    why "run the real automation stack and real VoiceOver capture concurrently"
+    is satisfied by construction rather than by arrangement.
+
+    *A still-launching application was reported as a readable, empty tree, and
+    that is what blocked three milestones' live halves.* The symptom was that
+    =just computer-use-macos-sr-tools= gave *11 passed, 1 failed, 14 skipped*
+    on two independently built guests: =voiceover_start= succeeded, then
+    =voiceover_select_voice "Agent Harbor Tap"= failed, and with it every check
+    gated behind VoiceOver capture. It looked like =ah desktop tree --app
+    'VoiceOver Utility'= "returning no JSON", because the helper discarded
+    stderr and the exit status, so an empty variable was all a caller ever saw.
+
+    It was not returning no JSON. Measured on a freshly booted guest by
+    sampling the read every two seconds from the moment of
+    =open -a 'VoiceOver Utility'=: for the first ~3 seconds the read *succeeds*,
+    exit status 0, and returns this 120-byte document —
+
+    #+BEGIN_SRC json
+    {"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
+     "actions":[],"children":[]}
+    #+END_SRC
+
+    — and from ~5 seconds on the same read returns the real 177 KB tree. A
+    process is answerable by =--app= as soon as it is launched; its
+    =AXUIElement= vends nothing until it has built its UI. =build_node= reads
+    no =AXRole=, falls back to =unknown=, finds no children, and
+    =desktop_tree= returned that as a success. The helper's fixed =sleep 12=
+    was enough on an idle guest and not enough on a loaded one — which is
+    exactly when a suite runs — so the failure was intermittent across guests
+    and never reproduced against a settled VoiceOver.
+
+    Two things were wrong and both are fixed:
+
+    - *The CLI.* =desktop_tree='s desktop-wide branch has always treated "no
+      =AXRole=" as "this process has no accessibility presence" and skipped
+      such processes rather than emitting empty nodes; the single-application
+      branch applied no such test. It now applies the same one, through
+      =application_tree_is_unreadable=, and *fails* with the application's name
+      and pid instead of handing back a successful document describing nothing.
+      A caller can now tell a launch race from an unreachable application,
+      which it could not before.
+    - *The helper.* =vo_tree= replaces the fixed sleep with a bounded wait
+      (45s, re-read every 3s) for the tree to become *readable*, and
+      =vo_wait_for= waits for the specific control, because a tree can be
+      readable a moment before the sidebar table is built. On exhaustion both
+      print the last attempt's exit status and *captured stderr*, and
+      =vo_wait_for= additionally dumps the roles and names that were present —
+      so the retry cannot mask a genuine "VoiceOver Utility is not reachable",
+      which from the caller's side looks identical to the race. That mattered:
+      retrying over the *silent* failure would have hidden the CLI defect
+      instead of exposing it.
+
+    The ordering is deliberate. The CLI fix makes the failure loud; the helper
+    then retries a loud, named condition. A shell-level retry alone would have
+    made the suite green while leaving =ah desktop tree --app= able to tell any
+    other caller that an application which is still starting up has an empty
+    accessibility tree.
+
+    *VoiceOver does not reliably act on a synthetic Control-Option keystroke,
+    and that is the one thing this milestone could not settle.* On the first
+    freshly built guest, four =ah desktop sr-navigate next= calls walked the
+    fixture — Password Label, then the secure text field, then the Login button,
+    each read out in full. On the next freshly built guest, built the same way
+    from the same recipe, VoiceOver accepted *no* VO command at all, while plain
+    =Tab= kept being announced normally in between. The distinguishing
+    measurement is deliberately speech-free, because a silent capture log cannot
+    tell "VoiceOver never received the command" from "VoiceOver received it and
+    had nothing to say": *VO-F8 opens VoiceOver Utility*, an effect visible as a
+    process. It did not open. Nor did VO-Space activate the button under the
+    cursor. So the keystroke is reaching the window server — the same
+    =press_key= delivers =Tab=, =Escape= and =cmd+s= correctly throughout — and
+    VoiceOver is simply not recognising it as VoiceOver-modified.
+
+    The mechanism hypothesis is that =press_key= sets the modifier mask on the
+    key event with =CGEventSetFlags= and never posts the corresponding
+    =flagsChanged= events for the modifier keys themselves. AppKit matches menu
+    equivalents on the *event's* flags, which is why =cmd+s= works; VoiceOver
+    tracks the VoiceOver modifier as held-key *state*, which a flags field
+    alone would not establish.
+
+    *That hypothesis sits in unresolved tension with =key_event_plan='s own
+    docstring, and this milestone previously papered over it.* The docstring
+    records VoiceOver reading a later plain =Tab= as VO-Tab because the event
+    inherited ghost Control-Option flags — i.e. VoiceOver *did* act on
+    event-level flags on that occasion. The reconciliation offered here before
+    was that the guest on which VO commands worked must have had Control-Option
+    "genuinely latched", the ghost condition =key_event_plan= was written to
+    remove. That explanation cannot stand: the unconditional-flags fix is
+    present in the binary on *both* guests, so neither could still be carrying
+    a ghost modifier, and the argument reduces to assuming its own conclusion.
+    It is removed rather than repaired.
+
+    What was measured since, on two further freshly built guests (VoiceOver
+    running, Quickstart dismissed):
+
+    - =ah desktop key ctrl+alt+f8= did not open VoiceOver Utility on any of
+      five attempts across three separate invocations on the first of them,
+      while =ah desktop key tab= through the same =press_key= returned cleanly
+      throughout; and the suite's own VO-F8 probe recorded the same "no" on
+      the second, on two consecutive runs. So *within* a guest the behaviour is
+      deterministic, not intermittent — the flake is across guests.
+    - The cheap falsifying experiment — post the keystroke by a route that
+      emits real modifier-key events, and see whether VO commands then register
+      — *cannot be run on the managed image*. The only such route available
+      without changing =press_key= is System Events, and on this image System
+      Events cannot post even a plain =Tab=: =osascript= returns
+      =AppleEvent timed out (-1712)= and then =Connection is invalid (-609)=,
+      because the image deliberately revokes the blanket automation grants that
+      an =osascript= run under =launchctl asuser= would need. The experiment is
+      blocked by the same hardening that makes the image worth testing on.
+
+    So the tension is recorded as unresolved, with the distinguishing
+    experiment named and its cost stated: it requires posting
+    =kCGEventFlagsChanged= from =press_key= itself, which changes the shared
+    input path every other computer-use verb uses. Two hypotheses remain live
+    and this milestone does not choose between them: (a) VoiceOver reads
+    held-modifier state that =CGEventSetFlags= does not set, and the ghost
+    observation differs because a *source-inherited* flag set does reflect
+    window-server held state where a stamped one does not; or (b) VoiceOver
+    reads event flags in both cases and something else — timing, or which
+    process owns the VoiceOver key tap at the moment the event lands — decides
+    whether a VO command registers. Distinguishing them is the outstanding
+    task below.
+
+    Rather than let that flake the suite in either direction, the test
+    *measures* it and requires =sr-navigate='s capture to agree: VoiceOver
+    accepting VO commands while VO-Right produces nothing fails, and so does
+    VO-Right producing speech on a VoiceOver that ignored VO-F8. Recording a
+    measured circumstance and branching on it is the convention M3.b2
+    established for its own "is this fallback needed on this image" check.
+
+    *=sr-speak-element= focuses; it does not click — and it is demonstrated end
+    to end.* Linux clicks because that is what makes Orca announce a widget, and
+    that is the Linux implementation's one real wart: clicking also *activates*,
+    so asking to hear a "Delete" button's name deletes something. On macOS the
+    equivalent is a focus change, which VoiceOver follows. Both halves are
+    asserted separately — the AX effect out of the tree, the readout out of the
+    capture — because only the first is deterministic:
+
+    #+begin_example
+    PASS  sr-speak-element gives the element it was pointed at AX focus
+          (/Fixture/frame[1]/push_button[4] reports the focused state, via=focus)
+    PASS  whether VoiceOver reads out a programmatically focused element is
+          recorded  (yes — Login button You are currently on a button. To click
+          this button, press Control -Option -Space.)
+    #+end_example
+
+    *Element paths are index-based and VoiceOver reshapes the tree underneath
+    them.* This cost a false failure before it was understood. A path is
+    =/{app}/{role}[{index}]= and the index counts siblings *in the live tree*;
+    while VoiceOver runs, the fixture's window grows a scroll pane and a table
+    belonging to VoiceOver's own overlay, and the fixture's own window moves from
+    =frame[0]= to =frame[1]=. A path resolved before VoiceOver started and used
+    afterwards therefore addresses a different control, or nothing — a silent
+    wrong click rather than an error. The test now re-resolves the submit
+    button's path immediately before every use, and verifies focus by *role and
+    name* rather than by the path it asked for. The same overlay is why "the
+    first focused node in the tree" is not a usable check: VoiceOver's own scroll
+    pane and table report =focused= too.
+
+    *=sr-stop= was a no-op on macOS, and worse than a no-op on a workstation.*
+    The verb killed the capture process by signal — so the manager never reached
+    its own teardown, the only code path that toggles VoiceOver off — and then
+    ran =pkill -f orca=, a *command-line substring* match for a program that
+    does not exist on macOS and that can match an unrelated process which merely
+    mentions the word. =SCREEN_READER_KILL_PATTERN= makes the pattern the
+    platform's own, and the unit test pins it to the same process
+    =voiceover_is_running= looks for.
+
+    *Schema conformance had to be a comparison, because deserialization proves
+    the wrong thing.* =SpeechEvent= does not declare
+    =#[serde(deny_unknown_fields)]=, so a macOS tap that started emitting a
+    sixth key would round-trip through the shared type without a murmur, and
+    every consumer that only reads =text= would keep working while the schema
+    quietly forked. Conversely a *missing* key fails to parse only for the one
+    field somebody happens to read. So the check extracts the emitted key set
+    from each of the four definitions — the Python dict literal in the Linux
+    output module, the =NSDictionary= literal in the macOS provider, the Rust
+    struct literal in the notification path (which uses field-init shorthand for
+    two of the five, so a naive =name:= regex would silently report three), and
+    =pub struct SpeechEvent= itself — and requires all four to be equal. It also
+    requires =rename_all = "camelCase"= to still be declared *and* every field
+    name to be single-word, because that pair is the whole reason the Rust field
+    names are the wire names; a field called =is_final= would be =isFinal= on
+    the wire and none of the three taps would know. The comparator is then
+    re-run against a copy of the macOS tap carrying one extra key and must
+    report divergence, so "the four agree" is a fact about the taps rather than
+    about a comparator that always says yes. On the wire, live:
+
+    #+begin_example
+    PASS  every captured event carries exactly the unified schema's fields
+          (4 event(s): text, kind, source, timestamp, seq — no more, no fewer)
+    #+end_example
+
+    *Concurrency, proved by interleaving rather than by asserting it.* A test
+    that starts a capture, drives the UI, stops the capture and reads the log
+    satisfies the word "concurrently" and demonstrates nothing: every one of
+    those steps could be serial. This test inverts the order. The capture log is
+    deleted; =ah desktop sr-assert-speech= is started *first* and left polling;
+    it is then required to still be running, with *zero* events captured, at the
+    moment automation begins. Only then is the fixture's form submitted through
+    the desktop automation API. The assertion can therefore only succeed on
+    speech that arrived while it was already waiting, and the guest's own clock
+    records the overlap:
+
+    #+begin_example
+    PASS  sr-assert-speech is still waiting, with nothing captured, when
+          automation starts  (the assertion is blocked on an empty capture)
+    PASS  the form is submitted through the desktop automation API
+          (ah desktop action + key, status now 'Status: Saved')
+    PASS  sr-assert-speech succeeds for the alert announcement raised by the
+          submit  (matched 'changes were saved' while already waiting)
+    PASS  the capture and the automation overlapped in time
+          (assert 1789773112..1789773128, automation 1789773120..1789773131,
+           utterance 2026-09-18T23:12:08.829000Z)
+    #+end_example
+
+    The assertion started eight seconds before the automation did and returned
+    while the automation was still running; the matching utterance was produced
+    inside that window. No sequential arrangement reaches that ordering.
+
+    *Which trigger raises the alert, and why the submit button is not it.* The
+    fixture's submit button announces =Login button activated=, which the shared
+    classifier reads as =label=; its *alert* comes from the Save trigger
+    (=Alert:\001  changes  were saved=). Both are driven through the desktop
+    automation API inside the same concurrent window — =ah desktop action <path>
+    click= on the form's own submit button, then =ah desktop key cmd+s= — and
+    the alert is the one the assertion waits for, which is what the milestone
+    names. The fixture is untouched: M3.b2 pins its announcement literals, and
+    adding a second alert there to make the wording line up would have been a
+    change to a measured fixture for a cosmetic reason.
+
+    *A correction to something M3.b2 assumed rather than measured.* M3.b2
+    established that the notification observer sees only what an application
+    posts on purpose, and inferred that the provider path is the strictly larger
+    one. The inference is right, but the half that makes it true had not been
+    measured: an announcement is a *request addressed to an assistive
+    application*, so whether it reaches the provider tap depends on VoiceOver
+    choosing to speak it. It does. The fixture's =Alert:\001  changes  were
+    saved= arrives on the M3.b1 provider tap as =Alert: changes were saved= —
+    normalized, classified =alert=, =source: voiceover= — so the provider path
+    carries *both* VoiceOver's composed readout and the application's deliberate
+    announcements, and the notification path really is a subset rather than a
+    different view.
+
+    *=sr-start= now names its backend*, which is the question M3.b2 left open
+    for this milestone. The two macOS paths are not interchangeable — the
+    provider hears everything VoiceOver says, the notification observer only
+    what an application posts — so a caller who cannot see which one is running
+    cannot tell "the screen reader said nothing" from "this backend could never
+    have heard it". Every =sr-start --json= now carries =backend=, on the
+    provider path as well as the fallback.
+
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/speech.rs= — the seven verbs; =voiceover_navigation_combo= (the VoiceOver table), =SCREEN_READER_KILL_PATTERN=, the macOS arms of =sr-navigate= and =sr-speak-element=, and the backend now reported by =sr-start=
+    - =crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs= — =parse_key_combination= and the two modifier masks, made visible to =speech.rs= so the navigation table is asserted against the real parser rather than a second copy of it; =application_tree_is_unreadable= and the =desktop_tree= =--app= branch that now applies it, which is the fix for the launch race that blocked all three live halves; also the =press_key= flag handling the outstanding VoiceOver-modifier question is about
+    - =crates/ah-cli/src/use_cmd/desktop/provider.rs= — the routing both new verbs reuse, so they drive the same automation stack as every other desktop verb
+    - =crates/ah-domain-types/src/speech_events.rs= — the unified =SpeechEvent=; unchanged by this milestone, and the e2e's comparator is what keeps it that way
+    - =fixtures/computer-use/speech-provider/ah_speech_provider.m= — the M3.b1 tap, one of the four definitions the envelope check compares
+    - =fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py= — the Linux tap, the reference the other three are compared against
+    - =tests/computer-use/e2e_macos_voiceover_alert_assertion_after_submit.sh= — the M3.b3 end-to-end test
+    - =tests/computer-use/support/macos_voiceover_lib.sh= — the VoiceOver driving helpers M3.b1 established and this test reuses; =vo_tree= and =vo_wait_for= (added here) replace the fixed sleeps with bounded, loudly-failing waits, and every tree read in the M3.b3 e2e goes through them
 
 *** Outstanding Tasks
     - [ ] Keep portable assertions limited to normalized `text`; richer SSML is optional metadata only.
+    - [ ] Settle why VoiceOver ignores synthetic Control-Option keystrokes on some guests, and with it the tension between =key_event_plan='s ghost-modifier observation (VoiceOver *did* act on event-level flags once) and the held-state hypothesis (it cannot). This is what holds the first deliverable at =[-]=. The cheaper version of the experiment has since been tried and is *blocked*: the only route that posts real modifier-key events without touching =press_key= is System Events, and the managed image's revoked automation grants stop =osascript= posting even a plain =Tab= (=-1712=, then =-609=). So the experiment is the expensive one — post =kCGEventFlagsChanged= for the modifier keys around the key event in =macos_substrate::press_key= and see whether VO-F8 then opens VoiceOver Utility. It changes the input path *every* computer-use verb uses, and =key_event_plan= exists precisely because modifier handling there has already caused one hard-to-diagnose regression (a ghost Control-Option turning every later keystroke into a VoiceOver command), so it needs the M3.b1, M3.b2, M3.c and M3.b3 suites re-run on a fresh image before it can be believed. Gate it behind an opt-in so the falsifying measurement can be taken without the shared path changing for everyone at once.
+    - [ ] Measure =sr-navigate read_all= as a *continuous* read. VO-A is implemented and dispatched, and the unit test proves it is a pressable Control-Option combination, but the live half only ever observed it re-announcing the element under the cursor — which is correct behaviour when the cursor sits on the last element and is not evidence that "read all" reads all. A fixture with more text under one container would settle it, and it is blocked behind the modifier question above.
+    - [ ] Honour or reject =--app= on macOS. =sr-navigate= and =sr-speak-element= accept =--app=, =--session=, =--new= and =--endpoint= because they share an argument struct with the Linux (Appium) path, and on macOS all four are ignored. Ignoring =--app= in particular is a silent surprise: a caller who names an application expects the navigation to happen *there*, and today it happens wherever VoiceOver's cursor already is.
+    - [ ] Exercise the verbs in *current-user* mode. The milestone allows "either current-user or isolated mode depending on the runner image", and everything above was measured in isolated mode on the managed executor image. The current-user macOS path routes reads through Appium Mac2, which needs a full Xcode the managed image does not have (M3.c), so this needs a different runner image rather than a different test.
+    - [ ] Install the speech provider from the image recipe rather than from the test. Shared with M3.b1's outstanding task of the same name: this test also builds, signs and registers the bundle into the guest's =/Applications= itself, which is right for a measurement and wrong for a runner.
 
 ** M3.c: macOS isolated-session routing
    :PROPERTIES:

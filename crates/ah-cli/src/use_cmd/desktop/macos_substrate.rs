@@ -158,8 +158,11 @@ const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 
 // Modifier flag masks (`CGEventFlags`).
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
-const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
-const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+// Control and Option together are VoiceOver's own modifier, so the two masks
+// are reachable from `speech.rs`, whose `sr-navigate` combinations are asserted
+// against this very parser rather than against a second copy of the table.
+pub(super) const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+pub(super) const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 // ---------------------------------------------------------------------------
@@ -634,7 +637,7 @@ pub fn build_node(
             let subrole = element.string_attribute("AXSubrole").ok().flatten();
             normalize_role_with_subrole(&r, subrole.as_deref())
         })
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| UNKNOWN_ROLE.to_string());
 
     let name = element
         .string_attribute("AXTitle")?
@@ -860,17 +863,72 @@ pub fn bundle_id_for_app(app_name: &str) -> Result<String> {
     })
 }
 
+/// The role [`build_node`] emits when an element answers no `AXRole` at all.
+///
+/// Named rather than spelled twice: [`application_tree_is_unreadable`] decides
+/// on exactly this value, so the two cannot drift apart.
+pub(super) const UNKNOWN_ROLE: &str = "unknown";
+
+/// Whether a single-application tree describes an application whose
+/// accessibility interface is not up, rather than an application with an empty
+/// tree. Returns the reason, or `None` when the tree is readable.
+///
+/// # Why a successful-looking tree has to be rejected here
+///
+/// A process appears in `list_running_apps` as soon as it is launched, but its
+/// `AXUIElement` answers nothing until the application has built its UI. In
+/// that window `build_node` reads no `AXRole`, falls back to [`UNKNOWN_ROLE`],
+/// finds no children, and [`desktop_tree`] used to return that as a **success**:
+///
+/// ```json
+/// {"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
+///  "actions":[],"children":[]}
+/// ```
+///
+/// Measured on a freshly booted managed guest: for the first ~3 seconds after
+/// `open -a 'VoiceOver Utility'` every read returns exactly that 120-byte
+/// document with exit status 0, and from ~5 seconds on the same read returns
+/// the real 177 KB tree. A caller therefore could not tell "the application is
+/// still launching" from "the application has nothing in it" — it received
+/// well-formed JSON describing nothing and failed later, at whichever lookup
+/// happened to come first, with no indication of why.
+///
+/// The desktop-wide branch of [`desktop_tree`] has always applied this test
+/// (it skips presence-less processes rather than emitting empty nodes). This
+/// makes the single-application branch apply the same one, and report it
+/// instead of swallowing it, so a caller can retry a launch race and still see
+/// a genuine "this application is not reachable".
+pub(super) fn application_tree_is_unreadable(node: &AccessibilityNode) -> Option<&'static str> {
+    if node.role == UNKNOWN_ROLE && node.children.is_empty() {
+        return Some(
+            "it answers no AXRole and vends no children, which is what a process that has been \
+             launched but has not yet built its accessibility interface looks like",
+        );
+    }
+    None
+}
+
 /// Build the desktop-wide tree, or the tree for one application.
 pub fn desktop_tree(app: Option<&str>, max_depth: u32) -> Result<AccessibilityNode> {
     ensure_trusted()?;
 
     if let Some(app_name) = app {
-        let element = application_element(app_name)?;
-        return build_node(
+        let resolved = resolve_running_app(app_name)?;
+        let element = AxElement::application(resolved.pid);
+        let node = build_node(
             &element,
             format!("/{}", app_name.replace(' ', "_")),
             max_depth,
-        );
+        )?;
+        if let Some(reason) = application_tree_is_unreadable(&node) {
+            bail!(
+                "running application `{}` (pid {}) has no readable accessibility tree: {reason}. \
+                 If it was just launched, it is probably still starting up.",
+                resolved.name,
+                resolved.pid,
+            );
+        }
+        return Ok(node);
     }
 
     // No single AX root spans applications, so synthesize one whose children
@@ -1170,7 +1228,7 @@ fn virtual_keycode(key: &str) -> Option<u16> {
 /// Parse a combination such as `ctrl+s`, `cmd+shift+p`, or `Return`.
 ///
 /// Returns the modifier mask and the base keycode.
-fn parse_key_combination(combo: &str) -> Result<(u64, u16)> {
+pub(super) fn parse_key_combination(combo: &str) -> Result<(u64, u16)> {
     let mut flags = 0u64;
     let mut base = None;
 
@@ -1451,6 +1509,65 @@ mod tests {
         assert_eq!(up.set_flags, down.set_flags);
 
         assert!(key_event_plan("ctrl+notakey").is_err());
+    }
+
+    /// A single-application read must not report "the application is still
+    /// launching" as a successful, empty tree.
+    ///
+    /// `desktop_tree` posts no events but does talk to the accessibility
+    /// server, so it cannot run under `cargo test`; the decision it makes is
+    /// therefore `application_tree_is_unreadable`, exactly as `press_key`'s
+    /// decision is `key_event_plan`. The first case below is the *verbatim*
+    /// document measured on a freshly booted guest during the ~3 seconds after
+    /// `open -a 'VoiceOver Utility'`, deserialized rather than hand-built so
+    /// the test is pinned to the real wire shape.
+    ///
+    /// Verified non-vacuous by restoring the predicate to `None` (i.e. removing
+    /// the check): the first assertion fails with
+    /// `the launching-application tree must be rejected`. Loosening it to test
+    /// only `children.is_empty()` instead fails the third case, and loosening
+    /// it to only `role == UNKNOWN_ROLE` fails the fourth.
+    #[test]
+    fn a_launching_application_is_not_a_readable_tree() {
+        let launching: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
+                "actions":[],"children":[]}"#,
+        )
+        .expect("the measured document deserializes");
+        assert!(
+            application_tree_is_unreadable(&launching).is_some(),
+            "the launching-application tree must be rejected"
+        );
+
+        // The same application three seconds later: a real role, real children.
+        let settled: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/VoiceOver_Utility","role":"application","name":"VoiceOver Utility",
+                "states":[],"actions":[],"children":[
+                  {"path":"/VoiceOver_Utility/window[0]","role":"window","name":"VoiceOver Utility",
+                   "states":[],"actions":[],"children":[]}]}"#,
+        )
+        .expect("the settled document deserializes");
+        assert!(application_tree_is_unreadable(&settled).is_none());
+
+        // An application that answers a real role but has no windows open yet
+        // is readable — rejecting it would break every `--app` read of an
+        // agent or a menu-bar-only application.
+        let roled_but_childless: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/Dock","role":"application","name":"Dock","states":[],
+                "actions":[],"children":[]}"#,
+        )
+        .expect("deserializes");
+        assert!(application_tree_is_unreadable(&roled_but_childless).is_none());
+
+        // And an element that answers no role but *does* vend children has an
+        // accessibility presence, whatever its role reads as.
+        let childful_unknown: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/X","role":"unknown","name":"","states":[],"actions":[],
+                "children":[{"path":"/X/group[0]","role":"group","name":"","states":[],
+                             "actions":[],"children":[]}]}"#,
+        )
+        .expect("deserializes");
+        assert!(application_tree_is_unreadable(&childful_unknown).is_none());
     }
 
     /// One uncooperative element must not cost the caller the whole tree.

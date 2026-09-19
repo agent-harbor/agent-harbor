@@ -6910,6 +6910,22 @@ computer-use-macos-speech-provider:
 computer-use-macos-notification-fallback:
     tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh
 
+# E2E (M3.b3): the macOS desktop_sr_* verbs and the unified speech-event
+# schema. The source half runs everywhere, including Linux CI: it extracts the
+# emitted field set from all four places that define it — the Linux
+# speech-dispatcher module, the macOS provider, the macOS notification path and
+# the shared Rust SpeechEvent — and requires them to agree, with a mutated copy
+# of one tap as the comparator's own control. The live half drives a real
+# VoiceOver on a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>): it starts
+# sr-assert-speech against an *empty* capture, confirms it is still blocked,
+# and only then submits the AppKit fixture form through the desktop automation
+# API — so the assertion can only pass on speech that arrived while it was
+# already waiting. It installs an app bundle into the guest's /Applications and
+# turns VoiceOver on inside it, so point it only at a disposable image — never
+# at a workstation.
+computer-use-macos-sr-tools:
+    tests/computer-use/e2e_macos_voiceover_alert_assertion_after_submit.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
