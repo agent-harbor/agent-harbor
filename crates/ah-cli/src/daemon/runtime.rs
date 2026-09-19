@@ -1807,6 +1807,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         _ => None,
     };
 
+    // Fleet Connect M4: the login registration is self-healing on daemon start
+    // as well as on `ah daemon autostart enable` (Auto-Daemonization.md
+    // §_Resident modes_). The case this covers is an upgrade or a new Nix
+    // generation: the daemon that is running now was started by a registration
+    // naming a path that no longer exists, and nothing would fix it before the
+    // next login — at which point the machine would silently stop starting at
+    // startup.
+    match crate::config::load_config(None, None, None)
+        .context("load configuration for the autostart self-heal")
+    {
+        Ok(cfg) => heal_stale_autostart_registration(&cfg),
+        Err(err) => warn!(
+            error = %format!("{err:#}"),
+            "could not load configuration; skipping the autostart self-heal"
+        ),
+    }
+
     let fleet_context = match crate::config::load_config(None, None, None)
         .context("load configuration for fleet reconciliation")
         .and_then(|cfg| crate::fleet::FleetContext::for_host(&cfg))
@@ -1865,9 +1882,29 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         fleet_context.clone().map(|ctx| {
             let pool = fleet_pool.clone();
             let reconciler: ah_daemon::rpc::server::FleetReconciler = Arc::new(move || {
-                let ctx = ctx.clone();
+                let mut ctx = ctx.clone();
                 let pool = pool.clone();
                 Box::pin(async move {
+                    // Fleet Connect M4: re-read `daemon.accept-remote-tasks`
+                    // on every pass. `ah daemon remote-tasks disable` writes
+                    // the key and *then* pokes this RPC, so a context frozen
+                    // at daemon start would reconcile against the value the
+                    // user just changed and leave the machine contributing
+                    // capacity it was told to stop contributing. Only this one
+                    // field is refreshed: the state directory and the session
+                    // path are process-scoped and changing them under a live
+                    // connection pool would be a different daemon.
+                    match crate::config::load_config(None, None, None) {
+                        Ok(cfg) => {
+                            ctx.accept_remote_tasks =
+                                crate::fleet::accept_remote_tasks_from_config(&cfg);
+                        }
+                        Err(err) => warn!(
+                            error = %format!("{err:#}"),
+                            "could not re-read daemon.accept-remote-tasks; reconciling with \
+                             the value this daemon started with"
+                        ),
+                    }
                     // The RPC reports what happened, including per-row
                     // failures, but a per-row failure is not an RPC failure:
                     // §2.4.2 keeps it off the user's command.
@@ -2414,6 +2451,101 @@ fn resolve_operations_worker_orchestrators_blocking()
     orchestrators
 }
 
+/// Rewrite a stale login registration in place, once, at daemon start.
+///
+/// Only when the user actually asked for autostart (`daemon.autostart`) **and**
+/// a registration already exists and is stale. Three deliberate non-actions:
+///
+/// * It never *creates* a registration. `daemon.autostart = true` with no
+///   registration means the user's intent was recorded and the activation
+///   failed, or was removed on purpose; writing a login item on the strength of
+///   a config key alone would be the product deciding for the user.
+/// * It never removes one.
+/// * It never fails the daemon. A daemon that refused to serve local work
+///   because it could not touch a login item would be trading the floor for a
+///   convenience.
+fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
+    if !autostart_self_heal_intended(&config.resolved_json) {
+        return;
+    }
+
+    let spec = match crate::daemon::modes::daemon_autostart_spec() {
+        Ok(spec) => spec,
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "could not resolve the daemon's login registration; skipping the autostart self-heal"
+            );
+            return;
+        }
+    };
+    let engine = match ah_core::resident::AutostartEngine::for_current_host(
+        ah_core::resident::DAEMON_APP,
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "could not resolve the login-registration paths; skipping the autostart self-heal"
+            );
+            return;
+        }
+    };
+
+    let status = engine.status(&spec);
+    if !autostart_self_heal_applies(&status) {
+        return;
+    }
+    match engine.enable(&spec) {
+        Ok(outcome) => info!(
+            action = outcome.action.as_str(),
+            registration = ?outcome.status.registration,
+            "rewrote a stale login registration so this machine keeps starting at startup"
+        ),
+        Err(err) => warn!(
+            error = %format!("{err}"),
+            "could not rewrite the stale login registration; \
+             `ah daemon autostart enable` will"
+        ),
+    }
+}
+
+/// Whether the user asked for the daemon to start at startup.
+///
+/// Default **false**: a machine that never ran onboarding has not asked for
+/// this (Configuration.md §`daemon.autostart`), and a self-heal that ran on an
+/// absent key would be acting on an intent nobody expressed. A non-boolean
+/// value is a configuration mistake, and the safe reading of a mistake here is
+/// "not asked for".
+///
+/// Split out from [`heal_stale_autostart_registration`] so the gate is testable
+/// without a daemon: the function it guards resolves the *real* user's login
+/// items, which no test may touch.
+fn autostart_self_heal_intended(resolved_json: &serde_json::Value) -> bool {
+    const AUTOSTART_POINTER: &str = "/daemon/autostart";
+    resolved_json
+        .pointer(AUTOSTART_POINTER)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether the observed registration is one the daemon-start self-heal may
+/// rewrite.
+///
+/// This is where two of the three deliberate non-actions live, and it is
+/// separated from the I/O for exactly that reason — they are rules, and a rule
+/// that is only expressed inline in a function no test can call is a rule
+/// nothing holds you to.
+///
+/// * **Never creates.** `registration: None` means there is no login item. A
+///   config key alone is not consent to write one.
+/// * **Never rewrites a healthy one.** `stale: false` is the idempotent case.
+/// * (The third — never fails the daemon — is structural: the caller logs and
+///   returns on every error path.)
+fn autostart_self_heal_applies(status: &ah_core::resident::AutostartStatus) -> bool {
+    status.registration.is_some() && status.stale
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2431,6 +2563,84 @@ mod tests {
         std::fs::write(&path, format!("test={test_name}\n"))
             .expect("write daemon runtime test log");
         path
+    }
+
+    /// The daemon-start self-heal acts on exactly one situation, and its three
+    /// deliberate non-actions are rules rather than accidents.
+    ///
+    /// Auto-Daemonization.md §_Resident modes_ puts the self-healing rewrite on
+    /// "the next `enable` **or daemon start**", which is why the daemon has this
+    /// path at all. The gate is what keeps it from becoming something else: a
+    /// daemon that wrote a login item because a config key said so would be
+    /// activating a resident mode on the user's behalf, which is precisely what
+    /// Packaging.md §_Installed Services vs. Activated Modes_ forbids of an
+    /// installer and what the onboarding checkbox exists to obtain.
+    #[test]
+    fn autostart_self_heal_acts_only_on_an_existing_stale_registration() {
+        let log =
+            create_test_log("autostart_self_heal_acts_only_on_an_existing_stale_registration");
+        let hint = format!("log={}", log.display());
+
+        // ---- The intent gate -------------------------------------------
+        for (document, expected, why) in [
+            (serde_json::json!({}), false, "an absent key is not consent"),
+            (
+                serde_json::json!({ "daemon": {} }),
+                false,
+                "a daemon table without the key is not consent",
+            ),
+            (
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                false,
+                "off means off",
+            ),
+            (
+                serde_json::json!({ "daemon": { "autostart": "true" } }),
+                false,
+                "a stringly-typed value is a configuration mistake, not a yes",
+            ),
+            (
+                serde_json::json!({ "daemon": { "autostart": true } }),
+                true,
+                "the recorded intent is what turns the self-heal on",
+            ),
+        ] {
+            assert_eq!(
+                autostart_self_heal_intended(&document),
+                expected,
+                "{why}; document={document}; {hint}"
+            );
+        }
+
+        // ---- The registration gate -------------------------------------
+        let status = |registration: Option<&str>, stale: bool| ah_core::resident::AutostartStatus {
+            platform: ah_core::resident::AutostartPlatform::Linux,
+            state: ah_core::resident::AutostartState::Enabled,
+            registration: registration.map(str::to_owned),
+            program: Some(PathBuf::from("/opt/agent-harbor/bin/ah")),
+            stale,
+            start_scope: None,
+            linger: None,
+            notes: Vec::new(),
+            reason: None,
+        };
+        assert!(
+            !autostart_self_heal_applies(&status(None, false)),
+            "never creates: no registration and nothing stale; {hint}"
+        );
+        assert!(
+            !autostart_self_heal_applies(&status(None, true)),
+            "never creates: a config key alone is not consent to write a login item, \
+             even when the daemon would otherwise consider itself stale; {hint}"
+        );
+        assert!(
+            !autostart_self_heal_applies(&status(Some("/x/agent-harbor-daemon.service"), false)),
+            "never rewrites a healthy registration: enabling twice is a no-op; {hint}"
+        );
+        assert!(
+            autostart_self_heal_applies(&status(Some("/x/agent-harbor-daemon.service"), true)),
+            "the one case it does act on: an existing registration that went stale; {hint}"
+        );
     }
 
     #[test]

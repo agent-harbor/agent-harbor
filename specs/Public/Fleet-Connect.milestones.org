@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0-M3 are landed and the residuals M1 and M3 disclosed are closed. Owner scoping is no longer a matcher capability nothing called: `create_sub_session` derives the requesting principal from the task's owner, so a self-enrolled laptop is placeable by its owner and by nobody else. A paused enrollment no longer answers the pause by re-minting sooner; a mint the tenant's policy withholds fails closed naming the policy instead of retrying at the 60 s cap forever; and `ah enroll status` reports re-mint activity rather than holding two counters nothing read. Underneath them, a refused identity is a contract rather than a guess — `HELLO_ACK_SVID_NOT_ACTIVE` with one classifier both sides go through — revocation is enforced on every database backend rather than only on hosted PostgreSQL, and the per-user daemon recovers from it by re-running the §2.4.2 mint under a rate limit, scoped to the affected connection loop so the process and every sibling enrollment survive. Next is M4 — the two resident modes (`ah daemon autostart`, `ah daemon remote-tasks`) and the per-user login registration behind the first checkbox.
-  :last_updated: 2026-09-18
-  :current_milestone: M4
+  :next_steps: M0-M4 are landed. The two resident modes are real switches over software the installer already put on the machine: `ah daemon autostart` writes a per-user login registration through one generalized backend — one renderer, one parser and one status probe per platform, keyed by app identity, so the Tier-1 launcher and the daemon share a template rather than a copy — and `ah daemon remote-tasks` writes `daemon.accept-remote-tasks` and pokes the daemon, which now re-reads that key on every pass instead of the value it started with. Status reports what the supervisor says rather than what AH last wrote, `enable` rewrites a stale program path in place, Linux lingering is explained and never applied, and no command in either direction on any platform can escalate: `elevation_reason` is a guard every external call goes through, not a convention. Packaging installs software and activates nothing, and uninstall now removes the login registration it never created. Next is M5 — the shared onboarding backend and the TUI sign-in and run-modes steps, which consume the `ResidentModes` surface this milestone landed.
+  :last_updated: 2026-09-19
+  :current_milestone: M5
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
   :END:
 
@@ -1311,7 +1311,7 @@
 
 ** M4: Resident modes — start at startup and accept remote tasks
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :requires: os.linux os.macos os.windows
@@ -1334,68 +1334,335 @@
     new installer, a new unit format, or a privileged path.
 
 *** Deliverables
-    - [ ] A single `ResidentMode` surface in `ah-core` covering `Autostart`,
+    - [X] A single `ResidentMode` surface in `ah-core` covering `Autostart`,
       `AcceptRemoteTasks`, `QuickLaunchShortcuts`, and `AlwaysOnVoice`, with a
       `ModeStatus { enabled, unavailable_reason, registration }` per mode
-    - [ ] `ah daemon autostart enable|disable|status [--json]` activating the
+    - [X] `ah daemon autostart enable|disable|status [--json]` activating the
       per-user login registration, generalizing `ah-tier1::autostart` rather
       than growing a fourth backend
-    - [ ] `ah daemon remote-tasks enable|disable|status [--json]` setting
+    - [X] `ah daemon remote-tasks enable|disable|status [--json]` setting
       `daemon.accept-remote-tasks` and poking the daemon to reconcile now
-    - [ ] Linux lingering is detected and *explained* (login-scoped vs
+    - [X] Linux lingering is detected and *explained* (login-scoped vs
       boot-scoped start, with the `loginctl enable-linger` command printed),
       never applied
-    - [ ] `enable` is idempotent and self-healing: a registration whose program
+    - [X] `enable` is idempotent and self-healing: a registration whose program
       path went stale after an upgrade or a new Nix generation is rewritten in
       place on the next `enable` or daemon start
-    - [ ] `status` reports the platform supervisor's and the daemon's actual
+    - [X] `status` reports the platform supervisor's and the daemon's actual
       state — `disabled` for a registration removed behind AH's back,
       `unmanaged` where the build ships no resident unit, `unsupported` where
       no non-elevating mechanism exists
-    - [ ] Packaging audit + guard: no postinstall enables a per-user resident
+    - [X] Packaging audit + guard: no postinstall enables a per-user resident
       unit, registers a login item, or enrolls the machine; uninstall removes
       the uninstalling user's login registration
 
 *** Verification
     - test_name: e2e_autostart_registers_and_starts_on_login
       description: On each supported platform, enable writes the per-user registration at the documented path and a daemon started by that registration (not by a CLI spawn) answers /api/health and accepts a control-socket RPC
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
 
     - test_name: test_resident_mode_toggles_never_elevate
       description: Neither autostart nor remote-tasks, in either direction, invokes sudo, osascript-with-administrator-privileges, or an elevated SCM call on any platform
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4.rs
 
     - test_name: test_autostart_status_reflects_external_removal
       description: Removing the registration outside AH makes status report disabled rather than echoing AH's own last-written intent; a build with no resident unit reports unmanaged
-      status: pending
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
 
     - test_name: test_autostart_enable_rewrites_stale_program_path
       description: A registration pointing at a moved binary is rewritten in place on the next enable and remains a single registration rather than a duplicate
-      status: pending
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
 
     - test_name: test_autostart_reports_unsupported_without_failing_open
       description: On a platform with no non-elevating mechanism, status reports unsupported and enable returns a naming error instead of falling back to an elevated path
-      status: pending
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
 
     - test_name: test_linux_autostart_explains_linger_without_applying_it
       description: With lingering disabled, enable succeeds, reports login-scoped start, prints the loginctl command, and does not invoke it
-      status: pending
+      status: passing
+      file: crates/ah-core/tests/resident_autostart.rs
 
     - test_name: e2e_remote_tasks_disable_keeps_fleet_access
       description: Disabling remote-tasks drops the automatic enrollment while the platform session, credential sync, the fleet view, and attaching to a session on another machine all keep working
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
 
     - test_name: test_remote_tasks_does_not_touch_operator_rows
       description: Toggling remote-tasks off and on leaves an `ah enroll install` row on the same host connected and unmodified throughout
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
 
     - test_name: e2e_both_modes_off_preserves_every_local_feature
       description: With both modes off, a real agent session runs to completion through on-demand spawn and no surface reports an error or degraded state
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
 
     - test_name: test_package_postinstall_activates_no_resident_mode
       description: Installing every package format leaves no per-user login registration, no login item, and no enrollment row; uninstall removes the uninstalling user's registration
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/fleet_connect_m4.rs
+
+*** Out of scope
+    - The onboarding presentation of the two checkboxes: the TUI step (M5) and
+      the Electron step (M6)
+    - The tray's fleet-scoped numbers (M7, M8)
+    - Cross-machine terminal attach (M9 through M12); this milestone asserts the
+      fleet reachability attach is built on, not attach itself
+
+*** Implementation Details
+
+    **One template per platform, with the app as a parameter.** The three
+    backends the Tier-1 launcher already had were hardcoded to its identity —
+    `Description=Agent Harbor Tier-1 launcher`, the label `com.agent-harbor.tier1`,
+    a `SYSTEMD_UNIT_NAME` constant. M4 needs a *daemon* registration alongside
+    the launcher one, and a second copy-pasted set would have been a second place
+    for "no elevation, ever" to drift. The renderers, the installers, the status
+    probes and the guard now live in `ah-core::resident::autostart`, keyed by an
+    `AutostartApp` value (`TIER1_APP`, `DAEMON_APP`); `ah-tier1::autostart` is a
+    thin adapter that supplies the launcher's identity and re-exports the types
+    it used to own, so nothing outside it changed shape.
+
+    **Honest status is something built, not something called.** The module had
+    no status query at all. `AutostartEngine::status` asks the platform
+    supervisor and reports what it says: on Linux `systemctl --user is-enabled`,
+    falling back to the `default.target.wants` symlink (which is exactly what
+    `systemctl --user enable` creates and what systemd itself reads at login) when
+    no user bus answers; on macOS the LaunchAgent's presence plus its own
+    `RunAtLoad` key plus `launchctl print-disabled gui/<uid>`, which is how a
+    label disabled behind our back becomes visible; on Windows
+    `reg query HKCU\…\Run`, whose non-zero exit for a missing value *is* the
+    registry saying there is no registration. Nothing consults what Agent Harbor
+    last wrote, which is why a file removed with `rm` reads `disabled`.
+
+    **`unmanaged` is a property of the build, not of the user's choices.** The
+    status path resolves the program the registration *would* name and reports
+    `unmanaged` when it is not on disk — a CLI-only install with no Tier-1
+    binary, for instance. Reporting `disabled` there would invite the user to
+    enable something that does not exist, and reporting `enabled` would be a lie
+    about a unit nothing ships.
+
+    **Self-healing is a rewrite in place, and the action says which.**
+    `AutostartAction` distinguishes `installed`, `unchanged` and `rewritten`,
+    which is what lets a test tell "the registration now points at the new
+    binary" from "a second registration also points at the new binary". The
+    staleness comparison covers the argv **and** the environment, because a
+    registration that named the right binary with the wrong `AH_HOME` would start
+    a daemon nothing else can reach.
+
+    **The registration carries the daemon's identity environment, by
+    allowlist.** A login supervisor does not read the user's shell, so a
+    registration that carried no environment would start a daemon against
+    whatever the defaults resolve to rather than against the profile every `ah`
+    command uses. `DAEMON_IDENTITY_ENV` is the documented allowlist — `HOME`,
+    `AH_HOME`, the XDG roots, `AH_BIN` and the daemon's own endpoint overrides —
+    captured in declaration order so a re-`enable` writes byte-identical bytes.
+    It is deliberately an allowlist and not "every `AH_*` variable in scope": a
+    Nix dev shell exports session-scoped `AH_*` variables (installed agent
+    versions, sandbox staging roots) that would make the registration large,
+    stale the moment the shell moved on, and — since a changed environment is
+    what staleness means — permanently in need of rewriting.
+    `AUTOSTART_ENV_DENYLIST` excludes the three per-invocation variables that
+    must never be frozen: the payload version, the one-shot readiness token, and
+    the test-home hook.
+
+    **The argv is the production spawn recipe, not a second one.**
+    `daemon_autostart_spec` takes its program and arguments from
+    `rest_cli::strict_local_daemon_ensure_options`, the same builder
+    `ensure_daemon_running` uses. A daemon started at login is therefore
+    byte-identical to one any `ah` command spawns on demand; a second recipe
+    would be a second daemon identity, and the two would churn each other on
+    every alternation.
+
+    **No privilege escalation is a guard, not a convention.**
+    `elevation_reason` classifies a command as elevating — the unix wrappers,
+    AppleScript's `with administrator privileges`, the Windows SCM and `runas`,
+    `launchctl`'s system domain, `systemctl` without `--user`, and the `HKLM`
+    hive — and every external command the engine issues goes through it before it
+    runs. A future backend that reached for `sudo` fails inside Agent Harbor
+    instead of prompting the user. The same function is what the verification
+    test classifies the recorded command list with, and the test also pins the
+    classifier in both directions so a version that answered `None` to everything
+    could not make the other assertions vacuous.
+
+    **Lingering is detected and explained, and the explanation is not the
+    policy.** `loginctl show-user <uid> --property=Linger` decides whether the
+    reported start scope is `login` or `boot`; with lingering off the outcome
+    carries the exact `loginctl enable-linger <uid>` command as a note. The test
+    asserts the negative over the *recorded command list* rather than over the
+    message, because "we printed the right words" and "we did not run it" are
+    independent claims and only the second one is the rule.
+
+    **`remote-tasks` needed the daemon to re-read the key it had just been told
+    about.** The daemon captured `accept_remote_tasks` into its `FleetContext` at
+    startup, and `ah daemon remote-tasks disable` writes the key and *then* pokes
+    the `ReconcileFleet` RPC — so the pass would have run against the value the
+    user had just changed and left the machine contributing capacity it was told
+    to stop contributing. The RPC now refreshes that one field from configuration
+    on every pass. Only that field: the state directory and the session path are
+    process-scoped, and changing them under a live connection pool would be a
+    different daemon.
+
+    **The config write had to be typed.** `ah config set` writes every value as a
+    TOML string, and `accept_remote_tasks_from_resolved` only accepts a boolean —
+    so `daemon.accept-remote-tasks = "false"` would have logged "not a boolean"
+    and silently kept the default. `config_commands::write_config_key` takes a
+    `toml::Value`, and is also atomic (temp file plus rename), which the
+    string-only path it now backs was not.
+
+    **With no daemon running, the change is applied in place.** Disabling must
+    remove this machine's automatic rows even when nothing is up to be told about
+    it, so a `None` from the poke falls through to an in-process
+    `fleet::reconcile_once` against a context carrying the value this invocation
+    just decided. Enabling spawns the daemon (logging in and turning this on are
+    both moments the user asked to be reachable); disabling never does.
+
+    **The daemon heals a stale registration at start.** Auto-Daemonization's
+    self-healing rule says "on the next `enable` **or daemon start**".
+    `heal_stale_autostart_registration` runs during daemon startup, and does
+    three things deliberately not at all: it never creates a registration (a
+    config key alone is not consent to write a login item), it never removes one,
+    and it never fails the daemon — a daemon that refused to serve local work
+    because it could not touch a login item would be trading the floor for a
+    convenience.
+
+    **Uninstall now removes what activation wrote.** Nothing did, on any format.
+    `packaging/nfpm/scripts/preremove.sh` removes the uninstalling user's systemd
+    user units, their `default.target.wants` symlinks and their LaunchAgents on
+    final removal only — an upgrade must not silently stop a machine from
+    starting at startup — resolving the profile from `SUDO_USER`, falling back to
+    `$HOME` only when the script really is running as root so that a
+    maintainer-script test cannot delete a developer's own login items. The
+    Homebrew cask's `zap` gained the three LaunchAgent paths and a `launchctl`
+    bootout list.
+
+    **The packaging guard executes the scripts rather than grepping them.** The
+    real `postinstall.sh` runs against an isolated profile with `systemctl`,
+    `launchctl` and `reg` shimmed onto `PATH`, and the assertion is that the
+    profile is untouched and that no supervisor call names `--user`,
+    `bootstrap gui/`, the Run key or the enrollment daemon. The uninstall half
+    runs against a profile that really holds four registrations written by the
+    production engine, so a `preremove` that removed the wrong path fails. The
+    static half covers the formats that have no executable hook — the cask, the
+    formula, the four nfpm manifests, the NixOS module's conditional `wantedBy`,
+    and electron-builder's absence of an install hook.
+
+    **The end-to-end autostart test starts the daemon from the artifact.** It
+    reads the registration back off disk, extracts its argv and environment, and
+    executes exactly that with the process environment cleared first — so every
+    Agent Harbor variable has to come out of the registration or the daemon comes
+    up against a different profile and the PID-file wait fails. The daemon it
+    starts then has to answer health *and* serve a control-socket `ReconcileFleet`
+    RPC, because health alone would pass for a daemon that bound its listener and
+    failed to finish initializing.
+
+*** Deviations
+
+    **The health endpoint is `/api/v1/healthz`, not `/api/health`.** The
+    verification entry's description names `/api/health`, following
+    Auto-Daemonization.md §_Discovery sequence_ step 4 and
+    Agent-Harbor-GUI.md. No Rust surface serves that path: the daemon's REST
+    router registers `/healthz`, nested under `/api/v1`, and the only
+    `/api/health` in the tree is in `webui/mock-server`. The end-to-end test
+    therefore asserts `GET /api/v1/healthz` returns 200 and records what
+    `/api/health` answers (404) in its log rather than pretending the spelling
+    exists. Verification corrected the two specs rather than leaving them
+    pointing at a 404: Auto-Daemonization.md §_Discovery sequence_ step 4 and
+    Agent-Harbor-GUI.md §_Startup Coordination_ now name `/api/v1/healthz` and
+    say why. The one remaining `/api/health` in the specs is
+    Agent-Harbor-GUI.md's *mock server* requirement, which is accurate —
+    `webui/mock-server` really does serve that path — and is itself a
+    divergence from the real contract that belongs to whoever owns the mock.
+
+    **The supervisors themselves are not run, and the gap is named.** A
+    `cargo nextest` process has no login session to `launchctl bootstrap` into,
+    and on a developer's machine it would be bootstrapping into theirs. The e2e
+    test therefore executes the registration's own argv and environment rather
+    than asking launchd or `systemd --user` to do it. What that leaves unproven
+    is whether the supervisor would accept the artifact as well-formed;
+    everything it would then do — resolve the program, apply the environment, and
+    have the result be a usable daemon — is asserted.
+
+    **Re-enabling remote tasks restores the row, not necessarily the connection,
+    within the test's window.** Turning the mode off removes this machine's auto
+    row *and wipes its identity material*, which is M2's landed teardown
+    behaviour and the same thing `ah logout` does. The server still holds the
+    previous enrollment inside its reattach window, so the immediate re-mint is
+    answered `409 enrollment_already_active` and retried under the pool's backoff
+    until the old identity is reaped. That is Executor-Enrollment §2.4's
+    transient-refusal path behaving as specified, and
+    `e2e_remote_tasks_disable_keeps_fleet_access` asserts the row returns and the
+    mode reports enabled rather than asserting a reconnection timing the server
+    owns. Making an off/on round trip reconnect promptly would mean having the
+    teardown release the enrollment server-side, which changes M2's contract and
+    belongs in its own change.
+
+    **The packaging guard covers distributable packages, not VM images, and one
+    image does enable the enrollment daemon.**
+    `packaging/sc27-base-images/ubuntu/Dockerfile` runs
+    `systemctl enable ah-server-enrollment-agent.service`. That is deliberate
+    and in-spec — Packaging.md's table puts VM-image units in their own row
+    ("Image-only; see Cloud-VM-Base-Images.md"), and an SC27 executor image
+    whose whole purpose is to come up enrolled is not a package deciding a mode
+    for a human who ran `apt install`. Stating it here because the unit is
+    reached under the alias `ah-server-enrollment-agent.service`, which a naive
+    grep for `ah-enrollment-daemon` misses: the guard's `INSTALL_TIME_SCRIPTS`
+    list is the distributable formats, it does not include any Dockerfile, and
+    it asserts the *alias* is absent from the nfpm manifests and from what the
+    nfpm postinstall runs.
+
+    **The daemon-start half of the self-heal has no test.**
+    `heal_stale_autostart_registration` runs only when `daemon.autostart` is
+    true, and no test sets that key — deleting the function's whole body leaves
+    every M4 test green (verified by mutation). Its *decision* is now pinned by
+    `autostart_self_heal_acts_only_on_an_existing_stale_registration`, which
+    covers the intent gate and two of the three non-actions; what remains
+    unproven is the I/O: that a daemon starting from a stale registration
+    actually rewrites it. Closing that needs a daemon-start e2e with
+    `daemon.autostart = true`, and it cannot be written safely until the heal
+    stops resolving the *real* user's login items from a process whose
+    `AH_HOME` may be test- or sandbox-scoped (see below).
+
+    **The self-heal can rewrite the real user's login item from an
+    `AH_HOME`-scoped daemon.** `heal_stale_autostart_registration` compares the
+    registration against `daemon_autostart_spec()`, which captures *this
+    process's* identity environment, while `AutostartPaths::from_env` resolves
+    the *real* user home by design. A daemon running under an AH-managed
+    `AH_HOME` (Auto-Daemonization.md §_Sockets and ports_ anticipates these)
+    would therefore see the real registration as stale and rewrite it to point
+    at the scoped profile. It is unreachable today because nothing writes
+    `daemon.autostart`; M5's onboarding step is what makes it reachable, and
+    M5 must gate the heal on the daemon being the registered one before it
+    writes the key.
+
+    **`daemon.autostart` is read but never written by this milestone.** The key
+    records the user's intent and is what the daemon-start self-heal consults;
+    the surface that writes it is the onboarding step in M5. `ah daemon autostart`
+    itself writes the registration, because for this mode the supervisor's own
+    registration is the source of truth and a config key that disagreed with it
+    would be a second answer.
+
+*** Key Source Files
+    - crates/ah-core/src/resident/mod.rs - The ResidentMode surface: ResidentMode, ResidentModes, ModeStatus and ModeUnavailable in the shapes User-Onboarding.md specifies, plus the one conversion from an autostart status into a mode status.
+    - crates/ah-core/src/resident/autostart.rs - The generalized login-registration engine: one renderer and one parser per platform keyed by AutostartApp, the supervisor-backed status probe, the idempotent self-healing enable, linger detection, and elevation_reason with the guard every command goes through.
+    - crates/ah-tier1/src/autostart.rs - Reduced to the Tier-1 launcher's identity applied to that engine, re-exporting the types it used to own.
+    - crates/ah-tier1/src/lib.rs - Re-exports follow the generalized types; install and uninstall report the action alongside the status.
+    - crates/ah-cli/src/daemon/modes.rs - ah daemon autostart and ah daemon remote-tasks: the verbs, the JSON and text reports, daemon_autostart_spec built from the production daemon spawn recipe, and the remote-tasks state machine including not-signed-in and policy-denied.
+    - crates/ah-cli/src/daemon/mod.rs - The two new subcommands, and the config threading they need.
+    - crates/ah-cli/src/main.rs - ah daemon receives the merged configuration, as ah login and ah logout already did.
+    - crates/ah-cli/src/daemon/runtime.rs - heal_stale_autostart_registration at daemon start, and the ReconcileFleet RPC re-reading daemon.accept-remote-tasks on every pass instead of using the value the daemon started with.
+    - crates/ah-cli/src/config_commands.rs - write_config_key, a typed and atomic single-key writer that the string-only ah config set path now delegates to.
+    - crates/ah-cli/src/server/enrollment_pool.rs - POLICY_DENIED_MARKER, so the writer of a policy-denied diagnostic and the reader of it cannot drift into two sentences.
+    - packaging/nfpm/scripts/preremove.sh - Final removal deletes the uninstalling user's systemd user units, their enable symlinks and their LaunchAgents; an upgrade leaves them alone.
+    - packaging/homebrew/agent-harbor.rb.cask - zap removes the three LaunchAgents Agent Harbor can write and boots out their labels.
+    - crates/ah-core/tests/resident_autostart.rs - The four lowest-layer verification tests, plus the renderer/parser round trip and the environment-capture rule.
+    - crates/ah-cli/tests/fleet_connect_m4.rs - test_resident_mode_toggles_never_elevate across all three backends and the real binary, and the executed packaging guard.
+    - crates/ah-cli/tests/fleet_connect_m4_e2e.rs - The three end-to-end entries plus the operator-row guard, on M2's shared fleet harness.
+    - crates/ah-tier1/tests/m12g_autostart_tray.rs - Rewired onto the generalized API; its Tier-1 entries are unchanged.
 
 ** M5: Onboarding backend and TUI sign-in / run-modes steps
    :PROPERTIES:

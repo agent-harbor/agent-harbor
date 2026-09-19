@@ -116,10 +116,17 @@ The GUI waits for `ah webui` to be ready before loading the BrowserWindow:
 2. **HTTP Health Check** (validation): After PID file appears, verify server responds:
 
    ```
-   GET http://127.0.0.1:<port>/api/health
+   GET http://127.0.0.1:<port>/api/v1/healthz
    ```
 
    - Expected response: HTTP 200
+
+   The route is `/api/v1/healthz`, not `/api/health`: the REST router
+   registers `/healthz` and nests it under `/api/v1`
+   ([`crates/ah-rest-server/src/server.rs`](../../crates/ah-rest-server/src/server.rs)),
+   and it is exempt from tenant resolution and rate limiting so the probe is
+   never bounced. `/api/health` is served only by `webui/mock-server` and 404s
+   against a real daemon.
 
 3. **Startup Sequence** (new process):
 
@@ -135,7 +142,7 @@ The GUI waits for `ah webui` to be ready before loading the BrowserWindow:
         |--poll for PID file---------------->|
         |<--PID file exists-------------------|
         |                                    |
-        |--GET /api/health------------------>|
+        |--GET /api/v1/healthz-------------->|
         |<--200 OK---------------------------|
         |                                    |
         |--BrowserWindow.loadURL()---------->|
@@ -151,7 +158,7 @@ The GUI waits for `ah webui` to be ready before loading the BrowserWindow:
         |--check process 123 alive---------->|
         |<--yes------------------------------|
         |                                    |
-        |--GET /api/health------------------>|
+        |--GET /api/v1/healthz-------------->|
         |<--200 OK---------------------------|
         |                                    |
         |--BrowserWindow.loadURL()---------->|

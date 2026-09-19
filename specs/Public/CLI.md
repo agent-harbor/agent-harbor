@@ -4551,6 +4551,12 @@ ah daemon remote-tasks
   `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
   live enrollment state when there is one.
 
+OPTIONS
+  --json                     Emit the mode report as JSON instead of text. The
+                             report carries the resolved state of the mode, not
+                             an echo of the request, so a change that could not
+                             be applied is visible rather than assumed.
+
 SHARED NOTES
   - No privilege escalation, ever. A platform with no non-elevating per-user
     mechanism reports `unsupported` for `autostart`; `enable` then fails with

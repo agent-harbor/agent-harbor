@@ -269,8 +269,10 @@ Atomic write, stale-detection, and cleanup-on-shutdown follow
    file/socket, then spawn → retry. A live process with an unreachable
    advertised control socket is not manageable by clients and must not
    be left accumulating alongside the replacement daemon.
-4. (Optional) GET /api/health on rest.{host,port} for paranoid clients
-   such as the Electron GUI.
+4. (Optional) GET /api/v1/healthz on rest.{host,port} for paranoid
+   clients such as the Electron GUI. That is the spelling the REST router
+   actually serves — `/healthz` nested under `/api/v1`; there is no
+   `/api/health` outside `webui/mock-server`.
 ```
 
 This is the same probe→spawn→retry pattern implemented by

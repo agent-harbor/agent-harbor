@@ -36,6 +36,7 @@ pub use ah_daemon::pidfile::{
 
 pub mod activate;
 pub mod footprint;
+pub mod modes;
 pub mod runtime;
 pub mod serve;
 pub mod status;
@@ -161,6 +162,16 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DaemonSubcommands {
+    /// "Start Agent Harbor automatically when this computer starts."
+    ///
+    /// Activates the per-user login registration. Writes into the user's own
+    /// login items, so it never prompts for a password.
+    Autostart(modes::AutostartArgs),
+    /// "Let me start tasks on this computer from anywhere."
+    ///
+    /// Sets `daemon.accept-remote-tasks` and asks the running daemon to
+    /// reconcile now. A config key and a data row; no unit, no privilege.
+    RemoteTasks(modes::RemoteTasksArgs),
     /// Run the unified Agent Harbor daemon (M2 skeleton).
     Serve(Box<ServeArgs>),
     /// Print whether the daemon is running based on the PID file.
@@ -189,8 +200,10 @@ pub enum InstalledVersionStorageMode {
 }
 
 impl DaemonArgs {
-    pub async fn run(self, json: bool) -> Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
+            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,
             DaemonSubcommands::ActivateInstalledVersion(args) => args.run().await,

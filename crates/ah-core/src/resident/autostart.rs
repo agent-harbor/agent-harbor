@@ -1,0 +1,1891 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The per-user login registration that backs the "Start Agent Harbor
+//! automatically when this computer starts" mode.
+//!
+//! This is the generalization of the backend `crates/ah-tier1/src/autostart.rs`
+//! grew for the Tier-1 launcher. There is exactly **one** template per platform;
+//! the app that gets registered (Tier-1 launcher, per-user daemon, …) is a
+//! parameter — see [`AutostartApp`]. Fleet Connect M4 needs a *daemon*
+//! registration alongside the launcher one, and a second copy-pasted set of
+//! renderers would be a second place for the "no elevation, ever" rule to drift.
+//!
+//! Four properties are normative
+//! (`specs/Public/Auto-Daemonization.md` §_Resident modes_):
+//!
+//! * **No privilege escalation, ever.** Every mechanism below writes into the
+//!   user's own login items. A platform with no non-elevating mechanism reports
+//!   [`AutostartState::Unsupported`] and [`AutostartEngine::enable`] returns
+//!   [`AutostartError::UnsupportedPlatform`] — it never falls back to `sudo`,
+//!   `osascript … with administrator privileges`, or an SCM service.
+//! * **Idempotent and self-healing.** `enable` rewrites a registration whose
+//!   program path went stale (an upgrade, a new Nix generation) **in place**,
+//!   leaving one registration rather than two.
+//! * **Honest status.** [`AutostartEngine::status`] reports what the platform
+//!   supervisor holds, not what Agent Harbor last wrote. A registration removed
+//!   behind our back reads `disabled`; a build that ships no resident unit reads
+//!   `unmanaged`.
+//! * **Off is supported.** Nothing here treats "disabled" as an error.
+//!
+//! On Linux, user lingering is *detected and explained*, never applied:
+//! `loginctl enable-linger` is a system-level policy change and not this
+//! command's to make. See [`LingerState`] and [`AutostartStatus::start_scope`].
+//!
+//! References:
+//! * systemd.service(5) — <https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html>
+//! * systemd.unit(5) `[Install]`/`WantedBy` — <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html>
+//! * loginctl(1) `enable-linger` — <https://www.freedesktop.org/software/systemd/man/latest/loginctl.html>
+//! * launchd.plist(5) — <https://www.manpagez.com/man/5/launchd.plist/>
+//! * launchctl(1) `print-disabled` — <https://ss64.com/mac/launchctl.html>
+//! * Run and RunOnce registry keys — <https://learn.microsoft.com/windows/win32/setupapi/run-and-runonce-registry-keys>
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, anyhow};
+use serde::{Deserialize, Serialize};
+
+/// The `HKCU` Run key. Per-user by construction: writing here needs no
+/// elevation, unlike registering a Windows service with the SCM.
+pub const WINDOWS_RUN_KEY_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Identity of the program a login registration starts.
+///
+/// Everything that differs between the Tier-1 launcher's registration and the
+/// per-user daemon's registration lives here, so the renderers below stay
+/// single-copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutostartApp {
+    /// Reverse-DNS identifier. Doubles as the launchd `Label` and the plist
+    /// file stem.
+    pub app_id: &'static str,
+    /// Human-facing name. Doubles as the Windows Run **value name**, which is
+    /// what the user sees in Task Manager's Startup tab.
+    pub display_name: &'static str,
+    /// systemd `Description=`.
+    pub description: &'static str,
+    /// systemd user unit file name, including the `.service` suffix.
+    pub systemd_unit_name: &'static str,
+}
+
+/// The Tier-1 launcher's identity — the registration that already existed.
+pub const TIER1_APP: AutostartApp = AutostartApp {
+    app_id: "com.agent-harbor.tier1",
+    display_name: "Agent Harbor Tier1",
+    description: "Agent Harbor Tier-1 launcher",
+    systemd_unit_name: "agent-harbor-tier1.service",
+};
+
+/// The per-user daemon's identity — what `ah daemon autostart` registers.
+///
+/// Deliberately distinct from [`TIER1_APP`]: the two are independent
+/// registrations for two independent programs, and collapsing them onto one
+/// label would make disabling either one disable both.
+pub const DAEMON_APP: AutostartApp = AutostartApp {
+    app_id: "com.agent-harbor.daemon",
+    display_name: "Agent Harbor",
+    description: "Agent Harbor per-user daemon",
+    systemd_unit_name: "agent-harbor-daemon.service",
+};
+
+/// Platform-specific login autostart backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutostartPlatform {
+    Linux,
+    Macos,
+    Windows,
+    /// No non-elevating per-user mechanism exists here.
+    ///
+    /// This is a first-class value rather than an error so that `status` can
+    /// *report* `unsupported` instead of failing, which is what
+    /// Auto-Daemonization.md §_Resident modes_ requires: onboarding omits the
+    /// checkbox, and nothing degrades into a privilege prompt.
+    Unsupported,
+}
+
+impl AutostartPlatform {
+    /// The backend for the host this process is running on.
+    ///
+    /// Infallible on purpose. An unsupported OS is a *reportable state*, not an
+    /// error: the caller has to be able to render "not available on this
+    /// system" without a failure path that might tempt a fallback.
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::Unsupported
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux-systemd-user",
+            Self::Macos => "macos-launchd",
+            Self::Windows => "windows-run-key",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+/// What gets registered: the program, its argv, and the environment the
+/// supervisor must hand it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartSpec {
+    pub app: AutostartApp,
+    /// Absolute path to the program. Relative paths are rejected: a login
+    /// supervisor has no meaningful working directory.
+    pub program: PathBuf,
+    /// Arguments after the program, in order.
+    pub args: Vec<String>,
+    /// Environment the registration carries, in order.
+    ///
+    /// A login-started daemon must end up being *the same daemon* every `ah`
+    /// command talks to. The variables that decide that (`AH_HOME`, the socket
+    /// and PID-file overrides, the XDG roots) live in the user's shell, which a
+    /// login supervisor does not read — so the registration has to carry them.
+    /// [`daemon_identity_environment`] is the production capture rule.
+    pub environment: Vec<(String, String)>,
+}
+
+impl AutostartSpec {
+    pub fn new(app: AutostartApp, program: impl Into<PathBuf>) -> Self {
+        Self {
+            app,
+            program: program.into(),
+            args: Vec::new(),
+            environment: Vec::new(),
+        }
+    }
+
+    /// The running executable, registered under `app`.
+    pub fn current_exe(app: AutostartApp) -> anyhow::Result<Self> {
+        Ok(Self::new(
+            app,
+            env::current_exe().context("failed to resolve the current executable")?,
+        ))
+    }
+
+    #[must_use]
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_environment<I, K, V>(mut self, environment: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.environment = environment.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        self
+    }
+
+    fn program_utf8(&self) -> anyhow::Result<&str> {
+        self.program.to_str().ok_or_else(|| {
+            anyhow!(
+                "autostart program path is not valid UTF-8: {}",
+                self.program.display()
+            )
+        })
+    }
+
+    /// Program plus arguments, as the supervisor will execute them.
+    pub fn argv(&self) -> anyhow::Result<Vec<String>> {
+        let mut argv = Vec::with_capacity(self.args.len() + 1);
+        argv.push(self.program_utf8()?.to_owned());
+        argv.extend(self.args.iter().cloned());
+        Ok(argv)
+    }
+}
+
+/// Environment variables that decide **which** per-user daemon a process talks
+/// to, in the order they are captured.
+///
+/// A login registration that ignored these would start a daemon against a
+/// different home, PID file and control socket than every CLI command uses —
+/// two daemons, one of which nothing can reach. Capturing them is therefore
+/// part of the registration being correct, not a convenience.
+///
+/// Deliberately an allowlist rather than "every `AH_*` variable in scope". A
+/// developer shell, a Nix dev shell or a test runner exports a great many
+/// `AH_*` variables that describe the *current session* (installed agent
+/// versions, sandbox staging roots, proxy toggles). Freezing those into a login
+/// item would write a registration that is large, stale the moment the
+/// environment moves on, and — because a changed environment is exactly what
+/// [`AutostartStatus::stale`] reports — permanently in need of rewriting.
+pub const DAEMON_IDENTITY_ENV: &[&str] = &[
+    "HOME",
+    "AH_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    // Which binary the daemon re-execs and spawns helpers as.
+    "AH_BIN",
+    // The daemon's own endpoints. A registration that let these default while
+    // the user's shell overrides them would produce a second daemon.
+    "AH_DAEMON_PID_FILE",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_SOCKET_DIR",
+    "AH_REST_HOST",
+    "AH_REST_PORT",
+];
+
+/// Per-invocation variables that must never be frozen into a registration.
+///
+/// `AH_DAEMON_PAYLOAD_VERSION` is derived from the executable at spawn time and
+/// a stale copy would make every future start look like a version mismatch;
+/// `AH_DAEMON_READY_TOKEN` names a one-shot readiness channel that is gone by
+/// the next login; `_AH_TEST_HOME` is a test hook that must not outlive the
+/// test that set it.
+pub const AUTOSTART_ENV_DENYLIST: &[&str] = &[
+    "AH_DAEMON_PAYLOAD_VERSION",
+    "AH_DAEMON_READY_TOKEN",
+    "_AH_TEST_HOME",
+];
+
+/// Capture the environment a per-user daemon registration must carry.
+///
+/// [`DAEMON_IDENTITY_ENV`] in declaration order — so the rendered artifact is
+/// deterministic and a re-`enable` is a byte-identical no-op — minus
+/// [`AUTOSTART_ENV_DENYLIST`] and minus anything set to the empty string, which
+/// every resolver in this workspace already treats as unset.
+pub fn daemon_identity_environment() -> Vec<(String, String)> {
+    daemon_identity_environment_from(env::vars().collect::<Vec<_>>())
+}
+
+/// [`daemon_identity_environment`] over an explicit environment, so the capture
+/// rule is testable without mutating the process environment.
+pub fn daemon_identity_environment_from(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let vars: Vec<(String, String)> = vars.into_iter().collect();
+    DAEMON_IDENTITY_ENV
+        .iter()
+        .filter(|name| !AUTOSTART_ENV_DENYLIST.contains(*name))
+        .filter_map(|name| {
+            vars.iter()
+                .find(|(key, _)| key == name)
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(_, value)| ((*name).to_owned(), value.clone()))
+        })
+        .collect()
+}
+
+/// Host path roots for the file-backed backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartPaths {
+    pub home_dir: PathBuf,
+    pub xdg_config_home: Option<PathBuf>,
+}
+
+impl AutostartPaths {
+    /// Resolve the roots the platform supervisor actually reads.
+    ///
+    /// `home_dir` is the REAL user home. `~/.config/systemd/user` and
+    /// `~/Library/LaunchAgents` are read by the desktop session and by launchd —
+    /// neither inherits our `$HOME`, so an agent-sandbox home (Claude Code sets
+    /// one) would place the registration where nothing ever looks and report
+    /// success. Tests inject paths through [`AutostartPaths::for_test`] rather
+    /// than through `$HOME`.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let home_dir = crate::user_home::resolve_real_user_home()
+            .ok_or_else(|| anyhow!("could not resolve the real user home directory"))?;
+        let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        Ok(Self {
+            home_dir,
+            xdg_config_home,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn for_test(home_dir: PathBuf, xdg_config_home: Option<PathBuf>) -> Self {
+        Self {
+            home_dir,
+            xdg_config_home,
+        }
+    }
+
+    pub fn linux_user_unit_dir(&self) -> PathBuf {
+        self.xdg_config_home
+            .clone()
+            .unwrap_or_else(|| self.home_dir.join(".config"))
+            .join("systemd")
+            .join("user")
+    }
+
+    pub fn linux_unit_path(&self, app: &AutostartApp) -> PathBuf {
+        self.linux_user_unit_dir().join(app.systemd_unit_name)
+    }
+
+    /// The `default.target.wants` symlink.
+    ///
+    /// This is not decoration: it is exactly what `systemctl --user enable`
+    /// creates, and its presence or absence is what systemd itself consults at
+    /// login. Writing it directly means enablement works on a host where the
+    /// user bus is not reachable from this process.
+    pub fn linux_wants_symlink_path(&self, app: &AutostartApp) -> PathBuf {
+        self.linux_user_unit_dir()
+            .join("default.target.wants")
+            .join(app.systemd_unit_name)
+    }
+
+    pub fn macos_launch_agents_dir(&self) -> PathBuf {
+        self.home_dir.join("Library").join("LaunchAgents")
+    }
+
+    pub fn macos_plist_path(&self, app: &AutostartApp) -> PathBuf {
+        self.macos_launch_agents_dir().join(format!("{}.plist", app.app_id))
+    }
+}
+
+// =============================================================================
+// Command execution seam
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl CommandSpec {
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// `program arg arg` — for logs and for the never-elevate assertions.
+    pub fn rendered(&self) -> String {
+        if self.args.is_empty() {
+            self.program.clone()
+        } else {
+            format!("{} {}", self.program, self.args.join(" "))
+        }
+    }
+}
+
+/// What a probe command answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// `None` when the process was terminated by a signal.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// The seam every external command goes through.
+///
+/// `capture` is the primitive so that *status probes* — which need the
+/// supervisor's answer, not just its exit code — go through the same injectable
+/// seam as the mutations. That is what lets
+/// `test_resident_mode_toggles_never_elevate` see every command either
+/// direction runs on every platform.
+pub trait CommandRunner {
+    fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput>;
+
+    /// Run for effect, turning a non-zero exit into an error.
+    fn run(&self, command: &CommandSpec) -> anyhow::Result<()> {
+        let output = self.capture(command)?;
+        if output.success() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "{} exited with status {:?}: {}",
+                command.rendered(),
+                output.code,
+                output.stderr.trim()
+            ))
+        }
+    }
+}
+
+/// Why running `command` would ask the user for administrator privileges.
+///
+/// `None` means it would not. This is the machine-checkable form of
+/// Auto-Daemonization.md §_Resident modes_' first non-negotiable property, "no
+/// privilege escalation, ever": [`AutostartEngine`] refuses to execute anything
+/// this function names, in either direction, on every platform. A guard rather
+/// than a convention, because the failure mode it prevents — a backend that
+/// "just" shells out to `sudo` on some path nobody tested — is exactly the kind
+/// that survives review.
+///
+/// The list covers the mechanisms that actually raise a credential prompt:
+/// the unix elevation wrappers, AppleScript's `with administrator privileges`,
+/// the Windows SCM and `runas`/`RunAs`, the system domains of `launchctl` and
+/// `systemctl`, and the machine hive of the registry.
+pub fn elevation_reason(command: &CommandSpec) -> Option<String> {
+    let program = Path::new(&command.program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&command.program)
+        .to_ascii_lowercase();
+    let program = program.strip_suffix(".exe").unwrap_or(&program).to_owned();
+    let args: Vec<String> = command.args.iter().map(|a| a.to_ascii_lowercase()).collect();
+
+    // The unix elevation wrappers, plus `su`.
+    if matches!(
+        program.as_str(),
+        "sudo" | "doas" | "pkexec" | "su" | "runas" | "gsudo" | "elevate"
+    ) {
+        return Some(format!("{program} asks for another user's credentials"));
+    }
+    // AppleScript's elevation escape hatch.
+    if program == "osascript"
+        && args.iter().any(|arg| arg.contains("with administrator privileges"))
+    {
+        return Some(
+            "osascript `with administrator privileges` raises the macOS authorization prompt"
+                .to_owned(),
+        );
+    }
+    // The Windows Service Control Manager.
+    if program == "sc" {
+        return Some("sc.exe registers a machine-wide service through the SCM".to_owned());
+    }
+    // PowerShell's elevation verb.
+    if matches!(program.as_str(), "powershell" | "pwsh")
+        && args.iter().any(|arg| arg.contains("runas"))
+    {
+        return Some("Start-Process -Verb RunAs raises the Windows UAC prompt".to_owned());
+    }
+    // A scheduled task running as SYSTEM.
+    if program == "schtasks" && args.iter().any(|arg| arg.contains("system")) {
+        return Some(
+            "a scheduled task running as SYSTEM is a machine-wide registration".to_owned(),
+        );
+    }
+    // launchd's system domain — as opposed to `gui/<uid>`, which is per-user.
+    if program == "launchctl"
+        && args.iter().any(|arg| arg == "system" || arg.starts_with("system/"))
+    {
+        return Some("launchctl's system domain requires root".to_owned());
+    }
+    // systemd's system manager — as opposed to `--user`. `--global` is *not*
+    // an exemption: systemctl(1) says it "operates on the global user
+    // configuration directory", i.e. `/etc/systemd/user`, which is root-owned
+    // and is a decision about every account on the machine rather than about
+    // this one. It is the closest thing systemd has to the per-user mechanism
+    // and is exactly the substitution a future backend would reach for.
+    // <https://www.freedesktop.org/software/systemd/man/latest/systemctl.html>
+    if program == "systemctl" && !args.iter().any(|arg| arg == "--user") {
+        return Some(
+            "systemctl without --user drives the system manager (or, with --global, the \
+             machine-wide user configuration), which requires root"
+                .to_owned(),
+        );
+    }
+    // The machine hive of the registry.
+    if program == "reg"
+        && args
+            .iter()
+            .any(|arg| arg.starts_with("hklm") || arg.starts_with("hkey_local_machine"))
+    {
+        return Some("HKLM is the machine hive and requires elevation".to_owned());
+    }
+    None
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
+        let output = Command::new(&command.program)
+            .args(&command.args)
+            .output()
+            .with_context(|| format!("failed to execute {}", command.rendered()))?;
+        Ok(CommandOutput {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// The shared [`SystemCommandRunner`], so callers that do not inject one can
+/// borrow a `'static` reference.
+pub static SYSTEM_COMMAND_RUNNER: SystemCommandRunner = SystemCommandRunner;
+
+// =============================================================================
+// Status
+// =============================================================================
+
+/// What the platform supervisor says about the registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutostartState {
+    /// The supervisor holds a registration and has not disabled it.
+    Enabled,
+    /// No registration, or the supervisor has it disabled. Not an error.
+    Disabled,
+    /// This build ships no resident unit to register.
+    Unmanaged,
+    /// No non-elevating per-user mechanism exists on this platform.
+    Unsupported,
+}
+
+impl AutostartState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Unmanaged => "unmanaged",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// When the registration takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartScope {
+    /// The daemon comes up when the user logs in, and goes away at logout.
+    Login,
+    /// The daemon comes up at boot, before any login.
+    Boot,
+}
+
+impl StartScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Boot => "boot",
+        }
+    }
+}
+
+/// systemd user lingering, as `loginctl` reports it.
+///
+/// Detected and explained; never changed. `loginctl enable-linger` is a
+/// system-level policy change and not this command's to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LingerState {
+    Enabled,
+    Disabled,
+    /// `loginctl` could not be reached or did not answer.
+    Unknown,
+}
+
+impl LingerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The honest answer to `ah daemon autostart status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartStatus {
+    pub platform: AutostartPlatform,
+    pub state: AutostartState,
+    /// The registration the supervisor holds — a file path, or the Run key and
+    /// value name. `None` when there is none.
+    pub registration: Option<String>,
+    /// The program the *existing* registration starts, read back out of the
+    /// artifact. `None` when there is no registration.
+    pub program: Option<PathBuf>,
+    /// The registration exists but points somewhere other than the program this
+    /// build would register. The next `enable` rewrites it in place.
+    pub stale: bool,
+    pub start_scope: Option<StartScope>,
+    pub linger: Option<LingerState>,
+    /// User-facing explanations — the `loginctl enable-linger` command, a note
+    /// that the supervisor could not be queried, and so on. Never a record of
+    /// something that was run on the user's behalf.
+    pub notes: Vec<String>,
+    /// Why the state is `unmanaged` or `unsupported`.
+    pub reason: Option<String>,
+}
+
+impl AutostartStatus {
+    pub fn enabled(&self) -> bool {
+        self.state == AutostartState::Enabled
+    }
+
+    /// One line for a terminal.
+    pub fn summary(&self) -> String {
+        let mut line = format!("autostart: {}", self.state.as_str());
+        if let Some(registration) = &self.registration {
+            line.push_str(&format!(" ({registration})"));
+        }
+        if let Some(scope) = self.start_scope {
+            line.push_str(&format!(" [starts at {}]", scope.as_str()));
+        }
+        if let Some(reason) = &self.reason {
+            line.push_str(&format!(" — {reason}"));
+        }
+        line
+    }
+}
+
+/// What `enable` / `disable` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutostartAction {
+    /// A registration was created where there was none.
+    Installed,
+    /// A registration already existed and was already correct.
+    Unchanged,
+    /// A registration existed but pointed at a different program or carried a
+    /// different environment; it was rewritten in place.
+    Rewritten,
+    /// The registration was removed.
+    Uninstalled,
+    /// There was nothing to remove.
+    AlreadyAbsent,
+}
+
+impl AutostartAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Unchanged => "unchanged",
+            Self::Rewritten => "rewritten",
+            Self::Uninstalled => "uninstalled",
+            Self::AlreadyAbsent => "already-absent",
+        }
+    }
+}
+
+/// The result of a mutation, together with the status it produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartOutcome {
+    pub action: AutostartAction,
+    pub status: AutostartStatus,
+}
+
+/// Why a mutation could not happen.
+#[derive(Debug, thiserror::Error)]
+pub enum AutostartError {
+    /// The platform offers no non-elevating per-user registration.
+    ///
+    /// Deliberately a *naming* error rather than a fallback: "a convenience
+    /// that costs an admin prompt is not a convenience".
+    #[error(
+        "start at startup is not available on {os}: this platform has no per-user \
+         login registration that works without administrator privileges, and Agent \
+         Harbor will not request elevation for it"
+    )]
+    UnsupportedPlatform { os: String },
+
+    /// The build ships no resident unit for this app.
+    #[error("start at startup is unmanaged on this install: {detail}")]
+    Unmanaged { detail: String },
+
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+// =============================================================================
+// Renderers — one per platform, parameterized by app identity
+// =============================================================================
+
+/// Render a `systemd --user` service following systemd.service(5).
+pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String> {
+    let exec = spec
+        .argv()?
+        .iter()
+        .map(|arg| systemd_quote_exec_arg(arg))
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .join(" ");
+    let mut environment = String::new();
+    for (key, value) in &spec.environment {
+        // systemd.exec(5) `Environment=`: one `"KEY=VALUE"` per line, with the
+        // C-style escapes systemd's quoting understands.
+        environment.push_str(&format!(
+            "Environment=\"{}={}\"\n",
+            systemd_escape_env(key),
+            systemd_escape_env(value)
+        ));
+    }
+    Ok(format!(
+        "[Unit]\n\
+         Description={description}\n\
+         Documentation=https://github.com/SchellingPoint/agent-harbor\n\
+         After=graphical-session.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec}\n\
+         {environment}\
+         Restart=on-failure\n\
+         RestartSec=5s\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        description = spec.app.description,
+    ))
+}
+
+/// Render a per-user launchd property list for `~/Library/LaunchAgents`.
+pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String> {
+    let mut program_arguments = String::new();
+    for arg in spec.argv()? {
+        program_arguments.push_str(&format!("\t\t<string>{}</string>\n", xml_escape(&arg)));
+    }
+    let mut environment = String::new();
+    if !spec.environment.is_empty() {
+        environment.push_str("\t<key>EnvironmentVariables</key>\n\t<dict>\n");
+        for (key, value) in &spec.environment {
+            environment.push_str(&format!(
+                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
+                xml_escape(key),
+                xml_escape(value)
+            ));
+        }
+        environment.push_str("\t</dict>\n");
+    }
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>{label}</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         {program_arguments}\
+         \t</array>\n\
+         {environment}\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         \t<key>KeepAlive</key>\n\
+         \t<false/>\n\
+         </dict>\n\
+         </plist>\n",
+        label = xml_escape(spec.app.app_id),
+    ))
+}
+
+/// The `HKCU\…\Run` command-line value.
+///
+/// The Run key holds a single command string and carries no environment; the
+/// spec's `environment` is therefore not representable here. That is a property
+/// of the mechanism, so [`AutostartEngine::enable`] records it as a note rather
+/// than silently dropping it.
+pub fn render_windows_run_value(spec: &AutostartSpec) -> anyhow::Result<String> {
+    Ok(spec
+        .argv()?
+        .iter()
+        .map(|arg| quote_windows_command_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+// =============================================================================
+// Parsers — read a registration back out of the artifact
+// =============================================================================
+
+/// The argv an existing systemd user unit starts, parsed from `ExecStart=`.
+pub fn parse_linux_unit_argv(unit: &str) -> Option<Vec<String>> {
+    let line = unit.lines().find_map(|line| line.trim().strip_prefix("ExecStart="))?;
+    Some(systemd_split_exec(line))
+}
+
+/// The environment an existing systemd user unit carries.
+pub fn parse_linux_unit_environment(unit: &str) -> Vec<(String, String)> {
+    unit.lines()
+        .filter_map(|line| line.trim().strip_prefix("Environment="))
+        .filter_map(|value| {
+            let value = value.trim();
+            let unquoted =
+                value.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(value);
+            let (key, val) = unquoted.split_once('=')?;
+            Some((systemd_unescape_env(key), systemd_unescape_env(val)))
+        })
+        .collect()
+}
+
+/// The argv an existing launchd plist starts, parsed from `ProgramArguments`.
+pub fn parse_macos_plist_argv(plist: &str) -> Option<Vec<String>> {
+    let array = plist_array_after_key(plist, "ProgramArguments")?;
+    let argv: Vec<String> = plist_strings(array);
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// The environment an existing launchd plist carries.
+pub fn parse_macos_plist_environment(plist: &str) -> Vec<(String, String)> {
+    let Some(dict) = plist_dict_after_key(plist, "EnvironmentVariables") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut rest = dict;
+    while let Some(key_start) = rest.find("<key>") {
+        let after_key = &rest[key_start + "<key>".len()..];
+        let Some(key_end) = after_key.find("</key>") else {
+            break;
+        };
+        let key = xml_unescape(&after_key[..key_end]);
+        let after = &after_key[key_end + "</key>".len()..];
+        let Some(value_start) = after.find("<string>") else {
+            break;
+        };
+        let after_value = &after[value_start + "<string>".len()..];
+        let Some(value_end) = after_value.find("</string>") else {
+            break;
+        };
+        out.push((key, xml_unescape(&after_value[..value_end])));
+        rest = &after_value[value_end + "</string>".len()..];
+    }
+    out
+}
+
+/// The argv a `HKCU\…\Run` value starts.
+pub fn parse_windows_run_argv(value: &str) -> Option<Vec<String>> {
+    let argv = split_windows_command(value);
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// Extract the REG_SZ payload from `reg query … /v <name>` output.
+///
+/// Shape (`reg.exe` pads with spaces or tabs):
+/// ```text
+/// HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
+///     Agent Harbor    REG_SZ    "C:\Program Files\ah.exe" server start
+/// ```
+pub fn parse_reg_query_value(stdout: &str, value_name: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with(value_name) {
+            continue;
+        }
+        if let Some((_, rest)) = trimmed.split_once("REG_SZ") {
+            return Some(rest.trim().to_owned());
+        }
+        if let Some((_, rest)) = trimmed.split_once("REG_EXPAND_SZ") {
+            return Some(rest.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Whether `launchctl print-disabled gui/<uid>` reports this label disabled.
+///
+/// Output shape:
+/// ```text
+/// disabled services = {
+///     "com.agent-harbor.daemon" => disabled
+///     "com.example.other" => enabled
+/// }
+/// ```
+/// Older releases print `=> true` / `=> false` instead of the words.
+pub fn parse_launchctl_disabled(stdout: &str, label: &str) -> Option<bool> {
+    let needle = format!("\"{label}\"");
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with(&needle) {
+            continue;
+        }
+        let (_, verdict) = trimmed.split_once("=>")?;
+        return match verdict.trim().trim_end_matches(',') {
+            "disabled" | "true" => Some(true),
+            "enabled" | "false" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Whether `loginctl show-user … --property=Linger` reports lingering on.
+pub fn parse_loginctl_linger(stdout: &str) -> Option<bool> {
+    stdout.lines().find_map(|line| match line.trim() {
+        "Linger=yes" => Some(true),
+        "Linger=no" => Some(false),
+        _ => None,
+    })
+}
+
+// =============================================================================
+// The engine
+// =============================================================================
+
+/// Drives one app's login registration on one platform through one command
+/// runner.
+///
+/// Every field is injectable so that the three backends, both directions, and
+/// the unsupported case are all reachable from a test on any host — which is
+/// what `test_resident_mode_toggles_never_elevate` and
+/// `test_autostart_reports_unsupported_without_failing_open` need.
+pub struct AutostartEngine<'r> {
+    platform: AutostartPlatform,
+    paths: AutostartPaths,
+    app: AutostartApp,
+    runner: &'r dyn CommandRunner,
+    /// The uid the per-user supervisor is addressed by (`gui/<uid>`,
+    /// `show-user <uid>`).
+    uid: u32,
+}
+
+impl<'r> AutostartEngine<'r> {
+    pub fn new(
+        platform: AutostartPlatform,
+        paths: AutostartPaths,
+        app: AutostartApp,
+        runner: &'r dyn CommandRunner,
+    ) -> Self {
+        Self {
+            platform,
+            paths,
+            app,
+            runner,
+            uid: current_uid(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_uid(mut self, uid: u32) -> Self {
+        self.uid = uid;
+        self
+    }
+
+    /// The engine for this host, driving the real supervisor.
+    pub fn for_current_host(app: AutostartApp) -> anyhow::Result<AutostartEngine<'static>> {
+        Ok(AutostartEngine::new(
+            AutostartPlatform::current(),
+            AutostartPaths::from_env()?,
+            app,
+            &SYSTEM_COMMAND_RUNNER,
+        ))
+    }
+
+    pub fn platform(&self) -> AutostartPlatform {
+        self.platform
+    }
+
+    pub fn paths(&self) -> &AutostartPaths {
+        &self.paths
+    }
+
+    pub fn app(&self) -> &AutostartApp {
+        &self.app
+    }
+
+    /// The registration identifier for this platform — a path, or the Run key.
+    pub fn registration_id(&self) -> Option<String> {
+        match self.platform {
+            AutostartPlatform::Linux => {
+                Some(self.paths.linux_unit_path(&self.app).display().to_string())
+            }
+            AutostartPlatform::Macos => {
+                Some(self.paths.macos_plist_path(&self.app).display().to_string())
+            }
+            AutostartPlatform::Windows => {
+                Some(format!("{WINDOWS_RUN_KEY_PATH}\\{}", self.app.display_name))
+            }
+            AutostartPlatform::Unsupported => None,
+        }
+    }
+
+    /// Run a supervisor command, refusing anything that would elevate.
+    ///
+    /// Every external command the engine issues goes through here or through
+    /// [`Self::capture`]. That is what makes "no privilege escalation, ever" a
+    /// property of the code rather than of everyone who edits it: a future
+    /// backend that reached for `sudo` would fail here instead of prompting the
+    /// user.
+    fn exec(&self, command: &CommandSpec) -> anyhow::Result<()> {
+        self.guard_elevation(command)?;
+        self.runner.run(command)
+    }
+
+    fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
+        self.guard_elevation(command)?;
+        self.runner.capture(command)
+    }
+
+    fn guard_elevation(&self, command: &CommandSpec) -> anyhow::Result<()> {
+        match elevation_reason(command) {
+            None => Ok(()),
+            Some(reason) => Err(anyhow!(
+                "refusing to run `{}` while activating a resident mode: {reason}. \
+                 Resident modes are per-user registrations and never escalate.",
+                command.rendered()
+            )),
+        }
+    }
+
+    /// Report what the platform supervisor actually holds.
+    ///
+    /// `desired` is the registration this build *would* write. It decides two
+    /// things status cannot know otherwise: whether the build ships a resident
+    /// unit at all (`unmanaged` when the program it names is not on disk), and
+    /// whether an existing registration has gone stale.
+    pub fn status(&self, desired: &AutostartSpec) -> AutostartStatus {
+        let mut status = AutostartStatus {
+            platform: self.platform,
+            state: AutostartState::Disabled,
+            registration: None,
+            program: None,
+            stale: false,
+            start_scope: None,
+            linger: None,
+            notes: Vec::new(),
+            reason: None,
+        };
+
+        if !self.platform.is_supported() {
+            status.state = AutostartState::Unsupported;
+            status.reason = Some(format!(
+                "{} offers no per-user login registration that works without \
+                 administrator privileges",
+                env::consts::OS
+            ));
+            return status;
+        }
+
+        // "Unmanaged" is a property of the *build*, not of the user's choices:
+        // a package that shipped no resident unit has nothing to register, and
+        // saying "disabled" there would invite the user to enable something
+        // that does not exist.
+        if !desired.program.exists() {
+            status.state = AutostartState::Unmanaged;
+            status.reason = Some(format!(
+                "this build ships no resident unit: {} is not present",
+                desired.program.display()
+            ));
+            return status;
+        }
+
+        match self.platform {
+            AutostartPlatform::Linux => self.status_linux(desired, &mut status),
+            AutostartPlatform::Macos => self.status_macos(desired, &mut status),
+            AutostartPlatform::Windows => self.status_windows(desired, &mut status),
+            AutostartPlatform::Unsupported => unreachable!("handled above"),
+        }
+        status
+    }
+
+    fn status_linux(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
+        let unit_path = self.paths.linux_unit_path(&self.app);
+        let wants_path = self.paths.linux_wants_symlink_path(&self.app);
+
+        // Lingering is reported whatever the registration state is: the user
+        // asking "will this start at boot?" deserves an answer before they
+        // enable, not only after.
+        let linger = self.probe_linger(status);
+        status.linger = Some(linger);
+
+        let Ok(unit) = fs::read_to_string(&unit_path) else {
+            // No unit file: systemd has nothing to start. This is the
+            // externally-removed case, and it reads `disabled` rather than
+            // echoing whatever Agent Harbor last wrote.
+            status.state = AutostartState::Disabled;
+            return;
+        };
+        status.registration = Some(unit_path.display().to_string());
+        let argv = parse_linux_unit_argv(&unit).unwrap_or_default();
+        status.program = argv.first().map(PathBuf::from);
+        status.stale = !registration_matches(desired, &argv, &parse_linux_unit_environment(&unit));
+
+        // The `default.target.wants` symlink is what `systemctl --user enable`
+        // creates and what systemd consults at login, so its presence is the
+        // on-disk truth. `systemctl --user is-enabled` is preferred when the
+        // user bus answers, because it also sees a masked or runtime-disabled
+        // unit that the symlink alone cannot express.
+        let symlink_enabled = wants_path.symlink_metadata().is_ok();
+        match self.capture(&CommandSpec::new(
+            "systemctl",
+            ["--user", "is-enabled", self.app.systemd_unit_name],
+        )) {
+            Ok(output) => match output.stdout.trim() {
+                "enabled" | "enabled-runtime" | "static" | "alias" | "indirect" => {
+                    status.state = AutostartState::Enabled;
+                }
+                "disabled" | "masked" | "masked-runtime" | "linked" | "linked-runtime" => {
+                    status.state = AutostartState::Disabled;
+                }
+                // `systemctl is-enabled` exits 1 for a disabled unit, so the
+                // word on stdout is authoritative whatever the exit code was.
+                // An empty answer means the command did not run usefully at
+                // all (no user bus, no systemd), which is the fallback case.
+                "" => {
+                    status.notes.push(
+                        "systemd did not answer whether this unit is enabled; reporting the \
+                         default.target.wants symlink, which is what systemd reads at login"
+                            .to_owned(),
+                    );
+                    status.state = enabled_if(symlink_enabled);
+                }
+                other => {
+                    status.notes.push(format!(
+                        "systemctl --user is-enabled answered {other:?}; falling back to the \
+                         default.target.wants symlink, which is what systemd reads at login"
+                    ));
+                    status.state = enabled_if(symlink_enabled);
+                }
+            },
+            Err(err) => {
+                status.notes.push(format!(
+                    "could not ask systemd about this unit ({err:#}); reporting the \
+                     default.target.wants symlink, which is what systemd reads at login"
+                ));
+                status.state = enabled_if(symlink_enabled);
+            }
+        }
+
+        if status.state == AutostartState::Enabled {
+            status.start_scope = Some(match linger {
+                LingerState::Enabled => StartScope::Boot,
+                _ => StartScope::Login,
+            });
+        }
+    }
+
+    /// Ask `loginctl` about user lingering. Never changes it.
+    fn probe_linger(&self, status: &mut AutostartStatus) -> LingerState {
+        match self.capture(&CommandSpec::new(
+            "loginctl",
+            [
+                "show-user".to_owned(),
+                self.uid.to_string(),
+                "--property=Linger".to_owned(),
+            ],
+        )) {
+            Ok(output) if output.success() => match parse_loginctl_linger(&output.stdout) {
+                Some(true) => LingerState::Enabled,
+                Some(false) => {
+                    status.notes.push(self.linger_explanation());
+                    LingerState::Disabled
+                }
+                None => {
+                    status.notes.push(
+                        "loginctl did not report a Linger property; assuming Agent Harbor \
+                         starts at login rather than at boot"
+                            .to_owned(),
+                    );
+                    LingerState::Unknown
+                }
+            },
+            Ok(_) | Err(_) => {
+                status.notes.push(
+                    "could not ask loginctl whether lingering is enabled; assuming Agent \
+                     Harbor starts at login rather than at boot"
+                        .to_owned(),
+                );
+                LingerState::Unknown
+            }
+        }
+    }
+
+    /// The explanation printed when lingering is off, with the command the user
+    /// may choose to run. Agent Harbor never runs it: enabling lingering is a
+    /// system-level policy change.
+    pub fn linger_explanation(&self) -> String {
+        format!(
+            "User lingering is disabled, so Agent Harbor starts when you log in rather \
+             than when the computer boots, and stops when you log out. To start it at \
+             boot instead, run this yourself — it is a system-level policy change, so \
+             Agent Harbor will not run it for you:\n    \
+             sudo loginctl enable-linger {}",
+            self.uid
+        )
+    }
+
+    fn status_macos(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
+        let plist_path = self.paths.macos_plist_path(&self.app);
+        let Ok(plist) = fs::read_to_string(&plist_path) else {
+            status.state = AutostartState::Disabled;
+            return;
+        };
+        status.registration = Some(plist_path.display().to_string());
+        let argv = parse_macos_plist_argv(&plist).unwrap_or_default();
+        status.program = argv.first().map(PathBuf::from);
+        status.stale =
+            !registration_matches(desired, &argv, &parse_macos_plist_environment(&plist));
+
+        // A plist that launchd has been told to disable (`launchctl disable
+        // gui/<uid>/<label>`) is on disk but will not start. The override
+        // database is the supervisor's own answer, so it wins over file
+        // existence when it can be read.
+        let mut state = AutostartState::Enabled;
+        if !plist_run_at_load(&plist) {
+            status.notes.push(
+                "the registration is present but does not set RunAtLoad, so launchd will \
+                 not start it at login"
+                    .to_owned(),
+            );
+            state = AutostartState::Disabled;
+        }
+        match self.capture(&CommandSpec::new(
+            "launchctl",
+            ["print-disabled".to_owned(), format!("gui/{}", self.uid)],
+        )) {
+            Ok(output) if output.success() => {
+                if parse_launchctl_disabled(&output.stdout, self.app.app_id) == Some(true) {
+                    status.notes.push(format!(
+                        "launchd has {} disabled for this user; `launchctl enable gui/{}/{}` \
+                         would re-enable it",
+                        self.app.app_id, self.uid, self.app.app_id
+                    ));
+                    state = AutostartState::Disabled;
+                }
+            }
+            Ok(_) | Err(_) => {
+                status.notes.push(
+                    "could not ask launchd whether this label is disabled; reporting the \
+                     LaunchAgent on disk, which is what launchd loads at login"
+                        .to_owned(),
+                );
+            }
+        }
+        status.state = state;
+        if state == AutostartState::Enabled {
+            // launchd LaunchAgents are inherently login-scoped: a per-user
+            // agent has no pre-login existence.
+            status.start_scope = Some(StartScope::Login);
+        }
+    }
+
+    fn status_windows(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
+        let query = CommandSpec::new(
+            "reg",
+            [
+                "query".to_owned(),
+                WINDOWS_RUN_KEY_PATH.to_owned(),
+                "/v".to_owned(),
+                self.app.display_name.to_owned(),
+            ],
+        );
+        match self.capture(&query) {
+            Ok(output) if output.success() => {
+                match parse_reg_query_value(&output.stdout, self.app.display_name) {
+                    Some(value) => {
+                        status.registration = self.registration_id();
+                        let argv = parse_windows_run_argv(&value).unwrap_or_default();
+                        status.program = argv.first().map(PathBuf::from);
+                        // The Run key cannot carry an environment, so only the
+                        // argv participates in the staleness comparison.
+                        status.stale = !argv_matches(desired, &argv);
+                        status.state = AutostartState::Enabled;
+                        status.start_scope = Some(StartScope::Login);
+                    }
+                    None => status.state = AutostartState::Disabled,
+                }
+            }
+            // `reg query` exits non-zero when the value is absent. That is the
+            // registry telling us there is no registration, which is exactly
+            // `disabled`.
+            Ok(_) => status.state = AutostartState::Disabled,
+            Err(err) => {
+                status.notes.push(format!(
+                    "could not read {WINDOWS_RUN_KEY_PATH} ({err:#}); reporting disabled"
+                ));
+                status.state = AutostartState::Disabled;
+            }
+        }
+    }
+
+    /// Activate the registration.
+    ///
+    /// Idempotent: enabling twice writes the same bytes and reports
+    /// [`AutostartAction::Unchanged`]. Self-healing: a registration pointing at
+    /// a moved binary is rewritten **in place**, so the user ends with one
+    /// registration rather than a duplicate.
+    pub fn enable(&self, spec: &AutostartSpec) -> Result<AutostartOutcome, AutostartError> {
+        self.guard_mutation(spec)?;
+        let before = self.status(spec);
+        let action = match self.platform {
+            AutostartPlatform::Linux => self.enable_linux(spec, &before)?,
+            AutostartPlatform::Macos => self.enable_macos(spec, &before)?,
+            AutostartPlatform::Windows => self.enable_windows(spec, &before)?,
+            AutostartPlatform::Unsupported => unreachable!("guarded above"),
+        };
+        let mut status = self.status(spec);
+        if self.platform == AutostartPlatform::Windows && !spec.environment.is_empty() {
+            status.notes.push(format!(
+                "{WINDOWS_RUN_KEY_PATH} holds a command line and no environment, so the \
+                 {} variables this session would have passed are not part of the \
+                 registration; the daemon will inherit the login session's environment",
+                spec.environment.len()
+            ));
+        }
+        Ok(AutostartOutcome { action, status })
+    }
+
+    /// Deactivate the registration. Removing something that is not there is a
+    /// success, not an error.
+    pub fn disable(&self, spec: &AutostartSpec) -> Result<AutostartOutcome, AutostartError> {
+        if !self.platform.is_supported() {
+            return Err(AutostartError::UnsupportedPlatform {
+                os: env::consts::OS.to_owned(),
+            });
+        }
+        let before = self.status(spec);
+        let action = match self.platform {
+            AutostartPlatform::Linux => self.disable_linux(&before)?,
+            AutostartPlatform::Macos => self.disable_macos(&before)?,
+            AutostartPlatform::Windows => self.disable_windows(&before)?,
+            AutostartPlatform::Unsupported => unreachable!("guarded above"),
+        };
+        Ok(AutostartOutcome {
+            action,
+            status: self.status(spec),
+        })
+    }
+
+    /// The two refusals that must never become a fallback.
+    fn guard_mutation(&self, spec: &AutostartSpec) -> Result<(), AutostartError> {
+        if !self.platform.is_supported() {
+            return Err(AutostartError::UnsupportedPlatform {
+                os: env::consts::OS.to_owned(),
+            });
+        }
+        if !spec.program.is_absolute() {
+            return Err(AutostartError::Other(anyhow!(
+                "a login registration needs an absolute program path, got {}",
+                spec.program.display()
+            )));
+        }
+        if !spec.program.exists() {
+            return Err(AutostartError::Unmanaged {
+                detail: format!(
+                    "{} is not present, so there is no resident unit to register",
+                    spec.program.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn enable_linux(
+        &self,
+        spec: &AutostartSpec,
+        before: &AutostartStatus,
+    ) -> Result<AutostartAction, AutostartError> {
+        let unit_path = self.paths.linux_unit_path(&self.app);
+        let wants_path = self.paths.linux_wants_symlink_path(&self.app);
+        let unit = render_linux_systemd_unit(spec)?;
+
+        let existing = fs::read_to_string(&unit_path).ok();
+        let wants_present = wants_path.symlink_metadata().is_ok();
+        let action = classify(
+            before,
+            existing.as_deref() == Some(unit.as_str()) && wants_present,
+        );
+
+        let unit_dir =
+            unit_path.parent().ok_or_else(|| anyhow!("systemd unit path has no parent"))?;
+        fs::create_dir_all(unit_dir)
+            .with_context(|| format!("create {}", unit_dir.display()))
+            .map_err(AutostartError::Other)?;
+        // Write in place: one unit file, whatever it used to contain. This is
+        // the self-healing rewrite — never a second unit under a new name.
+        fs::write(&unit_path, &unit)
+            .with_context(|| format!("write {}", unit_path.display()))
+            .map_err(AutostartError::Other)?;
+
+        let wants_dir = wants_path
+            .parent()
+            .ok_or_else(|| anyhow!("systemd wants symlink path has no parent"))?;
+        fs::create_dir_all(wants_dir)
+            .with_context(|| format!("create {}", wants_dir.display()))
+            .map_err(AutostartError::Other)?;
+        recreate_symlink(&unit_path, &wants_path)
+            .with_context(|| format!("link {} -> {}", wants_path.display(), unit_path.display()))
+            .map_err(AutostartError::Other)?;
+
+        // Best effort, and deliberately so: the symlink above *is* the
+        // enablement systemd reads at login. These two only make it take effect
+        // in the session that is already running, and a host without a
+        // reachable user bus (a container, a non-systemd distro) must still end
+        // up enabled for the next login.
+        let _ = self.exec(&CommandSpec::new("systemctl", ["--user", "daemon-reload"]));
+        let _ = self.exec(&CommandSpec::new(
+            "systemctl",
+            ["--user", "start", self.app.systemd_unit_name],
+        ));
+        Ok(action)
+    }
+
+    fn disable_linux(&self, before: &AutostartStatus) -> Result<AutostartAction, AutostartError> {
+        let unit_path = self.paths.linux_unit_path(&self.app);
+        let wants_path = self.paths.linux_wants_symlink_path(&self.app);
+        let present = unit_path.exists() || wants_path.symlink_metadata().is_ok();
+        let _ = before;
+
+        let _ = self.exec(&CommandSpec::new(
+            "systemctl",
+            ["--user", "stop", self.app.systemd_unit_name],
+        ));
+        remove_file_if_exists(&wants_path)
+            .with_context(|| format!("remove {}", wants_path.display()))
+            .map_err(AutostartError::Other)?;
+        remove_file_if_exists(&unit_path)
+            .with_context(|| format!("remove {}", unit_path.display()))
+            .map_err(AutostartError::Other)?;
+        let _ = self.exec(&CommandSpec::new("systemctl", ["--user", "daemon-reload"]));
+        Ok(if present {
+            AutostartAction::Uninstalled
+        } else {
+            AutostartAction::AlreadyAbsent
+        })
+    }
+
+    fn enable_macos(
+        &self,
+        spec: &AutostartSpec,
+        before: &AutostartStatus,
+    ) -> Result<AutostartAction, AutostartError> {
+        let plist_path = self.paths.macos_plist_path(&self.app);
+        let plist = render_macos_launchd_plist(spec)?;
+        let existing = fs::read_to_string(&plist_path).ok();
+        let action = classify(before, existing.as_deref() == Some(plist.as_str()));
+
+        let dir = self.paths.macos_launch_agents_dir();
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("create {}", dir.display()))
+            .map_err(AutostartError::Other)?;
+        fs::write(&plist_path, &plist)
+            .with_context(|| format!("write {}", plist_path.display()))
+            .map_err(AutostartError::Other)?;
+
+        // `bootstrap gui/<uid>` is the per-user domain — no `system` domain, no
+        // elevation. Best effort for the same reason as the Linux pair: the
+        // plist in ~/Library/LaunchAgents is what launchd loads at the next
+        // login regardless.
+        let domain = format!("gui/{}", self.uid);
+        let _ = self.exec(&CommandSpec::new(
+            "launchctl",
+            ["enable".to_owned(), format!("{domain}/{}", self.app.app_id)],
+        ));
+        let _ = self.exec(&CommandSpec::new(
+            "launchctl",
+            [
+                "bootstrap".to_owned(),
+                domain,
+                plist_path.display().to_string(),
+            ],
+        ));
+        Ok(action)
+    }
+
+    fn disable_macos(&self, before: &AutostartStatus) -> Result<AutostartAction, AutostartError> {
+        let plist_path = self.paths.macos_plist_path(&self.app);
+        let present = plist_path.exists();
+        let _ = before;
+        let domain = format!("gui/{}", self.uid);
+        let _ = self.exec(&CommandSpec::new(
+            "launchctl",
+            [
+                "bootout".to_owned(),
+                format!("{domain}/{}", self.app.app_id),
+            ],
+        ));
+        remove_file_if_exists(&plist_path)
+            .with_context(|| format!("remove {}", plist_path.display()))
+            .map_err(AutostartError::Other)?;
+        Ok(if present {
+            AutostartAction::Uninstalled
+        } else {
+            AutostartAction::AlreadyAbsent
+        })
+    }
+
+    fn enable_windows(
+        &self,
+        spec: &AutostartSpec,
+        before: &AutostartStatus,
+    ) -> Result<AutostartAction, AutostartError> {
+        let value = render_windows_run_value(spec)?;
+        let already = before.registration.is_some() && !before.stale;
+        // `reg add … /f` overwrites the single value in place, so a stale
+        // command line becomes the current one rather than a second entry.
+        self.exec(&self.windows_install_command(&value))
+            .map_err(AutostartError::Other)?;
+        Ok(classify(before, already))
+    }
+
+    fn disable_windows(&self, before: &AutostartStatus) -> Result<AutostartAction, AutostartError> {
+        let present = before.registration.is_some();
+        if present {
+            self.exec(&self.windows_uninstall_command()).map_err(AutostartError::Other)?;
+            Ok(AutostartAction::Uninstalled)
+        } else {
+            Ok(AutostartAction::AlreadyAbsent)
+        }
+    }
+
+    pub fn windows_install_command(&self, value: &str) -> CommandSpec {
+        CommandSpec::new(
+            "reg",
+            [
+                "add".to_owned(),
+                WINDOWS_RUN_KEY_PATH.to_owned(),
+                "/v".to_owned(),
+                self.app.display_name.to_owned(),
+                "/t".to_owned(),
+                "REG_SZ".to_owned(),
+                "/d".to_owned(),
+                value.to_owned(),
+                "/f".to_owned(),
+            ],
+        )
+    }
+
+    pub fn windows_uninstall_command(&self) -> CommandSpec {
+        CommandSpec::new(
+            "reg",
+            [
+                "delete".to_owned(),
+                WINDOWS_RUN_KEY_PATH.to_owned(),
+                "/v".to_owned(),
+                self.app.display_name.to_owned(),
+                "/f".to_owned(),
+            ],
+        )
+    }
+}
+
+/// `Installed` when nothing was there, `Unchanged` when it was already right,
+/// `Rewritten` when it was there and wrong.
+fn classify(before: &AutostartStatus, already_correct: bool) -> AutostartAction {
+    if before.registration.is_none() {
+        AutostartAction::Installed
+    } else if already_correct {
+        AutostartAction::Unchanged
+    } else {
+        AutostartAction::Rewritten
+    }
+}
+
+fn enabled_if(value: bool) -> AutostartState {
+    if value {
+        AutostartState::Enabled
+    } else {
+        AutostartState::Disabled
+    }
+}
+
+fn argv_matches(desired: &AutostartSpec, found: &[String]) -> bool {
+    desired.argv().map(|want| want == found).unwrap_or(false)
+}
+
+fn registration_matches(
+    desired: &AutostartSpec,
+    found_argv: &[String],
+    found_env: &[(String, String)],
+) -> bool {
+    argv_matches(desired, found_argv) && desired.environment == found_env
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `getuid(2)` takes no arguments and cannot fail.
+        unsafe { libc::getuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+// =============================================================================
+// Escaping / quoting helpers
+// =============================================================================
+
+fn remove_file_if_exists(path: &Path) -> anyhow::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn recreate_symlink(target: &Path, link: &Path) -> anyhow::Result<()> {
+    remove_file_if_exists(link)?;
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn recreate_symlink(_target: &Path, _link: &Path) -> anyhow::Result<()> {
+    Err(anyhow!(
+        "systemd user autostart symlink creation requires a Unix platform"
+    ))
+}
+
+/// Quote one `ExecStart=` word per systemd.service(5) §Command lines.
+fn systemd_quote_exec_arg(arg: &str) -> anyhow::Result<String> {
+    if arg.is_empty() || arg.contains('\0') || arg.contains('\n') {
+        return Err(anyhow!("invalid word for systemd ExecStart: {arg:?}"));
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '%' => quoted.push_str("%%"),
+            '$' => quoted.push_str("$$"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+/// Inverse of [`systemd_quote_exec_arg`] over a whole `ExecStart=` value.
+fn systemd_split_exec(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+    let mut chars = line.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            '\\' => match chars.next() {
+                Some('"') => current.push('"'),
+                Some('\\') => current.push('\\'),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => current.push('\\'),
+            },
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                current.push('%');
+            }
+            '$' if chars.peek() == Some(&'$') => {
+                chars.next();
+                current.push('$');
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started || !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started || !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Escape one half of a systemd `Environment="K=V"` assignment.
+fn systemd_escape_env(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '%' => escaped.push_str("%%"),
+            '$' => escaped.push_str("$$"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn systemd_unescape_env(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                out.push('%');
+            }
+            '$' if chars.peek() == Some(&'$') => {
+                chars.next();
+                out.push('$');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Quote one word for a Windows command line (MSDN `CommandLineToArgvW` rules,
+/// simplified to the cases a program path and its flags can produce).
+fn quote_windows_command_arg(arg: &str) -> String {
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Inverse of [`quote_windows_command_arg`] over a whole command line.
+fn split_windows_command(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+    let mut chars = value.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            '\\' if chars.peek() == Some(&'"') => {
+                chars.next();
+                current.push('"');
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started || !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started || !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn xml_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The text between `<array>` and `</array>` following `<key>name</key>`.
+fn plist_array_after_key<'a>(plist: &'a str, name: &str) -> Option<&'a str> {
+    plist_block_after_key(plist, name, "<array>", "</array>")
+}
+
+/// The text between `<dict>` and `</dict>` following `<key>name</key>`.
+fn plist_dict_after_key<'a>(plist: &'a str, name: &str) -> Option<&'a str> {
+    plist_block_after_key(plist, name, "<dict>", "</dict>")
+}
+
+fn plist_block_after_key<'a>(
+    plist: &'a str,
+    name: &str,
+    open: &str,
+    close: &str,
+) -> Option<&'a str> {
+    let key = format!("<key>{name}</key>");
+    let after = &plist[plist.find(&key)? + key.len()..];
+    let start = after.find(open)? + open.len();
+    let end = after[start..].find(close)? + start;
+    Some(&after[start..end])
+}
+
+fn plist_strings(block: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = block;
+    while let Some(start) = rest.find("<string>") {
+        let after = &rest[start + "<string>".len()..];
+        let Some(end) = after.find("</string>") else {
+            break;
+        };
+        out.push(xml_unescape(&after[..end]));
+        rest = &after[end + "</string>".len()..];
+    }
+    out
+}
+
+/// Whether the plist asks launchd to start the job at load.
+///
+/// A plist without `RunAtLoad` is present but inert — a real state a user can
+/// reach by hand-editing, and one `status` must not report as `enabled`.
+fn plist_run_at_load(plist: &str) -> bool {
+    let key = "<key>RunAtLoad</key>";
+    let Some(index) = plist.find(key) else {
+        return false;
+    };
+    let after = plist[index + key.len()..].trim_start();
+    after.starts_with("<true/>") || after.starts_with("<true />")
+}

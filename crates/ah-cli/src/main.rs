@@ -593,7 +593,7 @@ async fn run() -> Result<()> {
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
-        Some(Commands::Daemon(args)) => args.run(cli.json).await,
+        Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.

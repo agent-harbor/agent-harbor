@@ -4,12 +4,12 @@
 use std::{fs, io::Write, path::PathBuf, sync::Mutex};
 
 use ah_tier1::{
-    AutostartAction, AutostartPaths, AutostartSpec, CommandRunner, CommandSpec, RgbaColor,
-    TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode, TrayAction,
-    TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
-    install_macos, install_windows, render_constellation_icon, render_macos_launchd_plist,
-    render_tray_icon, render_windows_run_value, uninstall_macos, uninstall_windows,
-    windows_install_command,
+    AutostartAction, AutostartPaths, CommandOutput, CommandRunner, CommandSpec, RgbaColor,
+    TIER1_APP, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
+    TrayAction, TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState,
+    action_for_tray_input, install_macos, install_windows, render_constellation_icon,
+    render_macos_launchd_plist, render_tray_icon, render_windows_run_value, tier1_spec,
+    uninstall_macos, uninstall_windows, windows_install_command,
 };
 // The linux install/uninstall helpers plus `AutostartPlatform` are only used
 // from the `#[cfg(unix)]` `linux_install_writes_unit_and_enable_symlink_then_uninstalls`
@@ -88,12 +88,20 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
         Some(temp.path().join("xdg-config")),
     );
 
-    let report = install_linux(&AutostartSpec::new(&binary), &paths).expect("install linux");
+    let spec = tier1_spec(&binary);
+    let runner = RecordingRunner::default();
+
+    let report = install_linux(&spec, &paths, &runner).expect("install linux");
     log.record(format!("install_report={report:?}"));
-    assert_eq!(report.platform, AutostartPlatform::Linux, "{}", log.hint());
+    assert_eq!(
+        report.status.platform,
+        AutostartPlatform::Linux,
+        "{}",
+        log.hint()
+    );
     assert_eq!(report.action, AutostartAction::Installed, "{}", log.hint());
 
-    let unit = fs::read_to_string(paths.linux_unit_path()).expect("read unit");
+    let unit = fs::read_to_string(paths.linux_unit_path(&TIER1_APP)).expect("read unit");
     log.record(unit.clone());
     assert!(unit.contains("[Service]"), "{}", log.hint());
     assert!(
@@ -103,16 +111,24 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
     );
     assert!(unit.contains("WantedBy=default.target"), "{}", log.hint());
     assert_eq!(
-        fs::read_link(paths.linux_wants_symlink_path()).expect("read wants symlink"),
-        paths.linux_unit_path(),
+        fs::read_link(paths.linux_wants_symlink_path(&TIER1_APP)).expect("read wants symlink"),
+        paths.linux_unit_path(&TIER1_APP),
         "{}",
         log.hint()
     );
 
-    let uninstall = uninstall_linux(&paths).expect("uninstall linux");
+    let uninstall = uninstall_linux(&spec, &paths, &runner).expect("uninstall linux");
     log.record(format!("uninstall_report={uninstall:?}"));
-    assert!(!paths.linux_unit_path().exists(), "{}", log.hint());
-    assert!(!paths.linux_wants_symlink_path().exists(), "{}", log.hint());
+    assert!(
+        !paths.linux_unit_path(&TIER1_APP).exists(),
+        "{}",
+        log.hint()
+    );
+    assert!(
+        !paths.linux_wants_symlink_path(&TIER1_APP).exists(),
+        "{}",
+        log.hint()
+    );
 }
 
 #[test]
@@ -122,7 +138,7 @@ fn macos_plist_render_and_file_install_are_deterministic() {
     let binary = temp.path().join("Agent & Harbor").join("ah-tier1");
     fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
     fs::write(&binary, b"#!/bin/sh\n").expect("write fake binary");
-    let spec = AutostartSpec::new(&binary);
+    let spec = tier1_spec(&binary);
 
     let rendered = render_macos_launchd_plist(&spec).expect("render plist");
     log.record(rendered.clone());
@@ -136,11 +152,20 @@ fn macos_plist_render_and_file_install_are_deterministic() {
     assert!(rendered.contains("<key>RunAtLoad</key>"), "{}", log.hint());
 
     let paths = AutostartPaths::for_test(temp.path().join("home"), None);
-    let report = install_macos(&spec, &paths).expect("install macos");
+    let runner = RecordingRunner::default();
+    let report = install_macos(&spec, &paths, &runner).expect("install macos");
     log.record(format!("install_report={report:?}"));
-    assert!(paths.macos_plist_path().exists(), "{}", log.hint());
-    uninstall_macos(&paths).expect("uninstall macos");
-    assert!(!paths.macos_plist_path().exists(), "{}", log.hint());
+    assert!(
+        paths.macos_plist_path(&TIER1_APP).exists(),
+        "{}",
+        log.hint()
+    );
+    uninstall_macos(&spec, &paths, &runner).expect("uninstall macos");
+    assert!(
+        !paths.macos_plist_path(&TIER1_APP).exists(),
+        "{}",
+        log.hint()
+    );
 }
 
 #[test]
@@ -150,7 +175,8 @@ fn windows_run_key_install_and_uninstall_use_injected_runner() {
     let binary = temp.path().join("Agent Harbor").join("ah-tier1.exe");
     fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
     fs::write(&binary, b"fake").expect("write fake binary");
-    let spec = AutostartSpec::new(&binary);
+    let spec = tier1_spec(&binary);
+    let paths = AutostartPaths::for_test(temp.path().join("home"), None);
     let runner = RecordingRunner::default();
 
     assert_eq!(
@@ -159,7 +185,7 @@ fn windows_run_key_install_and_uninstall_use_injected_runner() {
         "{}",
         log.hint()
     );
-    let install_command = windows_install_command(&spec).expect("install command");
+    let install_command = windows_install_command(&spec, &paths).expect("install command");
     log.record(format!("install_command={install_command:?}"));
     assert_eq!(install_command.program, "reg", "{}", log.hint());
     assert!(
@@ -168,8 +194,8 @@ fn windows_run_key_install_and_uninstall_use_injected_runner() {
         log.hint()
     );
 
-    let install_report = install_windows(&spec, &runner).expect("install windows");
-    let uninstall_report = uninstall_windows(&runner).expect("uninstall windows");
+    let install_report = install_windows(&spec, &paths, &runner).expect("install windows");
+    let uninstall_report = uninstall_windows(&spec, &paths, &runner).expect("uninstall windows");
     log.record(format!("install_report={install_report:?}"));
     log.record(format!("uninstall_report={uninstall_report:?}"));
     assert_eq!(
@@ -185,21 +211,92 @@ fn windows_run_key_install_and_uninstall_use_injected_runner() {
         log.hint()
     );
 
+    // The status probe reads the key back through the same runner, so filter to
+    // the two mutations rather than pinning a total that now includes queries.
     let commands = runner.commands.lock().expect("commands mutex");
-    assert_eq!(commands.len(), 2, "{}", log.hint());
-    assert_eq!(commands[0].args[0], "add", "{}", log.hint());
-    assert_eq!(commands[1].args[0], "delete", "{}", log.hint());
+    let mutations: Vec<&CommandSpec> = commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command.args.first().map(String::as_str),
+                Some("add" | "delete")
+            )
+        })
+        .collect();
+    assert_eq!(mutations.len(), 2, "{}", log.hint());
+    assert_eq!(mutations[0].args[0], "add", "{}", log.hint());
+    assert_eq!(mutations[1].args[0], "delete", "{}", log.hint());
 }
 
+/// Records every command and emulates the one piece of state the Windows
+/// backend reads back: the `HKCU\…\Run` value it just wrote.
+///
+/// Emulating rather than stubbing matters — `enable` classifies its own action
+/// by first asking the registry what is there, so a runner that answered
+/// "nothing" to every query would make a rewrite indistinguishable from a fresh
+/// install.
 #[derive(Default)]
 struct RecordingRunner {
     commands: Mutex<Vec<CommandSpec>>,
+    run_value: Mutex<Option<(String, String)>>,
 }
 
 impl CommandRunner for RecordingRunner {
-    fn run(&self, command: &CommandSpec) -> anyhow::Result<()> {
+    fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
         self.commands.lock().expect("commands mutex").push(command.clone());
-        Ok(())
+        let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+        if command.program != "reg" {
+            // systemctl / launchctl / loginctl in this harness: report "not
+            // available" so the engine falls back to the on-disk truth, which
+            // is what these tests are pinning.
+            return Ok(CommandOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        match args.first().copied() {
+            Some("add") => {
+                let name = args.get(3).copied().unwrap_or_default().to_owned();
+                let data = args.get(7).copied().unwrap_or_default().to_owned();
+                *self.run_value.lock().expect("run value mutex") = Some((name, data));
+                Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            Some("delete") => {
+                *self.run_value.lock().expect("run value mutex") = None;
+                Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            Some("query") => match self.run_value.lock().expect("run value mutex").clone() {
+                Some((name, data)) => Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: format!(
+                        "{}\n    {name}    REG_SZ    {data}\n",
+                        ah_tier1::WINDOWS_RUN_KEY_PATH
+                    ),
+                    stderr: String::new(),
+                }),
+                None => Ok(CommandOutput {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr:
+                        "ERROR: The system was unable to find the specified registry key or value."
+                            .to_owned(),
+                }),
+            },
+            _ => Ok(CommandOutput {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        }
     }
 }
 

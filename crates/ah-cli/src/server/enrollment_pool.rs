@@ -291,15 +291,20 @@ pub enum RemintRefusal {
     },
 }
 
+/// The sentence a recorded [`RemintRefusal::PolicyDenied`] starts with.
+///
+/// `ah daemon remote-tasks status` has to tell "the tenant withholds this verb"
+/// apart from "the network was down" while reading a row that only carries the
+/// rendered string. A shared constant is what keeps the writer and the reader
+/// from drifting into two different sentences.
+pub const POLICY_DENIED_MARKER: &str = "self-enrollment is withheld by organization policy";
+
 impl std::fmt::Display for RemintRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transient(err) => write!(f, "{err:#}"),
             Self::PolicyDenied { policy, detail } => {
-                write!(
-                    f,
-                    "self-enrollment is withheld by organization policy `{policy}`: {detail}"
-                )
+                write!(f, "{POLICY_DENIED_MARKER} `{policy}`: {detail}")
             }
         }
     }

@@ -45,6 +45,48 @@ if is_final_removal "$@"; then
   fi
 fi
 
+# Remove the uninstalling user's per-user login registration.
+#
+# Packaging.md §"Installed Services vs. Activated Modes": a postinstall MUST NOT
+# register a login item, and uninstall MUST remove one, "since nothing else
+# will". The asymmetry is deliberate — the registration is written by
+# `ah daemon autostart enable` / `ah-tier1 install` under the user's own
+# ~/.config, so nothing in the package's file list covers it and it would
+# otherwise survive as a unit pointing at a binary that is gone.
+#
+# Only the *uninstalling* user's registration is removed. Walking every home
+# directory on the machine would be a package deciding something for accounts
+# whose owners did not run this command.
+if is_final_removal "$@"; then
+  # $SUDO_USER is the human who ran `sudo apt remove`; $AH_UNINSTALL_HOME is the
+  # test seam. Fall back to $HOME only when there is no sudo indirection, so a
+  # root-owned $HOME does not stand in for a real user's profile.
+  uninstall_home="${AH_UNINSTALL_HOME:-}"
+  if [ -z "$uninstall_home" ] && [ -n "${SUDO_USER:-}" ]; then
+    uninstall_home=$(eval echo "~${SUDO_USER}")
+  fi
+  # Only fall back to $HOME when this really is a package removal running as
+  # root. Without the euid guard, a maintainer-script test invoked by a
+  # developer would delete that developer's own login items.
+  if [ -z "$uninstall_home" ] && [ -z "${SUDO_USER:-}" ] && [ "$(id -u)" = "0" ]; then
+    uninstall_home="${HOME:-}"
+  fi
+
+  if [ -n "$uninstall_home" ] && [ -d "$uninstall_home" ]; then
+    unit_dir="${XDG_CONFIG_HOME:-$uninstall_home/.config}/systemd/user"
+    for unit in agent-harbor-daemon.service agent-harbor-tier1.service; do
+      rm -f "$unit_dir/$unit" 2>/dev/null || true
+      rm -f "$unit_dir/default.target.wants/$unit" 2>/dev/null || true
+    done
+    # macOS profiles can exist on a machine served by these archives too
+    # (Homebrew on Linux aside, the cask's `zap` covers the normal path); the
+    # LaunchAgents are cheap to clear and harmless when absent.
+    for label in com.agent-harbor.daemon com.agent-harbor.tier1; do
+      rm -f "$uninstall_home/Library/LaunchAgents/$label.plist" 2>/dev/null || true
+    done
+  fi
+fi
+
 # Clean up any legacy ld.so.conf file from older package versions
 rm -f /etc/ld.so.conf.d/agent-harbor.conf 2>/dev/null || true
 

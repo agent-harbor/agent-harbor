@@ -65,6 +65,17 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "#### ah lint",
         argv: &["lint"],
     },
+    // Fleet Connect M4's two resident-mode switches. Both are documented by one
+    // block, because they are one contract with two subjects, and both accept
+    // the same single flag.
+    DocumentedCommand {
+        heading: "#### ah daemon autostart / ah daemon remote-tasks",
+        argv: &["daemon", "autostart"],
+    },
+    DocumentedCommand {
+        heading: "#### ah daemon autostart / ah daemon remote-tasks",
+        argv: &["daemon", "remote-tasks"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

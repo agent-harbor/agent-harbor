@@ -45,6 +45,7 @@ pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;
 pub mod repositories_enumerator;
 pub mod repository;
+pub mod resident;
 pub mod rest_task_manager;
 pub mod server_lifecycle;
 pub mod session;
