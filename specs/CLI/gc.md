@@ -4,11 +4,11 @@
 
 ---
 
-### 13) Garbage Collection (`ah gc ...`)
+## 13) Garbage Collection (`ah gc ...`)
 
 Commands for garbage-collecting cached resources. Currently supports starting-point cache cleanup.
 
-#### ah gc starting-points
+### ah gc starting-points
 
 ```text
 ah gc starting-points [OPTIONS]
@@ -64,7 +64,6 @@ ah gc starting-points --json
 ah gc starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

@@ -4,7 +4,7 @@
 
 ---
 
-#### ah manager
+## ah manager
 
 ```text
 ah manager status [--remote-server <URL>]
@@ -19,7 +19,7 @@ ah manager channels [--remote-server <URL>] test <CHANNEL_ID>
 Only the manager status and channel endpoints listed above are implemented for
 REST in M18. SDK-scoped manager APIs planned for M19 are not exposed here.
 
-##### Joining a chat network (Telegram / Slack / Discord)
+### Joining a chat network (Telegram / Slack / Discord)
 
 The chat-network commands below let an authenticated user bind their AH
 identity to a personal chat with the platform bot, or bind a group room
@@ -76,7 +76,7 @@ companion — it's a chat-side operation.
 group-chat_ bindings (the `chat_room_bindings` table). Workspace admins
 use `revoke` to disconnect a room.
 
-###### Examples
+#### Examples
 
 ```text
 # Set up Telegram for myself (private chat).
@@ -104,7 +104,7 @@ $ ah manager rooms revoke r-21
 Revoked binding r-21.  The bot will leave the room on next inbound.
 ```
 
-###### Operator overrides (channel CRUD vs. user-facing onboarding)
+#### Operator overrides (channel CRUD vs. user-facing onboarding)
 
 The `ah manager channels` commands earlier in this section operate on
 the _bot itself_ (token, transport mode, public URL) and are used by
@@ -114,13 +114,11 @@ team member. The two surfaces don't overlap: a tenant admin uses
 `channels` to set up a branded bot once, then each user uses `join` to
 connect themselves to it.
 
-
-
-### 17) Manager Agent (`ah manager`)
+## 17) Manager Agent (`ah manager`)
 
 Commands for managing the workspace's [Manager Agent](../Manager-Agent.md) and its communication channels. See [Communication-Channels.md](../Communication-Channels.md). The Manager Agent supports two execution modes — **transparent workspace** and **opaque API** — described in [Long-Horizon-Task-Execution.md § Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes).
 
-#### ah manager join
+### ah manager join
 
 ```text
 ah manager join <CHANNEL_TYPE> [OPTIONS]
@@ -134,7 +132,7 @@ CHANNEL TYPES
   email        --smtp-host <HOST> --from <ADDR> --to <ADDR>
 ```
 
-#### ah manager channels
+### ah manager channels
 
 ```text
 ah manager channels
@@ -143,7 +141,7 @@ DESCRIPTION
   List registered communication channels and their status.
 ```
 
-#### ah manager leave
+### ah manager leave
 
 ```text
 ah manager leave <CHANNEL_TYPE>
@@ -152,7 +150,6 @@ DESCRIPTION
   Unregister a communication channel.
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
