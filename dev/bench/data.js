@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789773592620,
+  "lastUpdate": 1789784693553,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -5114,6 +5114,192 @@ window.BENCHMARK_DATA = {
             "value": 290.55,
             "unit": "ms",
             "extra": "291 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "578dee800ee5da0d05839ddc066393106511340c",
+          "message": "feat(computer-use): implement the macOS desktop_sr_* verbs and prove schema conformance (M3.b3)\n\n`desktop_tree --app` returned a launching application's empty tree as success.\nA process is answerable by `--app` the instant it is launched, but its\n`AXUIElement` vends nothing until it has built its UI. In that window\n`build_node` read no `AXRole`, fell back to `unknown`, found no children, and\nthe single-application branch returned that as exit 0:\n\n    {\"path\":\"/VoiceOver_Utility\",\"role\":\"unknown\",\"name\":\"\",\"states\":[],\n     \"actions\":[],\"children\":[]}\n\nMeasured on a freshly booted guest: exactly that 120-byte document for the\nfirst ~3s after `open -a 'VoiceOver Utility'`, then the real ~179 KB tree. The\ndesktop-wide branch had always skipped processes answering no `AXRole` rather\nthan emitting empty nodes; the `--app` branch applied no such test. It now\napplies the same one via `application_tree_is_unreadable` and reports it —\nnaming the application and pid — instead of swallowing it. This is the\nsingle-application branch adopting the desktop-wide branch's existing\nsemantics, not a new rule.\n\nThe shell side retries that named condition rather than a silence. `vo_tree`\nand `vo_wait_for` replace the fixed `sleep 12` with a 45s-bounded wait that\nre-reads every 3s, and on exhaustion print the last exit status, the *captured*\nstderr, and a dump of the roles and names that were present. The previous code\ndiscarded stderr and lost the exit status to command substitution, so a caller\nsaw only an empty variable. Because the CLI now fails loudly, the retry cannot\nmask a genuine \"VoiceOver Utility is not reachable\" — that still fails the\nsuite, with its own message, after the deadline.\n\n`sr-stop` and `SpeechCaptureManager::stop()` were no-ops against VoiceOver by\ntwo separate mechanisms. `sr-stop` ran `pkill -f orca` on every platform, which\nnever matched VoiceOver and, being a whole-command-line substring match, could\nmatch an unrelated process on a developer's Mac; it now targets\n`SCREEN_READER_KILL_PATTERN`. `stop()` re-ran `VoiceOverStarter`, which despite\nbeing documented as a toggle leaves a running VoiceOver's pid untouched\n(measured across three consecutive invocations on 26.5); it now uses\n`voiceover_teardown_argv()`. The two paths are distinct — a capture killed by\nsignal never reaches `stop()` — so fixing the first did not reach the second.\n\n`sr-navigate` and `sr-speak-element` both began with\n`bail!(\"only supported on Linux\")` and are now implemented. `sr-navigate`\ndrives VoiceOver's own cursor with Control-Option, not Orca's `Tab`, which\nmoves application focus that VoiceOver merely follows; every combination is\nre-parsed by the key substrate's own parser in a unit test, so a spelling this\nplatform cannot press fails at `cargo test` rather than inside a dispatched\nlaunchd job. `sr-speak-element` focuses rather than clicks, so pointing it at a\n\"Delete\" button does not delete something in order to hear its name.\n\nSchema conformance is proven by comparison, not by inspection: deserializing\nthrough `SpeechEvent` proves little, because serde accepts unknown fields\nsilently. The emitted field set is extracted from all four definitions — the\nLinux speech-dispatcher module, the macOS provider, the macOS notification path\nand the shared Rust struct — and required to be equal, with a mutated copy of\none tap as the comparator's own control.\n\nConcurrency is proven by enforced interleaving rather than by a sequential run\nthat happens to pass: `sr-assert-speech` starts against a deleted capture log\nand is required to be *still blocked with nothing captured* at the moment\nautomation begins; only then is the form submitted through the desktop\nautomation API. The submit's effect is read back through the tree rather than\nthrough the speech, so \"the submit happened\" and \"the speech was captured\" are\nnot the same observation, and the identical automation with VoiceOver stopped\nmust capture nothing.\n\nOne question is left open. VoiceOver acts on a synthetic Control-Option\nkeystroke on some guests and on none at all on others — deterministic within a\nguest, variable across guests, measured speech-free via VO-F8 rather than\ninferred from a silent log. Two hypotheses remain live and this milestone does\nnot choose between them: that VoiceOver reads held-modifier state\n`CGEventSetFlags` does not set, or that it reads event flags in both cases and\nsomething else decides whether a VO command registers. The cheap falsifying\nexperiment is blocked on this image — System Events is the only route posting\nreal modifier events without touching `press_key`, and the image's revoked\nautomation grants stop `osascript` (-1712, then -609) — so the deliverable\nstays `[-]` and the expensive experiment is recorded as an outstanding task.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-19T04:57:03+03:00",
+          "tree_id": "0e5533bb21bebd2817361ac3b8d91b38948292df",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/578dee800ee5da0d05839ddc066393106511340c"
+        },
+        "date": 1789784691765,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2021.05,
+            "unit": "ms",
+            "extra": "2021 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2021.05,
+            "unit": "ms",
+            "extra": "2021 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2013.26,
+            "unit": "ms",
+            "extra": "2013 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.79,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1986.63,
+            "unit": "ms",
+            "extra": "1987 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.35,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 314.32,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 314.32,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 513.61,
+            "unit": "ms",
+            "extra": "514 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 91.9,
+            "unit": "ms",
+            "extra": "92 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 125.55,
+            "unit": "ms",
+            "extra": "126 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 297.3,
+            "unit": "ms",
+            "extra": "297 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 113.82,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 113.82,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 498.99,
+            "unit": "ms",
+            "extra": "499 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 88.19,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 116.79,
+            "unit": "ms",
+            "extra": "117 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 294,
+            "unit": "ms",
+            "extra": "294 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
