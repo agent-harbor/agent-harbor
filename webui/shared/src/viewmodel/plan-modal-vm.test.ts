@@ -98,9 +98,7 @@ describe('PlanModalVM — output path inference', () => {
       'Add per-tenant Postgres sharding to the billing service',
       DEFAULT_OUTPUT_DIRECTORY,
     );
-    expect(inferred).toBe(
-      'milestones/per-tenant-postgres-sharding-billing-service.milestones.org',
-    );
+    expect(inferred).toBe('milestones/per-tenant-postgres-sharding-billing-service.milestones.org');
   });
 
   it('drops the leading verb prefix', () => {
@@ -118,9 +116,7 @@ describe('PlanModalVM — output path inference', () => {
     expect(vm.outputPreview).toBe('<inferred from goal>');
 
     vm.update({ goal: 'Add per-tenant Postgres sharding to billing' });
-    expect(vm.outputPreview).toBe(
-      'milestones/per-tenant-postgres-sharding-billing.milestones.org',
-    );
+    expect(vm.outputPreview).toBe('milestones/per-tenant-postgres-sharding-billing.milestones.org');
   });
 
   it('honours an explicit override when set', () => {

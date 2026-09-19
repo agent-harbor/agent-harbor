@@ -72,10 +72,10 @@ rounds can ground their findings on real files.
 
 ## 3. Expected outputs
 
-| Artefact       | Path                                                             | Notes                                                                                |
-| -------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Artefact       | Path                                                      | Notes                                                                                |
+| -------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | Milestone file | `specs/CLI-FS-Snapshot-Provider-Selection.milestones.org` | Inferred from the goal text (kebab-cased per the IP-M3 rule).                        |
-| Exit code      | `0` when the agent reports a clean milestone file                | A non-zero exit indicates the agent itself failed (provider error, abort, or crash). |
+| Exit code      | `0` when the agent reports a clean milestone file         | A non-zero exit indicates the agent itself failed (provider error, abort, or crash). |
 
 If the agent decides to record outstanding concerns it does so in the
 produced milestone file's `Known issues` section; that decision lives
