@@ -176,7 +176,7 @@ read-write):
 | Host path                            | Guest mount name | Mode | Why                                                                                                                               |
 | ------------------------------------ | ---------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `~/.config/agent-harbor`             | `ah-config`      | rw   | AH credentials store + accounts.toml (per Credentials-Management). RW so `last_used`/`status` updates from VM activity flow back. |
-| `~/.config/agent-harbor/agent-homes` | `agent-homes`    | rw   | Pre-existing AH-managed per-agent homes ([Credentials-Management M5](../milestones/Credentials-Management.status.md)).                          |
+| `~/.config/agent-harbor/agent-homes` | `agent-homes`    | rw   | Pre-existing AH-managed per-agent homes ([Credentials-Management M5](../milestones/Credentials-Management.status.md)).            |
 | `~/.codex`                           | `codex-home`     | rw   | Codex CLI per-user state; tokens refresh requires write.                                                                          |
 | `~/.claude`                          | `claude-home`    | rw   | Claude Code per-user state; OAuth tokens refresh.                                                                                 |
 | `~/.config/gemini-cli`               | `gemini-config`  | rw   | Google OAuth tokens refresh.                                                                                                      |
