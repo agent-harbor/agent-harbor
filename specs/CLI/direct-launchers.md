@@ -4,7 +4,7 @@
 
 ---
 
-### 20) Direct Agent Launchers (`ah codex`, `ah claude`, …)
+## 20) Direct Agent Launchers (`ah codex`, `ah claude`, …)
 
 Top-level commands that launch specific third-party agent software directly with sandbox, recording, and agent configuration handled automatically. Each agent gets its own subcommand. `ah amp` and `ah qwen` are the same class of command as `ah codex`, `ah claude`, `ah gemini`, and the other `ah <agent>` launchers.
 
@@ -163,7 +163,7 @@ EXAMPLES
   ah claude --role-with reviewer:spec-review "Implement and review the change"
 ```
 
-### 20a) Provisional Implemented Command Inventory
+## 20a) Provisional Implemented Command Inventory
 
 The following top-level command groups are implemented but remain provisional in this CLI spec until reviewed and accepted or replaced by a user-facing alternative:
 
@@ -176,7 +176,6 @@ The following top-level command groups are implemented but remain provisional in
 - `ah voice`: voice pipeline debugging commands.
 - `ah acp`: ACP access-point bridge/client plumbing, separate from the accepted `ah tui acp-client` entrypoint.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

@@ -2,13 +2,13 @@
 
 <!-- cspell:words gcroots -->
 
-### Overview
+## Overview
 
 The AH CLI (`ah`) unifies local and remote workflows for launching and managing agent coding sessions. Running `ah` with no subcommands starts the user's preferred UI: the `ui` configuration key selects `tui` or `webui`, and the built-in default is `tui`. Subcommands provide scriptable operations for task/session lifecycle, configuration, repository management, and developer ergonomics.
 
 The CLI honors the layered configuration model in [Configuration](../Configuration.md) (system, user, repo, repo-user, env, CLI flags). Flags map from config keys using the `--a-b-c` convention and env var prefix `AH_`.
 
-#### Implementation Approach
+### Implementation Approach
 
 The AH CLI will be implemented in Rust using the Ratatui library for the TUI components. All core functionality will be developed as reusable Rust crate(s) with a clean separation of concerns:
 
@@ -17,7 +17,7 @@ The AH CLI will be implemented in Rust using the Ratatui library for the TUI com
 
 This architecture ensures maximum reusability - the core functionality can be used by different front-ends (TUI, WebUI, other CLIs) while maintaining consistent behavior and state management.
 
-#### CLI Parsing and User Experience
+### CLI Parsing and User Experience
 
 - The CLI parsing, help screens, and shell autocompletions are implemented using the **Clap** Rust crate and its companion crates:
 
@@ -30,7 +30,7 @@ All CLI commands use Clap's derive API for type-safe argument parsing, ensuring 
 
 See the clap guide: [How-to-use-clap](../../docs/research/How-to-use-clap.md).
 
-#### Documentation conventions (help text baseline)
+### Documentation conventions (help text baseline)
 
 To keep the CLI spec and generated help aligned, every command section in this document MUST include the following, mirroring guidance from the [Rust CLI book](https://rust-cli.github.io/book/in-depth/docs.html) and the [Better CLI help page](https://bettercli.org/design/cli-help-page/).
 
@@ -44,7 +44,7 @@ When a command set is defined elsewhere (e.g., sandboxing or repo tooling), link
 
 Shell completions are provided via the `ah shell-completion` command group. They can be installed with `ah shell-completion install` or printed with `ah shell-completion script [shell]`.
 
-### Primary Goals
+## Primary Goals
 
 - One tool for both the TUI dashboard and automation-ready commands
 - First-class support for:
@@ -54,7 +54,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - Devcontainers and local runtimes (including nosandbox, policy-gated)
   - IDE integrations (VS Code, Cursor, Windsurf) and terminal-based agents
 
-### Modes of Operation
+## Modes of Operation
 
 - **Local vs Remote:** Local mode manages state with a local SQLite DB and runs tasks on the current machine; see [Local-Mode](../Local-Mode.md). Remote mode targets an Agent Harbor REST service; the CLI becomes a thin client while execution/state live on the server; see [Remote-Mode](../Remote-Mode.md).
 - **TUI vs WebUI:** `ah` can start either a terminal dashboard (TUI) or open the WebUI. The UIs present the same concepts (tasks, sessions, logs, time‑travel) with different affordances. See [TUI-PRD](../TUI-PRD.md) and [WebUI-PRD](../WebUI-PRD.md).
@@ -62,7 +62,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
 - **Fleets combine local and remote:** [Multi-OS testing fleets](../Multi-OS-Testing.md) can mix local and remote agents. For example, a local Linux container leader may have remote followers (e.g., a Windows VM on a server). The `ah` client and server may need to orchestrate together the connectivity between all the machines in the fleet.
 - **Sandbox profiles (orthogonal):** When launching locally, sandbox profiles define the isolation level (local, container, VM, or nosandbox per policy). Local sandboxing is supported on Linux (using namespaces and seccomp) and macOS (using Seatbelt profiles and Endpoint Security). See [Sandbox-Profiles](../Sandbox-Profiles.md) and configuration mapping below.
 
-### Global Behavior and Flags
+## Global Behavior and Flags
 
 - `ah` (no args): Launches the preferred UI. Config key `ui` controls whether this is `tui` or `webui`; built-in default is `tui`.
 - Actual top-level global flags:
@@ -90,50 +90,49 @@ Shell completions are provided via the `ah shell-completion` command group. They
 - Shared REST client flags are accepted by REST-backed command groups, not by every subcommand: `--remote-server <NAME|URL>`, `--api-key <KEY>`, and `--bearer-token <TOKEN>`.
 - Command-local flags include `--workspace`, `--multiplexer`, `--working-copy`, and `--overlay-materialization`; they are documented on the command groups that accept them.
 
-### Subcommands
+## Subcommands
 
-
-### Subcommand Index
+## Subcommand Index
 
 The subcommands of `ah` are detailed in dedicated specification documents:
 
-| Command Group | Specification | Summary |
-| --- | --- | --- |
-| `ah server` | [server.md](./server.md) | Long-lived server, package activation hooks, enrollment agent, worker daemons, and fleet orchestration |
-| `ah` / `ah tui` | [tui.md](./tui.md) | Terminal user interface, Arena mode, and multiplexer integration |
-| `ah task` | [task.md](./task.md) | Task creation, execution locations, scheduled tasks, and remote runs |
-| `ah session` | [session.md](./session.md) | Session lifecycle, interactive driving, sharing, viewing, diffs, and timeline |
-| `ah snapshot` / `ah branch` | [snapshot.md](./snapshot.md) | Filesystem snapshots, branching, feedback, and REST parity matrix |
-| `ah manager` | [manager.md](./manager.md) | Manager agent channels and chat network onboarding |
-| `ah repo` / `ah project` | [repo.md](./repo.md) | Repository discovery, instructions, health checks, and browser profiles |
-| `ah runtime` | [runtime.md](./runtime.md) | Runtime agent and host capability inspection |
-| `ah config` | [config.md](./config.md) | Layered configuration inspection and editing |
-| `ah service` / `ah webui` | [webui.md](./webui.md) | Local service and WebUI launcher convenience commands |
-| `ah shell-completion` | [completion.md](./completion.md) | Shell autocompletion script generation and installation |
-| `ah bundle` / `ah ask` / `ah research` / `ah spec` / `ah plan` / `ah implement` | [ai-workflow.md](./ai-workflow.md) | AI research campaigns, bundle creation, and spec/plan workflows |
-| `ah chat` / `ah cloud-agent` | [chat.md](./chat.md) | Cloud LLM chat and ephemeral agent sessions |
-| `ah vm` | [vm.md](./vm.md) | VM management, lifecycle, recipes, and virtualization drivers |
-| `ah executor` | [executor.md](./executor.md) | Remote executor management, status, and draining |
-| `ah gc` | [gc.md](./gc.md) | Garbage collection of workspaces, sessions, and snapshots |
-| `ah search` | [search.md](./search.md) | Semantic indexing and repository search |
-| `ah lint` | [lint.md](./lint.md) | Specification and milestone linting gates |
-| `ah milestone` | [milestone.md](./milestone.md) | Milestone tracking, status queries, and verification gates |
-| `ah voice` | [voice.md](./voice.md) | Voice interface and transcription channels |
-| `ah workspace` | [workspace.md](./workspace.md) | Workspace allocation, isolation modes, and path management |
-| `ah <agent>` (direct launchers) | [direct-launchers.md](./direct-launchers.md) | Direct launchers for Claude, Codex, Gemini, Copilot, Cursor, Goose |
-| `ah code` | [code.md](./code.md) | Direct coding agent launcher |
-| `ah review` | [review.md](./review.md) | Automated code review workflows |
-| `ah system` | [system.md](./system.md) | System-level configuration and hardware inspection |
+| Command Group                                                                   | Specification                                | Summary                                                                                                |
+| ------------------------------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `ah server`                                                                     | [server.md](./server.md)                     | Long-lived server, package activation hooks, enrollment agent, worker daemons, and fleet orchestration |
+| `ah` / `ah tui`                                                                 | [tui.md](./tui.md)                           | Terminal user interface, Arena mode, and multiplexer integration                                       |
+| `ah task`                                                                       | [task.md](./task.md)                         | Task creation, execution locations, scheduled tasks, and remote runs                                   |
+| `ah session`                                                                    | [session.md](./session.md)                   | Session lifecycle, interactive driving, sharing, viewing, diffs, and timeline                          |
+| `ah snapshot` / `ah branch`                                                     | [snapshot.md](./snapshot.md)                 | Filesystem snapshots, branching, feedback, and REST parity matrix                                      |
+| `ah manager`                                                                    | [manager.md](./manager.md)                   | Manager agent channels and chat network onboarding                                                     |
+| `ah repo` / `ah project`                                                        | [repo.md](./repo.md)                         | Repository discovery, instructions, health checks, and browser profiles                                |
+| `ah runtime`                                                                    | [runtime.md](./runtime.md)                   | Runtime agent and host capability inspection                                                           |
+| `ah config`                                                                     | [config.md](./config.md)                     | Layered configuration inspection and editing                                                           |
+| `ah service` / `ah webui`                                                       | [webui.md](./webui.md)                       | Local service and WebUI launcher convenience commands                                                  |
+| `ah shell-completion`                                                           | [completion.md](./completion.md)             | Shell autocompletion script generation and installation                                                |
+| `ah bundle` / `ah ask` / `ah research` / `ah spec` / `ah plan` / `ah implement` | [ai-workflow.md](./ai-workflow.md)           | AI research campaigns, bundle creation, and spec/plan workflows                                        |
+| `ah chat` / `ah cloud-agent`                                                    | [chat.md](./chat.md)                         | Cloud LLM chat and ephemeral agent sessions                                                            |
+| `ah vm`                                                                         | [vm.md](./vm.md)                             | VM management, lifecycle, recipes, and virtualization drivers                                          |
+| `ah executor`                                                                   | [executor.md](./executor.md)                 | Remote executor management, status, and draining                                                       |
+| `ah gc`                                                                         | [gc.md](./gc.md)                             | Garbage collection of workspaces, sessions, and snapshots                                              |
+| `ah search`                                                                     | [search.md](./search.md)                     | Semantic indexing and repository search                                                                |
+| `ah lint`                                                                       | [lint.md](./lint.md)                         | Specification and milestone linting gates                                                              |
+| `ah milestone`                                                                  | [milestone.md](./milestone.md)               | Milestone tracking, status queries, and verification gates                                             |
+| `ah voice`                                                                      | [voice.md](./voice.md)                       | Voice interface and transcription channels                                                             |
+| `ah workspace`                                                                  | [workspace.md](./workspace.md)               | Workspace allocation, isolation modes, and path management                                             |
+| `ah <agent>` (direct launchers)                                                 | [direct-launchers.md](./direct-launchers.md) | Direct launchers for Claude, Codex, Gemini, Copilot, Cursor, Goose                                     |
+| `ah code`                                                                       | [code.md](./code.md)                         | Direct coding agent launcher                                                                           |
+| `ah review`                                                                     | [review.md](./review.md)                     | Automated code review workflows                                                                        |
+| `ah system`                                                                     | [system.md](./system.md)                     | System-level configuration and hardware inspection                                                     |
 
-### Local State
+## Local State
 
 Local enumeration and management of running sessions is backed by the canonical state database described in [State-Persistence.md](../State-Persistence.md). The SQLite database is authoritative for task and session records.
 
-### Server Lifecycle and Auto-Spawning
+## Server Lifecycle and Auto-Spawning
 
 `ah webui`, `ah server`, and CLI auto-spawning all invoke the shared server lifecycle in the codebase, with liveness recorded in `server.pid`.
 
-### Multiplexer Integration
+## Multiplexer Integration
 
 Selection:
 
@@ -155,7 +154,7 @@ Devcontainers:
 
 - When `runtime` is `devcontainer`, run the multiplexer and both panes inside the container context. The left pane starts a login shell or editor; the right follows the agent process output.
 
-### Runtime and Workspace Behavior
+## Runtime and Workspace Behavior
 
 - Snapshot selection (auto): ZFS → Btrfs → AgentHarborFS → Git. See [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
 - In-place runs: `--working-copy in-place` (or `working-copy = "in-place"`) executes directly on the user’s working copy. Snapshots remain available when the selected provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). If `--fs-snapshots disable` is set, snapshots are off regardless of working-copy mode. The updated flow above reflects that `fs-snapshots` can still be enabled in in‑place mode.
@@ -167,7 +166,7 @@ Commit step details:
 - If both are disabled for commits: skip the commit step entirely.
 - Disabled sandbox local runs require explicit `--sandbox disabled` and may be disabled by admin policy.
 
-### Session Workspace Recording
+## Session Workspace Recording
 
 Before spawning the agent process (local mode), AH writes to the local state DB:
 
@@ -182,12 +181,12 @@ Remote mode: the REST service records equivalent fields in its backend store; th
 
 - Delivery modes: PR, Branch push, Patch artifact (as in REST spec).
 
-### IDE and Terminal Agent Integration
+## IDE and Terminal Agent Integration
 
 - Launch IDEs using the `ah session run <SESSION_ID> <PROCESS> [ARGS...]` command, which executes the IDE within the session namespace. Example: `ah session run <SESSION_ID> vscode` or `ah session run <SESSION_ID> cursor`.
 - Terminal-based editor alongside the agent is still supported in the multiplexer layout (left pane), configurable via editor settings.
 
-### Examples
+## Examples
 
 Create a task locally and immediately open TUI window/panes:
 
@@ -260,13 +259,13 @@ Start local REST service and WebUI for a single developer:
 ah webui --local --port 8080 --rest http://127.0.0.1:8081
 ```
 
-### General Exit Codes
+## General Exit Codes
 
 - 0 success; non-zero on validation, environment, or network errors (with descriptive stderr messages).
 
-For detailed exit codes specific to the `ah task` command, see the [Exit Codes](#exit-codes) section above.
+For detailed exit codes specific to the `ah task` command, see the [Exit Codes](task.md#exit-codes) section.
 
-### Security Notes
+## Security Notes
 
 - Honors admin-enforced config. Secrets never printed. `nosandbox` runtime gated and requires explicit opt-in.
 

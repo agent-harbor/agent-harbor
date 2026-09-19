@@ -4,7 +4,7 @@
 
 ---
 
-### 22) Review (`ah review`)
+## 22) Review (`ah review`)
 
 ```text
 ah review <COMMAND> [OPTIONS]
@@ -209,7 +209,7 @@ EXAMPLES
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
-#### ah review milestone
+### ah review milestone
 
 ```text
 ah review milestone <ID> [FILE] [OPTIONS]
@@ -243,7 +243,6 @@ EXAMPLES
   ah review milestone M4 milestones/Adaptive-Execution-Loops.milestones.org
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

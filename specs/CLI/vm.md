@@ -4,7 +4,7 @@
 
 ---
 
-### 11) VM Management (`ah vm ...`)
+## 11) VM Management (`ah vm ...`)
 
 VM management commands for listing and controlling virtual machines across
 all available orchestrator backends (local: Tart, Lima, QEMU/KVM, Hyper-V;
@@ -52,7 +52,7 @@ See also: [Project-VM-Recipes.md](../Project-VM-Recipes.md),
 [Cloud-VM-Adapters.md](../Cloud-VM-Adapters.md),
 [Cloud-VM-Base-Images.md](../Cloud-VM-Base-Images.md).
 
-#### ah vm list
+### ah vm list
 
 ```text
 ah vm list [OPTIONS]
@@ -81,7 +81,7 @@ ah vm list --orchestrator lima
 ah vm list --json
 ```
 
-#### ah vm start
+### ah vm start
 
 ```text
 ah vm start <VM> [OPTIONS]
@@ -97,7 +97,7 @@ OPTIONS
   --orchestrator <NAME>   Restrict search to a specific orchestrator.
 ```
 
-#### ah vm stop
+### ah vm stop
 
 ```text
 ah vm stop <VM> [OPTIONS]
@@ -114,7 +114,7 @@ OPTIONS
   --force                 Force-stop the VM (immediate poweroff).
 ```
 
-#### ah vm delete
+### ah vm delete
 
 ```text
 ah vm delete <VM> [OPTIONS]
@@ -132,7 +132,7 @@ OPTIONS
   --force                 Force-delete: stop a running VM before deleting.
 ```
 
-#### ah vm snapshot
+### ah vm snapshot
 
 ```text
 ah vm snapshot create <VM> <NAME> [OPTIONS]
@@ -154,7 +154,7 @@ OPTIONS
 - `--orchestrator <NAME>`: Restrict operation to a specific orchestrator.
 - `--json`: Emit machine-readable JSON for supported output paths.
 
-#### ah vm build (SC4)
+### ah vm build (SC4)
 
 ```text
 ah vm build [OPTIONS]
@@ -211,7 +211,7 @@ See [Project-VM-Recipes.md](../Project-VM-Recipes.md) for the full recipe
 file format, cache key composition, stage DSL (`only_if`), retention
 policy, base lineage, and per-substrate behaviour.
 
-#### ah vm rebuild (SC4)
+### ah vm rebuild (SC4)
 
 ```text
 ah vm rebuild [RECIPE] [OPTIONS]
@@ -231,7 +231,7 @@ OPTIONS
   --tag <NAME>            Override the output image tag.
 ```
 
-#### ah vm gc (SC4)
+### ah vm gc (SC4)
 
 ```text
 ah vm gc [OPTIONS]
@@ -262,7 +262,7 @@ OUTPUT
     "Would delete:\n  <name> (<backend>)"  in --dry-run mode.
 ```
 
-#### ah vm promote (SC4)
+### ah vm promote (SC4)
 
 ```text
 ah vm promote <IMAGE> --to <TAG>
@@ -290,7 +290,7 @@ BEHAVIOR (SC22 C1a)
   not support tag_image" diagnostic.
 ```
 
-#### ah vm inspect (SC4)
+### ah vm inspect (SC4)
 
 ```text
 ah vm inspect <IMAGE> [OPTIONS]
@@ -348,7 +348,7 @@ OUTPUT
   back to this catalog remains tracked by SC4.
 ```
 
-#### ah vm shell (SC4)
+### ah vm shell (SC4)
 
 ```text
 ah vm shell <IMAGE> [OPTIONS]
@@ -376,7 +376,7 @@ BEHAVIOR (SC22 C1b)
   mutations.
 ```
 
-#### ah vm import (SC4)
+### ah vm import (SC4)
 
 ```text
 ah vm import <PATH> --as <NAME> [OPTIONS]
@@ -417,7 +417,7 @@ BEHAVIOR (SC22 C1c)
           `ah vm promote` when replacement is required.
 ```
 
-#### ah vm starting-point (SC11)
+### ah vm starting-point (SC11)
 
 ```text
 ah vm starting-point [OPTIONS]
@@ -484,7 +484,6 @@ When `--orchestrator auto` (the default), all backends available on the
 current platform are queried. If no orchestrators are available, the
 command fails with a descriptive error listing installation options.
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

@@ -4,9 +4,9 @@
 
 ---
 
-### 7) Config (Git-like)
+## 7) Config (Git-like)
 
-#### ah config
+### ah config
 
 ```text
 ah config [OPTIONS] [KEY [VALUE]]
@@ -36,7 +36,7 @@ The positional set/delete forms currently write user scope. `--user` is accepted
 
 **Examples:**
 
-#### ah config
+### ah config
 
 ```text
 ah config
@@ -45,7 +45,7 @@ DESCRIPTION
   List all configuration settings.
 ```
 
-#### ah config <KEY>
+### ah config <KEY>
 
 ```text
 ah config <KEY>
@@ -54,7 +54,7 @@ DESCRIPTION
   Get the value of a configuration key.
 ```
 
-#### ah config <KEY> <VALUE>
+### ah config <KEY> <VALUE>
 
 ```text
 ah config <KEY> <VALUE>
@@ -63,7 +63,7 @@ DESCRIPTION
   Set a configuration key to a value.
 ```
 
-#### ah config <KEY> --delete
+### ah config <KEY> --delete
 
 ```text
 ah config <KEY> --delete
@@ -72,7 +72,7 @@ DESCRIPTION
   Delete a configuration key.
 ```
 
-#### ah config --show-origin
+### ah config --show-origin
 
 ```text
 ah config --show-origin
@@ -81,7 +81,7 @@ DESCRIPTION
   Show configuration settings with their origin files.
 ```
 
-#### ah config --user <KEY> <VALUE>
+### ah config --user <KEY> <VALUE>
 
 ```text
 ah config --user <KEY> <VALUE>
@@ -92,7 +92,7 @@ DESCRIPTION
 
 Mirrors [Configuration.md](../Configuration.md) including provenance, precedence, and Windows behavior.
 
-#### ah config compatibility subcommands — Provisional
+### ah config compatibility subcommands — Provisional
 
 ```text
 ah config show [KEY] [--show-origin]
@@ -105,7 +105,7 @@ DESCRIPTION
 
 These subcommands are implemented compatibility forms around the same configuration loader. They remain provisional while the accepted Git-like positional surface is reviewed. `set --scope cli-config` writes through the file named by the top-level `--config <PATH>`.
 
-#### ah config reload
+### ah config reload
 
 ```text
 ah config reload [--subsystem <NAME>...] [--json]
@@ -129,7 +129,6 @@ EXAMPLES
   ah config reload --subsystem marketplace --json
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)

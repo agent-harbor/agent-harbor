@@ -4,11 +4,11 @@
 
 ---
 
-### 18) Voice (`ah voice`)
+## 18) Voice (`ah voice`)
 
 Developer and debugging commands for the voice processing pipeline. See [Voice-Channel.md](../Voice-Channel.md). For task submission via voice, use `ah task --voice-input`.
 
-#### ah voice record
+### ah voice record
 
 ```text
 ah voice record [OPTIONS]
@@ -20,7 +20,7 @@ OPTIONS
   --output <PATH>            Output file path (default: recording.wav)
 ```
 
-#### ah voice transcribe
+### ah voice transcribe
 
 ```text
 ah voice transcribe <FILE>
@@ -29,7 +29,7 @@ DESCRIPTION
   Transcribe an audio file using the configured ASR provider.
 ```
 
-#### ah voice correct
+### ah voice correct
 
 ```text
 ah voice correct <TEXT>
@@ -38,7 +38,7 @@ DESCRIPTION
   Test domain error correction on text input.
 ```
 
-#### ah voice rebuild-dictionary
+### ah voice rebuild-dictionary
 
 ```text
 ah voice rebuild-dictionary
@@ -47,7 +47,7 @@ DESCRIPTION
   Rebuild the domain dictionary from the Semantic Index vocabulary.
 ```
 
-#### ah voice voices
+### ah voice voices
 
 ```text
 ah voice voices
@@ -56,7 +56,6 @@ DESCRIPTION
   List available TTS voices.
 ```
 
-
-
 ---
+
 [← Back to CLI Overview](README.md)
