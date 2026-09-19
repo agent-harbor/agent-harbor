@@ -72,168 +72,168 @@ macro_rules! planned {
 pub const REQUIREMENT_TEST_MANIFEST: &[RequirementTestMapping] = &[
     planned!(
         "ASS-14.1",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         1,
         "test_session_supervision_start_intent_precedes_spawn"
     ),
     planned!(
         "ASS-14.2",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         2,
         "test_session_supervision_completion_requires_proof"
     ),
     planned!(
         "ASS-14.3",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         3,
         "test_session_supervision_decision_table_exhaustive"
     ),
     planned!(
         "ASS-14.4",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         4,
         "test_session_supervision_stale_epoch_outputs_rejected"
     ),
     planned!(
         "ASS-14.5",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         5,
         "test_session_supervision_native_resume_history_matrix"
     ),
     planned!(
         "ASS-14.6",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         6,
         "test_session_supervision_recovery_request_history_and_message_matrix"
     ),
     planned!(
         "ASS-14.7",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         7,
         "test_session_supervision_real_agent_process_loss_matrix"
     ),
     planned!(
         "ASS-14.8",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         8,
         "test_session_supervision_linux_service_boot_recovers"
     ),
     planned!(
         "ASS-14.9",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         9,
         "test_session_supervision_blocked_notification_deduplicated"
     ),
     planned!(
         "ASS-14.10",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         10,
         "test_session_supervision_prerequisite_local_vm_devcontainer_order"
     ),
     planned!(
         "ASS-14.11",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         11,
         "test_session_supervision_runtime_payload_pinned_while_dormant"
     ),
     planned!(
         "ASS-14.12",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         12,
         "test_session_supervision_continuation_crash_boundary_campaign"
     ),
     planned!(
         "ASS-14.13",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         13,
         "test_session_supervision_continuation_obligation_matrix"
     ),
     planned!(
         "ASS-14.14",
-        "specs/Public/Agent-Session-Supervision.md",
+        "specs/Agent-Session-Supervision.md",
         "14",
         14,
         "test_session_supervision_product_event_contract"
     ),
     planned!(
         "PSP-8.1",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         1,
         "test_session_supervision_prerequisite_unprivileged_reconciliation_matrix"
     ),
     planned!(
         "PSP-8.2",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         2,
         "test_session_supervision_prerequisite_human_bless_only"
     ),
     planned!(
         "PSP-8.3",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         3,
         "test_session_supervision_prerequisite_config_approval_digest"
     ),
     planned!(
         "PSP-8.4",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         4,
         "test_session_supervision_prerequisite_supervisor_crash_campaign"
     ),
     planned!(
         "PSP-8.5",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         5,
         "test_session_supervision_prerequisite_concurrent_sessions_run_once"
     ),
     planned!(
         "PSP-8.6",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         6,
         "test_session_supervision_prerequisite_hot_upgrade_adopts_state"
     ),
     planned!(
         "PSP-8.7",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         7,
         "test_session_supervision_prerequisite_privileged_drop_contract"
     ),
     planned!(
         "PSP-8.8",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         8,
         "test_session_supervision_prerequisite_failure_preserves_obligations"
     ),
     planned!(
         "PSP-8.9",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         9,
         "test_session_supervision_prerequisite_guest_profile_scope"
     ),
     planned!(
         "PSP-8.10",
-        "specs/Public/Privileged-Session-Prerequisites.md",
+        "specs/Privileged-Session-Prerequisites.md",
         "8",
         10,
         "test_session_supervision_windows_user_daemon_boot_recovers"

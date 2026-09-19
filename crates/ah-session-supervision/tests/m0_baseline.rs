@@ -456,19 +456,19 @@ fn file_sha256(path: &Path) -> String {
 }
 
 /// @tag session-supervision
-/// @spec specs/Public/Agent-Session-Supervision.md#14-acceptance-invariants
-/// @spec specs/Public/Privileged-Session-Prerequisites.md#8-acceptance-invariants
+/// @spec specs/Agent-Session-Supervision.md#14-acceptance-invariants
+/// @spec specs/Privileged-Session-Prerequisites.md#8-acceptance-invariants
 #[test]
 fn test_session_supervision_spec_traceability_complete() {
     let log = unique_log("test_session_supervision_spec_traceability_complete");
     let root = repository_root();
     let ass = acceptance_ids(
-        &root.join("specs/Public/Agent-Session-Supervision.md"),
+        &root.join("specs/Agent-Session-Supervision.md"),
         "14",
         "ASS",
     );
     let psp = acceptance_ids(
-        &root.join("specs/Public/Privileged-Session-Prerequisites.md"),
+        &root.join("specs/Privileged-Session-Prerequisites.md"),
         "8",
         "PSP",
     );
@@ -485,10 +485,7 @@ fn test_session_supervision_spec_traceability_complete() {
         log.display()
     );
     let expected: HashSet<_> = ass.union(&psp).cloned().collect();
-    let milestone_document = source(
-        &root,
-        "specs/Public/Agent-Session-Supervision.milestones.org",
-    );
+    let milestone_document = source(&root, "milestones/Agent-Session-Supervision.milestones.org");
     let registry = parse_milestone_verification_registry(&milestone_document)
         .unwrap_or_else(|error| panic!("invalid verification registry: {error:?}"));
     validate_requirement_manifest(REQUIREMENT_TEST_MANIFEST, &expected, &registry).unwrap_or_else(
