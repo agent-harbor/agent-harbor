@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789797027644,
+  "lastUpdate": 1789802067175,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -5486,6 +5486,192 @@ window.BENCHMARK_DATA = {
             "value": 298.12,
             "unit": "ms",
             "extra": "298 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "b8c299b45a951be5aa68cd8ce503ea2d73f787cd",
+          "message": "feat(computer-use): route windows and list-apps through the isolated session\n\nThe last two macOS verbs that still ran in the caller's context. On the managed\nimage that means an SSH child, which TCC attributes to sshd -- whose blanket\ngrants the image deliberately revokes -- so both verbs saw an impoverished view\nrather than failing.\n\nThey degrade differently, and the test's controls differ per verb because one\ncontrol would have been vacuous for the other. `windows` degrades loudly: it\nwalks AXUIElement, hits ensure_trusted() and exits 1, so it is compared\nroot-to-root. `list-apps` degrades silently for an unprivileged caller --\nempty array, exit 0, no stderr -- but `lsappinfo` answers for privilege rather\nthan for TCC identity, so a root-to-root comparison coincides and proves\nnothing. It is therefore compared against an unprivileged SSH child, and the\nroot coincidence is itself asserted so the day it stops holding the test says so\nrather than quietly weakening the check beside it.\n\nNo listing schema was promoted into ah-domain-types: `windows` has no Linux\nimplementation at all, and the two `list-apps` shapes describe different things\n(AT-SPI role/states/childCount versus Launch Services name/pid), so a shared\ntype would assert a contract the other platform never produces. Keeping them\nmacOS-local lets them carry deny_unknown_fields, which closes for these two\nverbs the additive-field gap the capture boundary documents it cannot catch.\n\nRouting is evidenced without reference to the payload, since `list-apps` output\nalone cannot distinguish dispatched from ran-here-as-root: the provisioner\npre-creates /var/tmp/agent-harbor/isolated at image-build time, but at run time\nnothing recreates it except IsolatedSession::dispatch, so the test removes it\nbefore each verb and requires the verb to bring it back.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-19T09:37:23+03:00",
+          "tree_id": "f377bb9459c50a908f30f407ac282562ca0ce578",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/b8c299b45a951be5aa68cd8ce503ea2d73f787cd"
+        },
+        "date": 1789802065536,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2072.88,
+            "unit": "ms",
+            "extra": "2073 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2072.88,
+            "unit": "ms",
+            "extra": "2073 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2029.52,
+            "unit": "ms",
+            "extra": "2030 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.55,
+            "unit": "ms",
+            "extra": "11 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2004.3,
+            "unit": "ms",
+            "extra": "2004 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.87,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.39,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.39,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 530.11,
+            "unit": "ms",
+            "extra": "530 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 94.8,
+            "unit": "ms",
+            "extra": "95 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 129.29,
+            "unit": "ms",
+            "extra": "129 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 305.41,
+            "unit": "ms",
+            "extra": "305 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 115.35,
+            "unit": "ms",
+            "extra": "115 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 115.35,
+            "unit": "ms",
+            "extra": "115 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 923.7,
+            "unit": "ms",
+            "extra": "924 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 152.72,
+            "unit": "ms",
+            "extra": "153 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 273.24,
+            "unit": "ms",
+            "extra": "273 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 473.54,
+            "unit": "ms",
+            "extra": "474 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
