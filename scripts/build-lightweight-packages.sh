@@ -306,18 +306,18 @@ build_package() {
   local pkg_file
   case "${format}" in
   deb)
-    pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${arch}.deb" -type f | head -1)
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${arch}.deb" -type f -print -quit 2>/dev/null || true)
     ;;
   rpm)
-    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f | head -1)
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f -print -quit 2>/dev/null || true)
     ;;
   archlinux)
     # Arch Linux packages use .pkg.tar.zst extension
-    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.pkg.tar.zst" -type f | head -1)
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.pkg.tar.zst" -type f -print -quit 2>/dev/null || true)
     ;;
   apk)
     # Alpine packages use .apk extension
-    pkg_file=$(find "${output_dir}" -name "${package}_${version}*.apk" -type f | head -1)
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*.apk" -type f -print -quit 2>/dev/null || true)
     ;;
   esac
 
