@@ -74,7 +74,7 @@
         "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
-        "sqlx-core-0.8.0" = "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=";
+        "sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
       };
 
       # Keep all workspace Rust packages on the same registry and git-source
