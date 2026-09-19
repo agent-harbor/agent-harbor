@@ -9498,7 +9498,12 @@ tags = ["latest"]
         const EXPECTED_LAYER4_OPTIONAL_HOST_FILES: u64 = 1;
         // `append_stage_host_files` in crates/ah-vm-recipe/src/docker.rs emits
         // exactly `RUN mkdir -p`, `COPY` and `RUN chmod` for every carrier that
-        // materializes, and all three are counted as filesystem layers.
+        // materializes, and all three are counted as filesystem layers. This is
+        // not taken on trust: because the optional carrier is deliberately never
+        // rendered below, the measurement alone would keep passing if the
+        // renderer's per-carrier cost changed, so the calibration render pins
+        // this constant against the real renderer (see
+        // `measured_layers_per_host_file`).
         const LAYERS_PER_MATERIALIZED_HOST_FILE: u64 = 3;
         // The budget must bound the WORST case, i.e. the checkout marker
         // carrier's private mkdir/COPY/chmod sequence plus every optional
@@ -9524,6 +9529,7 @@ tags = ["latest"]
             layer4: u64,
             layer4_mandatory: u64,
             layer4_optional_host_files: u64,
+            layers_per_materialized_host_file: u64,
             layer4_host_files: usize,
             known_chain_depth: u64,
             future_headroom: u64,
@@ -9702,9 +9708,18 @@ in
             // either, so render only the mandatory carriers -- identical on
             // every host -- and account for the optional carriers explicitly
             // against the reviewed worst case.
+            // Walk exactly the stage set the renderer walks.
+            // `materialize_stage_host_files` iterates
+            // `docker_execution_stages(recipe, FullGraph)`, i.e.
+            // `Recipe::execution_stages`; `derived_starting_point_recipe`
+            // clears both explicit stage groups and moves the derived stages
+            // into `recipe.stages`, so `execution_stages()` is `stages` here.
+            // Using the renderer's own accessor keeps the two in step if that
+            // ever stops being true, instead of charging three layers for an
+            // optional carrier that is never rendered.
             let optional_host_files = layer4_recipe
-                .stages
-                .iter()
+                .execution_stages()
+                .into_iter()
                 .flat_map(|stage| stage.host_files.iter())
                 .filter(|host_file| host_file.optional)
                 .count() as u64;
@@ -9727,12 +9742,70 @@ in
             .context("render production-derived Layer-4 Dockerfile")?;
             let mandatory_filesystem_layers =
                 generated_dockerfile_final_stage_filesystem_layers(&outcome.dockerfile)?;
+
+            // Calibrate `LAYERS_PER_MATERIALIZED_HOST_FILE` against the real
+            // renderer. The optional carrier is skipped in every environment
+            // this test exercises, so the arithmetic below would silently
+            // diverge from reality if `append_stage_host_files` ever stopped
+            // emitting exactly `RUN mkdir -p` / `COPY` / `RUN chmod` per
+            // materialized carrier. Render the mandatory recipe once more with
+            // one extra MANDATORY carrier -- a synthetic probe whose source is
+            // guaranteed to exist, appended to the same final stage that
+            // carries the real optional entry -- and measure the depth delta.
+            // The probe lives in its own recipe clone, its own build context
+            // and its own temporary directory, so it cannot perturb the
+            // measurement above or leak into the production render.
+            let calibration_context = tempfile::tempdir()
+                .context("create Layer-4 host-file calibration render context")?;
+            let calibration_source = calibration_context.path().join("layer4-carrier-probe");
+            std::fs::write(&calibration_source, b"layer4-carrier-probe\n")
+                .context("write Layer-4 host-file calibration probe")?;
+            let mut calibration_recipe = mandatory_recipe.clone();
+            calibration_recipe
+                .stages
+                .last_mut()
+                .context("derived Layer-4 recipe declares no stages to calibrate against")?
+                .host_files
+                .push(StageHostFile {
+                    // Same shape as the real optional carrier (an executable
+                    // blob under the build root), minus `strip`, which changes
+                    // the copied bytes but never the instruction count.
+                    source: calibration_source.to_string_lossy().into_owned(),
+                    dest: "/tmp/ah-vm-build/layer4-carrier-probe".to_string(),
+                    mode: "0755".to_string(),
+                    strip: false,
+                    cache_key: HostFileCacheKeyMode::Content,
+                    optional: false,
+                });
+            let calibration_outcome = ah_vm_recipe::build_devcontainer_image(
+                &calibration_recipe,
+                &root,
+                "ah-layer4-carrier-calibration-test:latest",
+                &ah_vm_recipe::DockerBuildOptions {
+                    build_context_dir: Some(calibration_context.path().join("context")),
+                    render_only: true,
+                    ..ah_vm_recipe::DockerBuildOptions::default()
+                },
+            )
+            .context("render Layer-4 host-file calibration Dockerfile")?;
+            let calibration_filesystem_layers = generated_dockerfile_final_stage_filesystem_layers(
+                &calibration_outcome.dockerfile,
+            )?;
+            let measured_layers_per_host_file = calibration_filesystem_layers
+                .checked_sub(mandatory_filesystem_layers)
+                .with_context(|| {
+                    format!(
+                        "adding one mandatory Layer-4 carrier reduced the rendered final-stage depth from {mandatory_filesystem_layers} to {calibration_filesystem_layers}"
+                    )
+                })?;
+
             let filesystem_layers = mandatory_filesystem_layers
                 + LAYERS_PER_MATERIALIZED_HOST_FILE * optional_host_files;
             evidence.push_str(&format!(
-                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\noptional-host-file-count={optional_host_files}\nmandatory-filesystem-layer-count={mandatory_filesystem_layers}\nworst-case-filesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}",
+                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\noptional-host-file-count={optional_host_files}\nmandatory-filesystem-layer-count={mandatory_filesystem_layers}\ncalibration-filesystem-layer-count={calibration_filesystem_layers}\nmeasured-layers-per-materialized-host-file={measured_layers_per_host_file}\nworst-case-filesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}\n\ncalibration-dockerfile:\n{}",
                 root.display(),
-                outcome.dockerfile
+                outcome.dockerfile,
+                calibration_outcome.dockerfile
             ));
             let known_downstream_depth = layer2_5 + layer3 + filesystem_layers;
             let known_chain_depth = layer2_max + known_downstream_depth;
@@ -9756,6 +9829,7 @@ in
                 layer4: filesystem_layers,
                 layer4_mandatory: mandatory_filesystem_layers,
                 layer4_optional_host_files: optional_host_files,
+                layers_per_materialized_host_file: measured_layers_per_host_file,
                 layer4_host_files: host_file_count,
                 known_chain_depth,
                 future_headroom,
@@ -9818,6 +9892,12 @@ in
             measured.layer4_host_files,
             EXPECTED_LAYER4_HOST_FILES,
             "the production Layer-4 host-file plan changed and its COPY budget must be reviewed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layers_per_materialized_host_file,
+            LAYERS_PER_MATERIALIZED_HOST_FILE,
+            "the renderer no longer emits {LAYERS_PER_MATERIALIZED_HOST_FILE} filesystem layers per materialized host file, so the Layer-4 worst-case arithmetic no longer describes the production image; {}",
             m66_log_context(&log_path)
         );
         assert_eq!(
