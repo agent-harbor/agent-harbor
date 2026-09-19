@@ -274,7 +274,6 @@ ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
-ah-server = { workspace = true }
 ah-devcontainer = { workspace = true }
 # Fleet Connect M0: `ah login --device-name` defaults to the hostname via
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
@@ -301,6 +300,7 @@ ah-sandbox = { workspace = true }
 # Agent-Capability-Model CM2: `ah session <feature>` resolves the session's agent
 # against the mode-aware capability model in ah-scenario-format.
 ah-scenario-format = { workspace = true }
+ah-server = { workspace = true }
 flate2 = "1"
 
 # UI and TUI dependencies
