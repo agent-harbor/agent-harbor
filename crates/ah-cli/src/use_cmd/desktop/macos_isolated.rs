@@ -717,8 +717,14 @@ impl IsolatedSession {
 ///
 /// The dispatch boundary is where a schema drifts silently, so what crosses it
 /// is deserialized through the shared M1.c type rather than read as JSON: an
-/// inner leg that grew a macOS-only field shape fails here, loudly, instead of
-/// being handed to a caller who assumed the common one.
+/// inner leg that *renamed, dropped or mistyped* a field fails here, loudly,
+/// instead of being handed to a caller who assumed the common one.
+///
+/// The one drift this does NOT catch: `ArtifactManifest`/`ArtifactEntry` carry
+/// no `deny_unknown_fields`, so an inner leg that merely *added* a macOS-only
+/// field would deserialize silently, the extra key being dropped. Catching that
+/// needs the attribute on the shared type in `ah-domain-types`, which is a
+/// cross-platform decision rather than one to make from the macOS side.
 fn parse_capture_manifest(stdout: &str, what: &str) -> Result<ArtifactManifest> {
     let manifest: ArtifactManifest = serde_json::from_str(stdout.trim()).with_context(|| {
         format!(
