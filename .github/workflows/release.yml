@@ -302,7 +302,8 @@ jobs:
         run: just verify-portable-linux-tarballs "${GITHUB_REF_NAME#v}"
 
       - name: Collect artifacts
-        run: just collect-linux-artifacts
+        run: |
+          just collect-linux-artifacts
 
           echo "Built packages:"
           ls -la dist/
