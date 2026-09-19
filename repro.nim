@@ -669,26 +669,71 @@ package agentHarbor:
           if vcRoot.len > 0:
             break
 
+        if vcRoot.len == 0:
+          # If the exact pinned version is not found (e.g. runner image has an
+          # updated patch version of MSVC Tools), probe for the newest MSVC toolset
+          # installed under Visual Studio 2022.
+          for programFiles in ["C:/Program Files", "C:/Program Files (x86)"]:
+            for edition in ["Enterprise", "Professional", "Community",
+                            "BuildTools", "Preview"]:
+              let msvcBase = programFiles / "Microsoft Visual Studio" /
+                "2022" / edition / "VC" / "Tools" / "MSVC"
+              if dirExists(msvcBase):
+                var bestCandidate = ""
+                for kind, path in walkDir(msvcBase):
+                  if kind == pcDir and dirExists(path / "bin" / ("Host" & TargetArch) / TargetArch):
+                    let candidateVer = splitPath(path).tail
+                    if bestCandidate.len == 0 or cmp(candidateVer, splitPath(bestCandidate).tail) > 0:
+                      bestCandidate = path
+                if bestCandidate.len > 0:
+                  vcRoot = bestCandidate
+                  break
+            if vcRoot.len > 0:
+              break
+
         let sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
-        let sdkInclude = sdkRoot / "Include" / sdkVersion
-        let sdkLib = sdkRoot / "Lib" / sdkVersion
+        var sdkInclude = sdkRoot / "Include" / sdkVersion
+        var sdkLib = sdkRoot / "Lib" / sdkVersion
+
+        if not dirExists(sdkInclude) or not dirExists(sdkLib):
+          # If the exact pinned SDK version is not installed, probe for the
+          # highest installed Windows 10/11 SDK version.
+          let includeBase = sdkRoot / "Include"
+          if dirExists(includeBase):
+            var bestVer = ""
+            for kind, path in walkDir(includeBase):
+              let ver = splitPath(path).tail
+              if kind == pcDir and dirExists(sdkRoot / "Lib" / ver / "ucrt" / TargetArch):
+                if bestVer.len == 0 or cmp(ver, bestVer) > 0:
+                  bestVer = ver
+            if bestVer.len > 0:
+              sdkInclude = sdkRoot / "Include" / bestVer
+              sdkLib = sdkRoot / "Lib" / bestVer
 
         if vcRoot.len == 0:
           diagnostic(
-            "no Visual Studio 2022 installation carries MSVC tools " &
-            vcToolsVersion & ", so `cargo build` will fail at the link " &
+            "no Visual Studio 2022 installation carries MSVC tools (looked for " &
+            vcToolsVersion & " or any valid MSVC toolset), so `cargo build` will fail at the link " &
             "step. Install the \"Desktop development with C++\" workload " &
-            "(or the standalone Build Tools) with that toolset version. " &
+            "(or the standalone Build Tools). " &
             "This is the one component the dev env locates instead of " &
             "fetching: Microsoft does not permit redistributing it.",
             dedsWarning)
         elif not dirExists(sdkInclude) or not dirExists(sdkLib):
           diagnostic(
-            "Windows SDK " & sdkVersion & " is not installed under " &
+            "Windows SDK (looked for " & sdkVersion & " or any valid SDK) is not installed under " &
             sdkRoot & ", so `cargo build` will fail at the link step even " &
-            "though MSVC " & vcToolsVersion & " was found. Add the SDK " &
+            "though MSVC was found. Add the SDK " &
             "component to the Visual Studio installation.", dedsWarning)
         else:
+          if splitPath(vcRoot).tail != vcToolsVersion:
+            diagnostic(
+              "exact MSVC tools version " & vcToolsVersion & " not found; using installed toolset " &
+              splitPath(vcRoot).tail, dedsInfo)
+          if splitPath(sdkInclude).tail != sdkVersion:
+            diagnostic(
+              "exact Windows SDK version " & sdkVersion & " not found; using installed SDK " &
+              splitPath(sdkInclude).tail, dedsInfo)
           # PATH: the host/target toolset bin dir carries cl.exe, link.exe
           # and the toolset DLLs they load. Prepended, so it wins over the
           # msys `link` described above.
