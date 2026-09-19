@@ -733,4 +733,3 @@ answer (human path and Manager path with the M8 golden). See
 - [`crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs`](../crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs): Automated question answering policy boundaries and user fallback
 - [`crates/ah-manager-agent/tests/authoritative_requirements.rs`](../crates/ah-manager-agent/tests/authoritative_requirements.rs): Extraction and validation of authoritative requirements during question resolution
 - [`crates/ah-manager-agent/tests/research_recommendations.rs`](../crates/ah-manager-agent/tests/research_recommendations.rs): Verification of recommendation logic for ambiguous developer questions
-

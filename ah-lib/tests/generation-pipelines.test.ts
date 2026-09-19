@@ -140,9 +140,7 @@ describe('ah spec new --quick', () => {
     await runSpec(deps, ['--project-name=demo', 'Build a note app']);
 
     expect(fs.existsSync(path.join(tmp, 'specs/demo/Spec.md'))).toBe(true);
-    expect(fs.existsSync(path.join(tmp, 'specs/demo/Authoritative-Requirements.md'))).toBe(
-      true,
-    );
+    expect(fs.existsSync(path.join(tmp, 'specs/demo/Authoritative-Requirements.md'))).toBe(true);
     // Quick "skips refinement entirely" — one document, no index, no handoff.
     expect(prompts).toHaveLength(1);
     expect(fs.existsSync(path.join(tmp, 'specs/demo/Spec-Index.md'))).toBe(false);
@@ -168,10 +166,7 @@ describe('ah spec new --quick', () => {
     const { deps } = scripted(SPEC_ANSWER);
     await runSpec(deps, ['--project-name=demo', '--from-features=features', 'Build a note app']);
 
-    const ar = fs.readFileSync(
-      path.join(tmp, 'specs/demo/Authoritative-Requirements.md'),
-      'utf8',
-    );
+    const ar = fs.readFileSync(path.join(tmp, 'specs/demo/Authoritative-Requirements.md'), 'utf8');
     expect(ar).toContain('> Build a note app');
     expect(ar).toContain('Offline sync');
     expect(ar).toContain(':origin: developer');

@@ -1943,4 +1943,3 @@ This automatically creates the nested JSON structure:
 
 - [`crates/config-core/tests/cfg1_db_layers.rs`](../crates/config-core/tests/cfg1_db_layers.rs): Layered configuration precedence (system, user, repo, CLI flags) verification
 - [`crates/ah-credentials/tests/config_precedence_integration.rs`](../crates/ah-credentials/tests/config_precedence_integration.rs): Precedence resolution between credential stores and environment variables
-
