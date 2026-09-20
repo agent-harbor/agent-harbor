@@ -1575,8 +1575,23 @@ test-rust-shard shard total *args: build-rust-test-binaries
 # host-service integration tests; those require capability-specific runners and
 # workflows. Unlike test-rust-shard, this target intentionally does not build
 # the global helper-binary set because library-unit tests must not depend on it.
+# It DOES route through `scripts/with-ephemeral-postgres.sh`, like every other
+# canonical test target here (`test-rust`, `test-rust-single`,
+# `test-rust-package`, `test-rust-package-focused`, `test-rust-rerun-failed`,
+# the `test-platform*` legs and `test-durable-ha-pg`). "Library-unit" is a
+# statement about not depending on separately built product BINARIES, not a
+# claim that the unit corpus is Postgres-free: `--lib` tests such as
+# `ah-local-db`'s `models::starting_point_store_tests` /
+# `session_delivery_operations::tests` and `ah-admin-api`'s
+# `request_role_pg_tests` hold real-Postgres proofs. Those follow the repo's
+# panic-not-skip discipline, so WITHOUT a DATABASE_URL they do not quietly skip
+# — they fail the shard with "must provide an ephemeral PostgreSQL". Providing
+# the cluster is the prerequisite this target owes them; the helper is also
+# fail-closed (it exits 1 when `initdb`/`pg_ctl`/`createdb`/`psql` are absent)
+# so a runner that loses its Postgres toolchain reports that instead of
+# silently proving nothing.
 test-rust-unit-shard shard total *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
