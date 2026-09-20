@@ -138,59 +138,56 @@ collect_binaries() {
 
   info "Collecting portable binaries..."
 
-  mkdir -p "${staging_dir}/bin" "${staging_dir}/lib"
+  mkdir -p "${staging_dir}/bin" "${staging_dir}/lib" "${staging_dir}/.gcroots"
 
-  # Build all required portable packages
-  info "Building portable binaries via Nix..."
+  # Build all required portable packages via Nix.
+  # Use --out-link inside ${staging_dir}/.gcroots to register GC roots for the
+  # lifetime of the staging directory, and copy each artifact immediately after
+  # building so that concurrent runner disk reclamation (nix-collect-garbage)
+  # cannot delete unreferenced store paths before they are staged.
+  info "Building and collecting portable binaries via Nix..."
 
   # Agent Harbor core binaries
   local ah_portable
-  ah_portable=$(nix build .#ah-portable --print-out-paths --no-link)
+  ah_portable=$(nix build .#ah-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ah-portable")
+  cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
+
   local daemon_portable
-  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link)
+  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ah-fs-snapshots-daemon-portable")
+  cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
+
   local agentharborfs_portable
-  agentharborfs_portable=$(nix build .#agentharborfs-fuse-portable --print-out-paths --no-link)
+  agentharborfs_portable=$(nix build .#agentharborfs-fuse-portable --print-out-paths --out-link "${staging_dir}/.gcroots/agentharborfs-fuse-portable")
+  cp "${agentharborfs_portable}/bin/agentharborfs-fuse" "${staging_dir}/bin/"
+
   local agentharborfs_daemon_portable
-  agentharborfs_daemon_portable=$(nix build .#agentharborfs-daemon-portable --print-out-paths --no-link)
+  agentharborfs_daemon_portable=$(nix build .#agentharborfs-daemon-portable --print-out-paths --out-link "${staging_dir}/.gcroots/agentharborfs-daemon-portable")
+  cp "${agentharborfs_daemon_portable}/bin/agentharborfs-daemon" "${staging_dir}/bin/"
+
   local agentharborfs_interpose_shim_portable
-  agentharborfs_interpose_shim_portable=$(nix build .#agentharborfs-interpose-shim-portable --print-out-paths --no-link)
+  agentharborfs_interpose_shim_portable=$(nix build .#agentharborfs-interpose-shim-portable --print-out-paths --out-link "${staging_dir}/.gcroots/agentharborfs-interpose-shim-portable")
+  cp "${agentharborfs_interpose_shim_portable}/lib/libagentharborfs_interpose_shim.so" "${staging_dir}/lib/"
 
   # LLM API proxy
   local llm_api_proxy_portable
-  llm_api_proxy_portable=$(nix build .#llm-api-proxy-portable --print-out-paths --no-link)
+  llm_api_proxy_portable=$(nix build .#llm-api-proxy-portable --print-out-paths --out-link "${staging_dir}/.gcroots/llm-api-proxy-portable")
+  cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
 
   # AI coding tools
   local ai_tools_portable
-  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link)
+  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ai-coding-agents-portable")
+  cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
+  cp "${ai_tools_portable}/bin/codex-acp" "${staging_dir}/bin/"
+  cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
+  mkdir -p "${staging_dir}/lib/claude-code-acp"
+  cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
 
   # Appium desktop automation server. This is a Node.js payload, not an ELF
   # binary, so stage it as versioned package data and use the target system's
   # nodejs dependency at runtime.
   local nix_system appium_package
   nix_system=$(nix eval --raw --impure --expr 'builtins.currentSystem')
-  appium_package=$(nix build ".#legacyPackages.${nix_system}.appium" --print-out-paths --no-link)
-
-  # Copy binaries
-  cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
-  cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
-  cp "${agentharborfs_portable}/bin/agentharborfs-fuse" "${staging_dir}/bin/"
-  cp "${agentharborfs_daemon_portable}/bin/agentharborfs-daemon" "${staging_dir}/bin/"
-  cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
-  cp "${agentharborfs_interpose_shim_portable}/lib/libagentharborfs_interpose_shim.so" "${staging_dir}/lib/"
-
-  # Copy AI tools (ELF binaries)
-  cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
-  cp "${ai_tools_portable}/bin/codex-acp" "${staging_dir}/bin/"
-
-  # Copy claude-code-acp (Node.js wrapper + npm package)
-  # This requires nodejs to be installed on the target system.
-  cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
-  mkdir -p "${staging_dir}/lib/claude-code-acp"
-  cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
-
-  # Copy Appium and rewrite its Nix-patched shebang to use the distro nodejs
-  # dependency. The wrapper is relative to the versioned package root so it
-  # continues to work after postinstall activation copies.
+  appium_package=$(nix build ".#legacyPackages.${nix_system}.appium" --print-out-paths --out-link "${staging_dir}/.gcroots/appium")
   mkdir -p "${staging_dir}/lib/appium"
   cp -r "${appium_package}/lib/appium/"* "${staging_dir}/lib/appium/"
   chmod -R u+w "${staging_dir}/lib/appium"
