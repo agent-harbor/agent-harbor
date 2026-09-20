@@ -2866,16 +2866,23 @@
     - [x] Persist =SessionContinuationOperation=, authenticated initiator/approval, =TargetExecutionProfile= generation, content-addressed =AhrContinuationCheckpoint=, and source/target =ExecutorSessionAssignment= state with SQLite/PostgreSQL parity; atomically create every fork child/branch/resource intent before allocation and derive all effect ids from one root idempotency key.
 
 *** Verification
-    The 77 entries below whose evidence named the =ah-test-paths= runtime
-    snapshot/publication driver subsystem or the deleted Windows DIY shell
-    test scripts are demoted to =pending=. They were verified only against
-    that abandoned infrastructure: upstream never adopted the snapshot driver
-    and deleted the Windows DIY provisioning system in =c1eb1c9c8=, so none
-    of those targets exists in this tree or upstream. Their =file:= pointers
-    are removed and the prior status text is retained verbatim after the
-    =pending= token. Restoring them would mean resurrecting infrastructure
-    the project deliberately dropped; they are recorded intent, not work to
-    re-verify as written.
+    78 entries below name the =ah-test-paths= runtime snapshot/publication
+    driver subsystem or =scripts/tests/test-windows-just-shell.py=. Of those,
+    the 77 that also claimed =passing= are demoted to =pending=; the 78th
+    (=test_runtime_resolver_routes_embedded_alias_and_bare_paths=) was already
+    =pending=, so only its unresolvable =file:= pointer was removed and its
+    status text is untouched. They were verified only against abandoned
+    infrastructure: upstream never adopted the snapshot driver -- there is no
+    =ah-test-paths= runtime/driver subtree upstream at all -- and
+    =c1eb1c9c8= deleted the
+    Windows DIY provisioning system those shell tests exercised. Note that
+    =c1eb1c9c8= did not delete =test-windows-just-shell.py= itself: that file
+    was never committed to this branch and exists only on the abandoned
+    campaign branch, so none of the 78 targets exists here or upstream.
+    The demoted entries' =file:= pointers are removed and their prior status
+    text is retained verbatim after the =pending= token. Restoring any of
+    them would mean resurrecting infrastructure the project deliberately
+    dropped; they are recorded intent, not work to re-verify as written.
 
     - test_name: test_assignment_admission_serializes_terminal
       description: Agent Session Supervision §3 and §7.7; pause after validated source and before INSERT, prove exact owned PostgreSQL blocking and independent file-backed WAL SQLite writer exclusion, then verify terminal-first rejects stale admission without insertion.
@@ -3247,7 +3254,6 @@
 
     - test_name: test_runtime_resolver_routes_embedded_alias_and_bare_paths
       description: Agent Session Supervision §9.1 one supported resolver binds embedded Cargo paths and runtime aliases to the same verified inventory and rejects missing or mismatched snapshot inputs without legacy fallback.
-      file: crates/ah-test-paths/src/runtime/tests.rs
       status: pending; lower typed alias/native embedded-hint controls pass BcqI4p, but actual bare PATH/runtime-env resolution and shared consumer migration are not implemented
 
     - test_name: test_runtime_roots_are_exclusive_and_nested
