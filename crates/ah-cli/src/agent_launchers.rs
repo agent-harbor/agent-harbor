@@ -1438,6 +1438,13 @@ fn recording_backend_for(
     RecordingBackend::FullRecorder
 }
 
+/// Preserve the current direct-launcher ownership boundary explicitly: the
+/// invoking `ah <agent>` process awaits the recorded child's lifetime and
+/// returns its result, so the launcher never returns while the recorded child
+/// is still running. M4 can replace this seam with a supervisor-owned runner
+/// without relying on an implicit control-flow property hidden in a macro.
+///
+/// @spec specs/Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery
 #[inline]
 pub(crate) async fn await_direct_launcher_owned_recorded_child<F, T>(future: F) -> T
 where
@@ -1775,10 +1782,41 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Characterize — not approve — the current direct-launcher ownership
+    /// boundary: the invoking process stays pending for exactly as long as the
+    /// recorded child future does, and surfaces the child's own result.
+    ///
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery
     #[tokio::test]
     async fn test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime() {
-        let result = await_direct_launcher_owned_recorded_child(async { 42 }).await;
-        assert_eq!(result, 42);
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            await_direct_launcher_owned_recorded_child(async move {
+                polled_tx.send(()).expect("signal child future was polled");
+                release_rx.await.expect("release delayed child future");
+                Ok::<_, &'static str>("child-finished")
+            })
+            .await
+        });
+
+        polled_rx.await.expect("child future reached controlled barrier");
+        assert!(
+            !owner.is_finished(),
+            "the production ownership seam must remain pending with its child"
+        );
+        release_tx.send(()).expect("release owned child future");
+        assert_eq!(
+            owner.await.expect("join direct-launch owner"),
+            Ok("child-finished")
+        );
+
+        let log = write_test_log(
+            "test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime",
+            "status=passed owner=invoking-direct-launcher delayed=true production_branches=2 awaited_result=child-finished\n",
+        );
+        assert!(log.is_file(), "{}", log_failure_hint(&log));
     }
 
     struct EnvGuard {

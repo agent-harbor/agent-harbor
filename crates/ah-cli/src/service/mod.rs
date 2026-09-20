@@ -533,6 +533,46 @@ mod tests {
         }
     }
 
+    /// Characterize — not approve — what the current `ah service` surface
+    /// actually enrolls: the enrollment agent, never a session supervisor.
+    ///
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md#9-daemon-and-service-lifecycle
+    #[test]
+    fn test_session_supervision_current_service_enrollment_targets_enrollment_agent() {
+        let paths = EnrollmentPaths {
+            state_dir: PathBuf::from("/var/lib/ah/session-supervision-fixture"),
+            control_socket: PathBuf::from("/run/agent-harbor/session-supervision.sock"),
+        };
+        let spec = enrollment_daemon_spec(&paths).expect("build enrollment service spec");
+        assert_eq!(
+            spec.args.get(0..2),
+            Some(["server".to_string(), "enrollment-agent".to_string()].as_slice())
+        );
+        assert!(
+            !spec.args.windows(2).any(|args| args == ["daemon", "serve"]),
+            "the current service surface must not be mischaracterized as the session supervisor"
+        );
+
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-cli/session-supervision");
+        std::fs::create_dir_all(&log_dir).expect("create service characterization log directory");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let log = log_dir.join(format!(
+            "test_session_supervision_current_service_enrollment_targets_enrollment_agent-{}-{nonce}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log,
+            "status=passed argv_prefix=server,enrollment-agent supervisor_service=false\n",
+        )
+        .expect("write service characterization log");
+        assert!(log.is_file());
+    }
+
     #[test]
     fn build_spec_honours_an_explicit_service_name() {
         let paths = EnrollmentPaths {

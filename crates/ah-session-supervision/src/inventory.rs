@@ -615,7 +615,7 @@ pub struct CurrentBehaviorCharacterization {
 pub const CURRENT_BEHAVIOR_CHARACTERIZATIONS: &[CurrentBehaviorCharacterization] = &[
     CurrentBehaviorCharacterization {
         kind: CurrentBehaviorKind::RecorderDisconnect,
-        fixture_file: "crates/ah-daemon/src/recorder.rs",
+        fixture_file: "crates/ah-server/src/recorder.rs",
         fixture_test: "closed_running_recorder_is_marked_stopped_after_grace",
         production_evidence: &[],
         verdict: CurrentBehaviorVerdict::Gap,
