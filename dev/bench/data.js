@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789865031558,
+  "lastUpdate": 1789874873294,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -6228,6 +6228,192 @@ window.BENCHMARK_DATA = {
             "value": 292.83,
             "unit": "ms",
             "extra": "293 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "051a06ad57146cc9f1db078a52be02708e0f0ec5",
+          "message": "fix(supervision): repair the M0 current-behavior characterization registry\n\n`ah-session-supervision::m0_baseline\ntest_session_supervision_current_behavior_characterizations` was failing for two\nmundane reasons, and the record needs correcting: this was NOT an unported-\nbehaviour problem.\n\nThe earlier hypothesis - that the direct-launcher ownership seam had never been\nported from `campaign/windows-diy-20260918` - was wrong. Upstream `d9ad97a58`\nalready added `await_direct_launcher_owned_recorded_child` and both of its call\nsites (`execute_with_passthrough_api` in the `PassthroughApi` branch, `execute`\nin the `else` branch), so the two typed `IfBranchCall` production anchors the\ntest requires were satisfied all along. No product behaviour was missing.\n\nThe actual causes:\n\n1. A stale crate path. `268073246` wrote the `RecorderDisconnect` fixture\n   pointer as `crates/ah-daemon/src/recorder.rs`; `52c38bb1a` then renamed\n   `ah-daemon` to `ah-server` without updating the supervision inventory, so\n   `source()` could no longer read the fixture. Repointed to\n   `crates/ah-server/src/recorder.rs`, which exists; the old path does not\n   (`crates/ah-daemon` is now an empty directory). Rename follow-through only -\n   the assertion is unchanged.\n\n2. One characterization test genuinely did not exist.\n   `CurrentBehaviorKind::ServiceEnrollment` points at\n   `crates/ah-cli/src/service/mod.rs` /\n   `test_session_supervision_current_service_enrollment_targets_enrollment_agent`\n   and no such test was there. Added. It drives the real production\n   `enrollment_daemon_spec` and asserts the argv prefix is\n   `[\"server\", \"enrollment-agent\"]` and never `daemon serve` - i.e. the current\n   `ah service` surface enrols the enrollment agent, not a session supervisor.\n   That file was untouched upstream since merge-base `38cfdb244`, so the port\n   was conflict-free.\n\nUpstream's placeholder test body replaced with a real concurrency proof.\n`d9ad97a58` shipped\n`test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime`\nwith the body\n`assert_eq!(await_direct_launcher_owned_recorded_child(async { 42 }).await, 42)`.\nThat asserts only that a ready future's value comes back; it says nothing about\nthe ownership property the seam exists to characterize, and would pass against\nan implementation that did not stay pending with its child. The new body parks\nthe child on a `oneshot` barrier, asserts the spawned owner is `!is_finished()`\nwhile the child is still pending, then releases it and asserts the owner\nsurfaces the child's own `Ok(\"child-finished\")`. It is strictly stronger: it\nkeeps the old value-propagation assertion (over a richer `Result` generic rather\nthan `i32`) and adds the pendingness assertion the placeholder could not make.\nNothing was removed, loosened, ignored or feature-gated. Upstream's\n`#[inline] pub(crate)` signature is kept in preference to the campaign branch's\nprivate, non-inline variant; only a doc comment was added to the function.\n\nThree other campaign changes were deliberately NOT taken:\n\n  * `recording_reporting_targets` / `ah_tui::record::DaemonReporting` - taking it\n    would have DELETED upstream's Windows ConPTY workaround (clearing\n    `record_args.task_manager_socket` when `AH_TASK_MANAGER_SOCKET` is unset,\n    added by `3cd7e8166` so `execute_with_passthrough_api` does not open a\n    `DaemonSessionClient` against a daemon that was never spawned and hang for\n    the full 120 s discovery budget in `close()`) together with its three tests:\n    `recording_task_manager_socket_uses_existing_dashboard_socket`,\n    `recording_task_manager_socket_defaults_to_daemon_socket`, and\n    `no_monitoring_disables_daemon_session_reporting`. All four are intact and\n    the three tests pass.\n  * `agent_start_args_with_inputs`\n  * `preflight_explicit_account_before_recording`\n\nNone of those four identifiers appear anywhere under `crates/`.\n\nVerification sweep (mirrors `Justfile:890`; `just test-*` is unrunnable here\nbecause `Justfile:27` uses `repro exec`, which aborts on a missing sibling\ncheckout):\n\n    scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh -- \\\n      scripts/rust-test-binary-env.sh bash -c 'cargo nextest run --offline \\\n      -p ah-local-db -p ah-domain-types -p ah-credentials \\\n      -p ah-activation-store -p ah-migrate -p ah-session-supervision \\\n      --profile single'\n\n    Summary [224.704s] 785 tests run: 779 passed, 6 failed, 0 skipped\n\nBoth target tests pass:\n`test_session_supervision_current_behavior_characterizations` and\n`test_session_supervision_surface_and_agent_inventory_exhaustive`. The latter\nalso passed before this change and could not have been affected by it: it reads\nonly `SESSION_SURFACE_INVENTORY` and `AGENT_RECOVERY_INVENTORY`, while the\ninventory edit lies inside `CURRENT_BEHAVIOR_CHARACTERIZATIONS`, which no other\ntest in `m0_baseline.rs` references.\n\nThe 6 remaining failures are pre-existing and out of scope:\n\n  * ah-credentials\n    claude::tests::concurrent_refreshes_exchange_a_rotating_token_once\n  * ah-local-db::session_supervision_m1 effect_namespace_upgrade::\n    test_session_supervision_effect_namespace_upgrade_preserves_legacy_effects\n  * ah-local-db::session_supervision_m1\n    test_session_supervision_legacy_migration_fail_closed\n  * ah-session-supervision::m0_baseline\n    test_session_supervision_spec_traceability_complete\n  * ah-session-supervision::m0_baseline\n    test_session_supervision_tlc_model_and_negative_controls\n  * ah-session-supervision::m0_baseline\n    test_session_supervision_windows_atomic_tool_cache_publication\n\nThe sweep total is 785, not the 778 previously recorded, and the +7 predates\nthis cycle: the only swept-crate file touched here is\n`ah-session-supervision/src/inventory.rs`, whose edit is a single string literal\ninside a non-test `const` and adds no test. Both the new and the changed test\nlive in `ah-cli`, which the sweep does not cover.\n\nah-cli: `cargo nextest run -p ah-cli --lib --profile single\n-E 'test(/^(agent_launchers|service)::/)'` is 65 tests run, 65 passed.\n\nKnown gap: a full `-p ah-cli --lib` run (2036 tests) still cannot complete. The\nblocking test is now named -\n`server::in_vm_local_services::tests::sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent`\n- which calls `prepare_agentharborfs_session(.., Fuse)` synchronously and wedges\non this Windows host at 0.00 CPU, surviving nextest's configured 60 s x 4\n`terminate-after`; a 3-day-old orphan of the same test binary was also found\nresident at 0 CPU. It is unrelated to this change and left alone. Two further\npre-existing `ah-cli` lib failures were observed and likewise not touched:\n`review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`\nand\n`use_cmd::desktop::macos_capture::tests::a_dispatched_capture_requires_an_absolute_output`.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-20T05:45:50+03:00",
+          "tree_id": "f6d9f23de2d40b71e66cd873a1ab61e9dec96673",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/051a06ad57146cc9f1db078a52be02708e0f0ec5"
+        },
+        "date": 1789874871460,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2069.74,
+            "unit": "ms",
+            "extra": "2070 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2069.74,
+            "unit": "ms",
+            "extra": "2070 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2069.84,
+            "unit": "ms",
+            "extra": "2070 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.21,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2047.35,
+            "unit": "ms",
+            "extra": "2047 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 13.18,
+            "unit": "ms",
+            "extra": "13 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 314.41,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 314.41,
+            "unit": "ms",
+            "extra": "314 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 497.43,
+            "unit": "ms",
+            "extra": "497 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 86.8,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 121.99,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 287.88,
+            "unit": "ms",
+            "extra": "288 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 64.2,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 64.2,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 519.68,
+            "unit": "ms",
+            "extra": "520 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 86.57,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 140.73,
+            "unit": "ms",
+            "extra": "141 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 294.11,
+            "unit": "ms",
+            "extra": "294 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
