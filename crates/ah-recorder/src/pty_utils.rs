@@ -194,6 +194,56 @@ impl PtyProcessIdentity {
     }
 }
 
+/// Proof that `pid` is still held by a direct child of this process, whether
+/// that child is running or has exited without being reaped.
+///
+/// [`ResidualPtyProcessGroup`] may only scan by process-group ID while the
+/// original leader's PID is provably still allocated, because a numeric pgid
+/// becomes reusable the moment its last member disappears. On Linux that proof
+/// is the leader's `/proc` entry, which stays readable — with state `Z` — for
+/// as long as the zombie exists. Darwin offers neither that nor a working
+/// substitute:
+///
+/// * `getpgid(2)` fails with `ESRCH` for a zombie, because XNU resolves the
+///   PID through `proc_ref_locked`, which rejects `p_stat == SZOMB`.
+/// * `sysinfo`'s Darwin backend reaches processes through `proc_pidinfo`,
+///   which resolves PIDs the same way, so a zombie is not enumerated either.
+///
+/// Consequently the `include_zombie` argument of
+/// [`ResidualPtyProcessGroup::identity_is_current`] cannot ever be satisfied on
+/// Darwin, and the group scan is skipped in exactly the window this tracker
+/// exists to cover: the session leader has gone but its descendants have not.
+///
+/// `waitid` with `WNOWAIT` is the portable replacement. It reports on a direct
+/// child *without* consuming it, and it succeeds both while the child runs and
+/// while it is an unreaped zombie. In both cases the kernel is still holding
+/// the PID on this process's behalf, which is precisely the property required:
+/// the process-group ID cannot have been recycled. Once the child is reaped
+/// the call fails with `ECHILD` and the proof correctly lapses.
+///
+/// Only the success of the call is inspected, never `si_pid`, because that
+/// member is spelled differently on Linux and Darwin; the distinction between
+/// "running" and "exited, unreaped" does not matter here — both pin the PID.
+#[cfg(any(test, not(target_os = "linux")))]
+fn pid_is_pinned_unreaped_child(pid: libc::pid_t) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a correctly sized, zero-initialised output buffer, and
+    // `WNOHANG | WNOWAIT` makes the call non-blocking and non-consuming, so it
+    // cannot steal an exit status any other part of the process is waiting for.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    result == 0
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct LinuxProcessSnapshot {
@@ -342,7 +392,16 @@ impl ResidualPtyProcessGroup {
         #[cfg(not(target_os = "linux"))]
         {
             let system = System::new_all();
-            if !self.identity_is_current(&self.leader, true) {
+            // The leader must provably still occupy its PID before a scan by
+            // process-group ID is safe. `identity_is_current` proves that
+            // while the leader is running; it cannot prove it once the leader
+            // exits, because Darwin hides zombies from both `getpgid` and
+            // `sysinfo`. `pid_is_pinned_unreaped_child` covers exactly that
+            // window, which is the one where descendants outlive the leader
+            // and this tracker has to find them.
+            if !self.identity_is_current(&self.leader, true)
+                && !pid_is_pinned_unreaped_child(self.leader.pid)
+            {
                 return;
             }
 
@@ -1660,6 +1719,62 @@ mod tests {
             "Expected 'test message' in '{}' (n={})",
             received,
             n
+        );
+    }
+
+    /// The portable leader-pin proof must survive the child's exit and lapse
+    /// only once the child is reaped.
+    ///
+    /// The middle state — exited but unreaped — is the one
+    /// `ResidualPtyProcessGroup::refresh` depends on, and the one Darwin can
+    /// express through neither `getpgid` nor `sysinfo`. The fixture's exit is
+    /// observed through EOF on its piped stdout, which the kernel delivers
+    /// when the last write end closes at process exit, so the assertion below
+    /// runs inside the zombie window deterministically rather than after a
+    /// hopeful sleep.
+    #[test]
+    fn an_exited_but_unreaped_child_still_pins_its_pid() {
+        use std::io::Read as _;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn PID-pin fixture");
+        let pid = child.id() as libc::pid_t;
+        let mut stdout = child.stdout.take().expect("PID-pin fixture stdout");
+        let mut drained = Vec::new();
+        stdout
+            .read_to_end(&mut drained)
+            .expect("await PID-pin fixture exit through EOF");
+        drop(stdout);
+
+        assert!(
+            pid_is_pinned_unreaped_child(pid),
+            "an exited but unreaped direct child must still pin PID {pid}"
+        );
+
+        child.wait().expect("reap PID-pin fixture");
+        assert!(
+            !pid_is_pinned_unreaped_child(pid),
+            "a reaped child must stop pinning PID {pid}"
+        );
+    }
+
+    /// The proof must never claim a PID this process does not own as a child,
+    /// because that is what would let a recycled process-group ID be signalled.
+    #[test]
+    fn a_pid_that_is_not_our_child_is_never_pinned() {
+        // SAFETY: `getpid` takes no arguments and cannot fail.
+        let own_pid = unsafe { libc::getpid() };
+        assert!(
+            !pid_is_pinned_unreaped_child(own_pid),
+            "this process is not its own child"
+        );
+        assert!(!pid_is_pinned_unreaped_child(1), "init is never our child");
+        assert!(
+            !pid_is_pinned_unreaped_child(0),
+            "PID 0 is not a signalable child"
         );
     }
 
