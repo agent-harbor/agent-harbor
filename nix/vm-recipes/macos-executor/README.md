@@ -1,6 +1,6 @@
 <!-- Copyright 2026 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword subrole softwareupdate -->
+<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword subrole softwareupdate wtmp -->
 
 # macOS managed executor image (M0.d)
 
@@ -84,11 +84,42 @@ nix/vm-recipes/macos-executor/build-macos-executor-image.sh --from-published --k
 
 That clones `artifact.repository@artifact.published.digest`, boots it, runs
 `ah-executor-doctor` and provisions nothing. It **refuses to run** while
-`artifact.published` is `null`, which is its value today — nothing has been
-published from this recipe yet, and the null is the honest way to say so. A
-placeholder tag would be worse than an absent field: a consumer that pulled it
-would get a 404 at best and somebody else's artifact at worst, while the recipe
-looked like it had a published image.
+`artifact.published` is `null`. A placeholder tag would be worse than an absent
+field: a consumer that pulled it would get a 404 at best and somebody else's
+artifact at worst, while the recipe looked like it had a published image.
+
+`artifact.published` is no longer null. `ghcr.io/agent-harbor/macos-executor:v0.1.0`
+has been pushed; `image.json` records the tag, the digest the registry resolved
+it to, the `base.digest` it was built from and the commit that produced it. The
+selection path has been run end to end against that artifact.
+
+### What state the artifact is in, and why it needs no reboot
+
+The published image is the guest **exactly as `build-macos-executor-image.sh`
+leaves it**: provisioned, stopped, and never rebooted. That is not an oversight,
+it is the only shape that can be cloned safely, and it follows from the rule in
+[Build fresh](#build-fresh-never-re-provision-a-guest-that-has-already-logged-in):
+Setup Assistant suppression only holds until the executor account's _first_
+console login, and console auto-login only takes effect on the _next_ boot. So
+in an image that has never been rebooted, `agent-harbor` has never logged in —
+and every clone's own first boot **is** that account's first console login.
+
+Measured on the artifact published here, on a clone booted once and not
+rebooted:
+
+```text
+CONSOLE=agent-harbor                       # stat -f%Su /dev/console
+last agent-harbor | grep -c console  -> 1  # exactly one console login
+```
+
+with all five live suites at their recorded CI minima (29/0/0, 17/0/0, 26/0/0,
+24/0/1, 10/0/0). The consequence is worth stating plainly, because the build
+path's instructions say the opposite: **do not reboot a guest selected with
+`--from-published`.** The one reboot in [Build it](#build-it) belongs to the
+_provisioning_ path, which starts from a base whose console user is `admin`. A
+selected guest is already past it, and rebooting it would be the executor
+account's second console login — the `-25205` stale-guest shape, with nothing to
+explain it.
 
 Note the two digests are different things and both matter. `base.digest` pins
 what the image is built _from_; `artifact.published.digest` pins what it was
@@ -128,10 +159,23 @@ commit, and a record that names the wrong commit is worse than none), it reads
 the resulting digest back from the registry, and with `--record` it writes the
 complete `artifact.published` object into `image.json` for review and commit.
 
-**Nothing has been pushed yet.** Choosing to publish under
-`ghcr.io/agent-harbor/` is an operator decision, not something a build performs
-on its own; the scripting exists so that decision is a one-command,
-reviewable act.
+Choosing to publish under `ghcr.io/agent-harbor/` is an operator decision, not
+something a build performs on its own; the scripting exists so that decision is
+a one-command, reviewable act. It has now been taken once, for
+`macos-executor:v0.1.0`, from a `tart`-stopped guest straight out of the
+builder. Two details of that run are worth carrying forward:
+
+- **Push what the builder produced, nothing later.** Run the publish before the
+  guest is rebooted or measured, for the reason in
+  [What state the artifact is in](#what-state-the-artifact-is-in-and-why-it-needs-no-reboot).
+  To satisfy yourself that the image is good _without_ spending the artifact,
+  `tart clone` it locally (APFS copy-on-write, effectively free), boot and
+  measure the clone, then delete the clone and push the untouched original.
+- **A user PAT works as well as an App token.** `publish-base-image.sh` passes
+  `--username x-access-token`, which ghcr.io accepts for either, so
+  `gh auth token | scripts/publish-macos-executor-image.sh --token-stdin --record`
+  is a valid substitute for `mint-app-installation-token.sh` when the operator
+  already holds `write:packages`. The token still only ever travels on stdin.
 
 ## Running the live suites unattended
 
@@ -157,6 +201,20 @@ failure and cancellation alike. Three assertions carry the weight:
   the one documented reboot. A third means the executor account is past its
   first console login, which breaks the accessibility tree exactly the way a
   stale guest does.
+
+  **That assertion is wrong as written, and this driver has still never been
+  run.** It compares the count to the literal `2`, but `wtmp` travels inside the
+  disk image and the pinned base carries five inherited `reboot time` entries,
+  so a healthy guest reads 6 before the reboot and 7 after — see
+  [Check it with the login count](#check-it-with-the-login-count-not-with-last-reboot).
+  The invariant the driver means is the _delta_ (one reboot adds one record), or
+  better, `last agent-harbor | grep -c console == 1`, which holds in both modes.
+  Its `--from-published` path has a second problem of the same kind: it reboots
+  unconditionally, but a selected guest is already past that reboot, so the
+  reboot would be the executor account's _second_ console login. Both are fixes
+  for whoever takes the CI-wiring item; neither affects
+  `build-macos-executor-image.sh --from-published`, which does not reboot.
+
 - **A minimum pass count and a skip allowance per suite.** A suite whose live
   half stops seeing the guest keeps exiting 0; without these it would be
   recorded as green.
@@ -611,12 +669,25 @@ reboot reports failures that look like reader bugs and are not.
 
 ##### Check it with the login count, not with `last reboot`
 
-`last reboot` on a healthy guest shows **two** `reboot time` entries a few
-minutes apart, and that is not a symptom — it is the clone's own first boot
+`last reboot` on a healthy guest shows **more than one** `reboot time` entry, and
+that is not a symptom — the most recent two are the clone's own first boot
 (console user `admin`) followed by the one reboot [Build it](#build-it) tells you
-to perform. Reading those two lines as "it rebooted itself" is how the report
-above was arrived at, and a guest built afterwards to reproduce the fault held a
+to perform. Reading those lines as "it rebooted itself" is how the report above
+was arrived at, and a guest built afterwards to reproduce the fault held a
 single boot session for 45 minutes under 30-second polling without ever doing it.
+
+**The absolute count is not 2 and must not be asserted as 2.** `wtmp` is part of
+the disk image, so the base image's own build history is inside it. Measured on
+the pinned base (`macos-tart-runner:tahoe-nix-v1`), `last` reports
+`wtmp begins Thu Jun 4 05:06:42 UTC 2026` and **five** inherited `reboot time`
+entries from June and July. A freshly provisioned guest therefore reads **6**,
+and **7** after the one documented reboot. Only the _delta_ across a reboot, or
+the executor account's console-login count, means anything:
+
+```bash
+# The inherited entries move this number; the delta across one reboot is 1.
+sshpass -p admin ssh admin@"$(tart ip ah-macos-executor)" "last reboot | grep -c '^reboot'"
+```
 
 Two things do discriminate, and both are cheap:
 

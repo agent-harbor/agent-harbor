@@ -19,7 +19,13 @@
     "localName": "ah-macos-executor",
     "repository": "ghcr.io/agent-harbor/macos-executor",
     "version": "v0.1.0",
-    "published": null,
+    "published": {
+      "tag": "ghcr.io/agent-harbor/macos-executor:v0.1.0",
+      "digest": "sha256:7a273dca5b86b2aaf382ad709e637953067de7074e73928adc741c94cd9f1973",
+      "publishedAt": "2026-09-20T22:03:18Z",
+      "baseDigest": "sha256:b066281b47271f17b21e8306db115bb67ee22936412ee22a6682cc588813bf4f",
+      "sourceCommit": "be29df22ba7fd1e2abdc90db81ac6fae334285a1"
+    },
     "why": "base.digest pins what this image is built FROM. This block is what it is built INTO, so a coding agent can select the image by ID instead of rebuilding it on an unscripted workstation. repository and version say where a publish WOULD land; published says whether one ever DID. The two are deliberately separate fields, because a single tag string carrying a plausible-looking placeholder is worse than no field at all: a consumer that pulls it gets a 404 at best and somebody else's artifact at worst. null means 'nothing has been published from this recipe yet' and is the only honest value until scripts/publish-macos-executor-image.sh --record has run against a real push. build-macos-executor-image.sh --from-published refuses to run while it is null rather than guessing a tag from repository and version.",
     "publishedShape": "When set, published is an object with exactly: tag (repository:version, the human-readable selector), digest (sha256:<64 hex>, the immutable one - tart's own OCI cache is keyed by manifest digest with the tag as a symlink to it, so the digest is what tart considers the identity), publishedAt (RFC 3339 UTC), baseDigest (the base.digest the artifact was built from) and sourceCommit (the agent-harbor commit whose image.json/provisioner produced it). baseDigest is not decoration: if base.digest is later re-pinned and published.baseDigest still names the old one, the published artifact is stale and selecting it would silently run a guest this recipe no longer describes. The verification test asserts that equality, so re-pinning the base without re-publishing fails CI rather than rotting quietly.",
     "selection": "build-macos-executor-image.sh --from-published clones repository@digest - never repository:version - so selection cannot drift with a retagged registry, and then boots and runs ah-executor-doctor without provisioning anything. That is the whole point of the block: the provisioning path needs a 50 GB base pull, an arm64 ah plus its Nix closure, and roughly half an hour; the selection path needs the artifact and nothing else."
@@ -59,7 +65,10 @@
     "loginwindowPreferences": "/Library/Preferences/com.apple.loginwindow",
     "kcpasswordPath": "/etc/kcpassword",
     "guiDomainTemplate": "gui/<uid>",
-    "dispatchEntryPoints": ["launchctl bootstrap gui/<uid>", "launchctl asuser <uid>"],
+    "dispatchEntryPoints": [
+      "launchctl bootstrap gui/<uid>",
+      "launchctl asuser <uid>"
+    ],
     "dispatchDirectory": "/var/tmp/agent-harbor/isolated",
     "runner": "/usr/local/bin/ah-isolated",
     "backendEnv": "AH_DESKTOP_SESSION_BACKEND=macos-isolated",
