@@ -82,8 +82,9 @@ const LEGACY_SIGNED_SHARED_CATALOG_FINGERPRINT: &str =
 // Generated from `hosted_current_additive_fingerprint` before and after applying
 // HOSTED_CURRENT_ADDITIVE_SQL to an otherwise-authentic expanded pre-rename
 // catalog. The values authenticate every product-owned additive relation and
-// its columns, constraints, indexes, and triggers, plus all current-serving
-// team-scope columns and their product-owned indexes.
+// its columns, constraints, indexes, and triggers, plus the session-supervision
+// ledger's capsule/effect-identity immutability functions, plus all
+// current-serving team-scope columns and their product-owned indexes.
 const LEGACY_HOSTED_ADDITIVE_FINGERPRINT: &str =
     "8055fbefde8e48ae94d969990854b8273c24afff55ede61a0a776a326eaa2bec";
 // Exact released-current catalog through 20260728000002: both configuration
@@ -91,15 +92,37 @@ const LEGACY_HOSTED_ADDITIVE_FINGERPRINT: &str =
 // exist, while the hosted channel/scheduler parity relations do not yet exist.
 const PRE_PARITY_HOSTED_ADDITIVE_FINGERPRINT: &str =
     "2b11db9360f4ec11c0527bb0f7f7dbc6b97ce3c3cab6ab20ded6caefb8b144b0";
-// Exact catalog produced by schema-only expansion before the rename migration.
-// Team-scope columns retain their rolling-upgrade ordinal positions.
-const EXPANDED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+// Exact catalog produced by schema-only expansion before the rename migration,
+// on a database that has not yet applied the Agent Session Supervision M1
+// ledger (`20260903000001`). Team-scope columns retain their rolling-upgrade
+// ordinal positions.
+const PRE_SUPERVISION_EXPANDED_HOSTED_ADDITIVE_FINGERPRINT: &str =
     "577695a05c0cf0bc59f2040b368fbd9e5ef7d067dc8ba63dbda934f08b7acdbe";
-// Exact catalog produced by applying the complete current migration manifest
-// to a fresh or already-contracted org-only schema. The same columns are added
-// after the rename and therefore have different authenticated ordinals.
-const CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+// The same pre-ledger catalog produced by applying the then-current migration
+// manifest to a fresh or already-contracted org-only schema. The same columns
+// are added after the rename and therefore have different authenticated
+// ordinals.
+const PRE_SUPERVISION_CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT: &str =
     "9d7152c3e537b167b12b50700d47cc3d41473332048309d6ee4338cb74a641e4";
+// The same two catalogs after the supervision ledger (`20260903000001`) but
+// before the effect-namespace slice (`20260918000002`) — the shape every
+// installation released between those two versions holds. Regenerated from the
+// two authenticated catalog paths, never transcribed.
+const PRE_NAMESPACE_EXPANDED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "864cdc2e76499f78861d09dadbf072c45325a14ad77d1432599f48ddac537c3c";
+const PRE_NAMESPACE_CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "3d798ba405da62a6e95f673e7753cc4e39b1cbe92104f598185e9192bc449d25";
+// The same two catalogs with the complete current manifest applied, including
+// the versioned session-effect namespace.
+const EXPANDED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "ea75e95ebdf3e74c50792bb2f4424bcabc7256f4cfcc6db77a377ae62577f1ac";
+const CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "045d98867906ec55658bb9dfe490b7a7d7fceaffdde60aa587b8e337e6c11576";
+
+/// Number of [`HOSTED_ADDITIVE_TABLES`] relations that exist before the
+/// supervision ledger adds its four. Named rather than computed so the pre-
+/// ledger admission arms cannot silently absorb a future table addition.
+const PRE_SUPERVISION_HOSTED_ADDITIVE_TABLE_COUNT: i64 = 17;
 
 const HOSTED_ADDITIVE_TABLES: &[&str] = &[
     "api_keys",
@@ -111,14 +134,48 @@ const HOSTED_ADDITIVE_TABLES: &[&str] = &[
     "chat_user_bindings",
     "config_files",
     "config_fragments",
+    "executor_session_assignments",
     "recordings_index",
     "scheduled_task_run_extras",
     "scheduled_task_runs",
     "scheduled_tasks",
     "scheduled_tasks_wakeup_signals",
+    "session_continuation_operations",
+    "session_obligations",
+    "session_recovery_attempts",
     "start_token_uses",
     "support_tickets",
     "tenant_data_keys",
+];
+
+/// Product-owned functions whose definition, owner and PUBLIC EXECUTE grant are
+/// authenticated alongside the additive relations. The two session-supervision
+/// guards are here because they are the only thing that makes the ledger's
+/// capsule and effect-identity columns immutable: a catalog that silently lost
+/// or rewrote them would still satisfy every relation/column descriptor.
+const HOSTED_ADDITIVE_FUNCTIONS: &[&str] = &[
+    "ah_hosted_parity_dual_key_fn",
+    "reject_session_effect_version_change",
+    "reject_session_obligation_capsule_mutation",
+];
+
+/// Relations whose visible column order is authenticated instead of their
+/// physical `pg_attribute.attnum`.
+///
+/// `20260918000002_namespace_session_effects` adds columns to exactly these
+/// three tables, and its `down` drops them again. PostgreSQL keeps dropped
+/// attributes physically, so a supported v1-only down/up leaves attnum *holes*
+/// while the visible schema is byte-identical to a database that never
+/// downgraded. Authenticating the dense visible position admits that, and
+/// nothing else: a genuine reordering, rename, retype or default change still
+/// produces a different descriptor. `executor_session_assignments` is
+/// deliberately absent — no migration drops a column from it, so its physical
+/// ordinals are authenticated directly.
+/// See https://www.postgresql.org/docs/current/catalog-pg-attribute.html
+const DENSE_ORDINAL_ADDITIVE_TABLES: &[&str] = &[
+    "session_continuation_operations",
+    "session_obligations",
+    "session_recovery_attempts",
 ];
 
 const HOSTED_TEAM_SCOPE_TABLES: &[&str] = &[
@@ -1358,6 +1415,14 @@ async fn hosted_current_additive_fingerprint(
         .iter()
         .map(|index| (*index).to_string())
         .collect::<Vec<_>>();
+    let authenticated_functions = HOSTED_ADDITIVE_FUNCTIONS
+        .iter()
+        .map(|function| (*function).to_string())
+        .collect::<Vec<_>>();
+    let dense_ordinal_tables = DENSE_ORDINAL_ADDITIVE_TABLES
+        .iter()
+        .map(|table| (*table).to_string())
+        .collect::<Vec<_>>();
     let present: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_class c \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1370,9 +1435,10 @@ async fn hosted_current_additive_fingerprint(
     .map_err(|error| migration_error(format!("cannot count hosted parity relations: {error}")))?;
     let functions: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname = $1 AND p.proname = 'ah_hosted_parity_dual_key_fn'",
+         WHERE n.nspname = $1 AND p.proname = ANY($2)",
     )
     .bind(schema)
+    .bind(authenticated_functions.clone())
     .fetch_one(&mut *connection)
     .await
     .map_err(|error| migration_error(format!("cannot count hosted parity functions: {error}")))?;
@@ -1397,7 +1463,10 @@ async fn hosted_current_additive_fingerprint(
            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
            WHERE n.nspname = $1 AND c.relname = ANY($2) \
            UNION ALL \
-           SELECT 'column|' || c.relname || '|' || a.attnum::text || '|' || a.attname || '|' || \
+           SELECT 'column|' || c.relname || '|' || \
+                  (CASE WHEN c.relname = ANY($5) \
+                        THEN row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum) \
+                        ELSE a.attnum END)::text || '|' || a.attname || '|' || \
                   format_type(a.atttypid, a.atttypmod) || '|' || a.attnotnull::text || '|' || \
                   COALESCE(pg_get_expr(d.adbin, d.adrelid), '') || '|' || a.attidentity::text || '|' || \
                   a.attgenerated::text || '|' || COALESCE(coll.collname::text, '') \
@@ -1437,13 +1506,15 @@ async fn hosted_current_additive_fingerprint(
                   EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a \
                          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')::text \
            FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-           WHERE n.nspname = $1 AND p.proname = 'ah_hosted_parity_dual_key_fn' \
+           WHERE n.nspname = $1 AND p.proname = ANY($6) \
          ) catalog ORDER BY descriptor",
     )
     .bind(schema)
     .bind(tables)
     .bind(team_scope_tables)
     .bind(team_scope_indexes)
+    .bind(dense_ordinal_tables)
+    .bind(authenticated_functions)
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| {
@@ -1482,8 +1553,30 @@ pub(crate) async fn authenticate_hosted_current_additive_pre_state(
     {
         return Ok(false);
     }
-    if present == HOSTED_ADDITIVE_TABLES.len() as i64
+    // The hosted parity catalog this function prepares is already present in
+    // each of the three released supervision-ledger shapes below. The ledger and
+    // effect-namespace relations are owned by the ordinary migration manifest,
+    // not by HOSTED_CURRENT_ADDITIVE_SQL, so a pre-ledger or pre-namespace
+    // database is "prepared" here and converges through its own migrations —
+    // while its supervision catalog, once present, is still exact-authenticated.
+    if present == PRE_SUPERVISION_HOSTED_ADDITIVE_TABLE_COUNT
         && functions == 1
+        && team_columns == HOSTED_TEAM_SCOPE_TABLES.len() as i64
+        && (fingerprint == PRE_SUPERVISION_EXPANDED_HOSTED_ADDITIVE_FINGERPRINT
+            || fingerprint == PRE_SUPERVISION_CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT)
+    {
+        return Ok(true);
+    }
+    if present == HOSTED_ADDITIVE_TABLES.len() as i64
+        && functions == 2
+        && team_columns == HOSTED_TEAM_SCOPE_TABLES.len() as i64
+        && (fingerprint == PRE_NAMESPACE_EXPANDED_HOSTED_ADDITIVE_FINGERPRINT
+            || fingerprint == PRE_NAMESPACE_CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT)
+    {
+        return Ok(true);
+    }
+    if present == HOSTED_ADDITIVE_TABLES.len() as i64
+        && functions == HOSTED_ADDITIVE_FUNCTIONS.len() as i64
         && team_columns == HOSTED_TEAM_SCOPE_TABLES.len() as i64
         && (fingerprint == EXPANDED_HOSTED_ADDITIVE_FINGERPRINT
             || fingerprint == CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT)
