@@ -72,7 +72,7 @@ jobs:
 
       - name: Reclaim disk space before benchmarks
         run: |
-          nix-collect-garbage --older-than 2d || true
+          nix-collect-garbage --delete-older-than 2d || true
           just sweep-cargo-target --max-age-hours=0 --orphans || true
           df -h
 
