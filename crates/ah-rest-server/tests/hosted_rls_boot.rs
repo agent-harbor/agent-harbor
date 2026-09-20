@@ -232,7 +232,6 @@ async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, Stri
         migration_database_url: db_url.to_string(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await

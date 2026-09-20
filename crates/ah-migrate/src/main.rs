@@ -16,9 +16,9 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the explicit legacy bridge, schema expansion, or current phase.
+    /// Run the explicit migration phase (`full-current`).
     Run {
-        /// Explicit OT8 phase; there is intentionally no default.
+        /// Explicit phase; there is intentionally no default.
         #[arg(long)]
         phase: String,
     },

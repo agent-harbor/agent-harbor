@@ -23,16 +23,18 @@
 //! - SSL certificates can be verified via `SslMode::VerifyCa` or `SslMode::VerifyFull`
 //! - Connection strings should never be logged with credentials included
 
+use crate::migrations::{
+    LegacyEvidence, POSTGRES_MIGRATOR, SQLITE_MIGRATOR, SchemaGeneration,
+    recreate_legacy_postgres_database, run_postgres_migrations, run_sqlite_migrations,
+    sqlite_schema_generation,
+};
 use fs2::FileExt;
-use sha2::{Digest, Sha384};
 use sqlx::{
     Any, AnyPool, ConnectOptions, Connection, Transaction,
     any::{AnyConnectOptions, AnyPoolOptions, install_default_drivers},
-    migrate::{Migration, Migrator},
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode},
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
 };
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Once};
@@ -78,302 +80,6 @@ const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
     ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
 ];
 
-#[derive(Debug, Clone, Copy)]
-struct MigrationChecksumRewrite {
-    version: i64,
-    description: &'static str,
-    label: &'static str,
-    legacy_sqlite_checksum_hex: &'static str,
-    legacy_postgres_checksum_hex: &'static str,
-    current_sqlite_sql: &'static [u8],
-    current_postgres_sql: &'static [u8],
-}
-
-impl MigrationChecksumRewrite {
-    fn legacy_sqlite_checksum(self) -> Vec<u8> {
-        decode_checksum_hex(self.legacy_sqlite_checksum_hex)
-    }
-
-    fn legacy_postgres_checksum(self) -> Vec<u8> {
-        decode_checksum_hex(self.legacy_postgres_checksum_hex)
-    }
-
-    fn current_sqlite_checksum(self) -> Vec<u8> {
-        sha384_checksum(self.current_sqlite_sql)
-    }
-
-    fn current_postgres_checksum(self) -> Vec<u8> {
-        sha384_checksum(self.current_postgres_sql)
-    }
-}
-
-const PLATFORM_SCHEMA_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260419000001,
-    description: "platform schema",
-    label: "platform-schema",
-    legacy_sqlite_checksum_hex: "c171123d554f55bd8c0ca9f8b15eb32c42d9f42e023a4908ebf1912e6fe843298b4219f0a3a1587e834ba77252a38cdc",
-    legacy_postgres_checksum_hex: "eb7044191bf2a53327c2eb4525f6e4b454d562025e99875ca2c30ecc2b7f16617768bea76c0af15392c4818e3415d113",
-    current_sqlite_sql: include_bytes!("../migrations/20260419000001_platform_schema.up.sql"),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260419000001_platform_schema.up.sql"
-    ),
-};
-
-const VAULT_DEVICES_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260616000001,
-    description: "add vault devices",
-    label: "vault-devices",
-    legacy_sqlite_checksum_hex: "7b9b9763ac26f440161fd8cf8c485dcccb0d5489fe68bb331dae0fdd9c6130d97e918b81500dfb9bffdb5b0ec87652e0",
-    legacy_postgres_checksum_hex: "4cc6f9c050e17536f6acc705e0cc2cdef1d29f4f0cd0f4f096ea5786b23a3ead77de06d161788e5cf08564ff8efea99d",
-    current_sqlite_sql: include_bytes!("../migrations/20260616000001_add_vault_devices.up.sql"),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260616000001_add_vault_devices.up.sql"
-    ),
-};
-
-const VAULT_OBJECTS_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260616000002,
-    description: "add vault objects",
-    label: "vault-objects",
-    legacy_sqlite_checksum_hex: "c643c392257f0c019b89a0e56d439b25cdc427f4912ef5c293b7f82b6757ac5d5c7f2cc120fc25a3c98bfed8729a1f41",
-    legacy_postgres_checksum_hex: "151c1dcfa118bf934444f8cc0ddad615a22d46b99b111359d31a48140515737b53fe9525e9899cd3f821372bbd22415a",
-    current_sqlite_sql: include_bytes!("../migrations/20260616000002_add_vault_objects.up.sql"),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260616000002_add_vault_objects.up.sql"
-    ),
-};
-
-/// `20260903000001_add_session_supervision_ledger` shipped with a BACK-DATED
-/// version: it entered the tree on 2026-09-18 (commit 2680732463) numbered
-/// below `20260914000001_rename_session_agentharborfs_branch`, which had
-/// entered it on 2026-09-14 (commit 942626f6c6). Its trailing legacy backfill
-/// read `sessions.agentfs_branch_id`, so on every installation that upgraded
-/// between those two dates — rename applied, supervision ledger still pending —
-/// the next upgrade ran the lower, still-pending version against the renamed
-/// schema and aborted with `no such column: agentfs_branch_id`. That failure is
-/// raised by `Database::open`, so the local state database could not be opened
-/// at all and the CLI was unusable.
-///
-/// The repair is structural rather than conditional, because SQLite migrations
-/// cannot branch on a column name: the backfill moved to
-/// `20260919000001_backfill_legacy_session_obligations`, which sorts strictly
-/// after the rename and therefore always sees `agentharborfs_branch_id`.
-///
-/// Relocating it changed this file's bytes, so databases that DID apply the
-/// original (anything created fresh from 2026-09-18 onward, where the two
-/// migrations ran in version order and the old backfill succeeded) hold its
-/// original SHA-384 in `_sqlx_migrations`. This entry rewrites exactly that one
-/// recorded checksum to the current one before the migrator validates it, which
-/// is the same mechanism the platform-schema and vault rewrites below use. Any
-/// other recorded checksum is left untouched and still fails closed.
-const SESSION_SUPERVISION_LEDGER_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260903000001,
-    description: "add session supervision ledger",
-    label: "session-supervision-ledger",
-    legacy_sqlite_checksum_hex: "84680d2fc66d358ed7fbd99eda6acdcfa95ad559fd8356565e6d78c111e264d8e59837017043deee7b1022222f73486d",
-    legacy_postgres_checksum_hex: "ee945a63ebcf0e02260fd2de20ceb0cb1d671a7ac59225d33cad64356f2260bcaee910185c6e377b3a77f30919ff2ded",
-    current_sqlite_sql: include_bytes!(
-        "../migrations/20260903000001_add_session_supervision_ledger.up.sql"
-    ),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260903000001_add_session_supervision_ledger.up.sql"
-    ),
-};
-
-const KNOWN_MIGRATION_CHECKSUM_REWRITES: &[MigrationChecksumRewrite] = &[
-    PLATFORM_SCHEMA_REWRITE,
-    VAULT_DEVICES_REWRITE,
-    VAULT_OBJECTS_REWRITE,
-    SESSION_SUPERVISION_LEDGER_REWRITE,
-];
-
-/// A whole manifest of recorded checksums that must be rewritten to the current
-/// checksum of the same migration, keyed by migration filename.
-///
-/// This is the data-driven counterpart of [`MigrationChecksumRewrite`]. A
-/// hand-written constant per version is the right shape when one or two files
-/// were deliberately changed; it is the wrong shape when a mechanical edit
-/// touched dozens of files at once, because each constant is another place for
-/// one file to be forgotten. Here the migration set, not this source file, is
-/// the source of truth for the *current* checksum: every entry is resolved
-/// against the compiled-in migrator at open time, and the manifest only records
-/// the *old* checksum that deployed databases hold.
-///
-/// Per-backend tables are the point, not a limitation: a version can exist in
-/// only one of the two migration directories (`20260608000001` is SQLite-only,
-/// `20260709000001` was rewritten on PostgreSQL only), and a byte state that
-/// SQLx recorded for one backend says nothing about the other.
-#[derive(Debug, Clone, Copy)]
-struct RecordedChecksumRewriteManifest {
-    /// Label used in log lines and errors; names the commit whose bytes the
-    /// recorded checksums came from.
-    manifest_name: &'static str,
-    manifest: &'static str,
-    /// SHA-384 of `manifest` itself. The manifest decides which recorded
-    /// checksums are rewritten, so an edited manifest must fail every open
-    /// rather than silently accept different history.
-    manifest_sha384: &'static str,
-    entries: usize,
-}
-
-/// Commit 401c94800 ("refactor(specs): restructure specs directory",
-/// 2026-09-18) rewrote `-- Related spec:` / `-- See specs/...` comment lines
-/// inside 48 already-issued migration files (32 SQLite, 16 PostgreSQL). SQLx
-/// records the SHA-384 of a migration's bytes at apply time and validates it on
-/// every later open, so the edit was not cosmetic: every database that had
-/// applied the issued bytes failed `Database::open` with
-/// `migration <v> was previously applied but has been modified`. The repair for
-/// those databases is to put the issued bytes back, which commit b1c0098f74 did
-/// for 16 files and this change does for the remaining 32.
-///
-/// Restoring the bytes creates the mirror-image population: databases that
-/// were created, or first applied one of these versions, while the rewritten
-/// bytes were in the tree recorded the *rewritten* checksums, and the restore
-/// breaks them in exactly the same way. These manifests hold the rewritten
-/// checksums (`sha384(git show 401c94800:<path>)`) so that population is mapped
-/// forward to the issued checksum at open time. A recorded checksum matching
-/// neither state is left untouched and still fails closed in SQLx.
-///
-/// All 48 up migrations are listed, including the 16 whose bytes b1c0098f74
-/// restored without such an entry, because their rewritten-checksum population
-/// was left unopenable by that restore.
-const REWRITTEN_401C94800_SQLITE_MANIFEST: RecordedChecksumRewriteManifest =
-    RecordedChecksumRewriteManifest {
-        manifest_name: "401c94800 rewritten-checksum",
-        manifest: include_str!("../migration-compatibility/401c94800-sqlite.sha384"),
-        manifest_sha384: "0fb8efce1a067d9d7ec2366c819cd5ba906a782c1dfe3cb0a4b11f5c28abc1c829322b172c21a55b0e6e02f4c53113a5",
-        entries: 32,
-    };
-
-const REWRITTEN_401C94800_POSTGRES_MANIFEST: RecordedChecksumRewriteManifest =
-    RecordedChecksumRewriteManifest {
-        manifest_name: "401c94800 rewritten-checksum",
-        manifest: include_str!("../migration-compatibility/401c94800-postgres.sha384"),
-        manifest_sha384: "a0d7a77ced14a67a3a0116b88250541fa6d4b00ddc164f26c1ed0d40f169858fdced384bd91b371227218a8cabfbd561",
-        entries: 16,
-    };
-
-/// Every manifest-driven rewrite table, per backend. Append here when a future
-/// mass edit of issued migrations has to be undone the same way; never edit an
-/// existing manifest, since a deployed database can still hold its checksums.
-const KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_SQLITE: &[RecordedChecksumRewriteManifest] =
-    &[REWRITTEN_401C94800_SQLITE_MANIFEST];
-const KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_POSTGRES: &[RecordedChecksumRewriteManifest] =
-    &[REWRITTEN_401C94800_POSTGRES_MANIFEST];
-
-const TENANT_TO_ORG_MIGRATION_VERSION: i64 = 20260721000001;
-const E7D_SQLITE_CHECKSUM_MANIFEST: &str =
-    include_str!("../migration-compatibility/e7d62955a-sqlite.sha384");
-const E7D_POSTGRES_CHECKSUM_MANIFEST: &str =
-    include_str!("../migration-compatibility/e7d62955a-postgres.sha384");
-const E7D_SQLITE_CHECKSUM_MANIFEST_SHA384: &str = "dfa228404462734cc018075d3679b189cf5978126106a02421ce9ebe9c9812f81503b14bf1b09d09745e627386058da4";
-const E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384: &str = "f7f3fb8d45f172f5655b260780e2e0528741bf8dcdb83a62182670d561e2321ef6700576f1660a14245a04b44ae87bf7";
-
-const E7D_SQLITE_ORG_COLUMN_TABLES: &[&str] = &[
-    "agents",
-    "audit_events",
-    "channel_messages",
-    "channel_secrets",
-    "channels",
-    "chat_org_installs",
-    "chat_project_bindings",
-    "chat_rbac_mappings",
-    "chat_room_bindings",
-    "chat_user_bindings",
-    "cloud_image_intents",
-    "delegated_agent_cost_ledger",
-    "delegated_agent_outbound_counters",
-    "delegated_agent_workspace_templates",
-    "delegated_agents",
-    "drafts",
-    "events",
-    "executor_gateways",
-    "feedback_requests",
-    "fs_snapshots",
-    "hosted_executor_assignments",
-    "image_gc_reconciliation_runs",
-    "instance_leases",
-    "login_requests",
-    "repos",
-    "repository_catalog",
-    "runtimes",
-    "scheduled_task_run_extras",
-    "scheduled_task_runs",
-    "scheduled_tasks",
-    "scheduled_tasks_wakeup_signals",
-    "session_suggestions",
-    "sessions",
-    "share_grants",
-    "start_token_uses",
-    "starting_points",
-    "task_launch_params",
-    "tasks",
-    "tenant_data_keys",
-    "vault_devices",
-    "vault_objects",
-    "vault_team_members",
-    "workspaces",
-];
-
-const E7D_POSTGRES_ORG_COLUMN_TABLES: &[&str] = &[
-    "agents",
-    "audit_events",
-    "cloud_image_intents",
-    "drafts",
-    "events",
-    "executor_gateways",
-    "feedback_requests",
-    "fs_snapshots",
-    "hosted_executor_assignments",
-    "image_gc_reconciliation_runs",
-    "instance_leases",
-    "login_requests",
-    "repos",
-    "runtimes",
-    "session_suggestions",
-    "sessions",
-    "share_grants",
-    "starting_points",
-    "task_launch_params",
-    "tasks",
-    "vault_devices",
-    "vault_objects",
-    "vault_team_members",
-    "workspaces",
-];
-
-/// One `<sha384>  <filename>` line of a recorded-checksum manifest under
-/// `migration-compatibility/`: the SHA-384 SQLx recorded for `version` when it
-/// applied a byte state of `filename` that is no longer the one in the tree.
-#[derive(Debug)]
-struct ManifestMigrationChecksum {
-    version: i64,
-    filename: &'static str,
-    checksum: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct AppliedMigrationMetadata {
-    description: String,
-    success: bool,
-    checksum: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct MigrationMetadataRewrite {
-    version: i64,
-    old_checksum: Vec<u8>,
-    current_checksum: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct ShortLivedSchemaRepair {
-    rewrites: Vec<MigrationMetadataRewrite>,
-    rename_description: String,
-    rename_checksum: Vec<u8>,
-    insert_rename_record: bool,
-}
-
 /// Install sqlx::any drivers if not already installed.
 ///
 /// This is required for sqlx::any to work properly. It installs all compiled-in
@@ -382,297 +88,6 @@ fn ensure_drivers_installed() {
     INSTALL_DRIVERS.call_once(|| {
         install_default_drivers();
     });
-}
-
-fn sha384_checksum(sql: &[u8]) -> Vec<u8> {
-    Sha384::digest(sql).to_vec()
-}
-
-fn hex_nibble(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => panic!("invalid checksum hex literal"),
-    }
-}
-
-fn decode_checksum_hex(hex: &str) -> Vec<u8> {
-    assert_eq!(hex.len() % 2, 0, "checksum hex literal must be even");
-
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]))
-        .collect()
-}
-
-/// Parse a recorded-checksum manifest (`migration-compatibility/*.sha384`).
-///
-/// The manifest is data that decides which recorded checksums get rewritten,
-/// so it is authenticated against `expected_manifest_sha384` first: an edited
-/// manifest fails every open instead of silently changing what is accepted.
-/// `manifest_name` only labels errors (for example the e7d62955a one).
-fn parse_migration_checksum_manifest(
-    manifest: &'static str,
-    expected_manifest_sha384: &str,
-    expected_entries: usize,
-    backend: &str,
-    manifest_name: &str,
-) -> crate::Result<Vec<ManifestMigrationChecksum>> {
-    if sha384_checksum(manifest.as_bytes()) != decode_checksum_hex(expected_manifest_sha384) {
-        return Err(crate::Error::migration(format!(
-            "{backend} {manifest_name} manifest changed"
-        )));
-    }
-
-    let mut entries = Vec::with_capacity(expected_entries);
-    let mut previous_version = None;
-    for line in manifest.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        let (checksum_hex, filename) = line.split_once("  ").ok_or_else(|| {
-            crate::Error::migration(format!(
-                "invalid {backend} {manifest_name} manifest line: {line:?}"
-            ))
-        })?;
-        if checksum_hex.len() != 96 || !checksum_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(crate::Error::migration(format!(
-                "invalid SHA-384 in {backend} {manifest_name} manifest: {filename}"
-            )));
-        }
-        let (version_text, _) = filename.split_once('_').ok_or_else(|| {
-            crate::Error::migration(format!(
-                "invalid migration filename in {backend} {manifest_name} manifest: {filename}"
-            ))
-        })?;
-        if !filename.ends_with(".up.sql") {
-            return Err(crate::Error::migration(format!(
-                "non-up migration in {backend} {manifest_name} manifest: {filename}"
-            )));
-        }
-        let version = version_text.parse::<i64>().map_err(|error| {
-            crate::Error::migration(format!(
-                "invalid migration version in {backend} {manifest_name} manifest ({filename}): \
-                 {error}"
-            ))
-        })?;
-        if previous_version.is_some_and(|previous| previous >= version) {
-            return Err(crate::Error::migration(format!(
-                "{backend} {manifest_name} manifest is not strictly version-sorted at {filename}"
-            )));
-        }
-        previous_version = Some(version);
-        entries.push(ManifestMigrationChecksum {
-            version,
-            filename,
-            checksum: decode_checksum_hex(checksum_hex),
-        });
-    }
-
-    if entries.len() != expected_entries {
-        return Err(crate::Error::migration(format!(
-            "{backend} {manifest_name} manifest has {} entries, expected {expected_entries}",
-            entries.len()
-        )));
-    }
-    Ok(entries)
-}
-
-fn current_up_migration<'a>(
-    migrator: &'a Migrator,
-    version: i64,
-    backend: &str,
-) -> crate::Result<&'a Migration> {
-    migrator
-        .iter()
-        .find(|migration| {
-            migration.version == version && migration.migration_type.is_up_migration()
-        })
-        .ok_or_else(|| {
-            crate::Error::migration(format!(
-                "{backend} migration {version} required by a recorded-checksum compatibility \
-                 manifest is missing"
-            ))
-        })
-}
-
-/// Resolve one recorded-checksum manifest into `(old -> current)` rewrites.
-///
-/// The current checksum and description come from the compiled-in migrator, so
-/// they move with the migration files. Every manifest entry must name a
-/// migration that exists for this backend and whose description matches the
-/// filename, otherwise the manifest is inconsistent with the migration set and
-/// the open fails closed instead of guessing.
-fn resolve_recorded_checksum_rewrites(
-    migrator: &Migrator,
-    table: RecordedChecksumRewriteManifest,
-    backend: &str,
-) -> crate::Result<Vec<MigrationMetadataRewrite>> {
-    let entries = parse_migration_checksum_manifest(
-        table.manifest,
-        table.manifest_sha384,
-        table.entries,
-        backend,
-        table.manifest_name,
-    )?;
-    entries
-        .into_iter()
-        .map(|entry| {
-            let migration = current_up_migration(migrator, entry.version, backend)?;
-            let expected_description = entry
-                .filename
-                .strip_suffix(".up.sql")
-                .and_then(|name| name.split_once('_').map(|(_, description)| description))
-                .expect("validated compatibility migration filename")
-                .replace('_', " ");
-            if migration.description != expected_description {
-                return Err(crate::Error::migration(format!(
-                    "{backend} {} manifest entry {} resolves to description {:?}, expected {:?}",
-                    table.manifest_name,
-                    entry.filename,
-                    migration.description,
-                    expected_description
-                )));
-            }
-            Ok(MigrationMetadataRewrite {
-                version: entry.version,
-                old_checksum: entry.checksum,
-                current_checksum: migration.checksum.to_vec(),
-            })
-        })
-        .collect()
-}
-
-fn build_short_lived_schema_repair(
-    migrator: &Migrator,
-    manifest: &'static str,
-    manifest_sha384: &str,
-    expected_entries: usize,
-    backend: &str,
-    applied: &HashMap<i64, AppliedMigrationMetadata>,
-    schema_is_org_only: bool,
-) -> crate::Result<Option<ShortLivedSchemaRepair>> {
-    let entries = parse_migration_checksum_manifest(
-        manifest,
-        manifest_sha384,
-        expected_entries,
-        backend,
-        "e7d62955a compatibility",
-    )?;
-    let rename_migration =
-        current_up_migration(migrator, TENANT_TO_ORG_MIGRATION_VERSION, backend)?;
-    let rename_record = applied.get(&TENANT_TO_ORG_MIGRATION_VERSION);
-    let short_lived_checksum_count = entries
-        .iter()
-        .filter(|entry| {
-            applied
-                .get(&entry.version)
-                .is_some_and(|record| record.checksum == entry.checksum)
-        })
-        .count();
-    let has_short_lived_checksum = short_lived_checksum_count > 0;
-
-    if !schema_is_org_only {
-        if has_short_lived_checksum || rename_record.is_some() {
-            return Err(crate::Error::migration(format!(
-                "{backend} migration metadata indicates an org schema, but the isolation root \
-                 is not exactly orgs"
-            )));
-        }
-        return Ok(None);
-    }
-
-    if let Some(record) = rename_record {
-        if !record.success
-            || record.description != rename_migration.description
-            || record.checksum.as_slice() != rename_migration.checksum.as_ref()
-        {
-            return Err(crate::Error::migration(format!(
-                "{backend} tenant-to-org migration metadata is inconsistent"
-            )));
-        }
-        if !has_short_lived_checksum {
-            return Ok(None);
-        }
-        return Err(crate::Error::migration(format!(
-            "{backend} migration metadata mixes the applied tenant-to-org migration with \
-             short-lived e7d62955a checksums"
-        )));
-    }
-
-    let recognized_checksum_count = entries
-        .iter()
-        .filter(|entry| {
-            let Some(record) = applied.get(&entry.version) else {
-                return false;
-            };
-            let Ok(migration) = current_up_migration(migrator, entry.version, backend) else {
-                return false;
-            };
-            record.checksum == entry.checksum
-                || record.checksum.as_slice() == migration.checksum.as_ref()
-        })
-        .count();
-    if short_lived_checksum_count > 0
-        && short_lived_checksum_count < entries.len()
-        && recognized_checksum_count == entries.len()
-    {
-        return Err(crate::Error::migration(format!(
-            "{backend} migration metadata mixes short-lived e7d62955a and immutable checksums"
-        )));
-    }
-    if short_lived_checksum_count == 0 {
-        return Err(crate::Error::migration(format!(
-            "{backend} org schema has no tenant-to-org migration record or complete \
-             short-lived e7d62955a checksum set"
-        )));
-    }
-
-    let mut rewrites = Vec::new();
-    for entry in entries {
-        let migration = current_up_migration(migrator, entry.version, backend)?;
-        let expected_description = entry
-            .filename
-            .strip_suffix(".up.sql")
-            .and_then(|name| name.split_once('_').map(|(_, description)| description))
-            .expect("validated compatibility migration filename")
-            .replace('_', " ");
-        if migration.description != expected_description {
-            return Err(crate::Error::migration(format!(
-                "{backend} compatibility entry {} resolves to description {:?}, expected {:?}",
-                entry.filename, migration.description, expected_description
-            )));
-        }
-
-        let record = applied.get(&entry.version).ok_or_else(|| {
-            crate::Error::migration(format!(
-                "{backend} e7d62955a schema is missing applied migration {}",
-                entry.version
-            ))
-        })?;
-        if !record.success || record.description != migration.description {
-            return Err(crate::Error::migration(format!(
-                "{backend} applied migration {} has inconsistent status or description",
-                entry.version
-            )));
-        }
-        if record.checksum != entry.checksum {
-            return Err(crate::Error::migration(format!(
-                "{backend} applied migration {} has an unknown checksum",
-                entry.version
-            )));
-        }
-        rewrites.push(MigrationMetadataRewrite {
-            version: entry.version,
-            old_checksum: entry.checksum,
-            current_checksum: migration.checksum.to_vec(),
-        });
-    }
-
-    Ok(Some(ShortLivedSchemaRepair {
-        rewrites,
-        rename_description: rename_migration.description.to_string(),
-        rename_checksum: rename_migration.checksum.to_vec(),
-        insert_rename_record: rename_record.is_none(),
-    }))
 }
 
 /// Serialize a native SQLite filename without interpreting path characters as
@@ -702,22 +117,36 @@ pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
         .to_string())
 }
 
+/// The file behind a SQLite URL, or `None` for in-memory databases.
+///
+/// Parsed by SQLx itself (`SqliteConnectOptions::from_str`) rather than by
+/// hand, so `sqlite:` and `sqlite://` forms, percent-encoded paths (which
+/// [`sqlite_url_from_path`] produces) and `file:` prefixes all resolve to the
+/// same file SQLx will open. This path is what the migration lock is derived
+/// from and what a legacy database deletion removes, so it must never name a
+/// different file than the one being opened.
 fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
-    let raw_path = url.strip_prefix("sqlite:")?;
-    let (raw_path, query) =
-        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
-    if query.split('&').any(|part| part == "mode=memory") {
+    if sqlite_url_is_memory(url) {
         return None;
     }
-    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
-    if raw_path.is_empty() || raw_path == ":memory:" || raw_path.starts_with(":memory:?") {
+    let options = SqliteConnectOptions::from_str(url).ok()?;
+    let filename = options.get_filename();
+    if filename.as_os_str().is_empty() {
         return None;
     }
-    Some(PathBuf::from(raw_path))
+    Some(filename.to_path_buf())
+}
+
+/// Strip the `sqlite://` / `sqlite:` scheme exactly as SQLx's parser does.
+fn sqlite_url_without_scheme(url: &str) -> Option<&str> {
+    if let Some(rest) = url.strip_prefix("sqlite://") {
+        return Some(rest);
+    }
+    url.strip_prefix("sqlite:")
 }
 
 fn sqlite_url_is_memory(url: &str) -> bool {
-    let Some(raw_path) = url.strip_prefix("sqlite:") else {
+    let Some(raw_path) = sqlite_url_without_scheme(url) else {
         return false;
     };
     let (raw_path, query) =
@@ -829,807 +258,168 @@ fn sqlite_journal_mode_requires_wal_transition(current_mode: &str) -> bool {
     !current_mode.eq_ignore_ascii_case("wal")
 }
 
-async fn repair_known_migration_checksums_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
-    let migrations_table_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to inspect SQLite migration metadata: {}",
-            e
-        ))
-    })?;
-
-    if migrations_table_count == 0 {
-        return Ok(());
-    }
-
-    for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
-        repair_known_migration_checksum_for_sqlite(pool, *rewrite).await?;
-    }
-
-    let migrator = sqlx::migrate!("./migrations");
-    for table in KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_SQLITE {
-        repair_manifest_migration_checksums_for_sqlite(pool, &migrator, *table).await?;
-    }
-
-    Ok(())
-}
-
-/// Rewrite every recorded checksum listed in `table` that a successful applied
-/// record still carries, so the migrator then sees the current checksum.
+/// Sibling files SQLite may keep next to a database file: the write-ahead log
+/// and shared-memory index of WAL mode, and the rollback journal of the legacy
+/// DELETE journal mode. A legacy database is removed together with all of them
+/// so no stale WAL frames can be replayed into the recreated file.
 ///
-/// Only rows matching version, description, `success` and the exact old
-/// checksum are touched; the `WHERE checksum = ?` guard makes each update a
-/// compare-and-swap, so a concurrent opener cannot clobber a row that changed
-/// under it. Rows recording an unknown checksum are left for SQLx to reject.
-async fn repair_manifest_migration_checksums_for_sqlite(
-    pool: &SqlitePool,
-    migrator: &Migrator,
-    table: RecordedChecksumRewriteManifest,
-) -> crate::Result<()> {
-    let rewrites = resolve_recorded_checksum_rewrites(migrator, table, "SQLite")?;
-    let applied: Vec<(i64, String, i64, Vec<u8>)> =
-        sqlx::query_as("SELECT version, description, success, checksum FROM _sqlx_migrations")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| {
-                crate::Error::generic(format!(
-                    "Failed to inspect SQLite migration metadata for {} repair: {}",
-                    table.manifest_name, e
-                ))
-            })?;
-    let applied: HashMap<i64, (String, i64, Vec<u8>)> = applied
-        .into_iter()
-        .map(|(version, description, success, checksum)| {
-            (version, (description, success, checksum))
-        })
-        .collect();
+/// The `.migrate.lock` sibling is deliberately *not* on this list: it is not
+/// database state (it is always empty) and it is the very file whose `flock`
+/// serializes concurrent openers, this deletion included. Unlinking it while
+/// held would let a later opener create a fresh lock file and race the
+/// recreation. See <https://www.sqlite.org/tempfiles.html>.
+const SQLITE_SIBLING_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
-    for rewrite in rewrites {
-        let Some((description, success, checksum)) = applied.get(&rewrite.version) else {
-            continue;
-        };
-        let migration = current_up_migration(migrator, rewrite.version, "SQLite")?;
-        if *description != migration.description
-            || *success == 0
-            || *checksum != rewrite.old_checksum
-        {
-            continue;
+/// Delete a legacy SQLite database file and its siblings.
+///
+/// Called with the migration lock held and no connection open on the file.
+/// Logs every path it removed at `warn`, because a user-visible database
+/// vanishing must never be silent even though it is expected and intended.
+fn delete_legacy_sqlite_database(db_path: &Path, evidence: LegacyEvidence) -> crate::Result<()> {
+    let file_name = db_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| crate::Error::generic("SQLite database path has no file name"))?;
+    let mut candidates = vec![db_path.to_path_buf()];
+    candidates.extend(
+        SQLITE_SIBLING_SUFFIXES
+            .iter()
+            .map(|suffix| db_path.with_file_name(format!("{file_name}{suffix}"))),
+    );
+    tracing::warn!(
+        database = %db_path.display(),
+        reason = %evidence,
+        "deleting legacy SQLite database: it was migrated by the retired incremental migration \
+         chain and is recreated from the genesis migration (docs/Database-Migrations.md)"
+    );
+    let mut deleted = Vec::new();
+    for candidate in candidates {
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => deleted.push(candidate.display().to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(crate::Error::generic(format!(
+                    "failed to delete legacy SQLite database file {}: {error}",
+                    candidate.display()
+                )));
+            }
         }
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?",
-        )
-        .bind(&rewrite.current_checksum)
-        .bind(rewrite.version)
-        .bind(&rewrite.old_checksum)
-        .execute(pool)
+    }
+    tracing::warn!(deleted = ?deleted, "legacy SQLite database files deleted");
+    Ok(())
+}
+
+/// Open the single-connection pool the SQLite open path migrates through.
+async fn connect_sqlite_migration_pool(
+    migration_url: &str,
+    config: &PoolConfig,
+) -> crate::Result<SqlitePool> {
+    // File databases are transitioned to WAL explicitly by the caller, after
+    // connecting without a journal-mode assignment. WAL is persistent, so an
+    // existing WAL database must not re-request that lock-taking transition on
+    // each open. In-memory SQLite keeps its native MEMORY journal mode.
+    //
+    // - `busy_timeout(60s)` lets a contending writer wait for an active write
+    //   transaction to drain instead of failing immediately with SQLITE_BUSY
+    //   (errno 5, the "database is locked" surface). This is installed by
+    //   SQLite before SQLx executes connection PRAGMAs.
+    //
+    // - `wal_autocheckpoint(100)` (pages) bounds WAL growth during migrations.
+    //   One hundred default-sized pages is roughly 400 KiB: frequent enough to
+    //   avoid a large migration WAL, without paying a checkpoint cost for every
+    //   statement.
+    //
+    // - `synchronous = FULL` and `fullfsync = ON` are the same durability policy
+    //   the runtime pool applies; see `SQLITE_RUNTIME_CONNECTION_PRAGMAS`.
+    //   Migrations are the one place that rewrites schema, so a torn upgrade is
+    //   the worst thing a crash here can leave behind; the policy must not start
+    //   only once migrations are done. `busy_timeout` stays the native builder
+    //   call so SQLite installs the busy handler before SQLx executes any of
+    //   these PRAGMAs.
+    let sqlite_options = SqliteConnectOptions::from_str(migration_url)
+        .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
+        .create_if_missing(true)
+        .busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .pragma("synchronous", "FULL")
+        .pragma("fullfsync", "ON")
+        .pragma("wal_autocheckpoint", "100");
+
+    // Keep a 240s floor above sqlx's default 30s budget when pre-establishing
+    // `min_connections`, and honor a larger caller-provided
+    // `PoolConfig.connect_timeout`. Under `just test-rust` parallel load the
+    // first SQLite open can stall on disk-saturated fsyncs from sibling test
+    // daemons; too-small budgets surface as "pool timed out while waiting for
+    // an open connection" before the WAL header can be written.
+    SqlitePoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .acquire_timeout(sqlite_migration_acquire_timeout(config))
+        .connect_with(sqlite_options)
         .await
         .map_err(|e| {
             crate::Error::generic(format!(
-                "Failed to repair SQLite migration {} checksum from {} manifest: {}",
-                rewrite.version, table.manifest_name, e
+                "Failed to connect SQLite pool for migrations: {}",
+                e
             ))
-        })?;
-        if result.rows_affected() > 0 {
-            tracing::warn!(
-                version = rewrite.version,
-                manifest = table.manifest_name,
-                "repaired known SQLx checksum mismatch for rewritten SQLite migration"
-            );
-        }
-    }
-
-    Ok(())
-}
-
-async fn repair_known_migration_checksum_for_sqlite(
-    pool: &SqlitePool,
-    rewrite: MigrationChecksumRewrite,
-) -> crate::Result<()> {
-    let applied: Option<(String, i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = ?",
-    )
-    .bind(rewrite.version)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to inspect SQLite {} migration metadata: {}",
-            rewrite.label, e
-        ))
-    })?;
-
-    let Some((description, success, checksum)) = applied else {
-        return Ok(());
-    };
-
-    if description != rewrite.description
-        || success == 0
-        || checksum != rewrite.legacy_sqlite_checksum()
-    {
-        return Ok(());
-    }
-
-    let current_checksum = rewrite.current_sqlite_checksum();
-    let result =
-        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?")
-            .bind(current_checksum)
-            .bind(rewrite.version)
-            .bind(checksum)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                crate::Error::generic(format!(
-                    "Failed to repair SQLite {} migration checksum: {}",
-                    rewrite.label, e
-                ))
-            })?;
-
-    if result.rows_affected() > 0 {
-        tracing::warn!(
-            version = rewrite.version,
-            migration = rewrite.label,
-            "repaired known SQLx checksum mismatch for rewritten SQLite migration"
-        );
-    }
-
-    Ok(())
-}
-
-async fn repair_known_migration_checksums_for_postgres(
-    connection: &mut sqlx::PgConnection,
-) -> crate::Result<()> {
-    let migrations_table_name: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(|e| {
-                crate::Error::generic(format!(
-                    "Failed to inspect PostgreSQL migration metadata: {}",
-                    e
-                ))
-            })?;
-
-    if migrations_table_name.is_none() {
-        return Ok(());
-    }
-
-    for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
-        repair_known_migration_checksum_for_postgres(connection, *rewrite).await?;
-    }
-
-    let migrator = sqlx::migrate!("./migrations/postgres");
-    for table in KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_POSTGRES {
-        repair_manifest_migration_checksums_for_postgres(connection, &migrator, *table).await?;
-    }
-
-    Ok(())
-}
-
-/// PostgreSQL counterpart of [`repair_manifest_migration_checksums_for_sqlite`].
-/// Runs on the connection that already holds the SQLx migration advisory lock.
-async fn repair_manifest_migration_checksums_for_postgres(
-    connection: &mut sqlx::PgConnection,
-    migrator: &Migrator,
-    table: RecordedChecksumRewriteManifest,
-) -> crate::Result<()> {
-    let rewrites = resolve_recorded_checksum_rewrites(migrator, table, "PostgreSQL")?;
-    let applied: Vec<(i64, String, bool, Vec<u8>)> =
-        sqlx::query_as("SELECT version, description, success, checksum FROM _sqlx_migrations")
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(|e| {
-                crate::Error::generic(format!(
-                    "Failed to inspect PostgreSQL migration metadata for {} repair: {}",
-                    table.manifest_name, e
-                ))
-            })?;
-    let applied: HashMap<i64, (String, bool, Vec<u8>)> = applied
-        .into_iter()
-        .map(|(version, description, success, checksum)| {
-            (version, (description, success, checksum))
         })
-        .collect();
+}
 
-    for rewrite in rewrites {
-        let Some((description, success, checksum)) = applied.get(&rewrite.version) else {
-            continue;
-        };
-        let migration = current_up_migration(migrator, rewrite.version, "PostgreSQL")?;
-        if *description != migration.description || !*success || *checksum != rewrite.old_checksum {
-            continue;
-        }
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2 AND checksum = $3",
-        )
-        .bind(&rewrite.current_checksum)
-        .bind(rewrite.version)
-        .bind(&rewrite.old_checksum)
-        .execute(&mut *connection)
-        .await
-        .map_err(|e| {
+/// Detect a legacy SQLite database behind `pool` and, for file databases,
+/// delete and recreate it.
+///
+/// Returns the pool to continue with: the original one when nothing had to be
+/// done, or a fresh pool over the recreated file. In-memory databases cannot be
+/// legacy in practice (nothing but this process ever wrote them); if one is,
+/// there is no file to recreate, so it is refused instead of guessed at.
+async fn recreate_legacy_sqlite_database(
+    pool: SqlitePool,
+    migration_url: &str,
+    is_in_memory: bool,
+    config: &PoolConfig,
+) -> crate::Result<SqlitePool> {
+    let generation = {
+        let mut connection = pool.acquire().await.map_err(|e| {
             crate::Error::generic(format!(
-                "Failed to repair PostgreSQL migration {} checksum from {} manifest: {}",
-                rewrite.version, table.manifest_name, e
+                "Failed to acquire SQLite connection for schema inspection: {e}"
             ))
         })?;
-        if result.rows_affected() > 0 {
-            tracing::warn!(
-                version = rewrite.version,
-                manifest = table.manifest_name,
-                "repaired known SQLx checksum mismatch for rewritten PostgreSQL migration"
-            );
-        }
+        sqlite_schema_generation(&mut connection).await?
+    };
+    let SchemaGeneration::Legacy(evidence) = generation else {
+        return Ok(pool);
+    };
+    if is_in_memory {
+        return Err(crate::Error::migration(format!(
+            "in-memory SQLite database is a legacy database ({evidence}) and cannot be recreated"
+        )));
     }
-
-    Ok(())
-}
-
-async fn repair_known_migration_checksum_for_postgres(
-    connection: &mut sqlx::PgConnection,
-    rewrite: MigrationChecksumRewrite,
-) -> crate::Result<()> {
-    let applied: Option<(String, bool, Vec<u8>)> = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
-    )
-    .bind(rewrite.version)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(|e| {
+    let db_path = sqlite_file_path_from_url(migration_url).ok_or_else(|| {
         crate::Error::generic(format!(
-            "Failed to inspect PostgreSQL {} migration metadata: {}",
-            rewrite.label, e
+            "cannot resolve the SQLite file behind {migration_url} to recreate it"
         ))
     })?;
-
-    let Some((description, success, checksum)) = applied else {
-        return Ok(());
-    };
-
-    if description != rewrite.description
-        || !success
-        || checksum != rewrite.legacy_postgres_checksum()
-    {
-        return Ok(());
-    }
-
-    let current_checksum = rewrite.current_postgres_checksum();
-    let result = sqlx::query(
-        "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2 AND checksum = $3",
-    )
-    .bind(current_checksum)
-    .bind(rewrite.version)
-    .bind(checksum)
-    .execute(&mut *connection)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to repair PostgreSQL {} migration checksum: {}",
-            rewrite.label, e
-        ))
-    })?;
-
-    if result.rows_affected() > 0 {
-        tracing::warn!(
-            version = rewrite.version,
-            migration = rewrite.label,
-            "repaired known SQLx checksum mismatch for rewritten PostgreSQL migration"
-        );
-    }
-
-    Ok(())
-}
-
-async fn repair_e7d_tenant_to_org_metadata_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
-    let migrations_table_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite migration metadata for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if migrations_table_count == 0 {
-        return Ok(());
-    }
-
-    let migrator = sqlx::migrate!("./migrations");
-    let mut transaction = pool.begin().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to begin SQLite e7d62955a compatibility transaction: {error}"
-        ))
-    })?;
-    let rows: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to read SQLite migration metadata for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    let applied: HashMap<i64, AppliedMigrationMetadata> = rows
-        .into_iter()
-        .map(|(version, description, success, checksum)| {
-            (
-                version,
-                AppliedMigrationMetadata {
-                    description,
-                    success: success != 0,
-                    checksum,
-                },
-            )
-        })
-        .collect();
-    let isolation_roots: (i64, i64) = sqlx::query_as(
-        "SELECT \
-             COUNT(*) FILTER (WHERE name = 'orgs'), \
-             COUNT(*) FILTER (WHERE name = 'tenants') \
-         FROM sqlite_master WHERE type = 'table'",
-    )
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite isolation root for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    let Some(repair) = build_short_lived_schema_repair(
-        &migrator,
-        E7D_SQLITE_CHECKSUM_MANIFEST,
-        E7D_SQLITE_CHECKSUM_MANIFEST_SHA384,
-        31,
-        "SQLite",
-        &applied,
-        isolation_roots == (1, 0),
-    )?
-    else {
-        transaction.rollback().await.map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to close no-op SQLite e7d62955a compatibility transaction: {error}"
-            ))
-        })?;
-        return Ok(());
-    };
-
-    let legacy_columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT objects.name, columns.name \
-         FROM sqlite_master AS objects \
-         JOIN pragma_table_info(objects.name) AS columns \
-         WHERE objects.type = 'table' AND columns.name = 'tenant_id' \
-         ORDER BY objects.name",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite legacy columns for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !legacy_columns.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "SQLite e7d62955a org schema still contains tenant_id columns: {legacy_columns:?}"
-        )));
-    }
-    let org_column_tables: HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT objects.name \
-         FROM sqlite_master AS objects \
-         JOIN pragma_table_info(objects.name) AS columns \
-         WHERE objects.type = 'table' AND columns.name = 'org_id'",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite org columns for e7d62955a compatibility: {error}"
-        ))
-    })?
-    .into_iter()
-    .collect();
-    let missing_org_tables: Vec<&str> = E7D_SQLITE_ORG_COLUMN_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !org_column_tables.contains(*table))
-        .collect();
-    if !missing_org_tables.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "SQLite e7d62955a org schema is missing org_id columns: {missing_org_tables:?}"
-        )));
-    }
-    let tenant_foreign_keys: Vec<(String, String)> = sqlx::query_as(
-        "SELECT objects.name, foreign_keys.\"from\" \
-         FROM sqlite_master AS objects \
-         JOIN pragma_foreign_key_list(objects.name) AS foreign_keys \
-         WHERE objects.type = 'table' AND foreign_keys.\"table\" = 'tenants' \
-         ORDER BY objects.name, foreign_keys.\"from\"",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite foreign keys for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !tenant_foreign_keys.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "SQLite e7d62955a org schema retains tenant foreign keys: {tenant_foreign_keys:?}"
-        )));
-    }
-
-    for rewrite in &repair.rewrites {
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = ? \
-             WHERE version = ? AND checksum = ? AND success = 1",
-        )
-        .bind(&rewrite.current_checksum)
-        .bind(rewrite.version)
-        .bind(&rewrite.old_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to repair SQLite migration {} from e7d62955a: {error}",
-                rewrite.version
-            ))
-        })?;
-        if result.rows_affected() != 1 {
-            return Err(crate::Error::migration(format!(
-                "SQLite migration {} changed concurrently during e7d62955a repair",
-                rewrite.version
-            )));
-        }
-    }
-    if repair.insert_rename_record {
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations \
-                 (version, description, success, checksum, execution_time) \
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-        .bind(&repair.rename_description)
-        .bind(&repair.rename_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to record SQLite tenant-to-org migration for e7d62955a schema: {error}"
-            ))
-        })?;
-    }
-
-    for rewrite in &repair.rewrites {
-        let checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(rewrite.version)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| {
-                    crate::Error::migration(format!(
-                        "failed to verify repaired SQLite migration {}: {error}",
-                        rewrite.version
-                    ))
-                })?;
-        if checksum != rewrite.current_checksum {
-            return Err(crate::Error::migration(format!(
-                "SQLite migration {} did not reach its immutable checksum",
-                rewrite.version
-            )));
-        }
-    }
-    let rename_record: (String, i64, Vec<u8>) = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = ?",
-    )
-    .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to verify SQLite tenant-to-org migration metadata: {error}"
-        ))
-    })?;
-    if rename_record
-        != (
-            repair.rename_description.clone(),
-            1,
-            repair.rename_checksum.clone(),
-        )
-    {
-        return Err(crate::Error::migration(
-            "SQLite tenant-to-org migration metadata verification failed",
-        ));
-    }
-
-    transaction.commit().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to commit SQLite e7d62955a compatibility repair: {error}"
-        ))
-    })?;
-    tracing::warn!(
-        repaired_migrations = repair.rewrites.len(),
-        "repaired short-lived e7d62955a SQLite migration metadata"
-    );
-    Ok(())
-}
-
-async fn repair_e7d_tenant_to_org_metadata_for_postgres(
-    connection: &mut sqlx::PgConnection,
-) -> crate::Result<()> {
-    let migrations_table_name: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(|error| {
-                crate::Error::migration(format!(
-                    "failed to inspect PostgreSQL migration metadata for e7d62955a compatibility: \
-                     {error}"
-                ))
-            })?;
-    if migrations_table_name.is_none() {
-        return Ok(());
-    }
-
-    let migrator = sqlx::migrate!("./migrations/postgres");
-    let mut transaction = connection.begin().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to begin PostgreSQL e7d62955a compatibility transaction: {error}"
-        ))
-    })?;
-    let rows: Vec<(i64, String, bool, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to read PostgreSQL migration metadata for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    let applied: HashMap<i64, AppliedMigrationMetadata> = rows
-        .into_iter()
-        .map(|(version, description, success, checksum)| {
-            (
-                version,
-                AppliedMigrationMetadata {
-                    description,
-                    success,
-                    checksum,
-                },
-            )
-        })
-        .collect();
-    let isolation_roots: (i64, i64) = sqlx::query_as(
-        "SELECT \
-             COUNT(*) FILTER (WHERE table_name = 'orgs'), \
-             COUNT(*) FILTER (WHERE table_name = 'tenants') \
-         FROM information_schema.tables WHERE table_schema = current_schema()",
-    )
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL isolation root for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if isolation_roots == (1, 1) {
-        // The additive tenants/orgs rollout is authenticated by
-        // `expand_legacy_org_schema` immediately after this narrowly-scoped
-        // historical repair. A valid dual schema intentionally carries the
-        // rename record after contract authorization, which the older
-        // org-only repair must not misclassify as a corrupt isolation root.
-        transaction.rollback().await.map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
-            ))
-        })?;
-        return Ok(());
-    }
-    let Some(repair) = build_short_lived_schema_repair(
-        &migrator,
-        E7D_POSTGRES_CHECKSUM_MANIFEST,
-        E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384,
-        16,
-        "PostgreSQL",
-        &applied,
-        isolation_roots == (1, 0),
-    )?
-    else {
-        transaction.rollback().await.map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
-            ))
-        })?;
-        return Ok(());
-    };
-
-    let legacy_columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT table_name::text, column_name::text \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND column_name = 'tenant_id' \
-         ORDER BY table_name",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL legacy columns for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !legacy_columns.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "PostgreSQL e7d62955a org schema still contains tenant_id columns: {legacy_columns:?}"
-        )));
-    }
-    let org_column_tables: HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT table_name::text \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND column_name = 'org_id'",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL org columns for e7d62955a compatibility: {error}"
-        ))
-    })?
-    .into_iter()
-    .collect();
-    let missing_org_tables: Vec<&str> = E7D_POSTGRES_ORG_COLUMN_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !org_column_tables.contains(*table))
-        .collect();
-    if !missing_org_tables.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "PostgreSQL e7d62955a org schema is missing org_id columns: {missing_org_tables:?}"
-        )));
-    }
-    let legacy_constraints: Vec<(String, String)> = sqlx::query_as(
-        "SELECT relation.relname::text, constraint_record.conname::text \
-         FROM pg_constraint AS constraint_record \
-         JOIN pg_class AS relation ON relation.oid = constraint_record.conrelid \
-         JOIN pg_namespace AS namespace_record ON namespace_record.oid = relation.relnamespace \
-         WHERE namespace_record.nspname = current_schema() \
-           AND (constraint_record.conname IN ('tenants_pkey', 'tenants_slug_key') \
-                OR constraint_record.conname LIKE '%_tenant_id_fkey') \
-         ORDER BY relation.relname, constraint_record.conname",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL constraints for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !legacy_constraints.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "PostgreSQL e7d62955a org schema retains tenant constraints: {legacy_constraints:?}"
-        )));
-    }
-
-    for rewrite in &repair.rewrites {
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = $1 \
-             WHERE version = $2 AND checksum = $3 AND success = TRUE",
-        )
-        .bind(&rewrite.current_checksum)
-        .bind(rewrite.version)
-        .bind(&rewrite.old_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to repair PostgreSQL migration {} from e7d62955a: {error}",
-                rewrite.version
-            ))
-        })?;
-        if result.rows_affected() != 1 {
-            return Err(crate::Error::migration(format!(
-                "PostgreSQL migration {} changed concurrently during e7d62955a repair",
-                rewrite.version
-            )));
-        }
-    }
-    if repair.insert_rename_record {
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations \
-                 (version, description, success, checksum, execution_time) \
-             VALUES ($1, $2, TRUE, $3, 0)",
-        )
-        .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-        .bind(&repair.rename_description)
-        .bind(&repair.rename_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to record PostgreSQL tenant-to-org migration for e7d62955a schema: {error}"
-            ))
-        })?;
-    }
-
-    for rewrite in &repair.rewrites {
-        let checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
-                .bind(rewrite.version)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| {
-                    crate::Error::migration(format!(
-                        "failed to verify repaired PostgreSQL migration {}: {error}",
-                        rewrite.version
-                    ))
-                })?;
-        if checksum != rewrite.current_checksum {
-            return Err(crate::Error::migration(format!(
-                "PostgreSQL migration {} did not reach its immutable checksum",
-                rewrite.version
-            )));
-        }
-    }
-    let rename_record: (String, bool, Vec<u8>) = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
-    )
-    .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to verify PostgreSQL tenant-to-org migration metadata: {error}"
-        ))
-    })?;
-    if rename_record
-        != (
-            repair.rename_description.clone(),
-            true,
-            repair.rename_checksum.clone(),
-        )
-    {
-        return Err(crate::Error::migration(
-            "PostgreSQL tenant-to-org migration metadata verification failed",
-        ));
-    }
-
-    transaction.commit().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to commit PostgreSQL e7d62955a compatibility repair: {error}"
-        ))
-    })?;
-    tracing::warn!(
-        repaired_migrations = repair.rewrites.len(),
-        "repaired short-lived e7d62955a PostgreSQL migration metadata"
-    );
-    Ok(())
+    // Every connection must be closed before the file is unlinked, otherwise
+    // SQLite keeps writing into the orphaned inode and the WAL siblings would
+    // be recreated behind our back.
+    pool.close().await;
+    delete_legacy_sqlite_database(&db_path, evidence)?;
+    connect_sqlite_migration_pool(migration_url, config).await
 }
 
 /// Migrate an already-open PostgreSQL database through the complete current
-/// product migration manifest.
+/// migration set, under SQLx's PostgreSQL migration advisory lock.
 ///
 /// Hosted production callers must invoke this only from the dedicated
-/// migration process. In particular, this path records the tenants-to-orgs
-/// rename metadata and is therefore deliberately distinct from
-/// [`crate::expand_postgres_org_schema`], which leaves that metadata absent for
-/// the OT8 old-binary restart/rollback window.
+/// migration process (`ah-migrate`). The caller owns the pool lifetime: keeping
+/// pool construction outside this function lets a one-shot migrator close and
+/// verify its privileged sessions on success and every failure without ever
+/// passing a connection URL here.
 ///
-/// The caller owns the pool lifetime. Keeping pool construction outside this
-/// function lets a one-shot migrator close and verify its privileged sessions
-/// on success and every failure without ever passing a connection URL here.
-async fn run_current_postgres_migration_manifest(
-    connection: &mut sqlx::PgConnection,
-) -> crate::Result<()> {
-    let mut migrator = sqlx::migrate!("./migrations/postgres");
-    migrator.set_locking(false);
-    migrator
-        .run_direct(connection)
-        .await
-        .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
-}
-
+/// A legacy database (see [`crate::migrations::SchemaGeneration::Legacy`]) is
+/// refused by this function: dropping and recreating it needs a maintenance
+/// connection and no open sessions, which is why the open paths run
+/// [`crate::migrations::recreate_legacy_postgres_database`] *before* building
+/// the pool they pass here.
 pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
     use sqlx::migrate::Migrate;
 
@@ -1644,23 +434,7 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
         ))
     })?;
 
-    let migration_result = async {
-        crate::org_schema_compatibility::authenticate_hosted_current_additive_pre_state(
-            &mut connection,
-        )
-        .await?;
-        crate::session_branch_compatibility::authenticate_before_current(&mut connection).await?;
-        repair_known_migration_checksums_for_postgres(&mut connection).await?;
-        repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
-        crate::org_schema_compatibility::expand_legacy_org_schema(
-            &mut connection,
-            crate::org_schema_compatibility::ExpandMode::RecordRename,
-        )
-        .await?;
-        crate::session_branch_compatibility::contract_before_current(&mut connection).await?;
-        run_current_postgres_migration_manifest(&mut connection).await
-    }
-    .await;
+    let migration_result = run_postgres_migrations(&mut connection, &POSTGRES_MIGRATOR).await;
 
     let unlock_result = Migrate::unlock(&mut *connection).await.map_err(|error| {
         crate::Error::migration(format!(
@@ -1675,6 +449,34 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
         ))),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+/// Recreate a legacy PostgreSQL database behind `options` if there is one, then
+/// migrate it to the current schema through a throwaway single-connection pool.
+///
+/// This is the sequence every PostgreSQL open path in this crate follows; it
+/// exists so `open` and `open_postgres` cannot drift apart on the one step that
+/// destroys data.
+async fn recreate_and_migrate_postgres(
+    options: PgConnectOptions,
+    connect_timeout: Duration,
+) -> crate::Result<()> {
+    recreate_legacy_postgres_database(&options).await?;
+    let pg_pool = PgPoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .acquire_timeout(connect_timeout)
+        .connect_with(options)
+        .await
+        .map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to connect PostgreSQL pool for migrations: {}",
+                e
+            ))
+        })?;
+    let result = migrate_postgres_to_current(&pg_pool).await;
+    pg_pool.close().await;
+    result
 }
 
 /// Read-routing consistency requirement (Durable-Execution-State-and-HA §4,
@@ -2221,10 +1023,11 @@ impl Database {
             })?;
 
             // For SQLite file paths, ensure parent directory exists
-            if backend == DatabaseBackend::Sqlite && !url.ends_with(":memory:") {
-                if let Some(path_str) = url.strip_prefix("sqlite:") {
-                    let path = Path::new(path_str);
-                    if let Some(parent) = path.parent() {
+            if backend == DatabaseBackend::Sqlite {
+                if let Some(path) = sqlite_file_path_from_url(url) {
+                    if let Some(parent) =
+                        path.parent().filter(|parent| !parent.as_os_str().is_empty())
+                    {
                         std::fs::create_dir_all(parent).map_err(|e| {
                             crate::Error::generic(format!(
                                 "Failed to create database directory {}: {}",
@@ -2237,8 +1040,8 @@ impl Database {
             }
 
             // For SQLite, we need to run migrations on a SQLite-specific pool first,
-            // then open the AnyPool connection. This is because sqlx::migrate! macro
-            // doesn't work with AnyPool.
+            // then open the AnyPool connection. The migration runner needs a
+            // concrete `SqliteConnection`, which an `AnyPool` cannot provide.
             //
             // For in-memory databases, we use SQLite's shared memory mode to ensure
             // the database persists across connections. The format is:
@@ -2271,72 +1074,36 @@ impl Database {
             };
 
             let sqlite_pool_keeper = if backend == DatabaseBackend::Sqlite {
-                // Create a SQLite pool for migrations.
-                //
-                // File databases are transitioned to WAL explicitly below,
-                // after connecting without a journal-mode assignment. WAL is
-                // persistent, so an existing WAL database must not re-request
-                // that lock-taking transition on each open. In-memory SQLite
-                // keeps its native MEMORY journal mode.
-                //
-                // - `busy_timeout(60s)` lets a contending writer wait for an
-                //   active write transaction to drain instead of failing
-                //   immediately with SQLITE_BUSY (errno 5, the "database is
-                //   locked" surface). This is installed by SQLite before SQLx
-                //   executes connection PRAGMAs.
-                //
-                // - `wal_autocheckpoint(100)` (pages) bounds WAL growth during
-                //   migrations. One hundred default-sized pages is roughly
-                //   400 KiB: frequent enough to avoid a large migration WAL,
-                //   without paying a checkpoint cost for every statement.
-                //
-                // - `synchronous = FULL` and `fullfsync = ON` are the same
-                //   durability policy the runtime pool applies; see
-                //   `SQLITE_RUNTIME_CONNECTION_PRAGMAS`. Migrations are the one
-                //   place that rewrites schema, so a torn upgrade is the worst
-                //   thing a crash here can leave behind; the policy must not
-                //   start only once migrations are done. `busy_timeout` stays
-                //   the native builder call so SQLite installs the busy handler
-                //   before SQLx executes any of these PRAGMAs.
-                let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
-                    .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
-                    .create_if_missing(true)
-                    .busy_timeout(SQLITE_BUSY_TIMEOUT)
-                    .pragma("synchronous", "FULL")
-                    .pragma("fullfsync", "ON")
-                    .pragma("wal_autocheckpoint", "100");
+                // Migrations run on a SQLite-specific pool first because the
+                // migration runner needs a concrete `SqliteConnection`; the
+                // runtime `AnyPool` is opened afterwards on the same file.
+                let sqlite_pool = connect_sqlite_migration_pool(&migration_url, config).await?;
 
-                // Keep a 240s floor above sqlx's default 30s budget when
-                // pre-establishing `min_connections`, and honor a larger
-                // caller-provided `PoolConfig.connect_timeout`. Under
-                // `just test-rust` parallel load the first SQLite open can
-                // stall on disk-saturated fsyncs from sibling test daemons;
-                // too-small budgets surface as "pool timed out while waiting
-                // for an open connection" before the WAL header can be written.
-                let sqlite_pool = SqlitePoolOptions::new()
-                    .min_connections(1)
-                    .max_connections(1)
-                    .acquire_timeout(sqlite_migration_acquire_timeout(config))
-                    .connect_with(sqlite_options)
-                    .await
-                    .map_err(|e| {
-                        crate::Error::generic(format!(
-                            "Failed to connect SQLite pool for migrations: {}",
-                            e
-                        ))
-                    })?;
+                // A database migrated by the retired incremental chain is
+                // deleted and recreated here, while the migration lock is held
+                // and before WAL setup touches the file. This is the only
+                // destructive step in the open path; see
+                // `docs/Database-Migrations.md`.
+                let sqlite_pool = recreate_legacy_sqlite_database(
+                    sqlite_pool,
+                    &migration_url,
+                    is_in_memory,
+                    config,
+                )
+                .await?;
 
                 if !is_in_memory {
                     ensure_sqlite_file_uses_wal(&sqlite_pool).await?;
                 }
 
-                repair_known_migration_checksums_for_sqlite(&sqlite_pool).await?;
-                repair_e7d_tenant_to_org_metadata_for_sqlite(&sqlite_pool).await?;
-
-                // Run migrations on the SQLite pool
-                sqlx::migrate!("./migrations").run(&sqlite_pool).await.map_err(|e| {
-                    crate::Error::migration(format!("Failed to run migrations: {}", e))
-                })?;
+                {
+                    let mut connection = sqlite_pool.acquire().await.map_err(|e| {
+                        crate::Error::generic(format!(
+                            "Failed to acquire SQLite migration connection: {e}"
+                        ))
+                    })?;
+                    run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR).await?;
+                }
 
                 // For in-memory databases, keep the pool alive to maintain the shared memory database
                 // For file-based databases, we can close it
@@ -2347,31 +1114,19 @@ impl Database {
                     None
                 }
             } else {
-                // PostgreSQL: the `sqlx::migrate!` macro does not work against an
-                // `AnyPool`, so run the PostgreSQL-flavoured migration set on a
-                // throwaway `PgPool` first, exactly as `open_postgres` does. The
-                // default `./migrations` set is the SQLite dialect (its
-                // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
-                // PostgreSQL rejects); the durable-HA tables live in the
-                // portable `./migrations/postgres` set.
+                // PostgreSQL: the migration runner needs a concrete
+                // `PgConnection`, so the PostgreSQL-flavoured migration set runs
+                // on a throwaway `PgPool` first, exactly as `open_postgres`
+                // does. The default `./migrations` set is the SQLite dialect
+                // (`INTEGER PRIMARY KEY AUTOINCREMENT`, which PostgreSQL
+                // rejects); the portable set lives in `./migrations/postgres`.
                 let pg_options = PgConnectOptions::from_str(url)
                     .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
-                let pg_pool = PgPoolOptions::new()
-                    .min_connections(1)
-                    .max_connections(1)
-                    .acquire_timeout(Duration::from_secs(config.connect_timeout))
-                    .connect_with(pg_options)
-                    .await
-                    .map_err(|e| {
-                        crate::Error::generic(format!(
-                            "Failed to connect PostgreSQL pool for migrations: {}",
-                            e
-                        ))
-                    })?;
-
-                migrate_postgres_to_current(&pg_pool).await?;
-
-                pg_pool.close().await;
+                recreate_and_migrate_postgres(
+                    pg_options,
+                    Duration::from_secs(config.connect_timeout),
+                )
+                .await?;
                 None
             };
 
@@ -2503,6 +1258,31 @@ impl Database {
         sqlx::query("SELECT 1").execute(&pool).await.map_err(|error| {
             crate::Error::generic(format!("PostgreSQL readiness failed: {error}"))
         })?;
+        // The runtime role must never serve traffic against a database the
+        // migrator has not recreated yet: its schema is the retired chain's,
+        // not the one this binary was compiled against.
+        let generation = {
+            let mut probe = PgConnectOptions::from_str(url)
+                .map_err(|error| crate::Error::generic(format!("Invalid PostgreSQL URL: {error}")))?
+                .disable_statement_logging()
+                .connect()
+                .await
+                .map_err(|error| {
+                    crate::Error::generic(format!(
+                        "Failed to connect to existing PostgreSQL database: {error}"
+                    ))
+                })?;
+            let generation = crate::migrations::postgres_schema_generation(&mut probe).await;
+            let _ = probe.close().await;
+            generation?
+        };
+        if let SchemaGeneration::Legacy(evidence) = generation {
+            pool.close().await;
+            return Err(crate::Error::migration(format!(
+                "existing PostgreSQL database is a legacy database ({evidence}); run the \
+                 migrator so it is recreated from the genesis migration before serving from it"
+            )));
+        }
 
         Ok(Self {
             pool,
@@ -2712,34 +1492,23 @@ impl Database {
         // Disable statement logging for better performance
         let pg_options = pg_options.disable_statement_logging();
 
-        // Configure pool for PostgreSQL
-        let mut pool_options = PgPoolOptions::new()
-            .min_connections(config.pool.min_connections)
-            .max_connections(config.pool.max_connections)
-            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout));
-
-        if let Some(max_lifetime) = config.pool.max_lifetime {
-            pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
-        }
-
-        if let Some(idle_timeout) = config.pool.idle_timeout {
-            pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
-        }
-
-        // Create PgPool first for migrations, then convert to AnyPool
-        let pg_pool = pool_options.connect_with(pg_options).await.map_err(|e| {
+        // Verify the connection policy on one throwaway connection before
+        // anything destructive can happen: a legacy database is dropped and
+        // recreated below, and that must never run over a connection that
+        // violates `require_ssl`.
+        let mut probe = pg_options.connect().await.map_err(|e| {
             crate::Error::generic(format!("Failed to connect to PostgreSQL: {}", e))
         })?;
 
         // If require_ssl is set, verify SSL is actually being used
         if config.require_ssl {
             let ssl_in_use: bool = sqlx::query_scalar("SELECT ssl_is_used()")
-                .fetch_one(&pg_pool)
+                .fetch_one(&mut probe)
                 .await
                 .map_err(|e| crate::Error::generic(format!("Failed to check SSL status: {}", e)))?;
 
             if !ssl_in_use {
-                pg_pool.close().await;
+                let _ = probe.close().await;
                 return Err(crate::Error::generic(
                     "SSL is required but connection is not using SSL",
                 ));
@@ -2750,7 +1519,7 @@ impl Database {
         if config.statement_timeout > 0 {
             let timeout_ms = config.statement_timeout * 1000;
             sqlx::query(&format!("SET statement_timeout = {}", timeout_ms))
-                .execute(&pg_pool)
+                .execute(&mut probe)
                 .await
                 .map_err(|e| {
                     crate::Error::generic(format!("Failed to set statement_timeout: {}", e))
@@ -2764,7 +1533,7 @@ impl Database {
                 "SET idle_in_transaction_session_timeout = {}",
                 timeout_ms
             ))
-            .execute(&pg_pool)
+            .execute(&mut probe)
             .await
             .map_err(|e| {
                 crate::Error::generic(format!(
@@ -2773,24 +1542,27 @@ impl Database {
                 ))
             })?;
         }
+        probe.close().await.map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to close PostgreSQL probe connection: {}",
+                e
+            ))
+        })?;
 
         // Run PostgreSQL migrations.
         //
-        // The default `./migrations` set is the SQLite dialect: its
-        // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
-        // PostgreSQL rejects (`syntax error at or near "AUTOINCREMENT"`).
-        // The PostgreSQL-flavoured set lives in `./migrations/postgres` and
-        // carries the durable-HA tables (instance_leases, server_nodes,
-        // shards, operations, executor_accepted_epochs, executor_gateways,
-        // commands, executor_command_journal, session_events,
-        // session_event_cursors) plus the vault/device/pkce schema, all in
-        // portable TEXT/INTEGER types so the `Any`-driver stores bind
-        // identically across both backends.
-        migrate_postgres_to_current(&pg_pool).await?;
-
-        // Convert PgPool to AnyPool for uniform interface
-        // We need to close the PgPool and reopen as AnyPool
-        pg_pool.close().await;
+        // The default `./migrations` set is the SQLite dialect: its genesis
+        // uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which PostgreSQL rejects
+        // (`syntax error at or near "AUTOINCREMENT"`). The PostgreSQL-flavoured
+        // set lives in `./migrations/postgres` and carries the durable-HA
+        // tables (instance_leases, server_nodes, shards, operations,
+        // executor_accepted_epochs, executor_gateways, commands,
+        // executor_command_journal, session_events, session_event_cursors)
+        // plus the vault/device/pkce schema, all in portable TEXT/INTEGER
+        // types so the `Any`-driver stores bind identically across both
+        // backends. A legacy database is dropped and recreated first.
+        recreate_and_migrate_postgres(pg_options, Duration::from_secs(config.pool.connect_timeout))
+            .await?;
 
         // Reopen as AnyPool
         let mut connect_options = AnyConnectOptions::from_str(url)
@@ -3479,303 +2251,65 @@ mod tests {
         second.close().await;
     }
 
-    async fn create_sqlx_migration_metadata_table(pool: &SqlitePool) {
-        sqlx::query(
-            "CREATE TABLE _sqlx_migrations (
-                version BIGINT PRIMARY KEY,
-                description TEXT NOT NULL,
-                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                success BOOLEAN NOT NULL,
-                checksum BLOB NOT NULL,
-                execution_time BIGINT NOT NULL
-            )",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn platform_schema_checksum_repair_accepts_legacy_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(PLATFORM_SCHEMA_REWRITE.version)
-        .bind(PLATFORM_SCHEMA_REWRITE.description)
-        .bind(PLATFORM_SCHEMA_REWRITE.legacy_sqlite_checksum())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let repaired_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(PLATFORM_SCHEMA_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
-        assert_eq!(
-            repaired_checksum,
-            PLATFORM_SCHEMA_REWRITE.current_sqlite_checksum()
-        );
-    }
-
-    #[tokio::test]
-    async fn platform_schema_checksum_repair_keeps_unknown_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        let unknown_checksum = vec![0x42; 48];
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(PLATFORM_SCHEMA_REWRITE.version)
-        .bind(PLATFORM_SCHEMA_REWRITE.description)
-        .bind(unknown_checksum.clone())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let stored_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(PLATFORM_SCHEMA_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
-        assert_eq!(stored_checksum, unknown_checksum);
-    }
-
-    #[tokio::test]
-    async fn vault_devices_checksum_repair_accepts_legacy_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(VAULT_DEVICES_REWRITE.version)
-        .bind(VAULT_DEVICES_REWRITE.description)
-        .bind(VAULT_DEVICES_REWRITE.legacy_sqlite_checksum())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let repaired_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(VAULT_DEVICES_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
-        assert_eq!(
-            repaired_checksum,
-            VAULT_DEVICES_REWRITE.current_sqlite_checksum()
-        );
-    }
-
-    #[tokio::test]
-    async fn vault_objects_checksum_repair_accepts_legacy_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(VAULT_OBJECTS_REWRITE.version)
-        .bind(VAULT_OBJECTS_REWRITE.description)
-        .bind(VAULT_OBJECTS_REWRITE.legacy_sqlite_checksum())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let repaired_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(VAULT_OBJECTS_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
-        assert_eq!(
-            repaired_checksum,
-            VAULT_OBJECTS_REWRITE.current_sqlite_checksum()
-        );
-    }
-
-    /// Every 401c94800 manifest entry must resolve against the compiled-in
-    /// migrator (a stale entry would fail every open) and must map to a
-    /// *different* current checksum -- an equal pair means the file in the tree
-    /// still carries the rewritten bytes, which is the incomplete restore this
-    /// mechanism exists to finish.
     #[test]
-    fn rewritten_401c94800_manifests_resolve_against_both_migrators() {
-        for (table, migrator, backend) in [
-            (
-                REWRITTEN_401C94800_SQLITE_MANIFEST,
-                sqlx::migrate!("./migrations"),
-                "SQLite",
-            ),
-            (
-                REWRITTEN_401C94800_POSTGRES_MANIFEST,
-                sqlx::migrate!("./migrations/postgres"),
-                "PostgreSQL",
-            ),
-        ] {
-            let rewrites = resolve_recorded_checksum_rewrites(&migrator, table, backend)
-                .unwrap_or_else(|error| panic!("{backend} 401c94800 manifest: {error}"));
-            assert_eq!(rewrites.len(), table.entries);
-            for rewrite in rewrites {
-                assert_ne!(
-                    rewrite.old_checksum, rewrite.current_checksum,
-                    "{backend} migration {} still has the 401c94800-rewritten bytes",
-                    rewrite.version
-                );
-            }
+    fn delete_legacy_sqlite_database_removes_exactly_the_database_and_its_siblings() {
+        let mut log = TestLog::new("delete-legacy-sqlite-siblings");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("daemon.sqlite");
+        let removed = ["", "-wal", "-shm", "-journal"]
+            .map(|suffix| dir.path().join(format!("daemon.sqlite{suffix}")));
+        let kept = [
+            dir.path().join("daemon.sqlite.migrate.lock"),
+            dir.path().join("other.sqlite"),
+            dir.path().join("daemon.sqlite.bak"),
+        ];
+        for path in removed.iter().chain(kept.iter()) {
+            std::fs::write(path, b"x").expect("write fixture file");
         }
+
+        delete_legacy_sqlite_database(&db, LegacyEvidence::SqlxMigrationsTable)
+            .expect("delete legacy database");
+
+        for path in &removed {
+            log.record(format!("removed {}", path.display()));
+            assert!(!path.exists(), "{} must be deleted", path.display());
+        }
+        for path in &kept {
+            log.record(format!("kept {}", path.display()));
+            assert!(path.exists(), "{} must be left alone", path.display());
+        }
+        // Idempotent: a second deletion with nothing left is not an error.
+        delete_legacy_sqlite_database(&db, LegacyEvidence::SqlxMigrationsTable)
+            .expect("deleting an already-deleted database is a no-op");
     }
 
     #[test]
-    fn rewritten_checksum_manifest_with_changed_bytes_fails_closed() {
-        let tampered = RecordedChecksumRewriteManifest {
-            manifest_sha384: PLATFORM_SCHEMA_REWRITE.legacy_sqlite_checksum_hex,
-            ..REWRITTEN_401C94800_SQLITE_MANIFEST
-        };
-        let Err(error) =
-            resolve_recorded_checksum_rewrites(&sqlx::migrate!("./migrations"), tampered, "SQLite")
-        else {
-            panic!("a manifest whose bytes moved must be rejected");
-        };
-        assert!(
-            error.to_string().contains("401c94800 rewritten-checksum manifest changed"),
-            "unexpected error: {error}"
+    fn sqlite_file_path_resolves_every_url_form_to_the_same_file() {
+        let path = std::path::Path::new("/tmp/ah space/daemon.sqlite");
+        let from_path = sqlite_url_from_path(path).expect("url from path");
+        assert!(from_path.starts_with("sqlite://"), "{from_path}");
+        assert_eq!(
+            sqlite_file_path_from_url(&from_path).as_deref(),
+            Some(path),
+            "percent-encoded sqlite:// URL must resolve to the original path"
         );
-    }
-
-    /// A database holding the rewritten checksum of every touched SQLite
-    /// migration is repaired in one pass, while rows that do not match exactly
-    /// -- unknown checksum, failed application, foreign description -- are left
-    /// for SQLx to judge.
-    #[tokio::test]
-    async fn rewritten_401c94800_checksum_repair_rewrites_only_exact_sqlite_matches() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        create_sqlx_migration_metadata_table(&pool).await;
-        let migrator = sqlx::migrate!("./migrations");
-        let rewrites = resolve_recorded_checksum_rewrites(
-            &migrator,
-            REWRITTEN_401C94800_SQLITE_MANIFEST,
-            "SQLite",
-        )
-        .unwrap();
-        let description_of = |version: i64| {
-            current_up_migration(&migrator, version, "SQLite")
-                .unwrap()
-                .description
-                .to_string()
-        };
-
-        let insert = "INSERT INTO _sqlx_migrations \
-                      (version, description, success, checksum, execution_time) \
-                      VALUES (?, ?, ?, ?, 0)";
-        let unknown_checksum = vec![0x42; 48];
-        let [failed, foreign, unknown] = [&rewrites[0], &rewrites[1], &rewrites[2]];
-        sqlx::query(insert)
-            .bind(failed.version)
-            .bind(description_of(failed.version))
-            .bind(0)
-            .bind(&failed.old_checksum)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(insert)
-            .bind(foreign.version)
-            .bind("some other migration")
-            .bind(1)
-            .bind(&foreign.old_checksum)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(insert)
-            .bind(unknown.version)
-            .bind(description_of(unknown.version))
-            .bind(1)
-            .bind(&unknown_checksum)
-            .execute(&pool)
-            .await
-            .unwrap();
-        for rewrite in &rewrites[3..] {
-            sqlx::query(insert)
-                .bind(rewrite.version)
-                .bind(description_of(rewrite.version))
-                .bind(1)
-                .bind(&rewrite.old_checksum)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let stored: HashMap<i64, Vec<u8>> =
-            sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, checksum FROM _sqlx_migrations")
-                .fetch_all(&pool)
-                .await
-                .unwrap()
-                .into_iter()
-                .collect();
-        assert_eq!(stored.len(), rewrites.len());
-        assert_eq!(stored[&failed.version], failed.old_checksum);
-        assert_eq!(stored[&foreign.version], foreign.old_checksum);
-        assert_eq!(stored[&unknown.version], unknown_checksum);
-        for rewrite in &rewrites[3..] {
-            assert_eq!(
-                stored[&rewrite.version], rewrite.current_checksum,
-                "migration {} was not mapped to its issued checksum",
-                rewrite.version
-            );
-        }
+        assert_eq!(
+            sqlite_file_path_from_url("sqlite:/tmp/ah space/daemon.sqlite").as_deref(),
+            Some(path)
+        );
+        assert_eq!(
+            sqlite_file_path_from_url("sqlite:file:/tmp/ah space/daemon.sqlite").as_deref(),
+            Some(std::path::Path::new("file:/tmp/ah space/daemon.sqlite")),
+            "SQLx keeps a literal file: prefix as part of the filename"
+        );
+        assert_eq!(sqlite_file_path_from_url("sqlite::memory:"), None);
+        assert_eq!(sqlite_file_path_from_url("sqlite://:memory:"), None);
+        assert_eq!(
+            sqlite_file_path_from_url("sqlite:file:ah-memory-1?mode=memory&cache=shared"),
+            None
+        );
+        assert!(sqlite_url_is_memory("sqlite://:memory:"));
+        assert!(!sqlite_url_is_memory(&from_path));
     }
 
     #[test]

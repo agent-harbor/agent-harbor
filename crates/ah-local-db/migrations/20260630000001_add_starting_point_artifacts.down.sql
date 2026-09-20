@@ -1,4 +1,0 @@
--- Down migration for M57 artifact columns.
---
--- SQLite column drops are intentionally avoided for compatibility with older
--- runtimes and because all added columns are nullable.

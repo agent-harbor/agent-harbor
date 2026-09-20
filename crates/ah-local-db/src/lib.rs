@@ -32,7 +32,6 @@ pub mod migrations;
 pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
-mod org_schema_compatibility;
 pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
@@ -41,7 +40,6 @@ pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
-mod session_branch_compatibility;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
@@ -55,11 +53,6 @@ pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
-
-pub use org_schema_compatibility::{
-    LegacySharedCatalogNames, authenticate_legacy_postgres_shared_catalog_in_transaction,
-    expand_postgres_org_schema,
-};
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -1,0 +1,117 @@
+# Database Migrations
+
+This document is the policy for the schema migrations of the product databases
+managed by `ah-local-db` (SQLite for local single-user installations,
+PostgreSQL for hosted deployments) and by `ah-notification-routing` (SQLite,
+same file as the daemon database). It is enforced by
+`crates/ah-local-db/tests/migration_policy.rs` and the
+`migrations-append-only` pre-commit hook; read both when changing anything
+under a migration directory.
+
+## Layout
+
+| Root                                           | Backend    | Applied by                                                                                    |
+| ---------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------- |
+| `crates/ah-local-db/migrations/*.sql`          | SQLite     | `ah_local_db::migrations::run_sqlite_migrations` on every open                                |
+| `crates/ah-local-db/migrations/postgres/*.sql` | PostgreSQL | `ah_local_db::migrations::run_postgres_migrations` (open paths and the `ah-migrate` one-shot) |
+| `crates/ah-notification-routing/migrations/`   | SQLite     | `NotificationStore::run_migrations` (raw DDL, no tracking table)                              |
+
+`ah-local-db` migration files follow SQLx's reversible naming,
+`<version>_<description>.up.sql` plus a matching `.down.sql`, and are embedded
+by `sqlx::migrate!`. `<version>` is `YYYYMMDD` followed by a six-digit sequence (date plus a six-digit
+sequence). Applied migrations are recorded in the `ah_schema_migrations` table
+with the SHA-384 of the file that was applied.
+
+The first migration of both sets is `20260921000001_genesis`: the complete
+schema, generated from the incremental chain that preceded it (2026-02-08 ..
+2026-09-19) and proven equivalent to it before that chain was deleted. The
+proof is kept: `tests/fixtures/schema/chain-*.snapshot` are the normalized
+catalogs the chain produced, and `migration_policy.rs` re-derives the genesis
+catalog on every run and compares it line by line.
+
+## Rules
+
+1. **Migrations are immutable once committed.** The runner records the SHA-384
+   of a migration when it applies it and refuses to open a database whose file
+   no longer hashes the same (`was previously applied but has been modified`).
+   Editing a committed migration, even a comment, breaks every database that
+   already applied it. Never edit, rename or delete a committed migration file.
+2. **Forward-only.** A schema change is a new migration appended after every
+   existing one. The runner refuses to apply a migration whose version is below
+   an already-applied version (`is back-dated`), and the pin test refuses such
+   a file in the tree, because a lower-numbered file would run against a schema
+   newer than the one it was written for on every installation that already
+   moved past it.
+3. **No back-dating.** The version of a new migration must exceed the maximum
+   existing version in its directory. Use today's date; if two migrations land
+   on the same day, increment the sequence.
+4. **Both backends move together.** A schema change that affects the shared
+   stores gets a SQLite and a PostgreSQL migration with the same version and
+   description.
+5. **Every migration is pinned.** Adding a migration appends its
+   `<sha384>  <repository-relative path>` line to
+   `crates/ah-local-db/tests/fixtures/migration_checksums.sha384` (keep each
+   directory's entries in version order) and updates
+   `MIGRATION_CHECKSUM_MANIFEST_SHA384` in `migration_policy.rs` to the
+   manifest's new SHA-384. Any other change to the manifest is a visible,
+   reviewed act. The two chain snapshots are pinned in the same manifest and
+   are never regenerated.
+
+The pre-commit hook `migrations-append-only`
+(`scripts/hooks/check-migrations-append-only.py`) refuses a commit that
+modifies, deletes or renames an existing file under a migration root. A
+deliberate schema reset is committed with `SKIP=migrations-append-only`, must
+say so in the commit message, and still has to update the pin manifest.
+
+## Adding a migration
+
+```sh
+# 1. Write both files (and the PostgreSQL pair) with a version above every existing one.
+$EDITOR crates/ah-local-db/migrations/20260925000001_add_widgets.up.sql
+$EDITOR crates/ah-local-db/migrations/20260925000001_add_widgets.down.sql
+$EDITOR crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.up.sql
+$EDITOR crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.down.sql
+
+# 2. Pin them.
+sha384sum crates/ah-local-db/migrations/20260925000001_add_widgets.*.sql \
+          crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.*.sql
+#    -> append the lines to crates/ah-local-db/tests/fixtures/migration_checksums.sha384
+sha384sum crates/ah-local-db/tests/fixtures/migration_checksums.sha384
+#    -> MIGRATION_CHECKSUM_MANIFEST_SHA384 in crates/ah-local-db/tests/migration_policy.rs
+
+# 3. Run the policy suite with a real PostgreSQL.
+scripts/with-ephemeral-postgres.sh -- cargo nextest run -p ah-local-db --test migration_policy
+```
+
+Write PostgreSQL migrations against `current_schema()` (unqualified names); the
+hosted test fixtures relocate the product schema.
+
+## Legacy databases
+
+Databases migrated by the retired incremental chain still carry SQLx's
+`_sqlx_migrations` tracking table (the genesis runner uses
+`ah_schema_migrations`). They predate the product's first release and hold no
+data anyone needs, so they are **recreated automatically**:
+
+- **SQLite:** `Database::open` deletes the database file together with its
+  `-wal`, `-shm` and `-journal` siblings and recreates it from genesis. It logs
+  what it deleted and why at `warn` level. The `.migrate.lock` sibling is kept
+  because it is the lock serializing that very operation.
+- **PostgreSQL:** the open paths and `ah-migrate run --phase full-current`
+  connect to the maintenance database, terminate the other sessions of the
+  target, `DROP DATABASE .. WITH (FORCE)` and `CREATE DATABASE` it with the
+  same owner, encoding and locale, then apply genesis. When the migration role
+  may not do that, the error prints the exact statements a superuser must run.
+  `connect_existing_postgres` (the runtime role) refuses a legacy database
+  instead of serving from it.
+
+Detection is conservative: a database is legacy if it has `_sqlx_migrations`,
+or the product's core tables (`sessions`, `tasks`) without any tracking table.
+A database that already has `ah_schema_migrations` is never recreated; one
+that has both tracking tables is refused rather than guessed at. A database
+with only foreign (platform-owned) tables is treated as empty.
+
+The in-place hosted upgrade machinery this replaced — the tenants→orgs schema
+expansion, the pre-rebrand→`agentharborfs` column bridge, checksum-rewrite
+manifests for edited migrations, and the `legacy-signed-context` /
+`schema-only-expansion` phases of `ah-migrate` — was deleted with the chain.

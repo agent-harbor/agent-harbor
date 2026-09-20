@@ -99,7 +99,7 @@ fn arb_repository_info() -> impl Strategy<Value = RepositoryInfo> {
 /// each case obtains a fresh, isolated, writable database by copying the
 /// template (a filesystem copy is far cheaper than re-running migrations).
 /// Opening a copy still calls the migrator, but it sees every migration
-/// already applied in `_sqlx_migrations` and returns immediately.
+/// already applied in `ah_schema_migrations` and returns immediately.
 ///
 /// The template is leaked (kept alive via the `OnceLock`) for the lifetime of
 /// the test binary so its backing path stays valid for every copy.

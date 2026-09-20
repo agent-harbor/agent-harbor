@@ -59,11 +59,11 @@ terminated before the migration process exits.
 The combined `DATABASE_URL` path is retained for ordinary self-hosted
 deployments. The managed real-hosted plane uses a stricter process boundary:
 
-| Process                  | Required variables                                                                                                                                             |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, and, only for `legacy-signed-context`, `AH_ROLLOUT_AUTHORIZATION_FILE` plus `AH_ROLLOUT_EVIDENCE_FILE` |
-| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`                                              |
-| `ah-admin-api` serving   | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS`                                      |
+| Process                  | Required variables                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                 |
+| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`         |
+| `ah-admin-api` serving   | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS` |
 
 `DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
 in the real-hosted serving process. The serving URL authenticates directly as
@@ -187,189 +187,34 @@ migration-only API; the serving process uses `connect_existing_postgres` plus
 the prepared-serving platform API and performs no DDL.
 
 The PostgreSQL-specific product migrations are located in
-`crates/ah-local-db/migrations/postgres/`. The migrator requires an explicit OT8
-phase with no default:
+`crates/ah-local-db/migrations/postgres/`; their policy (immutable, forward-only,
+pinned) is in [Database-Migrations.md](Database-Migrations.md). The migrator
+requires an explicit phase with no default, and `full-current` is the only
+phase:
 
-- `legacy-signed-context` is the policy-only first bridge for the exact released
-  product `61d73a7ae69438890930731ffc0bfa55bd196d15` and platform
-  `3536c2efdbb97a6530ec2e6a2b127303c17a6bd3` catalogs. It installs signed
-  organization context without running product migrations or recording new
-  SQLx metadata. It is accepted only after the independently authorized rollout
-  ledger described below validates.
-- `schema-only-expansion` adds the tenants/orgs compatibility schema while
-  leaving rename metadata absent, preserving restart/rollback for the exact old
-  embedded migration manifest.
-- `full-current` records the authorized rename and applies later migrations;
-  select it only after old rollback targets are retired, or for a fresh install
-  with no old fleet.
+- `full-current` drops and recreates a database that was migrated by the
+  retired pre-genesis migration chain (recognizable by its `_sqlx_migrations`
+  table), applies the complete current product migration set, then runs the
+  platform's authoritative migration. It is idempotent on a current database.
 
-### Exact-legacy bridge artifact
+The former `legacy-signed-context` and `schema-only-expansion` phases, the
+`ahpr-m01-legacy-signed-context-bridge` artifact, the rollout
+authorization/evidence documents and the tenants/orgs mixed-version
+compatibility schema existed to upgrade pre-release hosted databases in place
+across a rolling deployment. They were removed together with the incremental
+migration chain: such databases are recreated from the genesis migration
+instead, so there is no mixed-version window to bridge.
 
-The Linux flake output
-`ahpr-m01-legacy-signed-context-bridge` is the reproducible outer artifact for
-the first rollout stage. It evaluates the exact product flake at
-`61d73a7ae69438890930731ffc0bfa55bd196d15` with that flake's historical locked
-dependency graph. The historical flake's platform input is independently
-cross-checked against the outer lock's exact
-`3536c2efdbb97a6530ec2e6a2b127303c17a6bd3` source and NAR hash. The installed
-`share/agent-harbor/ahpr-m01-bridge-artifact.json` is the machine-readable
-source, command, topology, and later evidence contract.
+When the migration role may not drop the legacy database (it is not the
+database owner or a superuser), the one-shot fails closed and its log carries
+the exact statements to run as a superuser while connected to the maintenance
+database:
 
-The artifact exposes two fixed historical serving entry points:
-`ah-legacy-access-point` invokes the product fleet/access-point role with a
-fixed `--no-rest` before caller arguments, and
-`ah-legacy-executor-gateway` invokes the dedicated executor-gateway role. Both
-require `AH_GATEWAY_DATABASE_URL` to name PostgreSQL, require an explicit
-`--fleet-listen`, exactly one explicit `--server-identity files|spiffe`, and a
-syntax-constrained nonempty `AH_NODE_ID`. Files mode requires exactly one
-certificate, key, and verification CA; SPIFFE mode requires exactly one socket
-and server ID. Cross-mode material, duplicate identity arguments, and the
-historical in-process CA-signing-key path are rejected. The wrappers also
-reject development identity, REST/database selection on the command line, the
-optional HTTP CONNECT proxy surface, REST override variables, known
-database-owner aliases, and libpq credential variables. They reach the shared
-production catalog only through the historical
-`Database::connect_existing_postgres` path. The historical access-point also
-retains its local SQLite control-plane database and may migrate that local
-file; the bridge prohibition is specifically against any startup migration or
-schema expansion of the production PostgreSQL catalog.
-
-The exact binary validates the selected files/SPIFFE mode's paths, PEM
-contents, SPIFFE ID, and Workload API response when it starts; the outer wrapper
-does not read the secret material. `AH_NODE_ID` is supplied by deployment, not
-derived or attested by the wrapper, so rollout evidence must bind that value to
-the expected node, process, and artifact identity.
-
-Neither exact historical serving role implements signed organization-context
-generation. Their environment must not contain `AH_ORG_CONTEXT_HMAC_KEY`, and
-they must not be assumed functional after `legacy-signed-context` commits. That
-cutover is therefore the rollback limit for this artifact unless a separate,
-reviewed compatibility mechanism is proven first.
-
-This artifact is not the commercial HTTP/WebUI plane. In particular it does
-not expose the legacy `ah-platform-access-point`, whose startup is migration
-capable. The access-point wrapper forces its otherwise-default REST listener
-off; the dedicated gateway also disables REST internally. The access-point
-still runs its historical local ACP/control/recording services, but it cannot
-serve the WebUI and does not prove that the current Admin API or WebUI is
-available. Its drop-in `ah-migrate` wrapper permits only value-free two-file
-credential preflight and `run --phase legacy-signed-context`;
-`schema-only-expansion` and `full-current` are unavailable from this artifact.
-
-The pre-cutover rollout ledger requires artifact identity, connect-existing
-startup, and health for every process. Each executor gateway additionally
-requires successful authorized QUIC and cross-organization-denial probes.
-`signed-org-context` is forbidden in this input ledger because the old
-processes cannot produce it before the policy exists. After the policy-only
-cutover commits, use an external restricted-role PostgreSQL policy probe: a
-valid HMAC-signed organization context must work, while an unsigned or altered
-context must remain invisible. Bind one result to each of the four
-already-authorized node/process/artifact observations, its NAR digest, the
-exact refs, and a new observation window. The old processes cannot supply this
-probe. This is retained production outcome evidence; it must not be fed back as
-evidence that self-authorizes the already completed cutover.
-
-### Legacy signed-context authorization and evidence
-
-`legacy-signed-context` must receive two distinct canonical JSON documents. The
-authorization document is the operator decision; the evidence document is only
-an observation and cannot authorize itself. Their paths are supplied through
-`AH_ROLLOUT_AUTHORIZATION_FILE` and `AH_ROLLOUT_EVIDENCE_FILE`. Both files must
-be regular, nonempty, at most one MiB, single-link, non-executable, not writable
-by group/other, and owned by root or the migration process's effective UID.
-Symlinks are refused, and the same opened handle is checked before and after its
-contents are read. Common safe modes are `0400`, `0440`, `0444`, `0600`, `0640`,
-and `0644`.
-
-Both documents use unique-key RFC 8785 canonical JSON restricted to ASCII
-strings, exactly interoperable I-JSON integers (absolute value at most
-2^53−1), booleans, arrays, objects, and null. The authorization pins the
-SHA-256 digest of the canonical evidence payload, an observation window, the
-exact product/platform refs, and each required process identity, artifact
-digest, and probe set. The evidence must report zero unsigned legacy processes
-and exactly this topology, with no missing, duplicate, or additional process:
-
-| Node                            | Role             |
-| ------------------------------- | ---------------- |
-| `agent-harbor-prod-001`         | access point     |
-| `agent-harbor-prod-002`         | access point     |
-| `agent-harbor-prod-gateway-001` | executor gateway |
-| `agent-harbor-prod-gateway-002` | executor gateway |
-
-Every observed artifact and ref must match its authorization, and its probe set
-must match the binary's exact pre-cutover role set with every result true:
-access points require `artifact-identity`, `connect-existing`, and `health`;
-executor gateways additionally require `quic-authorized` and
-`quic-cross-org-denied`. `signed-org-context` is deliberately not admissible in
-either input document. Validate and protect the final documents as deployment
-inputs; do not derive authorization from the observed fleet or place either
-document in an application release artifact. Collect the signed-context result
-only after commit through the external restricted-role policy probe described
-above.
-
-Only after that validation succeeds does the one-shot open a single-connection
-owner pool, acquire the SQLx migration advisory lock, and begin one
-repeatable-read transaction. The product admission authenticates the complete
-shared catalog (including the exact byte-sealed legacy platform SQL) before the
-platform API installs and independently authenticates the HMAC-verifying
-signed-context layer. Commit occurs only if both halves succeed; any error is
-immediately rolled back, and the privileged backend must be synchronously gone
-before the process exits. A same-key retry is supported. A different key,
-catalog drift, or unsafe/non-canonical rollout document fails closed.
-
-This implementation and its tests are not production evidence. The production
-authorization/evidence documents, exact artifact observations, and completed
-cutover must be collected and retained by the deployment workflow.
-
-> **Current rollout blockers:** reviewed current platform revision
-> `dea67a128b95cb5b891a6b27c7d654e1d66c33b6` includes pre-rename `users`
-> compatibility and now owns the exact product security registries: 21 optional
-> tenant-scoped relations, 19 explicit cross-org worker RLS relations, and three
-> justified direct non-RLS worker relations. The product one-shot applies and
-> attests that authoritative policy/grant layer, and migration plus prepared
-> serving consume the same explicit HMAC key. Prepared boot fails closed on a
-> wrong key. Normal server exit and post-composition bind failures also close the
-> product pools, invoke the platform cell's structured shutdown, and join its
-> sweepers.
->
-> Signed transaction propagation is complete for that exact 21/19/3 registry.
-> Registered request stores derive organization authority from authenticated or
-> resource-parent context, open one transaction, and install context only through
-> the typed platform signer and HMAC-verifying `SECURITY DEFINER` setter.
-> Registered supervisors use explicitly separate background stores; request
-> stores cannot invoke their cross-org operations. PostgreSQL without a signer
-> fails closed, and no store rediscovers authority from process globals, payload
-> tenant identifiers, raw `SET LOCAL`, or unsigned custom GUCs.
->
-> Deployment is still blocked on the next catalog/authority slice. The Admin
-> portal's required `audit_events` write and its tenant/quota/usage reads, plus
-> global admin operations, still use raw-pool tables that have not been ported.
-> The mandatory
-> `hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed` test is
-> owner-backed SQL-portability evidence, not proof of the production
-> `AdminApiState::for_database` constructor. A separate mandatory request-role
-> test proves only the two registered Admin relations (`api_keys` and
-> `support_tickets`) and deliberately stops before the audit write that has not
-> been ported.
-> Broader product stores and the disabled GitHub, WhatsApp, auto-approval, and
-> optional-install supervisors also remain unavailable until their schema,
-> signed-transaction, policy, dialect, and restricted-role contracts land.
-> After those changes, rerun the complete restricted-role boot/runtime suite
-> with no permission, missing-relation, or detached-task errors.
->
-> Rollout order is strict: deploy and observe the exact signed-context bridge
-> artifacts; independently authorize the final four-process ledger; run
-> `legacy-signed-context`; then run `schema-only-expansion`. Execute the exact
-> pinned pre-rename and current serving binaries against that same expanded
-> catalog before choosing `full-current`. Select `full-current` only after old
-> rollback targets are retired, and remove the dual schema only in a later
-> forward migration.
->
-> Mixed-version evidence remains separate: execute the exact pinned pre-rename
-> and current serving binaries against the same expanded catalog before
-> choosing `full-current`.
-> Library tests using exact embedded migration manifests prove catalog
-> compatibility, but are not substitutes for that serial fleet exercise.
+```sql
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '<db>' AND pid <> pg_backend_pid();
+DROP DATABASE "<db>" WITH (FORCE);
+CREATE DATABASE "<db>" WITH OWNER "<owner>" TEMPLATE template0 ENCODING '<enc>' LC_COLLATE '<collate>' LC_CTYPE '<character-type>';
+```
 
 ### Key Differences from SQLite
 

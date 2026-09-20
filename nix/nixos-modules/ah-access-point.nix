@@ -550,18 +550,15 @@ in
     };
 
     migrationPhase = lib.mkOption {
-      type = lib.types.nullOr (
-        lib.types.enum [
-          "schema-only-expansion"
-          "full-current"
-        ]
-      );
+      type = lib.types.nullOr (lib.types.enum [ "full-current" ]);
       default = null;
       description = ''
-        Explicit OT8 product migration phase. `schema-only-expansion` preserves
-        old-manifest restart/rollback by leaving rename metadata absent;
-        `full-current` records the rename and applies later migrations. There is
-        deliberately no default.
+        Explicit product migration phase passed to `ah-migrate run --phase`.
+        `full-current` is the only phase: it recreates a database migrated by
+        the retired pre-genesis migration chain, applies the complete current
+        product migration set and runs the platform migration (see
+        docs/Database-Migrations.md). There is deliberately no default so a
+        real-hosted deployment states its intent explicitly.
       '';
     };
 

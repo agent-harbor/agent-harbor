@@ -134,7 +134,6 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await

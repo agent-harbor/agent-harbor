@@ -5179,16 +5179,19 @@ test-durable-ha-pg *args:
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
 
-# OT8's branch-column mixed-version regression starts and tears down its own
-# real PostgreSQL cluster. Select the one mandatory test explicitly so hosted
-# boot failures cannot prevent CI from exercising this schema-only contract.
-# A renamed or accidentally excluded test must fail rather than pass vacuously.
-test-hosted-schema-only-agentharborfs-branch-pg:
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+# Database migration policy gate (docs/Database-Migrations.md): the genesis
+# migration must reproduce the pinned schema of the retired migration chain on
+# both backends, every migration file must be pinned and forward-only, and a
+# legacy (pre-genesis) database must be recreated automatically while a current
+# one is never touched. The PostgreSQL cases panic-not-skip without a real
+# server, so this target always provisions one. Runs before the broader hosted
+# boot tests so those cannot mask a migration regression.
+test-migration-policy-pg:
+    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
-        cargo nextest run -p ah-local-db --profile single \
-            --test tenant_to_org_migration --no-tests fail \
-            -E 'test(/^postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions$/)'
+        cargo nextest run -p ah-local-db --profile single --no-tests fail \
+            --test migration_policy --test legacy_database_recreation
 
 # Product/platform migration-owner split gate. These tests are deliberately
 # panic-not-skip when PostgreSQL is absent, so this canonical target always
@@ -5204,10 +5207,11 @@ test-hosted-serving-split-pg:
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
 
-# AHPR-M01 exact legacy signed-context bridge gate. Run the complete ah-migrate
-# package so the three real-PostgreSQL cutover tests, the canonical two-document
-# parser/file-safety matrix, and every earlier migration phase stay regression-
-# free together. PostgreSQL absence is a failure, never a passing skip.
+# Complete ah-migrate package gate: the full-current one-shot against a fresh,
+# a current and a legacy (pre-genesis) database, the credential preflight
+# matrix, and the restricted-role policy convergence tests. PostgreSQL absence
+# is a failure, never a passing skip. (The recipe name predates the removal of
+# the legacy signed-context bridge phase; it is kept for CI compatibility.)
 test-ahpr-m01-bridge-phase-pg:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \

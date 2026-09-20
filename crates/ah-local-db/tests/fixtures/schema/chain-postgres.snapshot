@@ -1,0 +1,1540 @@
+column|agents|1|id|integer|int4||32|0|NO|nextval('agents_id_seq'::regclass)|
+column|agents|2|name|text|text||||NO||
+column|agents|3|version|text|text||||NO||
+column|agents|4|metadata|jsonb|jsonb||||YES||
+column|agents|5|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|analytics_counters|1|session_id|text|text||||NO||
+column|analytics_counters|2|metric|text|text||||NO||
+column|analytics_counters|3|bucket|text|text||||NO|''::text|
+column|analytics_counters|4|value|integer|int4||32|0|NO|0|
+column|analytics_counters|5|created_at|text|text||||NO||
+column|analytics_samples|1|session_id|text|text||||NO||
+column|analytics_samples|2|metric|text|text||||NO||
+column|analytics_samples|3|bucket|text|text||||NO|''::text|
+column|analytics_samples|4|ts|integer|int4||32|0|NO||
+column|analytics_samples|5|value|real|float4||24||NO||
+column|analytics_samples|6|created_at|text|text||||NO||
+column|api_keys|1|id|text|text||||NO||
+column|api_keys|2|org_id|uuid|uuid||||NO||
+column|api_keys|3|description|text|text||||YES||
+column|api_keys|4|key_prefix|text|text||||NO||
+column|api_keys|5|key_hash|text|text||||NO||
+column|api_keys|6|created_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|api_keys|7|expires_at|text|text||||YES||
+column|api_keys|8|last_used_at|text|text||||YES||
+column|api_keys|9|revoked_at|text|text||||YES||
+column|audit_events|10|details|jsonb|jsonb||||YES||
+column|audit_events|11|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|audit_events|12|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|audit_events|1|id|integer|int4||32|0|NO|nextval('audit_events_id_seq'::regclass)|
+column|audit_events|2|session_id|text|text||||YES||
+column|audit_events|3|timestamp|bigint|int8||64|0|NO||
+column|audit_events|4|event_type|text|text||||NO||
+column|audit_events|5|path|text|text||||NO||
+column|audit_events|6|operation|text|text||||NO||
+column|audit_events|7|pid|integer|int4||32|0|NO||
+column|audit_events|8|allowed|boolean|bool||||NO||
+column|audit_events|9|reason|text|text||||YES||
+column|bootstrap_pickups|1|vm_id|text|text||||NO||
+column|bootstrap_pickups|2|pickup_token|text|text||||NO||
+column|bootstrap_pickups|3|pickup_token_jti|text|text||||NO||
+column|bootstrap_pickups|4|pickup_token_exp|bigint|int8||64|0|NO||
+column|bootstrap_pickups|5|full_payload|bytea|bytea||||NO||
+column|bootstrap_pickups|6|consumed_at|bigint|int8||64|0|YES||
+column|bootstrap_pickups|7|created_at|bigint|int8||64|0|NO||
+column|channel_messages|10|content|text|text||||NO||
+column|channel_messages|11|session_id|text|text||||YES||
+column|channel_messages|12|created_at|text|text||||NO||
+column|channel_messages|1|id|bigint|int8||64|0|NO|nextval('channel_messages_id_seq'::regclass)|
+column|channel_messages|2|tenant_id|text|text||||NO||
+column|channel_messages|3|org_id|text|text||||NO||
+column|channel_messages|4|channel_type|text|text||||NO||
+column|channel_messages|5|conversation_id|text|text||||NO||
+column|channel_messages|6|external_message_id|text|text||||YES||
+column|channel_messages|7|timestamp|bigint|int8||64|0|NO||
+column|channel_messages|8|direction|text|text||||NO||
+column|channel_messages|9|sender|text|text||||NO||
+column|channel_secrets|1|channel_id|text|text||||NO||
+column|channel_secrets|2|tenant_id|text|text||||NO||
+column|channel_secrets|3|org_id|text|text||||NO||
+column|channel_secrets|4|nonce|bytea|bytea||||NO||
+column|channel_secrets|5|ciphertext|bytea|bytea||||NO||
+column|channel_secrets|6|created_at|text|text||||NO||
+column|channel_secrets|7|updated_at|text|text||||NO||
+column|channels|10|model|text|text||||YES||
+column|channels|11|config_json|text|text||||NO|'{}'::text|
+column|channels|12|created_at|text|text||||NO||
+column|channels|13|updated_at|text|text||||NO||
+column|channels|14|last_error|text|text||||YES||
+column|channels|15|last_error_at|text|text||||YES||
+column|channels|16|transport|text|text||||NO|'long_poll'::text|
+column|channels|17|webhook_secret|text|text||||YES||
+column|channels|18|webhook_url|text|text||||YES||
+column|channels|19|production|integer|int4||32|0|NO|0|
+column|channels|1|id|text|text||||NO||
+column|channels|2|tenant_id|text|text||||NO||
+column|channels|3|org_id|text|text||||NO||
+column|channels|4|channel_type|text|text||||NO||
+column|channels|5|chat_id|text|text||||YES||
+column|channels|6|purpose|text|text||||YES||
+column|channels|7|status|text|text||||NO|'active'::text|
+column|channels|8|agent|text|text||||YES||
+column|channels|9|workspace_path|text|text||||YES||
+column|chat_rbac_mappings|1|id|bigint|int8||64|0|NO|nextval('chat_rbac_mappings_id_seq'::regclass)|
+column|chat_rbac_mappings|2|tenant_id|text|text||||NO||
+column|chat_rbac_mappings|3|org_id|text|text||||NO||
+column|chat_rbac_mappings|4|workspace_id|text|text||||YES||
+column|chat_rbac_mappings|5|channel_type|text|text||||NO||
+column|chat_rbac_mappings|6|platform_role|text|text||||NO||
+column|chat_rbac_mappings|7|ah_workspace_role|text|text||||NO||
+column|chat_rbac_mappings|8|created_at|text|text||||NO||
+column|chat_room_bindings|1|id|bigint|int8||64|0|NO|nextval('chat_room_bindings_id_seq'::regclass)|
+column|chat_room_bindings|2|channel_type|text|text||||NO||
+column|chat_room_bindings|3|platform_chat_id|text|text||||NO||
+column|chat_room_bindings|4|tenant_id|text|text||||NO||
+column|chat_room_bindings|5|org_id|text|text||||NO||
+column|chat_room_bindings|6|workspace_id|text|text||||NO||
+column|chat_room_bindings|7|bound_by_ah_user_id|text|text||||NO||
+column|chat_room_bindings|8|bound_at|text|text||||NO||
+column|chat_room_bindings|9|revoked_at|text|text||||YES||
+column|chat_user_bindings|10|last_seen_at|text|text||||YES||
+column|chat_user_bindings|11|delivery_failed_at|text|text||||YES||
+column|chat_user_bindings|1|id|bigint|int8||64|0|NO|nextval('chat_user_bindings_id_seq'::regclass)|
+column|chat_user_bindings|2|channel_type|text|text||||NO|'telegram'::text|
+column|chat_user_bindings|3|platform_user_id|text|text||||NO||
+column|chat_user_bindings|4|platform_chat_id|text|text||||NO||
+column|chat_user_bindings|5|tenant_id|text|text||||NO||
+column|chat_user_bindings|6|org_id|text|text||||NO||
+column|chat_user_bindings|7|ah_user_id|text|text||||NO||
+column|chat_user_bindings|8|bound_at|text|text||||NO||
+column|chat_user_bindings|9|revoked_at|text|text||||YES||
+column|cloud_image_intents|1|org_id|uuid|uuid||||NO||
+column|cloud_image_intents|2|logical_artifact_id|text|text||||NO||
+column|cloud_image_intents|3|intent_json|text|text||||NO||
+column|cloud_image_intents|4|updated_at|text|text||||NO||
+column|commands|10|state|text|text||||NO||
+column|commands|11|claim_owner|text|text||||YES||
+column|commands|12|claim_deadline|text|text||||YES||
+column|commands|13|attempt_count|integer|int4||32|0|NO|0|
+column|commands|14|next_attempt_at|text|text||||YES||
+column|commands|15|priority|integer|int4||32|0|NO|0|
+column|commands|16|expires_at|text|text||||YES||
+column|commands|17|result|text|text||||YES||
+column|commands|18|error_class|text|text||||YES||
+column|commands|19|created_at|text|text||||NO||
+column|commands|1|command_id|text|text||||NO||
+column|commands|20|completed_at|text|text||||YES||
+column|commands|2|executor_id|text|text||||NO||
+column|commands|3|cell_id|text|text||||NO||
+column|commands|4|shard_id|text|text||||NO||
+column|commands|5|org_id|text|text||||NO||
+column|commands|6|shard_epoch|integer|int4||32|0|NO||
+column|commands|7|verb|text|text||||NO||
+column|commands|8|payload|text|text||||YES||
+column|commands|9|idempotent|integer|int4||32|0|NO|1|
+column|config_files|1|org_id|text|text||||NO||
+column|config_files|2|scope|text|text||||NO||
+column|config_files|3|scope_key|text|text||||NO|''::text|
+column|config_files|4|name|text|text||||NO||
+column|config_files|5|content|text|text||||NO|''::text|
+column|config_files|6|content_type|text|text||||NO|'text/markdown'::text|
+column|config_files|7|version|integer|int4||32|0|NO|1|
+column|config_files|8|updated_by|text|text||||YES||
+column|config_files|9|updated_at|text|text||||NO||
+column|config_fragments|1|org_id|text|text||||NO||
+column|config_fragments|2|scope|text|text||||NO||
+column|config_fragments|3|scope_key|text|text||||NO|''::text|
+column|config_fragments|4|fragment_name|text|text||||NO||
+column|config_fragments|5|document|jsonb|jsonb||||NO|'{}'::jsonb|
+column|config_fragments|6|enforced|jsonb|jsonb||||NO|'[]'::jsonb|
+column|config_fragments|7|version|integer|int4||32|0|NO|1|
+column|config_fragments|8|updated_by|text|text||||YES||
+column|config_fragments|9|updated_at|text|text||||NO||
+column|device_authorizations|1|id|text|text||||NO||
+column|device_authorizations|2|device_code_hash|text|text||||NO||
+column|device_authorizations|3|user_code|text|text||||NO||
+column|device_authorizations|4|status|text|text||||NO|'pending'::text|
+column|device_authorizations|5|device_name|text|text||||YES||
+column|device_authorizations|6|created_at|text|text||||NO||
+column|device_authorizations|7|expires_at|text|text||||NO||
+column|device_authorizations|8|last_polled_at|text|text||||YES||
+column|device_authorizations|9|approved_user_id|text|text||||YES||
+column|drafts|1|id|text|text||||NO||
+column|drafts|2|description|text|text||||NO||
+column|drafts|3|repository|text|text||||NO||
+column|drafts|4|branch|text|text||||YES||
+column|drafts|5|models|text|text||||NO||
+column|drafts|6|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|drafts|7|updated_at|timestamp with time zone|timestamptz||||NO|now()|
+column|drafts|8|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|drafts|9|team_id|text|text||||YES||
+column|enrollment_jtis|1|jti|text|text||||NO||
+column|enrollment_jtis|2|exp|bigint|int8||64|0|NO||
+column|enrollment_jtis|3|consumed_at|bigint|int8||64|0|NO||
+column|enrollment_jtis|4|vm_id|text|text||||NO||
+column|event_append_acks|1|session_id|text|text||||NO||
+column|event_append_acks|2|stream_id|text|text||||NO||
+column|event_append_acks|3|producer_epoch|integer|int4||32|0|NO||
+column|event_append_acks|4|acked_sequence|integer|int4||32|0|NO||
+column|event_append_acks|5|updated_at|text|text||||NO||
+column|event_append_log|1|session_id|text|text||||NO||
+column|event_append_log|2|stream_id|text|text||||NO||
+column|event_append_log|3|producer_epoch|integer|int4||32|0|NO||
+column|event_append_log|4|sequence_number|integer|int4||32|0|NO||
+column|event_append_log|5|data_class|text|text||||NO||
+column|event_append_log|6|kind|text|text||||NO||
+column|event_append_log|7|payload|text|text||||YES||
+column|event_append_log|8|byte_len|integer|int4||32|0|NO|0|
+column|event_append_log|9|created_at|text|text||||NO||
+column|events|1|id|integer|int4||32|0|NO|nextval('events_id_seq'::regclass)|
+column|events|2|session_id|text|text||||NO||
+column|events|3|ts|timestamp with time zone|timestamptz||||NO|now()|
+column|events|4|type|text|text||||NO||
+column|events|5|data|jsonb|jsonb||||YES||
+column|events|6|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|events|7|team_id|text|text||||YES||
+column|executor_accepted_epochs|1|cell_id|text|text||||NO||
+column|executor_accepted_epochs|2|shard_id|text|text||||NO||
+column|executor_accepted_epochs|3|accepted_epoch|integer|int4||32|0|NO||
+column|executor_accepted_epochs|4|updated_at|text|text||||NO||
+column|executor_command_journal|1|command_id|text|text||||NO||
+column|executor_command_journal|2|idempotent|integer|int4||32|0|NO||
+column|executor_command_journal|3|state|text|text||||NO||
+column|executor_command_journal|4|result|text|text||||YES||
+column|executor_command_journal|5|created_at|text|text||||NO||
+column|executor_command_journal|6|updated_at|text|text||||NO||
+column|executor_gateways|1|cell_id|text|text||||NO||
+column|executor_gateways|2|executor_id|text|text||||NO||
+column|executor_gateways|3|owner_node|text|text||||YES||
+column|executor_gateways|4|epoch|integer|int4||32|0|NO|0|
+column|executor_gateways|5|lease_deadline|text|text||||YES||
+column|executor_gateways|6|org_id|text|text||||YES||
+column|executor_gateways|7|svid_serial|text|text||||YES||
+column|executor_gateways|8|team_id|text|text||||YES||
+column|executor_session_assignments|10|resources_confirmed_absent|boolean|bool||||NO|false|
+column|executor_session_assignments|11|assignment_json|text|text||||NO||
+column|executor_session_assignments|12|created_at|text|text||||NO||
+column|executor_session_assignments|13|updated_at|text|text||||NO||
+column|executor_session_assignments|14|revision|bigint|int8||64|0|NO|0|
+column|executor_session_assignments|1|assignment_id|text|text||||NO||
+column|executor_session_assignments|2|org_id|uuid|uuid||||NO||
+column|executor_session_assignments|3|operation_id|text|text||||YES||
+column|executor_session_assignments|4|session_id|text|text||||NO||
+column|executor_session_assignments|5|executor_id|text|text||||NO||
+column|executor_session_assignments|6|profile_generation|bigint|int8||64|0|NO||
+column|executor_session_assignments|7|execution_epoch|bigint|int8||64|0|NO||
+column|executor_session_assignments|8|assignment_state|text|text||||NO||
+column|executor_session_assignments|9|resource_intent_ids_json|text|text||||NO||
+column|executor_team_authorizations|1|id|text|text||||NO||
+column|executor_team_authorizations|2|executor_id|text|text||||NO||
+column|executor_team_authorizations|3|org_id|uuid|uuid||||NO||
+column|executor_team_authorizations|4|team_id|text|text||||NO||
+column|executor_team_authorizations|5|created_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|feedback_requests|10|updated_at|timestamp with time zone|timestamptz||||NO|now()|
+column|feedback_requests|11|expires_at|timestamp with time zone|timestamptz||||YES||
+column|feedback_requests|12|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|feedback_requests|13|responder_user_id|text|text||||YES||
+column|feedback_requests|14|team_id|text|text||||YES||
+column|feedback_requests|15|attachments|jsonb|jsonb||||YES||
+column|feedback_requests|16|context|jsonb|jsonb||||YES||
+column|feedback_requests|17|session_id|text|text||||YES||
+column|feedback_requests|18|timeout|text|text||||YES||
+column|feedback_requests|19|response_comment|text|text||||YES||
+column|feedback_requests|1|id|integer|int4||32|0|NO|nextval('feedback_requests_id_seq'::regclass)|
+column|feedback_requests|20|delivery_operation_id|text|text||||YES||
+column|feedback_requests|2|task_id|text|text||||NO||
+column|feedback_requests|3|feedback_type|text|text||||NO|'question'::text|
+column|feedback_requests|4|question|text|text||||NO||
+column|feedback_requests|5|options|jsonb|jsonb||||YES||
+column|feedback_requests|6|content_dir|text|text||||YES||
+column|feedback_requests|7|status|text|text||||NO|'pending'::text|
+column|feedback_requests|8|response|jsonb|jsonb||||YES||
+column|feedback_requests|9|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|fs_snapshots|10|team_id|text|text||||YES||
+column|fs_snapshots|1|id|integer|int4||32|0|NO|nextval('fs_snapshots_id_seq'::regclass)|
+column|fs_snapshots|2|session_id|text|text||||NO||
+column|fs_snapshots|3|ts|timestamp with time zone|timestamptz||||NO|now()|
+column|fs_snapshots|4|provider|text|text||||NO||
+column|fs_snapshots|5|ref|text|text||||YES||
+column|fs_snapshots|6|path|text|text||||YES||
+column|fs_snapshots|7|parent_id|integer|int4||32|0|YES||
+column|fs_snapshots|8|metadata|jsonb|jsonb||||YES||
+column|fs_snapshots|9|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|hook_consents|1|id|text|text||||NO||
+column|hook_consents|2|hook_key|text|text||||NO||
+column|hook_consents|3|command_hash|text|text||||NO||
+column|hook_consents|4|introducing_scope|text|text||||NO||
+column|hook_consents|5|consented_at|text|text||||NO||
+column|hosted_executor_assignments|10|team_id|text|text||||YES||
+column|hosted_executor_assignments|1|session_id|text|text||||NO||
+column|hosted_executor_assignments|2|org_id|text|text||||NO||
+column|hosted_executor_assignments|3|executor_id|text|text||||NO||
+column|hosted_executor_assignments|4|executor_session_id|text|text||||NO||
+column|hosted_executor_assignments|5|command_id|text|text||||NO||
+column|hosted_executor_assignments|6|request_payload|text|text||||NO||
+column|hosted_executor_assignments|7|status|text|text||||NO|'assigned'::text|
+column|hosted_executor_assignments|8|assigned_at|text|text||||NO||
+column|hosted_executor_assignments|9|updated_at|text|text||||NO||
+column|image_gc_reconciliation_runs|10|stale_locks_removed|bigint|int8||64|0|NO|0|
+column|image_gc_reconciliation_runs|11|partial_finalizations_removed|bigint|int8||64|0|NO|0|
+column|image_gc_reconciliation_runs|12|stale_create_intents_removed|bigint|int8||64|0|NO|0|
+column|image_gc_reconciliation_runs|13|reclaimed_cloud_storage_cost_micros|bigint|int8||64|0|YES||
+column|image_gc_reconciliation_runs|14|error_message|text|text||||YES||
+column|image_gc_reconciliation_runs|1|org_id|uuid|uuid||||NO||
+column|image_gc_reconciliation_runs|2|run_id|text|text||||NO||
+column|image_gc_reconciliation_runs|3|source|text|text||||NO||
+column|image_gc_reconciliation_runs|4|status|text|text||||NO||
+column|image_gc_reconciliation_runs|5|started_at|text|text||||NO||
+column|image_gc_reconciliation_runs|6|finished_at|text|text||||NO||
+column|image_gc_reconciliation_runs|7|dry_run|integer|int4||32|0|NO|0|
+column|image_gc_reconciliation_runs|8|adopted_in_flight_builds|bigint|int8||64|0|NO|0|
+column|image_gc_reconciliation_runs|9|deleted_orphaned_cloud_images|bigint|int8||64|0|NO|0|
+column|instance_leases|10|vm_id|text|text||||YES||
+column|instance_leases|11|executor_id|text|text||||YES||
+column|instance_leases|12|region|text|text||||YES||
+column|instance_leases|13|team_id|text|text||||YES||
+column|instance_leases|14|shard_id|text|text||||YES||
+column|instance_leases|15|cost_estimate_usd_per_hr|real|float4||24||YES||
+column|instance_leases|16|last_seen_at|text|text||||YES||
+column|instance_leases|17|attributes|text|text||||YES||
+column|instance_leases|18|created_at|text|text||||NO||
+column|instance_leases|19|updated_at|text|text||||NO||
+column|instance_leases|1|lease_id|text|text||||NO||
+column|instance_leases|2|org_id|text|text||||NO||
+column|instance_leases|3|session_id|text|text||||YES||
+column|instance_leases|4|session_group_id|text|text||||YES||
+column|instance_leases|5|orchestrator|text|text||||NO||
+column|instance_leases|6|lease_kind|text|text||||NO||
+column|instance_leases|7|state|text|text||||NO||
+column|instance_leases|8|desired|text|text||||NO||
+column|instance_leases|9|cloud_resource_uri|text|text||||YES||
+column|issued_svids|10|owner_user_id|text|text||||YES||
+column|issued_svids|1|serial_hex|text|text||||NO||
+column|issued_svids|2|tenant|text|text||||NO||
+column|issued_svids|3|project|text|text||||YES||
+column|issued_svids|4|vm_id|text|text||||NO||
+column|issued_svids|5|spiffe_id|text|text||||NO||
+column|issued_svids|6|issued_at|bigint|int8||64|0|NO||
+column|issued_svids|7|expires_at|bigint|int8||64|0|NO||
+column|issued_svids|8|revoked_at|bigint|int8||64|0|YES||
+column|issued_svids|9|team_id|text|text||||YES||
+column|kv|1|scope|text|text||||NO||
+column|kv|2|k|text|text||||NO||
+column|kv|3|v|text|text||||YES||
+column|login_requests|10|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|login_requests|11|completed_at|timestamp with time zone|timestamptz||||YES||
+column|login_requests|12|expires_at|timestamp with time zone|timestamptz||||YES||
+column|login_requests|1|id|integer|int4||32|0|NO|nextval('login_requests_id_seq'::regclass)|
+column|login_requests|2|org_id|text|text||||NO|'00000000-0000-0000-0000-000000000000'::text|
+column|login_requests|3|provider|text|text||||NO||
+column|login_requests|4|status|text|text||||NO|'pending'::text|
+column|login_requests|5|task_id|text|text||||YES||
+column|login_requests|6|session_id|text|text||||YES||
+column|login_requests|7|owner|text|text||||YES||
+column|login_requests|8|surface|text|text||||YES||
+column|login_requests|9|profile_path|text|text||||NO||
+column|operations|10|attempt|integer|int4||32|0|NO|0|
+column|operations|11|next_attempt_at|text|text||||YES||
+column|operations|12|claim_owner|text|text||||YES||
+column|operations|13|claim_deadline|text|text||||YES||
+column|operations|14|provider_handle|text|text||||YES||
+column|operations|15|result|text|text||||YES||
+column|operations|16|payload|text|text||||YES||
+column|operations|17|created_at|text|text||||NO||
+column|operations|18|updated_at|text|text||||NO||
+column|operations|1|operation_id|text|text||||NO||
+column|operations|2|cell_id|text|text||||NO||
+column|operations|3|shard_id|text|text||||NO||
+column|operations|4|org_id|text|text||||NO||
+column|operations|5|lease_id|text|text||||YES||
+column|operations|6|shard_epoch|integer|int4||32|0|NO||
+column|operations|7|op_type|text|text||||NO||
+column|operations|8|provider_idempotency_key|text|text||||NO||
+column|operations|9|state|text|text||||NO||
+column|org_cell_route_cache|1|org_id|text|text||||NO||
+column|org_cell_route_cache|2|home_cell_id|text|text||||NO||
+column|org_cell_route_cache|3|routing_epoch|integer|int4||32|0|NO||
+column|org_cell_route_cache|4|cached_at|text|text||||NO||
+column|org_cell_route_history|1|org_id|text|text||||NO||
+column|org_cell_route_history|2|routing_epoch|integer|int4||32|0|NO||
+column|org_cell_route_history|3|home_cell_id|text|text||||NO||
+column|org_cell_route_history|4|move_id|text|text||||YES||
+column|org_cell_route_history|5|source_cell_id|text|text||||YES||
+column|org_cell_route_history|6|target_cell_id|text|text||||YES||
+column|org_cell_route_history|7|kind|text|text||||NO||
+column|org_cell_route_history|8|recorded_at|text|text||||NO||
+column|org_cell_routes|1|org_id|text|text||||NO||
+column|org_cell_routes|2|home_cell_id|text|text||||NO||
+column|org_cell_routes|3|routing_epoch|integer|int4||32|0|NO|0|
+column|org_cell_routes|4|state|text|text||||NO|'active'::text|
+column|org_cell_routes|5|move_id|text|text||||YES||
+column|org_cell_routes|6|source_cell_id|text|text||||YES||
+column|org_cell_routes|7|target_cell_id|text|text||||YES||
+column|org_cell_routes|8|created_at|text|text||||NO||
+column|org_cell_routes|9|updated_at|text|text||||NO||
+column|org_executor_policies|1|org_id|text|text||||NO||
+column|org_executor_policies|2|self_enroll_allowed|smallint|int2||16|0|NO|1|
+column|org_executor_policies|3|policy_name|text|text||||NO|'executor.self_enroll.default'::text|
+column|org_executor_policies|4|policy_version|text|text||||NO|'v1'::text|
+column|org_executor_policies|5|access_epoch|bigint|int8||64|0|NO|0|
+column|org_executor_policies|6|updated_at|bigint|int8||64|0|NO|0|
+column|orgs|10|plan_seats_limit|integer|int4||32|0|YES||
+column|orgs|11|billing_email|text|text||||YES||
+column|orgs|12|trial_ends_at|text|text||||YES||
+column|orgs|1|id|uuid|uuid||||NO|gen_random_uuid()|
+column|orgs|2|name|text|text||||NO||
+column|orgs|3|slug|text|text||||NO||
+column|orgs|4|status|text|text||||NO|'active'::text|
+column|orgs|5|settings|jsonb|jsonb||||YES||
+column|orgs|6|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|orgs|7|updated_at|timestamp with time zone|timestamptz||||NO|now()|
+column|orgs|8|stripe_customer_id|text|text||||YES||
+column|orgs|9|plan|text|text||||NO|'free'::text|
+column|pkce_authorizations|10|expires_at|text|text||||NO||
+column|pkce_authorizations|11|user_id|text|text||||NO||
+column|pkce_authorizations|1|id|text|text||||NO||
+column|pkce_authorizations|2|code_hash|text|text||||NO||
+column|pkce_authorizations|3|code_challenge|text|text||||NO||
+column|pkce_authorizations|4|code_challenge_method|text|text||||NO|'S256'::text|
+column|pkce_authorizations|5|redirect_uri|text|text||||NO||
+column|pkce_authorizations|6|client_id|text|text||||YES||
+column|pkce_authorizations|7|state|text|text||||YES||
+column|pkce_authorizations|8|status|text|text||||NO|'issued'::text|
+column|pkce_authorizations|9|created_at|text|text||||NO||
+column|policy_decision_log|10|policy_version|text|text||||NO||
+column|policy_decision_log|11|access_epoch|bigint|int8||64|0|NO||
+column|policy_decision_log|12|trace_id|text|text||||NO||
+column|policy_decision_log|13|decided_at|bigint|int8||64|0|NO||
+column|policy_decision_log|14|prev_hash|bytea|bytea||||NO||
+column|policy_decision_log|15|event_hash|bytea|bytea||||NO||
+column|policy_decision_log|1|org_id|text|text||||NO||
+column|policy_decision_log|2|seq|bigint|int8||64|0|NO||
+column|policy_decision_log|3|decision_id|text|text||||NO||
+column|policy_decision_log|4|request_id|text|text||||NO||
+column|policy_decision_log|5|actor_id_hash|text|text||||NO||
+column|policy_decision_log|6|executor_id|text|text||||YES||
+column|policy_decision_log|7|verb|text|text||||NO||
+column|policy_decision_log|8|decision|text|text||||NO||
+column|policy_decision_log|9|reason_code|text|text||||NO||
+column|recordings_index|1|session_id|text|text||||NO||
+column|recordings_index|2|events_ahr_path|text|text||||NO||
+column|recordings_index|3|acknowledged_seq|bigint|int8||64|0|NO|0|
+column|recordings_index|4|finalized|integer|int4||32|0|NO|0|
+column|recordings_index|5|final_event_seq|bigint|int8||64|0|YES||
+column|recordings_index|6|finalized_at|text|text||||YES||
+column|repos|1|id|integer|int4||32|0|NO|nextval('repos_id_seq'::regclass)|
+column|repos|2|vcs|text|text||||NO||
+column|repos|3|root_path|text|text||||YES||
+column|repos|4|remote_url|text|text||||YES||
+column|repos|5|default_branch|text|text||||YES||
+column|repos|6|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|repos|7|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|repos|8|team_id|text|text||||YES||
+column|resource_branches|1|id|text|text||||NO||
+column|resource_branches|2|created_at|text|text||||NO||
+column|resource_branches|3|last_seen|text|text||||NO||
+column|resource_intents|10|last_seen|text|text||||NO||
+column|resource_intents|11|owner_org_id|uuid|uuid||||YES||
+column|resource_intents|1|id|text|text||||NO||
+column|resource_intents|2|branch_id|text|text||||NO||
+column|resource_intents|3|provider|text|text||||NO||
+column|resource_intents|4|resource_kind|text|text||||NO||
+column|resource_intents|5|planned_name|text|text||||NO||
+column|resource_intents|6|idempotency_token|text|text||||NO||
+column|resource_intents|7|state|text|text||||NO|'creating'::text|
+column|resource_intents|8|resource_identity|text|text||||YES||
+column|resource_intents|9|created_at|text|text||||NO||
+column|runtimes|1|id|integer|int4||32|0|NO|nextval('runtimes_id_seq'::regclass)|
+column|runtimes|2|type|text|text||||NO||
+column|runtimes|3|devcontainer_path|text|text||||YES||
+column|runtimes|4|metadata|jsonb|jsonb||||YES||
+column|runtimes|5|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|salvage_window_extensions|1|deployment_id|text|text||||NO||
+column|salvage_window_extensions|2|window_secs|integer|int4||32|0|NO||
+column|salvage_window_extensions|3|extended_by_node|text|text||||YES||
+column|salvage_window_extensions|4|extended_to_version|text|text||||YES||
+column|salvage_window_extensions|5|extension_deadline|text|text||||NO||
+column|salvage_window_extensions|6|created_at|text|text||||NO||
+column|salvage_window_extensions|7|updated_at|text|text||||NO||
+column|scheduled_task_run_extras|1|id|text|text||||NO||
+column|scheduled_task_run_extras|2|run_id|text|text||||NO||
+column|scheduled_task_run_extras|3|tenant_id|text|text||||NO||
+column|scheduled_task_run_extras|4|org_id|text|text||||NO||
+column|scheduled_task_run_extras|5|team_id|text|text||||YES||
+column|scheduled_task_run_extras|6|override_prompt|text|text||||YES||
+column|scheduled_task_run_extras|7|labels_json|text|text||||YES||
+column|scheduled_task_run_extras|8|created_at|text|text||||NO||
+column|scheduled_task_runs|10|target_session_id|text|text||||YES||
+column|scheduled_task_runs|11|target_task_id|text|text||||YES||
+column|scheduled_task_runs|12|error|text|text||||YES||
+column|scheduled_task_runs|13|skipped_reason|text|text||||YES||
+column|scheduled_task_runs|14|failure_reason|text|text||||YES||
+column|scheduled_task_runs|15|metadata_json|text|text||||YES||
+column|scheduled_task_runs|16|created_at|text|text||||NO||
+column|scheduled_task_runs|1|id|text|text||||NO||
+column|scheduled_task_runs|2|scheduled_task_id|text|text||||NO||
+column|scheduled_task_runs|3|tenant_id|text|text||||NO||
+column|scheduled_task_runs|4|org_id|text|text||||NO||
+column|scheduled_task_runs|5|team_id|text|text||||YES||
+column|scheduled_task_runs|6|fire_at|text|text||||NO||
+column|scheduled_task_runs|7|started_at|text|text||||YES||
+column|scheduled_task_runs|8|ended_at|text|text||||YES||
+column|scheduled_task_runs|9|state|text|text||||NO||
+column|scheduled_tasks_wakeup_signals|1|id|bigint|int8||64|0|NO|nextval('scheduled_tasks_wakeup_signals_id_seq'::regclass)|
+column|scheduled_tasks_wakeup_signals|2|tenant_id|text|text||||NO||
+column|scheduled_tasks_wakeup_signals|3|org_id|text|text||||NO||
+column|scheduled_tasks_wakeup_signals|4|team_id|text|text||||YES||
+column|scheduled_tasks_wakeup_signals|5|scheduled_task_id|text|text||||YES||
+column|scheduled_tasks_wakeup_signals|6|kind|text|text||||NO||
+column|scheduled_tasks_wakeup_signals|7|created_at|text|text||||NO||
+column|scheduled_tasks_wakeup_signals|8|consumed_at|text|text||||YES||
+column|scheduled_tasks|10|target_spec_json|text|text||||NO||
+column|scheduled_tasks|11|concurrency_policy|text|text||||NO||
+column|scheduled_tasks|12|misfire_policy_json|text|text||||NO||
+column|scheduled_tasks|13|history_retention_json|text|text||||NO||
+column|scheduled_tasks|14|next_fire_at|text|text||||YES||
+column|scheduled_tasks|15|last_fire_at|text|text||||YES||
+column|scheduled_tasks|16|last_run_state|text|text||||YES||
+column|scheduled_tasks|17|consecutive_failure_count|integer|int4||32|0|NO|0|
+column|scheduled_tasks|18|timeout_secs|integer|int4||32|0|YES||
+column|scheduled_tasks|19|notify_on_failure|integer|int4||32|0|NO|0|
+column|scheduled_tasks|1|id|text|text||||NO||
+column|scheduled_tasks|20|created_at|text|text||||NO||
+column|scheduled_tasks|21|updated_at|text|text||||NO||
+column|scheduled_tasks|2|tenant_id|text|text||||NO||
+column|scheduled_tasks|3|org_id|text|text||||NO||
+column|scheduled_tasks|4|team_id|text|text||||YES||
+column|scheduled_tasks|5|name|text|text||||NO||
+column|scheduled_tasks|6|description|text|text||||YES||
+column|scheduled_tasks|7|status|text|text||||NO||
+column|scheduled_tasks|8|paused_until|text|text||||YES||
+column|scheduled_tasks|9|schedule_spec_json|text|text||||NO||
+column|server_nodes|1|node_id|text|text||||NO||
+column|server_nodes|2|version|text|text||||NO||
+column|server_nodes|3|endpoint|text|text||||NO||
+column|server_nodes|4|started_at|text|text||||NO||
+column|server_nodes|5|heartbeat_at|text|text||||NO||
+column|session_continuation_operations|10|target_profile_json|text|text||||NO||
+column|session_continuation_operations|11|checkpoint_json|text|text||||YES||
+column|session_continuation_operations|12|resolved_target_executor_id|text|text||||YES||
+column|session_continuation_operations|13|child_session_id|text|text||||YES||
+column|session_continuation_operations|14|operation_json|text|text||||NO||
+column|session_continuation_operations|15|root_idempotency_key|text|text||||NO||
+column|session_continuation_operations|16|claim_owner_id|text|text||||YES||
+column|session_continuation_operations|17|claim_epoch|bigint|int8||64|0|NO|0|
+column|session_continuation_operations|18|claim_lease_deadline|text|text||||YES||
+column|session_continuation_operations|19|attempt|bigint|int8||64|0|NO|0|
+column|session_continuation_operations|1|operation_id|text|text||||NO||
+column|session_continuation_operations|20|blocker_json|text|text||||YES||
+column|session_continuation_operations|21|created_at|text|text||||NO||
+column|session_continuation_operations|22|updated_at|text|text||||NO||
+column|session_continuation_operations|23|revision|bigint|int8||64|0|NO|0|
+column|session_continuation_operations|24|effect_identity_version|bigint|int8||64|0|NO|1|
+column|session_continuation_operations|2|org_id|uuid|uuid||||NO||
+column|session_continuation_operations|3|source_session_id|text|text||||NO||
+column|session_continuation_operations|4|source_execution_epoch|bigint|int8||64|0|NO||
+column|session_continuation_operations|5|operation_kind|text|text||||NO||
+column|session_continuation_operations|6|operation_state|text|text||||NO||
+column|session_continuation_operations|7|initiator_json|text|text||||NO||
+column|session_continuation_operations|8|approval_json|text|text||||YES||
+column|session_continuation_operations|9|target_profile_generation|bigint|int8||64|0|NO||
+column|session_delivery_operations|10|enqueued_status|text|text||||YES||
+column|session_delivery_operations|11|events_json|text|text||||NO||
+column|session_delivery_operations|12|completion_json|text|text||||NO||
+column|session_delivery_operations|13|state|text|text||||NO||
+column|session_delivery_operations|14|claim_owner|text|text||||YES||
+column|session_delivery_operations|15|claim_deadline|text|text||||YES||
+column|session_delivery_operations|16|attempt|bigint|int8||64|0|NO|0|
+column|session_delivery_operations|17|transport_acked_at|text|text||||YES||
+column|session_delivery_operations|18|last_error|text|text||||YES||
+column|session_delivery_operations|19|reconciliation_outcome|text|text||||YES||
+column|session_delivery_operations|1|operation_id|text|text||||NO||
+column|session_delivery_operations|20|projection_completed_at|text|text||||YES||
+column|session_delivery_operations|21|created_at|text|text||||NO||
+column|session_delivery_operations|22|updated_at|text|text||||NO||
+column|session_delivery_operations|2|session_id|text|text||||NO||
+column|session_delivery_operations|3|org_id|text|text||||NO||
+column|session_delivery_operations|4|session_org_id|uuid|uuid||||YES||
+column|session_delivery_operations|5|delivery_sequence|bigint|int8||64|0|NO||
+column|session_delivery_operations|6|source_kind|text|text||||NO||
+column|session_delivery_operations|7|source_id|text|text||||YES||
+column|session_delivery_operations|8|message|text|text||||NO||
+column|session_delivery_operations|9|idempotency_key|text|text||||NO||
+column|session_event_cursors|1|session_id|text|text||||NO||
+column|session_event_cursors|2|consumer_id|text|text||||NO||
+column|session_event_cursors|3|acked_seq|integer|int4||32|0|NO||
+column|session_event_cursors|4|updated_at|text|text||||NO||
+column|session_events|1|session_id|text|text||||NO||
+column|session_events|2|seq|integer|int4||32|0|NO||
+column|session_events|3|kind|text|text||||NO||
+column|session_events|4|payload|text|text||||YES||
+column|session_events|5|created_at|text|text||||NO||
+column|session_events|6|delivery_operation_id|text|text||||YES||
+column|session_events|7|delivery_event_index|bigint|int8||64|0|YES||
+column|session_execution_epochs|1|session_id|text|text||||NO||
+column|session_execution_epochs|2|accepted_epoch|bigint|int8||64|0|NO||
+column|session_execution_epochs|3|updated_at|text|text||||NO||
+column|session_obligations|10|observed_execution|text|text||||NO||
+column|session_obligations|11|terminal_evidence_kind|text|text||||YES||
+column|session_obligations|12|terminal_evidence_json|text|text||||YES||
+column|session_obligations|13|legacy_status|text|text||||YES||
+column|session_obligations|14|profile_generation|bigint|int8||64|0|NO|0|
+column|session_obligations|15|execution_epoch|bigint|int8||64|0|NO|0|
+column|session_obligations|16|agent_software|text|text||||YES||
+column|session_obligations|17|integration_kind|text|text||||YES||
+column|session_obligations|18|agent_version_constraint|text|text||||YES||
+column|session_obligations|19|capability_revision|text|text||||YES||
+column|session_obligations|1|obligation_id|text|text||||NO||
+column|session_obligations|20|native_session_id|text|text||||YES||
+column|session_obligations|21|acp_session_id|text|text||||YES||
+column|session_obligations|22|remote_thread_id|text|text||||YES||
+column|session_obligations|23|conversation_id|text|text||||YES||
+column|session_obligations|24|provider_job_id|text|text||||YES||
+column|session_obligations|25|launch_capsule_revision|text|text||||YES||
+column|session_obligations|26|launch_capsule_json|text|text||||YES||
+column|session_obligations|27|activation_payload_identity|text|text||||YES||
+column|session_obligations|28|payload_release_authority|text|text||||YES||
+column|session_obligations|29|payload_pin_state|text|text||||NO|'unpinned'::text|
+column|session_obligations|2|org_id|uuid|uuid||||NO||
+column|session_obligations|30|start_effect_root_id|text|text||||YES||
+column|session_obligations|31|start_phase|text|text||||NO|'planned'::text|
+column|session_obligations|32|allocation_fence_nonce|text|text||||YES||
+column|session_obligations|33|allocation_fence_epoch|bigint|int8||64|0|YES||
+column|session_obligations|34|allocation_fence_consumed_at|text|text||||YES||
+column|session_obligations|35|allocation_fence_resolved_at|text|text||||YES||
+column|session_obligations|36|allocation_fence_resolution|text|text||||YES||
+column|session_obligations|37|launch_fence_nonce|text|text||||YES||
+column|session_obligations|38|launch_fence_epoch|bigint|int8||64|0|YES||
+column|session_obligations|39|launch_fence_consumed_at|text|text||||YES||
+column|session_obligations|3|session_id|text|text||||NO||
+column|session_obligations|40|launch_fence_delegated_at|text|text||||YES||
+column|session_obligations|41|launch_fence_resolved_at|text|text||||YES||
+column|session_obligations|42|launch_fence_resolution|text|text||||YES||
+column|session_obligations|43|execution_id|text|text||||YES||
+column|session_obligations|44|runner_manifest_id|text|text||||YES||
+column|session_obligations|45|native_execution_id|text|text||||YES||
+column|session_obligations|46|process_id|bigint|int8||64|0|YES||
+column|session_obligations|47|process_birth_identity|text|text||||YES||
+column|session_obligations|48|unix_process_group_id|bigint|int8||64|0|YES||
+column|session_obligations|49|unix_cgroup_id|text|text||||YES||
+column|session_obligations|4|task_id|text|text||||YES||
+column|session_obligations|50|vm_id|text|text||||YES||
+column|session_obligations|51|container_id|text|text||||YES||
+column|session_obligations|52|windows_creation_time|text|text||||YES||
+column|session_obligations|53|windows_job_object_id|text|text||||YES||
+column|session_obligations|54|executor_id|text|text||||YES||
+column|session_obligations|55|daemon_boot_id|text|text||||YES||
+column|session_obligations|56|host_boot_id|text|text||||YES||
+column|session_obligations|57|execution_started_at|text|text||||YES||
+column|session_obligations|58|latest_heartbeat_at|text|text||||YES||
+column|session_obligations|59|claim_owner_id|text|text||||YES||
+column|session_obligations|5|branch_id|text|text||||YES||
+column|session_obligations|60|claim_epoch|bigint|int8||64|0|NO|0|
+column|session_obligations|61|claim_lease_deadline|text|text||||YES||
+column|session_obligations|62|recovery_cause|text|text||||YES||
+column|session_obligations|63|recovery_attempt|bigint|int8||64|0|NO|0|
+column|session_obligations|64|recovery_backoff_exponent|bigint|int8||64|0|NO|0|
+column|session_obligations|65|next_recovery_at|text|text||||YES||
+column|session_obligations|66|recovery_instruction_id|text|text||||YES||
+column|session_obligations|67|recovery_request_disposition|text|text||||YES||
+column|session_obligations|68|recovery_provider_response_id|text|text||||YES||
+column|session_obligations|69|blocked_recovery_kind|text|text||||YES||
+column|session_obligations|6|owner_id|text|text||||YES||
+column|session_obligations|70|blocked_public_reason|text|text||||YES||
+column|session_obligations|71|blocked_retryable|boolean|bool||||YES||
+column|session_obligations|72|blocked_attempts_exhausted|boolean|bool||||YES||
+column|session_obligations|73|prerequisite_digest|text|text||||YES||
+column|session_obligations|74|prerequisite_ready_generation|bigint|int8||64|0|YES||
+column|session_obligations|75|admitted_at|text|text||||NO||
+column|session_obligations|76|updated_at|text|text||||NO||
+column|session_obligations|77|last_event_id|text|text||||YES||
+column|session_obligations|78|revision|bigint|int8||64|0|NO|0|
+column|session_obligations|79|effect_identity_version|bigint|int8||64|0|NO|1|
+column|session_obligations|7|launch_surface_id|text|text||||NO||
+column|session_obligations|8|management_mode|text|text||||NO|'managed'::text|
+column|session_obligations|9|desired_progress|text|text||||NO||
+column|session_recovery_attempts|10|request_disposition|text|text||||YES||
+column|session_recovery_attempts|11|provider_response_identity|text|text||||YES||
+column|session_recovery_attempts|12|created_at|text|text||||NO||
+column|session_recovery_attempts|13|updated_at|text|text||||NO||
+column|session_recovery_attempts|14|effect_identity_version|bigint|int8||64|0|NO|1|
+column|session_recovery_attempts|15|provider_effect_id|text|text||||YES||
+column|session_recovery_attempts|1|recovery_attempt_id|text|text||||NO||
+column|session_recovery_attempts|2|org_id|uuid|uuid||||NO||
+column|session_recovery_attempts|3|session_id|text|text||||NO||
+column|session_recovery_attempts|4|execution_epoch|bigint|int8||64|0|NO||
+column|session_recovery_attempts|5|attempt_number|bigint|int8||64|0|NO||
+column|session_recovery_attempts|6|cause|text|text||||NO||
+column|session_recovery_attempts|7|state|text|text||||NO||
+column|session_recovery_attempts|8|effect_idempotency_key|text|text||||NO||
+column|session_recovery_attempts|9|instruction_id|text|text||||YES||
+column|session_suggestions|10|body|text|text||||NO||
+column|session_suggestions|11|status|text|text||||NO||
+column|session_suggestions|12|hold_reason|text|text||||YES||
+column|session_suggestions|13|edited_body|text|text||||YES||
+column|session_suggestions|14|decided_by|text|text||||YES||
+column|session_suggestions|15|decided_at|bigint|int8||64|0|YES||
+column|session_suggestions|16|reason|text|text||||YES||
+column|session_suggestions|17|correlated_notification_id|text|text||||YES||
+column|session_suggestions|18|created_at|bigint|int8||64|0|NO||
+column|session_suggestions|19|team_id|text|text||||YES||
+column|session_suggestions|1|id|text|text||||NO||
+column|session_suggestions|20|delivery_operation_id|text|text||||YES||
+column|session_suggestions|2|session_id|text|text||||NO||
+column|session_suggestions|3|org_id|text|text||||NO||
+column|session_suggestions|4|grant_id|text|text||||YES||
+column|session_suggestions|5|suggester_id|text|text||||NO||
+column|session_suggestions|6|suggester_kind|text|text||||NO||
+column|session_suggestions|7|suggester_display|text|text||||NO||
+column|session_suggestions|8|suggester_trust|text|text||||NO||
+column|session_suggestions|9|category|text|text||||YES||
+column|sessions|10|pane_left|text|text||||YES||
+column|sessions|11|pane_right|text|text||||YES||
+column|sessions|12|pid_agent|integer|int4||32|0|YES||
+column|sessions|13|status|text|text||||NO||
+column|sessions|14|log_path|text|text||||YES||
+column|sessions|15|workspace_path|text|text||||YES||
+column|sessions|16|started_at|text|text||||NO||
+column|sessions|17|ended_at|text|text||||YES||
+column|sessions|18|agent_config|text|text||||YES||
+column|sessions|19|runtime_config|text|text||||YES||
+column|sessions|1|id|text|text||||NO||
+column|sessions|20|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|sessions|21|role|text|text||||YES||
+column|sessions|22|project_id|text|text||||YES||
+column|sessions|23|starting_point_artifact_identity|text|text||||YES||
+column|sessions|24|starting_point_fallback_reason|text|text||||YES||
+column|sessions|25|starting_point_selection_kind|text|text||||YES||
+column|sessions|26|parent_session_ids|text|text||||NO|'[]'::text|
+column|sessions|27|continues_from|text|text||||YES||
+column|sessions|28|forked_from_session_id|text|text||||YES||
+column|sessions|29|forked_from_moment_id|text|text||||YES||
+column|sessions|2|task_id|text|text||||YES||
+column|sessions|30|forked_from_snapshot_id|text|text||||YES||
+column|sessions|31|agentharborfs_branch_id|text|text||||YES||
+column|sessions|32|base_snapshot_id|text|text||||YES||
+column|sessions|33|head_snapshot_id|text|text||||YES||
+column|sessions|34|team_id|text|text||||YES||
+column|sessions|3|repo_id|integer|int4||32|0|YES||
+column|sessions|4|workspace_id|integer|int4||32|0|YES||
+column|sessions|5|agent_id|integer|int4||32|0|YES||
+column|sessions|6|runtime_id|integer|int4||32|0|YES||
+column|sessions|7|multiplexer_kind|text|text||||YES||
+column|sessions|8|mux_session|text|text||||YES||
+column|sessions|9|mux_window|integer|int4||32|0|YES||
+column|shards|1|cell_id|text|text||||NO||
+column|shards|2|shard_id|text|text||||NO||
+column|shards|3|org_id|text|text||||NO||
+column|shards|4|partition_id|text|text||||NO||
+column|shards|5|owner_node|text|text||||YES||
+column|shards|6|epoch|integer|int4||32|0|NO|0|
+column|shards|7|lease_deadline|text|text||||YES||
+column|shards|8|split_state|text|text||||YES||
+column|shards|9|split_cutover_epoch|integer|int4||32|0|YES||
+column|share_grants|10|max_drivers|bigint|int8||64|0|YES||
+column|share_grants|11|approval_policy|text|text||||YES||
+column|share_grants|12|created_at|bigint|int8||64|0|NO||
+column|share_grants|1|id|text|text||||NO||
+column|share_grants|2|session_id|text|text||||NO||
+column|share_grants|3|org_id|text|text||||NO||
+column|share_grants|4|created_by|text|text||||YES||
+column|share_grants|5|mode|text|text||||NO||
+column|share_grants|6|scope|text|text||||NO||
+column|share_grants|7|token|text|text||||NO||
+column|share_grants|8|expires_at|bigint|int8||64|0|YES||
+column|share_grants|9|revoked_at|bigint|int8||64|0|YES||
+column|start_token_uses|1|jti|text|text||||NO||
+column|start_token_uses|2|consumed_at|text|text||||NO||
+column|start_token_uses|3|tenant_id|text|text||||YES||
+column|start_token_uses|4|org_id|text|text||||YES||
+column|start_token_uses|5|ah_user_id|text|text||||YES||
+column|start_token_uses|6|platform_user_id|text|text||||YES||
+column|starting_points|10|creation_duration_ms|bigint|int8||64|0|NO|0|
+column|starting_points|11|status|text|text||||NO|'active'::text|
+column|starting_points|12|tombstoned_at|text|text||||YES||
+column|starting_points|13|updated_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|starting_points|14|last_used_at|text|text||||YES||
+column|starting_points|15|use_count|bigint|int8||64|0|NO|0|
+column|starting_points|16|artifact_json|text|text||||YES||
+column|starting_points|17|artifact_kind|text|text||||YES||
+column|starting_points|18|artifact_identity|text|text||||YES||
+column|starting_points|19|parent_artifact_identity|text|text||||YES||
+column|starting_points|1|id|text|text||||NO||
+column|starting_points|20|recipe_cache_key|text|text||||YES||
+column|starting_points|21|resolved_source_commit|text|text||||YES||
+column|starting_points|22|source_ref|text|text||||YES||
+column|starting_points|23|execution_environment_json|text|text||||YES||
+column|starting_points|24|architecture_json|text|text||||YES||
+column|starting_points|25|provider_artifact_ref_json|text|text||||YES||
+column|starting_points|26|artifact_size_bytes|bigint|int8||64|0|YES||
+column|starting_points|27|artifact_build_duration_ms|bigint|int8||64|0|YES||
+column|starting_points|28|artifact_created_at|text|text||||YES||
+column|starting_points|29|artifact_last_used_at|text|text||||YES||
+column|starting_points|2|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|starting_points|30|artifact_use_count|bigint|int8||64|0|YES||
+column|starting_points|31|retention_class|text|text||||YES||
+column|starting_points|32|team_id|text|text||||YES||
+column|starting_points|3|kind|text|text||||NO||
+column|starting_points|4|repo_url|text|text||||NO||
+column|starting_points|5|base_commit|text|text||||NO||
+column|starting_points|6|working_copy_patch|bytea|bytea||||YES||
+column|starting_points|7|storage_json|text|text||||NO||
+column|starting_points|8|created_at|text|text||||NO||
+column|starting_points|9|disk_usage_bytes|bigint|int8||64|0|NO|0|
+column|support_tickets|10|created_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|support_tickets|11|updated_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|support_tickets|1|id|text|text||||NO||
+column|support_tickets|2|org_id|uuid|uuid||||NO||
+column|support_tickets|3|ticket_number|text|text||||NO||
+column|support_tickets|4|subject|text|text||||NO||
+column|support_tickets|5|description|text|text||||NO||
+column|support_tickets|6|priority|text|text||||NO||
+column|support_tickets|7|category|text|text||||NO||
+column|support_tickets|8|contact_email|text|text||||YES||
+column|support_tickets|9|status|text|text||||NO|'open'::text|
+column|task_launch_params|10|browser_automation|bigint|int8||64|0|NO|1|
+column|task_launch_params|11|browser_profile|text|text||||YES||
+column|task_launch_params|12|chatgpt_username|text|text||||YES||
+column|task_launch_params|13|codex_workspace|text|text||||YES||
+column|task_launch_params|14|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|task_launch_params|15|team_id|text|text||||YES||
+column|task_launch_params|1|id|integer|int4||32|0|NO|nextval('task_launch_params_id_seq'::regclass)|
+column|task_launch_params|2|session_id|text|text||||NO||
+column|task_launch_params|3|prompt|text|text||||NO||
+column|task_launch_params|4|repo_url|text|text||||YES||
+column|task_launch_params|5|branch|text|text||||YES||
+column|task_launch_params|6|commit|text|text||||YES||
+column|task_launch_params|7|delivery|text|text||||YES||
+column|task_launch_params|8|instances|integer|int4||32|0|YES|1|
+column|task_launch_params|9|labels|text|text||||YES||
+column|tasks|1|id|text|text||||NO||
+column|tasks|2|prompt|text|text||||NO||
+column|tasks|3|workspace_path|text|text||||YES||
+column|tasks|4|status|text|text||||NO|'pending'::text|
+column|tasks|5|created_at|text|text||||NO|now()|
+column|tasks|6|updated_at|text|text||||NO|now()|
+column|tasks|7|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|tasks|8|created_by_user_id|text|text||||YES||
+column|tasks|9|team_id|text|text||||YES||
+column|team_members|1|id|text|text||||NO||
+column|team_members|2|team_id|text|text||||NO||
+column|team_members|3|org_id|uuid|uuid||||NO||
+column|team_members|4|user_id|text|text||||NO||
+column|team_members|5|role|text|text||||NO|'member'::text|
+column|team_members|6|status|text|text||||NO|'active'::text|
+column|team_members|7|invited_by|text|text||||YES||
+column|team_members|8|joined_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|teams|1|id|text|text||||NO||
+column|teams|2|org_id|uuid|uuid||||NO||
+column|teams|3|name|text|text||||NO||
+column|teams|4|slug|text|text||||NO||
+column|teams|5|status|text|text||||NO|'active'::text|
+column|teams|6|settings|jsonb|jsonb||||YES||
+column|teams|7|created_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|teams|8|updated_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|tenant_data_keys|1|tenant_id|text|text||||NO||
+column|tenant_data_keys|2|org_id|text|text||||NO||
+column|tenant_data_keys|3|wrapped_dek_nonce|bytea|bytea||||NO||
+column|tenant_data_keys|4|wrapped_dek_ciphertext|bytea|bytea||||NO||
+column|tenant_data_keys|5|created_at|text|text||||NO||
+column|tenant_data_keys|6|updated_at|text|text||||NO||
+column|unknown_resource_quarantine|10|alerted_at|text|text||||YES||
+column|unknown_resource_quarantine|11|deleted_at|text|text||||YES||
+column|unknown_resource_quarantine|1|orchestrator|text|text||||NO||
+column|unknown_resource_quarantine|2|vm_id|text|text||||NO||
+column|unknown_resource_quarantine|3|owner|text|text||||NO||
+column|unknown_resource_quarantine|4|lease_id|text|text||||YES||
+column|unknown_resource_quarantine|5|cloud_resource_uri|text|text||||YES||
+column|unknown_resource_quarantine|6|session_group_id|text|text||||YES||
+column|unknown_resource_quarantine|7|scan_count|integer|int4||32|0|NO|1|
+column|unknown_resource_quarantine|8|first_seen_at|text|text||||NO||
+column|unknown_resource_quarantine|9|last_seen_at|text|text||||NO||
+column|users|1|id|text|text||||NO||
+column|users|2|email|text|text||||NO||
+column|users|3|email_verified|integer|int4||32|0|NO|0|
+column|users|4|password_hash|text|text||||YES||
+column|users|5|name|text|text||||YES||
+column|users|6|avatar_url|text|text||||YES||
+column|users|7|created_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|users|8|updated_at|text|text||||NO|'1970-01-01T00:00:00.000Z'::text|
+column|vault_devices|10|identity_x25519_public|text|text||||NO||
+column|vault_devices|11|identity_ed25519_public|text|text||||NO||
+column|vault_devices|12|created_at|text|text||||NO||
+column|vault_devices|13|updated_at|text|text||||NO||
+column|vault_devices|1|id|text|text||||NO||
+column|vault_devices|2|user_id|text|text||||NO||
+column|vault_devices|3|org_id|text|text||||YES||
+column|vault_devices|4|device_id|text|text||||NO||
+column|vault_devices|5|device_name|text|text||||NO||
+column|vault_devices|6|x25519_public|text|text||||NO||
+column|vault_devices|7|ed25519_public|text|text||||NO||
+column|vault_devices|8|wrapped_umk|text|text||||NO||
+column|vault_devices|9|inviter_signature|text|text||||NO|''::text|
+column|vault_objects|1|id|text|text||||NO||
+column|vault_objects|2|user_id|text|text||||NO||
+column|vault_objects|3|org_id|text|text||||YES||
+column|vault_objects|4|object_id|text|text||||NO||
+column|vault_objects|5|version|bigint|int8||64|0|NO||
+column|vault_objects|6|ciphertext|text|text||||NO||
+column|vault_objects|7|created_at|text|text||||NO||
+column|vault_objects|8|updated_at|text|text||||NO||
+column|vault_team_members|10|updated_at|text|text||||NO||
+column|vault_team_members|1|id|text|text||||NO||
+column|vault_team_members|2|user_id|text|text||||NO||
+column|vault_team_members|3|org_id|text|text||||YES||
+column|vault_team_members|4|team_id|text|text||||NO||
+column|vault_team_members|5|member_id|text|text||||NO||
+column|vault_team_members|6|x25519_public|text|text||||NO||
+column|vault_team_members|7|ed25519_public|text|text||||NO||
+column|vault_team_members|8|is_refresher|integer|int4||32|0|NO|0|
+column|vault_team_members|9|created_at|text|text||||NO||
+column|workspaces|1|id|integer|int4||32|0|NO|nextval('workspaces_id_seq'::regclass)|
+column|workspaces|2|name|text|text||||NO||
+column|workspaces|3|external_id|text|text||||YES||
+column|workspaces|4|created_at|timestamp with time zone|timestamptz||||NO|now()|
+column|workspaces|5|org_id|uuid|uuid||||NO|'00000000-0000-0000-0000-000000000000'::uuid|
+column|workspaces|6|team_id|text|text||||YES||
+constraint|agents|agents_name_version_key|u|UNIQUE (name, version)|false|false|true
+constraint|agents|agents_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|agents|agents_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|analytics_counters|analytics_counters_session_id_metric_bucket_key|u|UNIQUE (session_id, metric, bucket)|false|false|true
+constraint|api_keys|api_keys_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|api_keys|api_keys_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|audit_events|audit_events_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|audit_events|audit_events_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|bootstrap_pickups|bootstrap_pickups_pickup_token_jti_key|u|UNIQUE (pickup_token_jti)|false|false|true
+constraint|bootstrap_pickups|bootstrap_pickups_pkey|p|PRIMARY KEY (vm_id)|false|false|true
+constraint|channel_messages|ah_hosted_parity_channel_messages_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|channel_messages|channel_messages_direction_check|c|CHECK (direction = ANY (ARRAY['inbound'::text, 'outbound'::text]))|false|false|true
+constraint|channel_messages|channel_messages_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|channel_secrets|ah_hosted_parity_channel_secrets_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|channel_secrets|channel_secrets_channel_id_fkey|f|FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE|false|false|true
+constraint|channel_secrets|channel_secrets_pkey|p|PRIMARY KEY (channel_id)|false|false|true
+constraint|channels|ah_hosted_parity_channels_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|channels|channels_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|channels|channels_status_check|c|CHECK (status = ANY (ARRAY['active'::text, 'paused'::text, 'errored'::text]))|false|false|true
+constraint|chat_rbac_mappings|ah_hosted_parity_chat_rbac_mappings_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|chat_rbac_mappings|chat_rbac_mappings_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|chat_room_bindings|ah_hosted_parity_chat_room_bindings_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|chat_room_bindings|chat_room_bindings_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|chat_user_bindings|ah_hosted_parity_chat_user_bindings_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|chat_user_bindings|chat_user_bindings_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|cloud_image_intents|cloud_image_intents_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|cloud_image_intents|cloud_image_intents_pkey|p|PRIMARY KEY (org_id, logical_artifact_id)|false|false|true
+constraint|commands|commands_pkey|p|PRIMARY KEY (command_id)|false|false|true
+constraint|config_files|config_files_pkey|p|PRIMARY KEY (org_id, scope, scope_key, name)|false|false|true
+constraint|config_files|config_files_scope_check|c|CHECK (scope = ANY (ARRAY['org'::text, 'team'::text, 'workspace'::text, 'repo'::text]))|false|false|true
+constraint|config_fragments|config_fragments_pkey|p|PRIMARY KEY (org_id, scope, scope_key, fragment_name)|false|false|true
+constraint|config_fragments|config_fragments_scope_check|c|CHECK (scope = ANY (ARRAY['org'::text, 'team'::text, 'workspace'::text, 'repo'::text]))|false|false|true
+constraint|device_authorizations|device_authorizations_device_code_hash_key|u|UNIQUE (device_code_hash)|false|false|true
+constraint|device_authorizations|device_authorizations_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|device_authorizations|device_authorizations_user_code_key|u|UNIQUE (user_code)|false|false|true
+constraint|drafts|drafts_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|drafts|drafts_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|enrollment_jtis|enrollment_jtis_pkey|p|PRIMARY KEY (jti)|false|false|true
+constraint|event_append_acks|event_append_acks_pkey|p|PRIMARY KEY (session_id, stream_id, producer_epoch)|false|false|true
+constraint|event_append_log|event_append_log_pkey|p|PRIMARY KEY (session_id, stream_id, producer_epoch, sequence_number)|false|false|true
+constraint|events|events_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|events|events_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|events|events_session_id_fkey|f|FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE|false|false|true
+constraint|executor_accepted_epochs|executor_accepted_epochs_pkey|p|PRIMARY KEY (cell_id, shard_id)|false|false|true
+constraint|executor_command_journal|executor_command_journal_pkey|p|PRIMARY KEY (command_id)|false|false|true
+constraint|executor_gateways|executor_gateways_owner_node_fkey|f|FOREIGN KEY (owner_node) REFERENCES server_nodes(node_id)|false|false|true
+constraint|executor_gateways|executor_gateways_pkey|p|PRIMARY KEY (executor_id)|false|false|true
+constraint|executor_session_assignments|executor_session_assignments_execution_epoch_check|c|CHECK (execution_epoch >= 0)|false|false|true
+constraint|executor_session_assignments|executor_session_assignments_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|executor_session_assignments|executor_session_assignments_org_id_session_id_executor_id__key|u|UNIQUE (org_id, session_id, executor_id, profile_generation, execution_epoch)|false|false|true
+constraint|executor_session_assignments|executor_session_assignments_pkey|p|PRIMARY KEY (assignment_id)|false|false|true
+constraint|executor_session_assignments|executor_session_assignments_profile_generation_check|c|CHECK (profile_generation >= 0)|false|false|true
+constraint|executor_session_assignments|executor_session_assignments_revision_check|c|CHECK (revision >= 0)|false|false|true
+constraint|executor_team_authorizations|executor_team_authorizations_executor_id_org_id_team_id_key|u|UNIQUE (executor_id, org_id, team_id)|false|false|true
+constraint|executor_team_authorizations|executor_team_authorizations_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|executor_team_authorizations|executor_team_authorizations_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|executor_team_authorizations|executor_team_authorizations_team_id_fkey|f|FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE|false|false|true
+constraint|feedback_requests|feedback_requests_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|feedback_requests|feedback_requests_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|feedback_requests|feedback_requests_task_id_fkey|f|FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE|false|false|true
+constraint|fs_snapshots|fs_snapshots_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|fs_snapshots|fs_snapshots_parent_id_fkey|f|FOREIGN KEY (parent_id) REFERENCES fs_snapshots(id) ON DELETE SET NULL|false|false|true
+constraint|fs_snapshots|fs_snapshots_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|fs_snapshots|fs_snapshots_session_id_fkey|f|FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE|false|false|true
+constraint|hook_consents|hook_consents_hook_key_command_hash_introducing_scope_key|u|UNIQUE (hook_key, command_hash, introducing_scope)|false|false|true
+constraint|hook_consents|hook_consents_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|hosted_executor_assignments|hosted_executor_assignments_command_id_key|u|UNIQUE (command_id)|false|false|true
+constraint|hosted_executor_assignments|hosted_executor_assignments_pkey|p|PRIMARY KEY (session_id)|false|false|true
+constraint|hosted_executor_assignments|hosted_executor_assignments_session_id_fkey|f|FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE|false|false|true
+constraint|image_gc_reconciliation_runs|image_gc_reconciliation_runs_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|image_gc_reconciliation_runs|image_gc_reconciliation_runs_pkey|p|PRIMARY KEY (org_id, run_id)|false|false|true
+constraint|instance_leases|instance_leases_pkey|p|PRIMARY KEY (lease_id)|false|false|true
+constraint|issued_svids|issued_svids_pkey|p|PRIMARY KEY (serial_hex)|false|false|true
+constraint|kv|kv_pkey|p|PRIMARY KEY (scope, k)|false|false|true
+constraint|login_requests|login_requests_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|operations|operations_pkey|p|PRIMARY KEY (operation_id)|false|false|true
+constraint|org_cell_route_cache|org_cell_route_cache_pkey|p|PRIMARY KEY (org_id)|false|false|true
+constraint|org_cell_route_history|org_cell_route_history_kind_check|c|CHECK (kind = ANY (ARRAY['register'::text, 'move'::text]))|false|false|true
+constraint|org_cell_route_history|org_cell_route_history_pkey|p|PRIMARY KEY (org_id, routing_epoch)|false|false|true
+constraint|org_cell_routes|org_cell_routes_pkey|p|PRIMARY KEY (org_id)|false|false|true
+constraint|org_cell_routes|org_cell_routes_state_check|c|CHECK (state = ANY (ARRAY['active'::text, 'preparing'::text, 'source_fenced'::text, 'cutover'::text]))|false|false|true
+constraint|org_executor_policies|org_executor_policies_access_epoch_check|c|CHECK (access_epoch >= 0)|false|false|true
+constraint|org_executor_policies|org_executor_policies_pkey|p|PRIMARY KEY (org_id)|false|false|true
+constraint|org_executor_policies|org_executor_policies_self_enroll_allowed_check|c|CHECK (self_enroll_allowed = ANY (ARRAY[0, 1]))|false|false|true
+constraint|orgs|orgs_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|orgs|orgs_slug_key|u|UNIQUE (slug)|false|false|true
+constraint|pkce_authorizations|pkce_authorizations_code_hash_key|u|UNIQUE (code_hash)|false|false|true
+constraint|pkce_authorizations|pkce_authorizations_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|policy_decision_log|policy_decision_log_decision_check|c|CHECK (decision = ANY (ARRAY['allow'::text, 'deny'::text]))|false|false|true
+constraint|policy_decision_log|policy_decision_log_pkey|p|PRIMARY KEY (org_id, seq)|false|false|true
+constraint|recordings_index|recordings_index_pkey|p|PRIMARY KEY (session_id)|false|false|true
+constraint|repos|repos_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|repos|repos_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|repos|repos_remote_url_key|u|UNIQUE (remote_url)|false|false|true
+constraint|repos|repos_root_path_key|u|UNIQUE (root_path)|false|false|true
+constraint|resource_branches|resource_branches_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|resource_intents|resource_intents_branch_id_fkey|f|FOREIGN KEY (branch_id) REFERENCES resource_branches(id) ON DELETE CASCADE|false|false|true
+constraint|resource_intents|resource_intents_idempotency_token_key|u|UNIQUE (idempotency_token)|false|false|true
+constraint|resource_intents|resource_intents_owner_org_id_fkey|f|FOREIGN KEY (owner_org_id) REFERENCES orgs(id)|false|false|true
+constraint|resource_intents|resource_intents_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|resource_intents|resource_intents_state_check|c|CHECK (state = ANY (ARRAY['creating'::text, 'running'::text, 'terminating'::text, 'terminated'::text, 'failed'::text]))|false|false|true
+constraint|runtimes|runtimes_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|runtimes|runtimes_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|salvage_window_extensions|salvage_window_extensions_pkey|p|PRIMARY KEY (deployment_id)|false|false|true
+constraint|scheduled_task_run_extras|ah_hosted_parity_scheduled_task_run_extras_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|scheduled_task_run_extras|scheduled_task_run_extras_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|scheduled_task_run_extras|scheduled_task_run_extras_run_id_fkey|f|FOREIGN KEY (run_id) REFERENCES scheduled_task_runs(id) ON DELETE CASCADE|false|false|true
+constraint|scheduled_task_run_extras|scheduled_task_run_extras_run_id_key|u|UNIQUE (run_id)|false|false|true
+constraint|scheduled_task_runs|ah_hosted_parity_scheduled_task_runs_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|scheduled_task_runs|scheduled_task_runs_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|scheduled_task_runs|scheduled_task_runs_scheduled_task_id_fire_at_key|u|UNIQUE (scheduled_task_id, fire_at)|false|false|true
+constraint|scheduled_task_runs|scheduled_task_runs_scheduled_task_id_fkey|f|FOREIGN KEY (scheduled_task_id) REFERENCES scheduled_tasks(id) ON DELETE CASCADE|false|false|true
+constraint|scheduled_tasks_wakeup_signals|ah_hosted_parity_scheduled_tasks_wakeup_signals_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|scheduled_tasks_wakeup_signals|scheduled_tasks_wakeup_signals_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|scheduled_tasks|ah_hosted_parity_scheduled_tasks_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|scheduled_tasks|scheduled_tasks_org_id_name_key|u|UNIQUE (org_id, name)|false|false|true
+constraint|scheduled_tasks|scheduled_tasks_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|scheduled_tasks|scheduled_tasks_tenant_id_name_key|u|UNIQUE (tenant_id, name)|false|false|true
+constraint|server_nodes|server_nodes_pkey|p|PRIMARY KEY (node_id)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_attempt_check|c|CHECK (attempt >= 0)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_claim_epoch_check|c|CHECK (claim_epoch >= 0)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_effect_identity_version_check|c|CHECK (effect_identity_version > 0)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_org_id_root_idempotency_key_key|u|UNIQUE (org_id, root_idempotency_key)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_pkey|p|PRIMARY KEY (operation_id)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_revision_check|c|CHECK (revision >= 0)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_source_execution_epoch_check|c|CHECK (source_execution_epoch >= 0)|false|false|true
+constraint|session_continuation_operations|session_continuation_operations_target_profile_generation_check|c|CHECK (target_profile_generation >= 0)|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_attempt_check|c|CHECK (attempt >= 0)|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_check|c|CHECK (source_kind = 'direct'::text AND source_id IS NULL OR (source_kind = ANY (ARRAY['suggestion'::text, 'feedback'::text])) AND source_id IS NOT NULL)|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_delivery_sequence_check|c|CHECK (delivery_sequence > 0)|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_pkey|p|PRIMARY KEY (operation_id)|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_reconciliation_outcome_check|c|CHECK (reconciliation_outcome IS NULL OR (reconciliation_outcome = ANY (ARRAY['delivered'::text, 'not_delivered'::text])))|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_session_id_delivery_sequence_key|u|UNIQUE (session_id, delivery_sequence)|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_session_id_session_org_id_fkey|f|FOREIGN KEY (session_id, session_org_id) REFERENCES sessions(id, org_id) ON DELETE CASCADE|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_source_kind_check|c|CHECK (source_kind = ANY (ARRAY['direct'::text, 'suggestion'::text, 'feedback'::text]))|false|false|true
+constraint|session_delivery_operations|session_delivery_operations_state_check|c|CHECK (state = ANY (ARRAY['pending'::text, 'claimed'::text, 'in_flight'::text, 'acknowledged'::text, 'uncertain'::text, 'delivered'::text, 'rejected'::text, 'reconciled'::text]))|false|false|true
+constraint|session_event_cursors|session_event_cursors_pkey|p|PRIMARY KEY (session_id, consumer_id)|false|false|true
+constraint|session_events|session_events_pkey|p|PRIMARY KEY (session_id, seq)|false|false|true
+constraint|session_execution_epochs|session_execution_epochs_pkey|p|PRIMARY KEY (session_id)|false|false|true
+constraint|session_obligations|session_obligations_allocation_fence_epoch_check|c|CHECK (allocation_fence_epoch >= 0)|false|false|true
+constraint|session_obligations|session_obligations_check10|c|CHECK (launch_fence_consumed_at IS NULL OR launch_fence_nonce IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check11|c|CHECK (launch_fence_delegated_at IS NULL OR launch_fence_consumed_at IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check12|c|CHECK ((launch_fence_resolved_at IS NULL) = (launch_fence_resolution IS NULL))|false|false|true
+constraint|session_obligations|session_obligations_check1|c|CHECK (management_mode <> 'managed'::text OR launch_capsule_json IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check2|c|CHECK (management_mode <> 'managed'::text OR launch_capsule_revision IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check3|c|CHECK (management_mode <> 'managed'::text OR payload_release_authority IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check4|c|CHECK (management_mode = 'managed'::text OR payload_pin_state = 'unpinned'::text)|false|false|true
+constraint|session_obligations|session_obligations_check5|c|CHECK (management_mode <> 'managed'::text OR start_effect_root_id IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check6|c|CHECK ((allocation_fence_nonce IS NULL) = (allocation_fence_epoch IS NULL))|false|false|true
+constraint|session_obligations|session_obligations_check7|c|CHECK (allocation_fence_consumed_at IS NULL OR allocation_fence_nonce IS NOT NULL)|false|false|true
+constraint|session_obligations|session_obligations_check8|c|CHECK ((allocation_fence_resolved_at IS NULL) = (allocation_fence_resolution IS NULL))|false|false|true
+constraint|session_obligations|session_obligations_check9|c|CHECK ((launch_fence_nonce IS NULL) = (launch_fence_epoch IS NULL))|false|false|true
+constraint|session_obligations|session_obligations_check|c|CHECK ((desired_progress = 'terminal'::text) = (terminal_evidence_kind IS NOT NULL))|false|false|true
+constraint|session_obligations|session_obligations_claim_epoch_check|c|CHECK (claim_epoch >= 0)|false|false|true
+constraint|session_obligations|session_obligations_desired_progress_check|c|CHECK (desired_progress = ANY (ARRAY['progressing'::text, 'awaiting_input'::text, 'suspended'::text, 'terminal'::text]))|false|false|true
+constraint|session_obligations|session_obligations_effect_identity_version_check|c|CHECK (effect_identity_version > 0)|false|false|true
+constraint|session_obligations|session_obligations_execution_epoch_check|c|CHECK (execution_epoch >= 0)|false|false|true
+constraint|session_obligations|session_obligations_launch_fence_epoch_check|c|CHECK (launch_fence_epoch >= 0)|false|false|true
+constraint|session_obligations|session_obligations_management_mode_check|c|CHECK (management_mode = ANY (ARRAY['managed'::text, 'legacy_unmanaged'::text, 'legacy_terminal'::text]))|false|false|true
+constraint|session_obligations|session_obligations_observed_execution_check|c|CHECK (observed_execution = ANY (ARRAY['absent'::text, 'salvaging'::text, 'live'::text, 'fencing'::text, 'recovering'::text, 'blocked'::text]))|false|false|true
+constraint|session_obligations|session_obligations_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|session_obligations|session_obligations_payload_pin_state_check|c|CHECK (payload_pin_state = ANY (ARRAY['unpinned'::text, 'pinned'::text, 'not_required'::text, 'released'::text]))|false|false|true
+constraint|session_obligations|session_obligations_pkey|p|PRIMARY KEY (obligation_id)|false|false|true
+constraint|session_obligations|session_obligations_profile_generation_check|c|CHECK (profile_generation >= 0)|false|false|true
+constraint|session_obligations|session_obligations_recovery_attempt_check|c|CHECK (recovery_attempt >= 0)|false|false|true
+constraint|session_obligations|session_obligations_recovery_backoff_exponent_check|c|CHECK (recovery_backoff_exponent >= 0)|false|false|true
+constraint|session_obligations|session_obligations_revision_check|c|CHECK (revision >= 0)|false|false|true
+constraint|session_obligations|session_obligations_session_id_key|u|UNIQUE (session_id)|false|false|true
+constraint|session_obligations|session_obligations_start_phase_check|c|CHECK (start_phase = ANY (ARRAY['planned'::text, 'allocating'::text, 'allocated'::text, 'launching'::text, 'live'::text]))|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_attempt_number_check|c|CHECK (attempt_number > 0)|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_effect_identity_version_check|c|CHECK (effect_identity_version > 0)|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_execution_epoch_check|c|CHECK (execution_epoch >= 0)|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_org_id_effect_idempotency_key_key|u|UNIQUE (org_id, effect_idempotency_key)|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_org_id_session_id_execution_epoch_key|u|UNIQUE (org_id, session_id, execution_epoch, attempt_number)|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_pkey|p|PRIMARY KEY (recovery_attempt_id)|false|false|true
+constraint|session_recovery_attempts|session_recovery_attempts_state_check|c|CHECK (state = ANY (ARRAY['planned'::text, 'requesting'::text, 'accepted'::text, 'acknowledged'::text, 'blocked'::text, 'cancelled'::text]))|false|false|true
+constraint|session_suggestions|session_suggestions_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|sessions|sessions_agent_id_fkey|f|FOREIGN KEY (agent_id) REFERENCES agents(id)|false|false|true
+constraint|sessions|sessions_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|sessions|sessions_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|sessions|sessions_repo_id_fkey|f|FOREIGN KEY (repo_id) REFERENCES repos(id)|false|false|true
+constraint|sessions|sessions_runtime_id_fkey|f|FOREIGN KEY (runtime_id) REFERENCES runtimes(id)|false|false|true
+constraint|sessions|sessions_task_id_fkey|f|FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL|false|false|true
+constraint|sessions|sessions_workspace_id_fkey|f|FOREIGN KEY (workspace_id) REFERENCES workspaces(id)|false|false|true
+constraint|shards|shards_owner_node_fkey|f|FOREIGN KEY (owner_node) REFERENCES server_nodes(node_id)|false|false|true
+constraint|shards|shards_pkey|p|PRIMARY KEY (shard_id)|false|false|true
+constraint|share_grants|share_grants_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|share_grants|share_grants_token_key|u|UNIQUE (token)|false|false|true
+constraint|start_token_uses|ah_hosted_parity_start_token_uses_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|start_token_uses|start_token_uses_pkey|p|PRIMARY KEY (jti)|false|false|true
+constraint|starting_points|starting_points_artifact_kind_check|c|CHECK (artifact_kind IS NULL OR (artifact_kind = ANY (ARRAY['filesystem-snapshot'::text, 'oci-image'::text, 'local-vm-image'::text, 'cloud-vm-image'::text])))|false|false|true
+constraint|starting_points|starting_points_kind_check|c|CHECK (kind = ANY (ARRAY['clean-clone'::text, 'clean-build'::text, 'dirty'::text]))|false|false|true
+constraint|starting_points|starting_points_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|starting_points|starting_points_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|starting_points|starting_points_retention_class_check|c|CHECK (retention_class IS NULL OR (retention_class = ANY (ARRAY['ephemeral'::text, 'cache'::text, 'protected'::text])))|false|false|true
+constraint|starting_points|starting_points_status_check|c|CHECK (status = ANY (ARRAY['active'::text, 'tombstone'::text]))|false|false|true
+constraint|support_tickets|support_tickets_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|support_tickets|support_tickets_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|support_tickets|support_tickets_ticket_number_key|u|UNIQUE (ticket_number)|false|false|true
+constraint|task_launch_params|task_launch_params_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|task_launch_params|task_launch_params_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|task_launch_params|task_launch_params_session_id_fkey|f|FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE|false|false|true
+constraint|tasks|tasks_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|tasks|tasks_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|team_members|team_members_invited_by_fkey|f|FOREIGN KEY (invited_by) REFERENCES users(id)|false|false|true
+constraint|team_members|team_members_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|team_members|team_members_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|team_members|team_members_status_check|c|CHECK (status = ANY (ARRAY['active'::text, 'removed'::text]))|false|false|true
+constraint|team_members|team_members_team_id_fkey|f|FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE|false|false|true
+constraint|team_members|team_members_user_id_fkey|f|FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE|false|false|true
+constraint|teams|teams_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE|false|false|true
+constraint|teams|teams_org_id_slug_key|u|UNIQUE (org_id, slug)|false|false|true
+constraint|teams|teams_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|tenant_data_keys|ah_hosted_parity_tenant_data_keys_keys_equal|c|CHECK (NOT tenant_id IS DISTINCT FROM org_id)|false|false|true
+constraint|tenant_data_keys|tenant_data_keys_org_id_key|u|UNIQUE (org_id)|false|false|true
+constraint|tenant_data_keys|tenant_data_keys_pkey|p|PRIMARY KEY (tenant_id)|false|false|true
+constraint|unknown_resource_quarantine|unknown_resource_quarantine_pkey|p|PRIMARY KEY (orchestrator, vm_id)|false|false|true
+constraint|users|users_email_key|u|UNIQUE (email)|false|false|true
+constraint|users|users_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|vault_devices|vault_devices_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|vault_objects|vault_objects_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|vault_team_members|vault_team_members_pkey|p|PRIMARY KEY (id)|false|false|true
+constraint|vault_team_members|vault_team_members_user_id_fkey|f|FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE|false|false|true
+constraint|vault_team_members|vault_team_members_user_id_team_id_member_id_key|u|UNIQUE (user_id, team_id, member_id)|false|false|true
+constraint|workspaces|workspaces_name_key|u|UNIQUE (name)|false|false|true
+constraint|workspaces|workspaces_org_id_fkey|f|FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE RESTRICT|false|false|true
+constraint|workspaces|workspaces_pkey|p|PRIMARY KEY (id)|false|false|true
+function|ah_hosted_parity_dual_key_fn||CREATE OR REPLACE FUNCTION ah_hosted_parity_dual_key_fn()\n RETURNS trigger\n LANGUAGE plpgsql\n SET search_path TO 'pg_catalog'\nAS $function$\nDECLARE tenant_changed boolean; org_changed boolean;\nBEGIN\n    IF TG_OP = 'INSERT' THEN\n        IF NEW.tenant_id IS NULL AND NEW.org_id IS NULL THEN\n            RAISE EXCEPTION USING ERRCODE = '23514',\n                MESSAGE = 'tenant_id or org_id is required';\n        ELSIF NEW.tenant_id IS NOT NULL AND NEW.org_id IS NOT NULL\n              AND NEW.tenant_id IS DISTINCT FROM NEW.org_id THEN\n            RAISE EXCEPTION USING ERRCODE = '23514',\n                MESSAGE = 'tenant_id and org_id must identify the same organization';\n        END IF;\n        NEW.tenant_id := COALESCE(NEW.tenant_id, NEW.org_id);\n        NEW.org_id := COALESCE(NEW.org_id, NEW.tenant_id);\n        RETURN NEW;\n    END IF;\n    tenant_changed := NEW.tenant_id IS DISTINCT FROM OLD.tenant_id;\n    org_changed := NEW.org_id IS DISTINCT FROM OLD.org_id;\n    IF tenant_changed AND org_changed THEN\n        IF NEW.tenant_id IS DISTINCT FROM NEW.org_id THEN\n            RAISE EXCEPTION USING ERRCODE = '23514',\n                MESSAGE = 'tenant_id and org_id updates diverged';\n        END IF;\n    ELSIF tenant_changed THEN\n        NEW.org_id := NEW.tenant_id;\n    ELSIF org_changed THEN\n        NEW.tenant_id := NEW.org_id;\n    ELSIF NEW.tenant_id IS DISTINCT FROM NEW.org_id THEN\n        RAISE EXCEPTION USING ERRCODE = '23514',\n            MESSAGE = 'tenant_id and org_id must identify the same organization';\n    END IF;\n    RETURN NEW;\nEND\n$function$\n|false|v|false|search_path=pg_catalog
+function|policy_decision_log_append_only||CREATE OR REPLACE FUNCTION policy_decision_log_append_only()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n    RAISE EXCEPTION 'policy_decision_log is append-only';\nEND;\n$function$\n|false|v|false|
+function|reject_session_effect_version_change||CREATE OR REPLACE FUNCTION reject_session_effect_version_change()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n    IF NEW.effect_identity_version <> OLD.effect_identity_version\n       OR (to_jsonb(NEW)->'provider_effect_id') IS DISTINCT FROM (to_jsonb(OLD)->'provider_effect_id')\n       OR (to_jsonb(NEW)->'effect_idempotency_key') IS DISTINCT FROM (to_jsonb(OLD)->'effect_idempotency_key')\n       OR (to_jsonb(NEW)->'root_idempotency_key') IS DISTINCT FROM (to_jsonb(OLD)->'root_idempotency_key') THEN\n        RAISE EXCEPTION 'session effect identity version is immutable';\n    END IF;\n    RETURN NEW;\nEND;\n$function$\n|false|v|false|
+function|reject_session_obligation_capsule_mutation||CREATE OR REPLACE FUNCTION reject_session_obligation_capsule_mutation()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n    IF OLD.launch_capsule_revision IS DISTINCT FROM NEW.launch_capsule_revision\n       OR OLD.launch_capsule_json IS DISTINCT FROM NEW.launch_capsule_json\n       OR OLD.activation_payload_identity IS DISTINCT FROM NEW.activation_payload_identity\n       OR OLD.payload_release_authority IS DISTINCT FROM NEW.payload_release_authority\n       OR OLD.start_effect_root_id IS DISTINCT FROM NEW.start_effect_root_id THEN\n        RAISE EXCEPTION 'session obligation launch capsule is immutable';\n    END IF;\n    RETURN NEW;\nEND\n$function$\n|false|v|false|
+index|agents|agents_name_version_key|CREATE UNIQUE INDEX agents_name_version_key ON public.agents USING btree (name, version)
+index|agents|agents_pkey|CREATE UNIQUE INDEX agents_pkey ON public.agents USING btree (id)
+index|agents|idx_agents_tenant_unique_name_version|CREATE UNIQUE INDEX idx_agents_tenant_unique_name_version ON public.agents USING btree (org_id, name, version)
+index|agents|idx_agents_tenant|CREATE INDEX idx_agents_tenant ON public.agents USING btree (org_id)
+index|analytics_counters|analytics_counters_session_id_metric_bucket_key|CREATE UNIQUE INDEX analytics_counters_session_id_metric_bucket_key ON public.analytics_counters USING btree (session_id, metric, bucket)
+index|analytics_counters|idx_analytics_counters_session|CREATE INDEX idx_analytics_counters_session ON public.analytics_counters USING btree (session_id, metric)
+index|analytics_samples|idx_analytics_samples_session|CREATE INDEX idx_analytics_samples_session ON public.analytics_samples USING btree (session_id, metric, ts)
+index|api_keys|api_keys_pkey|CREATE UNIQUE INDEX api_keys_pkey ON public.api_keys USING btree (id)
+index|api_keys|idx_api_keys_org_created|CREATE INDEX idx_api_keys_org_created ON public.api_keys USING btree (org_id, created_at DESC)
+index|api_keys|idx_api_keys_org_live|CREATE INDEX idx_api_keys_org_live ON public.api_keys USING btree (org_id) WHERE (revoked_at IS NULL)
+index|api_keys|idx_api_keys_prefix|CREATE INDEX idx_api_keys_prefix ON public.api_keys USING btree (key_prefix)
+index|audit_events|audit_events_pkey|CREATE UNIQUE INDEX audit_events_pkey ON public.audit_events USING btree (id)
+index|audit_events|idx_audit_events_denied|CREATE INDEX idx_audit_events_denied ON public.audit_events USING btree (allowed) WHERE (allowed = false)
+index|audit_events|idx_audit_events_path|CREATE INDEX idx_audit_events_path ON public.audit_events USING btree (path)
+index|audit_events|idx_audit_events_session_id|CREATE INDEX idx_audit_events_session_id ON public.audit_events USING btree (session_id)
+index|audit_events|idx_audit_events_tenant_timestamp|CREATE INDEX idx_audit_events_tenant_timestamp ON public.audit_events USING btree (org_id, "timestamp" DESC)
+index|audit_events|idx_audit_events_tenant|CREATE INDEX idx_audit_events_tenant ON public.audit_events USING btree (org_id)
+index|audit_events|idx_audit_events_timestamp|CREATE INDEX idx_audit_events_timestamp ON public.audit_events USING btree ("timestamp")
+index|bootstrap_pickups|bootstrap_pickups_exp|CREATE INDEX bootstrap_pickups_exp ON public.bootstrap_pickups USING btree (pickup_token_exp)
+index|bootstrap_pickups|bootstrap_pickups_pickup_token_jti_key|CREATE UNIQUE INDEX bootstrap_pickups_pickup_token_jti_key ON public.bootstrap_pickups USING btree (pickup_token_jti)
+index|bootstrap_pickups|bootstrap_pickups_pkey|CREATE UNIQUE INDEX bootstrap_pickups_pkey ON public.bootstrap_pickups USING btree (vm_id)
+index|channel_messages|channel_messages_pkey|CREATE UNIQUE INDEX channel_messages_pkey ON public.channel_messages USING btree (id)
+index|channel_messages|idx_channel_messages_conv|CREATE INDEX idx_channel_messages_conv ON public.channel_messages USING btree (channel_type, conversation_id, "timestamp")
+index|channel_messages|idx_channel_messages_org|CREATE INDEX idx_channel_messages_org ON public.channel_messages USING btree (org_id)
+index|channel_messages|idx_channel_messages_session|CREATE INDEX idx_channel_messages_session ON public.channel_messages USING btree (session_id)
+index|channel_messages|idx_channel_messages_tenant|CREATE INDEX idx_channel_messages_tenant ON public.channel_messages USING btree (tenant_id)
+index|channel_secrets|channel_secrets_pkey|CREATE UNIQUE INDEX channel_secrets_pkey ON public.channel_secrets USING btree (channel_id)
+index|channel_secrets|idx_channel_secrets_org|CREATE INDEX idx_channel_secrets_org ON public.channel_secrets USING btree (org_id)
+index|channel_secrets|idx_channel_secrets_tenant|CREATE INDEX idx_channel_secrets_tenant ON public.channel_secrets USING btree (tenant_id)
+index|channels|channels_pkey|CREATE UNIQUE INDEX channels_pkey ON public.channels USING btree (id)
+index|channels|idx_channels_org_type|CREATE INDEX idx_channels_org_type ON public.channels USING btree (org_id, channel_type)
+index|channels|idx_channels_org|CREATE INDEX idx_channels_org ON public.channels USING btree (org_id)
+index|channels|idx_channels_status|CREATE INDEX idx_channels_status ON public.channels USING btree (status)
+index|channels|idx_channels_tenant|CREATE INDEX idx_channels_tenant ON public.channels USING btree (tenant_id)
+index|channels|idx_channels_webhook_secret|CREATE INDEX idx_channels_webhook_secret ON public.channels USING btree (webhook_secret)
+index|chat_rbac_mappings|chat_rbac_mappings_pkey|CREATE UNIQUE INDEX chat_rbac_mappings_pkey ON public.chat_rbac_mappings USING btree (id)
+index|chat_rbac_mappings|idx_chat_rbac_mappings_org|CREATE INDEX idx_chat_rbac_mappings_org ON public.chat_rbac_mappings USING btree (org_id, workspace_id, channel_type)
+index|chat_rbac_mappings|idx_chat_rbac_mappings_workspace|CREATE INDEX idx_chat_rbac_mappings_workspace ON public.chat_rbac_mappings USING btree (tenant_id, workspace_id, channel_type)
+index|chat_room_bindings|chat_room_bindings_pkey|CREATE UNIQUE INDEX chat_room_bindings_pkey ON public.chat_room_bindings USING btree (id)
+index|chat_room_bindings|idx_chat_room_bindings_active_unique|CREATE UNIQUE INDEX idx_chat_room_bindings_active_unique ON public.chat_room_bindings USING btree (channel_type, platform_chat_id) WHERE (revoked_at IS NULL)
+index|chat_room_bindings|idx_chat_room_bindings_org|CREATE INDEX idx_chat_room_bindings_org ON public.chat_room_bindings USING btree (org_id)
+index|chat_room_bindings|idx_chat_room_bindings_tenant|CREATE INDEX idx_chat_room_bindings_tenant ON public.chat_room_bindings USING btree (tenant_id)
+index|chat_room_bindings|idx_chat_room_bindings_workspace|CREATE INDEX idx_chat_room_bindings_workspace ON public.chat_room_bindings USING btree (workspace_id)
+index|chat_user_bindings|chat_user_bindings_pkey|CREATE UNIQUE INDEX chat_user_bindings_pkey ON public.chat_user_bindings USING btree (id)
+index|chat_user_bindings|idx_chat_user_bindings_ah_user|CREATE INDEX idx_chat_user_bindings_ah_user ON public.chat_user_bindings USING btree (ah_user_id)
+index|chat_user_bindings|idx_chat_user_bindings_org|CREATE INDEX idx_chat_user_bindings_org ON public.chat_user_bindings USING btree (org_id)
+index|chat_user_bindings|idx_chat_user_bindings_platform_user|CREATE INDEX idx_chat_user_bindings_platform_user ON public.chat_user_bindings USING btree (channel_type, platform_user_id)
+index|chat_user_bindings|idx_chat_user_bindings_tenant|CREATE INDEX idx_chat_user_bindings_tenant ON public.chat_user_bindings USING btree (tenant_id)
+index|chat_user_bindings|idx_chat_user_bindings_unique_active|CREATE UNIQUE INDEX idx_chat_user_bindings_unique_active ON public.chat_user_bindings USING btree (channel_type, platform_user_id, tenant_id) WHERE (revoked_at IS NULL)
+index|cloud_image_intents|cloud_image_intents_pkey|CREATE UNIQUE INDEX cloud_image_intents_pkey ON public.cloud_image_intents USING btree (org_id, logical_artifact_id)
+index|cloud_image_intents|idx_cloud_image_intents_tenant_updated|CREATE INDEX idx_cloud_image_intents_tenant_updated ON public.cloud_image_intents USING btree (org_id, updated_at)
+index|commands|commands_pkey|CREATE UNIQUE INDEX commands_pkey ON public.commands USING btree (command_id)
+index|commands|idx_commands_executor_state|CREATE INDEX idx_commands_executor_state ON public.commands USING btree (executor_id, state)
+index|commands|idx_commands_shard|CREATE INDEX idx_commands_shard ON public.commands USING btree (cell_id, shard_id)
+index|config_files|config_files_pkey|CREATE UNIQUE INDEX config_files_pkey ON public.config_files USING btree (org_id, scope, scope_key, name)
+index|config_files|idx_config_files_scope|CREATE INDEX idx_config_files_scope ON public.config_files USING btree (org_id, scope, scope_key)
+index|config_fragments|config_fragments_pkey|CREATE UNIQUE INDEX config_fragments_pkey ON public.config_fragments USING btree (org_id, scope, scope_key, fragment_name)
+index|config_fragments|idx_config_fragments_layer|CREATE INDEX idx_config_fragments_layer ON public.config_fragments USING btree (org_id, scope, scope_key)
+index|device_authorizations|device_authorizations_device_code_hash_key|CREATE UNIQUE INDEX device_authorizations_device_code_hash_key ON public.device_authorizations USING btree (device_code_hash)
+index|device_authorizations|device_authorizations_pkey|CREATE UNIQUE INDEX device_authorizations_pkey ON public.device_authorizations USING btree (id)
+index|device_authorizations|device_authorizations_user_code_key|CREATE UNIQUE INDEX device_authorizations_user_code_key ON public.device_authorizations USING btree (user_code)
+index|device_authorizations|idx_device_authorizations_expires_at|CREATE INDEX idx_device_authorizations_expires_at ON public.device_authorizations USING btree (expires_at)
+index|device_authorizations|idx_device_authorizations_user_code|CREATE INDEX idx_device_authorizations_user_code ON public.device_authorizations USING btree (user_code)
+index|drafts|drafts_pkey|CREATE UNIQUE INDEX drafts_pkey ON public.drafts USING btree (id)
+index|drafts|idx_drafts_team|CREATE INDEX idx_drafts_team ON public.drafts USING btree (org_id, team_id)
+index|drafts|idx_drafts_tenant_created|CREATE INDEX idx_drafts_tenant_created ON public.drafts USING btree (org_id, created_at)
+index|drafts|idx_drafts_tenant|CREATE INDEX idx_drafts_tenant ON public.drafts USING btree (org_id)
+index|enrollment_jtis|enrollment_jtis_exp|CREATE INDEX enrollment_jtis_exp ON public.enrollment_jtis USING btree (exp)
+index|enrollment_jtis|enrollment_jtis_pkey|CREATE UNIQUE INDEX enrollment_jtis_pkey ON public.enrollment_jtis USING btree (jti)
+index|event_append_acks|event_append_acks_pkey|CREATE UNIQUE INDEX event_append_acks_pkey ON public.event_append_acks USING btree (session_id, stream_id, producer_epoch)
+index|event_append_log|event_append_log_pkey|CREATE UNIQUE INDEX event_append_log_pkey ON public.event_append_log USING btree (session_id, stream_id, producer_epoch, sequence_number)
+index|event_append_log|idx_event_append_log_session|CREATE INDEX idx_event_append_log_session ON public.event_append_log USING btree (session_id, stream_id)
+index|events|events_pkey|CREATE UNIQUE INDEX events_pkey ON public.events USING btree (id)
+index|events|idx_events_session_ts|CREATE INDEX idx_events_session_ts ON public.events USING btree (session_id, ts)
+index|events|idx_events_tenant_session_ts|CREATE INDEX idx_events_tenant_session_ts ON public.events USING btree (org_id, session_id, ts)
+index|events|idx_events_tenant|CREATE INDEX idx_events_tenant ON public.events USING btree (org_id)
+index|executor_accepted_epochs|executor_accepted_epochs_pkey|CREATE UNIQUE INDEX executor_accepted_epochs_pkey ON public.executor_accepted_epochs USING btree (cell_id, shard_id)
+index|executor_command_journal|executor_command_journal_pkey|CREATE UNIQUE INDEX executor_command_journal_pkey ON public.executor_command_journal USING btree (command_id)
+index|executor_gateways|executor_gateways_pkey|CREATE UNIQUE INDEX executor_gateways_pkey ON public.executor_gateways USING btree (executor_id)
+index|executor_gateways|idx_executor_gateways_owner|CREATE INDEX idx_executor_gateways_owner ON public.executor_gateways USING btree (owner_node)
+index|executor_gateways|idx_executor_gateways_tenant|CREATE INDEX idx_executor_gateways_tenant ON public.executor_gateways USING btree (org_id, executor_id)
+index|executor_session_assignments|executor_session_assignments_org_id_session_id_executor_id__key|CREATE UNIQUE INDEX executor_session_assignments_org_id_session_id_executor_id__key ON public.executor_session_assignments USING btree (org_id, session_id, executor_id, profile_generation, execution_epoch)
+index|executor_session_assignments|executor_session_assignments_pkey|CREATE UNIQUE INDEX executor_session_assignments_pkey ON public.executor_session_assignments USING btree (assignment_id)
+index|executor_session_assignments|idx_executor_session_assignments_operation|CREATE INDEX idx_executor_session_assignments_operation ON public.executor_session_assignments USING btree (operation_id)
+index|executor_session_assignments|idx_executor_session_assignments_session|CREATE INDEX idx_executor_session_assignments_session ON public.executor_session_assignments USING btree (org_id, session_id, assignment_state)
+index|executor_team_authorizations|executor_team_authorizations_executor_id_org_id_team_id_key|CREATE UNIQUE INDEX executor_team_authorizations_executor_id_org_id_team_id_key ON public.executor_team_authorizations USING btree (executor_id, org_id, team_id)
+index|executor_team_authorizations|executor_team_authorizations_pkey|CREATE UNIQUE INDEX executor_team_authorizations_pkey ON public.executor_team_authorizations USING btree (id)
+index|executor_team_authorizations|idx_executor_team_auth_executor|CREATE INDEX idx_executor_team_auth_executor ON public.executor_team_authorizations USING btree (executor_id)
+index|executor_team_authorizations|idx_executor_team_auth_org_team|CREATE INDEX idx_executor_team_auth_org_team ON public.executor_team_authorizations USING btree (org_id, team_id)
+index|feedback_requests|feedback_requests_pkey|CREATE UNIQUE INDEX feedback_requests_pkey ON public.feedback_requests USING btree (id)
+index|feedback_requests|idx_feedback_delivery_operation|CREATE UNIQUE INDEX idx_feedback_delivery_operation ON public.feedback_requests USING btree (delivery_operation_id) WHERE (delivery_operation_id IS NOT NULL)
+index|feedback_requests|idx_feedback_expires_at|CREATE INDEX idx_feedback_expires_at ON public.feedback_requests USING btree (expires_at) WHERE ((status = 'pending'::text) AND (expires_at IS NOT NULL))
+index|feedback_requests|idx_feedback_requests_responder_user_id|CREATE INDEX idx_feedback_requests_responder_user_id ON public.feedback_requests USING btree (responder_user_id)
+index|feedback_requests|idx_feedback_requests_tenant_created|CREATE INDEX idx_feedback_requests_tenant_created ON public.feedback_requests USING btree (org_id, created_at)
+index|feedback_requests|idx_feedback_requests_tenant_status|CREATE INDEX idx_feedback_requests_tenant_status ON public.feedback_requests USING btree (org_id, status)
+index|feedback_requests|idx_feedback_requests_tenant|CREATE INDEX idx_feedback_requests_tenant ON public.feedback_requests USING btree (org_id)
+index|feedback_requests|idx_feedback_status|CREATE INDEX idx_feedback_status ON public.feedback_requests USING btree (status)
+index|feedback_requests|idx_feedback_task_id|CREATE INDEX idx_feedback_task_id ON public.feedback_requests USING btree (task_id)
+index|fs_snapshots|fs_snapshots_pkey|CREATE UNIQUE INDEX fs_snapshots_pkey ON public.fs_snapshots USING btree (id)
+index|fs_snapshots|idx_fs_snapshots_session_ts|CREATE INDEX idx_fs_snapshots_session_ts ON public.fs_snapshots USING btree (session_id, ts)
+index|fs_snapshots|idx_fs_snapshots_tenant_session_ts|CREATE INDEX idx_fs_snapshots_tenant_session_ts ON public.fs_snapshots USING btree (org_id, session_id, ts)
+index|fs_snapshots|idx_fs_snapshots_tenant|CREATE INDEX idx_fs_snapshots_tenant ON public.fs_snapshots USING btree (org_id)
+index|hook_consents|hook_consents_hook_key_command_hash_introducing_scope_key|CREATE UNIQUE INDEX hook_consents_hook_key_command_hash_introducing_scope_key ON public.hook_consents USING btree (hook_key, command_hash, introducing_scope)
+index|hook_consents|hook_consents_pkey|CREATE UNIQUE INDEX hook_consents_pkey ON public.hook_consents USING btree (id)
+index|hook_consents|idx_hook_consents_lookup|CREATE INDEX idx_hook_consents_lookup ON public.hook_consents USING btree (hook_key, command_hash, introducing_scope)
+index|hosted_executor_assignments|hosted_executor_assignments_command_id_key|CREATE UNIQUE INDEX hosted_executor_assignments_command_id_key ON public.hosted_executor_assignments USING btree (command_id)
+index|hosted_executor_assignments|hosted_executor_assignments_pkey|CREATE UNIQUE INDEX hosted_executor_assignments_pkey ON public.hosted_executor_assignments USING btree (session_id)
+index|hosted_executor_assignments|idx_hosted_executor_assignments_tenant_executor|CREATE INDEX idx_hosted_executor_assignments_tenant_executor ON public.hosted_executor_assignments USING btree (org_id, executor_id)
+index|image_gc_reconciliation_runs|idx_image_gc_reconciliation_runs_tenant_finished|CREATE INDEX idx_image_gc_reconciliation_runs_tenant_finished ON public.image_gc_reconciliation_runs USING btree (org_id, finished_at DESC, run_id DESC)
+index|image_gc_reconciliation_runs|image_gc_reconciliation_runs_pkey|CREATE UNIQUE INDEX image_gc_reconciliation_runs_pkey ON public.image_gc_reconciliation_runs USING btree (org_id, run_id)
+index|instance_leases|idx_leases_desired_state|CREATE INDEX idx_leases_desired_state ON public.instance_leases USING btree (desired, state)
+index|instance_leases|idx_leases_session|CREATE INDEX idx_leases_session ON public.instance_leases USING btree (session_id)
+index|instance_leases|idx_leases_shard|CREATE INDEX idx_leases_shard ON public.instance_leases USING btree (shard_id)
+index|instance_leases|idx_leases_team|CREATE INDEX idx_leases_team ON public.instance_leases USING btree (team_id)
+index|instance_leases|instance_leases_pkey|CREATE UNIQUE INDEX instance_leases_pkey ON public.instance_leases USING btree (lease_id)
+index|issued_svids|idx_issued_svids_owner|CREATE INDEX idx_issued_svids_owner ON public.issued_svids USING btree (tenant, owner_user_id)
+index|issued_svids|idx_issued_svids_team|CREATE INDEX idx_issued_svids_team ON public.issued_svids USING btree (tenant, team_id)
+index|issued_svids|issued_svids_pkey|CREATE UNIQUE INDEX issued_svids_pkey ON public.issued_svids USING btree (serial_hex)
+index|issued_svids|issued_svids_revoked|CREATE INDEX issued_svids_revoked ON public.issued_svids USING btree (revoked_at)
+index|issued_svids|issued_svids_vm_id|CREATE INDEX issued_svids_vm_id ON public.issued_svids USING btree (vm_id)
+index|kv|kv_pkey|CREATE UNIQUE INDEX kv_pkey ON public.kv USING btree (scope, k)
+index|login_requests|idx_login_requests_expires_at|CREATE INDEX idx_login_requests_expires_at ON public.login_requests USING btree (expires_at) WHERE ((status = 'pending'::text) AND (expires_at IS NOT NULL))
+index|login_requests|idx_login_requests_session_id|CREATE INDEX idx_login_requests_session_id ON public.login_requests USING btree (org_id, session_id)
+index|login_requests|idx_login_requests_status|CREATE INDEX idx_login_requests_status ON public.login_requests USING btree (org_id, status)
+index|login_requests|idx_login_requests_task_id|CREATE INDEX idx_login_requests_task_id ON public.login_requests USING btree (org_id, task_id)
+index|login_requests|idx_login_requests_tenant|CREATE INDEX idx_login_requests_tenant ON public.login_requests USING btree (org_id)
+index|login_requests|login_requests_pkey|CREATE UNIQUE INDEX login_requests_pkey ON public.login_requests USING btree (id)
+index|operations|idx_operations_lease|CREATE INDEX idx_operations_lease ON public.operations USING btree (lease_id)
+index|operations|idx_operations_shard|CREATE INDEX idx_operations_shard ON public.operations USING btree (cell_id, shard_id)
+index|operations|idx_operations_state|CREATE INDEX idx_operations_state ON public.operations USING btree (state)
+index|operations|operations_pkey|CREATE UNIQUE INDEX operations_pkey ON public.operations USING btree (operation_id)
+index|org_cell_route_cache|org_cell_route_cache_pkey|CREATE UNIQUE INDEX org_cell_route_cache_pkey ON public.org_cell_route_cache USING btree (org_id)
+index|org_cell_route_history|idx_org_cell_route_history_move|CREATE INDEX idx_org_cell_route_history_move ON public.org_cell_route_history USING btree (move_id)
+index|org_cell_route_history|org_cell_route_history_pkey|CREATE UNIQUE INDEX org_cell_route_history_pkey ON public.org_cell_route_history USING btree (org_id, routing_epoch)
+index|org_cell_routes|idx_org_cell_routes_home|CREATE INDEX idx_org_cell_routes_home ON public.org_cell_routes USING btree (home_cell_id)
+index|org_cell_routes|org_cell_routes_pkey|CREATE UNIQUE INDEX org_cell_routes_pkey ON public.org_cell_routes USING btree (org_id)
+index|org_executor_policies|org_executor_policies_pkey|CREATE UNIQUE INDEX org_executor_policies_pkey ON public.org_executor_policies USING btree (org_id)
+index|orgs|idx_tenants_slug|CREATE INDEX idx_tenants_slug ON public.orgs USING btree (slug)
+index|orgs|idx_tenants_status|CREATE INDEX idx_tenants_status ON public.orgs USING btree (status)
+index|orgs|idx_tenants_stripe_customer_id|CREATE INDEX idx_tenants_stripe_customer_id ON public.orgs USING btree (stripe_customer_id)
+index|orgs|orgs_pkey|CREATE UNIQUE INDEX orgs_pkey ON public.orgs USING btree (id)
+index|orgs|orgs_slug_key|CREATE UNIQUE INDEX orgs_slug_key ON public.orgs USING btree (slug)
+index|pkce_authorizations|idx_pkce_authorizations_expires_at|CREATE INDEX idx_pkce_authorizations_expires_at ON public.pkce_authorizations USING btree (expires_at)
+index|pkce_authorizations|pkce_authorizations_code_hash_key|CREATE UNIQUE INDEX pkce_authorizations_code_hash_key ON public.pkce_authorizations USING btree (code_hash)
+index|pkce_authorizations|pkce_authorizations_pkey|CREATE UNIQUE INDEX pkce_authorizations_pkey ON public.pkce_authorizations USING btree (id)
+index|policy_decision_log|idx_policy_decision_log_actor_window|CREATE INDEX idx_policy_decision_log_actor_window ON public.policy_decision_log USING btree (org_id, actor_id_hash, verb, decided_at)
+index|policy_decision_log|policy_decision_log_decision_id_uq|CREATE UNIQUE INDEX policy_decision_log_decision_id_uq ON public.policy_decision_log USING btree (decision_id)
+index|policy_decision_log|policy_decision_log_pkey|CREATE UNIQUE INDEX policy_decision_log_pkey ON public.policy_decision_log USING btree (org_id, seq)
+index|recordings_index|recordings_index_pkey|CREATE UNIQUE INDEX recordings_index_pkey ON public.recordings_index USING btree (session_id)
+index|repos|idx_repos_team|CREATE INDEX idx_repos_team ON public.repos USING btree (org_id, team_id)
+index|repos|idx_repos_tenant_root_path|CREATE INDEX idx_repos_tenant_root_path ON public.repos USING btree (org_id, root_path)
+index|repos|idx_repos_tenant_unique_remote_url|CREATE UNIQUE INDEX idx_repos_tenant_unique_remote_url ON public.repos USING btree (org_id, remote_url) WHERE (remote_url IS NOT NULL)
+index|repos|idx_repos_tenant_unique_root_path|CREATE UNIQUE INDEX idx_repos_tenant_unique_root_path ON public.repos USING btree (org_id, root_path) WHERE (root_path IS NOT NULL)
+index|repos|idx_repos_tenant|CREATE INDEX idx_repos_tenant ON public.repos USING btree (org_id)
+index|repos|repos_pkey|CREATE UNIQUE INDEX repos_pkey ON public.repos USING btree (id)
+index|repos|repos_remote_url_key|CREATE UNIQUE INDEX repos_remote_url_key ON public.repos USING btree (remote_url)
+index|repos|repos_root_path_key|CREATE UNIQUE INDEX repos_root_path_key ON public.repos USING btree (root_path)
+index|resource_branches|resource_branches_pkey|CREATE UNIQUE INDEX resource_branches_pkey ON public.resource_branches USING btree (id)
+index|resource_intents|idx_resource_intents_branch|CREATE INDEX idx_resource_intents_branch ON public.resource_intents USING btree (branch_id)
+index|resource_intents|idx_resource_intents_owner_org|CREATE INDEX idx_resource_intents_owner_org ON public.resource_intents USING btree (owner_org_id)
+index|resource_intents|idx_resource_intents_provider|CREATE INDEX idx_resource_intents_provider ON public.resource_intents USING btree (provider)
+index|resource_intents|idx_resource_intents_state|CREATE INDEX idx_resource_intents_state ON public.resource_intents USING btree (state)
+index|resource_intents|resource_intents_idempotency_token_key|CREATE UNIQUE INDEX resource_intents_idempotency_token_key ON public.resource_intents USING btree (idempotency_token)
+index|resource_intents|resource_intents_pkey|CREATE UNIQUE INDEX resource_intents_pkey ON public.resource_intents USING btree (id)
+index|runtimes|idx_runtimes_tenant_type|CREATE INDEX idx_runtimes_tenant_type ON public.runtimes USING btree (org_id, type)
+index|runtimes|idx_runtimes_tenant|CREATE INDEX idx_runtimes_tenant ON public.runtimes USING btree (org_id)
+index|runtimes|runtimes_pkey|CREATE UNIQUE INDEX runtimes_pkey ON public.runtimes USING btree (id)
+index|salvage_window_extensions|salvage_window_extensions_pkey|CREATE UNIQUE INDEX salvage_window_extensions_pkey ON public.salvage_window_extensions USING btree (deployment_id)
+index|scheduled_task_run_extras|ix_run_extras_org|CREATE INDEX ix_run_extras_org ON public.scheduled_task_run_extras USING btree (org_id)
+index|scheduled_task_run_extras|ix_run_extras_tenant|CREATE INDEX ix_run_extras_tenant ON public.scheduled_task_run_extras USING btree (tenant_id)
+index|scheduled_task_run_extras|scheduled_task_run_extras_pkey|CREATE UNIQUE INDEX scheduled_task_run_extras_pkey ON public.scheduled_task_run_extras USING btree (id)
+index|scheduled_task_run_extras|scheduled_task_run_extras_run_id_key|CREATE UNIQUE INDEX scheduled_task_run_extras_run_id_key ON public.scheduled_task_run_extras USING btree (run_id)
+index|scheduled_task_runs|ix_scheduled_task_runs_state|CREATE INDEX ix_scheduled_task_runs_state ON public.scheduled_task_runs USING btree (state) WHERE (state = ANY (ARRAY['Pending'::text, 'Provisioning'::text, 'Running'::text]))
+index|scheduled_task_runs|ix_scheduled_task_runs_task|CREATE INDEX ix_scheduled_task_runs_task ON public.scheduled_task_runs USING btree (scheduled_task_id, fire_at DESC)
+index|scheduled_task_runs|scheduled_task_runs_pkey|CREATE UNIQUE INDEX scheduled_task_runs_pkey ON public.scheduled_task_runs USING btree (id)
+index|scheduled_task_runs|scheduled_task_runs_scheduled_task_id_fire_at_key|CREATE UNIQUE INDEX scheduled_task_runs_scheduled_task_id_fire_at_key ON public.scheduled_task_runs USING btree (scheduled_task_id, fire_at)
+index|scheduled_tasks_wakeup_signals|ix_st_wakeup_unconsumed_tenant|CREATE INDEX ix_st_wakeup_unconsumed_tenant ON public.scheduled_tasks_wakeup_signals USING btree (tenant_id, created_at) WHERE (consumed_at IS NULL)
+index|scheduled_tasks_wakeup_signals|ix_st_wakeup_unconsumed|CREATE INDEX ix_st_wakeup_unconsumed ON public.scheduled_tasks_wakeup_signals USING btree (org_id, created_at) WHERE (consumed_at IS NULL)
+index|scheduled_tasks_wakeup_signals|scheduled_tasks_wakeup_signals_pkey|CREATE UNIQUE INDEX scheduled_tasks_wakeup_signals_pkey ON public.scheduled_tasks_wakeup_signals USING btree (id)
+index|scheduled_tasks|idx_scheduled_tasks_team|CREATE INDEX idx_scheduled_tasks_team ON public.scheduled_tasks USING btree (org_id, team_id)
+index|scheduled_tasks|ix_scheduled_tasks_due|CREATE INDEX ix_scheduled_tasks_due ON public.scheduled_tasks USING btree (status, next_fire_at) WHERE (status = 'Enabled'::text)
+index|scheduled_tasks|ix_scheduled_tasks_org|CREATE INDEX ix_scheduled_tasks_org ON public.scheduled_tasks USING btree (org_id)
+index|scheduled_tasks|ix_scheduled_tasks_tenant|CREATE INDEX ix_scheduled_tasks_tenant ON public.scheduled_tasks USING btree (tenant_id)
+index|scheduled_tasks|scheduled_tasks_org_id_name_key|CREATE UNIQUE INDEX scheduled_tasks_org_id_name_key ON public.scheduled_tasks USING btree (org_id, name)
+index|scheduled_tasks|scheduled_tasks_pkey|CREATE UNIQUE INDEX scheduled_tasks_pkey ON public.scheduled_tasks USING btree (id)
+index|scheduled_tasks|scheduled_tasks_tenant_id_name_key|CREATE UNIQUE INDEX scheduled_tasks_tenant_id_name_key ON public.scheduled_tasks USING btree (tenant_id, name)
+index|server_nodes|server_nodes_pkey|CREATE UNIQUE INDEX server_nodes_pkey ON public.server_nodes USING btree (node_id)
+index|session_continuation_operations|idx_session_continuations_claim|CREATE INDEX idx_session_continuations_claim ON public.session_continuation_operations USING btree (claim_lease_deadline, claim_owner_id)
+index|session_continuation_operations|idx_session_continuations_source|CREATE INDEX idx_session_continuations_source ON public.session_continuation_operations USING btree (org_id, source_session_id, operation_state)
+index|session_continuation_operations|session_continuation_operations_org_id_root_idempotency_key_key|CREATE UNIQUE INDEX session_continuation_operations_org_id_root_idempotency_key_key ON public.session_continuation_operations USING btree (org_id, root_idempotency_key)
+index|session_continuation_operations|session_continuation_operations_pkey|CREATE UNIQUE INDEX session_continuation_operations_pkey ON public.session_continuation_operations USING btree (operation_id)
+index|session_delivery_operations|idx_session_delivery_claim_deadline|CREATE INDEX idx_session_delivery_claim_deadline ON public.session_delivery_operations USING btree (state, claim_deadline)
+index|session_delivery_operations|idx_session_delivery_queue|CREATE INDEX idx_session_delivery_queue ON public.session_delivery_operations USING btree (session_id, state, delivery_sequence)
+index|session_delivery_operations|idx_session_delivery_source|CREATE UNIQUE INDEX idx_session_delivery_source ON public.session_delivery_operations USING btree (org_id, source_kind, source_id) WHERE (source_id IS NOT NULL)
+index|session_delivery_operations|session_delivery_operations_pkey|CREATE UNIQUE INDEX session_delivery_operations_pkey ON public.session_delivery_operations USING btree (operation_id)
+index|session_delivery_operations|session_delivery_operations_session_id_delivery_sequence_key|CREATE UNIQUE INDEX session_delivery_operations_session_id_delivery_sequence_key ON public.session_delivery_operations USING btree (session_id, delivery_sequence)
+index|session_event_cursors|session_event_cursors_pkey|CREATE UNIQUE INDEX session_event_cursors_pkey ON public.session_event_cursors USING btree (session_id, consumer_id)
+index|session_events|idx_session_events_delivery_operation|CREATE UNIQUE INDEX idx_session_events_delivery_operation ON public.session_events USING btree (delivery_operation_id, delivery_event_index) WHERE (delivery_operation_id IS NOT NULL)
+index|session_events|idx_session_events_session|CREATE INDEX idx_session_events_session ON public.session_events USING btree (session_id)
+index|session_events|session_events_pkey|CREATE UNIQUE INDEX session_events_pkey ON public.session_events USING btree (session_id, seq)
+index|session_execution_epochs|session_execution_epochs_pkey|CREATE UNIQUE INDEX session_execution_epochs_pkey ON public.session_execution_epochs USING btree (session_id)
+index|session_obligations|idx_session_obligations_claim_lease|CREATE INDEX idx_session_obligations_claim_lease ON public.session_obligations USING btree (org_id, session_id, execution_epoch, claim_lease_deadline, claim_owner_id)
+index|session_obligations|idx_session_obligations_executor|CREATE INDEX idx_session_obligations_executor ON public.session_obligations USING btree (executor_id, desired_progress)
+index|session_obligations|idx_session_obligations_recovery_scan|CREATE INDEX idx_session_obligations_recovery_scan ON public.session_obligations USING btree (org_id, management_mode, desired_progress, observed_execution, blocked_attempts_exhausted, blocked_retryable, next_recovery_at, claim_lease_deadline, session_id)
+index|session_obligations|session_obligations_pkey|CREATE UNIQUE INDEX session_obligations_pkey ON public.session_obligations USING btree (obligation_id)
+index|session_obligations|session_obligations_session_id_key|CREATE UNIQUE INDEX session_obligations_session_id_key ON public.session_obligations USING btree (session_id)
+index|session_recovery_attempts|idx_session_recovery_attempts_session|CREATE INDEX idx_session_recovery_attempts_session ON public.session_recovery_attempts USING btree (org_id, session_id, execution_epoch, attempt_number)
+index|session_recovery_attempts|session_recovery_attempts_org_id_effect_idempotency_key_key|CREATE UNIQUE INDEX session_recovery_attempts_org_id_effect_idempotency_key_key ON public.session_recovery_attempts USING btree (org_id, effect_idempotency_key)
+index|session_recovery_attempts|session_recovery_attempts_org_id_session_id_execution_epoch_key|CREATE UNIQUE INDEX session_recovery_attempts_org_id_session_id_execution_epoch_key ON public.session_recovery_attempts USING btree (org_id, session_id, execution_epoch, attempt_number)
+index|session_recovery_attempts|session_recovery_attempts_pkey|CREATE UNIQUE INDEX session_recovery_attempts_pkey ON public.session_recovery_attempts USING btree (recovery_attempt_id)
+index|session_suggestions|idx_session_suggestions_delivery_operation|CREATE UNIQUE INDEX idx_session_suggestions_delivery_operation ON public.session_suggestions USING btree (delivery_operation_id) WHERE (delivery_operation_id IS NOT NULL)
+index|session_suggestions|idx_session_suggestions_session|CREATE INDEX idx_session_suggestions_session ON public.session_suggestions USING btree (session_id)
+index|session_suggestions|idx_session_suggestions_status|CREATE INDEX idx_session_suggestions_status ON public.session_suggestions USING btree (status)
+index|session_suggestions|idx_session_suggestions_tenant|CREATE INDEX idx_session_suggestions_tenant ON public.session_suggestions USING btree (org_id)
+index|session_suggestions|session_suggestions_pkey|CREATE UNIQUE INDEX session_suggestions_pkey ON public.session_suggestions USING btree (id)
+index|sessions|idx_sessions_agentharborfs_branch_id|CREATE INDEX idx_sessions_agentharborfs_branch_id ON public.sessions USING btree (agentharborfs_branch_id)
+index|sessions|idx_sessions_forked_from_session_id|CREATE INDEX idx_sessions_forked_from_session_id ON public.sessions USING btree (forked_from_session_id)
+index|sessions|idx_sessions_id_org_delivery|CREATE UNIQUE INDEX idx_sessions_id_org_delivery ON public.sessions USING btree (id, org_id)
+index|sessions|idx_sessions_project_id|CREATE INDEX idx_sessions_project_id ON public.sessions USING btree (project_id)
+index|sessions|idx_sessions_role|CREATE INDEX idx_sessions_role ON public.sessions USING btree (role)
+index|sessions|idx_sessions_starting_point_artifact_identity|CREATE INDEX idx_sessions_starting_point_artifact_identity ON public.sessions USING btree (org_id, starting_point_artifact_identity)
+index|sessions|idx_sessions_task|CREATE INDEX idx_sessions_task ON public.sessions USING btree (task_id)
+index|sessions|idx_sessions_team|CREATE INDEX idx_sessions_team ON public.sessions USING btree (org_id, team_id)
+index|sessions|idx_sessions_tenant_started|CREATE INDEX idx_sessions_tenant_started ON public.sessions USING btree (org_id, started_at DESC)
+index|sessions|idx_sessions_tenant_status|CREATE INDEX idx_sessions_tenant_status ON public.sessions USING btree (org_id, status)
+index|sessions|idx_sessions_tenant|CREATE INDEX idx_sessions_tenant ON public.sessions USING btree (org_id)
+index|sessions|sessions_pkey|CREATE UNIQUE INDEX sessions_pkey ON public.sessions USING btree (id)
+index|shards|idx_shards_org|CREATE INDEX idx_shards_org ON public.shards USING btree (org_id)
+index|shards|idx_shards_owner|CREATE INDEX idx_shards_owner ON public.shards USING btree (owner_node)
+index|shards|shards_pkey|CREATE UNIQUE INDEX shards_pkey ON public.shards USING btree (shard_id)
+index|share_grants|idx_share_grants_session|CREATE INDEX idx_share_grants_session ON public.share_grants USING btree (session_id)
+index|share_grants|idx_share_grants_tenant|CREATE INDEX idx_share_grants_tenant ON public.share_grants USING btree (org_id)
+index|share_grants|idx_share_grants_token|CREATE INDEX idx_share_grants_token ON public.share_grants USING btree (token)
+index|share_grants|share_grants_pkey|CREATE UNIQUE INDEX share_grants_pkey ON public.share_grants USING btree (id)
+index|share_grants|share_grants_token_key|CREATE UNIQUE INDEX share_grants_token_key ON public.share_grants USING btree (token)
+index|start_token_uses|start_token_uses_pkey|CREATE UNIQUE INDEX start_token_uses_pkey ON public.start_token_uses USING btree (jti)
+index|starting_points|idx_starting_points_artifact_identity|CREATE INDEX idx_starting_points_artifact_identity ON public.starting_points USING btree (org_id, artifact_identity)
+index|starting_points|idx_starting_points_artifact_kind|CREATE INDEX idx_starting_points_artifact_kind ON public.starting_points USING btree (org_id, artifact_kind)
+index|starting_points|idx_starting_points_artifact_parent|CREATE INDEX idx_starting_points_artifact_parent ON public.starting_points USING btree (org_id, parent_artifact_identity)
+index|starting_points|idx_starting_points_artifact_recipe|CREATE INDEX idx_starting_points_artifact_recipe ON public.starting_points USING btree (org_id, recipe_cache_key)
+index|starting_points|idx_starting_points_artifact_source|CREATE INDEX idx_starting_points_artifact_source ON public.starting_points USING btree (org_id, resolved_source_commit, source_ref)
+index|starting_points|idx_starting_points_commit|CREATE INDEX idx_starting_points_commit ON public.starting_points USING btree (org_id, repo_url, base_commit)
+index|starting_points|idx_starting_points_kind|CREATE INDEX idx_starting_points_kind ON public.starting_points USING btree (org_id, kind)
+index|starting_points|idx_starting_points_repo_url|CREATE INDEX idx_starting_points_repo_url ON public.starting_points USING btree (org_id, repo_url)
+index|starting_points|idx_starting_points_status|CREATE INDEX idx_starting_points_status ON public.starting_points USING btree (org_id, status)
+index|starting_points|idx_starting_points_team|CREATE INDEX idx_starting_points_team ON public.starting_points USING btree (org_id, team_id)
+index|starting_points|idx_starting_points_tenant|CREATE INDEX idx_starting_points_tenant ON public.starting_points USING btree (org_id)
+index|starting_points|idx_starting_points_tombstoned|CREATE INDEX idx_starting_points_tombstoned ON public.starting_points USING btree (status, tombstoned_at)
+index|starting_points|starting_points_pkey|CREATE UNIQUE INDEX starting_points_pkey ON public.starting_points USING btree (id)
+index|support_tickets|idx_support_tickets_org_created|CREATE INDEX idx_support_tickets_org_created ON public.support_tickets USING btree (org_id, created_at DESC)
+index|support_tickets|support_tickets_pkey|CREATE UNIQUE INDEX support_tickets_pkey ON public.support_tickets USING btree (id)
+index|support_tickets|support_tickets_ticket_number_key|CREATE UNIQUE INDEX support_tickets_ticket_number_key ON public.support_tickets USING btree (ticket_number)
+index|task_launch_params|idx_task_launch_params_tenant_session|CREATE INDEX idx_task_launch_params_tenant_session ON public.task_launch_params USING btree (org_id, session_id)
+index|task_launch_params|idx_task_launch_params_tenant|CREATE INDEX idx_task_launch_params_tenant ON public.task_launch_params USING btree (org_id)
+index|task_launch_params|task_launch_params_pkey|CREATE UNIQUE INDEX task_launch_params_pkey ON public.task_launch_params USING btree (id)
+index|tasks|idx_tasks_created_by_user_id|CREATE INDEX idx_tasks_created_by_user_id ON public.tasks USING btree (created_by_user_id)
+index|tasks|idx_tasks_team|CREATE INDEX idx_tasks_team ON public.tasks USING btree (org_id, team_id)
+index|tasks|idx_tasks_tenant_created|CREATE INDEX idx_tasks_tenant_created ON public.tasks USING btree (org_id, created_at DESC)
+index|tasks|idx_tasks_tenant_status|CREATE INDEX idx_tasks_tenant_status ON public.tasks USING btree (org_id, status)
+index|tasks|idx_tasks_tenant_workspace_path|CREATE INDEX idx_tasks_tenant_workspace_path ON public.tasks USING btree (org_id, workspace_path) WHERE (workspace_path IS NOT NULL)
+index|tasks|idx_tasks_tenant|CREATE INDEX idx_tasks_tenant ON public.tasks USING btree (org_id)
+index|tasks|tasks_pkey|CREATE UNIQUE INDEX tasks_pkey ON public.tasks USING btree (id)
+index|team_members|idx_team_members_org_id|CREATE INDEX idx_team_members_org_id ON public.team_members USING btree (org_id)
+index|team_members|idx_team_members_team_id|CREATE INDEX idx_team_members_team_id ON public.team_members USING btree (team_id)
+index|team_members|idx_team_members_user_id|CREATE INDEX idx_team_members_user_id ON public.team_members USING btree (user_id)
+index|team_members|one_live_membership_per_team_user|CREATE UNIQUE INDEX one_live_membership_per_team_user ON public.team_members USING btree (team_id, user_id) WHERE (status = 'active'::text)
+index|team_members|team_members_pkey|CREATE UNIQUE INDEX team_members_pkey ON public.team_members USING btree (id)
+index|teams|idx_teams_org|CREATE INDEX idx_teams_org ON public.teams USING btree (org_id)
+index|teams|idx_teams_status|CREATE INDEX idx_teams_status ON public.teams USING btree (org_id, status)
+index|teams|teams_org_id_slug_key|CREATE UNIQUE INDEX teams_org_id_slug_key ON public.teams USING btree (org_id, slug)
+index|teams|teams_pkey|CREATE UNIQUE INDEX teams_pkey ON public.teams USING btree (id)
+index|tenant_data_keys|tenant_data_keys_org_id_key|CREATE UNIQUE INDEX tenant_data_keys_org_id_key ON public.tenant_data_keys USING btree (org_id)
+index|tenant_data_keys|tenant_data_keys_pkey|CREATE UNIQUE INDEX tenant_data_keys_pkey ON public.tenant_data_keys USING btree (tenant_id)
+index|unknown_resource_quarantine|idx_quarantine_owner|CREATE INDEX idx_quarantine_owner ON public.unknown_resource_quarantine USING btree (owner)
+index|unknown_resource_quarantine|unknown_resource_quarantine_pkey|CREATE UNIQUE INDEX unknown_resource_quarantine_pkey ON public.unknown_resource_quarantine USING btree (orchestrator, vm_id)
+index|users|idx_users_email|CREATE INDEX idx_users_email ON public.users USING btree (email)
+index|users|users_email_key|CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)
+index|users|users_pkey|CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)
+index|vault_devices|idx_vault_devices_tenant_id|CREATE INDEX idx_vault_devices_tenant_id ON public.vault_devices USING btree (org_id)
+index|vault_devices|idx_vault_devices_user_id|CREATE INDEX idx_vault_devices_user_id ON public.vault_devices USING btree (user_id)
+index|vault_devices|idx_vault_devices_user_personal_device|CREATE UNIQUE INDEX idx_vault_devices_user_personal_device ON public.vault_devices USING btree (user_id, device_id) WHERE (org_id IS NULL)
+index|vault_devices|idx_vault_devices_user_tenant_device|CREATE UNIQUE INDEX idx_vault_devices_user_tenant_device ON public.vault_devices USING btree (user_id, org_id, device_id) WHERE (org_id IS NOT NULL)
+index|vault_devices|vault_devices_pkey|CREATE UNIQUE INDEX vault_devices_pkey ON public.vault_devices USING btree (id)
+index|vault_objects|idx_vault_objects_tenant_id|CREATE INDEX idx_vault_objects_tenant_id ON public.vault_objects USING btree (org_id)
+index|vault_objects|idx_vault_objects_user_id|CREATE INDEX idx_vault_objects_user_id ON public.vault_objects USING btree (user_id)
+index|vault_objects|idx_vault_objects_user_personal_object|CREATE UNIQUE INDEX idx_vault_objects_user_personal_object ON public.vault_objects USING btree (user_id, object_id) WHERE (org_id IS NULL)
+index|vault_objects|idx_vault_objects_user_tenant_object|CREATE UNIQUE INDEX idx_vault_objects_user_tenant_object ON public.vault_objects USING btree (user_id, org_id, object_id) WHERE (org_id IS NOT NULL)
+index|vault_objects|vault_objects_pkey|CREATE UNIQUE INDEX vault_objects_pkey ON public.vault_objects USING btree (id)
+index|vault_team_members|idx_vault_team_members_team|CREATE INDEX idx_vault_team_members_team ON public.vault_team_members USING btree (org_id, team_id)
+index|vault_team_members|idx_vault_team_members_user_id|CREATE INDEX idx_vault_team_members_user_id ON public.vault_team_members USING btree (user_id)
+index|vault_team_members|vault_team_members_pkey|CREATE UNIQUE INDEX vault_team_members_pkey ON public.vault_team_members USING btree (id)
+index|vault_team_members|vault_team_members_user_id_team_id_member_id_key|CREATE UNIQUE INDEX vault_team_members_user_id_team_id_member_id_key ON public.vault_team_members USING btree (user_id, team_id, member_id)
+index|workspaces|idx_workspaces_external_id|CREATE INDEX idx_workspaces_external_id ON public.workspaces USING btree (org_id, external_id) WHERE (external_id IS NOT NULL)
+index|workspaces|idx_workspaces_team|CREATE INDEX idx_workspaces_team ON public.workspaces USING btree (org_id, team_id)
+index|workspaces|idx_workspaces_tenant_name|CREATE INDEX idx_workspaces_tenant_name ON public.workspaces USING btree (org_id, name)
+index|workspaces|idx_workspaces_tenant_unique_name|CREATE UNIQUE INDEX idx_workspaces_tenant_unique_name ON public.workspaces USING btree (org_id, name)
+index|workspaces|idx_workspaces_tenant|CREATE INDEX idx_workspaces_tenant ON public.workspaces USING btree (org_id)
+index|workspaces|workspaces_name_key|CREATE UNIQUE INDEX workspaces_name_key ON public.workspaces USING btree (name)
+index|workspaces|workspaces_pkey|CREATE UNIQUE INDEX workspaces_pkey ON public.workspaces USING btree (id)
+seed|orgs|00000000-0000-0000-0000-000000000000|Default|default|active|||free|||
+sequence|agents_id_seq|integer|1|1|2147483647|1|NO|agents.id
+sequence|audit_events_id_seq|integer|1|1|2147483647|1|NO|audit_events.id
+sequence|channel_messages_id_seq|bigint|1|1|9223372036854775807|1|NO|channel_messages.id
+sequence|chat_rbac_mappings_id_seq|bigint|1|1|9223372036854775807|1|NO|chat_rbac_mappings.id
+sequence|chat_room_bindings_id_seq|bigint|1|1|9223372036854775807|1|NO|chat_room_bindings.id
+sequence|chat_user_bindings_id_seq|bigint|1|1|9223372036854775807|1|NO|chat_user_bindings.id
+sequence|events_id_seq|integer|1|1|2147483647|1|NO|events.id
+sequence|feedback_requests_id_seq|integer|1|1|2147483647|1|NO|feedback_requests.id
+sequence|fs_snapshots_id_seq|integer|1|1|2147483647|1|NO|fs_snapshots.id
+sequence|login_requests_id_seq|integer|1|1|2147483647|1|NO|login_requests.id
+sequence|repos_id_seq|integer|1|1|2147483647|1|NO|repos.id
+sequence|runtimes_id_seq|integer|1|1|2147483647|1|NO|runtimes.id
+sequence|scheduled_tasks_wakeup_signals_id_seq|bigint|1|1|9223372036854775807|1|NO|scheduled_tasks_wakeup_signals.id
+sequence|task_launch_params_id_seq|integer|1|1|2147483647|1|NO|task_launch_params.id
+sequence|workspaces_id_seq|integer|1|1|2147483647|1|NO|workspaces.id
+table|agents|r|false|false|p
+table|analytics_counters|r|false|false|p
+table|analytics_samples|r|false|false|p
+table|api_keys|r|false|false|p
+table|audit_events|r|false|false|p
+table|bootstrap_pickups|r|false|false|p
+table|channel_messages|r|false|false|p
+table|channel_secrets|r|false|false|p
+table|channels|r|false|false|p
+table|chat_rbac_mappings|r|false|false|p
+table|chat_room_bindings|r|false|false|p
+table|chat_user_bindings|r|false|false|p
+table|cloud_image_intents|r|false|false|p
+table|commands|r|false|false|p
+table|config_files|r|false|false|p
+table|config_fragments|r|false|false|p
+table|device_authorizations|r|false|false|p
+table|drafts|r|false|false|p
+table|enrollment_jtis|r|false|false|p
+table|event_append_acks|r|false|false|p
+table|event_append_log|r|false|false|p
+table|events|r|false|false|p
+table|executor_accepted_epochs|r|false|false|p
+table|executor_command_journal|r|false|false|p
+table|executor_gateways|r|false|false|p
+table|executor_session_assignments|r|false|false|p
+table|executor_team_authorizations|r|false|false|p
+table|feedback_requests|r|false|false|p
+table|fs_snapshots|r|false|false|p
+table|hook_consents|r|false|false|p
+table|hosted_executor_assignments|r|false|false|p
+table|image_gc_reconciliation_runs|r|false|false|p
+table|instance_leases|r|false|false|p
+table|issued_svids|r|false|false|p
+table|kv|r|false|false|p
+table|login_requests|r|false|false|p
+table|operations|r|false|false|p
+table|org_cell_route_cache|r|false|false|p
+table|org_cell_route_history|r|false|false|p
+table|org_cell_routes|r|false|false|p
+table|org_executor_policies|r|false|false|p
+table|orgs|r|false|false|p
+table|pkce_authorizations|r|false|false|p
+table|policy_decision_log|r|false|false|p
+table|recordings_index|r|false|false|p
+table|repos|r|false|false|p
+table|resource_branches|r|false|false|p
+table|resource_intents|r|false|false|p
+table|runtimes|r|false|false|p
+table|salvage_window_extensions|r|false|false|p
+table|scheduled_task_run_extras|r|false|false|p
+table|scheduled_task_runs|r|false|false|p
+table|scheduled_tasks_wakeup_signals|r|false|false|p
+table|scheduled_tasks|r|false|false|p
+table|server_nodes|r|false|false|p
+table|session_continuation_operations|r|false|false|p
+table|session_delivery_operations|r|false|false|p
+table|session_event_cursors|r|false|false|p
+table|session_events|r|false|false|p
+table|session_execution_epochs|r|false|false|p
+table|session_obligations|r|false|false|p
+table|session_recovery_attempts|r|false|false|p
+table|session_suggestions|r|false|false|p
+table|sessions|r|false|false|p
+table|shards|r|false|false|p
+table|share_grants|r|false|false|p
+table|start_token_uses|r|false|false|p
+table|starting_points|r|false|false|p
+table|support_tickets|r|false|false|p
+table|task_launch_params|r|false|false|p
+table|tasks|r|false|false|p
+table|team_members|r|false|false|p
+table|teams|r|false|false|p
+table|tenant_data_keys|r|false|false|p
+table|unknown_resource_quarantine|r|false|false|p
+table|users|r|false|false|p
+table|vault_devices|r|false|false|p
+table|vault_objects|r|false|false|p
+table|vault_team_members|r|false|false|p
+table|workspaces|r|false|false|p
+trigger|channel_messages|ah_hosted_parity_dual_channel_messages|CREATE TRIGGER ah_hosted_parity_dual_channel_messages BEFORE INSERT OR UPDATE OF tenant_id, org_id ON channel_messages FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|channel_secrets|ah_hosted_parity_dual_channel_secrets|CREATE TRIGGER ah_hosted_parity_dual_channel_secrets BEFORE INSERT OR UPDATE OF tenant_id, org_id ON channel_secrets FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|channels|ah_hosted_parity_dual_channels|CREATE TRIGGER ah_hosted_parity_dual_channels BEFORE INSERT OR UPDATE OF tenant_id, org_id ON channels FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|chat_rbac_mappings|ah_hosted_parity_dual_chat_rbac_mappings|CREATE TRIGGER ah_hosted_parity_dual_chat_rbac_mappings BEFORE INSERT OR UPDATE OF tenant_id, org_id ON chat_rbac_mappings FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|chat_room_bindings|ah_hosted_parity_dual_chat_room_bindings|CREATE TRIGGER ah_hosted_parity_dual_chat_room_bindings BEFORE INSERT OR UPDATE OF tenant_id, org_id ON chat_room_bindings FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|chat_user_bindings|ah_hosted_parity_dual_chat_user_bindings|CREATE TRIGGER ah_hosted_parity_dual_chat_user_bindings BEFORE INSERT OR UPDATE OF tenant_id, org_id ON chat_user_bindings FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|policy_decision_log|policy_decision_log_no_mutation|CREATE TRIGGER policy_decision_log_no_mutation BEFORE DELETE OR UPDATE ON policy_decision_log FOR EACH ROW EXECUTE FUNCTION policy_decision_log_append_only()|O
+trigger|scheduled_task_run_extras|ah_hosted_parity_dual_scheduled_task_run_extras|CREATE TRIGGER ah_hosted_parity_dual_scheduled_task_run_extras BEFORE INSERT OR UPDATE OF tenant_id, org_id ON scheduled_task_run_extras FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|scheduled_task_runs|ah_hosted_parity_dual_scheduled_task_runs|CREATE TRIGGER ah_hosted_parity_dual_scheduled_task_runs BEFORE INSERT OR UPDATE OF tenant_id, org_id ON scheduled_task_runs FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|scheduled_tasks_wakeup_signals|ah_hosted_parity_dual_scheduled_tasks_wakeup_signals|CREATE TRIGGER ah_hosted_parity_dual_scheduled_tasks_wakeup_signals BEFORE INSERT OR UPDATE OF tenant_id, org_id ON scheduled_tasks_wakeup_signals FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|scheduled_tasks|ah_hosted_parity_dual_scheduled_tasks|CREATE TRIGGER ah_hosted_parity_dual_scheduled_tasks BEFORE INSERT OR UPDATE OF tenant_id, org_id ON scheduled_tasks FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O
+trigger|session_continuation_operations|trg_session_continuation_operations_effect_version_immutable|CREATE TRIGGER trg_session_continuation_operations_effect_version_immutable BEFORE UPDATE OF effect_identity_version, root_idempotency_key ON session_continuation_operations FOR EACH ROW EXECUTE FUNCTION reject_session_effect_version_change()|O
+trigger|session_obligations|trg_session_obligation_capsule_immutable|CREATE TRIGGER trg_session_obligation_capsule_immutable BEFORE UPDATE OF launch_capsule_revision, launch_capsule_json, activation_payload_identity, payload_release_authority, start_effect_root_id ON session_obligations FOR EACH ROW EXECUTE FUNCTION reject_session_obligation_capsule_mutation()|O
+trigger|session_obligations|trg_session_obligations_effect_version_immutable|CREATE TRIGGER trg_session_obligations_effect_version_immutable BEFORE UPDATE OF effect_identity_version ON session_obligations FOR EACH ROW EXECUTE FUNCTION reject_session_effect_version_change()|O
+trigger|session_recovery_attempts|trg_session_recovery_attempts_effect_version_immutable|CREATE TRIGGER trg_session_recovery_attempts_effect_version_immutable BEFORE UPDATE OF effect_identity_version, provider_effect_id, effect_idempotency_key ON session_recovery_attempts FOR EACH ROW EXECUTE FUNCTION reject_session_effect_version_change()|O
+trigger|tenant_data_keys|ah_hosted_parity_dual_tenant_data_keys|CREATE TRIGGER ah_hosted_parity_dual_tenant_data_keys BEFORE INSERT OR UPDATE OF tenant_id, org_id ON tenant_data_keys FOR EACH ROW EXECUTE FUNCTION ah_hosted_parity_dual_key_fn()|O

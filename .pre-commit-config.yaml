@@ -115,6 +115,32 @@ repos:
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$
         pass_filenames: false
 
+      - id: migrations-append-only
+        name: database migrations are append-only
+        # Refuses a commit that modifies, deletes or renames an existing file
+        # under a database migration root (crates/ah-local-db/migrations,
+        # crates/ah-notification-routing/migrations). The migration runner
+        # validates the recorded SHA-384 of every applied migration on each
+        # open, so an edited file makes every already-migrated database
+        # unopenable; schema changes are shipped as a NEW, higher-numbered
+        # migration instead. See docs/Database-Migrations.md and the pin test
+        # in crates/ah-local-db/tests/migration_policy.rs.
+        entry: python3 scripts/hooks/check-migrations-append-only.py
+        language: system
+        # `always_run`: pre-commit's changed-file list excludes deletions, and
+        # deleting a migration is exactly what must be caught. The hook is one
+        # `git diff --cached` call, so running it on every commit is cheap.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-migrations-append-only-guard
+        name: verify the append-only migrations guard
+        entry: python3 -m unittest scripts.test_check_migrations_append_only
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py)$
+        pass_filenames: false
+
       - id: verify-cargo-lock-guard
         name: verify the cross-platform Cargo.lock guard
         entry: python3 -m unittest scripts.test_check_cargo_lock
