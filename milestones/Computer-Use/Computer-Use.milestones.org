@@ -2689,14 +2689,14 @@
 
 ** M3.c: macOS isolated-session routing
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M3.a M0.d M1.d
    :END:
 
 *** Deliverables
     - [X] Prove macOS isolated execution using the long-lived `agent-harbor` Aqua session on the managed executor image with `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>`. *Proven, and the session is now a property of the image rather than of a test.* M0.d staged the session-creation method but deliberately created no session, and M0.c Stage B configured console auto-login itself; the provisioner now does it (=isolatedSession= in =image.json=, step 9 of =provision-macos-executor-image.sh=), so a freshly built guest boots with =kCGSSessionUserNameKey = agent-harbor=, =kCGSessionLoginDoneKey = TRUE= and =gui/502= up before anything connects. Work is dispatched into it with =launchctl bootstrap gui/<uid>= and observed with =launchctl asuser <uid>=; both entry points are exercised end to end by the M3.c suite.
     - [X] Route the macOS feature set through the proven isolated session. *Routed for every macOS verb that has an isolated meaning, and measured end to end on both legs.* =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs= owns the route; ten verbs are on it, in three batches. M3.c put =tree=, =action=, =focus=, =type=, =key= and =click= there, dispatched from =provider.rs= whenever the backend is selected. M3.d added =screenshot= and =record=, dispatched from =capture.rs=. The last two, =windows= and =list-apps=, are dispatched from =windows.rs= and =convenience.rs= (see Outstanding Tasks and Implementation Details for what was measured). The read path is measured: =ah desktop tree --app Fixture --json= returns a real 52-node tree of the fixture from inside the session, down to the golden contract's controls. The write path is measured too, through the same route: =ah desktop action /Fixture/frame[0]/push_button[4] click= drives the fixture's Login button and a follow-up read observes its label change from =Status: Ready= to =Status: Logged in=.
-    - [X] Expose macOS isolated-session automation through the CLI and MCP server. *Both, and they agree byte for byte.* The MCP server previously answered every =tools/call= by echoing the parsed =DesktopRequest=; =mcp_exec.rs= now *executes* it through the same =provider= functions the CLI verbs call whenever an isolated route is selected. Measured: =ah desktop tree --json= and =desktop_get_tree= produce 24 440 bytes of identical normalized JSON over a 52-node tree, with a one-node perturbation control proving the comparison can fail. The deliverable was scoped to the tree read; =list-apps= and =windows= have since been wired through the MCP server on the same invariant -- see the last Outstanding Task for what that closed, what it deliberately did not promote into =ah-domain-types=, and which half of it is still unmeasured on a guest.
+    - [X] Expose macOS isolated-session automation through the CLI and MCP server. *Both, and they agree byte for byte.* The MCP server previously answered every =tools/call= by echoing the parsed =DesktopRequest=; =mcp_exec.rs= now *executes* it through the same =provider= functions the CLI verbs call whenever an isolated route is selected. Measured: =ah desktop tree --json= and =desktop_get_tree= produce 24 440 bytes of identical normalized JSON over a 52-node tree, with a one-node perturbation control proving the comparison can fail. The deliverable was scoped to the tree read; =list-apps= and =windows= have since been wired through the MCP server on the same invariant -- see the last Outstanding Task for what that closed, what it deliberately did not promote into =ah-domain-types=, and the guest its live half was finally measured on.
 
 *** Verification
     - test_name: just computer-use-macos-isolated-session-contract
@@ -2918,14 +2918,56 @@
     contract suite's diagnostic used to attribute this failure shape to Setup
     Assistant and now does not: it says "this is not the executor account's
     first post-provisioning console login", which both causes share, and names
-    the same remedy for both. *And the second boot is not always one somebody
-    performed.* A guest built to verify the image-family gate auto-rebooted
-    roughly six minutes into first boot with nothing having asked it to, which
-    put the same =-25205= shape under a suite mid-run (see M3.d's screenshot
-    verification entry for that measurement). So "exactly one reboot" is a
-    property to *check* before trusting a measurement — the run has to complete
-    inside the first login window — and not merely a rule for the operator to
-    follow.
+    the same remedy for both. *And the second boot may not be one somebody
+    performed.* A guest built to verify the image-family gate was reported to
+    have auto-rebooted roughly six minutes into first boot with nothing having
+    asked it to, which would have put the same =-25205= shape under a suite
+    mid-run (see M3.d's screenshot verification entry for that measurement). So
+    "exactly one reboot" is a property to *check* before trusting a measurement
+    — the run has to complete inside the first login window — and not merely a
+    rule for the operator to follow.
+
+    *How to check it, though, is the part that was wrong.* A guest was built
+    afterwards to reproduce that auto-reboot and suppress it. It did not
+    reproduce: cloned from the pinned base, provisioned, rebooted once and then
+    polled every 30 s on =kern.bootsessionuuid=, the guest held a *single* boot
+    session for 45 minutes — seven times the six at which the fault was said to
+    arrive — with =last agent-harbor= reading one still-logged-in line
+    throughout and no panic or watchdog report anywhere in
+    =/Library/Logs/DiagnosticReports/=. What *is* true of that guest, and of
+    every correctly built one, is that =last reboot= shows *two* =reboot time=
+    entries a few minutes apart: the clone's own first boot, whose console user
+    is =admin=, and the single documented reboot that arms console auto-login.
+    Two entries a few minutes apart is the *normal* signature of a healthy
+    guest and is evidence of nothing; the gap is only however long provisioning
+    took, and an independently built guest measured it at three minutes. The
+    discriminator is the console login count — =last <account>=, which reads
+    exactly one still-logged-in line while the guest is inside the first login
+    window — together with =kern.bootsessionuuid=, which names the boot itself.
+    Prefer it to =kern.boottime=: =boottime= is a wall-clock instant, so a clock
+    step rewrites it with no reboot behind it and a =boottime=-keyed detector
+    reports that step as one. Such a step, of about two seconds, was hit while
+    chasing this — but it is not dependable in either direction: a later guest
+    polled at 1 Hz from seven seconds into boot held =boottime= constant to the
+    microsecond across two separate boots. =bootsessionuuid= needs no such
+    caveat, which is the reason to key on it.
+
+    *What could restart such a guest unattended was enumerated on it, and all
+    but one ruled out:* no scheduled power events (=pmset -g sched= is empty),
+    no configuration profiles, no panic or watchdog reports, and no reboot path
+    in the base image's =tart-guest-agent=. The one that remains is *automatic
+    software update*, which the base image leaves on — =AutomaticDownload = 1=,
+    =com.apple.commerce AutoUpdate = 1=, =softwareupdate --schedule= on — and
+    which within a minute of every boot scans, offers macOS 26.7, macOS 27.0 and
+    Safari 27.0, and runs =SoftwareUpdateNotificationManager= *inside the
+    executor account's Aqua session*. It did not restart the guest here, and it
+    is not expected to unattended: =AutomaticallyInstallMacOSUpdates= is unset,
+    so macOS downloads but asks before installing. So it is named as the one
+    mechanism *capable* of the symptom rather than as its cause, and the
+    provisioner is deliberately left alone on the strength of that — the counts
+    in the Outstanding Task above were taken on a guest built by the recipe
+    exactly as it stands, and quiescing software update is the first hardening
+    to reach for only if the symptom recurs.
 
     That symptom reads exactly like a broken accessibility reader or a
     macOS-version regression, and it is neither. An intermediate M3.c note
@@ -3199,11 +3241,11 @@
       run-time dependency is =/usr/bin/codesign=, which the provisioner itself
       already uses in steps 2–4 and 10; a host where it cannot run is refused
       with a message saying so rather than being reported as a failed signature.
-      *The live legs have since been exercised on a guest, but not cleanly
-      enough to close the task* — see the outstanding task below and M3.c's
-      status.
-    - [ ] Re-measure the three M3.c suites on a *freshly built* guest now that
-      the image-family gate exists. What is unmeasured is narrow and specific:
+      *The live legs have since been exercised on a guest, first inconclusively
+      and then cleanly* — see the outstanding task below for both legs of the
+      gate measured on one freshly built image.
+    - [X] Re-measure the three M3.c suites on a *freshly built* guest now that
+      the image-family gate exists. What was unmeasured was narrow and specific:
       the gate's *positive* leg on a real image — that the manifest
       =provision-macos-executor-image.sh= actually writes carries the =image=
       block, and that isolated mode therefore still engages on a guest built by
@@ -3211,26 +3253,49 @@
       provisioner's own argv and produces exactly the document the gate's unit
       test accepts, and the source checks hold the three files together, but
       neither of those is a guest. Nothing else about this milestone changed, so
-      the expectation is that the live halves reproduce unchanged (15/0 for the
-      contract suite, 26/0/0 for the listings suite); this milestone's own
-      history — a single-sourced live 26/0/0 that later reproduced as 11/1/14 —
-      is why that expectation is written down as a task rather than assumed.
-      *A guest was built for exactly this and the positive leg did engage on
-      it*, with the live halves reported at =17/0/0= for the contract suite (the
-      expected 15 plus the two source checks this change adds), =26/0/0= for the
-      listings suite, =21/0/0= for image verification and =10/0/0= for session
-      control. That is the result the task asked for, and it is deliberately
-      *not* being taken as closing it: the same guest is now known to have
-      auto-rebooted about six minutes into first boot, which put the M3.d
-      screenshot suite into the executor account's second console login mid-run
-      (=23/0/1= plus a failure — see M3.d's verification entry). The counts
-      above are internally consistent with having been taken before that reboot,
-      since the second-login pathology produces failures rather than clean
-      sweeps, but "consistent with" is inference and the milestone's own history
-      above is what that inference costs when it is wrong. What remains is one
-      clean guest — one whose run demonstrably completes inside the first login
-      window — reproducing those four counts. This is what holds =:status:= at
-      =partially_completed=.
+      the expectation was that the live halves reproduce unchanged; this
+      milestone's own history — a single-sourced live 26/0/0 that later
+      reproduced as 11/1/14 — is why that expectation was written down as a task
+      rather than assumed.
+      *Measured, on a guest whose single console login is evidence rather than
+      inference.* An earlier guest produced four of these counts but was
+      believed to have auto-rebooted mid-run, so they were recorded and
+      deliberately not taken as closing this. They have now been reproduced,
+      together with the fifth, on a guest cloned fresh from the pinned base
+      (=ghcr.io/metacraft-labs/macos-tart-runner:tahoe-nix-v1=, macOS 26.5 /
+      25F71, arm64, =--no-graphics=), provisioned once, rebooted exactly once,
+      and measured end to end inside one console login: *21 passed / 0 failed /
+      0 skipped* for =just computer-use-macos-managed-executor-image=, *17/0/0*
+      for =computer-use-macos-isolated-session-contract=, *26/0/0* for
+      =computer-use-macos-isolated-listings=, *10/0/0* for
+      =computer-use-macos-isolated-session-control=, and — the count never
+      before obtained clean alongside the others — *24/0/1* for M3.d's
+      =computer-use-macos-isolated-screenshot-recording=, the one skip being the
+      blocked RustDesk roundtrip.
+      *The gate's positive leg, taken directly rather than inferred from the
+      suites passing.* The manifest the provisioner wrote on that guest carries
+      ={"id": "macos-executor", "schemaVersion": 1}= and
+      =isolatedSession.mechanism = console-auto-login=, and the bundle it names
+      is signed with the designated requirement =identifier
+      "dev.agentharbor.ah" and certificate leaf = H"4c4374ae…"=. Run against it,
+      =AH_DESKTOP_SESSION_BACKEND=macos-isolated= *engages*: =ah desktop
+      list-apps --json= returns the session's real application list. Run on the
+      same host, by the same binary, minutes apart, with
+      =AH_MACOS_ISOLATED_MANIFEST= pointed at a path that does not exist, it
+      *refuses* by name — "no managed executor image manifest could be read".
+      Both legs, one guest.
+      *The single-login evidence, because that is the point of the exercise.*
+      =sysctl -n kern.bootsessionuuid= read
+      =00CC14CD-D389-4990-8B64-F416EDF77F3F= before the first suite and was
+      unchanged after the last; =ps -o etime= -p 1= advanced monotonically from
+      =15:17= to =18:31= across the run, so launchd never restarted; =last
+      agent-harbor= reported exactly one line — =agent-harbor console … still
+      logged in= — both before and after; and =last reboot= listed two boots for
+      the guest's entire life, the clone's own first boot (console user =admin=)
+      and the one documented reboot that arms console auto-login, with none
+      during the run. See the Implementation Details for why two =reboot time=
+      entries is the *normal* signature rather than a symptom, and for what the
+      attempt to reproduce the auto-reboot did and did not establish.
 
 ** M3.d: macOS isolated screenshot/recording and RustDesk
    :PROPERTIES:
@@ -3244,7 +3309,7 @@
 
 *** Verification
     - test_name: just computer-use-macos-isolated-screenshot-recording
-      description: Integration test (=tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh=; shares =tests/computer-use/support/macos_executor_lib.sh= with the three M3.c suites). Capture a screenshot and a three-second recording of an animating AppKit fixture inside the managed image's isolated Aqua session, pull both artifacts back to the host, and require the bytes to agree with the manifest that described them. The *source* half runs everywhere, including Linux CI, and pins eight things a future edit could silently undo: that both verbs still have a macOS arm rather than a =bail!=; that the capture re-reads and decodes the file it wrote instead of trusting =screencapture='s exit status; that a dispatched capture still refuses a relative =--output= (the inner leg is a LaunchAgent whose working directory is =/=); that the dispatched argv still spells out =--json=, because the dispatch boundary carries an =ArtifactManifest= and not prose; that the M1.c manifest is still the only artifact schema in =crates/=; that macOS still leaves =frameCount= *absent* rather than copying Linux's assumed 30 fps; that the fixture's animation is still opt-in and still outside the accessibility tree; and the four RustDesk clauses. The *live* half measures the chain on a provisioned guest and carries four controls, because "a file exists" is trivially true of a capture that measured nothing: the same capture with the isolated backend *not* selected must fail (it is attributed to =sshd=, whose blanket grants this image revokes, so it is the isolated route that is the discriminator); a click driven through the automation path must change *both* the tree and the screenshot bytes, so the capture is provably of the live session rather than a cached or synthetic frame; two frames extracted 0.5 s and 2.5 s into the recording must *differ*, because a three-second video of a frozen screen is a perfectly valid movie and a worthless recording; and a zero-byte file plus a real pre-=moov= prefix of the very recording that passed must both be *rejected* by the same probe. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Measured on a freshly built image (macOS 26.5 / 25F71, arm64, =--no-graphics=): *24 passed, 0 failed, 1 skipped* — the one skip being the blocked roundtrip itself, whose stated reason is each of the four clauses measured above it. The screenshot was *2048x1536, 3 531 377 bytes*; the recording was *H.264 Main, 2048x1536, 2.986667 s, 75 frames at 25 fps, 2 500 455 bytes* in a QuickTime container, and =ffprobe='s duration and dimensions matched the manifest's to six decimal places because both are the same =mvhd= and =tkhd=. *That count was single-sourced; it has since been re-measured on a second, independently built guest, and it reproduced.* Same suite, same image recipe, a guest cloned fresh from the pinned base rather than redeployed: *24 passed, 0 failed, 1 skipped* again, with the same skip and the same stated reason. The screenshot was *2048x1536, 3 531 124 bytes*; the recording was *2048x1536, 2.986667 s, 2 514 060 bytes*. Dimensions reproduce exactly; nothing else about the bytes does, and the milestone deliberately does not claim it should. A *third* independently built guest measured the same suite at =24 passed, 0 failed, 1 skipped= with a *3.003333 s* recording of *91 frames at ~29.84 fps* — so duration (which quantizes at 1/600 s), frame count and frame rate all vary run to run. That third guest was measured twice, and the variation is not even between guests: its own two runs differed by ~5.7% in screenshot bytes and ~57% in recording bytes. Treating the first pair's identical duration and its 0.01%/0.5% byte agreement as corroboration would have been reading coincidence as evidence. What is load-bearing is only this: no two captures are byte-identical, because a byte-identical repeat is what a cached or synthetic frame would produce. Motion itself is asserted directly rather than inferred from size — the suite requires two frames 0.5 s and 2.5 s apart to differ, and the third guest tracked the fixture's animated block by green-channel centroid across the clip (*305 -> 426 -> 543 -> 672 -> 770 px*, then wrapping to *123 -> 230 -> 350 -> 465 -> 582*), which is the =--animate= sweep and not a still frame. *A fourth guest — the one built to verify M3.c's image-family gate — did not measure this suite clean, and that is recorded here rather than rounded away:* it came back *23 passed, 0 failed, 1 skipped plus 1 failure*, not the 24/0/1 above. The cause was found and it is not the capture path: the base image *auto-rebooted roughly six minutes into first boot*, so the suite's later checks ran against the executor account's *second* console login and hit exactly the =-25205= broken-AX shape documented under M3.c ("Exactly one reboot") — the fixture window present with =bounds:null=, the AX tree self-recursive with no controls reachable. The other 23 checks, taken before the reboot, passed. This *corroborates* the reboot diagnostic that M3.c's change adds rather than contradicting it, but it is not a clean measurement of this suite and is not claimed as one. The three 24/0/1 runs above stand on their own guests; what this fourth guest establishes is the operational precondition, which the earlier three met implicitly and this one did not: *a clean run requires the suite to complete inside the first login window*. Note the failure mode the reboot exposes is not only an operator rebooting twice — a freshly built guest can reach its second console login on its own, with nobody having rebooted it.
+      description: Integration test (=tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh=; shares =tests/computer-use/support/macos_executor_lib.sh= with the three M3.c suites). Capture a screenshot and a three-second recording of an animating AppKit fixture inside the managed image's isolated Aqua session, pull both artifacts back to the host, and require the bytes to agree with the manifest that described them. The *source* half runs everywhere, including Linux CI, and pins eight things a future edit could silently undo: that both verbs still have a macOS arm rather than a =bail!=; that the capture re-reads and decodes the file it wrote instead of trusting =screencapture='s exit status; that a dispatched capture still refuses a relative =--output= (the inner leg is a LaunchAgent whose working directory is =/=); that the dispatched argv still spells out =--json=, because the dispatch boundary carries an =ArtifactManifest= and not prose; that the M1.c manifest is still the only artifact schema in =crates/=; that macOS still leaves =frameCount= *absent* rather than copying Linux's assumed 30 fps; that the fixture's animation is still opt-in and still outside the accessibility tree; and the four RustDesk clauses. The *live* half measures the chain on a provisioned guest and carries four controls, because "a file exists" is trivially true of a capture that measured nothing: the same capture with the isolated backend *not* selected must fail (it is attributed to =sshd=, whose blanket grants this image revokes, so it is the isolated route that is the discriminator); a click driven through the automation path must change *both* the tree and the screenshot bytes, so the capture is provably of the live session rather than a cached or synthetic frame; two frames extracted 0.5 s and 2.5 s into the recording must *differ*, because a three-second video of a frozen screen is a perfectly valid movie and a worthless recording; and a zero-byte file plus a real pre-=moov= prefix of the very recording that passed must both be *rejected* by the same probe. Refuses other fleets' VM-name prefixes; skips the live half with a stated reason off macOS or without a provisioned image. Measured on a freshly built image (macOS 26.5 / 25F71, arm64, =--no-graphics=): *24 passed, 0 failed, 1 skipped* — the one skip being the blocked roundtrip itself, whose stated reason is each of the four clauses measured above it. The screenshot was *2048x1536, 3 531 377 bytes*; the recording was *H.264 Main, 2048x1536, 2.986667 s, 75 frames at 25 fps, 2 500 455 bytes* in a QuickTime container, and =ffprobe='s duration and dimensions matched the manifest's to six decimal places because both are the same =mvhd= and =tkhd=. *That count was single-sourced; it has since been re-measured on a second, independently built guest, and it reproduced.* Same suite, same image recipe, a guest cloned fresh from the pinned base rather than redeployed: *24 passed, 0 failed, 1 skipped* again, with the same skip and the same stated reason. The screenshot was *2048x1536, 3 531 124 bytes*; the recording was *2048x1536, 2.986667 s, 2 514 060 bytes*. Dimensions reproduce exactly; nothing else about the bytes does, and the milestone deliberately does not claim it should. A *third* independently built guest measured the same suite at =24 passed, 0 failed, 1 skipped= with a *3.003333 s* recording of *91 frames at ~29.84 fps* — so duration (which quantizes at 1/600 s), frame count and frame rate all vary run to run. That third guest was measured twice, and the variation is not even between guests: its own two runs differed by ~5.7% in screenshot bytes and ~57% in recording bytes. Treating the first pair's identical duration and its 0.01%/0.5% byte agreement as corroboration would have been reading coincidence as evidence. What is load-bearing is only this: no two captures are byte-identical, because a byte-identical repeat is what a cached or synthetic frame would produce. Motion itself is asserted directly rather than inferred from size — the suite requires two frames 0.5 s and 2.5 s apart to differ, and the third guest tracked the fixture's animated block by green-channel centroid across the clip (*305 -> 426 -> 543 -> 672 -> 770 px*, then wrapping to *123 -> 230 -> 350 -> 465 -> 582*), which is the =--animate= sweep and not a still frame. *A fourth guest — the one built to verify M3.c's image-family gate — did not measure this suite clean, and that is recorded here rather than rounded away:* it came back *23 passed, 0 failed, 1 skipped plus 1 failure*, not the 24/0/1 above. A cause was proposed, and it is not the capture path: the base image was read as having *auto-rebooted roughly six minutes into first boot*, so the suite's later checks ran against the executor account's *second* console login and hit exactly the =-25205= broken-AX shape documented under M3.c ("Exactly one reboot") — the fixture window present with =bounds:null=, the AX tree self-recursive with no controls reachable. The other 23 checks, taken before the reboot, passed. This *corroborates* the reboot diagnostic that M3.c's change adds rather than contradicting it, but it is not a clean measurement of this suite and is not claimed as one. The three 24/0/1 runs above stand on their own guests; what this fourth guest establishes is the operational precondition, which the earlier three met implicitly and this one did not: *a clean run requires the suite to complete inside the first login window*. *A fifth guest has since measured this suite clean at =24 passed, 0 failed, 1 skipped= alongside all four M3.c counts, and did it with that precondition demonstrated rather than assumed* — one boot session (=kern.bootsessionuuid= unchanged across the whole run), one =last agent-harbor= line, launchd's own elapsed time advancing monotonically through it. Its screenshot was *2048x1536, 3 533 126 bytes* and its recording *H.264 2048x1536, 2.99 s, 2 317 998 bytes*, varying from the runs above exactly as the paragraph on byte variation predicts. That guest was also the one built to reproduce the fourth guest's auto-reboot, and it did not reproduce it in 45 minutes of idle polling — so the fourth guest's diagnosis, which rested on two =reboot time= entries six minutes apart, is now doubtful: two such entries are the normal signature of every correctly built guest. See M3.c's Implementation Details for the discriminator that does work.
       status: passing
       file: Justfile
 

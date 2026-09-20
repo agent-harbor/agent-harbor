@@ -1,6 +1,6 @@
 <!-- Copyright 2026 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword subrole -->
+<!-- cspell:words tccd csreq sysadminctl automationmodetool automationmode testmanagerd coreautha keychain keychains SkyLight adhoc dscl launchd launchctl screencapture sqlite3 tart sshpass pregranted PPPC notarised unprovisioned vmonly otool dylib dylibs onnxruntime tccutil kcpassword subrole softwareupdate -->
 
 # macOS managed executor image (M0.d)
 
@@ -482,12 +482,49 @@ account's first post-provisioning console login", which a stale guest and an
 extra reboot both produce; the remedy is the same for both. The suite's own
 diagnostic says this, having previously misattributed it to Setup Assistant.
 
-And the second boot is not always one you performed. A guest has been observed
-**auto-rebooting about six minutes into first boot** with nothing having asked
-it to, dropping a suite that was already running into the second login window
+And the second boot may not be one you performed. A guest was reported to have
+**auto-rebooted about six minutes into first boot** with nothing having asked it
+to, dropping a suite that was already running into the second login window
 mid-run. So treat "still in the first login window" as something to **check**
-before trusting a measurement, not just a rule to follow: a run that spans the
+before trusting a measurement, not just a rule to follow: a run that spans a
 reboot reports failures that look like reader bugs and are not.
+
+##### Check it with the login count, not with `last reboot`
+
+`last reboot` on a healthy guest shows **two** `reboot time` entries a few
+minutes apart, and that is not a symptom — it is the clone's own first boot
+(console user `admin`) followed by the one reboot [Build it](#build-it) tells you
+to perform. Reading those two lines as "it rebooted itself" is how the report
+above was arrived at, and a guest built afterwards to reproduce the fault held a
+single boot session for 45 minutes under 30-second polling without ever doing it.
+
+Two things do discriminate, and both are cheap:
+
+```bash
+# Exactly one still-logged-in line means the first login window is still open.
+sshpass -p admin ssh admin@"$(tart ip ah-macos-executor)" last agent-harbor
+
+# Stable across the whole run means no reboot happened during it.
+sshpass -p admin ssh admin@"$(tart ip ah-macos-executor)" sysctl -n kern.bootsessionuuid
+```
+
+Use `kern.bootsessionuuid`, not `kern.boottime`. `bootsessionuuid` names the boot
+itself; `boottime` is a wall-clock instant, so a clock step rewrites it with no
+reboot behind it and a `boottime`-keyed watcher calls that step a reboot. Such a
+step, of a second or two early in boot, was hit while chasing this — but do not
+rely on seeing it either: a later guest polled at 1 Hz from seven seconds into
+boot held `boottime` constant to the microsecond across two separate boots. The
+point is that `bootsessionuuid` needs no such caveat.
+
+One mechanism on this image really can restart it unattended and is worth knowing
+about even though it was not caught doing so: **automatic software update is on
+in the base image** (`AutomaticDownload = 1`, `com.apple.commerce AutoUpdate = 1`,
+`softwareupdate --schedule` on). Within a minute of every boot it scans, offers
+newer macOS builds, and runs `SoftwareUpdateNotificationManager` _inside the
+executor account's Aqua session_. `AutomaticallyInstallMacOSUpdates` is unset, so
+macOS downloads but asks before installing, which is why this is listed as
+capable rather than guilty — and why quiescing it in the provisioner is the first
+thing to try if the symptom ever recurs.
 
 Two related notes, both measured while chasing this:
 
