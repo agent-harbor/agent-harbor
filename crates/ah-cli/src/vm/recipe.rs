@@ -6460,6 +6460,13 @@ impl Drop for BundleFileLock {
 // `ah_rust_production_source` treats `mod tests {` after a `cfg(test)` attribute
 // run as the terminal test boundary for the recipe-cache identity hash.
 #[cfg(test)]
+// Allowed rather than relocated. Moving this module after the terminal `mod tests`
+// would satisfy the lint and break the recipe-cache identity boundary described
+// above: an independent measurement showed the production prefix then stops
+// truncating and the ~9000-line test module joins the identity hash, so every
+// test-only edit would invalidate starting-point recipe caches. Same allow as
+// `ah-cli/src/acp.rs` and `ah-cli/src/task.rs`.
+#[allow(clippy::items_after_test_module)]
 mod bundle_lock_contention_tests {
     use super::is_lock_contention;
     use fs2::FileExt;
