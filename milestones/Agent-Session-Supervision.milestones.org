@@ -3050,20 +3050,20 @@
       file: crates/ah-test-paths/tests/support/runtime_driver_canonical.rs
       status: passing 2026-09-17; configured1/1,65 selection-filtered,7.756s and independent projected case11.513s under original35s budget. Initial nonexistent-target operator error101 and exact root retirement remain preserved. Exact admission slice landed a55563edc after nine passing hooks; separate full runtime161/165 remains RED.
 
-    - test_name: current_additive_fingerprint_authenticates_contracted_supervision_shape
+    - test_name: test_current_additive_fingerprint_authenticates_contracted_supervision_shape
       description: Agent Session Supervision §3 and §12; real mandatory PostgreSQL migration authenticates the four supervision tables and immutable-capsule trigger function in the product additive catalog, not placeholder fixtures.
       file: crates/ah-migrate/tests/migration_pg.rs
-      status: passing 2026-09-17; final namespace migration34ef5f5 passes9/9,0skips,16.398s, UUID245564a2-77e6-4766-bac2-341fddb1d7ef, CHANGED0/NEW0. Actual expanded/contracted catalog paths accept the versioned-effect migration with authenticated shape; original migration bytes are preserved. Two preexisting Unix-only cases are not compiled by this Windows gate; no whole-tree or power-loss acceptance is implied.
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing 2026-09-17; final namespace migration34ef5f5 passes9/9,0skips,16.398s, UUID245564a2-77e6-4766-bac2-341fddb1d7ef, CHANGED0/NEW0. Actual expanded/contracted catalog paths accept the versioned-effect migration with authenticated shape; original migration bytes are preserved. Two preexisting Unix-only cases are not compiled by this Windows gate; no whole-tree or power-loss acceptance is implied.
 
     - test_name: exact_worker_registry_and_default_acl_posture_pg
       description: Agent Session Supervision §3 tenant-security prerequisite; real separate platform workspace checks exact tenant/worker registries, forced-RLS policy/grant/default-ACL posture and scoped negative controls. Actual product-table coverage is additionally required in hosted_boot_pg.
       file: platform/crates/ah-platform-api/tests/m0b_schema_security.rs
       status: passing 2026-09-17; prior configured platform17/17,0skips,16.774s with profile platform-single, actual parent resource-guard setup and preserved shared-pgcrypto-authority scheduling. Durable catalog log records tenant25/cross-org-worker23/direct-worker3. Standalone platform strict lint70b3fcb passed before namespace changes; final coherent product qualification remains pending.
 
-    - test_name: real_hosted_background_worker_is_distinct_fail_closed_and_cross_org
+    - test_name: test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_org
       description: Agent Session Supervision §3 tenant-security prerequisite; authentic migrated product tables receive ENABLE/FORCE RLS, exact request/worker expressions and grants; actual restricted hosted serving distinguishes request and worker identities and performs cross-org work without owner credentials.
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
-      status: passing 2026-09-17 for the earlier product/logging bytes; all five cases now use durable TestLog and configured logging rerun d9dc696 passed5/5,0skips, CHANGED0/NEW0. Prior hooks253dc also passed. Hosted5 has not been rerun on the namespace correction: that required final coherent M1 gate is explicitly deferred, not waived or represented as a current-source pass.
+      status: passing 2026-09-20; observed on current source after the test_ prefix rename, against real ephemeral PostgreSQL 16.14. Command: scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh -- scripts/rust-test-binary-env.sh bash -c 'cargo nextest run --offline -p ah-rest-server --test hosted_boot_pg --profile single -E "test(test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_org)"'. Nextest run ID 718f80e1-119e-4c67-bf47-f355ee7d9742, profile single: 1 test run, 1 passed, 0 failed, 7 skipped, 15.51s. This is a single-case selection, not a rerun of the whole hosted_boot_pg binary or an M1 acceptance gate; the other seven cases in that binary were filtered out and remain unverified here. Prior annotation retained verbatim: passing 2026-09-17 for the earlier product/logging bytes; all five cases now use durable TestLog and configured logging rerun d9dc696 passed5/5,0skips, CHANGED0/NEW0. Prior hooks253dc also passed. Hosted5 has not been rerun on the namespace correction: that required final coherent M1 gate is explicitly deferred, not waived or represented as a current-source pass.
 
     - test_name: test_windows_classifier_retirement_retry_preserves_replaced_aliases
       description: Agent Session Supervision §9.1 cleanup ownership; after a genuine sharing-denied retirement, replacement of either publication alias must preserve foreign bytes across retry. No execution is allocated; exact fixture cleanup precedes the final assertion.
@@ -3612,25 +3612,23 @@
       file: crates/ah-cli/src/rest_cli.rs
       status: passing 2026-09-16; exact CLI12 default run49b84ca9-f89c-41ec-8c06-a2a674d5786f, durable individual log and native retirement verified; independent review pending.
 
-    - test_name: scoped_service_endpoints_preserve_complete_control_identity
+    - test_name: test_scoped_service_endpoints_preserve_complete_control_identity
       description: Platform-neutral mapping preserves the complete control identity for ACP and recorder endpoints, including two controls in one parent and raw Windows pipe spellings. The legacy default resolver is unchanged.
-      file: crates/ah-daemon/src/paths.rs
-      status: passing 2026-09-16; exact daemon2 default run89ad3044-d089-4750-acf7-4b26343b335e, durable individual log and native retirement verified; independent review pending.
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent; declared file crates/ah-daemon/src/paths.rs also absent, property removed per spec (optional for pending)), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing 2026-09-16; exact daemon2 default run89ad3044-d089-4750-acf7-4b26343b335e, durable individual log and native retirement verified; independent review pending.
 
-    - test_name: scoped_recording_connection_uses_raw_pipe_peer_and_rejects_bad_discovery
+    - test_name: test_scoped_recording_connection_uses_raw_pipe_peer_and_rejects_bad_discovery
       description: Exact self-exec private owner runs the same-process raw-pipe component, verifies the actual21-byte stream, rejects mismatched expected peer/control identity and malformed publication, and confirms child Job retirement before state cleanup. Three deterministic cleanup-policy cases preserve discovery on unconfirmed spawn/explicit/fallback retirement. Linked parent/child logs remain durable. This is not real-daemon, foreign-peer-process or vendor-agent integration proof.
-      file: crates/ah-daemon/src/recorder.rs
-      status: passing 2026-09-16; exact daemon2 default run89ad3044-d089-4750-acf7-4b26343b335e and child1/1, all policy markers and exact child/native root absence independently verified. Receipt predates only diagnostic eprintln-to-writeln correction; unchanged behavior/assertions qualify reuse. Revised full configured hooks17516 pass; original failures retained, final patch review pending.
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent; declared file crates/ah-daemon/src/recorder.rs also absent, property removed per spec (optional for pending)), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing 2026-09-16; exact daemon2 default run89ad3044-d089-4750-acf7-4b26343b335e and child1/1, all policy markers and exact child/native root absence independently verified. Receipt predates only diagnostic eprintln-to-writeln correction; unchanged behavior/assertions qualify reuse. Revised full configured hooks17516 pass; original failures retained, final patch review pending.
 
-    - test_name: recording_reporting_targets_preserve_protocol_and_discovery_policy
+    - test_name: test_recording_reporting_targets_preserve_protocol_and_discovery_policy
       description: Convenience full recording requests library-only daemon reporting without legacy framing; direct explicit dashboard overrides, no-monitoring, and implicit passthrough local-only behavior remain distinct without eagerly probing malformed discovery.
       file: crates/ah-cli/src/agent_launchers.rs
-      status: passing 2026-09-16; exact CLI12 default run49b84ca9-f89c-41ec-8c06-a2a674d5786f and durable individual log; independent review pending.
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing 2026-09-16; exact CLI12 default run49b84ca9-f89c-41ec-8c06-a2a674d5786f and durable individual log; independent review pending.
 
-    - test_name: daemon_spawn_args_launch_unified_daemon_child
+    - test_name: test_daemon_spawn_args_launch_unified_daemon_child
       description: The production cold-recorder recipe selects the exact control-derived ACP and task-manager endpoints while preserving unified daemon, PID, log, and ephemeral REST arguments. This is recipe/component evidence, not actual daemon lifetime proof.
       file: crates/ah-tui/src/record.rs
-      status: passing 2026-09-16; exact TUI11 default runb159a175-8257-4ee4-b856-044694c2c33c, all11 durable logs and native retirement verified; independent review pending.
+      status: passing 2026-09-20; observed on current source after the test_ prefix rename. Command: scripts/run-test-suite.sh scripts/rust-test-binary-env.sh bash -c 'cargo nextest run --offline -p ah-tui --profile single -E "test(test_daemon_spawn_args_launch_unified_daemon_child)"'. Nextest run ID c14f0ab0-ab7f-401a-a988-dc41d5183b99, profile single: 1 test run, 1 passed, 0 failed (record::daemon_session_client_migration_tests::test_daemon_spawn_args_launch_unified_daemon_child). This is the same recipe/component evidence as before, not actual daemon lifetime proof. Prior annotation retained verbatim: passing 2026-09-16; exact TUI11 default runb159a175-8257-4ee4-b856-044694c2c33c, all11 durable logs and native retirement verified; independent review pending.
 
     - test_name: test_real_private_workload_owns_two_daemons_across_short_client_retirement
       description: Agent Session Supervision §9.1 migrated actual CLI atomic OWNER_MODE root; final HCNN1o9/9 passes real exact argv/native env/cwd/binary stdin/separate stdout-stderr and full0/37/259/-1073741819 status forwarding. Artifact cf73f63d-2064-42af-a366-7b7fc7a600c7 records executed SHA A33F0D0F8D1E4DEDB92C3A13FBA9FB3A921652CD8731AEDFBD7C316149FDE6AF and retains normal/cancelled shorter clients, foreign/nested/derived-path denials, both full Discover recorder children and all actual daemons. Normal and exact wrapper-root hardkill retire private daemons BEFORE generic fallback. Missing-command cell proves error/status forwarding only. Composes with native four-boundary crash proofs; this is not a new public fault interface or canonical-wrapper/real-console-Ctrl-C/WinFsp/M1 acceptance. Historical VJdhsg, MtxOiN6/6 and YXZeug9/9 remain prior-source evidence.
@@ -3652,65 +3650,63 @@
       file: tests/e2e-tests/acp-client-runs-scenario/tests/acp_agent_descendant_retirement.rs
       status: passing
 
-    - test_name: acp_observation_source_provenance_before_rewrite
+    - test_name: test_acp_observation_source_provenance_before_rewrite
       description: Agent Recorder §8.1 actual process_agent_line_static boundary validates native/same-ID/foreign/forged-local/malformed source before allowlist mutation, derived tools, backlog and passthrough rewriting; serde replay cannot reconstruct skipped provenance. Ar9j2x173/173 source loge1b23ecf4431B and fresh HIFIoq90/90 pass. Direct source-line test, not bounded stream-framing or real-peer cleanup proof.
       file: crates/ah-agents/src/acp_session.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_prompt_response_identity_preserves_json_type
+    - test_name: test_acp_observation_prompt_response_identity_preserves_json_type
       description: Agent Recorder §8.1 and JSON-RPC response identity. Actual producer rejects both numeric3/string3 mismatch directions without consuming the matching pending request or admitting a turn boundary; matching numeric and shared-string responses succeed once. Ar9j2x173/173 log62c4ef441926B and fresh HIFIoq90/90 pass. Shared wire routing has its separate actual peer test.
       file: crates/ah-agents/src/acp_session.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_standalone_negotiated_identity
+    - test_name: test_acp_observation_standalone_negotiated_identity
       description: Agent Recorder §8.1 Windows actual standalone start negotiates same-ID and rejects empty/missing/nonstring/oversized identities before initial prompt. Owned protocol peer requests are parsed for exact method/params; retained live image/handle is observed signalled before harness cleanup. Ar9j2x173/173 log6e437b7a4995B and fresh HIFIoq90/90 pass. Five controlled-peer cells, not real-vendor, whole-tree/reader joining or crash-atomic proof.
       file: crates/ah-agents/src/acp_session.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_binding_cancellation_and_collisions
+    - test_name: test_acp_observation_binding_cancellation_and_collisions
       description: Agent Recorder §8.1 exact UUID/generation reservation guards preserve reused local and sibling aliases, reject collisions/bounds/poisoned completion and clean only owned state on cancellation. Ar9j2x173/173 and fresh HIFIoq90/90 pass. This registry proof does not establish legacy asynchronous active-count ownership or shared-reader retirement.
-      file: crates/ah-agents/src/shared_session_binding.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent; declared file crates/ah-agents/src/shared_session_binding.rs also absent, property removed per spec (optional for pending)), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_shared_negotiated_routing
+    - test_name: test_acp_observation_shared_negotiated_routing
       description: Agent Recorder §8.1 paired actual shared protocol sessions use distinct correlated session/new UUIDs, distinct and same-ID negotiation, alias collision denial, old stop/Drop after reuse, exact original/native/local updates and shared-string PromptResponse routing for both current sessions. Historical bOHLwc failed a fixture AgentMessage expectation despite correct raw traffic; Ar9j2x173/173 log2ZImmg8734B and fresh HIFIoq90/90 pass the stronger original-frame assertion with unchanged deadlines and exact cancel count. Process/router retirement precedes failure propagation; per-session reader joins and full-channel progress remain separate open duties.
       file: crates/ah-agents/src/acp_pool.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_pending_enrichment_rejects_conflicting_state
+    - test_name: test_acp_observation_pending_enrichment_rejects_conflicting_state
       description: Agent Recorder §8.1 permits only inspected Claude ACP0.16.2 empty-Pending enrichment, rejecting populated-input/executing/terminal/kind/meta/location/content conflicts before IPC or state/sequence mutation and enforcing native-ID bounds. Ar9j2x173/173 and fresh HIFIoq90/90 pass; positive enrichment is exercised through actual IPC/canonical consumers and the real-core fixture. Technical tool-name/native-resume mapping is not covered.
-      file: crates/ah-tui/src/acp_recording.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent; declared file crates/ah-tui/src/acp_recording.rs also absent, property removed per spec (optional for pending)), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_converter_rejects_incomplete_or_conflicting_tools
+    - test_name: test_acp_observation_converter_rejects_incomplete_or_conflicting_tools
       description: Agent Recorder §8.1 common converter rejects unresolved/orphan/mismatched/conflicting tools and malformed/unknown-version update markers, leaves exact source AHR bytes intact and creates no misleading native output. Ar9j2x173/173 and fresh HIFIoq90/90 pass. Interrupted-tool continuation policy remains separate.
       file: crates/ah-cli/src/session_file_cmd.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_ipc_canonical_consumers
+    - test_name: test_acp_observation_ipc_canonical_consumers
       description: Agent Recorder §8.1 actual bounded IPC to AHR, CLI conversion, REST reader and native export. BG7N8D (19051B,41/39/2,2820filtered,8.557s,PG18:38:41.154) failed malformed fixture params.update; its foreign controls were not binding proof. obUAIN (19044B,50/47/3,2813filtered,8.895s,PG18:54:26.533) passes exact foreign rejection, role/order, no-echo/echoed prompts and updated/interleaved tool assertions in actual AHR plus REST, then fails unsupported fixture export format claude. Supported claude-code callers and native writer's established reasoning omission pass final dDPpVa (16804B,50/50,2813selection-filtered,9.153s,PG19:05:55.830), retaining canonical reasoning. Unique canonical log3341238b is19332B; converter-negative logd6729353 is1456B. Additional explicit REST message/count/order assertions pass in fresh EfEnSg84/83/1; the high real export CLI is not reached because the separate real-core provenance check fails before pre-CLI. Component conversion is not whole real-core acceptance. Latest lower Ar9j2x44199B,173/173,3796filtered,12.417s,PG2026-09-10 23:44:43.086 passes source/replay/foreign-method controls and both canonical consumers; fresh HIFIoq90/90 passes these and the distinct high actual export CLI. Technical tool identity and vendor-accepted continuation remain separately unverified.
       file: crates/ah-cli/src/session_file_cmd.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: durable_snapshot_ack_preserves_fusion_counterparts
+    - test_name: test_durable_snapshot_ack_preserves_fusion_counterparts
       description: Agent Recorder §8 real-file active-fusion snapshot receipt preserves pending counterparts and hooks-available behavior without flushing unrelated fusion events. BG7N8D failed parsed correlation because reserved index zero decodes as no association (KsW4Cw.log929B). Nonzero durable reservation passes obUAIN and final dDPpVa for both hooks modes (8RWYWb log confirms Some1 matches actual event1). This does not close mixed-producer identity or new-name/ancestor publication durability; append/file sync tests are not power-loss/reboot proof.
       file: crates/ah-recorder/src/pty.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_partial_writer_failure_is_sticky_across_all_producers
+    - test_name: test_acp_observation_partial_writer_failure_is_sticky_across_all_producers
       description: Agent Recorder §8.1 one-shot partial header/payload faults write exact real owned file prefixes, then poison all producers, finalize and Drop with the same full error and no additional bytes despite restored sink writability. Passes obUAIN and final dDPpVa alongside actual OS read-only-file IPC rejection, ledger uncertain-result characterization and existing writer append-tail recovery. Not a reboot or directory-publication test. Recorder production sources remain unchanged after this lower gate for the next actual integration graph.
       file: crates/ah-recorder/src/writer.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
-    - test_name: acp_observation_mixed_producers_preserve_unique_event_identity
+    - test_name: test_acp_observation_mixed_producers_preserve_unique_event_identity
       description: Required follow-up, not implemented or executed. Recorder command events, native EventFusionBuffer and link spans currently use independent counters; a prompt can receive index1 before a durable snapshot reserves index1 for a later fused tool. Require actual common-file observation/snapshot/late-tool/link evidence and one collision-free recorder-owned allocator. Reconcile AHR-Event-Fusion.md lazy snapshot and session ordering with the explicit durable IPC receipt exception without weakening unrelated pending-event order. Generic ACP without a native watcher does not exercise mixed fusion and cannot close this requirement.
       file: crates/ah-recorder/src/pty.rs
-      status: pending
+      status: pending; unchanged status, renamed 2026-09-20 by milestone-registry audit only to carry the mandatory test_ prefix. The named function does not exist in this tree, which is consistent with this entry's declared "not implemented or executed" scope.
 
-    - test_name: acp_observation_ipc_bounds_and_joined_queue_drain
+    - test_name: test_acp_observation_ipc_bounds_and_joined_queue_drain
       description: Agent Recorder §8.1 bounded actual IPC, admitted-command receipt timeout, exact accepted-queue drain, sticky shutdown error and joined endpoint retirement. BG7N8D passes initial drain case. obUAIN fails newly strengthened but invalid Windows socket.exists assertion; named-pipe binding creates no filesystem endpoint, so this is not evidence of early unlink. Final dDPpVa passes by retaining the actual listener through final drain, admitting no late frame, requiring exact original AHR payload once, then actual late-peer EOF or known closure error. hQ0nb7 log confirms repeated identical receipt-timeout failure, index1,135 file bytes and successful assertions. Unix filesystem unlink assertions remain platform-specific.
       file: crates/ah-recorder/src/ipc.rs
-      status: passing
+      status: pending; demoted 2026-09-20 by milestone-registry audit: the previous label claimed a test that does not exist in this tree (function absent), so no current-source run backs it. The pointer now carries the mandatory test_ prefix and awaits implementation. Prior annotation retained verbatim: passing
 
     - test_name: test_windows_command_job_request_does_not_depend_on_retirement_proof
       description: Independent immutable request capability remains usable with held/poisoned confirmation lock; injected capture/wait failures remain unconfirmed until explicit retry. gxK43D and LYapkb (4922B,1run0pass1fail,.063s,PG16:50:46.642) identify redundant TerminateProcess OS5 on already Job-terminated assigned root, not denied Job authority. Published assignment state restricts root fallback to unassigned failures. Full containment53mGve passes46/46,0skipped,3.319s,13793B,PG16:56:09.927; all46 pass again in final-source OPsus5 lower67/67. Query-handle crash fixture's separate gxK43D PATH/ping early-exit RED is replaced by held current-executable root/leaf with atomic readiness and two exact live-before-crash handles, absent before fallback. ZKD7Y8 was build-only missing CommandExt,4523B,zero tests,PG16:54:25.410.
@@ -3845,15 +3841,15 @@
       description: Responses payload and SSE item/completed copies preserve plain custom-tool input and the declared namespace; flat catalogs and legacy function calls retain their existing semantics (§13).
       status: passing
 
-    - test_name: launcher_grok_basic_scenario
+    - test_name: test_launcher_grok_basic_scenario
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
       description: The real Grok launcher must perform the basic scenario through the mocked LLM API; current M1 credential-reference admission rejects before any request (§1, §3, §13).
-      status: failing
+      status: passing 2026-09-20; observed on current source after the test_ prefix rename, replacing the stale failing label. Command: scripts/run-test-suite.sh scripts/rust-test-binary-env.sh bash -c 'cargo build --offline -p ah-cli --bin ah -p llm-api-proxy --bin llm-api-proxy && cargo nextest run --offline -p launcher-commands-e2e --test launcher_basic --profile single -E "test(test_launcher_grok_basic_scenario) or test(test_launcher_agy_basic_scenario)"'. Nextest run ID 1494a4ac-605d-403a-9aa2-2bc92b1ae7d7, profile single: 2 tests run, 2 passed, 0 failed, 1 skipped; test_launcher_grok_basic_scenario ok. The credential-reference admission boundary described above no longer rejects this scenario on current source. Real grok launcher against the mocked LLM API only; not vendor or M1 acceptance proof.
 
-    - test_name: launcher_agy_basic_scenario
+    - test_name: test_launcher_agy_basic_scenario
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
       description: The existing AGY launcher scenario must pass unchanged; current M1 credential-reference admission rejects before any request, leaving this sibling regression gate failing (§1, §3, §13).
-      status: failing
+      status: passing 2026-09-20; observed on current source after the test_ prefix rename, replacing the stale failing label. Same command and run as the Grok sibling: Nextest run ID 1494a4ac-605d-403a-9aa2-2bc92b1ae7d7, profile single: 2 tests run, 2 passed, 0 failed, 1 skipped; test_launcher_agy_basic_scenario ok. The credential-reference admission boundary described above no longer rejects this scenario on current source. AGY still uses its existing mock CLI on a prepended PATH, so this is not real-agent proof.
 
     - test_name: test_account_credential_reference_reopens_exact_account_without_fallback
       file: crates/ah-credentials/tests/account_references.rs

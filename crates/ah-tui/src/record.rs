@@ -11846,7 +11846,7 @@ mod daemon_session_client_migration_tests {
     use std::time::Duration;
 
     #[test]
-    fn daemon_spawn_args_launch_unified_daemon_child() {
+    fn test_daemon_spawn_args_launch_unified_daemon_child() {
         let (spawn_args, _spawn_env) = daemon_spawn_args_for_recording();
         let args = spawn_args
             .iter()

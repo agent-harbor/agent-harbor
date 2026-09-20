@@ -438,7 +438,7 @@
     - [X] Add AntiGravity to `sandboxed_matrix_*.rs` tests.
 
 *** Verification
-    - test_name: launcher_agy_basic_scenario
+    - test_name: test_launcher_agy_basic_scenario
       description: ah agy executes scenario via LlmMockServer and writes expected files
       status: done
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs

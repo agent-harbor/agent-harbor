@@ -596,7 +596,7 @@
    Extend direct-launcher integration tests and sandbox matrix to cover Grok.
 
 *** Deliverables
-    - [X] Add Grok to =launcher_codex_basic_scenario= pattern (=launcher_grok_basic_scenario=)
+    - [X] Add Grok to =launcher_codex_basic_scenario= pattern (=test_launcher_grok_basic_scenario=)
     - [X] Add Grok recording parity test vs =ah agent start --agent grok=
     - [X] Add Grok to =rest_api_sandbox_matrix.rs= agent selection
     - [X] Add Grok to =sandboxed_matrix_{simple,fs_isolation,sandbox_properties}.rs=
@@ -604,7 +604,7 @@
     - [X] Verify =--llm-api= flag propagates through =ah grok= to the Grok local proxy env route (=GROK_CLI_CHAT_PROXY_BASE_URL=, =GROK_API_BASE_URL=, =GROK_MODELS_BASE_URL=)
 
 *** Verification
-    - test_name: launcher_grok_basic_scenario
+    - test_name: test_launcher_grok_basic_scenario
       description: ah grok executes scenario via LlmMockServer and writes expected files
       status: done
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs

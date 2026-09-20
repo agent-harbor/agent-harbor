@@ -1605,7 +1605,7 @@ fn due_worker_task(
 // claim that currently unregistered product/Admin tables are production-ready;
 // those remain a separate catalog and authority milestone.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
+async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     let mut log = TestLog::new("background-worker-delivery-recovery");
     let admin_url = postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
