@@ -22,6 +22,10 @@ REAL_MV = shutil.which("mv")
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 HELPER_PATH = ROOT / "scripts" / "nix-pkg-build.sh"
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
+# Named in failure messages so an author who has just added a workflow is told
+# exactly which files to edit, instead of having to find these oracles first.
+CONTRACT_FILE = "tests/attic_workflow_contract.py"
+TOTAL_SIBLING = "tests/devops_modules_ci_contract.py"
 
 # Every workflow that legitimately calls the shared setup-nix action, with its
 # exact call count. The inventory is deliberately explicit rather than derived
@@ -36,6 +40,7 @@ EXPECTED_CALLERS = {
     "benchmarks.yml": 1,
     "ci.yml": 14,
     "cloud-adapter-mocks.yml": 1,
+    "computer-use-macos-executor.yml": 2,
     "durable-ha-ci.yml": 2,
     "electron-tests.yml": 2,
     "fs-tests.yml": 2,
@@ -363,15 +368,62 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
                     f"{name}: setup-nix call {number} unnecessarily receives {forbidden}",
                 )
 
-    require(
-        actual_callers == EXPECTED_CALLERS,
-        f"setup-nix caller inventory changed: {actual_callers}",
-    )
+    # The assertion itself is unchanged and still exact: any drift from the
+    # reviewed inventory fails closed. Only the DIAGNOSTIC is elaborated. This
+    # drift has broken `lint` three times in a row purely because the message
+    # said what was wrong but not where to fix it -- the inventory lives in a
+    # different repository area from the workflow that moved, so the author of
+    # the workflow never sees it. Naming the file, the literal line to add, and
+    # BOTH totals removes the guesswork without removing the check.
+    if actual_callers != EXPECTED_CALLERS:
+        detail = []
+        for name, count in sorted(actual_callers.items()):
+            if name not in EXPECTED_CALLERS:
+                detail.append(
+                    f"  NEW UNREVIEWED CALLER: {name} makes {count} setup-nix "
+                    f"call(s).\n"
+                    f"    REVIEW IT FIRST -- every call must pass only the "
+                    f"read-only inputs "
+                    f"{', '.join(sorted(READ_INPUTS))}, must NOT pass any of "
+                    f"{', '.join(FORBIDDEN_SETUP_WRITE_INPUTS)}, and the file "
+                    f"must contain no retired Cachix marker.\n"
+                    f"    If, and only if, it passes that review, add this "
+                    f'line to EXPECTED_CALLERS in {CONTRACT_FILE}:  "{name}": '
+                    f"{count},"
+                )
+            elif EXPECTED_CALLERS[name] != count:
+                was = EXPECTED_CALLERS[name]
+                detail.append(
+                    f"  CALL COUNT CHANGED: {name} went {was} -> {count}.\n"
+                    f"    Review the {abs(count - was)} "
+                    f"{'added' if count > was else 'removed'} call(s), then set "
+                    f'"{name}": {count}, in EXPECTED_CALLERS in {CONTRACT_FILE}.'
+                )
+        for name, count in sorted(EXPECTED_CALLERS.items()):
+            if name not in actual_callers:
+                detail.append(
+                    f"  CALLER GONE: {name} (expected {count} call(s)) no longer "
+                    f"calls setup-nix.\n"
+                    f"    Remove its line from EXPECTED_CALLERS in "
+                    f"{CONTRACT_FILE}."
+                )
+        detail.append(
+            f"  THEN update BOTH independent totals to {total_calls}:\n"
+            f"    - `total_calls == {total_calls}` in {CONTRACT_FILE}\n"
+            f"    - `EXPECTED_SETUP_CALLS = {total_calls}` in {TOTAL_SIBLING}\n"
+            f"    Both are transcribed by hand on purpose (see below); updating "
+            f"only one leaves this contract red."
+        )
+        raise ContractError(
+            "setup-nix caller inventory changed:\n" + "\n".join(detail)
+        )
     # Deliberately a literal rather than sum(EXPECTED_CALLERS.values()): the two
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 53, f"expected 53 active setup-nix calls, found {total_calls}"
+        total_calls == 55,
+        f"expected 55 active setup-nix calls, found {total_calls}; update the "
+        f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 
     nix_ci = workflows["nix-ci.yml"]
