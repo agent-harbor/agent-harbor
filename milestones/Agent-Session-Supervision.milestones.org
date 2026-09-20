@@ -3803,8 +3803,9 @@
       status: pending
 
     - test_name: test_session_supervision_legacy_migration_fail_closed
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Migration classifies legacy terminal and non-terminal sessions without launching a replacement for a record that lacks durable identity or recovery capability.
-      status: pending
+      status: passing 2026-09-20; promoted after repairing a test-isolation defect, not after changing the test. The exact counts it rests on (2 newly classified, 0 on the idempotent second call) are unchanged; the fixture now owns a freshly minted org so classify_legacy_sessions' genuinely org-wide contract is asked only about its own two sessions. Previously it passed alone and failed in the package suite at 10 versus 2, polluted by 8 sessions seeded into org zero by ah-local-db session_delivery_operations::tests::postgres_claim_crash_recovery_quarantines_ambiguity_and_finalizes_once. Evidence: green in isolation, in the full ah-local-db package suite at 425/425, on a second pass over an already-dirty shared database (each run mints a new org UUID, so it is rerun-safe), and in the six-package sweep at 785 run/781 passed. Discrimination confirmed by two production mutations that both fail it: restricting the WHERE to terminal statuses yields 1 versus 2, and making ON CONFLICT update instead of ignore yields 2 versus 0. Covers both SQLite and PostgreSQL via databases(). This is not evidence for any other entry in this milestone.
 
     - test_name: test_session_supervision_continuation_store_round_trip
       description: SQLite and PostgreSQL round-trip initiator/approval, operation state, target profile, checkpoint, parent/child provenance, and source/target assignments without storing credentials or capability tokens.
