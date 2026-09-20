@@ -4054,8 +4054,22 @@ fusermount3() {{ :; }}
             .expect("write FUSE policy");
             let script = fuse_preflight_with_test_commands(Path::new("/dev/null"), &fuse_conf);
             let log = write_unique_test_log("guest-fuse-preflight-success", &script);
-            let output =
-                run_logged_test_command(&log, StdCommand::new("bash").args(["-c", &script]));
+            // `scripts/run-test-suite.sh` exports AH_TEST_FUSE_UNAVAILABLE on any
+            // host whose FUSE runtime is unusable — every macOS runner without
+            // macFUSE, for instance. The preflight script under test deliberately
+            // fails closed on that marker (a purpose-built VM must never continue
+            // carrying a skip reason), so an inherited marker turns this
+            // POSITIVE fixture into a second copy of the negative one below and
+            // the "valid contract passes" claim is never actually exercised.
+            // Clear it for this child only. The negative control
+            // (`guest_fuse_preflight_refuses_an_inherited_skip_reason`) still
+            // sets the marker explicitly and still proves the fail-closed path.
+            let output = run_logged_test_command(
+                &log,
+                StdCommand::new("bash")
+                    .args(["-c", &script])
+                    .env_remove("AH_TEST_FUSE_UNAVAILABLE"),
+            );
 
             assert!(
                 output.status.success(),
