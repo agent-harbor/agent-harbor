@@ -13,6 +13,50 @@ use tempfile::TempDir;
 
 static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
 
+#[path = "support/fs_lifetime.rs"]
+mod fs_lifetime;
+
+#[path = "support/obligation_lifetime.rs"]
+mod obligation_lifetime;
+
+fn make_directory_redirect(link: &Path, target: &Path, log: &mut TestLog) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // Directory junctions need no symlink privilege. Only fixed arguments
+        // and paths below our fresh TempDir reach the system command.
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        writeln!(
+            log.file,
+            "junction stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .unwrap();
+        assert!(output.status.success(), "{}", log.failure_hint());
+    }
+    writeln!(
+        log.file,
+        "redirect {} -> {}",
+        link.display(),
+        target.display()
+    )
+    .unwrap();
+}
+
+fn remove_directory_redirect(path: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(path).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(path).unwrap();
+}
+
 #[test]
 fn e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions() {
     let mut log = TestLog::new("e2e_hot_upgrade_cleanup_removes_only_unreferenced_versions");
