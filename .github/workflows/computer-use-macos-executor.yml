@@ -112,10 +112,16 @@ on:
       - scripts/publish-base-image.sh
       - scripts/publish-macos-executor-image.sh
       - tests/computer-use/**
-  schedule:
-    # Nightly, so the guest-dependent half keeps measuring even during weeks
-    # when nobody touches the recipe.
-    - cron: '0 3 * * *'
+  # NO `schedule:` YET, deliberately. A nightly cron was written here first, and
+  # it contradicted the three places that say this workflow has never run and
+  # runs only once an infra owner has confirmed a runner: on `dev` it would have
+  # self-triggered the next night, unattended, taking one of the shared Mac's two
+  # macOS guest slots for up to 180 minutes before anybody had checked that the
+  # `[self-hosted, macOS, aarch64-darwin]` set also carries the Nix dev shell.
+  # Restore it -- `schedule: - cron: '0 3 * * *'` -- as part of the same change
+  # that flips the `computer-use-macos-executor-ci` pointer away from `pending`,
+  # so that the recipe keeps being measured during weeks when nobody touches it.
+  # Until then the only entry points are the two human-initiated ones above.
 
 permissions:
   contents: read
