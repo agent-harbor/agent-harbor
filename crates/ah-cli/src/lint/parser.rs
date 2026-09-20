@@ -486,11 +486,51 @@ fn strip_list_marker_prefix(line: &str) -> Option<&str> {
     }
 }
 
+/// Org emphasis delimiters a Key Source Files entry may wrap its path in.
+///
+/// `=verbatim=` is the house style across the milestone files; `~code~` and
+/// `` `code` `` occur too. A delimiter is stripped only when it brackets the
+/// whole token, so a path that merely *contains* one is left alone.
+const PATH_EMPHASIS_DELIMITERS: [char; 3] = ['=', '~', '`'];
+
+/// Remove a matched pair of Org emphasis delimiters from around `token`.
+fn strip_path_emphasis(token: &str) -> &str {
+    for delimiter in PATH_EMPHASIS_DELIMITERS {
+        let width = delimiter.len_utf8();
+        if token.len() > 2 * width && token.starts_with(delimiter) && token.ends_with(delimiter) {
+            return &token[width..token.len() - width];
+        }
+    }
+    token
+}
+
 /// Parse file paths from Key Source Files Org list items.
 ///
-/// Line number suffixes (`:123`, `:123-456`, `:123-...`) are stripped for validation.
+/// An entry is `<path>` optionally followed by a dash-separated description.
+/// Two details of that shape are load-bearing and were both wrong before:
+///
+///  * **The path is Org-quoted.** `- =crates/ah-cli/src/main.rs= — the CLI`
+///    names `crates/ah-cli/src/main.rs`, not `=crates/ah-cli/src/main.rs=`.
+///    Leaving the delimiters on meant *every* verbatim-quoted entry resolved
+///    to a path that cannot exist.
+///  * **The description separator is a dash surrounded by whitespace** — an
+///    em dash in the house style. Splitting on a bare `-` matched the first
+///    hyphen *inside* the path instead: `=crates/ah-cli/src/…=` was read as
+///    the path `=crates/ah` with `cli/src/…` as its description.
+///
+/// Together these made [`check_file_paths`](super::rules) incapable of doing
+/// its job in either direction: it reported a truncated non-path for every
+/// hyphenated entry, and a genuinely missing file was indistinguishable from
+/// that noise, because both are merely "does not exist". Auditing
+/// `milestones/Computer-Use/Computer-Use.milestones.org` this way produced 123
+/// errors and zero true positives while two cited files really were absent.
+///
+/// Line number suffixes (`:123`, `:123-456`, `:123-...`) are stripped for
+/// validation, after the emphasis delimiters so that `=path.rs:12=` works.
 fn parse_file_paths(section: Option<OrgSection>, line_index: &LineIndex) -> Vec<FilePath> {
-    let path_re = Regex::new(r"^(\S+)\s*(?:-\s*(.+))?$").unwrap();
+    // A dash flanked by whitespace: em dash, en dash, or ASCII hyphen. The
+    // flanking whitespace is what keeps this off hyphens inside a path.
+    let description_re = Regex::new(r"\s+[—–-]\s+").unwrap();
     let line_suffix_re = Regex::new(r":\d+(-\d+|-\.\.\.)?$").unwrap();
 
     section
@@ -500,13 +540,27 @@ fn parse_file_paths(section: Option<OrgSection>, line_index: &LineIndex) -> Vec<
         .filter_map(|item| {
             let text = list_item_text(&item);
             let first_line = text.lines().next()?.trim();
-            let captures = path_re.captures(first_line)?;
-            let raw_path = captures.get(1)?.as_str();
-            let clean_path = line_suffix_re.replace(raw_path, "").to_string();
+
+            let (path_part, description) = match description_re.find(first_line) {
+                Some(separator) => {
+                    let description = first_line[separator.end()..].trim();
+                    (
+                        &first_line[..separator.start()],
+                        (!description.is_empty()).then(|| description.to_string()),
+                    )
+                }
+                None => (first_line, None),
+            };
+
+            let token = path_part.split_whitespace().next()?;
+            let clean_path = line_suffix_re.replace(strip_path_emphasis(token), "").to_string();
+            if clean_path.is_empty() {
+                return None;
+            }
 
             Some(FilePath {
                 path: clean_path,
-                description: captures.get(2).map(|m| m.as_str().to_string()),
+                description,
                 line: line_index.line_for(item.start()),
             })
         })
@@ -751,6 +805,117 @@ mod tests {
         assert_eq!(
             e.falsifying_mutation,
             Some("Deleting handler makes route 404".to_string())
+        );
+    }
+
+    /// Parse a one-milestone document whose Key Source Files section is
+    /// `entries`, and return the extracted `(path, description)` pairs.
+    fn key_source_files(entries: &str) -> Vec<(String, Option<String>)> {
+        let content = format!(
+            "#+TITLE: Test\n\n* Milestones\n\n** M0: Test Milestone\n   \
+             :PROPERTIES:\n   :status: completed\n   :END:\n\n\
+             *** Key Source Files\n{entries}"
+        );
+        let file = StatusFile::parse(&content, &PathBuf::from("test.milestones.org")).unwrap();
+        let milestones = file.find_section("Milestones").unwrap();
+        let section = milestones.subsections[0]
+            .subsections
+            .iter()
+            .find(|s| s.title == "Key Source Files")
+            .unwrap();
+        section
+            .file_paths
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.description.clone()))
+            .collect()
+    }
+
+    /// A hyphen *inside* the path is not the description separator.
+    ///
+    /// The regression: splitting on a bare `-` read
+    /// `=crates/ah-cli/src/use_cmd/desktop/capture.rs=` as the path
+    /// `=crates/ah` with `cli/src/…` as its description, so every hyphenated
+    /// entry — which is nearly all of them, given the `ah-*` crate naming —
+    /// became a false positive under `--check-paths`.
+    #[test]
+    fn test_key_source_path_keeps_hyphens_inside_the_path() {
+        let parsed = key_source_files(
+            "    - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![(
+                "crates/ah-cli/src/use_cmd/desktop/capture.rs".to_string(),
+                Some("screenshot and recording".to_string())
+            )]
+        );
+    }
+
+    /// Org emphasis delimiters are not part of the path.
+    ///
+    /// `=verbatim=` is the house style; `~code~` and `` `code` `` occur too.
+    /// Leaving them on made every quoted entry name a path that cannot exist.
+    #[test]
+    fn test_key_source_path_strips_org_emphasis() {
+        for entry in [
+            "    - =crates/ah-domain-types/src/lib.rs= — module registration\n",
+            "    - ~crates/ah-domain-types/src/lib.rs~ — module registration\n",
+            "    - `crates/ah-domain-types/src/lib.rs` — module registration\n",
+        ] {
+            assert_eq!(
+                key_source_files(entry),
+                vec![(
+                    "crates/ah-domain-types/src/lib.rs".to_string(),
+                    Some("module registration".to_string())
+                )],
+                "emphasis not stripped for entry {entry:?}"
+            );
+        }
+    }
+
+    /// An entry may carry no description at all, and an ASCII ` - ` separator
+    /// works as well as the house em dash. A line-number suffix is stripped
+    /// for validation, and must be stripped *after* the delimiters so that
+    /// `=path.rs:12=` resolves.
+    #[test]
+    fn test_key_source_path_separator_and_suffix_variants() {
+        assert_eq!(
+            key_source_files("    - =crates/ah-cli/src/use_cmd/desktop/ocr.rs=\n"),
+            vec![("crates/ah-cli/src/use_cmd/desktop/ocr.rs".to_string(), None)]
+        );
+        assert_eq!(
+            key_source_files("    - crates/ah-cli/src/main.rs - the CLI entry point\n"),
+            vec![(
+                "crates/ah-cli/src/main.rs".to_string(),
+                Some("the CLI entry point".to_string())
+            )]
+        );
+        assert_eq!(
+            key_source_files("    - =crates/ah-cli/src/main.rs:12-34= — a range\n"),
+            vec![(
+                "crates/ah-cli/src/main.rs".to_string(),
+                Some("a range".to_string())
+            )]
+        );
+    }
+
+    /// The extractor must not silently drop entries: a rule that reports "no
+    /// dangling paths" over an empty parse is the failure mode that let two
+    /// deleted files stay cited for eight months.
+    #[test]
+    fn test_key_source_paths_are_all_extracted() {
+        let parsed = key_source_files(
+            "    - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording\n\
+             \x20   - =crates/ah-cli/src/use_cmd/desktop/ocr.rs= — OCR\n\
+             \x20   - crates/ah-domain-types/src/desktop_requests.rs — shared request model\n",
+        );
+        assert_eq!(
+            parsed.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec![
+                "crates/ah-cli/src/use_cmd/desktop/capture.rs",
+                "crates/ah-cli/src/use_cmd/desktop/ocr.rs",
+                "crates/ah-domain-types/src/desktop_requests.rs",
+            ]
         );
     }
 }

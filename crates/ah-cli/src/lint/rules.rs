@@ -93,6 +93,19 @@ pub fn lint(
     result
 }
 
+/// Run *only* the Key Source Files path-existence rule.
+///
+/// `lint(.., check_paths = true)` returns structural errors mixed in with path
+/// errors. A caller that wants to gate on dangling citations specifically must
+/// not be made to fail on unrelated structural debt, nor to pass because it
+/// filtered the message text with a brittle prefix match — so the rule is
+/// exposed on its own. See [`crate::lint::key_source_path_errors`].
+pub fn key_source_paths_only(file: &StatusFile, file_path: &Path) -> LintResult {
+    let mut result = LintResult::default();
+    check_file_paths(file, &mut result, find_repo_root(file_path).as_deref());
+    result
+}
+
 /// Find the repository root by looking for .git directory.
 fn find_repo_root(file_path: &Path) -> Option<std::path::PathBuf> {
     let mut current = file_path.parent()?;

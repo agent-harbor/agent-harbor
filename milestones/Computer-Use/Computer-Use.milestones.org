@@ -1086,15 +1086,29 @@
 
 *** Implementation Details
     The =DesktopSession= struct and its supporting enums (=ExecutionMode=,
-    =DesktopSessionState=, =RemoteViewState=) and =RemoteView= struct are defined in a
-    new =with_desktop= module within =ah-domain-types=.  All types derive
+    =DesktopSessionState=, =RemoteViewState=) and =RemoteView= struct are defined in the
+    =desktop_session= module within =ah-domain-types=.  All types derive
     =Serialize= / =Deserialize= with =camelCase= field renaming to match the spec JSON
     contract.  A =validate()= method checks that required string fields are non-empty.
     Three unit tests cover: valid/invalid JSON deserialization (schema validation),
     remote-view state changes preserving =session_id=, and empty-field rejection.
 
+    *Correction (2026-09-20): this milestone named the wrong module, from birth.*
+    The paragraph above and the Key Source File below both said
+    =with_desktop.rs=, and no such file has ever existed — the commit that
+    implemented this milestone (=2480e7a17=) created =desktop_session.rs=, which
+    is what the Verification pointer has always cited. The name appears to have
+    been carried over from the spec's =with_desktop_new= / =with_desktop_list= /
+    =with_desktop_kill= MCP tools (=specs/Computer-Use/Computer-Use.md=), which
+    are a different, still-unimplemented surface (see M2.d's Outstanding Tasks).
+    *The deliverables themselves are unaffected and remain true*: all ten
+    contract fields, =validate()=, and the three unit tests are present in
+    =desktop_session.rs=. Only the citation was wrong. It survived because
+    =ah lint --check-paths= could not see it — see M2.e's correction note for
+    why, and for the parser fix that now reports it.
+
 *** Key Source Files
-    - =crates/ah-domain-types/src/with_desktop.rs= — DesktopSession types, validation, and tests
+    - =crates/ah-domain-types/src/desktop_session.rs= — DesktopSession types, validation, and tests
     - =crates/ah-domain-types/src/lib.rs= — module registration
 
 ** M1.a2: Session supervisor lifecycle smoke
@@ -1417,13 +1431,13 @@
 
 ** M2.e: Linux screenshot and recording
    :PROPERTIES:
-   :status: done
+   :status: partially_completed
    :depends_on: M2.d M1.c
    :END:
 
 *** Deliverables
     - [X] Implement `desktop_screenshot` and recording for Linux sessions.
-    - [X] Expose remote-view session start, stop, and status through the public CLI and MCP surfaces using the provider-neutral contract from M1.d.
+    - [-] Expose remote-view session start, stop, and status through the public CLI and MCP surfaces using the provider-neutral contract from M1.d. *Shipped, then deliberately retired by a later spec; absent today.* This box was =[X]= and was honest when written — commit =4a682252c= ("M2.e — Linux screenshot and recording") added =remote_view_cmd.rs= with the =remote-view-start= / =remote-view-stop= / =remote-view-status= subcommands and the =desktop_remote_view_start= / =_stop= / =_status= MCP tools. Commit =d8f2a5e82= (Interactive-Login-Requests M6) then deleted all six, on purpose, and nobody came back to this milestone. It is downgraded rather than unticked because the work was really done; what changed is the product, not the record. See Implementation Details for what replaced it and why re-adding it in this shape is forbidden.
     - [X] Standardize artifact metadata for screenshots, videos, and OCR output against the M1.c manifest schema.
 
 *** Verification
@@ -1438,13 +1452,64 @@
 *** Implementation Details
     The =screenshot= subcommand captures the sway display via =grim= and
     writes a PNG artifact.  Recording uses =wf-recorder= (or FFmpeg
-    fallback) to produce MP4 segments.  The =remote-view= subcommand
-    manages RustDesk session start/stop/status through the provider-neutral
-    contract.  All artifacts are registered in the M1.c manifest schema.
+    fallback) to produce MP4 segments.  All artifacts are registered in the
+    M1.c manifest schema.
+
+    *Correction (2026-09-20): the remote-view CLI/MCP surface this milestone
+    ticked no longer exists, and M3.d was right about it.* The sentence that
+    stood here — "the =remote-view= subcommand manages RustDesk session
+    start/stop/status through the provider-neutral contract" — described code
+    that had been deleted on 2026-07-16. M3.d's blocking clause ("there
+    is no =ah desktop remote-view= command at all"; =RustdeskProvider= "is
+    declared as a module in =mod.rs= and called from nowhere") is the accurate
+    reading of the tree, and this milestone was the stale one.
+
+    *Measured, not inferred.* =ah desktop --help= lists 36 entries (35
+    subcommands plus =help=) and none of them is a remote-view verb; the hidden
+    =internal-session-host= is not one either. The MCP server, spoken to over
+    its real stdio transport (=initialize=, =notifications/initialized=,
+    =tools/list=), returns *26 tools*, none matching =remote= or =view=.
+    =RustdeskProvider= has exactly one reference in the whole workspace —
+    =pub mod rustdesk_provider;= at =mod.rs=:40 — so it is reachable only from
+    its own unit tests.
+
+    *What replaced it.* The removal was deliberate and is spec-backed:
+    =specs/Interactive-Login-Requests.md= §"Guarantees That Fix Current Bugs"
+    #2/#3 retire the globally reachable ad-hoc remote-view session and the
+    single global =ah-remote-view-state.json= in favour of a request-id-keyed,
+    owner-authorized surface reached through =/novnc/{request_id}/…=. The
+    *transports* were kept — =wayvnc_provider= is live and is driven by
+    =login_session_cmd.rs= — but their ownership moved to the request.
+
+    *Re-adding the old shape is not merely undesirable, it is gated.*
+    =crates/ah-cli/tests/login_request_m6.rs::verify_no_global_remote_view_state_remains=
+    fails the build if =RemoteViewStartArgs=, =RemoteViewStopArgs= or
+    =RemoteViewStatusArgs= reappear anywhere in =ah-cli/src= or
+    =ah-rest-server/src=. So this deliverable cannot be closed by restoring the
+    deleted file; it has to be re-earned in the session-scoped shape (see
+    Outstanding Tasks).
+
+    *Why the dangling citation below survived two months unnoticed.* =ah lint
+    --check-paths= is the mechanism the milestone spec names for exactly this
+    (=specs/Public/Milestones-Files.md= §"Path Validation"), and it was running
+    but useless: its extractor kept the Org =verbatim= delimiters and split the
+    description on a bare =-=, so it read =crates/ah-cli/src/…= as the path
+    =crates/ah= and truncated every hyphenated entry. On this file that produced
+    *123 errors and zero true positives*, and the two genuinely missing files
+    were invisible inside the noise — indistinguishable from 121 false alarms,
+    because a truncated fragment "does not exist" just as loudly as a deleted
+    file. The extractor is fixed in =crates/ah-cli/src/lint/parser.rs=; the same
+    command on the same file now reports *2 errors, both real*.
 
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording
-    - =crates/ah-cli/src/use_cmd/desktop/remote_view_cmd.rs= — remote-view CLI surface
+    - =crates/ah-cli/src/use_cmd/desktop/wayvnc_provider.rs= — the surviving remote-view transport (Linux wlroots/VNC), owned by the login request rather than globally reachable
+    - =crates/ah-cli/src/use_cmd/desktop/rustdesk_provider.rs= — the provider-neutral =RemoteViewOperations= implementation for RustDesk; a state-tracking stub, and currently unreferenced outside its own tests
+    - =crates/ah-cli/tests/login_request_m6.rs= — the gate that forbids restoring the deleted global surface
+
+*** Outstanding Tasks
+    - [ ] Re-expose remote-view start/stop/status on the public CLI and MCP surfaces in a *session-scoped* shape — keyed by =sessionId= from M1.a1's =DesktopSession= contract, mirroring how Interactive-Login-Requests keys its surface by request id — rather than restoring the global =remote_view_cmd.rs= that =login_request_m6.rs= forbids. This is the fourth of M3.d's four RustDesk clauses.
+    - [ ] Give =RustdeskProvider= a real implementation before wiring it to a public verb. It currently reports =Connected= with a placeholder =host_pid= of =0= without launching anything, so routing a CLI verb to it today would ship a command that reports success having done nothing.
 
 ** M2.f: Linux OCR and visual fallback
    :PROPERTIES:
@@ -3337,7 +3402,7 @@
 
 *** Deliverables
     - [X] Implement screenshot and recording for the managed-permission macOS image. *Implemented, routed through the isolated session, and measured on a freshly built guest.* =ah desktop screenshot= and =ah desktop record --duration= were =bail!("only implemented for Linux")= on every non-Linux platform before this milestone; they now capture through =screencapture(1)= — Apple's own front-end to ScreenCaptureKit — dispatched into the managed image's long-lived =agent-harbor= Aqua session as the same signed-bundle LaunchAgent M3.c established, and they describe what they captured with the M1.c artifact manifest, reused unchanged. Measured on a freshly built guest (macOS 26.5 / 25F71, arm64, =--no-graphics=): a *2048x1536 PNG* of the isolated session's desktop, and a *2048x1536 H.264 recording of 2.97 s* in a QuickTime container. M3.c's outstanding task "=screenshot= and =record= still run in the caller's context" is closed by this.
-    - [-] Reuse upstream RustDesk as the intervention path through the provider-neutral contract. *Blocked, on four clauses that are asserted rather than described.* M3.c named three; this milestone adds the fourth, which is the one that matters most to the milestone's own wording ("connect through the RustDesk web client"): there is no =ah desktop remote-view= command at all. =RustdeskProvider= is declared as a module in =mod.rs= and called from nowhere, so even a Darwin-buildable RustDesk driven by a real (non-stub) provider would have no public entry point a web client could be pointed at. See Implementation Details for the full list and what unblocking it costs.
+    - [-] Reuse upstream RustDesk as the intervention path through the provider-neutral contract. *Blocked, on four clauses that are asserted rather than described.* M3.c named three; this milestone adds the fourth, which is the one that matters most to the milestone's own wording ("connect through the RustDesk web client"): there is no =ah desktop remote-view= command at all. =RustdeskProvider= is declared as a module in =mod.rs= and called from nowhere, so even a Darwin-buildable RustDesk driven by a real (non-stub) provider would have no public entry point a web client could be pointed at. See Implementation Details for the full list and what unblocking it costs. *Confirmed 2026-09-20, and the conflict it implied is resolved in this milestone's favour rather than M2.e's:* M2.e carried an =[X]= claiming that very surface was exposed. Re-measured against the tree — =ah desktop --help=, a real =tools/list= against the MCP stdio server, and a workspace-wide search for =RustdeskProvider= — this clause is correct and M2.e's box was stale, describing code that commit =d8f2a5e82= deliberately deleted. M2.e is now =partially_completed= with that deliverable at =[-]=.
 
 *** Verification
     - test_name: just computer-use-macos-isolated-screenshot-recording
