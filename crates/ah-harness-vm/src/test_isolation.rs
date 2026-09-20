@@ -2631,20 +2631,136 @@ echo AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK head={baseline_head}"#
         )
     }
 
+    /// Absolute path of a `tar` that implements the GNU long options the
+    /// legacy tracked-archive regression pins.
+    ///
+    /// Naming the program `tar` and letting something else resolve it is not
+    /// portable, and the two resolutions this regression used disagreed with
+    /// each other on two of the three CI platforms:
+    ///
+    /// * `Command::new("tar")` searches the **test process** `PATH`. On
+    ///   Windows that finds `C:\Windows\System32\tar.exe`, which is
+    ///   libarchive's bsdtar and answers
+    ///   `tar.exe: Option --no-overwrite-dir is not supported`.
+    /// * `bash -lc` runs a **login** shell. On Darwin `/etc/profile`
+    ///   evaluates `/usr/libexec/path_helper -s`, which rebuilds `PATH` with
+    ///   `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` in *front* of
+    ///   everything the process inherited. The macOS CI runner inherits GNU
+    ///   tar at `PATH` position 126 and `/usr/bin` last, so the login shell
+    ///   silently substitutes `/usr/bin/tar` — bsdtar again, which answers
+    ///   `tar: Option --verbatim-files-from is not supported` and writes a
+    ///   zero-byte archive.
+    ///   <https://ss64.com/mac/path_helper.html>
+    ///
+    /// Resolving the binary once, here, and handing that absolute path to
+    /// every `tar` invocation of a test makes create, extract and list
+    /// provably the same program on every host, independent of shell startup
+    /// semantics. The process `PATH` is searched first because that is the
+    /// environment the rest of the test runs in; the login shell is consulted
+    /// only as a fallback, because on Windows the MSYS GNU tar is reachable
+    /// through `/etc/profile` even when the Windows `PATH` does not list it.
+    ///
+    /// Every candidate is confirmed with `--version` before it is accepted, so
+    /// a bsdtar encountered on either search path is rejected rather than
+    /// used.
+    #[cfg(test)]
+    fn gnu_tar_program() -> &'static Path {
+        static RESOLVED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+        fn is_gnu_tar(candidate: &Path) -> Result<bool, String> {
+            let output = std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map_err(|error| error.to_string())?;
+            Ok(output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
+        }
+
+        RESOLVED
+            .get_or_init(|| {
+                let mut rejected: Vec<String> = Vec::new();
+                let path_var = std::env::var_os("PATH").unwrap_or_default();
+                for directory in std::env::split_paths(&path_var) {
+                    for stem in ["tar", "gtar"] {
+                        let mut candidate = directory.join(stem);
+                        if cfg!(windows) {
+                            candidate.set_extension("exe");
+                        }
+                        if !candidate.is_file() {
+                            continue;
+                        }
+                        match is_gnu_tar(&candidate) {
+                            Ok(true) => return candidate,
+                            Ok(false) => {
+                                rejected.push(format!("{}: not GNU tar", candidate.display()))
+                            }
+                            Err(error) => {
+                                rejected.push(format!("{}: {error}", candidate.display()))
+                            }
+                        }
+                    }
+                }
+
+                // Fallback: ask a login shell, which is how the Windows leg of
+                // this regression has been reaching the MSYS GNU tar. The
+                // answer is translated back through `cygpath -m` where that
+                // exists, because a MSYS `/usr/bin/tar` is not a path the
+                // Windows process loader can open.
+                let lookup = "p=$(command -v tar) || exit 1; \
+                              if command -v cygpath >/dev/null 2>&1; \
+                              then cygpath -m \"$p\"; \
+                              else printf '%s\\n' \"$p\"; fi";
+                match std::process::Command::new("bash").arg("-lc").arg(lookup).output() {
+                    Ok(output) if output.status.success() => {
+                        let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !resolved.is_empty() {
+                            let candidate = std::path::PathBuf::from(&resolved);
+                            match is_gnu_tar(&candidate) {
+                                Ok(true) => return candidate,
+                                Ok(false) => {
+                                    rejected.push(format!("{resolved} (login shell): not GNU tar"))
+                                }
+                                Err(error) => {
+                                    rejected.push(format!("{resolved} (login shell): {error}"))
+                                }
+                            }
+                        }
+                    }
+                    Ok(output) => rejected.push(format!(
+                        "login shell `command -v tar` exited with {}",
+                        output.status
+                    )),
+                    Err(error) => rejected.push(format!("login shell lookup failed: {error}")),
+                }
+
+                panic!(
+                    "this regression pins GNU-only tar options and therefore requires GNU tar; \
+                     rejected candidates: [{}]",
+                    rejected.join("; ")
+                );
+            })
+            .as_path()
+    }
+
     // Retained only for the focused regression that proves the predecessor's
     // tracked-byte archive excluded ignored and untracked sparse files. The
     // production transfer now archives a checkout produced by
     // `build_isolated_git_snapshot`, which has stronger Git-state invariants.
+    //
+    // `tar_program` is the shell spelling of [`gnu_tar_program`]. The option
+    // set is deliberately unchanged: it is exactly what this regression pins,
+    // and pinning it is only meaningful against a tar that implements it.
     #[cfg(test)]
-    fn legacy_git_tracked_archive_command(host_workspace: &Path) -> String {
+    fn legacy_git_tracked_archive_command(host_workspace: &Path, tar_program: &str) -> String {
         let host_workspace = shell_escape(&host_workspace.display().to_string());
+        let tar = shell_escape(tar_program);
         format!(
             r#"git -C {host_workspace} ls-files -z --cached --recurse-submodules | \
 while IFS= read -r -d '' tracked_path; do
   if [[ -e {host_workspace}/"$tracked_path" || -L {host_workspace}/"$tracked_path" ]]; then
     printf '%s\0' "$tracked_path"
   fi
-done | tar -C {host_workspace} --null --verbatim-files-from --no-recursion --files-from - -cf -"#
+done | {tar} -C {host_workspace} --null --verbatim-files-from --no-recursion --files-from - -cf -"#
         )
     }
 
@@ -3624,7 +3740,14 @@ fi"#
             .expect("dirty executable mode");
             std::fs::remove_file(ws.path().join("deleted.rs")).expect("delete tracked file");
 
-            let archive_command = legacy_git_tracked_archive_command(ws.path());
+            // One explicitly resolved GNU tar for create, extract and list.
+            // Before this, create ran under `bash -lc` (a login shell) while
+            // extract and list ran under the process `PATH`; on Darwin those
+            // are different programs, because `/etc/profile` runs
+            // `path_helper` and hoists `/usr/bin` — bsdtar — to the front.
+            let tar = gnu_tar_program();
+            let archive_command =
+                legacy_git_tracked_archive_command(ws.path(), &tar.display().to_string());
             let archive_path = ws.path().join("workspace.tar");
             let archive_output = std::process::Command::new("bash")
                 .arg("-lc")
@@ -3636,14 +3759,14 @@ fi"#
                 .expect("create tracked archive");
             let extracted = ws.path().join("extracted");
             std::fs::create_dir(&extracted).expect("extraction root");
-            let extract_output = std::process::Command::new("tar")
+            let extract_output = std::process::Command::new(tar)
                 .arg("-C")
                 .arg(&extracted)
                 .args(["--no-same-owner", "--no-overwrite-dir", "-xf"])
                 .arg(&archive_path)
                 .output()
                 .expect("extract tracked archive");
-            let listing_output = std::process::Command::new("tar")
+            let listing_output = std::process::Command::new(tar)
                 .arg("-tf")
                 .arg(&archive_path)
                 .output()
@@ -3873,7 +3996,14 @@ fi"#
             // is why the archive step reported success right before this.
             // Both spellings are fixed here rather than only the one that failed.
             let bash_path = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
-            let archive_command = legacy_git_tracked_archive_command(&workspace);
+            // One explicitly resolved GNU tar for both steps. Routing both
+            // through `bash -lc` made them the same binary as each other, but
+            // it did not make that binary a *GNU* tar: on Darwin the login
+            // shell's `/etc/profile` runs `path_helper`, which hoists
+            // `/usr/bin` to the front of `PATH`, so both steps became bsdtar
+            // and the create step failed on `--verbatim-files-from`.
+            let tar_program = bash_path(gnu_tar_program());
+            let archive_command = legacy_git_tracked_archive_command(&workspace, &tar_program);
             run(
                 "tracked archive",
                 std::process::Command::new("bash").arg("-lc").arg(format!(
@@ -3881,15 +4011,12 @@ fi"#
                     shell_escape(&bash_path(&archive_path))
                 )),
             );
-            // Extract with the same shell — and therefore the same `tar` — that
-            // produced the archive. `Command::new("tar")` resolves against the
-            // host `PATH`, which on Windows finds `C:\Windows\System32\tar.exe`
-            // (bsdtar) before the GNU tar the archive command used, and bsdtar
-            // rejects the GNU-only flag this regression pins:
+            // Extract with the same explicitly resolved GNU tar that produced
+            // the archive. `Command::new("tar")` resolves against the host
+            // `PATH`, which on Windows finds `C:\Windows\System32\tar.exe`
+            // (bsdtar) before any GNU tar, and bsdtar rejects the GNU-only
+            // flag this regression pins:
             // "tar.exe: Option --no-overwrite-dir is not supported".
-            // Going back through `bash` makes create and extract provably the
-            // same binary; on Unix both spellings already resolve to GNU tar,
-            // so the executed command is unchanged there.
             //
             // `--force-local` is needed for the same reason: GNU tar reads
             // `host:path` in `-f` as a remote rmt archive, so a Windows
@@ -3900,7 +4027,8 @@ fi"#
             run(
                 "archive extraction",
                 std::process::Command::new("bash").arg("-lc").arg(format!(
-                    "tar -C {} --no-same-owner --no-overwrite-dir --force-local -xf {}",
+                    "{} -C {} --no-same-owner --no-overwrite-dir --force-local -xf {}",
+                    shell_escape(&tar_program),
                     shell_escape(&bash_path(&extracted)),
                     shell_escape(&bash_path(&archive_path)),
                 )),
