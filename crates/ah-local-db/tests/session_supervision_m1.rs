@@ -3894,12 +3894,46 @@ fn legacy_session(id: &str, status: &str) -> SessionRecord {
     }
 }
 
+/// Create and return an org this fixture exclusively owns.
+///
+/// `classify_legacy_sessions` deliberately classifies EVERY session in the
+/// caller's org — that is the migration's contract, and the cutover has no
+/// smaller unit to work on. A fixture that asserts an exact classified count
+/// therefore must not sit in the default org: the `just` test target hands the
+/// whole run ONE ephemeral PostgreSQL database, and other suites seed sessions
+/// into org zero there (`ah-local-db`'s own
+/// `session_delivery_operations::tests::postgres_claim_crash_recovery_quarantines_ambiguity_and_finalizes_once`
+/// seeds eight). Sharing org zero made the exact count depend on scheduling
+/// order rather than on the classifier. Owning an org keeps the assertion
+/// exact — the only form that can still catch an over- or under-classifying
+/// migration — without weakening it or changing production semantics.
+///
+/// `sessions.org_id` carries a foreign key to `orgs(id)`, so the row has to
+/// exist before any session can reference it; this mirrors the org-seeding
+/// helpers already used by the OT* and tenant-to-org suites.
+async fn owned_org(db: &Database, backend: &str) -> Result<TenantContext> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let sql = if backend == "postgres" {
+        "INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)"
+    } else {
+        "INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)"
+    };
+    sqlx::query(sql)
+        .bind(&id)
+        .bind(&id)
+        .bind(&id)
+        .execute(db.pool())
+        .await
+        .with_context(|| format!("seed fixture-owned org on {backend}"))?;
+    Ok(TenantContext::new(ah_local_db::TenantId::new(id)?))
+}
+
 #[tokio::test]
 async fn test_session_supervision_legacy_migration_fail_closed() -> Result<()> {
     let log = TestLog::new("test_session_supervision_legacy_migration_fail_closed");
     let result: Result<()> = async {
         for (backend, db) in databases(&log).await? {
-            let tenant = TenantContext::default();
+            let tenant = owned_org(&db, backend).await?;
             let sessions = SessionStore::new(db.pool(), &tenant);
             let completed_id = unique(&format!("legacy-completed-{backend}"));
             let running_id = unique(&format!("legacy-running-{backend}"));
