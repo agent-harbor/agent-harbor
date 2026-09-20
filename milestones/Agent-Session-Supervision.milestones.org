@@ -2501,6 +2501,22 @@
   actual producer boundary, retain matching requests after wrong-type rejection,
   and preserve separate shared wire-string routing. This batch passed Ar9j2x.
 
+  *Correction, 2026-09-20.* The narrative in this checkpoint and the paragraphs
+  below claim passes for tests that **do not exist in this tree**:
+  =acp_observation_prompt_response_identity_preserves_json_type=,
+  =acp_observation_standalone_negotiated_identity=,
+  =acp_observation_source_provenance_before_rewrite=,
+  =acp_observation_shared_negotiated_routing=,
+  =acp_observation_binding_cancellation_and_collisions= and
+  =acp_observation_pending_enrichment_rejects_conflicting_state=. A repository-wide
+  search finds no function of any of those names, prefixed or bare. They were
+  written on the abandoned campaign branch, whose =ah-agents=, =ah-recorder= and
+  =ah-tui= changes were never ported; the port carried the claims without the
+  code. The gate identifiers (=Ar9j2x=, =bOHLwc=, =dDPpVa=) refer to runs against
+  that branch and cannot be reproduced here. The corresponding Verification
+  entries are now =pending= with their prior status preserved as an annotation.
+  This prose is retained as provenance; it is not evidence of current coverage.
+
   Its earlier lower
   gate =focused-package-h8hS3e.log= (9255B) is BUILD-ONLY RED: zero tests executed,
   E0308 at =acp_pool.rs:603= (fixture std Command versus owned child's Tokio
