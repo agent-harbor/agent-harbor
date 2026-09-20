@@ -2866,6 +2866,17 @@
     - [x] Persist =SessionContinuationOperation=, authenticated initiator/approval, =TargetExecutionProfile= generation, content-addressed =AhrContinuationCheckpoint=, and source/target =ExecutorSessionAssignment= state with SQLite/PostgreSQL parity; atomically create every fork child/branch/resource intent before allocation and derive all effect ids from one root idempotency key.
 
 *** Verification
+    The 77 entries below whose evidence named the =ah-test-paths= runtime
+    snapshot/publication driver subsystem or the deleted Windows DIY shell
+    test scripts are demoted to =pending=. They were verified only against
+    that abandoned infrastructure: upstream never adopted the snapshot driver
+    and deleted the Windows DIY provisioning system in =c1eb1c9c8=, so none
+    of those targets exists in this tree or upstream. Their =file:= pointers
+    are removed and the prior status text is retained verbatim after the
+    =pending= token. Restoring them would mean resurrecting infrastructure
+    the project deliberately dropped; they are recorded intent, not work to
+    re-verify as written.
+
     - test_name: test_assignment_admission_serializes_terminal
       description: Agent Session Supervision §3 and §7.7; pause after validated source and before INSERT, prove exact owned PostgreSQL blocking and independent file-backed WAL SQLite writer exclusion, then verify terminal-first rejects stale admission without insertion.
       file: crates/ah-local-db/tests/support/assignment_admission.rs
@@ -3053,18 +3064,15 @@
 
     - test_name: test_runtime_nextest_hosted_targets_require_exact_scope_and_nonbrowser_environment
       description: Agent Session Supervision §9.1 verification prerequisite; admit only the four exact migration/platform/REST targets, reject broad/mixed/duplicate/unsupported selectors, preserve platform workspace/config/profile and sidecar ownership, and reject browser-enabled REST admission. Configured shell routing retains missing-seed and no-fallback controls.
-      file: crates/ah-test-paths/src/runtime_driver/nextest.rs
-      status: passing 2026-09-17; composed parser6/6,0skips,0.419s with93 selection-filtered. Original shell receipt retains authorized CHANGED8/NEW2; independent final-source routing preserves all matrix controls with no unexpected mutation. All99 projected library tests and nine final scoped hooks pass; exact six-file fix landed a55563edc. Full runtime161/165 remains RED, not replaced by this bounded result.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-17; composed parser6/6,0skips,0.419s with93 selection-filtered. Original shell receipt retains authorized CHANGED8/NEW2; independent final-source routing preserves all matrix controls with no unexpected mutation. All99 projected library tests and nine final scoped hooks pass; exact six-file fix landed a55563edc. Full runtime161/165 remains RED, not replaced by this bounded result.
 
     - test_name: test_runtime_nextest_canonical_hosted_context_rejects_before_admission
       description: Agent Session Supervision §9.1 verification prerequisite; invoke CanonicalRequest validation and prove nonbrowser policy rejection precedes tool policy and target/root allocation, preserving the exact before/after directory inventory.
-      file: crates/ah-test-paths/src/runtime_driver/canonical/tests.rs
-      status: passing 2026-09-17; configured parser6/6 and independent projected library99/99 with unchanged deadlines; real fixed-launcher regression verifies actual ambient-environment forwarding. Included in independently landed a55563edc, not M1/full-suite acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-17; configured parser6/6 and independent projected library99/99 with unchanged deadlines; real fixed-launcher regression verifies actual ambient-environment forwarding. Included in independently landed a55563edc, not M1/full-suite acceptance.
 
     - test_name: e2e_canonical_fixed_launcher_rejects_foreign_manifest_and_tools_before_mutation
       description: Agent Session Supervision §9.1 verification prerequisite; existing real fixed-launcher boundary campaign now includes present-empty and value1 AHPR_BROWSER_E2E selecting hosted_boot_pg, exact diagnostic/status and unchanged root inventory, alongside all original foreign-image/tool/manifest/unknown-option controls.
-      file: crates/ah-test-paths/tests/support/runtime_driver_canonical.rs
-      status: passing 2026-09-17; configured1/1,65 selection-filtered,7.756s and independent projected case11.513s under original35s budget. Initial nonexistent-target operator error101 and exact root retirement remain preserved. Exact admission slice landed a55563edc after nine passing hooks; separate full runtime161/165 remains RED.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-17; configured1/1,65 selection-filtered,7.756s and independent projected case11.513s under original35s budget. Initial nonexistent-target operator error101 and exact root retirement remain preserved. Exact admission slice landed a55563edc after nine passing hooks; separate full runtime161/165 remains RED.
 
     - test_name: test_current_additive_fingerprint_authenticates_contracted_supervision_shape
       description: Agent Session Supervision §3 and §12; real mandatory PostgreSQL migration authenticates the four supervision tables and immutable-capsule trigger function in the product additive catalog, not placeholder fixtures.
@@ -3118,8 +3126,7 @@
 
     - test_name: test_runtime_nextest_local_db_requires_exact_supervision_target
       description: Agent Session Supervision §9.1 verification prerequisite; native parsing admits only the explicit session_supervision_m1 target and rejects missing, broad, mixed, duplicate and bypass selectors. Configured shell regressions additionally preserve missing-seed rejection and native failure without legacy fallback.
-      file: crates/ah-test-paths/src/runtime_driver/nextest.rs
-      status: passing 2026-09-16; candidate parser4/4 in0.865s including setup overhead, UUID05852537-f0ae-4cea-8ecc-5749a1476fa5; routing target also passes. Final native ledger publishes402artifacts with actual AWS-LC/SQLite/ring linked directories and400data files; compiler retirement and both exact runtime-root absences are independently verified.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-16; candidate parser4/4 in0.865s including setup overhead, UUID05852537-f0ae-4cea-8ecc-5749a1476fa5; routing target also passes. Final native ledger publishes402artifacts with actual AWS-LC/SQLite/ring linked directories and400data files; compiler retirement and both exact runtime-root absences are independently verified.
 
     - test_name: test_windows_classifier_partial_retirement_never_revisits_resolved_aliases
       description: Agent Session Supervision §9.1 exact cleanup ownership; resolve an owned, absent or foreign final alias, encounter genuine staging-reader contention, then preserve the recreated final name on retry. Same-handle verification blocks actual rename/unlink attempts; a returned error after the last unlink releases the anchor on retry without revisiting either name.
@@ -3133,28 +3140,23 @@
 
     - test_name: test_production_allocators_preserve_distinct_native_directory
       description: Agent Session Supervision §9.1 native test-runtime prerequisite; real Python and PS5.1 production allocators/readers preserve significant native directory identity with an existing ordinary decoy. Companion tests pin language-specific precedence, ordinary and missing-native behavior, exclusive collision handling, actual PS deletion and native exception cleanup; lower fault injection is not substituted for higher native proof.
-      file: scripts/tests/test-windows-just-shell.py
-      status: passing 2026-09-14; final22 lower tests4.419s under already-verbatim parent TEMP, helper-body-only counterfactual two physical-namespace failures0.302s. Separate earlier USERPROFILE-startup fixture failure/denied rdz_wjd2 cleanup hold remains documented; independent review and full-suite gates open.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14; final22 lower tests4.419s under already-verbatim parent TEMP, helper-body-only counterfactual two physical-namespace failures0.302s. Separate earlier USERPROFILE-startup fixture failure/denied rdz_wjd2 cleanup hold remains documented; independent review and full-suite gates open.
 
     - test_name: test_runtime_public_resolvers_fail_closed_before_viable_stale_fallbacks
       description: Agent Session Supervision §9.1 shared lookup authority; actual child resolver calls distinguish inactive, valid and invalid snapshots, reject viable stale/missing/foreign fallbacks and wrong profile/type, and remap removed originals. The same focused run checks native PATH preservation, target selection and legacy schemas.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-16; driver-hMY79j/driver-1xKo4Q four selected checks pass, UUID13659e3c-9b4d-44be-a271-18c055fe90c9; both owners physically retired and exact roots absent. Independent review pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-16; driver-hMY79j/driver-1xKo4Q four selected checks pass, UUID13659e3c-9b4d-44be-a271-18c055fe90c9; both owners physically retired and exact roots absent. Independent review pending.
 
     - test_name: test_canonical_clean_batches_preserve_large_native_package_inventory
       description: Agent Session Supervision §9.1 actual large-graph build transport; preserves every ordered package across bounded native UTF-16/quoted cleanup commands and rejects oversized or invalid individual arguments without dropping invalidation.
-      file: crates/ah-test-paths/src/runtime_driver/canonical/tests.rs
-      status: passing 2026-09-16; driver-zQwLju/driver-lcCeJM selected check passes1/1; subsequent real AH build executes all four cleanup batches successfully. Independent review pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-16; driver-zQwLju/driver-lcCeJM selected check passes1/1; subsequent real AH build executes all four cleanup batches successfully. Independent review pending.
 
     - test_name: test_runtime_manifest_large_source_inventory_remains_bounded_and_complete
       description: Agent Session Supervision §9.1 complete source evidence; reader preserves the full large source map beyond the old16MiB capacity and still rejects input exceeding its finite64MiB bound before parsing. The real AH graph supplies separate integration evidence.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-16; driver-CVu9gk/driver-mXx8qj1/1, full source-map equality and oversized metadata rejection; both actual owner retirements/root absence confirmed. Independent review pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-16; driver-CVu9gk/driver-mXx8qj1/1, full source-map equality and oversized metadata rejection; both actual owner retirements/root absence confirmed. Independent review pending.
 
     - test_name: test_runtime_nextest_owner_units_require_closed_targets_filters_and_sidecar_policy
       description: Agent Session Supervision §9.1 closed CLI12/daemon2/TUI11 admission rejects absent, wrong, duplicate, broad and mixed selectors/filter bypasses; reviewed sidecars are independent of private AH ownership, while helper-free metadata restrictions and the existing private-workload integration route remain intact.
-      file: crates/ah-test-paths/src/runtime_driver/nextest.rs
-      status: passing 2026-09-16; focused parser3/3 and independent normal configured runtime162/162, UUIDd45aded7-2b64-4682-8cb2-98a1d05789fc, native retirement verified. Additional concurrent-default14failures/2timeouts remain OPEN; see unit-review-findings.md.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-16; focused parser3/3 and independent normal configured runtime162/162, UUIDd45aded7-2b64-4682-8cb2-98a1d05789fc, native retirement verified. Additional concurrent-default14failures/2timeouts remain OPEN; see unit-review-findings.md.
 
     - test_name: just test-rust-runner-regression
       description: Agent Session Supervision §9.1 all Windows CLI/daemon/TUI package requests reach the rejecting native parser; missing seed, mixed/broad selectors and explicit parser failure cannot fall through unsafe legacy setup. Existing profile, lock, child-log and alias-authority checks remain; this does not admit arbitrary package selections.
@@ -3163,18 +3165,15 @@
 
     - test_name: test_canonical_private_workload_is_nested_without_replacing_postgres_owner
       description: Agent Session Supervision §9.1 lower composition boundary; creates a strict nested AH state/temp namespace without changing the enclosing driver layout or PostgreSQL URL. Real ownership and the outer cold-daemon probe remain required integration gates; equal-depth ambiguity rejection is unchanged.
-      file: crates/ah-test-paths/src/runtime_driver/canonical/tests.rs
-      status: passing 2026-09-16; driver-NggCHx/driver-lcRR6S1/1, UUID86eb98e8-5240-4819-b0d0-66a4e84fd836; both actual owner retirements/root absence confirmed. Final-source real AH integration and independent review pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-16; driver-NggCHx/driver-lcRR6S1/1, UUID86eb98e8-5240-4819-b0d0-66a4e84fd836; both actual owner retirements/root absence confirmed. Final-source real AH integration and independent review pending.
 
     - test_name: e2e_windows_shell_verbatim_distinct
       description: Agent Session Supervision §9.1 exact ownership boundary; actual Just/Python/PS5.1 retains outer JSON and both PS transport files with exact live contents in the native significant directory, leaves ordinary decoy untouched, and preserves original20s/native37/streams/console/classifier/retirement/cleanup-order/exact-absence assertions.
-      file: crates/ah-test-paths/tests/support/runtime_driver_windows_shell.rs
-      status: passing 2026-09-14; taib1O6.68s plus ordinary Just37/environment37 controls5.86/6.01s, native3/3 in18.716s on exact standalone6 plus documented37-file runtime composition and fresh seed073014f3. Original5eP40x RED and all broader campaign holds preserved; independent review pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14; taib1O6.68s plus ordinary Just37/environment37 controls5.86/6.01s, native3/3 in18.716s on exact standalone6 plus documented37-file runtime composition and fresh seed073014f3. Original5eP40x RED and all broader campaign holds preserved; independent review pending.
 
     - test_name: test_subtest_failures_and_errors_retain_full_unique_log
       description: Agent Session Supervision §9.1 evidence prerequisite; actual unittest assertion-failure and exception-error subcases retain distinct outcome labels, both complete tracebacks and streams in the parent test's unique log, exact console path/size, and an unsuccessful result. No failure or error becomes an ignored test or successful outcome.
-      file: scripts/tests/test-windows-just-shell.py
-      status: passing 2026-09-14; independently default9/9 in0.028s and focused2/2 in0.006s, old-reporter counterfactual1/2 RED in0.004s preserves original failure/error outcomes and fails missing path/size evidence; all12 configured scoped hooks pass, landed83b15d3fa. No full-suite or M1 acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14; independently default9/9 in0.028s and focused2/2 in0.006s, old-reporter counterfactual1/2 RED in0.004s preserves original failure/error outcomes and fails missing path/size evidence; all12 configured scoped hooks pass, landed83b15d3fa. No full-suite or M1 acceptance.
 
     - test_name: just test-windows-bash-resolution
       description: Agent Session Supervision §9.1 prepared native-test prerequisite; actual production resolver in real PS5.1 selects installed Git Bash for mingw-first/later/cmd/bin layouts without cygpath on PATH, preserves native fallback, rejects installed WSL aliases without execution, and supplements these boundaries with normalized-path classification and Unicode receipts.
@@ -3183,18 +3182,15 @@
 
     - test_name: e2e_windows_shell_verbatim_without_cygpath
       description: Agent Session Supervision §9.1 real native-owner environment boundary retains the original20s deadline, actual native37/forwarded37, connected console, exact streams, no PATH cygpath, pre-retirement classifier query, transport cleanup and exact namespace absence.
-      file: crates/ah-test-paths/tests/support/runtime_driver_windows_shell.rs
-      status: passing 2026-09-14; independently6jKsLx native3/3 with no-cygpath8.153s and existing adapter/environment37 keep-pipes6.305/6.181s, original20s budgets; actual selected Bash/converter bytes and native/PG retirement confirmed, five exact roots absent. Landedaa5655b63. Original D3cv5f implementation and D9a2zk RED retained;128 filtered and broader gates not waived.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14; independently6jKsLx native3/3 with no-cygpath8.153s and existing adapter/environment37 keep-pipes6.305/6.181s, original20s budgets; actual selected Bash/converter bytes and native/PG retirement confirmed, five exact roots absent. Landedaa5655b63. Original D3cv5f implementation and D9a2zk RED retained;128 filtered and broader gates not waived.
 
     - test_name: test_subtest_reporter_preserves_ordinary_unittest_failures_and_errors
       description: Agent Session Supervision §9.1 evidence prerequisite; the same real subcase assertion and exception on an ordinary unittest.TestCase preserve their original failures/errors and tracebacks without crashing the reporter due to a missing durable-log attribute.
-      file: scripts/tests/test-windows-just-shell.py
-      status: passing 2026-09-14; independently default9/9 and focused2/2, actual ordinary nested failures/errors and both tracebacks retained without durable-log attribute; all12 configured scoped hooks pass, landed83b15d3fa. No full-suite or M1 acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14; independently default9/9 and focused2/2, actual ordinary nested failures/errors and both tracebacks retained without durable-log attribute; all12 configured scoped hooks pass, landed83b15d3fa. No full-suite or M1 acceptance.
 
     - test_name: test_publication_fence_first_use_junction_does_not_mutate_destination
       description: Agent Session Supervision §9.1 R3 shared target admission rejects a real first-use junction before any writable lease mutation, preserving complete destination inventory/bytes and native namespace pins. The actual copied-driver campaign additionally observes an empty mandatory build-executor allocation directory before enclosing cleanup and exercises fresh direct real Cargo publication with retained streams/artifact.
-      file: crates/ah-test-paths/src/runtime_driver/publication/tests.rs
-      status: passing 2026-09-11; independent corrected-slice24edms43/43 with0skip after meaningful uzlMsG RED; strict scoped Clippy/configured hooks pass, landed76c888efb; not canonical/M1 acceptance
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent corrected-slice24edms43/43 with0skip after meaningful uzlMsG RED; strict scoped Clippy/configured hooks pass, landed76c888efb; not canonical/M1 acceptance
 
     - test_name: just test-windows-spec-tools
       description: Agent Session Supervision §9.1 verification-tool prerequisite: official pinned archive/executable identity and architecture, atomic publication/reuse/failed replacement, actual PowerShell/Git Bash valid and invalid local-link/prose cases, first effective PATH resolution, and isolated real activation failure before command/cache allocation. ARM64 mapping is lower-layer evidence only.
@@ -3203,63 +3199,51 @@
 
     - test_name: test_publication_fence_forward_receipt_retry_and_late_completion
       description: Agent Session Supervision §9.1 actual sharing-denied receipt rename/readback retains the same lease and original outcome, forward persistence permits exact retry, and an old completer cannot overwrite a replacement generation. Additional same-module schema/native-target/native-pending/query controls and the expanded real copied Cargo campaign are qualified in publication-fence-F1-20260911.md.
-      file: crates/ah-test-paths/src/runtime_driver/publication/tests.rs
-      status: passing 2026-09-11; independent corrected-slice24edms43/43 with0skip; same-lease forward retry/original outcomes and late-generation denial verified, landed76c888efb; not canonical/M1 acceptance
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent corrected-slice24edms43/43 with0skip; same-lease forward retry/original outcomes and late-generation denial verified, landed76c888efb; not canonical/M1 acceptance
 
     - test_name: test_owned_build_native_failures_preserve_original_causes
       description: Agent Session Supervision §9.1 actual CreateProcess missing-image OS2 and output-open OS5 errors cross BuildTransaction diagnostics without losing native kind/source or exact output paths; logs survive exact fixture cleanup.
-      file: crates/ah-test-paths/src/runtime_driver/owned_build/tests.rs
-      status: passing 2026-09-11; corrected-source independent isolated h8jKpI37/37 and configured hooks pass; bounded owned-build511614cd5 landed
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; corrected-source independent isolated h8jKpI37/37 and configured hooks pass; bounded owned-build511614cd5 landed
 
     - test_name: test_owned_build_pending_transport_retries_exact_owner_and_original_outcome
       description: Agent Session Supervision §9.1 synthetic pending-transport states retain a real live exact Job through BuildExecutionError.into_cause; typed retry physically signals the retained process before fallback and returns original37 or OS5, then preserves outputs and reclaims its exact root. This is not an observed production retirement failure; the copied-driver real Cargo campaign separately proves success/nonzero retirement.
-      file: crates/ah-test-paths/src/runtime_driver/owned_build/tests.rs
-      status: passing 2026-09-11; corrected-source independent isolated h8jKpI37/37, both live258-to-signalled0 transport controls; landed511614cd5, not production pending-retirement lease/fencing acceptance
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; corrected-source independent isolated h8jKpI37/37, both live258-to-signalled0 transport controls; landed511614cd5, not production pending-retirement lease/fencing acceptance
 
     - test_name: test_runtime_snapshot_rejects_changed_source_or_payload
       description: Agent Session Supervision §9.1 publication binds the exact captured source/build receipt and explicit artifact inventory; changed source, original bytes, copied bytes, or a valid-JSON manifest rewrite removing required aliases fail closed before runtime use. Retained snapshot pins bind ancestor namespaces. This is lower-layer integrity coverage, not kernel-lifetime acceptance.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; final7T114S25/25 and independent LG7KE725/25; bounded foundation approved, canonical-driver/full-suite/M1 gates remain open
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; final7T114S25/25 and independent LG7KE725/25; bounded foundation approved, canonical-driver/full-suite/M1 gates remain open
 
     - test_name: test_runtime_root_initialization_retains_cleanup_owner
       description: Agent Session Supervision §9.1 review R1; real post-allocation directory failure and partial native pin failure retain exact allocation and original cause, explicit cleanup confirms absence, and a real sharing-denied cleanup retains both causes until successful retry. Cleanup and unrelated live sibling preservation precede outcome assertions.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; independent LG7KE725/25 and all8 R1 outcomes true; R1 independently closed for unpublished root initialization, not process-owner retirement
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent LG7KE725/25 and all8 R1 outcomes true; R1 independently closed for unpublished root initialization, not process-owner retirement
 
     - test_name: test_runtime_executable_failure_output_survives_cleanup
       description: Agent Session Supervision §9.1 review R2; the shared snapshot runner preserves full separate stdout/stderr and status before propagating a real nonzero result, and the exact distinctive bytes remain readable after verified fixture cleanup.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; independent LG7KE725/25 actual exit37 exact stdout/stderr bytes independently reread after fixture cleanup; R2 closed
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent LG7KE725/25 actual exit37 exact stdout/stderr bytes independently reread after fixture cleanup; R2 closed
 
     - test_name: test_runtime_source_exclusions_bind_native_root_spelling
       description: Agent Session Supervision §9.1 explicit generated-directory exclusions accept the supplied native root spelling or its canonical equivalent, even before the excluded directory exists; outside-tree exclusions fail closed and source changes outside the exclusion still invalidate the transaction.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; final7T114S25/25 and independent LG7KE725/25; bounded foundation approved, canonical-driver/full-suite/M1 gates remain open
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; final7T114S25/25 and independent LG7KE725/25; bounded foundation approved, canonical-driver/full-suite/M1 gates remain open
 
     - test_name: test_runtime_snapshot_rejects_missing_foreign_helpers
       description: Agent Session Supervision §9.1 lower explicit-inventory controls reject missing, foreign-root, same-target un-emitted and changed-original helpers, escaping paths, duplicate/case-colliding aliases and differently-cased unresolved required aliases with exact reasons. Full graph/helper/sidecar inventory derivation and canonical PATH integration remain pending.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; BcqI4p23/23 scoped explicit-bin controls only, not full sidecar/inventory acceptance
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; BcqI4p23/23 scoped explicit-bin controls only, not full sidecar/inventory acceptance
 
     - test_name: test_runtime_cargo_artifact_role_evidence_is_required_for_helper_aliases
       description: Agent Session Supervision §9.1 compiler-role classification rejects missing/malformed profile.test and withholds normal helper aliases from test outputs while retaining legitimate bin/library aliases. The existing e2e_runtime_driver_copied_worker_and_retirement campaign additionally consumes real Cargo bin/helper and bin/test-harness JSON through BuildTransaction/publication, rejects a harness alias, executes exactly one copied unaliased fixture test, and confirms enclosing whole-Job retirement before fixture reclamation. This is component integration, not canonical-runner acceptance.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; independent clean-slice VuGFHL34/34 and 03D8te26/26 after real RED arhA0c; committed5e507c567 with strict Clippy/configured hooks passing; review target/test-logs/runtime-driver/artifact-role-review-20260911/checkpoint.md
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent clean-slice VuGFHL34/34 and 03D8te26/26 after real RED arhA0c; committed5e507c567 with strict Clippy/configured hooks passing; review target/test-logs/runtime-driver/artifact-role-review-20260911/checkpoint.md
 
     - test_name: test_runtime_nextest_dylib_companions_never_gain_payload_aliases
       description: Agent Session Supervision §9.1 lower explicit Nextest inventory grants shared-library aliases only to loadable DLL/SO/dylib payloads; debug/import and unknown-kind companions stay aliasless, including when the DLL is absent. Opaque files are lower classification evidence, not native loader proof.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-15; full143 UUID 06ebd61d, lower 0.040s and default30; old-arm counterfactual fails at the intended authority boundary; landed 982838987
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15; full143 UUID 06ebd61d, lower 0.040s and default30; old-arm counterfactual fails at the intended authority boundary; landed 982838987
 
     - test_name: e2e_runtime_nextest_dll_and_symbol_publication
       description: Agent Session Supervision §9.1 real registry-free Cargo/Nextest emits required DLL/PDB/import/rlib artifacts, retires build domains before publication, removes exact originals, then loads the copied DLL and checks its native module path and exported value 4242. The retained actual copied test exits before enclosing retirement and exact fixture cleanup. This verifies explicit file inventory, not complete directories, AH ownership or the full supervision lifecycle.
-      file: crates/ah-test-paths/tests/support/runtime_driver_sidecars.rs
-      status: passing 2026-09-15; full143 UUID 06ebd61d, 1.325s, new actual owner z7BnVu/publication JKu6eZ; meaningful old-arm counterfactual rejects duplicate aliases after real compilation; landed 982838987
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15; full143 UUID 06ebd61d, 1.325s, new actual owner z7BnVu/publication JKu6eZ; meaningful old-arm counterfactual rejects duplicate aliases after real compilation; landed 982838987
 
     - test_name: test_runtime_snapshot_preserves_outer_bytes_during_inner_rebuild
       description: Agent Session Supervision §9.1 actual copied executables remain independent while original build outputs are replaced; an intentional later source change does not invalidate an already-published outer receipt. Real nested Cargo/nextest coverage is separately required below.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; BcqI4p23/23 real executable independence, not canonical owner or nested-driver acceptance
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; BcqI4p23/23 real executable independence, not canonical owner or nested-driver acceptance
 
     - test_name: test_runtime_resolver_routes_embedded_alias_and_bare_paths
       description: Agent Session Supervision §9.1 one supported resolver binds embedded Cargo paths and runtime aliases to the same verified inventory and rejects missing or mismatched snapshot inputs without legacy fallback.
@@ -3268,148 +3252,119 @@
 
     - test_name: test_runtime_roots_are_exclusive_and_nested
       description: Agent Session Supervision §9.1 fresh explicit native temporary/state/socket/backstore roots are exclusive per invocation; nested/parallel runs neither claim inherited developer roots nor delete live outer roots based on age.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; final7T114S25/25 retains successful allocation/native env-map controls and separate R1 failure/retry coverage; canonical native-temp routing and owner retirement remain pending
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; final7T114S25/25 retains successful allocation/native env-map controls and separate R1 failure/retry coverage; canonical native-temp routing and owner retirement remain pending
 
     - test_name: test_runtime_build_preserves_native_argv_and_failure_logs
       description: Agent Session Supervision §9.1 real build-command invocation preserves native argument boundaries and captured environment; startup and nonzero-exit failures retain unique full log paths and cannot mint a publication receipt.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; final7T114S25/25 retains supplied argv/env and build-command spawn/nonzero/panic logs plus separate R2 snapshot-executable byte retention; not complete native hidden-environment or owner proof
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; final7T114S25/25 retains supplied argv/env and build-command spawn/nonzero/panic logs plus separate R2 snapshot-executable byte retention; not complete native hidden-environment or owner proof
 
     - test_name: test_runtime_snapshot_real_cargo_freshness_and_nested_rebuild
       description: Agent Session Supervision §9.1 a real tiny path-only Cargo workspace proves emitted Fresh artifacts remain valid, a pre-existing same-target unbuilt helper is rejected, and later real Cargo rebuilds replace originals without changing a live outer snapshot. A real no-remap negative observes generation-two original current_exe paths and fails; both original test executables are then removed before a remapped positive proves copied current_exe paths/hashes against the published inventory and generation one. Its real compiler-generated embedded hint still resolves after helper-original removal. Source/runtime manifests, all execution streams/status and actual tool identity are retained. This is primitive integration, not canonical-wrapper ownership, complete sidecar inventory, nested-driver or crash acceptance.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-11; independent LG7KE725/25, actual no-remap100/2failed then both originals absent before copied0/2passed with exact image hashes and generation one; R3 independently closed, canonical nested-driver proof remains pending
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent LG7KE725/25, actual no-remap100/2failed then both originals absent before copied0/2passed with exact image hashes and generation one; R3 independently closed, canonical nested-driver proof remains pending
 
     - test_name: test_runtime_driver_native_plan_has_no_environment_and_no_lossy_arguments
       description: Agent Session Supervision §9.1 bounded D1 plan schema round-trips native UTF16 including unpaired units, rejects unsupported fields and has no environment-value transport. Actual environment and argv routing are verified separately by real copied-worker and native-environment campaigns; this schema test alone does not prove native block fidelity.
-      file: crates/ah-test-paths/src/runtime_driver/windows/tests.rs
-      status: passing 2026-09-11; independent isolated GpCzsu33/33; bounded slice landed995c6a338
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent isolated GpCzsu33/33; bounded slice landed995c6a338
 
     - test_name: test_runtime_driver_partial_evidence_and_receipt_publication_retry
       description: Agent Session Supervision §9.1 partial binary-copy and retirement-JSON writes retain exact staged diagnostics without publishing a partial final file; retries validate full expected bytes and reject a pre-existing incomplete final receipt rather than accepting existence.
-      file: crates/ah-test-paths/src/runtime_driver/windows/tests.rs
-      status: passing 2026-09-11; independent isolated GpCzsu33/33 lower publisher controls and composed controller replacement/retry regression; D1-R1 closed in landed995c6a338
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent isolated GpCzsu33/33 lower publisher controls and composed controller replacement/retry regression; D1-R1 closed in landed995c6a338
 
     - test_name: test_runtime_reclamation_after_remove_error_never_adopts_replacement
       description: Agent Session Supervision §9.1 a real successful original-root removal is followed by replacement creation and an injected private post-removal observation error. Reclamation remains recorded before the error, retry never repins or deletes replacement bytes, and cleanup can complete only after the independent fixture removes its own replacement.
-      file: crates/ah-test-paths/src/runtime/reclamation_tests.rs
-      status: passing 2026-09-11; independent isolated GpCzsu33/33 actual post-removal error and replacement preservation; landed995c6a338
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent isolated GpCzsu33/33 actual post-removal error and replacement preservation; landed995c6a338
 
     - test_name: test_runtime_driver_diagnostic_failure_preserves_actual_command_exit
       description: Agent Session Supervision §9.1 a real child exits37 with distinctive binary stdout/stderr; actual status-publication failure preserves that observed exit and the complete streams after exact fixture cleanup.
-      file: crates/ah-test-paths/src/runtime_driver/windows/tests.rs
-      status: passing 2026-09-11; independent isolated GpCzsu33/33 actual command37 binary-stream control; bounded slice landed995c6a338
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent isolated GpCzsu33/33 actual command37 binary-stream control; bounded slice landed995c6a338
 
     - test_name: test_runtime_driver_real_publication_lease_contention_and_release
       description: Agent Session Supervision §9.1 real separate processes witness exclusive persistent same-target locking, bounded timeout/cancellation/source-error outcomes, pinned namespace denial, successful explicit handle/pin release while the old holder remains live, and kernel lock release after exact abrupt holder retirement. This does not prove fencing of compiler descendants from a prior incomplete publication.
-      file: crates/ah-test-paths/tests/runtime_driver.rs
-      status: passing 2026-09-11; independent isolated GpCzsu33/33 separate-process lease controls; landed995c6a338, prior-compiler fencing remains unproven
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-11; independent isolated GpCzsu33/33 separate-process lease controls; landed995c6a338, prior-compiler fencing remains unproven
 
     - test_name: e2e_runtime_driver_copied_worker_and_retirement
       description: Agent Session Supervision §9.1 bounded D1 uses real tiny Cargo builds and copied checked-in driver CLI0/37/259; original-image denial, native argv/regular env/temp files, library cancellation and wait error, repeated ZERO owner/outcome retention, actual OS32 cleanup retry, forced readiness error, real Cargo101 failure logs, lease release before inner rebuild, copied generation independence, and controller crash worker/command/leaf signals are asserted before enclosing fixture fallback. Actual controller receipt failure after original reclamation must preserve replacement sentinel/foreign evidence and original37, refuse false absence, then retry once independently removed. A retained real bootstrap-phase descendant remains live with original allocation/artifacts before whole-Job retirement and is signalled before outer reclamation. The owned-build correction additionally proves real Cargo success and actual101 failure retire a live build-script child before DriverRun.finish, with the original command outcome preserved. No fake Cargo/nextest/owner, original shared-target mutation or daemon/PG/canonical-route acceptance is claimed.
-      file: crates/ah-test-paths/tests/runtime_driver.rs
-      status: passing 2026-09-12; D2a2 independently accepted review-provenance CBK4Qj (49/49), landed as 37ccfc445, adds installed-seed-owned changed-current-driver Cargo publication/copied continuation, exact preallocation origin/target/owner rejection, seed normal/101/crash retirement and ZERO/cancellation/error controls. D2a1 corrected independent eVMhUI (48/48) landed as 5e29f722a, retaining original seed installation and OS5/OS32 pin/update tests. Preserve F1 corrected 24edms (43/43) landed as 76c888efb, owned-build h8jKpI (37/37) landed as 511614cd5 and D1-R1/R2 GpCzsu (33/33) landed as 995c6a338; all 3 canonical entries remain pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; D2a2 independently accepted review-provenance CBK4Qj (49/49), landed as 37ccfc445, adds installed-seed-owned changed-current-driver Cargo publication/copied continuation, exact preallocation origin/target/owner rejection, seed normal/101/crash retirement and ZERO/cancellation/error controls. D2a1 corrected independent eVMhUI (48/48) landed as 5e29f722a, retaining original seed installation and OS5/OS32 pin/update tests. Preserve F1 corrected 24edms (43/43) landed as 76c888efb, owned-build h8jKpI (37/37) landed as 511614cd5 and D1-R1/R2 GpCzsu (33/33) landed as 995c6a338; all 3 canonical entries remain pending.
 
     - test_name: e2e_seed_current_driver_uses_bootstrap_postgres
       description: Agent Session Supervision §9.1 real bootstrap-owned PostgreSQL survives actual installed-seed/current-driver Cargo publication and copied payload 0/37/worker-crash 101. Actual executing-checkout dependency metadata, fresh=false current-driver output and the same offline database identifier are asserted; worker/parent/leaf die before fallback while PostgreSQL stays live, then explicit bootstrap retirement precedes reclamation.
-      file: crates/ah-test-paths/tests/support/runtime_driver_postgres.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 17.458 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): failing 2026-09-15 final-candidate139 UUID49f13ded; original35 s fixture timeout35.555 s after real initdb and during cold build; original transient compiler streams were removed by enclosing cleanup. Separate durable-stream fix does not close this timeout. Preserve independently accepted ZDrzRS58/58 and landed7b14ac1fb as historical evidence.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 17.458 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): failing 2026-09-15 final-candidate139 UUID49f13ded; original35 s fixture timeout35.555 s after real initdb and during cold build; original transient compiler streams were removed by enclosing cleanup. Separate durable-stream fix does not close this timeout. Preserve independently accepted ZDrzRS58/58 and landed7b14ac1fb as historical evidence.
 
     - test_name: test_postgres_admission_and_runtime_pins
       description: Agent Session Supervision §9.1 actual absent-owner and shorter-descendant admission fail with exact causes before changing existing root/log inventories or sentinel bytes; the same destination accepts its actual owner. Retained installed runtime pins deny a non-truncating write handle without modifying shared tools.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_postgres_actual_bootstrap_owner_crash
       description: Agent Session Supervision §9.1 actual PostgreSQL-owning process crash 101 signals retained postmaster/client/backend objects before child-Job fallback; a real running-query barrier, native membership and process birth identities establish the witnesses. Data remains intact until qualified retirement and an unrelated real cluster survives.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_postgres_stop_rejects_foreign_pid_before_dispatch
       description: Agent Session Supervision §9.1 malformed or another actual cluster's PID in the owned input file is rejected before stop-client allocation. The exact owned cluster retires through its native owner, while the unrelated real cluster remains live; no PID file alone grants stop authority.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-13 independent Rqu6Pg 61/61 zero skipped; PG test 6.07 s, k0RecL proves both actual corrupted-PID InvalidData/no-dispatch/live-foreign cases and owned native retirement/root absence before fallback. Landed c8ca44bf6 preserves 35 s outer and 20 s operation deadlines and real disk sync. Historical 7Ilyvf remains FAILED 60/61 with this unchanged library test timing out after 35.435 s; earlier dJh09b RED and ZDrzRS/zIgF8T accepted 7b14ac1fb evidence remain preserved. Concurrent startup is proven, not causal total speedup or deadline success under arbitrary host load.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-13 independent Rqu6Pg 61/61 zero skipped; PG test 6.07 s, k0RecL proves both actual corrupted-PID InvalidData/no-dispatch/live-foreign cases and owned native retirement/root absence before fallback. Landed c8ca44bf6 preserves 35 s outer and 20 s operation deadlines and real disk sync. Historical 7Ilyvf remains FAILED 60/61 with this unchanged library test timing out after 35.435 s; earlier dJh09b RED and ZDrzRS/zIgF8T accepted 7b14ac1fb evidence remain preserved. Concurrent startup is proven, not causal total speedup or deadline success under arbitrary host load.
 
     - test_name: test_postgres_failed_stop_and_forward_only_cleanup
       description: Agent Session Supervision §9.1 actual post-start receipt OS5 remains primary through production stop allocation, ZERO pending ownership/input pin, one real stop 1, cleanup OS32 and retry. A controlled private lower interleaving performs real original-root removal and replacement creation; frozen receipt and replacement protection persist until the fixture independently removes its replacement.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_postgres_same_connection_identity_and_foreign_cluster
       description: Agent Session Supervision §9.1 a real foreign cluster reaches the production same-connection guard, fails with the exact SQL identity error and retains byte-identical catalog output; the expected cluster accepts its guarded creation and query 42, including an apostrophe and dollar delimiter in the actual data path.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_postgres_primary_failure_and_retryable_receipt
       description: Agent Session Supervision §9.1 actual SQL 1 and diagnostic OS5 remain typed and retained through ZERO native ownership and retirement-receipt failure. Native server death precedes data cleanup; removing the exact owned obstruction permits retry without replacing the original SQL failure.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_postgres_ambiguous_mutation_is_not_repeated
       description: Agent Session Supervision §9.1 actual CREATE commits before diagnostic OS5; a second initialize rejects without another client dispatch, and an actual query proves the original database remains usable until explicit retirement.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_postgres_startup_deadline_cancel_and_environment
       description: Agent Session Supervision §9.1 early deadline/readiness cancellation retain ownership; hostile ambient PostgreSQL settings are excluded from real initialization. Actual running-query observation and retained native client/backend handles prove timeout/cancellation retire the shorter client while bootstrap PostgreSQL survives, then explicit bootstrap retirement signals all backend witnesses.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance ZDrzRS 58/58, landed as 7b14ac1fb
 
     - test_name: test_cold_target_read_only_admission_bounds_and_pins
       description: Agent Session Supervision §9.1 original absent-target admission performs no allocation, retains the nearest existing native ancestor, rejects traversal and bounded-input overflow with exact causes, and preserves the existing sentinel.
-      file: crates/ah-test-paths/src/runtime_driver/publication/target/tests.rs
-      status: passing 2026-09-12; independently accepted fresh review XGO05N 61/61, landed as 3d785867a
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted fresh review XGO05N 61/61, landed as 3d785867a
 
     - test_name: test_cold_target_component_interleavings_and_partial_identity
       description: Agent Session Supervision §9.1 actual filesystem phase interleavings retain distinct created inventories and linear pins; foreign files survive partial failure, actual OS32 retains uncertainty and original outcome, and replacement retry fails closed without destructor deletion. Filesystem-only lower proof, not native process-retirement evidence.
-      file: crates/ah-test-paths/src/runtime_driver/publication/target/tests.rs
-      status: passing 2026-09-12; independently accepted fresh review XGO05N 61/61, landed as 3d785867a
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted fresh review XGO05N 61/61, landed as 3d785867a
 
     - test_name: e2e_seed_publication_materializes_admitted_target
       description: Agent Session Supervision §9.1 real installed seed and native owner reject original relative/traversal/junction/file inputs and wrong worker before mutation, accept the same existing destination absolutely, and build/publish/execute real Cargo output into a fresh space-bearing target partition. Actual executing-checkout dependency metadata and fresh=false output are retained. Existing seed campaigns provide pre-fallback native lifetime proof; this new helper's post-retirement copied-image observation is supplementary.
-      file: crates/ah-test-paths/tests/support/runtime_driver_target.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 11.268 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): failing 2026-09-15 final-candidate139 UUID49f13ded; original35 s fixture timeout35.348 s during repeat publication. Separate HEADf317 plus durable-stream three-file candidate UsPgpw passes8.732 s; independent73ojPZ passes9.049 s within120/120, actual cold fresh=false driver/libraries and full post-cleanup raw streams; landed44287261b, not canonical-timeout acceptance. Preserve prior7Ilyvf21.493 s and full60/61 RED, landedb3af03519, Ypr43M/FHBcPs, RmMTik, XGO05N/tnx5KJ.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 11.268 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): failing 2026-09-15 final-candidate139 UUID49f13ded; original35 s fixture timeout35.348 s during repeat publication. Separate HEADf317 plus durable-stream three-file candidate UsPgpw passes8.732 s; independent73ojPZ passes9.049 s within120/120, actual cold fresh=false driver/libraries and full post-cleanup raw streams; landed44287261b, not canonical-timeout acceptance. Preserve prior7Ilyvf21.493 s and full60/61 RED, landedb3af03519, Ypr43M/FHBcPs, RmMTik, XGO05N/tnx5KJ.
 
     - test_name: e2e_runtime_driver_bootstrap_streams_survive_interrupted_build
       description: Agent Session Supervision §9.1 test-runtime evidence survives interrupted real Cargo work. An actual fresh emitted custom-build executable has retained live native image/PID/birth identity when the fixture worker exits37; the external ExactJob owner retains authority and retires its still-live compiler. Complete available original stdout/stderr remain byte-identical after exact transient-root absence. This does not claim automatic retirement from anonymous-owner death.
-      file: crates/ah-test-paths/tests/support/runtime_driver_bootstrap_evidence.rs
-      status: passing 2026-09-15 implementation UsPgpw0.989 s with original20 s budget; exact-output-location-only counterfactual f1W2oy1.172 s fails OS3 at post-removal original-stream read after all live/retirement checks. Independent73ojPZ1.047 s within120/120406.812 s with no skips, full33956/913-byte streams survive exact cleanup; source/live image/retirement evidence verified. Three-file tree461bdc31 landed44287261b. All four final-candidate139 timeouts remain open.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 implementation UsPgpw0.989 s with original20 s budget; exact-output-location-only counterfactual f1W2oy1.172 s fails OS3 at post-removal original-stream read after all live/retirement checks. Independent73ojPZ1.047 s within120/120406.812 s with no skips, full33956/913-byte streams survive exact cleanup; source/live image/retirement evidence verified. Three-file tree461bdc31 landed44287261b. All four final-candidate139 timeouts remain open.
 
     - test_name: e2e_windows_shell_adapter_0_attach_files
       description: Agent Session Supervision §9.1 actual shell adapter attach-mode file transport retains original successful child completion, full output and qualified native retirement before exact fixture-root removal; this does not prove private-AH or broader route ownership.
-      file: crates/ah-test-paths/tests/support/runtime_driver_windows_shell.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 4.219 s with unchanged deadline; original natural wait, native retirement and exact cleanup independently verified; landed6c42ec22d. Original canonical139 attach timeout remains historical RED with unproven cause.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 4.219 s with unchanged deadline; original natural wait, native retirement and exact cleanup independently verified; landed6c42ec22d. Original canonical139 attach timeout remains historical RED with unproven cause.
 
     - test_name: e2e_windows_shell_adapter_0_attach_pipes
       description: Agent Session Supervision §9.1 actual shell adapter attach-mode pipe transport retains original successful child completion, full output and qualified native retirement before exact fixture-root removal; this does not prove private-AH or broader route ownership.
-      file: crates/ah-test-paths/tests/support/runtime_driver_windows_shell.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 4.024 s with unchanged deadline; original natural wait, native retirement and exact cleanup independently verified; landed6c42ec22d. Original canonical139 attach timeout remains historical RED with unproven cause.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 4.024 s with unchanged deadline; original natural wait, native retirement and exact cleanup independently verified; landed6c42ec22d. Original canonical139 attach timeout remains historical RED with unproven cause.
 
     - test_name: e2e_windows_shell_pipe_capture_survives_controller_crash
       description: Agent Session Supervision §9.1 test-runtime evidence uses real concurrent pipes and the fixed production shell adapter. Actual controller and probe identities bind native birth, image and exact Job membership. Complete consumption precedes abrupt controller body exit 37; its handle is physically exited before external retirement while the probe remains live. Original binary streams survive exact cleanup. This is diagnostic durability evidence, not automatic anonymous-owner retirement or a cause fix for the four canonical timeouts.
-      file: crates/ah-test-paths/tests/support/runtime_driver_windows_shell.rs
-      status: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; RlQFIO takes 5.433 s within 4 of 4 passing and the original 20 s budget. VZCZ80 fails at the intended post-cleanup durability assertion in 5.144 s after actual body exit and full native cleanup. Independent dCTEPj passes 13.266 s within 121 of 121 in 443.325 s, no skips; live source/image/native outcome and exact cleanup verified. Canonical timeouts remain open.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; RlQFIO takes 5.433 s within 4 of 4 passing and the original 20 s budget. VZCZ80 fails at the intended post-cleanup durability assertion in 5.144 s after actual body exit and full native cleanup. Independent dCTEPj passes 13.266 s within 121 of 121 in 443.325 s, no skips; live source/image/native outcome and exact cleanup verified. Canonical timeouts remain open.
 
     - test_name: test_real_pipes_publish_short_binary_chunks_before_eof
       description: Agent Session Supervision §9.1 lowest-layer diagnostic contract; two real OS pipes publish short binary payloads while their writers remain open, drain subsequent chunks concurrently, and join both readers at EOF.
-      file: scripts/tests/test-windows-just-shell.py
-      status: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; implementation includes 12 passing lower/launcher tests in 0.055 s; independent complete 26-method suite passes in 5.127 s with unique current-run logs, no skips.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; implementation includes 12 passing lower/launcher tests in 0.055 s; independent complete 26-method suite passes in 5.127 s with unique current-run logs, no skips.
 
     - test_name: test_real_pipe_keeps_draining_after_destination_write_failure
       description: Agent Session Supervision §9.1 real read-only destination failure is retained as secondary evidence while the actual pipe continues consuming later chunks and joins at EOF.
-      file: scripts/tests/test-windows-just-shell.py
-      status: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; implementation includes 12 passing lower/launcher tests; independent complete 26-method suite passes in 5.127 s with actual read-only destination error and continued real pipe consumption.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; implementation includes 12 passing lower/launcher tests; independent complete 26-method suite passes in 5.127 s with actual read-only destination error and continued real pipe consumption.
 
     - test_name: test_real_pipes_close_unstarted_endpoint_and_join_started_reader
       description: Agent Session Supervision §9.1 lower-layer reader-start fault injection around real OS pipes closes only each unstarted endpoint, retains the injected error, continues the surviving reader and joins it. Both first-reader and second-reader startup failures are covered; this injection is not a native crash claim.
-      file: scripts/tests/test-windows-just-shell.py
-      status: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; implementation includes 12 passing lower/launcher tests; independent complete 26-method suite passes in 5.127 s, covering both first/second startup faults with real endpoints and joined surviving readers.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 tree eab880ec landed 2c9a19eb0; implementation includes 12 passing lower/launcher tests; independent complete 26-method suite passes in 5.127 s, covering both first/second startup faults with real endpoints and joined surviving readers.
 
     - test_name: e2e_runtime_driver_preserves_effective_native_environment
       description: Agent Session Supervision §9.1 actual current-checkout Cargo/installed seed, real build script, copied Publish.run and direct Command preserve designated hidden drive entries, Unicode case aliases, unpaired UTF-16, empty values and final run roots. Metadata and fresh=false prove actual source; decoded JSON checks cover selected canaries without ambient dumps. This closes a coverage gap, not a runtime hidden-entry-loss defect or new pre-fallback native-retirement proof.
-      file: crates/ah-test-paths/tests/support/runtime_driver_environment.rs
-      status: passing 2026-09-13 independent final-source rXunVb 62/62 zero skipped, case 7.909 s; OfL2DF both actual REVIEW libraries fresh=false and three native observations true; JfGzU1 original 0 before fallback and exact cleanup. Strict Clippy and 12 actual staged hooks pass; exact-five-file slice landed 5047eeee2. Earlier fXgmBE/FHBcPs/fL9EDu retain their original classifications; TYhgnH stale 61-test catalog is not B acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-13 independent final-source rXunVb 62/62 zero skipped, case 7.909 s; OfL2DF both actual REVIEW libraries fresh=false and three native observations true; JfGzU1 original 0 before fallback and exact cleanup. Strict Clippy and 12 actual staged hooks pass; exact-five-file slice landed 5047eeee2. Earlier fXgmBE/FHBcPs/fL9EDu retain their original classifications; TYhgnH stale 61-test catalog is not B acceptance.
 
     - test_name: e2e_canonical_runtime_real_nested_nextest
       description: Agent Session Supervision §9.1 real small Cargo/nextest builds use exact argv and one effective environment, including helper builds; driver and AH original outputs are unloaded before replacement, inner snapshots are independent, live outer snapshots remain usable, and per-test leak reporting stays enabled.
@@ -3417,108 +3372,87 @@
 
     - test_name: e2e_canonical_runtime_preserved_mtime_source_and_local_dependency_edits
       description: Agent Session Supervision §9.1 real nested canonical Cargo builds execute changed source and local-path dependency generation B despite preserved older mtimes, while a live outer copied generation A remains usable. Current source hashes plus CargoFresh or workspace-only partition identity are insufficient; certify or invalidate exact owned cache inputs under F1 without touching user/registry mtimes or cleaning unrelated caches.
-      file: crates/ah-test-paths/tests/support/runtime_driver_canonical.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 103.928 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit102.301 s, unchanged180 s/all-eight assertions. Candidate own public bootstrap/current-driver route and exact source inventory verified; independent final-tree review pending. Prior independent composed139 also passes. Historical ntRqS1 180.383 s timeout, w9Vq0F and LKN15p RED remain immutable, not current final-source failures. No M1/all-route acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 103.928 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit102.301 s, unchanged180 s/all-eight assertions. Candidate own public bootstrap/current-driver route and exact source inventory verified; independent final-tree review pending. Prior independent composed139 also passes. Historical ntRqS1 180.383 s timeout, w9Vq0F and LKN15p RED remain immutable, not current final-source failures. No M1/all-route acceptance.
 
     - test_name: test_canonical_preparation_cancels_real_probe_and_retains_both_causes
       description: Agent Session Supervision §9.1 canonical preparation joins all workers, cancels a genuine native child on sibling failure, retires its exact handle before returning an observation panic, and preserves both original causes plus typed pending authority through the FencedPublication error chain. Synthetic pending transport around a real process is not a claim of genuine kernel timeout.
-      file: crates/ah-test-paths/src/runtime_driver/canonical/tests.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 0.072 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit0.067 s; strict feature/default checks pass. Prior independent composed139 is accepted; independent final-tree review pending. Historical qLXxFS lower pass and surrounding higher RED retain their classifications.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 0.072 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit0.067 s; strict feature/default checks pass. Prior independent composed139 is accepted; independent final-tree review pending. Historical qLXxFS lower pass and surrounding higher RED retain their classifications.
 
     - test_name: test_postgres_graph_sibling_failure_cancels_observed_client
       description: Agent Session Supervision §9.1 production preparation coordinator enters both siblings through bounded test-only channels while a real PG client/backend is observed in PgSleep. The actual wait sees the same cancellation signal false before genuine sibling NotFound, then true; typed PG Interrupted, joined worker and exact client/backend/postmaster retirement are verified before fallback. This is not active-initdb cancellation evidence.
-      file: crates/ah-test-paths/src/runtime_driver/postgres/tests.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 14.600 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit4.005 s, unchanged genuine PG sibling cancellation and native-before-fallback assertions. Prior independent composed139 accepted; independent final-tree review pending. Historical KPIuI2 lower pass within K6wqEN higher RED remains recorded; not active-initdb cancellation proof.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 14.600 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit4.005 s, unchanged genuine PG sibling cancellation and native-before-fallback assertions. Prior independent composed139 accepted; independent final-tree review pending. Historical KPIuI2 lower pass within K6wqEN higher RED remains recorded; not active-initdb cancellation proof.
 
     - test_name: e2e_canonical_bootstrap_joins_ready_postgres_before_capture_or_graph_failure
       description: Agent Session Supervision §9.1 same-lease real graph/PG preparation joins before six complete cold captures, repeated metadata verification, publication and database query/probe. An isolated real Cargo cache lock holds graph failure until guarded PG readiness and a retained live postmaster: graph101 plus PG success must join without capture/publication/current plan/probe, preserving original failure and pre-fallback native retirement. Interval overlap is diagnostic only.
-      file: crates/ah-test-paths/tests/support/runtime_driver_canonical.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 34.746 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit24.186 s; actual bootstrap ready-PG/graph-failure ownership assertions retained. Main180 also passes in this run; prior independent composed139 accepted, independent final-tree review pending. GvZsdB pass and original K6wqEN/qLXxFS/OT3rKk RED evidence remain immutable.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 34.746 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit24.186 s; actual bootstrap ready-PG/graph-failure ownership assertions retained. Main180 also passes in this run; prior independent composed139 accepted, independent final-tree review pending. GvZsdB pass and original K6wqEN/qLXxFS/OT3rKk RED evidence remain immutable.
 
     - test_name: test_canonical_cost_receipts_preserve_native_order_original_and_diagnostic_errors
       description: Agent Session Supervision §9.1 cost receipts distinguish actual0/37 from native retirement, preserve partial startup failure, bound diagnostic storage, and retain exact original status/OS cause and typed pending owner across genuine status/cost/both-write failures. No synthetic kernel-retirement claim is made.
-      file: crates/ah-test-paths/src/runtime_driver/canonical/tests.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 0.836 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit0.995 s. Accepted tests.rs0E86CAC9 proves exact PID-bound child entry and retained WAIT_TIMEOUT immediately before retirement, preserves real writer failures/typed chains/native-before-fallback ordering, and explicitly treats pending transport as synthetic injection. Prior independent correction/composed139 accepted; final-tree review pending. Historical uyqNja/V1VONs retained.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 0.836 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit0.995 s. Accepted tests.rs0E86CAC9 proves exact PID-bound child entry and retained WAIT_TIMEOUT immediately before retirement, preserves real writer failures/typed chains/native-before-fallback ordering, and explicitly treats pending transport as synthetic injection. Prior independent correction/composed139 accepted; final-tree review pending. Historical uyqNja/V1VONs retained.
 
     - test_name: test_canonical_pending_cost_fixture_rejects_already_exited_child
       description: Agent Session Supervision §9.1 genuine fixed-child exit37 is waited deterministically before the same readiness helper runs; a correct PID receipt cannot turn an already-exited retained process into a live precondition. No mock process or timing sleep substitutes for native observation.
-      file: crates/ah-test-paths/src/runtime_driver/canonical/tests.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 0.162 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit0.186 s; accepted tests.rs0E86CAC9 and original native retirement checks retained. Independent final-tree review pending.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 0.162 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit0.186 s; accepted tests.rs0E86CAC9 and original native retirement checks retained. Independent final-tree review pending.
 
     - test_name: e2e_canonical_cost_receipts_distinguish_real_cold_and_warm_publication
       description: Agent Session Supervision §9.1 actual installed seed, current libraries, Cargo/nextest and PG query/probe/guard produce cold/warm same-cache receipts with full source counts/bytes at all6/5 capture boundaries, exact compiler origins/freshness, ordered native command/retirement events and independent cleanup. Existing180/60 s budgets remain unchanged.
-      file: crates/ah-test-paths/tests/support/runtime_driver_canonical.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 37.293 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit32.113 s, with real cold/warm publication, capture-cost and retirement assertions unchanged. Prior independent composed139 accepted; final-tree review pending. Historical Ed3avp/OccSdr/t9ZUqG remain prior-source evidence, not relabelled.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 37.293 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit32.113 s, with real cold/warm publication, capture-cost and retirement assertions unchanged. Prior independent composed139 accepted; final-tree review pending. Historical Ed3avp/OccSdr/t9ZUqG remain prior-source evidence, not relabelled.
 
     - test_name: e2e_canonical_runtime_profile_transition_rebuilds_preserved_mtime_dependency
       description: Agent Session Supervision §9.1 same actual owned cache executes source-A/dep-A in default, then source-B/dep-B in release and default after native old-mtime restoration, with copied debug/release artifacts and native retirement before each root cleanup.
-      file: crates/ah-test-paths/tests/support/runtime_driver_canonical.rs
-      status: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 56.406 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit45.039 s under unchanged120 s executor; all three actual build generations and retirement assertions retained. Prior independent composed139 accepted; independent final-tree review pending. Historical88.23 s pass within failed w9Vq0F remains recorded; no full-root acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-15 independent full141 UUIDb5cf6ce1, 56.406 s within unchanged assertions/deadlines; exact tree85819cb landed6c42ec22d. Historical record (not current status): passing 2026-09-15 final-source candidate25 ZJFjRI canonical20/20, JUnit45.039 s under unchanged120 s executor; all three actual build generations and retirement assertions retained. Prior independent composed139 accepted; independent final-tree review pending. Historical88.23 s pass within failed w9Vq0F remains recorded; no full-root acceptance.
 
     - test_name: test_parallel_source_workers_are_bounded_ordered_and_retired_on_error_or_panic
       description: Agent Session Supervision §9.1 source-capture primitive uses at most four overlapping real readers, returns ordered results, and joins every worker before returning a real missing-file error or rethrowing an injected worker panic.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-14 independently in complete DUwcsY 66/66 and default FJwITa 29/29; native 8bhYLg 55/55, strict Clippy and qualified 12 scoped hooks pass. Original two-file extraction E0004 and setup failure remain recorded.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independently in complete DUwcsY 66/66 and default FJwITa 29/29; native 8bhYLg 55/55, strict Clippy and qualified 12 scoped hooks pass. Original two-file extraction E0004 and setup failure remain recorded.
 
     - test_name: test_parallel_source_capture_retains_tree_optional_and_old_mtime_identity
       description: Agent Session Supervision §9.1 serial/parallel inventory equality preserves tree exclusions, optional absence/creation, byte changes despite old mtimes, new/removed files and actual file-kind rejection.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-14 independently in complete DUwcsY 66/66 and default FJwITa 29/29; native 8bhYLg 55/55, strict Clippy and qualified 12 scoped hooks pass. Original two-file extraction E0004 and setup failure remain recorded.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independently in complete DUwcsY 66/66 and default FJwITa 29/29; native 8bhYLg 55/55, strict Clippy and qualified 12 scoped hooks pass. Original two-file extraction E0004 and setup failure remain recorded.
 
     - test_name: test_optional_source_inputs_are_bound_by_real_cargo_publication
       description: Agent Session Supervision §9.1 actual Cargo emits and copied binaries execute for stable absent/present config outside every source tree; optional creation and preserved-mtime edits are rejected after real execution, before publication and during final publication. This is byte-capture evidence, not independent native-builder retirement evidence.
-      file: crates/ah-test-paths/src/runtime/tests.rs
-      status: passing 2026-09-14 independently in complete DUwcsY 66/66 and default FJwITa 29/29; actual Cargo outputs retained, native 8bhYLg 55/55 and qualified scoped hooks pass. Byte/transaction proof is not substituted for native lifetime proof.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independently in complete DUwcsY 66/66 and default FJwITa 29/29; actual Cargo outputs retained, native 8bhYLg 55/55 and qualified scoped hooks pass. Byte/transaction proof is not substituted for native lifetime proof.
 
     - test_name: e2e_runtime_driver_optional_sources_survive_worker_publication
       description: Agent Session Supervision §9.1 typed OptionalFile survives native request serialization and actual copied DriverRun worker conversion. Real Cargo publications retain absence or exact present length/SHA outside every source tree, execute real copied probes, and qualify native retirement before exact root removal.
-      file: crates/ah-test-paths/tests/runtime_driver.rs
-      status: passing 2026-09-14 independently2tF21R20.999s, bounded fix landed8cec1d6c2. Actual absent/present native wire/publication, controller=worker layout, invalid handoffs/substitution/junction rejection, worker29/live descendants then production retirement and archived Cargo streams pass; all seven exact roots independently absent. Overall111 remains70/41 RED; older0zHe3F/DUwcsY/L9ZCjl/1181 evidence preserved, not replaced by a full-suite claim.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independently2tF21R20.999s, bounded fix landed8cec1d6c2. Actual absent/present native wire/publication, controller=worker layout, invalid handoffs/substitution/junction rejection, worker29/live descendants then production retirement and archived Cargo streams pass; all seven exact roots independently absent. Overall111 remains70/41 RED; older0zHe3F/DUwcsY/L9ZCjl/1181 evidence preserved, not replaced by a full-suite claim.
 
     - test_name: test_controller_layout_wire_and_native_identity_rejection
-      file: crates/ah-test-paths/src/runtime/controller_view.rs
       description: Session Supervision §9.1 creation-bound native root layout rejects malformed/truncated/oversized identities, unrelated and substituted directories through the production validator; worker pins deny replacement and unstarted cleanup releases original identity handles.
-      status: passing 2026-09-14 independently2tF21R0.046s, bounded fix landed8cec1d6c2; overall111 remains70/41 RED, not milestone acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independently2tF21R0.046s, bounded fix landed8cec1d6c2; overall111 remains70/41 RED, not milestone acceptance.
 
     - test_name: test_controller_handoff_is_read_only_bounded_and_excludes_other_writers
-      file: crates/ah-test-paths/src/runtime/controller_view.rs
       description: Session Supervision §9.1 actual fixed disk handoff duplicate is read-only; producer and surviving consumer exclude native writers/deletion; real malformed/truncated/oversized handoff files are rejected.
-      status: passing 2026-09-14 independently2tF21R0.041s, bounded fix landed8cec1d6c2; overall111 remains70/41 RED, not milestone acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independently2tF21R0.041s, bounded fix landed8cec1d6c2; overall111 remains70/41 RED, not milestone acceptance.
 
     - test_name: test_runtime_driver_preserves_compact_and_legacy_root_build_evidence_only
-      file: crates/ah-test-paths/src/runtime_driver/windows/tests.rs
       description: Session Supervision §9.1 real direct/current/legacy build archives preserve exact binary stdout/stderr and intentional retry staging history, exclude private/unrelated trees, and retain the legacy foreign-evidence positive used by replacement-refusal coverage. Unique logs record actual values before assertions.
-      status: passing 2026-09-14 independent2tF21R0.143s after logging-only review correction, exact binary/archive/staging assertions and unique actual-value log; bounded fix landed8cec1d6c2. Prior implementation4P6MMP also passes. Overall affected111 remains70/41 RED; this individual pass is not milestone acceptance.
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-14 independent2tF21R0.143s after logging-only review correction, exact binary/archive/staging assertions and unique actual-value log; bounded fix landed8cec1d6c2. Prior implementation4P6MMP also passes. Overall affected111 remains70/41 RED; this individual pass is not milestone acceptance.
 
     - test_name: test_seed_install_repeat_and_native_pins
       description: Agent Session Supervision §9.1 installed-seed prerequisite; actual image bytes, read-only repeated installation, retained manifest/image/namespace native OS32 protection and foreign running-image rejection, without claiming selected-build freshness.
-      file: crates/ah-test-paths/src/runtime_driver/seed/tests.rs
-      status: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
 
     - test_name: test_seed_manifest_protocol_bounds_and_native_path_identity
       description: Agent Session Supervision §9.1 seed admission rejects malformed/oversized/unknown-field manifests, unsupported protocol, malformed digest and non-exact native relative image paths; restoring valid bytes restores admission.
-      file: crates/ah-test-paths/src/runtime_driver/seed/tests.rs
-      status: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
 
     - test_name: test_seed_tampered_missing_and_nonregular_images
       description: Agent Session Supervision §9.1 seed identity rejects changed, missing and nonregular image data, preserving a tampered prior receipt for diagnosis instead of silently overwriting it.
-      file: crates/ah-test-paths/src/runtime_driver/seed/tests.rs
-      status: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
 
     - test_name: test_seed_rejects_unqualified_roots_before_allocation
       description: Agent Session Supervision §9.1 explicit seed installation requires exact InvalidData/guard diagnostics for relative and raw parent-traversal spellings, separately checks genuine missing-root NotFound/OS2, and preserves existing directories/sentinel bytes before any versioned allocation. The actual copied-CLI campaign also proves both original spellings address an existing owned target and its absolute spelling installs successfully.
-      file: crates/ah-test-paths/src/runtime_driver/seed/tests.rs
-      status: passing 2026-09-12; corrected exact-cause/existing-target witnesses independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; corrected exact-cause/existing-target witnesses independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
 
     - test_name: test_seed_exclusive_normal_manifest_survives_handle_drop_and_error
       description: Agent Session Supervision §9.1 exclusive normal-file staging has no TEMPORARY attribute or fallible keep transition; two exact recorded allocations and original bytes survive all handle drops and a real denied write, then the filesystem-only fixture explicitly reclaims them.
-      file: crates/ah-test-paths/src/runtime_driver/seed/tests.rs
-      status: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted eVMhUI48/48, landed5e29f722a; preserved in D2a2 BUGLGj49/49
 
     - test_name: test_seed_target_exclusion_uses_native_identity_and_retains_pins
       description: Agent Session Supervision §9.1 first-owner seed stays outside the mutable publication target; actual retained volume/128-bit file identity rejects ancestor/equal/case-alias targets, while a separate similarly named target succeeds and real OS32 blocks renaming it until its pins drop.
-      file: crates/ah-test-paths/src/runtime_driver/seed/tests.rs
-      status: passing 2026-09-12; independently accepted review-provenance CBK4Qj (49/49), landed as 37ccfc445; actual native identity/pin evidence in seed-target-identity-cBhNDA.log
+      status: pending; demoted 2026-09-20 (abandoned target; see the M1 Verification note). Prior: passing 2026-09-12; independently accepted review-provenance CBK4Qj (49/49), landed as 37ccfc445; actual native identity/pin evidence in seed-target-identity-cBhNDA.log
 
     - test_name: e2e_canonical_runtime_owner_retirement
       description: Agent Session Supervision §9.1 real canonical wrapper owns test listing, execution and private service allocation before startup; normal/cancelled/abrupt exits retire actual private daemon descendants before generic fallback and only then permit runtime-root removal. Build/PG failure cleanup is included.
