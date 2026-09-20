@@ -595,6 +595,54 @@ struct DaemonSpawnLock {
     _file: File,
 }
 
+/// Does `error` mean "another client already holds the daemon spawn lock"
+/// rather than a hard failure that must abort discovery?
+///
+/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
+/// own error code, and only the unix code has a matching [`ErrorKind`]:
+///
+/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
+///   decodes to [`ErrorKind::WouldBlock`].
+/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
+///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
+///   decoding and therefore arrives as the unstable `Uncategorized` kind.
+///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
+///   filesystems that report a conflicting open instead.
+///
+/// Matching only `WouldBlock` turns the *first* contended acquisition on
+/// Windows into a hard error, so concurrent clients stop serializing their
+/// spawn decisions and each races to fork its own daemon instead of waiting for
+/// the winner's PID file.
+///
+/// Deliberately narrow: a genuine failure (`ERROR_ACCESS_DENIED`,
+/// `ERROR_INVALID_HANDLE`, a full disk) must still abort immediately rather
+/// than be retried until `deadline` and then reported as a misleading timeout
+/// that discards the real cause.
+///
+/// The same predicate is duplicated in `ah-credentials/src/storage.rs`,
+/// `ah-cli/src/vm/recipe.rs`, `ah-agents/src/session_watchers/recorder_ingest.rs`
+/// and `cargo-test-catalog/src/execution/concurrency.rs`. No crate in the
+/// workspace is shared by all of those (`cargo-test-catalog` has no internal
+/// dependencies at all), so consolidating them needs its own change rather than
+/// a new dependency edge here.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn acquire_daemon_spawn_lock(pid_file: &Path, deadline: Instant) -> Result<DaemonSpawnLock> {
     let lock_path = pid_file.with_extension("pid.lock");
     if let Some(parent) = lock_path.parent() {
@@ -616,7 +664,7 @@ async fn acquire_daemon_spawn_lock(pid_file: &Path, deadline: Instant) -> Result
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(DaemonSpawnLock { _file: file }),
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            Err(err) if is_lock_contention(&err) => {
                 if Instant::now() >= deadline {
                     bail!(
                         "timed out waiting for daemon client lock {}",
@@ -743,6 +791,85 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A real contended `try_lock_exclusive` must be classified as contention on
+    /// every platform, and a genuine failure must not be.
+    ///
+    /// This pins the platform difference `is_lock_contention` exists for: on
+    /// Windows the contention error is `ERROR_LOCK_VIOLATION`, which `std`
+    /// decodes to `Uncategorized`, so a `WouldBlock`-only guard makes the first
+    /// contended daemon-spawn lock a hard error instead of a retry — and two
+    /// clients then each fork their own daemon rather than one waiting for the
+    /// other's PID file.
+    #[test]
+    fn contended_daemon_spawn_lock_is_classified_as_contention_not_failure() {
+        let directory = tempfile::tempdir().expect("create lock directory");
+        let lock_path = directory.path().join("daemon.pid.lock");
+
+        let open_lock = || {
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .expect("open daemon spawn lock file")
+        };
+        let holder = open_lock();
+        let contender = open_lock();
+
+        holder.try_lock_exclusive().expect("uncontended lock must be granted");
+        let error = contender
+            .try_lock_exclusive()
+            .expect_err("a second exclusive lock on a held file must fail");
+        assert!(
+            is_lock_contention(&error),
+            "contended daemon spawn lock reported kind {:?} / os error {:?}, which the retry \
+             loop would treat as a hard failure and skip the wait entirely",
+            error.kind(),
+            error.raw_os_error()
+        );
+
+        // The predicate must stay narrow. Pin *real* raw OS codes, not just a
+        // synthetic `io::Error::from(ErrorKind::...)` — a synthetic error has no
+        // `raw_os_error()`, so a predicate broadened to "any OS-level error is
+        // contention" would still satisfy it. Misclassifying one of these would
+        // spin until `deadline` and then report a timeout, discarding the cause.
+        #[cfg(windows)]
+        let hard_failures: &[(i32, &str)] = &[
+            (5, "ERROR_ACCESS_DENIED"),
+            (2, "ERROR_FILE_NOT_FOUND"),
+            (6, "ERROR_INVALID_HANDLE"),
+            (112, "ERROR_DISK_FULL"),
+            (123, "ERROR_INVALID_NAME"),
+            (1224, "ERROR_USER_MAPPED_FILE"),
+        ];
+        #[cfg(unix)]
+        let hard_failures: &[(i32, &str)] = &[
+            (libc::EACCES, "EACCES"),
+            (libc::ENOENT, "ENOENT"),
+            (libc::EBADF, "EBADF"),
+            (libc::ENOSPC, "ENOSPC"),
+            (libc::EROFS, "EROFS"),
+        ];
+        for (raw, name) in hard_failures {
+            let hard = std::io::Error::from_raw_os_error(*raw);
+            assert!(
+                !is_lock_contention(&hard),
+                "{name} ({raw}) was classified as lock contention, so a genuine failure would \
+                 be retried until the discovery deadline and then reported as a timeout \
+                 instead of as {hard}"
+            );
+        }
+        assert!(
+            !is_lock_contention(&std::io::Error::from(ErrorKind::PermissionDenied)),
+            "a permission failure must not be retried as contention"
+        );
+
+        FileExt::unlock(&holder).expect("release the holder lock");
+        contender.try_lock_exclusive().expect("lock must be grantable once released");
+        FileExt::unlock(&contender).expect("release the contender lock");
+    }
 
     #[tokio::test]
     #[serial_test::serial]

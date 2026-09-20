@@ -6319,6 +6319,56 @@ struct BundleFileLock {
     file: std::fs::File,
 }
 
+/// Does `error` mean "another process already holds the bundle cache lock"
+/// rather than a hard failure that must abort the cache operation?
+///
+/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
+/// own error code, and only the unix code has a matching
+/// [`std::io::ErrorKind`]:
+///
+/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
+///   decodes to [`std::io::ErrorKind::WouldBlock`].
+/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
+///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
+///   decoding and therefore arrives as the unstable `Uncategorized` kind.
+///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
+///   filesystems that report a conflicting open instead.
+///
+/// Matching only `WouldBlock` turns the *first* contended acquisition on
+/// Windows into a hard error, so concurrent starting-point preparations stop
+/// serializing on the bundle cache and one of them fails outright instead of
+/// waiting for the other to finish publishing the bundle.
+///
+/// Deliberately narrow: a genuine failure (`ERROR_ACCESS_DENIED`,
+/// `ERROR_INVALID_HANDLE`, a full disk) must still abort immediately rather
+/// than be retried for [`STARTING_POINT_BUNDLE_LOCK_TIMEOUT`] and then reported
+/// as a misleading timeout that discards the real cause.
+///
+/// The same predicate is duplicated in `ah-credentials/src/storage.rs`,
+/// `ah-server/src/client.rs`,
+/// `ah-agents/src/session_watchers/recorder_ingest.rs` and
+/// `cargo-test-catalog/src/execution/concurrency.rs`. No crate in the workspace
+/// is shared by all of those (`cargo-test-catalog` has no internal dependencies
+/// at all), so consolidating them needs its own change rather than a new
+/// dependency edge here.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return true;
+        }
+    }
+    false
+}
+
 impl BundleFileLock {
     fn acquire(path: &Path) -> Result<Self> {
         let mut options = std::fs::OpenOptions::new();
@@ -6373,7 +6423,7 @@ impl BundleFileLock {
                     }
                     return Ok(Self { file });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error) if is_lock_contention(&error) => {
                     if Instant::now() >= deadline {
                         bail!(
                             "timed out waiting for starting-point bundle lock {}",
@@ -6399,6 +6449,97 @@ impl Drop for BundleFileLock {
                 "failed to unlock starting-point bundle cache"
             );
         }
+    }
+}
+
+// Deliberately its own module rather than a test in this file's terminal
+// `mod tests`: that module is gated to `target_os = "linux"`/`"macos"` because
+// it drives QEMU/docker/libvirt, and the defect `is_lock_contention` fixes is
+// Windows-only — a test placed there would be compiled out on the one platform
+// that exhibits it. The name must not be `tests`, because
+// `ah_rust_production_source` treats `mod tests {` after a `cfg(test)` attribute
+// run as the terminal test boundary for the recipe-cache identity hash.
+#[cfg(test)]
+mod bundle_lock_contention_tests {
+    use super::is_lock_contention;
+    use fs2::FileExt;
+
+    /// A real contended `try_lock_exclusive` must be classified as contention on
+    /// every platform, and a genuine failure must not be.
+    ///
+    /// This pins the platform difference `is_lock_contention` exists for: on
+    /// Windows the contention error is `ERROR_LOCK_VIOLATION`, which `std`
+    /// decodes to `Uncategorized`, so a `WouldBlock`-only guard makes the first
+    /// contended bundle-cache acquisition a hard error instead of a retry.
+    #[test]
+    fn contended_bundle_lock_is_classified_as_contention_not_failure() {
+        let directory = tempfile::tempdir().expect("create bundle lock directory");
+        let lock_path = directory.path().join("starting-point-bundle.lock");
+
+        let open_lock = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .expect("open bundle lock file")
+        };
+        let holder = open_lock();
+        let contender = open_lock();
+
+        holder.try_lock_exclusive().expect("uncontended lock must be granted");
+        let error = contender
+            .try_lock_exclusive()
+            .expect_err("a second exclusive lock on a held file must fail");
+        assert!(
+            is_lock_contention(&error),
+            "contended bundle cache lock reported kind {:?} / os error {:?}, which the retry \
+             loop would treat as a hard failure and abandon the wait entirely",
+            error.kind(),
+            error.raw_os_error()
+        );
+
+        // The predicate must stay narrow. Pin *real* raw OS codes, not just a
+        // synthetic `io::Error::from(ErrorKind::...)` — a synthetic error has no
+        // `raw_os_error()`, so a predicate broadened to "any OS-level error is
+        // contention" would still satisfy it. Misclassifying one of these would
+        // spin for STARTING_POINT_BUNDLE_LOCK_TIMEOUT and then report a timeout,
+        // discarding the genuine cause.
+        #[cfg(windows)]
+        let hard_failures: &[(i32, &str)] = &[
+            (5, "ERROR_ACCESS_DENIED"),
+            (2, "ERROR_FILE_NOT_FOUND"),
+            (6, "ERROR_INVALID_HANDLE"),
+            (112, "ERROR_DISK_FULL"),
+            (123, "ERROR_INVALID_NAME"),
+            (1224, "ERROR_USER_MAPPED_FILE"),
+        ];
+        #[cfg(unix)]
+        let hard_failures: &[(i32, &str)] = &[
+            (libc::EACCES, "EACCES"),
+            (libc::ENOENT, "ENOENT"),
+            (libc::EBADF, "EBADF"),
+            (libc::ENOSPC, "ENOSPC"),
+            (libc::EROFS, "EROFS"),
+        ];
+        for (raw, name) in hard_failures {
+            let hard = std::io::Error::from_raw_os_error(*raw);
+            assert!(
+                !is_lock_contention(&hard),
+                "{name} ({raw}) was classified as lock contention, so a genuine failure would \
+                 be retried until the bundle lock timeout and then reported as a timeout \
+                 instead of as {hard}"
+            );
+        }
+        assert!(
+            !is_lock_contention(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            "a permission failure must not be retried as contention"
+        );
+
+        FileExt::unlock(&holder).expect("release the holder lock");
+        contender.try_lock_exclusive().expect("lock must be grantable once released");
+        FileExt::unlock(&contender).expect("release the contender lock");
     }
 }
 
