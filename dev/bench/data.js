@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789884930498,
+  "lastUpdate": 1789889918630,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -6600,6 +6600,192 @@ window.BENCHMARK_DATA = {
             "value": 290.89,
             "unit": "ms",
             "extra": "291 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "b703a9eece986392d72dd25e761439daa6e051e1",
+          "message": "fix(windows): classify fs2 lock contention at the last two retry guards\n\nWindows reports a contended `try_lock_exclusive` as `ERROR_LOCK_VIOLATION`\n(33), which rustc 1.92 decodes to the unstable `Uncategorized` kind. A retry\nguard that matches only `ErrorKind::WouldBlock` therefore treats the *first*\ncontended acquisition as a hard failure and abandons the wait. Commit\n90077c686 fixed this in `ah-credentials`; these were the two remaining\ninstances.\n\n`ah-server/src/client.rs` `acquire_daemon_spawn_lock`: two `ah` clients racing\nto spawn a daemon each gave up serializing and forked their own daemon instead\nof waiting for the winner's PID file.\n\n`ah-cli/src/vm/recipe.rs` `BundleFileLock::acquire`: concurrent starting-point\npreparations stopped serializing on the bundle cache, and one failed outright\ninstead of waiting for the other to publish the bundle.\n\nEach site gets a narrow `is_lock_contention` accepting only `WouldBlock`, a\n`raw_os_error()` equal to `fs2::lock_contended_error()`'s, and\n`ERROR_SHARING_VIOLATION` (32) on Windows. It must not blanket-accept\n`Uncategorized`: an over-broad predicate converts a genuine failure into a\nretry until the deadline and then a timeout that discards the real cause. Only\nthe two match guards changed in production code; the TOCTOU hardening in\n`BundleFileLock::acquire` (O_NOFOLLOW, regular-file check on both the opened\nfd and the path, dev/ino recheck before and after locking) is untouched and\nstill bails hard.\n\nDuplication over consolidation, deliberately. The predicate now exists in\nseven places: the two here, `ah-credentials/src/storage.rs`,\n`ah-agents/src/session_watchers/recorder_ingest.rs`,\n`cargo-test-catalog/src/execution/concurrency.rs`,\n`ah-harness-vm/src/test_isolation.rs` and an inline guard at\n`ah-vm/src/backends/qemu_kvm.rs`. No crate can host all seven:\n`cargo-test-catalog` declares zero path dependencies, so no workspace crate\nreaches it. `ah-server`'s only declared fs2-carrying workspace dependencies\nare `ah-local-db` and `ah-rest-server`, both semantically wrong for a\nfilesystem-lock predicate; `ah-credentials` is declared by `ah-cli` but only\ntransitive for `ah-server`, and `ah-domain-types` carries no `fs2`, so either\nmeans a new dependency edge. Consolidation needs its own change.\n\nThe five pre-existing copies are not equivalent, and reconciling them is\nfollow-up work: `recorder_ingest.rs` hard-codes `Some(32) | Some(33)` and\n`cargo-test-catalog` hard-codes only `Some(33)` (omitting 32 entirely), both\nwithout consulting `fs2::lock_contended_error()`; `test_isolation.rs` re-maps\na hand-rolled `LockFileEx` result to `WouldBlock` rather than predicating; and\nthe `qemu_kvm.rs` guard carries a comment claiming `std` maps 33 to\n`PermissionDenied`, which is wrong. The new doc comments enumerate five of the\nseven sites, omitting `test_isolation.rs` and `qemu_kvm.rs`.\n\nMutant controls, run at both sites. Under-narrow (`WouldBlock` only, the\npre-fix code): both tests fail, reporting the real error as `kind\nUncategorized / os error Some(33)` — empirical confirmation of the defect.\nOver-broad (`raw_os_error().is_some() => true`, the mutant that survived\n128/128 against the reference fix's first attempt): both tests fail on\n`ERROR_ACCESS_DENIED (5)`. Both regression tests pin narrowness with real raw\nOS codes via `from_raw_os_error` (5, 2, 6, 112, 123, 1224 on Windows; EACCES,\nENOENT, EBADF, ENOSPC, EROFS on unix), not synthetic `ErrorKind`s, because a\nsynthetic error has no `raw_os_error()` and would not catch the over-broad\nmutant.\n\nThe `recipe.rs` test lives in its own `bundle_lock_contention_tests` module\nrather than the file's terminal `mod tests`, which is gated\n`cfg(all(test, any(target_os = \"linux\", target_os = \"macos\")))` and so would\ncompile the test out on the only platform exhibiting the defect. Placement\nmatters beyond the cfg gate: `ah_rust_production_source` uses the terminal\n`mod tests` as the recipe-cache production-identity boundary, and the module\nhad to go before it. That invariant was verified BY EXECUTION on Windows, not\nby reading, by calling `ah_rust_production_source` from a temporary test on\nthe real bytes of this file before and after: the boundary still resolves to\nthe terminal test module and the production prefix grows by exactly the 6417\ninserted bytes (263486 -> 269903) with the 4 KiB preceding the boundary\nbyte-identical. Two counterfactuals were executed for contrast: naming the\nmodule `tests` in place still truncates correctly (the non-terminal candidate\nis rejected and the scan continues), so the name itself is not load-bearing;\nplacing it after the terminal `mod tests` stops truncation entirely and pulls\nthe whole ~9000-line test module into the identity. Note the consequence that\nthis module's bytes now sit inside the hashed production prefix, so editing\nthe test invalidates starting-point recipe caches.\n\nNew test code was normalized with the repo's rustfmt; `cargo fmt -p ah-server\n--check` and `-p ah-cli --check` had flagged five line-joining violations,\nwhich were the only formatting violations in either package.\n\nVerification: `ah-server` full package 48 tests run, 48 passed. `ah-cli`\nnarrow `-E \"test(vm::recipe)\"` lists and runs exactly one test, the new one,\nbecause `vm::recipe::tests` is cfg-gated to linux/macos on Windows. Each new\ntest passed 7 consecutive runs. Sweep over ah-local-db, ah-domain-types,\nah-credentials, ah-activation-store, ah-migrate, ah-session-supervision: 786\nrun, 783 passed, 3 failed, all pre-existing and in\n`ah-session-supervision::m0_baseline` —\n`test_session_supervision_spec_traceability_complete`,\n`test_session_supervision_tlc_model_and_negative_controls` and\n`test_session_supervision_windows_atomic_tool_cache_publication`; that crate\ndepends on neither changed crate in any dependency class, so the change cannot\nreach them.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-20T10:08:06+03:00",
+          "tree_id": "3072688a07cde24baeb6ed01a7bb4723e7b2995e",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/b703a9eece986392d72dd25e761439daa6e051e1"
+        },
+        "date": 1789889916677,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2067.49,
+            "unit": "ms",
+            "extra": "2067 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2067.49,
+            "unit": "ms",
+            "extra": "2067 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2014.99,
+            "unit": "ms",
+            "extra": "2015 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 8.57,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1991.77,
+            "unit": "ms",
+            "extra": "1992 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 13.31,
+            "unit": "ms",
+            "extra": "13 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.4,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.4,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 494.49,
+            "unit": "ms",
+            "extra": "494 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 86.4,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 121.8,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 286.6,
+            "unit": "ms",
+            "extra": "287 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 364.29,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 364.29,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 551.56,
+            "unit": "ms",
+            "extra": "552 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 89.24,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 169,
+            "unit": "ms",
+            "extra": "169 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 293.24,
+            "unit": "ms",
+            "extra": "293 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
