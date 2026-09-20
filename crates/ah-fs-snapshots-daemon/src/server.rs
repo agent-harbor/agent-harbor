@@ -4693,6 +4693,21 @@ mod security_regression_tests {
             }
         }
 
+        /// Quote a path for a POSIX `sh` script that is generated, written to
+        /// disk and then executed by the code under test.
+        fn sh_quote(path: &std::path::Path) -> String {
+            let mut quoted = String::from("'");
+            for character in path.to_string_lossy().chars() {
+                if character == '\'' {
+                    quoted.push_str("'\\''");
+                } else {
+                    quoted.push(character);
+                }
+            }
+            quoted.push('\'');
+            quoted
+        }
+
         let _env_guard = crate::operations::ZFS_TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().expect("create fake ZFS directory");
         let fake_bin = temp.path().join("bin");
@@ -4703,13 +4718,26 @@ mod security_regression_tests {
             "zfs-dispatch-serializes-renewal-against-exact-delete",
             "production dispatcher must not enter exact deletion while substrate renewal is active\n",
         );
+        // Absolute, so the transcript the fake writes does not depend on the
+        // child inheriting the test's working directory, and so the path this
+        // test prints on failure can be opened without knowing that directory.
+        let log_path = std::fs::canonicalize(&log_path).unwrap_or(log_path);
         let _failure_log = FailureLog(log_path.clone());
+        // The transcript and marker locations are baked into the script rather
+        // than passed through the environment. `PATH` still has to travel that
+        // way — it is the only channel the production resolver reads — but the
+        // two data paths do not, and coupling them to it made a delivery
+        // failure indistinguishable from a dispatch failure: both produce a
+        // transcript of exactly the header's length and no marker.
         std::fs::write(
             &fake_zfs,
-            r#"#!/bin/sh
-printf 'zfs' >> "$AH_FAKE_ZFS_LOG"
-for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_LOG"; done
-printf '\n' >> "$AH_FAKE_ZFS_LOG"
+            format!(
+                r#"#!/bin/sh
+ah_log={log}
+ah_marker={marker}
+printf 'zfs' >> "$ah_log"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$ah_log"; done
+printf '\n' >> "$ah_log"
 if [ "$1" = "get" ]; then
   printf 'ah:owner\tah-local\tlocal\n'
   printf 'ah:branch\tbranch-race\tlocal\n'
@@ -4719,19 +4747,22 @@ if [ "$1" = "get" ]; then
   exit 0
 fi
 if [ "$1" = "set" ]; then
-  printf 'renewal-start\n' >> "$AH_FAKE_ZFS_LOG"
-  : > "$AH_FAKE_ZFS_RENEWAL_MARKER"
+  printf 'renewal-start\n' >> "$ah_log"
+  : > "$ah_marker"
   sleep 1
-  printf 'renewal-end\n' >> "$AH_FAKE_ZFS_LOG"
+  printf 'renewal-end\n' >> "$ah_log"
   exit 0
 fi
 if [ "$1" = "list" ]; then
-  printf '%s\n' "${6:-${5:-${2:-pool/work-ah_branch_branch-race}}}"
+  printf '%s\n' "${{6:-${{5:-${{2:-pool/work-ah_branch_branch-race}}}}}}"
   exit 0
 fi
 if [ "$1" = "destroy" ]; then exit 0; fi
 exit 99
 "#,
+                log = sh_quote(&log_path),
+                marker = sh_quote(&marker),
+            ),
         )
         .expect("write fake ZFS executable");
         let mut permissions =
@@ -4744,8 +4775,6 @@ exit 99
         path.push(":");
         path.push(previous_path.unwrap_or_default());
         let _path_guard = EnvGuard::set("PATH", path);
-        let _log_guard = EnvGuard::set("AH_FAKE_ZFS_LOG", &log_path);
-        let _marker_guard = EnvGuard::set("AH_FAKE_ZFS_RENEWAL_MARKER", &marker);
 
         let state = Arc::new(state_with_allowlist(
             vec!["pool/work".to_string()],
@@ -4780,11 +4809,45 @@ exit 99
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(
-            marker.exists(),
-            "renewal never reached its substrate mutation; log={}",
-            log_path.display()
-        );
+        if !marker.exists() {
+            // The renewal's own `Response` is by far the most diagnostic value
+            // in this test, and it used to be thrown away: the assertion fired
+            // while the task was still in flight, so a failure could say only
+            // that the substrate mutation was not reached, never why. Collect
+            // it under a bound — a genuinely wedged renewal still fails the
+            // test rather than hanging it — and record it alongside the state
+            // of the fake tool, so the transcript distinguishes "the
+            // dispatcher refused the request" from "the fake was never
+            // reachable".
+            let outcome =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), renewal).await {
+                    Ok(Ok(Response::Error(message))) => {
+                        format!(
+                            "renewal returned Error({})",
+                            String::from_utf8_lossy(&message)
+                        )
+                    }
+                    Ok(Ok(response)) => format!("renewal returned {response:?}"),
+                    Ok(Err(error)) => format!("renewal task panicked or was cancelled: {error}"),
+                    Err(_) => "renewal was still running 5s after the marker deadline".to_string(),
+                };
+            let diagnostics = format!(
+                "{outcome}\nfake_zfs={} present={}\nmarker={} present={}\n",
+                fake_zfs.display(),
+                fake_zfs.exists(),
+                marker.display(),
+                marker.exists(),
+            );
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+                let _ = file.write_all(diagnostics.as_bytes());
+            }
+            panic!(
+                "renewal never reached its substrate mutation; {outcome}; log={} ({} bytes)",
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0),
+            );
+        }
 
         let delete_state = Arc::clone(&state);
         let delete_target = target.clone();
