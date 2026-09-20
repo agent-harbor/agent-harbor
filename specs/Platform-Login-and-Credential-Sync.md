@@ -1,4 +1,4 @@
-<!-- cspell:ignore Argon Poly XChaCha dalek openmls Shamir hmac salamanders rewrap kek deks libsodium DPAPI keyring esapi orchestrator reauth claudeai webauthn totp passkey passkeys Bitwarden keypairs footgun HKDF libsecret CTAP Filippo Valsorda -->
+<!-- cspell:ignore Argon Poly XChaCha dalek openmls Shamir hmac salamanders rewrap kek deks libsodium DPAPI keyring esapi orchestrator reauth claudeai webauthn totp passkey passkeys Bitwarden keypairs footgun HKDF libsecret CTAP Filippo Valsorda unlockable -->
 
 # Platform Login and Credential Sync
 
@@ -67,12 +67,12 @@ that can decrypt a secret.
 Agent Harbor has three pre-existing, deliberately separate credential surfaces.
 This initiative adds a fourth and wires it to the first.
 
-| Surface                                                                       | Scope                                                                                                                                  | Owner                                            | This doc                             |
-| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------ |
+| Surface                                                                     | Scope                                                                                                                                  | Owner                                            | This doc                             |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------ |
 | `ah credentials …` ([Credentials-Management.md](Credentials-Management.md)) | Third-party **agent** tokens (Codex, Claude, Cursor, Gemini…), stored locally, optionally AES‑256‑GCM + Argon2id encrypted per account | `ah-credentials`, `ah-cli`                       | **Extended** into a synced E2E vault |
 | Platform user auth ([Platform-Commercial.md](Platform-Commercial.md))       | Human identity for `agent-harbor.com` (email/passkey/OAuth/SSO → JWT)                                                                  | `ah-auth` (platform submodule)                   | **Consumed** by `ah login`           |
 | Executor enrollment ([Executor-Enrollment.md](Executor-Enrollment.md))      | Machine ↔ control-plane mTLS identity (SPIFFE/Vault/Files/Exec)                                                                       | `ah-identity-provider`, `ah-enroll-config`       | **Unrelated** (kept separate)        |
-| **Credential vault** (this doc)                                               | E2E-encrypted sync + team sharing of the agent tokens above                                                                            | new `ah-vault` crates + platform `ah-vault-sync` | **New**                              |
+| **Credential vault** (this doc)                                             | E2E-encrypted sync + team sharing of the agent tokens above                                                                            | new `ah-vault` crates + platform `ah-vault-sync` | **New**                              |
 
 The vault is a **superset of the local registry**. When the user is not logged
 in, `ah credentials` behaves exactly as today (local-only). After `ah login`,
@@ -369,6 +369,52 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   user bootstraps from the portable **2SKD passphrase + Secret Key** or the
   **Emergency Recovery Key**. Passkey-PRF is a fast per-device unlock, never a
   cross-device recovery path.
+
+  > [!IMPORTANT]
+  > **Implementation status: M5 _as shipped_ did not satisfy this rule.**
+  >
+  > [M5 "Unlock Backends"](../milestones/Platform-Login-and-Credential-Sync.milestones.org)
+  > was marked `completed` while `crates/ah-vault/src/unlock.rs` derived the root
+  > unlock key as `HKDF(PRF_output, "AH/vault/passkey-prf/v1")` — **one factor**,
+  > under **no declared RP ID**, with **no** `authenticatorData` parsing anywhere
+  > in the crate. All three of the requirements above were absent, not merely
+  > weakened: there was no `local_device_secret`, the string
+  > `vault.agent-harbor.com` did not appear in the crate, and nothing read a
+  > signed extension output.
+  >
+  > That is a broken invariant rather than a missing hardening step. With a
+  > single factor, a PRF output harvested by AH-served JavaScript **is** the root
+  > unlock key, which is precisely what the paragraph above says must never be
+  > true. The spec was right; the code did not implement it; and the milestone
+  > ledger said it did.
+  >
+  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.milestones.org)**
+  > (`crates/ah-vault/src/unlock/{rp_id,client_root,device_secret,prf,operator_private}.rs`
+  > and `platform/…/third_party/transport_b/prf_extension.rs`). The
+  > `local_device_secret` half of the combiner is _provided by_ **TPWI M23**
+  > (`local_native_operator_private`); M9 defines the seam
+  > (`LocalDeviceSecretSource` + `ClientRoot`) and refuses every replaceable
+  > root, and M23 makes the root's claim about itself true by external
+  > measurement.
+  >
+  > **If you enrolled a passkey before this fix**, your vault is still
+  > unlockable and is reported as **not operator-private** by
+  > `ah credentials unlock-method show`, which prints
+  > `Operator-private: NO` followed by one line per defect (and, with `--json`,
+  > the `operator_private` / `operator_privacy_defects` members).
+  >
+  > Repairing it means re-enrolling the passkey path from a non-replaceable
+  > client root. **There is no CLI command for that yet**:
+  > `ah credentials unlock-method rotate passkey` currently refuses with
+  > _"rotate is only wired for os-keychain in this CLI build"_, because a
+  > passkey re-enrollment needs both an interactive WebAuthn driver and a real
+  > `local_device_secret`, and the only thing a flow without the latter could
+  > enroll is the single-factor path this fix exists to remove. Both arrive with
+  > **TPWI M23**; until then the repair is the library API
+  > (`Vault::migrate_passkey_to_two_factor`), which is complete and tested.
+  >
+  > Until the vault is repaired, the `local_native_operator_private` / "AH
+  > cannot exfiltrate" consent copy **must not** be shown for it.
 
 ### Device Enrollment and Trust
 

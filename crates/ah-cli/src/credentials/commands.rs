@@ -889,6 +889,42 @@ fn open_vault(config: &CredentialsConfig) -> Result<ah_vault::Vault> {
     Ok(vault)
 }
 
+/// The operator-privacy half of the `ah credentials unlock-method show` report
+/// (TPWI **M9**, deliverable 6).
+///
+/// `specs/Platform-Login-and-Credential-Sync.md` §Unlock Paths tells a user with
+/// a pre-M9 passkey enrollment that their vault "is reported as **not
+/// operator-private** by `ah credentials unlock-method show`". That sentence was
+/// false as shipped: `show` rendered preferred / enrolled / auto-resolution /
+/// capabilities and nothing about defects. This type is what makes it true.
+///
+/// It is **pure reporting over [`ah_vault::UnlockConfig`]** — no WebAuthn
+/// driver, no unlocked session, nothing that waits on M23 — and it is data
+/// rather than `println!`s so both output modes render the same facts and the
+/// rendering can be asserted without a terminal or a vault on disk.
+struct OperatorPrivacyReport {
+    /// Whether every enrolled path can support an operator-private claim. This
+    /// is the predicate the `local_native_operator_private` consent copy is
+    /// gated on, so a wrong `true` here is a false claim shown to a user.
+    operator_private: bool,
+    /// One rendered defect per problem, across **every** enrolled entry. Empty
+    /// exactly when `operator_private` is true.
+    defects: Vec<String>,
+}
+
+impl OperatorPrivacyReport {
+    fn of(config: &ah_vault::UnlockConfig) -> Self {
+        let defects: Vec<String> =
+            config.operator_privacy_defects().iter().map(ToString::to_string).collect();
+        Self {
+            // Derived from the same sweep rather than from a second call, so
+            // the flag and the list cannot disagree.
+            operator_private: defects.is_empty(),
+            defects,
+        }
+    }
+}
+
 /// `ah credentials unlock-method show|set|rotate`.
 fn run_unlock_method_command(
     config: &CredentialsConfig,
@@ -905,6 +941,8 @@ fn run_unlock_method_command(
             let methods = cfg.all_methods();
             let caps = RealCapabilityProbe.probe();
             let resolved = UnlockMethod::Auto.resolve_auto(&caps);
+            let privacy = OperatorPrivacyReport::of(&cfg);
+            let defects = &privacy.defects;
             if json {
                 println!(
                     "{}",
@@ -917,7 +955,9 @@ fn run_unlock_method_command(
                             "os_keychain": caps.os_keychain,
                             "tpm": caps.tpm,
                             "password": caps.password,
-                        }
+                        },
+                        "operator_private": privacy.operator_private,
+                        "operator_privacy_defects": defects,
                     }))?
                 );
             } else {
@@ -933,6 +973,14 @@ fn run_unlock_method_command(
                     "`auto` resolves to: {} on this host",
                     resolved.as_str().green()
                 );
+                if privacy.operator_private {
+                    println!("Operator-private: {}", "yes".green());
+                } else {
+                    println!("Operator-private: {}", "NO".red());
+                    for defect in defects {
+                        println!("  - {}", defect.as_str().yellow());
+                    }
+                }
             }
             Ok(())
         }
@@ -2625,5 +2673,92 @@ mod tests {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unlock_method_show_tests {
+    use super::*;
+    use ah_vault::{PrfDerivation, UnlockConfig, UnlockMethod, WrappedUnlockEntry};
+
+    /// **TPWI M9 deliverable 6, regression.** `ah credentials unlock-method
+    /// show` reports operator privacy.
+    ///
+    /// `specs/Platform-Login-and-Credential-Sync.md` §Unlock Paths tells a user
+    /// with a pre-M9 passkey enrollment that their vault "is reported as **not
+    /// operator-private** by `ah credentials unlock-method show`". It was not:
+    /// `show` rendered preferred / enrolled / auto-resolution / capabilities and
+    /// nothing about defects, so the sentence a user was told to act on was
+    /// false as shipped.
+    ///
+    /// The fixture puts a clean non-passkey entry **first**, because that is the
+    /// ordinary enrollment order (`os-keychain` before `passkey`) and because a
+    /// report that stopped at the first entry would call this vault
+    /// operator-private — which is the exact claim the
+    /// `local_native_operator_private` consent copy rests on.
+    #[test]
+    fn unlock_method_show_reports_operator_privacy_defects() {
+        let config = UnlockConfig {
+            entries: vec![
+                // Clean, and first.
+                WrappedUnlockEntry::new(UnlockMethod::OsKeychain, vec![0xBB; 48])
+                    .with_vault_id("vault-1"),
+                // A genuine pre-M9 passkey entry: single-factor derivation, no RP ID.
+                WrappedUnlockEntry::new(UnlockMethod::Passkey, vec![0xAA; 48]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.entries[1].prf_derivation,
+            PrfDerivation::SingleFactorV1,
+            "fixture: the second entry is the legacy one"
+        );
+
+        let report = OperatorPrivacyReport::of(&config);
+        assert!(
+            !report.operator_private,
+            "a vault a harvested PRF output alone unwraps must not be reported operator-private"
+        );
+        assert_eq!(report.defects.len(), 2, "got {:?}", report.defects);
+        assert!(
+            report.defects.iter().all(|d| d.contains("NOT operator-private")),
+            "every rendered defect must say so in the words the user sees, got {:?}",
+            report.defects
+        );
+        assert!(
+            report.defects.iter().any(|d| d.contains("AH/vault/passkey-prf/v1")),
+            "the single-factor defect must be rendered, got {:?}",
+            report.defects
+        );
+        assert!(
+            report.defects.iter().any(|d| d.contains("vault.agent-harbor.com")),
+            "the missing-vault-RP-ID defect must be rendered, got {:?}",
+            report.defects
+        );
+        // The remedy must not name a command that refuses. `ah credentials
+        // unlock-method rotate passkey` bails with "rotate is only wired for
+        // os-keychain in this CLI build", and a user who runs it concludes the
+        // report was wrong rather than that the tooling is incomplete.
+        assert!(
+            report
+                .defects
+                .iter()
+                .all(|d| !d.contains("run `ah credentials unlock-method rotate")),
+            "got {:?}",
+            report.defects
+        );
+
+        // Positive control: a clean vault reports clean, so the above is a
+        // report rather than a constant.
+        let clean = UnlockConfig {
+            entries: vec![
+                WrappedUnlockEntry::new(UnlockMethod::OsKeychain, vec![0xBB; 48])
+                    .with_vault_id("vault-1"),
+            ],
+            ..Default::default()
+        };
+        let report = OperatorPrivacyReport::of(&clean);
+        assert!(report.operator_private);
+        assert!(report.defects.is_empty());
     }
 }
