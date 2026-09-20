@@ -451,16 +451,18 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                     }
                     return Err(anyhow!(
                         "daemon exited during initialisation before signalling readiness \
-                         after {attempt} attempt(s) (check the daemon log; PID file {})",
-                        opts.pid_file_path.display()
+                         after {attempt} attempt(s) (PID file {}){}",
+                        opts.pid_file_path.display(),
+                        daemon_log_excerpt(&opts.spawn_args)
                     ));
                 }
                 ReadinessOutcome::TimedOut(timeout) => {
                     return Err(anyhow!(
                         "timed out after {:?} waiting for the daemon to signal readiness \
-                         (PID file {})",
+                         (PID file {}){}",
                         timeout,
-                        opts.pid_file_path.display()
+                        opts.pid_file_path.display(),
+                        daemon_log_excerpt(&opts.spawn_args)
                     ));
                 }
             },
@@ -477,6 +479,63 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
 /// enough to fail fast on a genuinely-broken daemon binary, large enough to ride
 /// out a burst of transient load-induced init failures.
 const MAX_SPAWN_ATTEMPTS: u32 = 5;
+
+/// How much of the spawned daemon's own log to quote when reporting a daemon
+/// that died or hung during initialisation.
+///
+/// [`crate::spawn::spawn_detached`] points the child's stderr at the
+/// `--log-file` path and its stdin/stdout at the null device, so that file is
+/// the ONLY record of why a daemon exited. Naming the path alone was enough for
+/// a developer standing next to the failure and useless everywhere else: on a
+/// CI worker the workspace is discarded when the job ends, and the transcript —
+/// the one artifact that survives — carried a path to a file nobody can open.
+/// Quote a bounded tail so the reason travels with the error.
+const DAEMON_LOG_EXCERPT_BYTES: u64 = 4096;
+
+/// Render the tail of the spawned daemon's log as a suffix for an error
+/// message, or say why there is nothing to quote.
+///
+/// Every outcome is a message, never an error: this runs on a path that is
+/// already failing, and a diagnostic that can itself fail would replace the
+/// real cause with its own.
+fn daemon_log_excerpt(spawn_args: &[OsString]) -> String {
+    let Some(path) = crate::spawn::daemon_log_file_from_args(spawn_args) else {
+        return String::new();
+    };
+    match read_file_tail(&path, DAEMON_LOG_EXCERPT_BYTES) {
+        Ok(tail) if tail.trim().is_empty() => format!(
+            "; the daemon wrote nothing to its log {} before exiting",
+            path.display()
+        ),
+        Ok(tail) => format!(
+            "; last {} byte(s) of daemon log {}:\n{}",
+            tail.len(),
+            path.display(),
+            tail.trim_end()
+        ),
+        Err(err) => format!("; daemon log {} is unreadable: {err}", path.display()),
+    }
+}
+
+/// Read at most `max_bytes` from the END of `path`.
+///
+/// Reading the tail rather than the head keeps the excerpt on the part that
+/// matters — a daemon that fails during initialisation says so last — and
+/// bounds what a long-lived reused log can inject into an error message. The
+/// tail may begin mid-character, which is why the bytes are decoded lossily
+/// instead of being rejected.
+fn read_file_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes))?;
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(len) as usize);
+    file.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// Capped exponential backoff between daemon respawn attempts: 100ms, 200ms,
 /// 400ms, 800ms, … capped at 2s. Keeps the retry responsive while avoiding a
@@ -743,6 +802,102 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Build the `--log-file <path>` shape [`spawn_detached`] recognises.
+    fn spawn_args_with_log_file(path: &Path) -> Vec<OsString> {
+        vec![
+            OsString::from("ah"),
+            OsString::from("--log-file"),
+            path.as_os_str().to_os_string(),
+            OsString::from("server"),
+            OsString::from("start"),
+        ]
+    }
+
+    /// A daemon that dies during initialisation must report WHY, not just where
+    /// the answer was written.
+    ///
+    /// Regression: the launcher used to say "check the daemon log" and name a
+    /// path. On a CI worker that path is inside a workspace that is discarded
+    /// with the job, so the failure transcript — the only surviving record —
+    /// described the symptom and pointed at a file nobody could open.
+    #[test]
+    fn daemon_log_excerpt_quotes_the_reason_the_daemon_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("daemon.log");
+        std::fs::write(
+            &log,
+            "thread 'main' panicked: binding IPC listener failed\n",
+        )
+        .unwrap();
+
+        let excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&log));
+
+        assert!(
+            excerpt.contains("binding IPC listener failed"),
+            "the daemon's own last words must appear in the excerpt, got: {excerpt}"
+        );
+        assert!(
+            excerpt.contains(&log.display().to_string()),
+            "the excerpt must still name the log it quotes, got: {excerpt}"
+        );
+    }
+
+    /// The excerpt is bounded, and bounded from the END: a daemon says why it
+    /// is failing last, and a reused log must not be able to push an arbitrary
+    /// amount of text into an error message.
+    #[test]
+    fn daemon_log_excerpt_is_a_bounded_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("daemon.log");
+        let mut contents = "EARLIEST-LINE\n".to_string();
+        contents.push_str(&"filler line that is not the interesting one\n".repeat(400));
+        contents.push_str("LATEST-LINE\n");
+        assert!(
+            contents.len() as u64 > DAEMON_LOG_EXCERPT_BYTES,
+            "the fixture must exceed the excerpt bound to test it"
+        );
+        std::fs::write(&log, &contents).unwrap();
+
+        let excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&log));
+
+        assert!(
+            excerpt.contains("LATEST-LINE"),
+            "the tail must retain the most recent output, got: {excerpt}"
+        );
+        assert!(
+            !excerpt.contains("EARLIEST-LINE"),
+            "the excerpt must be bounded, not the whole log, got: {excerpt}"
+        );
+    }
+
+    /// The diagnostic never masks the failure it is annotating: an absent,
+    /// empty or unreadable log yields a message, not an error.
+    #[test]
+    fn daemon_log_excerpt_degrades_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("never-written.log");
+        let missing_excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&missing));
+        assert!(
+            missing_excerpt.contains("unreadable"),
+            "a missing log must be reported, not swallowed, got: {missing_excerpt}"
+        );
+
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        let empty_excerpt = daemon_log_excerpt(&spawn_args_with_log_file(&empty));
+        assert!(
+            empty_excerpt.contains("wrote nothing"),
+            "an empty log is itself a finding and must be stated, got: {empty_excerpt}"
+        );
+
+        assert_eq!(
+            daemon_log_excerpt(&[OsString::from("ah"), OsString::from("server")]),
+            "",
+            "a spawn without --log-file must add no suffix at all"
+        );
+    }
 
     #[tokio::test]
     #[serial_test::serial]
