@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789889918630,
+  "lastUpdate": 1789895734418,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -6786,6 +6786,192 @@ window.BENCHMARK_DATA = {
             "value": 293.24,
             "unit": "ms",
             "extra": "293 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "a7bad26505e80f919f40e4d90bbb023b0b7881ec",
+          "message": "fix(cli): allow items_after_test_module on the bundle-lock test module\n\nCommit b703a9eec added a cfg(test) module before production items in\nvm/recipe.rs, which trips clippy::items_after_test_module and left the\nworkspace clippy gate red. That regression is mine.\n\nThe lint cannot be resolved by relocation. Moving the module after the\nterminal `mod tests` would satisfy clippy and break the recipe-cache\nidentity boundary: ah_rust_production_source treats `mod tests {` after a\ncfg(test) attribute run as the truncation point, and an independent\nmeasurement showed that placing the module later stops the truncation\nentirely, pulling the roughly 9000-line test module into the identity\nhash. Every test-only edit would then invalidate starting-point recipe\ncaches. Nor can the test move out of the file: is_lock_contention is\nprivate, so an integration test cannot reach it, and the file's own\n`mod tests` is gated to linux/macos while the defect it guards is\nWindows-only.\n\nSo the module stays where it is and the lint is allowed on it, with the\nreason recorded inline. This matches existing allows of the same lint in\nah-cli/src/acp.rs, ah-cli/src/task.rs and ah-rest-server/src/\nexecutor_routing.rs.\n\nVerified: cargo clippy --offline -p ah-cli --lib is clean, cargo fmt\n--check passes, and the file remains LF-only.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-20T11:34:54+03:00",
+          "tree_id": "ebd5569ab1a0b8e5513e73b1a72f53ffd7020f27",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/a7bad26505e80f919f40e4d90bbb023b0b7881ec"
+        },
+        "date": 1789895732887,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2121.12,
+            "unit": "ms",
+            "extra": "2121 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2121.12,
+            "unit": "ms",
+            "extra": "2121 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2299.17,
+            "unit": "ms",
+            "extra": "2299 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.08,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2273.92,
+            "unit": "ms",
+            "extra": "2274 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.82,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 367.54,
+            "unit": "ms",
+            "extra": "368 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 367.54,
+            "unit": "ms",
+            "extra": "368 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 657.84,
+            "unit": "ms",
+            "extra": "658 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 90.35,
+            "unit": "ms",
+            "extra": "90 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 274.92,
+            "unit": "ms",
+            "extra": "275 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 293.23,
+            "unit": "ms",
+            "extra": "293 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 364.64,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 364.64,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 519,
+            "unit": "ms",
+            "extra": "519 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 88.34,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 137.91,
+            "unit": "ms",
+            "extra": "138 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 289.55,
+            "unit": "ms",
+            "extra": "290 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
