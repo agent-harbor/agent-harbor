@@ -4714,6 +4714,10 @@ mod security_regression_tests {
         std::fs::create_dir_all(&fake_bin).expect("create fake ZFS bin directory");
         let fake_zfs = fake_bin.join("zfs");
         let marker = temp.path().join("renewal-started");
+        // Created by the test once it has issued the racing exact delete and
+        // observed that the fence held. Until it exists, the fake `zfs set`
+        // blocks, so the daemon's ZFS mutation lock is provably still held.
+        let release = temp.path().join("renewal-release");
         let log_path = write_zfs_security_test_log(
             "zfs-dispatch-serializes-renewal-against-exact-delete",
             "production dispatcher must not enter exact deletion while substrate renewal is active\n",
@@ -4735,6 +4739,7 @@ mod security_regression_tests {
                 r#"#!/bin/sh
 ah_log={log}
 ah_marker={marker}
+ah_release={release}
 printf 'zfs' >> "$ah_log"
 for arg in "$@"; do printf '\t%s' "$arg" >> "$ah_log"; done
 printf '\n' >> "$ah_log"
@@ -4749,7 +4754,27 @@ fi
 if [ "$1" = "set" ]; then
   printf 'renewal-start\n' >> "$ah_log"
   : > "$ah_marker"
-  sleep 1
+  # Hold the renewal inside its substrate mutation until the test releases it.
+  # This used to be `sleep 1`, which made the test's own fence observation a
+  # race against a wall clock: the test had to notice the marker, spawn the
+  # exact delete and sample it, all within whatever was left of that second.
+  # Losing the race did not merely flake -- it turned the ordering assertions
+  # into no-ops, because a renewal that had already returned trivially
+  # "precedes" the delete. Blocking on an explicit release file removes the
+  # clock from the security property entirely.
+  #
+  # The bound is fail-closed, not a fallback: if the release never arrives the
+  # fake exits non-zero, the renewal reports an error, and the test fails
+  # loudly on the renewal assertion instead of passing vacuously.
+  waited=0
+  while [ ! -e "$ah_release" ]; do
+    if [ "$waited" -ge 300 ]; then
+      printf 'renewal-release-timeout\n' >> "$ah_log"
+      exit 90
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
   printf 'renewal-end\n' >> "$ah_log"
   exit 0
 fi
@@ -4762,6 +4787,7 @@ exit 99
 "#,
                 log = sh_quote(&log_path),
                 marker = sh_quote(&marker),
+                release = sh_quote(&release),
             ),
         )
         .expect("write fake ZFS executable");
@@ -4803,11 +4829,27 @@ exit 99
                 .await
         });
 
-        for _ in 0..200 {
+        // Liveness only. Reaching the substrate mutation costs three child
+        // processes -- `zfs get` twice from identity validation, then `zfs set`
+        // -- each a `fork`/`exec` of `/bin/sh` on a runner that is compiling the
+        // workspace and running the rest of the catalog at the same time.
+        //
+        // The previous bound was 2 s, and it was measurably too small: the
+        // macOS lane failed here while the renewal went on to return
+        // `Success([])`, and `handle_zfs_renew_lease` reaches its only
+        // `Response::success()` (operations.rs) solely by falling out of the
+        // `zfs set` loop -- so the fake's `set` branch had run and had created
+        // this marker, after the sampling window closed. Nothing about the
+        // property under test depends on how long that takes; with the release
+        // handshake above, the renewal waits for the test rather than the other
+        // way round, so this bound may be generous without becoming lenient.
+        const MARKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+        const MARKER_POLL_ATTEMPTS: u32 = 3_000; // 30 s
+        for _ in 0..MARKER_POLL_ATTEMPTS {
             if marker.exists() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(MARKER_POLL_INTERVAL).await;
         }
         if !marker.exists() {
             // The renewal's own `Response` is by far the most diagnostic value
@@ -4819,6 +4861,11 @@ exit 99
             // of the fake tool, so the transcript distinguishes "the
             // dispatcher refused the request" from "the fake was never
             // reachable".
+            // Unblock the fake before collecting the outcome. On this path the
+            // test is already failing; leaving an `sh` parked in the release
+            // wait would only add an orphan and hide the renewal's real result
+            // behind a timeout that this branch itself caused.
+            let _ = std::fs::write(&release, b"release\n");
             let outcome =
                 match tokio::time::timeout(std::time::Duration::from_secs(5), renewal).await {
                     Ok(Ok(Response::Error(message))) => {
@@ -4842,8 +4889,18 @@ exit 99
             if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
                 let _ = file.write_all(diagnostics.as_bytes());
             }
+            // The log file lives on the runner and is never uploaded, so the
+            // discriminator has to travel in the panic message itself: a
+            // `Success` response with the marker present after the join means
+            // the renewal did reach `zfs set` and this deadline simply closed
+            // first, which is a different defect from the fake being
+            // unreachable. That distinction was invisible in CI before.
             panic!(
-                "renewal never reached its substrate mutation; {outcome}; log={} ({} bytes)",
+                "renewal never reached its substrate mutation within {:?}; {outcome}; \
+                 marker_present_after_join={}; fake_zfs_present={}; log={} ({} bytes)",
+                MARKER_POLL_INTERVAL * MARKER_POLL_ATTEMPTS,
+                marker.exists(),
+                fake_zfs.exists(),
                 log_path.display(),
                 std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0),
             );
@@ -4881,6 +4938,12 @@ exit 99
             "exact deletion mutated ZFS before renewal completed; log={}",
             log_path.display()
         );
+
+        // Both fence observations above were made while the renewal was
+        // provably still inside `zfs set`, because the fake blocks there until
+        // this file appears. Release it only now, so neither assertion could
+        // have been satisfied by a renewal that had already finished.
+        std::fs::write(&release, b"release\n").expect("release the in-flight renewal");
 
         assert!(
             matches!(renewal.await.expect("join renewal"), Response::Success(_)),
