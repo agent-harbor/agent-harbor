@@ -4283,17 +4283,53 @@ tags = ["latest"]
                 "sha256:test-ah",
             )
             .expect_err("injected stage failure");
+        // Pin WHICH failure this is. Without it, a build that died before
+        // reaching `spawn_for_vm` -- including a watchdog spawn error, which
+        // `build` propagates -- sails past here and then fails below with
+        // "watchdog arguments were not recorded", i.e. a spawn defect
+        // masquerading as a slow spawn. The two need different fixes, so the
+        // test has to tell them apart.
+        // This is the literal `RecipeDriver::build` produces once a stage has
+        // run and reported a non-zero exit; every earlier failure -- including
+        // `spawn_for_vm`'s "spawn build VM cleanup watchdog ..." -- carries a
+        // different message.
+        let error_text = format!("{error:#}");
+        assert!(
+            error_text.contains("build failed: see stage outcomes (last stage exit code != 0)"),
+            "build must fail on the injected stage exit, not before arming the watchdog: {error_text}"
+        );
+        // The watchdog is a detached child that records its argv by writing a
+        // file; nothing in production waits for it, so the test must. Its two
+        // siblings in this file -- `driver_arms_external_cleanup_watchdog_for_build_vm`
+        // and `cleanup_watchdog_spawns_outside_parent_process_group` -- already
+        // poll this same contract for 5 s, having been raised from 1 s in
+        // `36dc244c1` and `3075742a2` because one second was not enough for a
+        // saturated runner to schedule the recorder. This third instance of the
+        // pattern was left behind at 1 s, and the aarch64-darwin lane duly
+        // failed here on 2026-09-20 after passing the same unchanged code on
+        // 2026-09-19 -- the run burned its whole 1 s budget (FAIL [1.505s] for
+        // a test whose only wait is this loop). The contract is "the watchdog
+        // was armed with these arguments", never "within one second", so match
+        // the siblings' window.
+        const RECORD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+        const RECORD_POLL_ATTEMPTS: u32 = 250; // 5 s
         let mut recorded = String::new();
-        for _ in 0..100 {
+        for _ in 0..RECORD_POLL_ATTEMPTS {
             if let Ok(contents) = std::fs::read_to_string(&args_file) {
                 if !contents.is_empty() {
                     recorded = contents;
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(RECORD_POLL_INTERVAL);
         }
-        assert!(!recorded.is_empty(), "watchdog arguments were not recorded");
+        assert!(
+            !recorded.is_empty(),
+            "watchdog arguments were not recorded in {} after {:?} (file present: {})",
+            args_file.display(),
+            RECORD_POLL_INTERVAL * RECORD_POLL_ATTEMPTS,
+            args_file.exists()
+        );
         let args = recorded.lines().collect::<Vec<_>>();
         let token_index = args.iter().position(|arg| *arg == "--watchdog-token").unwrap();
         let retain_index = args.iter().position(|arg| *arg == "--retain-file").unwrap();
